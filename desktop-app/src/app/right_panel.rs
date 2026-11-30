@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use super::*;
 
 mod artifact_links;
+mod posix_workspace;
+use posix_workspace::PosixWorkspace;
 
 const TAB_SCROLL_FADE_WIDTH: f32 = 24.0;
 const REVIEW_DIFF_FILE_HEADER_HEIGHT: f32 = 36.0;
@@ -24,6 +26,7 @@ enum TranscriptLinkRoute {
     ProjectFile(String),
     Finder(PathBuf),
     Output(PathBuf),
+    RemotePathUnavailable,
     External,
 }
 
@@ -141,23 +144,46 @@ fn workspace_relative_file_path(workspace: &Path, target: &Path) -> Option<Strin
     relative(&workspace, &target)
 }
 
-fn transcript_link_route(target: &str, workspace: Option<&Path>) -> TranscriptLinkRoute {
-    let Some(path) = markdown_file_link_path(target) else {
+fn transcript_link_route(
+    target: &str,
+    workspace: Option<&Path>,
+    remote: bool,
+    session: Option<&AgentSession>,
+) -> TranscriptLinkRoute {
+    let posix = PosixWorkspace::remote(remote, workspace);
+    let cached = session.zip(workspace).and_then(|(session, root)| {
+        artifact_links::cached_output_path(session, root, target, posix)
+    });
+    if let Some(posix) = posix {
+        return match cached {
+            Some(path) => posix.route_path(&path.to_string_lossy()),
+            None => posix.route_link(target),
+        };
+    }
+    let is_file_url = target
+        .trim()
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
+    let is_published = cached.is_some()
+        || (target.rsplit_once('#').map(|(_, fragment)| fragment)
+            == Some(waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT)
+            && is_file_url);
+    let Some(path) = cached.or_else(|| markdown_file_link_path(target)) else {
+        if remote && is_file_url {
+            return TranscriptLinkRoute::RemotePathUnavailable;
+        }
         return TranscriptLinkRoute::External;
     };
     let path = normalized_path(&path);
-    if target.rsplit_once('#').map(|(_, fragment)| fragment)
-        == Some(waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT)
-        && target
-            .get(..5)
-            .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-    {
+    if is_published && !remote {
         return TranscriptLinkRoute::Output(path);
     }
     if let Some(relative_path) =
         workspace.and_then(|workspace| workspace_relative_file_path(workspace, &path))
     {
         TranscriptLinkRoute::ProjectFile(relative_path)
+    } else if remote {
+        TranscriptLinkRoute::RemotePathUnavailable
     } else {
         TranscriptLinkRoute::Finder(path)
     }
@@ -1093,6 +1119,7 @@ mod tests {
     #[test]
     fn transcript_file_links_route_by_the_active_workspace() {
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let route = |target: &str| transcript_link_route(target, Some(workspace), false, None);
         let project_file = workspace.join("src/app/right_panel.rs");
         let project_file_with_line = format!("{}:1596", project_file.display());
         let project_file_with_column = format!("{}:1596:8", project_file.display());
@@ -1103,37 +1130,82 @@ mod tests {
             .into_owned();
 
         assert_eq!(
-            transcript_link_route(&project_file_with_line, Some(workspace)),
+            route(&project_file_with_line),
             TranscriptLinkRoute::ProjectFile(relative_project_file.clone())
         );
         assert_eq!(
-            transcript_link_route(&project_file_with_column, Some(workspace)),
+            route(&project_file_with_column),
             TranscriptLinkRoute::ProjectFile(relative_project_file)
         );
 
         let encoded_file_url =
             url::Url::from_file_path(workspace.join("My File.rs")).expect("absolute file path");
         assert_eq!(
-            transcript_link_route(&format!("{encoded_file_url}#L12C4"), Some(workspace)),
+            route(&format!("{encoded_file_url}#L12C4")),
             TranscriptLinkRoute::ProjectFile("My File.rs".into())
         );
         let original = workspace.join(".deerflow/outputs/印面 #1.jpg");
         let mut output = url::Url::from_file_path(&original).unwrap();
         output.set_fragment(Some(waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT));
         assert_eq!(
-            transcript_link_route(output.as_str(), Some(workspace)),
+            route(output.as_str()),
             TranscriptLinkRoute::Output(original)
         );
 
         let outside_file = workspace.join("../kero/src/app.rs");
         let outside_file_with_line = format!("{}:20", outside_file.display());
         assert_eq!(
-            transcript_link_route(&outside_file_with_line, Some(workspace)),
+            route(&outside_file_with_line),
             TranscriptLinkRoute::Finder(normalized_path(&outside_file))
         );
         assert_eq!(
-            transcript_link_route("https://example.com/file.rs:12", Some(workspace)),
+            route("https://example.com/file.rs:12"),
             TranscriptLinkRoute::External
+        );
+    }
+
+    #[test]
+    fn remote_posix_links_keep_the_daemons_path_on_the_wire() {
+        let workspace = Path::new("/workspaces/gentoo 项目");
+        let route = |target: &str| transcript_link_route(target, Some(workspace), true, None);
+        let file = "file:///workspaces/gentoo%20%E9%A1%B9%E7%9B%AE/.deerflow/outputs/%E5%9B%BE%20%231.png#deerflow-output";
+        for target in [
+            file,
+            "./.deerflow/outputs/图%20%231.png",
+            "/workspaces/gentoo 项目/.deerflow/outputs/图 #1.png",
+        ] {
+            let TranscriptLinkRoute::ProjectFile(relative) = route(target) else {
+                panic!("expected a workspace file for {target}");
+            };
+            assert_eq!(
+                serde_json::to_value(PathBuf::from(relative)).unwrap(),
+                ".deerflow/outputs/图 #1.png"
+            );
+        }
+        for target in [
+            "../other.png",
+            "/workspaces/gentoo 项目2/a.png",
+            "/workspaces/Gentoo 项目/a.png",
+            "file://elsewhere/workspaces/gentoo%20项目/a.png",
+            "file:///workspaces/gentoo%20项目/a%2Fb.png",
+        ] {
+            assert_eq!(
+                route(target),
+                TranscriptLinkRoute::RemotePathUnavailable,
+                "{target}"
+            );
+        }
+        assert_eq!(
+            route("file:///workspaces/gentoo%20项目/%2523.png"),
+            TranscriptLinkRoute::ProjectFile("%23.png".into())
+        );
+        assert_eq!(
+            route("https://example.com/image.png"),
+            TranscriptLinkRoute::External
+        );
+        assert_eq!(
+            transcript_link_route(file, None, true, None),
+            TranscriptLinkRoute::RemotePathUnavailable
         );
     }
 
@@ -1759,23 +1831,20 @@ mod tests {
 
 impl Waku {
     pub(super) fn open_transcript_link(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
-        let workspace = self.selected_workspace_path();
-        let original = self
-            .selected_session()
-            .zip(workspace)
-            .and_then(|(session, root)| artifact_links::cached_output_path(session, root, target));
-        let route = original
-            .map(TranscriptLinkRoute::Output)
-            .unwrap_or_else(|| transcript_link_route(target, workspace));
-        // Remote output files stay on the daemon host. Open them through the
-        // workspace reader when possible, as for ordinary remote file links.
-        let route = match route {
-            TranscriptLinkRoute::Output(path) if self.daemon.is_remote() => workspace
-                .and_then(|root| workspace_relative_file_path(root, &path))
-                .map(TranscriptLinkRoute::ProjectFile)
-                .unwrap_or(TranscriptLinkRoute::Finder(path)),
-            other => other,
-        };
+        let route = transcript_link_route(
+            target,
+            self.selected_workspace_path(),
+            self.daemon.is_remote(),
+            self.selected_session(),
+        );
+        self.open_transcript_route(route, cx)
+    }
+
+    fn open_transcript_route(
+        &mut self,
+        route: TranscriptLinkRoute,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match route {
             TranscriptLinkRoute::ProjectFile(relative_path) => {
                 self.open_right_panel_surface(RightPanelSurface::Files, cx);
@@ -1790,12 +1859,11 @@ impl Waku {
                 cx.notify();
             }
             TranscriptLinkRoute::Finder(path) | TranscriptLinkRoute::Output(path) => {
-                if self.daemon.is_remote() {
-                    self.show_toast(tr!("errors.remote_host_path"));
-                    cx.notify();
-                } else {
-                    crate::platform::reveal_in_file_manager(&path, cx);
-                }
+                crate::platform::reveal_in_file_manager(&path, cx);
+            }
+            TranscriptLinkRoute::RemotePathUnavailable => {
+                self.show_toast(tr!("errors.remote_host_path"));
+                cx.notify();
             }
             TranscriptLinkRoute::External => return false,
         }
@@ -1809,6 +1877,13 @@ impl Waku {
     /// workspace it opens in the file viewer; anywhere else it goes to the file
     /// manager, the same split a file link in the transcript takes.
     pub(super) fn open_activity_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(posix) =
+            PosixWorkspace::remote(self.daemon.is_remote(), self.selected_workspace_path())
+        {
+            let route = posix.route_path(path);
+            self.open_transcript_route(route, cx);
+            return;
+        }
         let path = Path::new(path.trim());
         let resolved = if path.is_absolute() {
             path.to_path_buf()
@@ -2838,9 +2913,40 @@ impl Waku {
                     cx.notify();
                 })))
             } else {
-                list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_right_panel_file(relative_path.clone(), cx);
-                })))
+                let preview_path = relative_path.clone();
+                let row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_right_panel_file(preview_path.clone(), cx);
+                }));
+                if self.daemon.is_remote() {
+                    list.child(row)
+                } else {
+                    let menu_id =
+                        SharedString::from(format!("right-panel-file-menu-{relative_path}"));
+                    let menu = self.menu_handle(menu_id.clone(), cx);
+                    let keyboard_menu = menu.clone();
+                    let row = row
+                        .track_focus(menu.trigger_focus_handle())
+                        .tab_index(0)
+                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
+                                keyboard_menu.open_context_menu(window, cx);
+                                cx.stop_propagation();
+                            } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.open_right_panel_file(relative_path.clone(), cx);
+                                cx.stop_propagation();
+                            }
+                        }));
+                    list.child(context_menu(row, menu_id, &menu, move |_| {
+                        let path = absolute_path.clone();
+                        vec![
+                            MenuItem::new(tr!("files.open_containing_folder"), move |_, cx| {
+                                crate::platform::reveal_in_file_manager(&path, cx);
+                            })
+                            .icon("icons/folder.svg"),
+                        ]
+                    }))
+                }
             };
         }
 

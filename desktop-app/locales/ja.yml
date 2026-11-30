@@ -838,6 +838,7 @@ files.preview_markdown: Markdown をプレビュー
 files.edit_markdown_source: ソースを編集
 files.resize_tree: ファイルツリーの幅を変更
 files.refresh: ファイルを更新
+files.open_containing_folder: ファイルの場所を開く
 files.loading: ファイルを読み込み中…
 files.workspace_files: ワークスペースのファイル
 files.loading_file: ファイルを読み込み中

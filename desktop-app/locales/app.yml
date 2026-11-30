@@ -1647,6 +1647,8 @@ files.resize_tree:
   en: Resize file tree
 files.refresh:
   en: Refresh files
+files.open_containing_folder:
+  en: Open Containing Folder
 files.loading:
   en: Loading files…
 files.workspace_files:

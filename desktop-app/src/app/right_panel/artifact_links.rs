@@ -1,4 +1,6 @@
-use super::{AgentSession, MessageRole, Path, PathBuf, ProviderKind, normalized_path};
+use super::{
+    AgentSession, MessageRole, Path, PathBuf, PosixWorkspace, ProviderKind, normalized_path,
+};
 
 fn snapshot_url(target: &str) -> bool {
     let Some(path) = target.strip_prefix("file://") else {
@@ -22,6 +24,7 @@ pub(super) fn cached_output_path(
     session: &AgentSession,
     workspace: &Path,
     target: &str,
+    posix: Option<PosixWorkspace<'_>>,
 ) -> Option<PathBuf> {
     if session.provider != ProviderKind::DeerFlow || !snapshot_url(target) {
         return None;
@@ -58,18 +61,23 @@ pub(super) fn cached_output_path(
         let mut seen = std::collections::HashSet::new();
         for value in args.get("paths")?.as_array()? {
             let path = value.as_str()?;
-            let path = if let Some(relative) = path.strip_prefix("/mnt/user-data/outputs/") {
-                output_root.join(relative)
-            } else if Path::new(path).starts_with(Path::new(".deerflow").join("outputs")) {
-                workspace.join(path)
+            let path = if let Some(posix) = posix {
+                posix.presented_path(path)?
             } else {
-                output_root.join(path)
+                let path = if let Some(relative) = path.strip_prefix("/mnt/user-data/outputs/") {
+                    output_root.join(relative)
+                } else if Path::new(path).starts_with(Path::new(".deerflow").join("outputs")) {
+                    workspace.join(path)
+                } else {
+                    output_root.join(path)
+                };
+                let path = normalized_path(&path);
+                if !path.starts_with(&output_root) || path == output_root {
+                    return None;
+                }
+                path
             };
-            let path = normalized_path(&path);
-            if !path.starts_with(&output_root) || path == output_root {
-                return None;
-            }
-            if seen.insert(path.clone()) {
+            if seen.insert(path.as_os_str().to_owned()) {
                 paths.push(path);
             }
         }
@@ -78,15 +86,18 @@ pub(super) fn cached_output_path(
     // before relying on that order, including when two basenames are equal.
     if paths.len() != links.len()
         || !paths.iter().zip(&links).all(|(path, (label, _))| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.replace('\\', "\\\\")
-                        .replace('[', "\\[")
-                        .replace(']', "\\]")
-                        .replace(['\n', '\r'], " ")
-                        == *label
-                })
+            let name = if posix.is_some() {
+                path.to_str().and_then(|path| path.rsplit('/').next())
+            } else {
+                path.file_name().and_then(|name| name.to_str())
+            };
+            name.is_some_and(|name| {
+                name.replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]")
+                    .replace(['\n', '\r'], " ")
+                    == *label
+            })
         })
     {
         return None;
@@ -107,7 +118,7 @@ mod tests {
         let turn = Uuid::new_v4();
         let first = "file:///C:/cache/assets/AAAAAAAAAAAAAAAAAAAAAAAAAA.blob";
         let second = "file:///C:/cache/assets/BBBBBBBBBBBBBBBBBBBBBBBBBB.blob";
-        let third = "file:///C:/cache/assets/CCCCCCCCCCCCCCCCCCCCCCCCCC.blob";
+        let third = "file:///var/lib/deerflow/assets/CCCCCCCCCCCCCCCCCCCCCCCCCC.blob";
         let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
         session.messages.push(Message::new_for_turn(MessageRole::Assistant, format!(
             "[传国玺.html](<{first}>)\n\n[图 \\[1\\].png](<{second}>)\n\n[图 \\[1\\].png](<{third}>)"
@@ -122,24 +133,39 @@ mod tests {
             activities: vec![activity],
         });
         assert_eq!(
-            cached_output_path(&session, root, first),
+            cached_output_path(&session, root, first, None),
             Some(outputs.join("传国玺.html"))
         );
         assert_eq!(
-            cached_output_path(&session, root, second),
+            cached_output_path(&session, root, second, None),
             Some(outputs.join("a/图 [1].png"))
         );
         assert_eq!(
-            cached_output_path(&session, root, third),
+            cached_output_path(&session, root, third, None),
             Some(outputs.join("b/图 [1].png"))
         );
+        let remote_workspace = Some(Path::new("/workspaces/gentoo"));
+        for (target, relative) in [
+            (first, ".deerflow/outputs/传国玺.html"),
+            (second, ".deerflow/outputs/a/图 [1].png"),
+            (third, ".deerflow/outputs/b/图 [1].png"),
+        ] {
+            assert_eq!(
+                super::super::transcript_link_route(target, remote_workspace, true, Some(&session)),
+                super::super::TranscriptLinkRoute::ProjectFile(relative.into())
+            );
+        }
         session.transcript_blocks[0].turn_id = Some(Uuid::new_v4());
-        assert_eq!(cached_output_path(&session, root, third), None);
+        assert_eq!(cached_output_path(&session, root, third, None), None);
+        assert_eq!(
+            super::super::transcript_link_route(third, remote_workspace, true, Some(&session)),
+            super::super::TranscriptLinkRoute::RemotePathUnavailable
+        );
         session.transcript_blocks[0].turn_id = Some(turn);
         session.transcript_blocks[0].activities[0].arguments = Some(
             serde_json::json!({"paths":["../传国玺.html","a/图 [1].png","b/图 [1].png"]})
                 .to_string(),
         );
-        assert_eq!(cached_output_path(&session, root, first), None);
+        assert_eq!(cached_output_path(&session, root, first, None), None);
     }
 }
