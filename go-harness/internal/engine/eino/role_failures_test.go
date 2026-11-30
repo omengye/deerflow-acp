@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,10 +14,71 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
 
 func delegateReaderMessage() *schema.StreamReader[*schema.Message] {
 	return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "delegate", Type: "function", Function: schema.FunctionCall{Name: "task", Arguments: `{"subagent_type":"reader","prompt":"inspect","description":"inspect"}`}}}}})
+}
+
+func TestExpiredChildLeaseReturnsJoinedFailureToHealthyParent(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "roles.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	controller, err := agents.NewController(store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	underlying := &recordingTool{}
+	fake := &scriptedModel{stream: func(ctx context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+		switch call {
+		case 0:
+			return delegateReaderMessage(), nil
+		case 1:
+			work := ctx.Value(roleWorkKey{}).(roleWork)
+			// Expire this attempt before dispatch, without a wall-clock sleep.
+			if _, err := store.DB().ExecContext(ctx, "UPDATE harness_agent_attempts SET reserved_ns=0 WHERE id=?", work.attempt.ID()); err != nil {
+				return nil, err
+			}
+			return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "fenced-read", Type: "function", Function: schema.FunctionCall{Name: "read_workspace", Arguments: "{}"}}}}}), nil
+		default:
+			for _, message := range input {
+				if message.Role == schema.Tool && strings.Contains(message.Content, "lost its execution lease") && !strings.Contains(message.Content, "outcome and effects are unconfirmed") {
+					return textStream("parent kept other results"), nil
+				}
+			}
+			return nil, errors.New("parent did not receive the lease failure")
+		}
+	}}
+	e, err := New(context.Background(), Config{ChatModel: fake, Delegations: controller, Tools: []tool.BaseTool{underlying}, Subagents: &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": {Description: "reader", SystemPrompt: "read"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.Run(context.Background(), request("lost-child-lease"), nil, allowTool)
+	if err != nil || result.StopReason != "end_turn" || fake.calls != 3 || underlying.calls.Load() != 0 {
+		t.Fatalf("result=%+v err=%v model calls=%d tool calls=%d", result, err, fake.calls, underlying.calls.Load())
+	}
+}
+
+func TestLostLeaseCannotMaskUncertainChildEffects(t *testing.T) {
+	lost := harness.ErrSubagentLeaseLost
+	if !recoverableRoleLeaseLoss(errors.Join(lost, context.Canceled)) {
+		t.Fatal("a fenced attempt and its local cancellation should reach the parent")
+	}
+	for _, err := range []error{
+		&roleEffectFailure{cause: lost},
+		errors.Join(lost, harness.ErrCommandUncertain),
+		errors.Join(lost, &budget.PersistenceError{Operation: "settle", Err: context.DeadlineExceeded}),
+		errors.Join(lost, errors.New("unfinished approval")),
+	} {
+		if recoverableRoleLeaseLoss(err) {
+			t.Fatalf("unexpected recoverable child failure: %v", err)
+		}
+	}
 }
 
 func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {

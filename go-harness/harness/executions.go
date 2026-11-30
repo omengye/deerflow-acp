@@ -10,6 +10,7 @@ import (
 var (
 	ErrExecutionConflict               = errors.New("execution state or attempt changed")
 	ErrExecutionWaitingInput           = errors.New("execution is waiting for input")
+	ErrExecutionCleanupPending         = errors.New("execution cleanup has not finished")
 	ErrExecutionUnresumable            = errors.New("execution checkpoint cannot be resumed safely")
 	ErrPinnedExecutionResourcesInvalid = fmt.Errorf("%w: pinned execution resources are invalid", ErrExecutionUnresumable)
 )

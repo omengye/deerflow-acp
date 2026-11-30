@@ -74,8 +74,8 @@ CREATE INDEX IF NOT EXISTS budget_reservation_root ON budget_reservations(root_i
 }
 
 func persist(op string, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || err == harness.ErrSubagentLeaseLost {
+		return err
 	}
 	var p *PersistenceError
 	var limit *LimitError

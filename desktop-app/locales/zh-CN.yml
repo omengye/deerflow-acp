@@ -598,6 +598,7 @@ session.agent_exited_during_turn: 本轮执行完成前，智能体连接已关�
 session.steer_rejected: 无法向智能体补充指示（%{error}）；消息已排队，将作为后续消息发送
 session.steer_rejected_plain: 无法向智能体补充指示；消息已排队，将作为后续消息发送
 session.foreground_waiting: 上一轮任务正在等待处理
+session.foreground_active: 后台仍在处理上一轮任务。
 session.foreground_status_unavailable: 暂时无法读取任务状态
 session.foreground_resume_hint: 可从上次停下的步骤继续。如果有工具需要审批，请求会显示在这里。
 session.foreground_resume: 继续执行

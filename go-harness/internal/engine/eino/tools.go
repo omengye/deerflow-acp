@@ -413,6 +413,16 @@ func failedToolModelText(output string, err error) string {
 }
 
 func failureModelText(output string, err error) string {
+	if errors.Is(err, harness.ErrSubagentLeaseLost) {
+		remaining, certified := removeErrorLeaves(err, func(leaf error) bool {
+			failure, ok := leaf.(*delegationFailure)
+			return ok && failure.cause == harness.ErrSubagentLeaseLost
+		})
+		if certified && remaining == nil {
+			// Only the joined, durably closed child may report a local failure.
+			return roleLeaseLostMessage
+		}
+	}
 	var executedFailure *harness.ToolExecutionFailedError
 	if errors.As(err, &executedFailure) && certifiedToolOutcome(err) {
 		return "Tool failed: " + err.Error() + "\nThe tool execution has ended. Partial effects may have occurred; inspect the output and any affected state before retrying. Do not assume a rollback.\nTool output: " + output

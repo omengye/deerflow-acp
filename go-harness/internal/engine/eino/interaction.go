@@ -151,6 +151,11 @@ func (m *toolMiddleware) admitTool(ctx context.Context, tc *adk.ToolContext, arg
 }
 
 func (m *toolMiddleware) interruptPermission(ctx context.Context, tc *adk.ToolContext, state permissionState) error {
+	// A sibling may lose its lease before the graph emits its interrupt
+	// event. This durable permission still needs the parent's checkpoint.
+	if observation, ok := ctx.Value(roleTreeObservationKey{}).(*roleTreeObservation); ok {
+		observation.permissionPending.Store(true)
+	}
 	if value, ok := m.grants.LoadAndDelete(tc); ok {
 		grant := value.(durablebudget.Reservation)
 		if err := m.budget.ledger.PauseTool(ctx, grant); err != nil {

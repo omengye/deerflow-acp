@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
+	"golang.org/x/sync/errgroup"
 )
 
 func (e *Engine) prepareRoleAgents(ctx context.Context, req harness.RunRequest, parentChat model.ToolCallingChatModel, available []tool.BaseTool, extensions RunExtensions, budget *runBudget, sink *eventSink, lifecycle *runIO, permissions harness.PermissionHandler, parentMedia *mediaProjection) ([]adk.Agent, error) {
@@ -502,6 +503,43 @@ func beginRoleWork(ctx context.Context) (func(), error) {
 func (r *timedRole) Name(context.Context) string        { return r.agentName }
 func (r *timedRole) Description(context.Context) string { return r.spec.Description }
 
+// A stop poll can be waiting for SQLite while renewal is due. Each has its
+// own clock, and both are joined before the lease is settled.
+func monitorRoleAttempt(work context.Context, attempt *agents.Attempt, stopWork context.CancelCauseFunc) func() error {
+	stop := make(chan struct{})
+	group, ctx := errgroup.WithContext(work)
+	watch := func(interval time.Duration, check func(context.Context) error) {
+		group.Go(func() error {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return nil
+				case <-ctx.Done():
+					return nil
+				case <-ticker.C:
+					if err := check(ctx); err != nil {
+						if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+							return nil
+						}
+						stopWork(err)
+						return err
+					}
+				}
+			}
+		})
+	}
+	watch(attempt.HeartbeatInterval(), attempt.Heartbeat)
+	watch(250*time.Millisecond, attempt.ProbeStop)
+	return func() error {
+		// Let an in-flight renewal commit before normal settlement. Cancelling
+		// its SQL transaction here could manufacture an ambiguous write error.
+		close(stop)
+		return group.Wait()
+	}
+}
+
 func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.ResumableAgent) *adk.AsyncIterator[*adk.AgentEvent]) *adk.AsyncIterator[*adk.AgentEvent] {
 	iterator, generator := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
 	tracked, finish, err := r.lifecycle.begin(ctx)
@@ -566,39 +604,7 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 		}
 		work, stopWork := context.WithCancelCause(bounded)
 		defer stopWork(nil)
-		stopLease, leaseDone := make(chan struct{}), make(chan error, 1)
-		go func() {
-			ticker := time.NewTicker(attempt.HeartbeatInterval())
-			defer ticker.Stop()
-			stopTicker := time.NewTicker(250 * time.Millisecond)
-			defer stopTicker.Stop()
-			for {
-				select {
-				case <-work.Done():
-					leaseDone <- nil
-					return
-				case <-stopLease:
-					leaseDone <- nil
-					return
-				case <-stopTicker.C:
-					if err := attempt.CheckStop(work); err != nil && work.Err() == nil {
-						stopWork(err)
-						leaseDone <- err
-						return
-					}
-				case <-ticker.C:
-					if err := attempt.Heartbeat(work); err != nil {
-						if work.Err() != nil {
-							leaseDone <- nil
-							return
-						}
-						stopWork(err)
-						leaseDone <- err
-						return
-					}
-				}
-			}
-		}()
+		stopMonitor := monitorRoleAttempt(work, attempt, stopWork)
 		private := newRunIO(work)
 		private.role = true
 		agent, terminal := r.prepare(work, private)
@@ -626,8 +632,7 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 		// let the parent consume a failure result until every child effect has
 		// joined and every late storage/receipt error has been observed.
 		private.closeAndWait()
-		close(stopLease)
-		leaseErr := <-leaseDone
+		leaseErr := stopMonitor()
 		cleanup, stopCleanup := context.WithTimeout(context.WithoutCancel(tracked), 5*time.Second)
 		settleErr := attempt.Finish(cleanup)
 		terminal = errors.Join(terminal, private.failure(), leaseErr, settleErr)
@@ -652,8 +657,13 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 			state = "cancelled"
 			resultText = nil
 		}
-		terminal = errors.Join(terminal, attempt.RecordState(cleanup, state, resultText))
+		recordErr := attempt.RecordState(cleanup, state, resultText)
+		terminal = errors.Join(terminal, recordErr)
 		stopCleanup()
+		if errors.Is(terminal, harness.ErrSubagentLeaseLost) && (interrupted || observation.permissionPending.Load() || settleErr != nil || recordErr != nil) {
+			// Outer delegations must also preserve an uncommitted child outcome.
+			terminal = errors.Join(terminal, errors.New("lost subagent lease with unfinished approval or attempt cleanup"))
+		}
 		if tracked.Err() == nil && stopped && recoverableRoleTimeout(withoutRoleStop(terminal)) {
 			terminal = &delegationFailure{cause: agents.ErrStopped}
 		}
@@ -663,8 +673,14 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 		if terminal == nil {
 			return
 		}
-		if tracked.Err() == nil && bounded.Err() == nil && recoverableRoleCause(terminal) {
-			terminal = &delegationFailure{cause: terminal}
+		if tracked.Err() == nil && bounded.Err() == nil {
+			if errors.Is(terminal, harness.ErrSubagentLeaseLost) {
+				if recoverableRoleLeaseLoss(terminal) {
+					terminal = &delegationFailure{cause: harness.ErrSubagentLeaseLost}
+				}
+			} else if recoverableRoleCause(terminal) {
+				terminal = &delegationFailure{cause: terminal}
+			}
 		}
 		if failedEvent == nil {
 			failedEvent = &adk.AgentEvent{AgentName: r.spec.Name}

@@ -632,6 +632,7 @@ session.agent_exited_during_turn: このターンが完了する前にエージ�
 session.steer_rejected: エージェントに追加の指示を送れませんでした（%{error}）。メッセージはフォローアップとしてキューに追加されました
 session.steer_rejected_plain: エージェントに追加の指示を送れませんでした。メッセージはフォローアップとしてキューに追加されました
 session.foreground_waiting: 前のタスクが待機しています
+session.foreground_active: 前のタスクをバックグラウンドで処理しています。
 session.foreground_status_unavailable: タスクの状態を取得できません
 session.foreground_resume_hint: 中断した手順から再開できます。承認が必要な操作はここに表示されます。
 session.foreground_resume: タスクを再開

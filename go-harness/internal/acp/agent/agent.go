@@ -125,6 +125,8 @@ func mapError(err error) (mapped error) {
 		return err
 	}
 	switch {
+	case errors.Is(err, harness.ErrExecutionCleanupPending):
+		return &protocol.Error{Code: executionCleanupCode, Message: "The runtime is still finalizing this execution. Read its current status before submitting more work.", Data: map[string]any{"kind": "execution_cleanup_pending", "getMethod": getExecutionMethod, "automaticReplay": false}}
 	case errors.As(err, &mcpSetup):
 		return rpcError(protocol.InvalidParams, mcpSetup.Error())
 	case errors.Is(err, harness.ErrNoProgress):
@@ -143,6 +145,8 @@ func mapError(err error) (mapped error) {
 		return receiptRecoveryError(false)
 	case errors.Is(err, harness.ErrReceiptConflict):
 		return receiptRecoveryError(true)
+	case errors.Is(err, harness.ErrSubagentLeaseLost):
+		return &protocol.Error{Code: subagentLeaseLostCode, Message: "A subagent lost its execution lease. Check the run status and existing tool results before continuing.", Data: map[string]any{"kind": "subagent_lease_lost", "getMethod": getExecutionMethod, "automaticReplay": false}}
 	case errors.Is(err, harness.ErrContextLimit):
 		return &protocol.Error{Code: -32024, Message: "模型输入超过上下文上限。请减少本次输入或图片，或在新会话中仅带入必要摘要后重试。若已有工具执行完成，请先检查其结果，避免重复操作。", Data: map[string]any{"kind": "context_limit", "automaticReplay": false}}
 	case errors.As(err, &compaction):
@@ -441,6 +445,9 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 			return nil, rpcError(protocol.InvalidParams, "invalid select configuration request")
 		}
 		options, err := a.service.SetConfigOption(ctx, a.owner, req.SessionID, req.ConfigID, req.Value)
+		if errors.Is(err, harness.ErrBusy) {
+			return nil, &protocol.Error{Code: protocol.ServerBusy, Message: "Session configuration is busy. Check the execution status before retrying.", Data: map[string]any{"kind": "session_config_busy", "getMethod": getExecutionMethod}}
+		}
 		if err != nil {
 			return nil, err
 		}

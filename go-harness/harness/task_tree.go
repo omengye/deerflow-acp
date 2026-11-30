@@ -7,6 +7,7 @@ import (
 )
 
 var ErrTaskTreeStopped = errors.New("delegated task was cancelled by its owner")
+var ErrSubagentLeaseLost = errors.New("subagent time lease no longer belongs to this attempt")
 
 type TaskTreeCancelRequest struct {
 	RootID          string `json:"rootId"`

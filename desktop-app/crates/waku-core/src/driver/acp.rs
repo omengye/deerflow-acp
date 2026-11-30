@@ -617,7 +617,8 @@ async fn run_sdk_connection(
             }
 
             stream_state.lock().deerflow_config_options = config_options.clone();
-            let mut model_options_ready = apply_model(
+            let (mut model, mut reasoning_effort, mut thinking_mode) = (model, reasoning_effort, thinking_mode);
+            let mut model_sync = apply_model(
                 &connection,
                 &session_id,
                 config_options.as_deref(),
@@ -653,11 +654,17 @@ async fn run_sdk_connection(
                             let _ = events.send(DriverEvent::TurnFinished { success: false, summary: None });
                             continue;
                         }
-                        if !model_options_ready {
+                        // A configuration write blocked by the preceding turn can succeed
+                        // once that turn is closed. Only a new send retries this setup.
+                        if model_sync.as_ref().is_err_and(|error| execution_blocks_model_sync(error)) {
+                            model_sync = apply_model(
+                                &connection, &session_id, config_options.as_deref(), model.as_deref(),
+                                reasoning_effort.as_deref(), thinking_mode.as_deref(), &events, &stream_state,
+                            ).await;
+                        }
+                        if let Err(error) = &model_sync {
                             let _ = events.send(DriverEvent::TurnStarted);
-                            let _ = events.send(DriverEvent::Error(
-                                "DeerFlow could not apply the selected model or thinking setting. Select valid options and retry before sending this message.".into(),
-                            ));
+                            let _ = events.send(DriverEvent::Error(model_sync_message(error)));
                             let _ = events.send(DriverEvent::TurnFinished {
                                 success: false,
                                 summary: None,
@@ -754,13 +761,16 @@ async fn run_sdk_connection(
                             }
                             continue;
                         }
-                        model_options_ready = apply_model(
+                        model = options.model;
+                        reasoning_effort = options.reasoning_effort;
+                        thinking_mode = options.thinking_mode;
+                        model_sync = apply_model(
                             &connection,
                             &session_id,
                             config_options.as_deref(),
-                            options.model.as_deref(),
-                            options.reasoning_effort.as_deref(),
-                            options.thinking_mode.as_deref(),
+                            model.as_deref(),
+                            reasoning_effort.as_deref(),
+                            thinking_mode.as_deref(),
                             &events,
                             &stream_state,
                         ).await;
@@ -1207,7 +1217,7 @@ async fn apply_model(
     thinking_mode: Option<&str>,
     events: &DriverEventSender,
     stream_state: &Arc<Mutex<AcpStreamState>>,
-) -> bool {
+) -> agent_client_protocol::Result<()> {
     let options = {
         let mut state = stream_state.lock();
         state.deerflow_applying_model = true;
@@ -1224,23 +1234,42 @@ async fn apply_model(
     .await;
     let mut state = stream_state.lock();
     state.deerflow_applying_model = false;
-    let ready = match result {
+    let synced = match result {
         Ok(options) => {
             state.deerflow_config_options = Some(options);
-            true
+            Ok(())
         }
         Err(error) => {
-            let _ = events.send(DriverEvent::Error(tr!(
-                "errors.select_model",
-                error = error
-            )));
-            false
+            if execution_blocks_model_sync(&error) {
+                if let Some(tasks) = &state.deerflow_tasks {
+                    tasks.invalidate(events);
+                }
+            } else {
+                let _ = events.send(DriverEvent::Error(model_sync_message(&error)));
+            }
+            Err(error)
         }
     };
     if let Some(options) = &state.deerflow_config_options {
         report_deerflow_models(options, events);
     }
-    ready
+    synced
+}
+
+fn execution_blocks_model_sync(error: &agent_client_protocol::Error) -> bool {
+    let kind = error.data.as_ref().and_then(|data| data["kind"].as_str());
+    matches!(
+        kind,
+        Some("session_config_busy" | "execution_waiting_input" | "execution_conflict" | "execution_cleanup_pending")
+    ) || kind.is_none() && matches!(i32::from(error.code), -32012 | -32013 | -32035)
+}
+
+fn model_sync_message(error: &agent_client_protocol::Error) -> String {
+    if execution_blocks_model_sync(error) {
+        tr!("session.foreground_active")
+    } else {
+        tr!("errors.select_model", error = error)
+    }
 }
 
 async fn apply_deerflow_model(
@@ -1834,14 +1863,26 @@ fn deerflow_failure_message(error: &agent_client_protocol::Error) -> Option<&'st
     let kind = data.and_then(|data| data["kind"].as_str());
     let status = data.and_then(|data| data["execution"]["status"].as_str());
     match (i32::from(error.code), kind) {
+        (-32035, _) | (_, Some("execution_cleanup_pending")) => Some(
+            "后台正在确认上一轮任务的最终状态，完成后可在此对话继续。",
+        ),
+        (-32034, _) | (_, Some("subagent_lease_lost")) if status == Some("failed") => Some(
+            "子任务执行租约已失效，本轮已结束。可查看已完成的结果，再在此对话继续。",
+        ),
+        (-32034, _) | (_, Some("subagent_lease_lost")) => Some(
+            "一个子任务的执行租约已失效，请查看此对话的最新任务状态。",
+        ),
         (_, Some("pinned_search_config_invalid")) if status == Some("failed") => Some(
             "本轮保存的搜索配置未通过完整性校验，本轮已停止。已完成的工具结果已保留，可在此对话发送新消息继续。",
         ),
         (_, Some("pinned_search_config_invalid")) => Some(
             "本轮保存的搜索配置未通过完整性校验。已完成的工具结果已保留。",
         ),
-        (-32012, _) | (_, Some("execution_waiting_input")) => Some(
+        (-32012, _) | (_, Some("execution_waiting_input")) if status == Some("waiting_input") => Some(
             "上一轮执行仍在等待处理。可在此对话继续或结束上一轮。",
+        ),
+        (-32012, _) | (_, Some("execution_waiting_input")) => Some(
+            "上一轮执行尚未结束，请查看此对话中的最新任务状态。",
         ),
         (-32014, _) | (_, Some("execution_unresumable")) if status == Some("failed") => Some(
             "上一次执行无法从保存的进度恢复，本轮已停止。已完成的工具结果已保留，可在此对话发送新消息继续。",
@@ -3983,6 +4024,20 @@ mod tests {
     }
 
     #[test]
+    fn deerflow_model_sync_distinguishes_a_blocking_execution_from_invalid_settings() {
+        let busy = agent_client_protocol::Error::new(-32000, "busy")
+            .data(json!({"kind": "session_config_busy"}));
+        assert!(execution_blocks_model_sync(&busy));
+        assert!(execution_blocks_model_sync(&agent_client_protocol::Error::new(-32035, "pending")));
+        assert!(!execution_blocks_model_sync(&agent_client_protocol::Error::new(-32000, "other busy service")));
+        assert!(!execution_blocks_model_sync(&agent_client_protocol::Error::new(-32602, "invalid setting")));
+        let lost = agent_client_protocol::Error::new(-32034, "private error");
+        assert!(!deerflow_failure_message(&lost).unwrap().contains("本轮已结束"));
+        assert!(deerflow_failure_message(&lost.data(json!({"execution":{"status":"failed"}})))
+            .unwrap().contains("本轮已结束"));
+    }
+
+    #[test]
     fn waiting_execution_errors_explain_recovery_without_raw_metadata() {
         for error in [
             agent_client_protocol::Error::new(-32012, "The session has a waiting execution"),
@@ -4003,7 +4058,7 @@ mod tests {
             ));
             assert!(matches!(
                 event_rx.try_recv().unwrap(),
-                DriverEvent::Error(message) if message == "上一轮执行仍在等待处理。可在此对话继续或结束上一轮。"
+                DriverEvent::Error(message) if message == "上一轮执行尚未结束，请查看此对话中的最新任务状态。"
             ));
             assert!(matches!(
                 event_rx.try_recv().unwrap(),

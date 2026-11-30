@@ -17,7 +17,12 @@ func (e *roleProviderError) Unwrap() error { return e.cause }
 
 type delegationFailure struct{ cause error }
 
+const roleLeaseLostMessage = "Subagent lost its execution lease. Its result is incomplete. Use completed tool receipts and avoid repeating completed operations."
+
 func (e *delegationFailure) Error() string {
+	if errors.Is(e.cause, harness.ErrSubagentLeaseLost) {
+		return roleLeaseLostMessage
+	}
 	var stalled *noProgressError
 	if errors.As(e.cause, &stalled) {
 		return "subagent stopped for repeated identical observations; result is incomplete; inspect its evidence and change strategy rather than blindly delegating the same work again"
@@ -74,13 +79,25 @@ func recoverableRoleTimeout(err error) bool {
 	return remaining == nil
 }
 
+// A child may report a fenced admission together with the cancellations it
+// caused. Keep unrelated failures, especially cleanup errors and evidence of
+// an already dispatched effect, at the parent execution boundary.
+func recoverableRoleLeaseLoss(err error) bool {
+	var effect *roleEffectFailure
+	if !errors.Is(err, harness.ErrSubagentLeaseLost) || errors.As(err, &effect) || errors.Is(err, harness.ErrCommandUncertain) || isPermissionInterrupt(err) {
+		return false
+	}
+	remaining, removed := removeErrorLeaves(err, func(leaf error) bool { return leaf == harness.ErrSubagentLeaseLost })
+	return removed && recoverableRoleTimeout(remaining)
+}
+
 func (m *trackedModel) modelError(err error) error {
 	err = classifyModelTransportError(err)
 	err = classifyModelRateLimitError(err)
 	err = classifyModelContextError(err)
 	err = classifyModelResponseError(err)
 	err = classifyModelToolsCompatibilityError(err)
-	if err == nil || !m.role {
+	if err == nil || !m.role || errors.Is(err, harness.ErrSubagentLeaseLost) {
 		return err
 	}
 	var quota *budgetError

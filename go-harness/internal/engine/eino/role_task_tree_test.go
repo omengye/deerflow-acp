@@ -19,6 +19,74 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
 
+func TestRoleDispatchRefusesExpiredAttemptAfterReservation(t *testing.T) {
+	native, err := sqlite.Open(filepath.Join(t.TempDir(), "dispatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	ctx := t.Context()
+	controller, err := agents.NewController(native.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := durablebudget.New(native.DB(), durablebudget.Config{
+		CheckEffectTx: func(ctx context.Context, tx *sql.Tx, s durablebudget.Scope) error {
+			return CheckTaskTreeEffectTx(ctx, tx, s.RootBudgetID)
+		}, UsageOwnerTx: BudgetUsageOwnerTx,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := durablebudget.Scope{RootBudgetID: "root", MemberID: "run", SessionID: "session", AttemptID: "parent-attempt", Fence: 1}
+	if err := ledger.CreateRoot(ctx, durablebudget.RootSpec{RootBudgetID: "root", SessionID: "session", RootRunID: "run"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.BeginAttempt(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	child := agents.Invocation{RootID: "root", ID: "role", Depth: 1}
+	if err := controller.Register(ctx, child, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := controller.BeginAttempt(ctx, child.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childCtx := context.WithValue(ctx, roleWorkKey{}, roleWork{rootID: child.RootID, id: child.ID, controller: controller, attempt: attempt, invocation: child})
+	before, err := ledger.ReserveTool(childCtx, scope, durablebudget.ToolRequest{OperationID: "sent", Digest: "sent-digest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first, err := ledger.MarkDispatched(childCtx, before); err != nil || !first {
+		t.Fatalf("live dispatch=%v err=%v", first, err)
+	}
+	after, err := ledger.ReserveTool(childCtx, scope, durablebudget.ToolRequest{OperationID: "pending", Digest: "pending-digest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Move only the persisted child deadline; the parent budget is still live.
+	if _, err := native.DB().ExecContext(ctx, `UPDATE harness_agent_attempts SET reserved_ns=0 WHERE id=?`, attempt.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if first, err := ledger.MarkDispatched(childCtx, after); first || err != agents.ErrAttemptConflict {
+		t.Fatalf("expired child dispatch=%v err=%v", first, err)
+	}
+	if _, err := controller.BeginAttempt(ctx, child.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if first, err := ledger.MarkDispatched(childCtx, after); first || err != agents.ErrAttemptConflict {
+		t.Fatalf("superseded child dispatch=%v err=%v", first, err)
+	}
+	if _, err := ledger.Settle(childCtx, before, durablebudget.Settlement{Complete: true}); err != nil {
+		t.Fatalf("late settlement for dispatched work: %v", err)
+	}
+	var state string
+	if err := native.DB().QueryRowContext(ctx, "SELECT state FROM budget_reservations WHERE id=?", after.OperationID).Scan(&state); err != nil || state != "reserved" {
+		t.Fatalf("rejected dispatch state=%s err=%v", state, err)
+	}
+}
+
 func TestRoleTaskTreeStopNeverHidesUnconfirmedEffect(t *testing.T) {
 	for _, failure := range []error{harness.ErrCommandUncertain, &roleEffectFailure{cause: errors.New("unconfirmed receipt")}, errors.New("storage failure")} {
 		joined := fmt.Errorf("role stopped: %w", errors.Join(agents.ErrStopped, context.Canceled, failure))

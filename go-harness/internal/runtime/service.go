@@ -135,6 +135,9 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 	if err = s.bindResources(ctx, owner, x, servers); err != nil {
 		return x, err
 	}
+	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
+		return x, err
+	}
 	invalidEffort := !harness.ReasoningEffortAllowed(s.Settings.ModelReasoningEfforts[x.Model], x.ReasoningEffort)
 	invalidThinking := s.Settings.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort) != nil
 	if invalidEffort && s.Settings.ModelThinking[x.Model].Parameter == "reasoning_effort" && x.ThinkingMode == "on" {
@@ -258,6 +261,9 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 		return harness.RunResult{}, err
 	}
 	input = maskPromptInput(input)
+	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
+		return harness.RunResult{}, err
+	}
 	if handled, err := s.goalCommand(ctx, id, input, emit); handled {
 		return harness.RunResult{StopReason: "end_turn"}, err
 	}

@@ -163,6 +163,11 @@ pub(super) fn finish_prompt(
 ) -> bool {
     if let Some(state) = &mut stream.deerflow_tasks {
         state.parked = None;
+        if let Err(error) = &result
+            && (super::execution_blocks_model_sync(error) || i32::from(error.code) == -32034)
+        {
+            state.invalidate(events);
+        }
         if let Ok(response) = &result
             && response.stop_reason == StopReason::EndTurn
             && let Some(execution) = response
@@ -814,6 +819,8 @@ impl TaskConnection {
                                 || error.message == "Requested session or tool receipt was not found");
                         let code = if no_execution {
                             "no_execution".to_owned()
+                        } else if discovery && i32::from(error.code) == -32035 {
+                            "execution_cleanup_pending".to_owned()
                         } else {
                             error.code.to_string()
                         };
@@ -821,7 +828,8 @@ impl TaskConnection {
                             &callback_events,
                             callback_command,
                             &code,
-                            "任务操作未完成，请刷新状态后重试。",
+                            super::deerflow_failure_message(&error)
+                                .unwrap_or("任务操作未完成，请刷新状态后重试。"),
                         );
                     }
                 }

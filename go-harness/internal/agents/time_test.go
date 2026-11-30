@@ -5,11 +5,145 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
+
+func TestRoleLeaseSamplesClockAfterWaitingForSQLite(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "lease-queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	db := store.DB()
+	c, err := NewController(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var clock atomic.Int64
+	clock.Store(time.Unix(100, 0).UnixNano())
+	c.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	if err := c.Register(ctx, invocation("a"), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(run func() error, advance time.Duration) error {
+		t.Helper()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		before := db.Stats().WaitCount
+		result := make(chan error, 1)
+		go func() { result <- run() }()
+		deadline := time.Now().Add(3 * time.Second)
+		for db.Stats().WaitCount == before {
+			if time.Now().After(deadline) {
+				t.Fatal("lease did not queue at the SQLite connection")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		clock.Add(int64(advance))
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return <-result
+	}
+	var a *Attempt
+	if err := queue(func() error {
+		var beginErr error
+		a, beginErr = c.BeginAttempt(ctx, "a", 0)
+		return beginErr
+	}, 2*timeLease); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Check(ctx); err != nil {
+		t.Fatalf("new lease charged time spent waiting for its connection: %v", err)
+	}
+	if err := queue(func() error { return a.Heartbeat(ctx) }, timeLease); !errors.Is(err, ErrAttemptConflict) {
+		t.Fatalf("queued heartbeat at the exact cutoff renewed expired work: %v", err)
+	}
+	if err := a.Check(ctx); !errors.Is(err, ErrAttemptConflict) {
+		t.Fatalf("late heartbeat changed lease: %v", err)
+	}
+}
+
+func TestConcurrentRoleAdmissionsPreserveHeartbeatAtThirteenCalls(t *testing.T) {
+	store, err := sqlite.Open(filepath.Join(t.TempDir(), "parallel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	db := store.DB()
+	c, err := NewController(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	var clock atomic.Int64
+	clock.Store(time.Unix(100, 0).UnixNano())
+	c.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	var attempts []*Attempt
+	for _, role := range []string{"a", "b"} {
+		if err := c.Register(ctx, invocation(role), 2, 2); err != nil {
+			t.Fatal(err)
+		}
+		a, err := c.BeginAttempt(ctx, role, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts = append(attempts, a)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	const calls = 13
+	n := calls + len(attempts)
+	done := make(chan error, n)
+	before := db.Stats().WaitCount
+	for i := range calls {
+		a := attempts[i%len(attempts)]
+		go func() {
+			tx, err := db.BeginTx(ctx, nil)
+			if err == nil {
+				err = a.CheckTx(ctx, tx)
+				tx.Rollback()
+			}
+			done <- err
+		}()
+	}
+	for _, a := range attempts {
+		go func() { done <- a.Heartbeat(ctx) }()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for db.Stats().WaitCount-before < int64(n) {
+		if time.Now().After(deadline) {
+			t.Fatal("parallel admissions and renewals did not reach the writer")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	clock.Add(int64(2 * time.Second))
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range n {
+		if err := <-done; err != nil {
+			t.Fatalf("lease failed under bounded writer contention: %v", err)
+		}
+	}
+	clock.Add(int64(4 * time.Second))
+	for _, a := range attempts {
+		if err := a.Check(ctx); err != nil {
+			t.Fatalf("queued heartbeat did not extend beyond the original cutoff: %v", err)
+		}
+	}
+}
 
 func TestControllerTimeSettlementExcludesSuspensionAndUnionsActivity(t *testing.T) {
 	for _, durable := range []bool{false, true} {

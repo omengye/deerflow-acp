@@ -190,8 +190,10 @@ type ExecutionRecovery struct {
 	AttemptWasRunning bool
 }
 
+const unresolvedExecutionBudgetReason = "interrupted execution ended with unresolved budget accounting"
+
 func (s *Store) blockRecoveredExecutionTx(ctx context.Context, tx *sql.Tx, scope budget.Scope) error {
-	const reason = "interrupted execution ended with unresolved budget accounting"
+	const reason = unresolvedExecutionBudgetReason
 	if err := settleOpenReceipts(ctx, tx, scope.MemberID, reason); err != nil {
 		return err
 	}
@@ -233,75 +235,89 @@ func (s *Store) RecoverExecutionsTx(ctx context.Context, tx *sql.Tx) ([]Executio
 	}
 	result := make([]ExecutionRecovery, 0, len(ids))
 	for _, id := range ids {
-		row, err := readExecution(ctx, tx, id.session, id.run)
+		recovery, err := s.recoverExecutionTx(ctx, tx, id.session, id.run)
 		if err != nil {
 			return nil, err
 		}
-		var owner, attemptStatus string
-		var legacyInvalidSearch bool
-		// Older hosts persisted this exact error only after decoding or verifying
-		// the pinned snapshot failed. A temporary read error used a different message.
-		const legacySearchError = "run extensions: pinned search configuration is invalid"
-		if err = tx.QueryRowContext(ctx, `SELECT a.owner_id,a.status,
- a.status='failed' AND a.base_checkpoint_sha<>'' AND r.status='waiting_input' AND r.error=?
- FROM harness_execution_attempts a JOIN harness_runs r ON r.id=a.run_id WHERE a.id=?`, legacySearchError, row.State.AttemptID).Scan(&owner, &attemptStatus, &legacyInvalidSearch); err != nil {
-			return nil, err
-		}
-		lease := ExecutionLease{OwnerID: owner, InputID: row.State.InputID, Scope: budget.Scope{RootBudgetID: row.RootBudgetID, MemberID: id.run, SessionID: id.session, AttemptID: row.State.AttemptID, Fence: row.State.Attempt}}
-		validation := validateExecutionManifest(ctx, tx, row)
-		if validation == nil && row.State.Status == harness.ExecutionWaitingInput && legacyInvalidSearch {
-			validation = harness.ErrPinnedSearchConfigInvalid
-		}
-		status, blocked := harness.ExecutionWaitingInput, ""
-		stopReason := ""
-		if validation != nil {
-			if !errors.Is(validation, harness.ErrExecutionUnresumable) && !errors.Is(validation, harness.ErrExecutionConflict) && !errors.Is(validation, harness.ErrReconciliationRequired) {
-				return nil, validation
-			}
-			status, blocked = harness.ExecutionFailed, validation.Error()
-			if err = rejectPendingSteeringTx(ctx, tx, id.run, "execution_unresumable"); err != nil {
-				return nil, err
-			}
-			receiptReason := "process stopped without a matching resumable checkpoint"
-			if errors.Is(validation, harness.ErrPinnedSearchConfigInvalid) {
-				receiptReason, stopReason = blocked, string(harness.ExecutionStopFailed)
-			}
-			if err = settleOpenReceipts(ctx, tx, id.run, receiptReason); err != nil {
-				return nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE harness_execution_intents SET state='cancelled',version=version+1,updated_at=? WHERE run_id=? AND state='pending'`, timestamp(), id.run); err != nil {
-				return nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+id.run); err != nil {
-				return nil, err
-			}
-		}
-		if err = revokeExecutionGrants(ctx, tx, lease.Scope.AttemptID); err != nil {
-			return nil, err
-		}
-		// Uncommitted callbacks from the interrupted process are not part of
-		// the restored checkpoint. Keep already published revisions intact.
-		if err = settleRoleContextsTx(ctx, tx, lease.Scope, false); err != nil {
-			return nil, err
-		}
-		if row.State.Status != status || attemptStatus == "running" {
-			now := timestamp()
-			if _, err = tx.ExecContext(ctx, `UPDATE harness_execution_attempts SET status='interrupted',finished_at=? WHERE id=? AND status='running'`, now, row.State.AttemptID); err != nil {
-				return nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE harness_executions SET status=?,version=version+1,blocked_reason=?,updated_at=? WHERE run_id=?`, status, blocked, now, id.run); err != nil {
-				return nil, err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE harness_runs SET status=?,stop_reason=?,error=?,updated_at=? WHERE id=?`, status, stopReason, blocked, now, id.run); err != nil {
-				return nil, err
-			}
-			if err = executionAudit(ctx, tx, lease, "execution_recovered", map[string]any{"status": status, "attemptWasRunning": attemptStatus == "running"}); err != nil {
-				return nil, err
-			}
-		}
-		result = append(result, ExecutionRecovery{Scope: lease.Scope, Status: status, AttemptWasRunning: attemptStatus == "running"})
+		result = append(result, recovery)
 	}
 	return result, nil
+}
+
+// The caller owns the database at startup or the exclusive idle session online.
+// Read and fence the exact persisted attempt in the same write transaction.
+func (s *Store) recoverExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, runID string) (ExecutionRecovery, error) {
+	row, err := readExecution(ctx, tx, sessionID, runID)
+	if err != nil {
+		return ExecutionRecovery{}, err
+	}
+	var owner, attemptStatus string
+	var legacyInvalidSearch bool
+	// Older hosts persisted this exact error only after decoding or verifying
+	// the pinned snapshot failed. A temporary read error used a different message.
+	const legacySearchError = "run extensions: pinned search configuration is invalid"
+	if err = tx.QueryRowContext(ctx, `SELECT a.owner_id,a.status,
+ a.status='failed' AND a.base_checkpoint_sha<>'' AND r.status='waiting_input' AND r.error=?
+ FROM harness_execution_attempts a JOIN harness_runs r ON r.id=a.run_id WHERE a.id=? AND a.run_id=? AND a.ordinal=?`, legacySearchError, row.State.AttemptID, runID, row.State.Attempt).Scan(&owner, &attemptStatus, &legacyInvalidSearch); err != nil {
+		return ExecutionRecovery{}, err
+	}
+	lease := ExecutionLease{OwnerID: owner, InputID: row.State.InputID, Scope: budget.Scope{RootBudgetID: row.RootBudgetID, MemberID: runID, SessionID: sessionID, AttemptID: row.State.AttemptID, Fence: row.State.Attempt}}
+	validation := validateExecutionManifest(ctx, tx, row)
+	if validation == nil && row.State.Status == harness.ExecutionWaitingInput && legacyInvalidSearch {
+		validation = harness.ErrPinnedSearchConfigInvalid
+	}
+	status, blocked := harness.ExecutionWaitingInput, ""
+	stopReason := ""
+	if validation != nil {
+		if !errors.Is(validation, harness.ErrExecutionUnresumable) && !errors.Is(validation, harness.ErrExecutionConflict) && !errors.Is(validation, harness.ErrReconciliationRequired) {
+			return ExecutionRecovery{}, validation
+		}
+		status, blocked = harness.ExecutionFailed, validation.Error()
+		stopReason = "interrupted"
+		if err = rejectPendingSteeringTx(ctx, tx, runID, "execution_unresumable"); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		receiptReason := "process stopped without a matching resumable checkpoint"
+		if errors.Is(validation, harness.ErrPinnedSearchConfigInvalid) {
+			receiptReason, stopReason = blocked, string(harness.ExecutionStopFailed)
+		}
+		if err = settleOpenReceipts(ctx, tx, runID, receiptReason); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_execution_intents SET state='cancelled',version=version+1,updated_at=? WHERE run_id=? AND state='pending'`, timestamp(), runID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+runID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+	}
+	if err = revokeExecutionGrants(ctx, tx, lease.Scope.AttemptID); err != nil {
+		return ExecutionRecovery{}, err
+	}
+	// Uncommitted callbacks from the interrupted process are not part of
+	// the restored checkpoint. Keep already published revisions intact.
+	if err = settleRoleContextsTx(ctx, tx, lease.Scope, false); err != nil {
+		return ExecutionRecovery{}, err
+	}
+	if row.State.Status != status || attemptStatus == "running" {
+		now := timestamp()
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_approvals SET decision='cancelled',updated_at=? WHERE session_id=? AND run_id=? AND decision='pending'`, now, sessionID, runID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_execution_attempts SET status='interrupted',finished_at=? WHERE id=? AND status='running'`, now, row.State.AttemptID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if err = executionCAS(ctx, tx, `UPDATE harness_executions SET status=?,version=version+1,blocked_reason=?,updated_at=? WHERE run_id=? AND version=? AND attempt_id=?`, status, blocked, now, runID, row.State.Version, row.State.AttemptID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_runs SET status=?,stop_reason=?,error=?,updated_at=? WHERE id=?`, status, stopReason, blocked, now, runID); err != nil {
+			return ExecutionRecovery{}, err
+		}
+		if err = executionAudit(ctx, tx, lease, "execution_recovered", map[string]any{"status": status, "attemptWasRunning": attemptStatus == "running"}); err != nil {
+			return ExecutionRecovery{}, err
+		}
+	}
+	return ExecutionRecovery{Scope: lease.Scope, Status: status, AttemptWasRunning: attemptStatus == "running"}, nil
 }
 
 // ExecutionRequestTx reconstructs the original accepted request for a trusted

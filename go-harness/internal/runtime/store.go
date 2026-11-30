@@ -451,13 +451,21 @@ func (s *Store) ReconcileInterrupted(ctx context.Context) error {
 				return err
 			}
 			if state == "active" && unresolved == 0 {
-				if err = s.BudgetLedger.EndAttemptTx(ctx, tx, recovery.Scope, budget.OutcomeWaitingInput); err != nil {
+				err = s.BudgetLedger.EndAttemptTx(ctx, tx, recovery.Scope, budget.OutcomeWaitingInput)
+				if err == nil {
+					continue
+				}
+				// A valid checkpoint can outlive the budget lease while the
+				// process is down. Quarantine that attempt and allow startup.
+				if !errors.Is(err, budget.ErrUnknown) {
 					return err
 				}
-			} else {
-				if err = s.blockRecoveredExecutionTx(ctx, tx, recovery.Scope); err != nil {
+				if err = s.BudgetLedger.EndAttemptTx(ctx, tx, recovery.Scope, budget.OutcomeInterrupted); err != nil {
 					return err
 				}
+			}
+			if err = s.blockRecoveredExecutionTx(ctx, tx, recovery.Scope); err != nil {
+				return err
 			}
 		}
 		if err = s.BudgetLedger.ReconcileInterruptedTx(ctx, tx); err != nil {

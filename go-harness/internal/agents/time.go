@@ -7,13 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
 var ErrTimeLimit = errors.New("subagent cumulative time limit reached")
 var ErrAttemptBusy = errors.New("subagent already has an active time lease")
-var ErrAttemptConflict = errors.New("subagent time lease no longer belongs to this attempt")
+var ErrAttemptConflict = harness.ErrSubagentLeaseLost
 
 const timeLease = 6 * time.Second
 
@@ -24,7 +28,9 @@ const timeLease = 6 * time.Second
 type Attempt struct {
 	controller     *Controller
 	id, invocation string
+	root           string
 	started        time.Time
+	leaseUntil     atomic.Int64
 	remaining      time.Duration
 	unlimited      bool
 	mu             sync.Mutex
@@ -71,12 +77,13 @@ func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit 
 	if invocation == "" || limit < 0 {
 		return nil, ErrInvocationConflict
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.now()
-	a := &Attempt{controller: c, id: rand.Text(), invocation: invocation, started: now, unlimited: limit == 0, activities: map[string]*activityClock{}}
+	a := &Attempt{controller: c, id: rand.Text(), invocation: invocation, unlimited: limit == 0, activities: map[string]*activityClock{}}
 	var elapsed time.Duration
 	if c.db == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		now := c.now()
+		a.started = now
 		found := false
 		for _, root := range c.roots {
 			if root.invocations[invocation] != "" {
@@ -107,6 +114,7 @@ func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit 
 		}
 		c.elapsed[invocation] += held
 		c.attempts[a.id] = &timeRecord{id: a.id, invocation: invocation, state: "active", started: now.UnixNano(), reserved: held, timings: map[string]time.Duration{}}
+		a.leaseUntil.Store(now.Add(held).UnixNano())
 		return a, nil
 	}
 	tx, err := c.db.BeginTx(ctx, nil)
@@ -114,15 +122,16 @@ func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit 
 		return nil, err
 	}
 	defer tx.Rollback()
-	var root string
-	if err = tx.QueryRowContext(ctx, `SELECT root_id FROM harness_agent_invocations WHERE id=?`, invocation).Scan(&root); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT root_id FROM harness_agent_invocations WHERE id=?`, invocation).Scan(&a.root); err != nil {
 		return nil, err
 	}
-	if err = CheckStopped(ctx, tx, root, invocation); err != nil {
+	if err = CheckStopped(ctx, tx, a.root, invocation); err != nil {
 		return nil, err
 	}
 	var oldStart, oldHeld int64
 	err = tx.QueryRowContext(ctx, `SELECT started_ns,reserved_ns FROM harness_agent_attempts WHERE invocation_id=? AND state='active'`, invocation).Scan(&oldStart, &oldHeld)
+	now := c.now()
+	a.started = now
 	if err == nil {
 		if now.UnixNano() < oldStart+oldHeld {
 			return nil, ErrAttemptBusy
@@ -156,6 +165,7 @@ func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit 
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	a.leaseUntil.Store(now.Add(held).UnixNano())
 	return a, nil
 }
 
@@ -220,8 +230,39 @@ func (a *Attempt) sample(now time.Time, finish bool) map[string]time.Duration {
 	return result
 }
 
-func (a *Attempt) Heartbeat(ctx context.Context) error { return a.update(ctx, false) }
-func (a *Attempt) Finish(ctx context.Context) error    { return a.update(ctx, true) }
+func (a *Attempt) Heartbeat(ctx context.Context) error {
+	// The last committed grant bounds how long a stalled writer may keep work alive.
+	// An ambiguous database error must still be reported as a persistence failure.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := time.Duration(a.leaseUntil.Load() - a.controller.now().UnixNano())
+	if remaining <= 0 {
+		return ErrAttemptConflict
+	}
+	renew, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	err := a.update(renew, false)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && a.controller.now().UnixNano() >= a.leaseUntil.Load() {
+		// A deadline during the transaction can also mean that persistence was
+		// interrupted. Preserve that evidence alongside the lost authority.
+		return errors.Join(ErrAttemptConflict, err)
+	}
+	return err
+}
+
+// SQL commits are serialized; goroutines can observe their successful returns
+// in a different order. Keep the most recent deadline from this same attempt.
+func (a *Attempt) acknowledgeRenewal(reserved time.Duration) {
+	until := a.started.Add(reserved).UnixNano()
+	for previous := a.leaseUntil.Load(); until > previous; previous = a.leaseUntil.Load() {
+		if a.leaseUntil.CompareAndSwap(previous, until) {
+			return
+		}
+	}
+}
+
+func (a *Attempt) Finish(ctx context.Context) error { return a.update(ctx, true) }
 
 // CheckTx fences delegation accepted inside the caller's storage transaction.
 // Do not acquire the controller mutex here: admission can hold it while waiting
@@ -231,11 +272,7 @@ func (a *Attempt) CheckTx(ctx context.Context, tx *sql.Tx) (err error) {
 		return ErrAttemptConflict
 	}
 	defer func() { err = wrapTimePersistence("check role attempt", err) }()
-	var root string
-	if err = tx.QueryRowContext(ctx, `SELECT root_id FROM harness_agent_invocations WHERE id=?`, a.invocation).Scan(&root); err != nil {
-		return err
-	}
-	if err = CheckStopped(ctx, tx, root, a.invocation); err != nil {
+	if err = CheckStopped(ctx, tx, a.root, a.invocation); err != nil {
 		return err
 	}
 	var record timeRecord
@@ -261,10 +298,10 @@ func (a *Attempt) Check(ctx context.Context) (err error) {
 		return err
 	}
 	c := a.controller
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	var record timeRecord
 	if c.db == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		current := c.attempts[a.id]
 		if current == nil {
 			return ErrAttemptConflict
@@ -285,11 +322,9 @@ func (a *Attempt) update(ctx context.Context, finish bool) (err error) {
 		return err
 	}
 	c := a.controller
-	now := c.now()
-	actual := max(0, now.Sub(a.started))
-	timings := a.sample(now, finish)
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	// Preserve actual joined work time for settlement. Renewal uses the clock
+	// *after* acquiring the writer so queued heartbeats cannot revive old work.
+	finishedAt := c.now()
 	apply := func(record *timeRecord) error {
 		if record.state == "ended" && finish {
 			return nil
@@ -297,11 +332,16 @@ func (a *Attempt) update(ctx context.Context, finish bool) (err error) {
 		if record.state != "active" || record.invocation != a.invocation {
 			return ErrAttemptConflict
 		}
-		if !finish && actual > record.reserved {
+		now := finishedAt
+		if !finish {
+			now = c.now()
+		}
+		actual := max(0, now.Sub(a.started))
+		if !finish && now.UnixNano() >= a.started.UnixNano()+int64(record.reserved) {
 			return ErrAttemptConflict
 		}
 		record.observed = actual
-		record.timings = timings
+		record.timings = a.sample(now, finish)
 		if finish {
 			record.reserved = actual
 			record.state = "ended"
@@ -315,6 +355,8 @@ func (a *Attempt) update(ctx context.Context, finish bool) (err error) {
 		return nil
 	}
 	if c.db == nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		record := c.attempts[a.id]
 		if record == nil {
 			return ErrAttemptConflict
@@ -324,10 +366,28 @@ func (a *Attempt) update(ctx context.Context, finish bool) (err error) {
 			return err
 		}
 		c.elapsed[a.invocation] += record.reserved - before
+		if !finish {
+			a.acknowledgeRenewal(record.reserved)
+		}
 		return nil
 	}
+	queued := time.Now()
+	var waited time.Duration
+	if !finish {
+		previousDeadline := a.leaseUntil.Load()
+		defer func() {
+			if err != nil && !errors.Is(err, context.Canceled) || waited >= a.HeartbeatInterval() {
+				slog.Warn("subagent lease renewal delayed or failed", "invocation", a.invocation, "attempt", a.id, "writer_wait", waited, "elapsed", time.Since(queued), "previous_deadline_ns", previousDeadline, "error", err)
+			}
+		}()
+	}
 	tx, err := c.db.BeginTx(ctx, nil)
+	waited = time.Since(queued)
 	if err != nil {
+		if !finish && errors.Is(err, context.DeadlineExceeded) && c.now().UnixNano() >= a.leaseUntil.Load() {
+			// No transaction began, so no lease update could have committed.
+			return ErrAttemptConflict
+		}
 		return err
 	}
 	defer tx.Rollback()
@@ -352,7 +412,13 @@ func (a *Attempt) update(ctx context.Context, finish bool) (err error) {
 	if _, err = tx.ExecContext(ctx, `UPDATE harness_agent_invocations SET elapsed_ns=elapsed_ns+? WHERE id=?`, int64(record.reserved-before), a.invocation); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if !finish {
+		a.acknowledgeRenewal(record.reserved)
+	}
+	return nil
 }
 
 type timePersistenceError struct {

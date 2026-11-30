@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"time"
 	"unicode/utf8"
@@ -92,11 +93,31 @@ func (a *Attempt) CheckStop(ctx context.Context) (err error) {
 	if a == nil || a.controller.db == nil {
 		return nil
 	}
-	var root string
-	if err := a.controller.db.QueryRowContext(ctx, `SELECT root_id FROM harness_agent_invocations WHERE id=?`, a.invocation).Scan(&root); err != nil {
+	return CheckStopped(ctx, a.controller.db, a.root, a.invocation)
+}
+
+// ProbeStop is a best-effort read between admissions. Waiting for the local
+// connection cannot establish a stop. Dispatch still checks inside its write tx.
+func (a *Attempt) ProbeStop(ctx context.Context) (err error) {
+	if a.controller.db == nil {
+		return nil
+	}
+	defer func() { err = wrapTimePersistence("probe role stop", err) }()
+	probe, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	conn, err := a.controller.db.Conn(probe)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil
+		}
 		return err
 	}
-	return CheckStopped(ctx, a.controller.db, root, a.invocation)
+	defer conn.Close()
+	err = CheckStopped(probe, conn, a.root, a.invocation)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return nil
+	}
+	return err
 }
 
 // RecordState never transfers attempt authority. A stale attempt cannot

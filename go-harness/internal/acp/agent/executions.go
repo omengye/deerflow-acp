@@ -20,6 +20,8 @@ const (
 	executionWaitingCode     = -32012
 	executionConflictCode    = -32013
 	executionUnresumableCode = -32014
+	subagentLeaseLostCode    = -32034
+	executionCleanupCode     = -32035
 )
 
 func executionCapabilities() map[string]any {
@@ -27,7 +29,7 @@ func executionCapabilities() map[string]any {
 }
 
 func executionRecoveryError(code int) error {
-	kind, message := "execution_waiting_input", "The session has a waiting execution. Read its state, then resume or cancel it before sending another prompt."
+	kind, message := "execution_waiting_input", "The previous execution still owns this session. Read its current state to see the available actions."
 	if code == executionConflictCode {
 		kind, message = "execution_conflict", "Execution state changed. Read the current state and use its version for the next request."
 	} else if code == executionUnresumableCode {

@@ -1243,6 +1243,8 @@ session.steer_rejected_plain:
   en: The agent couldn't be steered; the message was queued as a follow-up
 session.foreground_waiting:
   en: The previous task is waiting
+session.foreground_active:
+  en: The runtime is still processing the previous task.
 session.foreground_status_unavailable:
   en: Could not load task status
 session.foreground_resume_hint:

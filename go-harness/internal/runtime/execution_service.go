@@ -299,14 +299,24 @@ func (s *Service) executeAttempt(ctx context.Context, req harness.RunRequest, le
 }
 
 func (s *Service) finishExecutionAttempt(ctx context.Context, lease ExecutionLease, result harness.RunResult, runErr error, cp *interaction.StagedExecutionCheckpoint, deliveries ...interaction.TaskResultDelivery) (harness.RunResult, error) {
-	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
 	explicitCancel := ctx.Err() != nil && !disconnectedExecution(ctx)
 	roleFailure := !explicitCancel && !disconnectedExecution(ctx) && interaction.IsRoleContinuationFailure(runErr)
 	var state harness.ExecutionState
 	var budgetRecoveryErr error
-	err := withExecutionTransaction(persist, s.Store, func(tx *sql.Tx) error {
-		var err error
+	initialResult, initialErr := result, runErr
+	err := s.Store.retryExecutionFinalization(ctx, func(persist context.Context, tx *sql.Tx) error {
+		result, runErr, budgetRecoveryErr = initialResult, initialErr, nil
+		saved, reason, done, err := completedAttemptOutcome(persist, tx, lease)
+		if err != nil {
+			return err
+		}
+		if done {
+			state, result.StopReason = saved, reason
+			if state.BlockedReason == unresolvedExecutionBudgetReason {
+				budgetRecoveryErr = budget.ErrUnknown
+			}
+			return nil
+		}
 		outcome := budget.OutcomeCompleted
 		if runErr == nil && result.StopReason == "waiting_input" && cp != nil && !cp.Remove && !explicitCancel {
 			checkpoint := ExecutionCheckpoint{ID: cp.ID, Data: cp.Data, TaskWaits: append([]interaction.TaskWaitBinding(nil), cp.TaskWaits...)}
@@ -387,7 +397,7 @@ func (s *Service) finishExecutionAttempt(ctx context.Context, lease ExecutionLea
 			switch {
 			case roleFailure && state.Status == harness.ExecutionFailed && state.BlockedReason == "":
 				result.StopReason = "role_failed"
-			case state.Status == harness.ExecutionFailed && errors.Is(runErr, harness.ErrPinnedExecutionResourcesInvalid):
+			case state.Status == harness.ExecutionFailed:
 				result.StopReason = string(harness.ExecutionStopFailed)
 			case result.StopReason == "":
 				result.StopReason = "end_turn"
@@ -400,14 +410,24 @@ func (s *Service) finishExecutionAttempt(ctx context.Context, lease ExecutionLea
 		_, err = tx.ExecContext(persist, `UPDATE harness_sessions SET updated_at=? WHERE id=?`, timestamp(), lease.Scope.SessionID)
 		return err
 	})
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	saved, readErr := s.Store.Execution(persist, lease.Scope.SessionID, lease.Scope.MemberID)
 	if err != nil {
+		if readErr == nil && saved.AttemptID == lease.Scope.AttemptID && saved.Attempt == lease.Scope.Fence {
+			result.Execution = &saved
+		}
+		if readErr != nil || result.Execution != nil && executionInFlight(saved.Status) {
+			err = errors.Join(harness.ErrExecutionCleanupPending, err)
+		}
 		return result, errors.Join(runErr, &runPersistenceError{err: err})
 	}
 	runErr = errors.Join(runErr, budgetRecoveryErr)
-	state, err = s.Store.Execution(persist, lease.Scope.SessionID, lease.Scope.MemberID)
-	if err != nil {
-		return result, errors.Join(runErr, &runPersistenceError{err: err})
+	if readErr != nil {
+		result.Execution = &state
+		return result, errors.Join(runErr, &runPersistenceError{err: readErr})
 	}
+	state = saved
 	result.Execution = &state
 	if roleFailure && state.Status == harness.ExecutionFailed && state.BlockedReason == "" && budgetRecoveryErr == nil {
 		return result, nil
@@ -584,6 +604,20 @@ func (s *Service) Execution(ctx context.Context, owner, sessionID, runID string)
 		return harness.ExecutionState{}, err
 	}
 	state, err := s.Store.Execution(ctx, sessionID, runID)
+	if err == nil && executionInFlight(state.Status) {
+		exclusive, release, reserveErr := s.Coordinator.BeginMaintenance(ctx, sessionID, owner)
+		if errors.Is(reserveErr, harness.ErrBusy) {
+			return state, nil
+		}
+		if reserveErr != nil {
+			return state, reserveErr
+		}
+		defer release()
+		if err = s.recoverIdleExecution(exclusive, sessionID, state.RunID); err != nil {
+			return state, err
+		}
+		state, err = s.Store.Execution(exclusive, sessionID, state.RunID)
+	}
 	if err != nil || state.Status != harness.ExecutionWaitingInput || !state.Resumable {
 		return state, err
 	}

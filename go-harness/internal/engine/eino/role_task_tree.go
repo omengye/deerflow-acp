@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
@@ -13,8 +14,9 @@ import (
 
 type roleTreeObservationKey struct{}
 type roleTreeObservation struct {
-	mu     sync.Mutex
-	result *string
+	mu                sync.Mutex
+	result            *string
+	permissionPending atomic.Bool
 }
 
 func (r *timedRole) stoppedRoleResult(ctx context.Context, id string) error {
@@ -65,19 +67,17 @@ func (o *roleTreeObservation) final() *string {
 // CheckTaskTreeEffectTx runs in the ledger's existing admission transaction.
 // It fences both root calls and role calls without granting any new authority.
 func CheckTaskTreeEffectTx(ctx context.Context, tx *sql.Tx, rootID string) error {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_task_tree_stops')`).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
-		return nil
-	}
 	role := ""
 	if work, ok := ctx.Value(roleWorkKey{}).(roleWork); ok {
 		if work.rootID != rootID {
 			return agents.ErrInvocationConflict
 		}
+		if work.controller.Durable() {
+			// Reserve and dispatch are separate transactions. A role may expire
+			// or be superseded between them; dispatch checks its own transaction.
+			return work.attempt.CheckTx(ctx, tx)
+		}
 		role = work.id
 	}
-	return agents.CheckStopped(ctx, tx, rootID, role)
+	return agents.CheckStoppedIfConfigured(ctx, tx, rootID, role)
 }

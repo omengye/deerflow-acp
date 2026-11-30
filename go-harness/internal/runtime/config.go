@@ -108,6 +108,9 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 		return nil, err
 	}
 	defer release()
+	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
+		return nil, err
+	}
 	if err = s.Store.requireNoWaitingExecution(ctx, id); err != nil {
 		return nil, err
 	}
