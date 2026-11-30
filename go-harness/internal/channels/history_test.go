@@ -2,11 +2,122 @@ package channels
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/omengye/deerflow-acp/go-harness/channelproto"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 )
+
+func TestDeleteChannelSessionPurgesOnlyTheSelectedHistory(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	store, err := hr.NewStore(ctx, m.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := hr.NewService(store, nil, "model")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := m.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES('s','workspace','title','default','fixture','2026-01-01','2026-01-01')`)
+	add := func(instance, account, msg, session string) {
+		t.Helper()
+		exec(`INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms)
+VALUES(?,?,?,'chat','alice','token','private prompt','sent','private reply',?,'key','workspace',1)`, instance, account, msg, session)
+	}
+	add(i.id, "bot", "msg", "s")
+	add(i.id, "bot2", "msg", "s")
+	add("another", "bot", "msg", "s")
+	add(i.id, "bot", "old", "history-only")
+	exec(`INSERT INTO harness_channel_threads VALUES('test','bot','chat','alice','workspace','s');
+INSERT INTO harness_channel_admissions VALUES('test','bot','msg','global'),('test','bot2','msg','global')`)
+	for _, attempt := range []struct {
+		instance, account, session string
+		release                    bool
+	}{
+		{i.id, "bot", "s", false}, {i.id, "bot", "s", false},
+		{i.id, "bot2", "s", false}, {"another", "bot", "s", true}, {"another", "bot", "s", true},
+		{i.id, "bot", "history-only", true}, {i.id, "bot", "history-only", true},
+	} {
+		got, err := service.DeleteChannelSession(ctx, attempt.instance, attempt.account, attempt.session)
+		if err != nil || got != attempt.release {
+			t.Fatal(attempt, got, err)
+		}
+		var exists bool
+		if err := m.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM harness_sessions WHERE id=?)`, attempt.session).Scan(&exists); err != nil || exists == attempt.release {
+			t.Fatal("provider", exists, attempt, err)
+		}
+		page, err := m.SessionMessages(ctx, attempt.instance, attempt.account, attempt.session, 0)
+		if err != nil || len(page.Items) != 0 {
+			t.Fatal(page, err)
+		}
+	}
+	if err := m.accept(ctx, i, i.auth, i.cfg, channelproto.Batch{Messages: []channelproto.Message{message("msg", "alice")}}); err != nil {
+		t.Fatal(err)
+	}
+	var status, body, reply, token string
+	if err := m.db.QueryRow(`SELECT status,text,reply,context FROM harness_channel_messages WHERE instance='test' AND account='bot' AND id='msg'`).Scan(&status, &body, &reply, &token); err != nil || status != "sent" || body+reply+token != "" {
+		t.Fatal("replayed or exposed deleted message", status, err)
+	}
+	items, err := m.Sessions(ctx, i.id)
+	if err != nil || len(items) != 0 {
+		t.Fatal(items, err)
+	}
+}
+
+func TestDeleteChannelSessionRefusalsAndScheduledOwner(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	store, err := hr.NewStore(ctx, m.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := hr.NewService(store, nil, "model")
+	if _, err = m.db.Exec(`INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES('s','workspace','title','default','fixture','2026-01-01','2026-01-01');
+INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms) VALUES('test','bot','msg','alice','alice','token','prompt','waiting_task','s','key','workspace',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DeleteChannelSession(ctx, "elsewhere", "bot", "s"); !errors.Is(err, harness.ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err = s.DeleteChannelSession(ctx, i.id, "bot", ""); !errors.Is(err, harness.ErrInvalidInput) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		state string
+		want  error
+	}{{"waiting_task", harness.ErrBusy}, {"sending", harness.ErrBusy}, {"unknown", harness.ErrReceiptConflict}} {
+		if _, err = m.db.Exec(`UPDATE harness_channel_messages SET status=?`, tc.state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.DeleteChannelSession(ctx, i.id, "bot", "s"); !errors.Is(err, tc.want) {
+			t.Fatal(tc.state, err)
+		}
+	}
+	if _, err = m.db.Exec(`UPDATE harness_channel_messages SET status='sent';
+CREATE TRIGGER refuse_delete BEFORE DELETE ON harness_sessions BEGIN SELECT RAISE(ABORT,'cannot delete'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DeleteChannelSession(ctx, i.id, "bot", "s"); err == nil {
+		t.Fatal("purge must fail")
+	}
+	page, err := m.SessionMessages(ctx, i.id, "bot", "s", 0)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Preview != "prompt" {
+		t.Fatal("lost history on failed deletion", page, err)
+	}
+	if _, err = m.db.Exec(`DROP TRIGGER refuse_delete; CREATE TABLE harness_schedule_occurrences(session_id TEXT); INSERT INTO harness_schedule_occurrences VALUES('s')`); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := s.DeleteChannelSession(ctx, i.id, "bot", "s"); err != nil || released {
+		t.Fatal("deleted scheduled run", released, err)
+	}
+}
 
 func TestChannelSessionStatusUsesLatestRunAndCheckpoint(t *testing.T) {
 	ctx := context.Background()

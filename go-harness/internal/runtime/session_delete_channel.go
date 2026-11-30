@@ -1,0 +1,81 @@
+package runtime
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+)
+
+type channelSessionHistory struct {
+	instance, account string
+	releaseLocal      bool
+}
+
+// DeleteChannelSession removes one account's history. The caller can also
+// release its local transcript when the provider session has no other owners.
+func (s *Service) DeleteChannelSession(ctx context.Context, instance, account, id string) (bool, error) {
+	if instance == "" || account == "" || id == "" {
+		return false, harness.ErrInvalidInput
+	}
+	history := channelSessionHistory{instance: instance, account: account}
+	_, err := s.deleteDetachedSession(ctx, id, &history)
+	return err == nil && history.releaseLocal, err
+}
+
+func (h *channelSessionHistory) remove(ctx context.Context, tx *sql.Tx, id string) error {
+	scope := []any{h.instance, h.account, id}
+	const messages = ` FROM harness_channel_messages WHERE instance=? AND account=? AND session_id=?`
+	var count, uncertain, active int
+	err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE status='unknown'),
+count(*) FILTER (WHERE status IN ('queued','running','ready','sending','waiting_task'))`+messages, scope...).Scan(&count, &uncertain, &active)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return harness.ErrNotFound
+	}
+	if uncertain > 0 {
+		return harness.ErrReceiptConflict
+	}
+	if active > 0 {
+		return harness.ErrBusy
+	}
+	// The worker claims a message before it loads the current thread and binds
+	// the session ID. Keep that handoff fenced as well as already-bound work.
+	var claiming bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_channel_threads t JOIN harness_channel_messages m
+USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.account=? AND t.session_id=? AND m.session_id='' AND m.status='running')`, scope...).Scan(&claiming); err != nil {
+		return err
+	}
+	if claiming {
+		return harness.ErrBusy
+	}
+	for _, table := range []string{"harness_channel_images", "harness_channel_receipts", "harness_channel_admissions", "harness_channel_runs"} {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE (instance,account,id) IN (SELECT instance,account,id`+messages+`)`, scope...); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_channel_confirmations WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=? AND session_id=?`, scope...); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_channel_threads WHERE instance=? AND account=? AND session_id=?`, scope...); err != nil {
+		return err
+	}
+	// Keep message IDs and final delivery outcomes for transport deduplication
+	// and schedule receipts. Erase the conversation data itself.
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',context='',client_id='',conversation='',sender='',workspace='',created_ms=0
+WHERE instance=? AND account=? AND session_id=?`, scope...); err != nil {
+		return err
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM harness_channel_messages WHERE session_id=? AND history_deleted=0
+UNION ALL SELECT 1 FROM harness_channel_threads WHERE session_id=?)`, id, id).Scan(&h.releaseLocal); err != nil || !h.releaseLocal {
+		return err
+	}
+	// A channel can deliver the result of a separately owned scheduled run.
+	var hasSchedules bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_schedule_occurrences')`).Scan(&hasSchedules); err != nil || !hasSchedules {
+		return err
+	}
+	return tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE session_id=?)`, id).Scan(&h.releaseLocal)
+}

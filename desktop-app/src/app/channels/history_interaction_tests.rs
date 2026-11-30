@@ -23,6 +23,26 @@ fn channel_tasks_open_for_existing_provider_sessions_and_retained_local_history(
 }
 
 #[gpui::test]
+fn deleting_the_last_row_on_a_page_only_removes_the_selected_accounts_session(
+    cx: &mut TestAppContext,
+) {
+    cx.add_empty_window().update(|window, cx| {
+        let mut settings = ChannelSettings::new(window, cx);
+        settings.history = (0..8)
+            .map(|id| json!({"account": "first", "session_id": id.to_string()}))
+            .collect();
+        settings
+            .history
+            .push(json!({"account": "second", "session_id": "3", "status": "history_only"}));
+        settings.history_page = 1;
+        settings.remove_history_row(&json!("second"), &json!("3"));
+        assert_eq!(settings.history.len(), 8);
+        assert_eq!(settings.history[3]["session_id"], "3");
+        assert_eq!(settings.history_page, 0);
+    });
+}
+
+#[gpui::test]
 fn refreshing_channel_history_keeps_the_current_page_in_bounds(cx: &mut TestAppContext) {
     cx.add_empty_window().update(|window, cx| {
         let mut settings = ChannelSettings::new(window, cx);

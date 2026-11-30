@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 	qrcode "github.com/skip2/go-qrcode"
@@ -62,6 +63,8 @@ func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRe
 		keys = append(keys, "message_id", "account")
 	case "channel.history":
 		keys = append(keys, "session_id", "account", "before")
+	case "channel.session.delete":
+		keys = append(keys, "account", "session_id")
 	}
 	if err := decodeManagement(r, &in, keys...); err != nil {
 		return nil, err
@@ -95,6 +98,19 @@ func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRe
 		return c.channels.History(ctx, in.ID)
 	case "channel.sessions":
 		return c.channels.Sessions(ctx, in.ID)
+	case "channel.session.delete":
+		release, err := c.service.DeleteChannelSession(ctx, in.ID, in.Account, in.Session)
+		switch {
+		case errors.Is(err, harness.ErrBusy), errors.Is(err, harness.ErrAttachedElsewhere):
+			return nil, &localhost.ManagementError{Code: "busy", Message: "请先关闭已打开的任务，或等待任务与消息投递完成后再删除。"}
+		case errors.Is(err, harness.ErrReceiptConflict):
+			return nil, &localhost.ManagementError{Code: "unresolved_receipts", Message: "请先核对结果未知的投递或工具操作，再删除会话。"}
+		case errors.Is(err, harness.ErrNotFound), errors.Is(err, harness.ErrInvalidInput):
+			return nil, managementInvalid("无法删除指定的渠道会话，请刷新后重试。")
+		case err != nil:
+			return nil, err
+		}
+		return map[string]bool{"release_local": release}, nil
 	case "channel.review":
 		if _, scoped := r.Fields["account"]; scoped {
 			return map[string]bool{"reviewed_without_replay": true}, c.channels.ReviewMessage(ctx, in.ID, in.Account, in.Message)

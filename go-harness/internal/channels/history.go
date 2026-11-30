@@ -21,9 +21,9 @@ type sessionSummary struct {
 // codes) and automatically enqueued outbound messages cannot name a session.
 const channelSessionsSQL = `WITH groups AS (
  SELECT instance,account,session_id,count(*) AS messages,min(created_ms) AS first_ms,max(created_ms) AS last_ms
- FROM harness_channel_messages WHERE instance=? AND session_id<>'' GROUP BY instance,account,session_id
+ FROM harness_channel_messages WHERE instance=? AND session_id<>'' AND history_deleted=0 GROUP BY instance,account,session_id
 ), activity AS (
- SELECT g.*, COALESCE(s.cwd,(SELECT workspace FROM harness_channel_messages m WHERE m.instance=g.instance AND m.account=g.account AND m.session_id=g.session_id LIMIT 1)) AS workspace,
+ SELECT g.*, COALESCE(s.cwd,(SELECT workspace FROM harness_channel_messages m WHERE m.instance=g.instance AND m.account=g.account AND m.session_id=g.session_id AND m.history_deleted=0 LIMIT 1)) AS workspace,
  COALESCE(s.title,'') AS title,
  max(g.last_ms,COALESCE(CAST(round((julianday(r.updated_at)-2440587.5)*86400000) AS INTEGER),0)) AS updated_ms,
  CASE WHEN s.id IS NULL THEN 'history_only'
@@ -43,7 +43,7 @@ const channelSessionsSQL = `WITH groups AS (
 SELECT a.session_id,a.account,a.workspace,a.title,a.task_status,a.first_ms,a.updated_ms,a.messages,
  COALESCE((SELECT substr(prompt,1,1024) FROM (
    SELECT text AS prompt, trim(replace(replace(replace(text,char(9),' '),char(10),' '),char(13),' ')) AS normalized, created_ms,rowid AS position
-   FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account AND m.session_id=a.session_id)
+   FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account AND m.session_id=a.session_id AND m.history_deleted=0)
  WHERE normalized<>'' AND substr(normalized,1,instr(normalized||' ',' ')-1) NOT IN ('/new','/status','/help','/permission','/resume','/approve','/deny','/stop','/pair')
  ORDER BY created_ms,position LIMIT 1),'')
 FROM activity a ORDER BY updated_ms DESC,session_id,account`
@@ -128,7 +128,7 @@ func (m *Manager) SessionMessages(ctx context.Context, id, account, session stri
 	const limit = 50
 	page := messagePage{Items: []sessionMessage{}}
 	rows, err := m.db.QueryContext(ctx, `SELECT rowid,id,status,created_ms,substr(text,1,1024) FROM harness_channel_messages
-WHERE instance=? AND account=? AND session_id=? AND (?=0 OR rowid<?) ORDER BY rowid DESC LIMIT ?`, id, account, session, before, before, limit+1)
+WHERE instance=? AND account=? AND session_id=? AND history_deleted=0 AND (?=0 OR rowid<?) ORDER BY rowid DESC LIMIT ?`, id, account, session, before, before, limit+1)
 	if err != nil {
 		return page, err
 	}

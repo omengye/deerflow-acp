@@ -10,6 +10,12 @@ pub(super) fn can_open_channel_task(entry: &Value) -> bool {
 }
 
 impl ChannelSettings {
+    pub(super) fn remove_history_row(&mut self, account: &Value, session_id: &Value) {
+        self.history
+            .retain(|entry| entry["account"] != *account || entry["session_id"] != *session_id);
+        self.clamp_history_page();
+    }
+
     pub(super) fn clamp_history_page(&mut self) {
         self.history_page = self
             .history_page
@@ -67,6 +73,7 @@ impl Waku {
                 theme,
                 cx,
                 |this, _, cx| {
+                    this.channel_settings.confirm_delete_session = None;
                     this.channel_request(
                         json!({"operation":"channel.sessions","id":this.channel_settings.selected}),
                         cx,
@@ -91,7 +98,7 @@ impl Waku {
                     .pb(px(12.0))
                     .text_size(sp(12.5))
                     .text_color(theme.danger)
-                    .child(format!("无法加载最近会话：{error}")),
+                    .child(error.clone()),
             );
         } else if s.history_loaded && s.history.is_empty() {
             panel = panel.child(
@@ -143,6 +150,7 @@ impl Waku {
                                 theme,
                                 cx,
                                 |this, _, cx| {
+                                    this.channel_settings.confirm_delete_session = None;
                                     this.channel_settings.history_page =
                                         this.channel_settings.history_page.saturating_sub(1);
                                     cx.notify();
@@ -156,6 +164,7 @@ impl Waku {
                                 theme,
                                 cx,
                                 |this, _, cx| {
+                                    this.channel_settings.confirm_delete_session = None;
                                     this.channel_settings.history_page += 1;
                                     this.channel_settings.clamp_history_page();
                                     cx.notify();
@@ -249,6 +258,52 @@ impl Waku {
             .border_t_1()
             .border_color(theme.border)
             .child(summary);
+        let Some(session_id) = entry["session_id"].as_str().filter(|id| !id.is_empty()) else {
+            return row;
+        };
+        let key = (
+            entry["account"].as_str().unwrap_or_default().to_owned(),
+            session_id.to_owned(),
+        );
+        // Keep focus on the safe action as the row enters confirmation.
+        let delete_button_id = SharedString::from(format!("channel-delete-{index}"));
+        if self.channel_settings.confirm_delete_session.as_ref() == Some(&key) {
+            return row
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                    if !busy
+                        && event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                    {
+                        this.channel_settings.confirm_delete_session = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .child(df_button(
+                    delete_button_id,
+                    "取消",
+                    busy,
+                    false,
+                    theme,
+                    cx,
+                    |this, _, cx| {
+                        this.channel_settings.confirm_delete_session = None;
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    df_button(
+                        SharedString::from(format!("channel-delete-confirm-{index}")),
+                        "确认删除",
+                        busy,
+                        false,
+                        theme,
+                        cx,
+                        move |this, _, cx| this.channel_delete_session(&key.0, &key.1, cx),
+                    )
+                    .text_color(theme.danger),
+                );
+        }
         if can_open {
             let open = entry.clone();
             row = row.child(
@@ -269,6 +324,17 @@ impl Waku {
                 )),
             );
         }
-        row
+        row.child(df_button(
+            delete_button_id,
+            "删除",
+            busy,
+            false,
+            theme,
+            cx,
+            move |this, _, cx| {
+                this.channel_settings.confirm_delete_session = Some(key.clone());
+                cx.notify();
+            },
+        ))
     }
 }

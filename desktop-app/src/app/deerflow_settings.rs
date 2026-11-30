@@ -3343,12 +3343,12 @@ fn normalize_portable_document(document: &mut Value) -> bool {
 }
 
 impl Waku {
-    fn deerflow_delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        if self.deerflow_settings.busy() || self.deerflow_settings.applying() {
-            return;
-        }
+    pub(super) fn deerflow_local_sessions_for_deletion(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<Uuid>, &'static str> {
         let sessions: Vec<_> = self.state.sessions.iter().filter(|session| {
-            matches!(&session.provider_cursor, Some(ProviderResumeCursor::DeerFlow { session_id: native }) if native == &session_id)
+            matches!(&session.provider_cursor, Some(ProviderResumeCursor::DeerFlow { session_id: native }) if native == session_id)
         }).collect();
         if sessions.iter().any(|session| {
             session.is_busy()
@@ -3357,12 +3357,23 @@ impl Waku {
                 || self.idle_runtime_starts.contains(&session.id)
                 || self.response_fork_preparations.contains_key(&session.id)
         }) {
-            self.deerflow_settings.error =
-                Some("会话正在执行或有排队任务，请先停止任务后再删除。".into());
-            cx.notify();
+            return Err("会话正在执行或有排队任务，请先停止任务后再删除。");
+        }
+        Ok(sessions.iter().map(|session| session.id).collect())
+    }
+
+    fn deerflow_delete_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if self.deerflow_settings.busy() || self.deerflow_settings.applying() {
             return;
         }
-        let local_ids: Vec<_> = sessions.iter().map(|session| session.id).collect();
+        let local_ids = match self.deerflow_local_sessions_for_deletion(&session_id) {
+            Ok(ids) => ids,
+            Err(message) => {
+                self.deerflow_settings.error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
         let drivers: Vec<_> = local_ids
             .iter()
             .filter_map(|id| self.runtimes.get(id).map(|runtime| runtime.driver.clone()))

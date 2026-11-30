@@ -71,6 +71,7 @@ pub(super) struct ChannelSettings {
     notice: Option<String>,
     confirm_logout: bool,
     confirm_full_access: bool,
+    confirm_delete_session: Option<(String, String)>,
     login_after_save: bool,
     history: Vec<Value>,
     history_loaded: bool,
@@ -99,6 +100,7 @@ impl ChannelSettings {
             notice: None,
             confirm_logout: false,
             confirm_full_access: false,
+            confirm_delete_session: None,
             login_after_save: false,
             history: vec![],
             history_loaded: false,
@@ -119,6 +121,7 @@ impl ChannelSettings {
 
     fn clear_history(&mut self) {
         self.history.clear();
+        self.confirm_delete_session = None;
         self.history_loaded = false;
         self.history_loading = false;
         self.history_page = 0;
@@ -356,6 +359,11 @@ impl Waku {
         );
         if request["operation"] == "channel.sessions" {
             self.channel_settings.history_loading = true;
+        }
+        if matches!(
+            request["operation"].as_str(),
+            Some("channel.sessions" | "channel.session.delete")
+        ) {
             self.channel_settings.history_error = None;
         }
         if mode == ChannelRequestMode::Action {
@@ -422,14 +430,16 @@ impl Waku {
                 }
                 match result {
                     Err(error) => {
-                        let error = Some(error.to_string());
                         if operation == "channel.sessions" {
-                            this.channel_settings.history_error = error;
+                            this.channel_settings.history_error = Some(format!("无法加载最近会话：{error}"));
+                        } else if operation == "channel.session.delete" {
+                            this.channel_settings.history_error = Some(format!("无法删除会话：{error}"));
                         } else if mode == ChannelRequestMode::Poll {
+                            let error = Some(error.to_string());
                             changed |= this.channel_settings.poll_error != error;
                             this.channel_settings.poll_error = error;
                         } else {
-                            this.channel_settings.error = error;
+                            this.channel_settings.error = Some(error.to_string());
                             this.channel_settings.login_after_save = false;
                         }
                         if operation.starts_with("channel.login.") {
@@ -560,6 +570,24 @@ impl Waku {
                                 this.channel_settings.confirm_logout = false;
                                 this.channel_request(json!({"operation":"channel.list"}), cx)
                             }
+                            "channel.session.delete" => {
+                                if let Some(release_local) = data["release_local"].as_bool() {
+                                    if release_local && let Some(id) = sent["session_id"].as_str() {
+                                        match this.deerflow_local_sessions_for_deletion(id) {
+                                            Ok(local_ids) => {
+                                                for local_id in local_ids {
+                                                    this.remove_session(local_id, cx);
+                                                }
+                                            }
+                                            Err(message) => this.show_toast(message),
+                                        }
+                                    }
+                                    this.channel_settings.remove_history_row(&sent["account"], &sent["session_id"]);
+                                    this.channel_request(json!({"operation":"channel.sessions","id":sent["id"]}), cx);
+                                } else {
+                                    this.channel_settings.history_error = Some("服务未确认删除结果，请刷新最近会话。".into());
+                                }
+                            }
                             "channel.sessions" => {
                                 this.channel_settings.history =
                                     data.as_array().cloned().unwrap_or_default();
@@ -632,6 +660,35 @@ impl Waku {
             input.update(cx, |input, _| input.set_read_only(busy));
         }
     }
+    fn channel_delete_session(&mut self, account: &str, session_id: &str, cx: &mut Context<Self>) {
+        let settings = &self.channel_settings;
+        if settings.requests.busy()
+            || settings.opening_session
+            || session_id.is_empty()
+            || !settings
+                .confirm_delete_session
+                .as_ref()
+                .is_some_and(|(a, s)| a == account && s == session_id)
+        {
+            return;
+        }
+        self.channel_settings.confirm_delete_session = None;
+        if let Err(message) = self.deerflow_local_sessions_for_deletion(session_id) {
+            self.channel_settings.history_error = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.channel_request(
+            json!({
+                "operation": "channel.session.delete",
+                "id": self.channel_settings.selected,
+                "account": account,
+                "session_id": session_id,
+            }),
+            cx,
+        );
+    }
+
     fn channel_open_session(&mut self, entry: Value, window: &mut Window, cx: &mut Context<Self>) {
         if self.channel_settings.opening_session {
             return;

@@ -16,6 +16,10 @@ import (
 // state in one transaction. The caller must hold a coordinator deletion fence.
 // Terminal background task graphs are removed with their parent and children.
 func (s *Store) purgeSession(ctx context.Context, id string, automatic bool) (bool, []string, error) {
+	return s.purgeSessionWithHistory(ctx, id, automatic, nil)
+}
+
+func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automatic bool, history *channelSessionHistory) (bool, []string, error) {
 	if id == "" {
 		return false, nil, harness.ErrInvalidInput
 	}
@@ -24,12 +28,20 @@ func (s *Store) purgeSession(ctx context.Context, id string, automatic bool) (bo
 		return false, nil, err
 	}
 	defer tx.Rollback()
+	if history != nil {
+		if err = history.remove(ctx, tx, id); err != nil {
+			return false, nil, err
+		}
+		if !history.releaseLocal {
+			return false, nil, tx.Commit()
+		}
+	}
 	var exists bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_sessions WHERE id=?)`, id).Scan(&exists); err != nil {
 		return false, nil, err
 	}
 	if !exists {
-		return true, nil, nil
+		return true, nil, tx.Commit()
 	}
 	// Acquire SQLite's writer slot before checking task state. A concurrent
 	// native transition must finish first or make this transaction fail.
@@ -199,14 +211,21 @@ func sessionTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
 }
 
 func (s *Service) DeleteSession(ctx context.Context, id string) (bool, error) {
+	return s.deleteDetachedSession(ctx, id, nil)
+}
+
+func (s *Service) deleteDetachedSession(ctx context.Context, id string, history *channelSessionHistory) (bool, error) {
 	release, err := s.Coordinator.ReserveCleanup(id)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	alreadyDeleted, paths, err := s.Store.purgeSession(ctx, id, false)
+	alreadyDeleted, paths, err := s.Store.purgeSessionWithHistory(ctx, id, false, history)
 	if err != nil {
 		return false, err
+	}
+	if history != nil && !history.releaseLocal {
+		return false, nil
 	}
 	if s.Assets != nil {
 		if alreadyDeleted {

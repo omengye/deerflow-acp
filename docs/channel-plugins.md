@@ -217,6 +217,7 @@ Do not expose arbitrary management requests to chat users or model tools.
 {"operation":"channel.login.cancel","id":"wechat"}
 {"operation":"channel.logout","id":"wechat"}
 {"operation":"channel.sessions","id":"wechat"}
+{"operation":"channel.session.delete","id":"wechat","account":"BOUND_BOT_ID","session_id":"SESSION_ID"}
 {"operation":"channel.history","id":"wechat","account":"BOUND_BOT_ID","session_id":"SESSION_ID","before":0}
 {"operation":"channel.history","id":"wechat"}
 {"operation":"channel.review","id":"wechat","message_id":"UNKNOWN_ID"}

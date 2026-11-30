@@ -72,8 +72,13 @@ type Manager struct {
 }
 
 func New(ctx context.Context, db *sql.DB, run Runner) (*Manager, error) {
-	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS harness_channels(id TEXT PRIMARY KEY,manifest BLOB NOT NULL,config BLOB NOT NULL,revision INTEGER NOT NULL,auth BLOB,cursor TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,PRIMARY KEY(instance,account,id));
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS harness_channels(id TEXT PRIMARY KEY,manifest BLOB NOT NULL,config BLOB NOT NULL,revision INTEGER NOT NULL,auth BLOB,cursor TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,history_deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(instance,account,id));
 CREATE INDEX IF NOT EXISTS harness_channel_pending ON harness_channel_messages(instance,status,created_ms);
 CREATE INDEX IF NOT EXISTS harness_channel_message_id ON harness_channel_messages(id);
 CREATE INDEX IF NOT EXISTS harness_channel_session_messages ON harness_channel_messages(instance,account,session_id,created_ms);
@@ -90,6 +95,18 @@ UPDATE harness_channel_messages AS m SET status='waiting_task' WHERE status='run
 UPDATE harness_channel_messages SET status='unknown' WHERE status IN ('running','sending');
 UPDATE harness_channel_images SET status='unknown' WHERE status='sending';`)
 	if err != nil {
+		return nil, err
+	}
+	var historyFlag bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='history_deleted')`).Scan(&historyFlag); err != nil {
+		return nil, err
+	}
+	if !historyFlag {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN history_deleted INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
 	m := &Manager{db: db, run: run, items: map[string]*instance{}, start: startProcess}

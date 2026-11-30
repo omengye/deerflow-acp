@@ -316,7 +316,7 @@ func boundedText(text string) string {
 	return text
 }
 func (m *Manager) History(ctx context.Context, id string) (any, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id,account,sender,status,session_id,created_ms,workspace FROM harness_channel_messages WHERE instance=? ORDER BY rowid DESC LIMIT 100`, id)
+	rows, err := m.db.QueryContext(ctx, `SELECT id,account,sender,status,session_id,created_ms,workspace FROM harness_channel_messages WHERE instance=? AND history_deleted=0 ORDER BY rowid DESC LIMIT 100`, id)
 	if err != nil {
 		return nil, err
 	}
