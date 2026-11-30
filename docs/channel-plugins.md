@@ -146,6 +146,9 @@ waiting session do not start typing. Tickets are scoped to the account/recipient
 and held only in memory for that dispatch; ticket preparation precedes starting
 typing so an uncertain start can still be cancelled using a fresh process.
 
+The desktop hides both WeChat feedback options and preserves their configured
+values when you save other channel settings.
+
 Feedback RPCs have a two-second budget and run on a separate transport from
 polling, receipts and final replies. The event callback only enqueues; optional
 failure never cancels model/tool work, revokes credentials or creates a delivery

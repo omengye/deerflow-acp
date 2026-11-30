@@ -174,6 +174,19 @@ fn channel_should_rebind(form: &Value, item: &Value, has_draft: bool) -> bool {
             .any(|key| form[*key] != item[*key])
 }
 
+fn visible_channel_fields(descriptor: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    let wechat = descriptor["id"] == "wechat";
+    descriptor["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(16)
+        .enumerate()
+        .filter(move |(_, field)| {
+            !(wechat && matches!(field["key"].as_str(), Some("progress_mode" | "typing")))
+        })
+}
+
 fn channel_login_changed(previous: &Value, next: &Value) -> bool {
     ["id", "state", "pairing_code", "qr_png"]
         .iter()
@@ -822,12 +835,10 @@ impl Waku {
                         |this, _, cx| this.channel_pick_workspace(cx),
                     )),
             );
-            if let Some(fields) = item["descriptor"]["fields"].as_array() {
-                for (index, field) in fields.iter().take(16).enumerate() {
-                    card = card
-                        .child(field["label"].as_str().unwrap_or("插件配置").to_owned())
-                        .child(s.options[index].clone());
-                }
+            for (index, field) in visible_channel_fields(&item["descriptor"]) {
+                card = card
+                    .child(field["label"].as_str().unwrap_or("插件配置").to_owned())
+                    .child(s.options[index].clone());
             }
             card = card.child(df_button(
                 "channel-save",
@@ -1012,6 +1023,19 @@ impl Waku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wechat_feedback_fields_are_hidden_without_shifting_other_inputs() {
+        let mut descriptor = json!({
+            "id": "wechat",
+            "fields": [{"key": "progress_mode"}, {"key": "other"}, {"key": "typing"}]
+        });
+        let visible: Vec<_> = visible_channel_fields(&descriptor).collect();
+        assert_eq!(visible, vec![(1, &descriptor["fields"][1])]);
+
+        descriptor["id"] = json!("other-plugin");
+        assert_eq!(visible_channel_fields(&descriptor).count(), 3);
+    }
 
     #[test]
     fn status_labels_distinguish_binding_and_transport() {
