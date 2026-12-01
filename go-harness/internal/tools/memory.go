@@ -24,6 +24,7 @@ type MemorySearchHit struct {
 	Revision  int64               `json:"revision"`
 	Category  string              `json:"category"`
 	Content   string              `json:"content"`
+	Truncated bool                `json:"truncated,omitempty"`
 	// Provenance records possible history/memory/tool exposure. It is not a
 	// statement that the fact lacks a supporting user declaration.
 	Provenance string `json:"provenance,omitempty"`
@@ -84,6 +85,65 @@ func MemoryMutationToolsV3(mutate func(context.Context, string, MemoryWriteInput
 	var result []tool.BaseTool
 	for _, action := range []string{"remember", "forget"} {
 		t, err := inferTool(action+"_memory", "Persist a current user-supported descriptive fact or forget an explicitly requested target. The host validates exact values and evidence positions. Unsupported/quoted/negated/ambiguous declarations are rejected; never invent evidence. Only a successful server receipt confirms a change.", func(ctx context.Context, in MemoryWriteInputV3) (any, error) { return mutate(ctx, action, in) })
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, t)
+	}
+	t, err := inferTool("get_memory_state", "Read a memory key's current revision and deletion state without exposing forgotten content. A revision is not permission to restore an older input.", state)
+	if err != nil {
+		return nil, err
+	}
+	return append(result, t), nil
+}
+
+type MemoryNoteInput struct {
+	Key              string `json:"key,omitempty" jsonschema:"description=Optional stable attribute key. Omit to create an independent note; use the same key and revision to correct an existing attribute."`
+	FactID           string `json:"fact_id,omitempty" jsonschema:"description=Exact target ID from search for forgetting a fact."`
+	Scope            string `json:"scope" jsonschema:"description=global for personal facts and preferences; workspace for project notes."`
+	Category         string `json:"category,omitempty" jsonschema:"description=profile or preference in global; project in workspace. Omit for forget."`
+	Value            string `json:"value,omitempty" jsonschema:"description=Exact attribute value for a known typed field. Omit for a free-form note."`
+	Content          string `json:"content,omitempty" jsonschema:"description=Omit; the host copies the user's note or constructs typed content."`
+	Evidence         string `json:"evidence" jsonschema:"description=Verbatim complete save or delete request, or the full previous message that the user explicitly asked to save."`
+	EvidenceSource   string `json:"evidence_source,omitempty" jsonschema:"description=current by default; previous_user or previous_assistant only when the current user explicitly asks for that complete previous message."`
+	EvidenceStart    *int   `json:"evidence_start,omitempty" jsonschema:"description=Optional Unicode code-point start of the quote; omit both offsets for a unique quote."`
+	EvidenceEnd      *int   `json:"evidence_end,omitempty" jsonschema:"description=Optional exclusive end of the quote."`
+	ExpectedRevision int64  `json:"expected_revision" jsonschema:"description=Current revision from search or get_memory_state, or zero for a new note."`
+}
+
+// Fact IDs help retrieve already-visible notes. The host obtains the actual
+// request independently from the accepted input for this run.
+type SemanticMemoryInput struct {
+	IncludeDocument  bool     `json:"include_document,omitempty" jsonschema:"description=Set true when the user wants to save material from a file or page you have read. The host locates the single visible completed document read."`
+	SourceToolCallID string   `json:"source_tool_call_id,omitempty" jsonschema:"description=Only needed to disambiguate multiple documents. Pass the actual completed read_file or web_fetch call ID, never a filename or inferred ID."`
+	FactIDs          []string `json:"fact_ids,omitempty" jsonschema:"description=Optional IDs from search_memory to help locate existing facts. Omit for a new note."`
+	IncludePrevious  bool     `json:"include_previous,omitempty" jsonschema:"description=Set true when the user refers to their previous message or the last visible assistant answer, so the host can supply that material."`
+}
+
+func SemanticMemoryTools(mutate func(context.Context, string, SemanticMemoryInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
+	save, err := inferTool("remember_memory", "Process the user's durable preference, note, correction or response to a pending memory. The host reads the current request directly. Call once and report its actual result.", func(ctx context.Context, in SemanticMemoryInput) (any, error) {
+		return mutate(ctx, "remember_memory", in)
+	})
+	if err != nil {
+		return nil, err
+	}
+	forget, err := inferTool("forget_memory", "Process the user's request to forget saved memory. The host resolves intent from the current request. Only a forgotten receipt confirms removal.", func(ctx context.Context, in SemanticMemoryInput) (any, error) {
+		return mutate(ctx, "forget_memory", in)
+	})
+	if err != nil {
+		return nil, err
+	}
+	get, err := inferTool("get_memory_state", "Read the current revision and deletion state of a known attribute key.", state)
+	if err != nil {
+		return nil, err
+	}
+	return []tool.BaseTool{save, forget, get}, nil
+}
+
+func MemoryNoteTools(mutate func(context.Context, string, MemoryNoteInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
+	var result []tool.BaseTool
+	for _, action := range []string{"remember", "forget"} {
+		t, err := inferTool(action+"_memory", "Save a user-requested descriptive note, correct an existing fact, or forget a specifically identified memory. Complete original wording is accepted for notes. Confirm only the returned receipt.", func(ctx context.Context, in MemoryNoteInput) (any, error) { return mutate(ctx, action, in) })
 		if err != nil {
 			return nil, err
 		}

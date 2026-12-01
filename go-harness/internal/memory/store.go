@@ -193,7 +193,12 @@ CREATE TABLE IF NOT EXISTS memory_fact_revisions (
 	if err = store.initSourceProtocol(ctx); err != nil {
 		return nil, err
 	}
-	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS memory_fts_state(scope_key TEXT PRIMARY KEY, revision INTEGER NOT NULL);`); err != nil {
+	if _, err = db.ExecContext(ctx, semanticSchema); err != nil {
+		return nil, err
+	}
+	if _, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS memory_session_learning_paused(
+ session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS memory_fts_state(scope_key TEXT PRIMARY KEY, revision INTEGER NOT NULL);`); err != nil {
 		return nil, err
 	}
 	if _, err = db.ExecContext(ctx, `CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts5(scope_key UNINDEXED,fact_id UNINDEXED,content,tokenize='unicode61');`); err == nil {

@@ -114,6 +114,9 @@ type RunExtensions struct {
 	// by the same I/O lifecycle and durable budget as the main agent. It must
 	// be used instead of an unwrapped provider model for those calls.
 	ModelHandlerFactory func(context.Context, model.BaseModel[*schema.Message]) ([]adk.ChatModelAgentMiddleware, error)
+	// BindToolModel supplies root tools with the private, metered session model
+	// before execution starts. Binding does not dispatch a model call.
+	BindToolModel func(model.BaseModel[*schema.Message])
 	// PostRunFactory receives the same tracked model for one root-agent final
 	// answer. The callback runs before I/O join and terminal transaction. Its
 	// boolean reports whether the shared root has room for an optional call.

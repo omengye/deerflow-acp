@@ -21,6 +21,7 @@ mod learning_diagnostics;
 mod learning_state;
 mod mcp_editor;
 mod memory_management;
+mod chat_memory;
 mod missing;
 mod model_metadata;
 mod model_metadata_logic;
@@ -281,6 +282,8 @@ pub(super) struct DeerFlowSettings {
     memory_data: Value,
     global_memory: global_memory::GlobalMemory,
     global_memory_input: Entity<TextInput>,
+    pub(super) chat_memory: Option<chat_memory::ChatMemory>,
+    chat_memory_input: Entity<TextInput>,
     diagnostic_data: Value,
     proposals: Vec<Value>,
     proposal: Option<Value>,
@@ -380,6 +383,8 @@ impl DeerFlowSettings {
             selected_session: None,
             memory_data: Value::Null,
             global_memory: Default::default(),
+            chat_memory: None,
+            chat_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().placeholder("输入更正后的项目记忆")),
             global_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().placeholder("输入要保存的内容")),
             diagnostic_data: Value::Null,
             proposals: Vec::new(),

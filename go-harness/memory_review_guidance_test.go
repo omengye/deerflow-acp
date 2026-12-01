@@ -29,7 +29,7 @@ func TestMemoryReviewB5GuidanceAndPinnedContracts(t *testing.T) {
 	if err = json.Unmarshal(modern.State, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.MemoryGuidanceVersion != 1 || state.MemoryWriteProtocol != "memory-tools-v5" || !strings.Contains(modern.InstructionAppend, harness.MemoryProvenanceNotice) || strings.Contains(modern.InstructionAppend, "were saved after reading third-party content") {
+	if state.MemoryGuidanceVersion != 1 || state.MemoryWriteProtocol != personalMemoryWriteProtocol || !strings.Contains(modern.InstructionAppend, harness.MemoryProvenanceNotice) || strings.Contains(modern.InstructionAppend, "were saved after reading third-party content") {
 		t.Fatal("new guidance conflates exposure with missing evidence")
 	}
 	for _, version := range []string{"memory-tools-v3", "memory-tools-v4"} {

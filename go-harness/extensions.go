@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -66,9 +67,25 @@ type memorySnippet struct {
 	Revision  int64  `json:"revision"`
 	Category  string `json:"category"`
 	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
 	// Provenance records possible history/memory/tool exposure, independently
 	// of whether the fact is supported by a user declaration.
 	Provenance string `json:"provenance,omitempty"`
+}
+
+// A long note gets a complete UTF-8 preview and a usable ID. An exact-ID
+// search can retrieve its current full text without the injection budget.
+func memoryPreview(content string, available int) (string, bool) {
+	if len(content) <= available {
+		return content, false
+	}
+	if available < 96 {
+		return "", true
+	}
+	for !utf8.RuneStart(content[available]) {
+		available--
+	}
+	return content[:available], true
 }
 
 func memoryQuery(input []harness.Content) string {
@@ -180,21 +197,25 @@ func selectMemory(ctx context.Context, store *memory.Store, req harness.RunReque
 			if keyErr != nil {
 				return nil, keyErr
 			}
-			cost := len(fact.Content) + len(fact.Category) + len(fact.ID) + len(key) + 128
-			if cost > bytesLeft {
+			overhead := len(fact.Category) + len(fact.ID) + len(key) + 128
+			preview, truncated := memoryPreview(fact.Content, bytesLeft-overhead)
+			if preview == "" {
 				continue
 			}
-			bytesLeft -= cost
-			snapshot.Facts = append(snapshot.Facts, memorySnippet{ID: fact.ID, Revision: fact.Revision, Category: fact.Category, Content: fact.Content, Key: key, UpdatedAt: fact.UpdatedAt.Format(time.RFC3339), Provenance: memory.Provenance(fact)})
+			bytesLeft -= overhead + len(preview)
+			snapshot.Facts = append(snapshot.Facts, memorySnippet{ID: fact.ID, Revision: fact.Revision, Category: fact.Category, Content: preview, Truncated: truncated, Key: key, UpdatedAt: fact.UpdatedAt.Format(time.RFC3339), Provenance: memory.Provenance(fact)})
 		}
 		snapshots = append(snapshots, snapshot)
 	}
 	return snapshots, nil
 }
 
+var memoryFactIDPattern = regexp.MustCompile(`^(?:mem-[0-9a-f]{32}|[A-Z2-7]{26})$`)
+
 func searchMemory(ctx context.Context, store *memory.Store, req harness.RunRequest, cfg Config, query string, limit int) ([]tools.MemorySearchHit, error) {
 	hits := make([]tools.MemorySearchHit, 0, limit)
 	bytesLeft := 8192
+	exactID := memoryFactIDPattern.MatchString(query)
 	for _, kind := range modelMemoryScopes(cfg) {
 		if kind == harness.MemoryUser && cfg.MemoryUserID == "" {
 			continue
@@ -207,12 +228,20 @@ func searchMemory(ctx context.Context, store *memory.Store, req harness.RunReque
 		if cfg.MemorySingleUser && kind == harness.MemoryGlobal {
 			remaining = min(remaining, 4)
 		}
-		facts, err := store.Search(ctx, scope, query, remaining)
-		if cfg.MemorySingleUser && kind == harness.MemoryGlobal {
+		var facts []memory.Fact
+		if exactID {
+			fact, getErr := store.Get(ctx, scope, query)
+			if errors.Is(getErr, harness.ErrNotFound) {
+				continue
+			}
+			if getErr != nil {
+				return nil, getErr
+			}
+			facts = []memory.Fact{fact}
+		} else if cfg.MemorySingleUser && (kind == harness.MemoryWorkspace || kind == harness.MemoryGlobal) {
 			facts, _, err = store.HybridSearch(ctx, scope, query, remaining)
-		}
-		if cfg.MemorySingleUser && kind == harness.MemoryWorkspace {
-			facts, _, err = store.HybridSearch(ctx, scope, query, remaining)
+		} else {
+			facts, err = store.Search(ctx, scope, query, remaining)
 		}
 		if err != nil {
 			return nil, err
@@ -222,14 +251,19 @@ func searchMemory(ctx context.Context, store *memory.Store, req harness.RunReque
 			if keyErr != nil {
 				return nil, keyErr
 			}
-			cost := len(fact.Content) + len(fact.Category) + len(fact.ID) + len(key) + 128
-			if cost > bytesLeft {
+			overhead := len(fact.Category) + len(fact.ID) + len(key) + 128
+			available := bytesLeft - overhead
+			if exactID {
+				available = 16 * 1024 // storage limit for a single fact
+			}
+			preview, truncated := memoryPreview(fact.Content, available)
+			if preview == "" {
 				continue
 			}
-			bytesLeft -= cost
-			hits = append(hits, tools.MemorySearchHit{Scope: kind, ID: fact.ID, Revision: fact.Revision, Category: fact.Category, Content: fact.Content, Key: key, UpdatedAt: fact.UpdatedAt.Format(time.RFC3339), Provenance: memory.Provenance(fact)})
+			bytesLeft -= overhead + len(preview)
+			hits = append(hits, tools.MemorySearchHit{Scope: kind, ID: fact.ID, Revision: fact.Revision, Category: fact.Category, Content: preview, Truncated: truncated, Key: key, UpdatedAt: fact.UpdatedAt.Format(time.RFC3339), Provenance: memory.Provenance(fact)})
 		}
-		if len(hits) == limit || bytesLeft == 0 {
+		if len(hits) == limit || bytesLeft <= 0 || exactID {
 			break
 		}
 	}
@@ -333,6 +367,9 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		state.MemoryGuidanceVersion = 1
 		if cfg.MemorySingleUser && memoryStore != nil {
 			state.MemoryWriteProtocol = personalMemoryWriteProtocol
+			if cfg.memoryInitialWriteProtocol != "" {
+				state.MemoryWriteProtocol = cfg.memoryInitialWriteProtocol
+			}
 		}
 		var previous extensionState
 		if pinned != nil {
@@ -429,7 +466,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			if previous.MCPGeneration != state.MCPGeneration || !sameMCPRef(previous.MCPResources, state.MCPResources) || previous.SandboxPolicy != state.SandboxPolicy || previous.ExternalACPPolicy != state.ExternalACPPolicy || previous.BuiltinToolPolicy != state.BuiltinToolPolicy || previous.ToolPolicy != state.ToolPolicy || previous.ExtractionEnabled != state.ExtractionEnabled || previous.SkillEvolutionPolicy != state.SkillEvolutionPolicy {
 				return out, fmt.Errorf("%w: execution resources changed since checkpoint", harness.ErrInvalidInput)
 			}
-			if previous.MemoryWriteProtocol != "" && previous.MemoryWriteProtocol != "memory-tools-v2" && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV3 && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV4 && previous.MemoryWriteProtocol != personalMemoryWriteProtocol {
+			if previous.MemoryWriteProtocol != "" && previous.MemoryWriteProtocol != "memory-tools-v2" && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV3 && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV4 && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV5 && previous.MemoryWriteProtocol != personalMemoryWriteProtocolV6 && previous.MemoryWriteProtocol != personalMemoryWriteProtocol {
 				return out, fmt.Errorf("%w: unknown memory write protocol", harness.ErrInvalidInput)
 			}
 			state.MemoryWriteProtocol = previous.MemoryWriteProtocol
@@ -512,6 +549,10 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 				out.Handlers = append(out.Handlers, &personalMemoryProjection{store: memoryStore, config: cfg, request: req, pinned: state.Memory, injected: memoryForInjection})
 			}
 			if state.MemoryWriteProtocol == personalMemoryWriteProtocol {
+				out.InstructionAppend += personalMemoryInstructionV7
+			} else if state.MemoryWriteProtocol == personalMemoryWriteProtocolV6 {
+				out.InstructionAppend += personalMemoryInstructionV6
+			} else if state.MemoryWriteProtocol == personalMemoryWriteProtocolV5 {
 				out.InstructionAppend += personalMemoryInstructionV5
 			} else if state.MemoryWriteProtocol == personalMemoryWriteProtocolV4 {
 				out.InstructionAppend += personalMemoryInstructionV4
@@ -573,7 +614,11 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 			out.Tools = append(out.Tools, search)
 			if cfg.MemorySingleUser && !readOnly && (req.RootBudgetID == "" || req.RootBudgetID == req.RunID) {
-				mutations, mutationErr := personalMemoryTools(memoryStore, req, cfg, state.MemoryWriteProtocol)
+				var judge memorySemanticJudge
+				if state.MemoryWriteProtocol == personalMemoryWriteProtocol {
+					judge = bindMemorySemanticJudge(&out)
+				}
+				mutations, mutationErr := personalMemoryTools(memoryStore, req, cfg, state.MemoryWriteProtocol, judge)
 				if mutationErr != nil {
 					return out, mutationErr
 				}

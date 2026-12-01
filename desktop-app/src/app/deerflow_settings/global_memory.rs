@@ -14,6 +14,8 @@ struct Fact {
     content: String,
     category: String,
     updated_at: DateTime<Utc>,
+    #[serde(default)]
+    source: Value,
 }
 
 #[derive(Deserialize)]
@@ -39,6 +41,7 @@ pub(super) struct GlobalMemory {
     form: Option<Form>,
     conflict: bool,
     reviewed: Option<Fact>,
+    focus_id: Option<String>,
     loading: bool,
     connected: bool,
     unresolved: Option<Value>,
@@ -69,6 +72,27 @@ mod tests {
 
     fn page(id: &str, facts: Value, next: &str) -> Value {
         json!({"profile_id":id,"facts":facts,"next_cursor":next})
+    }
+
+    #[test]
+    fn memory_edits_preserve_long_notes_and_target_lookup_spans_pages() {
+        let mut state = GlobalMemory::default();
+        state.focus_id = Some("off-page".into());
+        let mut request = first_page();
+        request["review_fact_id"] = json!("off-page");
+        let mut response = page("profile", json!([fact("first", 1)]), "first");
+        response["reviewed_fact"] = fact("off-page", 3);
+        state.accept_page(&request, response).unwrap();
+        let item = state.added.as_ref().unwrap().clone();
+        assert_eq!(item.id, "off-page");
+        state.form = Some(Form::Edit(item));
+        assert_eq!(
+            state.submit_request(&"a".repeat(8192)).unwrap()["expected_revision"],
+            3
+        );
+        assert!(state.submit_request(&"a".repeat(8193)).is_err());
+        state.form = Some(Form::Add("profile"));
+        assert!(state.submit_request(&"a".repeat(2049)).is_err());
     }
 
     #[test]
@@ -236,6 +260,7 @@ impl GlobalMemory {
         } else {
             None
         };
+        let data_for_focus = self.focus_id.as_ref().and_then(|_| reviewed.clone());
         let page: Page = serde_json::from_value(data)?;
         anyhow::ensure!(!page.profile_id.is_empty() && page.facts.len() <= PAGE_SIZE);
         anyhow::ensure!(
@@ -281,6 +306,14 @@ impl GlobalMemory {
                 self.added = None;
             }
         }
+        if let Some(id) = self.focus_id.take()
+            && target.as_ref().and_then(Value::as_str) == Some(id.as_str())
+        {
+            self.added = data_for_focus.filter(|f| f.id == id);
+            if self.added.is_none() {
+                self.message = Some("该记忆已删除或当前账户无法访问。".into());
+            }
+        }
         self.profile = page.profile_id;
         self.facts = page.facts;
         self.connected = true;
@@ -297,8 +330,11 @@ impl GlobalMemory {
             if content.is_empty() {
                 return Err("请输入记忆内容。");
             }
-            if content.len() > MAX_CONTENT_BYTES {
+            if matches!(form, Form::Add(_)) && content.len() > MAX_CONTENT_BYTES {
                 return Err("记忆内容超过 2048 个 UTF-8 字节，请缩短后保存。");
+            }
+            if content.len() > 8192 {
+                return Err("记忆内容超过 8192 个 UTF-8 字节，请缩短后保存。");
             }
         }
         let operation_id = Uuid::new_v4().to_string();
@@ -347,6 +383,7 @@ impl GlobalMemory {
                     content: request["content"].as_str().unwrap_or_default().to_owned(),
                     category: request["category"].as_str().unwrap_or_default().to_owned(),
                     updated_at: serde_json::from_value(receipt["updated_at"].clone())?,
+                    source: json!({"kind":"operator"}),
                     revision,
                 });
                 "已添加全局记忆。"
@@ -388,6 +425,25 @@ impl GlobalMemory {
 }
 
 impl Waku {
+    pub(super) fn locate_global_memory(&mut self, id: String, cx: &mut Context<Self>) {
+        let state = &mut self.deerflow_settings.global_memory;
+        if state.locked() || state.form.is_some() {
+            if let Some(chat) = self.deerflow_settings.chat_memory.as_mut() {
+                chat.message = Some("请先完成全局记忆页面中未结束的操作。".into());
+            }
+            cx.notify();
+            return;
+        }
+        state.focus_id = Some(id.clone());
+        state.navigation = Default::default();
+        state.message = None;
+        self.deerflow_settings.chat_memory = None;
+        let mut request = first_page();
+        request["review_fact_id"] = Value::String(id);
+        self.global_memory_dispatch(request, cx);
+        self.settings_scroll.set_offset(gpui::Point::default());
+        cx.notify();
+    }
     pub(in crate::app) fn open_global_memory(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.deerflow_settings.global_memory;
         if state.loading {
@@ -430,19 +486,7 @@ impl Waku {
         cx.spawn(async move |this, cx| {
             let result: anyhow::Result<Value> = cx
                 .background_executor()
-                .spawn(async move {
-                    match client.request(
-                        Uuid::nil(),
-                        Uuid::nil(),
-                        waku_client::Command::DeerFlow {
-                            operation: "manage-envelope".into(),
-                            input: request,
-                        },
-                    )? {
-                        waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("服务响应无效"),
-                    }
-                })
+                .spawn(async move { memory_management::envelope(client, request) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let state = &mut this.deerflow_settings.global_memory;
@@ -627,6 +671,19 @@ impl Waku {
                     this.global_memory_dispatch(request, cx);
                 },
             ));
+        let actions = if missing_session_context(self.selected_session()).is_some() {
+            actions.child(df_button(
+                "current-chat-memory",
+                "本聊天与项目记忆",
+                locked || editing,
+                false,
+                theme,
+                cx,
+                |this, _, cx| this.open_chat_memory(None, cx),
+            ))
+        } else {
+            actions
+        };
         header = header.child(actions);
         if let Some(message) = &state.message {
             header = header.child(
@@ -692,8 +749,13 @@ impl Waku {
                     ))
                 }
                 Form::Delete(fact) => {
-                    form_view =
-                        form_view.child(df_label("删除这条全局记忆？", fact.content.clone(), theme))
+                    form_view = form_view
+                        .child(df_label("删除这条全局记忆？", fact.content.clone(), theme))
+                        .child(df_label(
+                            "遗忘范围",
+                            memory_management::FORGET_NOTICE,
+                            theme,
+                        ));
                 }
             }
             if !deleting {
@@ -810,8 +872,9 @@ impl Waku {
             let edit = fact.clone();
             let delete = fact.clone();
             let meta = format!(
-                "{} · 更新于 {}",
+                "全局 · {} · {} · 更新于 {}",
                 category_label(&fact.category),
+                memory_management::source_label(&fact.source),
                 fact.updated_at
                     .with_timezone(&Local)
                     .format("%Y-%m-%d %H:%M")

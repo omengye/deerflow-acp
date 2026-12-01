@@ -61,13 +61,40 @@ func (c *Client) managementMemoryScopes(x harness.Session) ([]managementScope, e
 	return result, nil
 }
 
+func memoryManagementFact(kind harness.MemoryScope, fact memory.Fact) map[string]any {
+	return map[string]any{
+		"id": fact.ID, "scope": kind, "revision": fact.Revision, "content": fact.Content,
+		"category": fact.Category, "confidence": fact.Confidence, "updated_at": fact.UpdatedAt,
+		"source": memoryManagementSource(fact),
+	}
+}
+
+func (c *Client) memorySnapshotHeader(ctx context.Context, x harness.Session, scopes []managementScope) (map[string]any, error) {
+	labels := make([]string, 0, len(scopes))
+	for _, item := range scopes {
+		labels = append(labels, string(item.kind))
+	}
+	snapshot := map[string]any{"workspace": x.CWD, "scope": strings.Join(labels, "/")}
+	if x.ID != "" {
+		enabled, err := c.service.Memory.SessionLearningEnabled(ctx, x.ID)
+		if err != nil {
+			return nil, err
+		}
+		snapshot["auto_learning"] = enabled
+		if c.service.MemoryGlobalID != "" {
+			snapshot["pending_supported"] = true
+		}
+	}
+	return snapshot, nil
+}
+
 func (c *Client) managementMemorySnapshot(ctx context.Context, x harness.Session, scopes []managementScope) (any, error) {
 	facts := make([]map[string]any, 0)
 	bytesUsed := 0
 	truncated := false
-	labels := make([]string, 0, len(scopes))
-	for _, item := range scopes {
-		labels = append(labels, string(item.kind))
+	snapshot, err := c.memorySnapshotHeader(ctx, x, scopes)
+	if err != nil {
+		return nil, err
 	}
 	for _, item := range scopes {
 		cursor := ""
@@ -77,14 +104,15 @@ func (c *Client) managementMemorySnapshot(ctx context.Context, x harness.Session
 				return nil, err
 			}
 			for _, fact := range page.Facts {
-				entry := map[string]any{"id": fact.ID, "scope": item.kind, "revision": fact.Revision, "content": fact.Content, "category": fact.Category, "confidence": fact.Confidence}
+				entry := memoryManagementFact(item.kind, fact)
 				encoded, err := json.Marshal(entry)
 				if err != nil {
 					return nil, err
 				}
 				if len(facts) == 1000 || bytesUsed+len(encoded) > 3<<20 {
 					truncated = true
-					return map[string]any{"workspace": x.CWD, "scope": strings.Join(labels, "/"), "memory": map[string]any{"facts": facts}, "truncated": truncated}, nil
+					snapshot["memory"], snapshot["truncated"] = map[string]any{"facts": facts}, truncated
+					return snapshot, nil
 				}
 				bytesUsed += len(encoded)
 				facts = append(facts, entry)
@@ -95,7 +123,8 @@ func (c *Client) managementMemorySnapshot(ctx context.Context, x harness.Session
 			cursor = page.Next
 		}
 	}
-	return map[string]any{"workspace": x.CWD, "scope": strings.Join(labels, "/"), "memory": map[string]any{"facts": facts}, "truncated": truncated}, nil
+	snapshot["memory"], snapshot["truncated"] = map[string]any{"facts": facts}, truncated
+	return snapshot, nil
 }
 
 func managementStatus(activity session.Activity, tasks background.Activity, connections int) map[string]any {
@@ -273,7 +302,11 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		return map[string]any{"sessions": sessions, "truncated": truncated}, nil
 	case "memory.personal.get", "memory.personal.mutate", "memory.personal.receipt":
 		return c.managementPersonalMemory(ctx, request)
-	case "memory.get", "memory.delete", "memory.promote":
+	case "memory.session.learning":
+		return c.managementSessionLearning(ctx, request)
+	case "memory.pending.list", "memory.pending.get", "memory.pending.confirm", "memory.pending.cancel":
+		return c.managementPendingMemory(ctx, request)
+	case "memory.get", "memory.edit", "memory.delete", "memory.promote":
 		return c.managementMemory(ctx, request)
 	case "session.delete":
 		if len(request.Fields) != 2 {

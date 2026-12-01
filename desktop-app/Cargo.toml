@@ -1,6 +1,6 @@
 [package]
 name = "waku"
-version = "0.1.19"
+version = "0.1.21"
 edition = "2024"
 description = "DeerFlow Desktop portable conversation workbench"
 license = "GPL-3.0-only"

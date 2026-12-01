@@ -65,7 +65,7 @@ func TestPersonalMemoryAfterExternalContentKeepsProvenance(t *testing.T) {
 	}))
 	defer provider.Close()
 	ctx := context.Background()
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", MemorySingleUser: true, MemoryMode: "middleware", PermissionMode: harness.PermissionModeOff})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, MemoryMode: "middleware", PermissionMode: harness.PermissionModeOff})
 	if err != nil {
 		t.Fatal(err)
 	}

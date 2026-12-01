@@ -31,6 +31,7 @@ type writeProof struct {
 	sourceSHA                     [32]byte
 	key, category, value, content string
 	automatic, explicit           bool
+	evidence                      *explicitEvidence
 }
 
 func sealWrite(source, clause string, v ValidatedWrite, automatic bool) *writeProof {
@@ -42,7 +43,7 @@ func sealWrite(source, clause string, v ValidatedWrite, automatic bool) *writePr
 	if body != full && strings.TrimSpace(body) == strings.TrimSpace(clause) {
 		explicit = true
 	}
-	return &writeProof{sha256.Sum256([]byte(source)), v.Key, v.Category, v.Value, v.Content, automatic, explicit}
+	return &writeProof{sourceSHA: sha256.Sum256([]byte(source)), key: v.Key, category: v.Category, value: v.Value, content: v.Content, automatic: automatic, explicit: explicit}
 }
 
 func mutationWriteProof(m InputSnapshot, in Mutation) (*writeProof, error) {
@@ -98,7 +99,7 @@ func structuredValueIdentity(key, value string) (string, bool) {
 
 func relearnDecisionTx(ctx context.Context, tx *sql.Tx, f Fact, in Mutation, m InputSnapshot, p *writeProof) (status, reason string, err error) {
 	if !in.Automatic {
-		if in.RequireSnapshot && (p == nil || !p.explicit) {
+		if in.RequireSnapshot && !in.semantic && (p == nil || !p.explicit) {
 			return "requires_explicit", "explicit_request_required", nil
 		}
 		return "", "", nil // A direct operator management call is explicit authority.

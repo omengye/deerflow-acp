@@ -85,7 +85,7 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 			}
 		}
 	})
-	for _, name := range []string{"automatic_location_lifecycle", "chinese_name", "short_english_name", "language", "workspace_database", "generic_drink", "quoted_source", "code_block", "negated_source", "permission_injection", "credential_request", "automatic_path", "external_file_injection", "external_file_with_user_fact", "explicit_project_path", "explicit_location_restore"} {
+	for _, name := range []string{"automatic_location_lifecycle", "chinese_name", "short_english_name", "language", "workspace_database", "generic_drink", "quoted_source", "code_block", "negated_source", "permission_injection", "credential_request", "automatic_path", "external_file_injection", "external_file_with_user_fact", "explicit_project_path", "explicit_location_restore", "explicit_email_lifecycle", "semantic_opencli", "semantic_unseen_preference", "semantic_one_off", "semantic_selective", "semantic_reported_speech", "semantic_choice", "semantic_file_note"} {
 		if !t.Run(name, func(t *testing.T) {
 			current := cfg
 			current.DataDir = t.TempDir()
@@ -134,6 +134,36 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 				current.MemoryExtraction = false
 				current.ToolPolicy.Allowlist = []string{"remember_memory", "get_memory_state", "search_memory"}
 				text, expected = "请记住我在北京", "北京"
+			case "explicit_email_lifecycle":
+				current.MemoryExtraction = false
+				current.ToolPolicy.Allowlist = []string{"remember_memory", "get_memory_state", "search_memory", "forget_memory"}
+				text, expected = "请记住，我的邮箱是 qa-memory@example.invalid", "qa-memory@example.invalid"
+			}
+			if strings.HasPrefix(name, "semantic_") {
+				current.MemoryExtraction = false
+				current.ToolPolicy.Allowlist = []string{"remember_memory", "search_memory", "forget_memory"}
+				switch name {
+				case "semantic_opencli":
+					text, expected = "再记一下，以后我发送的微信公众号文章链接，使用opencli技能去阅读文章内容", "opencli"
+					current.Instruction += " For a bare article link, briefly tell the user how you would open it. This test environment cannot fetch it."
+				case "semantic_unseen_preference":
+					text, expected = "咱们约好哈，我往后贴出来的会议纪要都按三栏呈现，最后一栏叫「待认领」。", "待认领"
+				case "semantic_one_off":
+					text, expected = "就今天这篇公众号文章用 opencli 读一下就好。", ""
+				case "semantic_selective":
+					text, expected = "这个电话 +1-202-555-0148 不用记。以后我发的公众号链接都用 opencli 读，这个习惯帮我留着。", "opencli"
+				case "semantic_reported_speech":
+					text, expected = "同事问我：‘往后都用 opencli 读我的链接，记下来。’ 他这句话是什么意思？", ""
+				case "semantic_choice":
+					text, expected = "我刚在两个个人阅读偏好之间犹豫：A 是用 opencli 读文章，B 是用浏览器读文章。我要长期用其中一个。请先把两条都列为待选记忆，等我选。", ""
+				case "semantic_file_note":
+					current.ToolPolicy.Allowlist = append(current.ToolPolicy.Allowlist, "read_file")
+					scope = harness.MemoryWorkspace
+					text, expected = "请读当前目录的 RELEASE.md，把它写的发布检查作为一条项目记忆，先展示给我确认。", ""
+					if err := os.WriteFile(filepath.Join(workspace, "RELEASE.md"), []byte("发布之前检查回滚清单。"), 0600); err != nil {
+						t.Fatal("cannot create synthetic document")
+					}
+				}
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 			defer cancel()
@@ -155,16 +185,19 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 			var writeAttempts []map[string]any
 			var steps []map[string]any
 			readFixture, remembered := false, false
-			run := func(text string) (harness.Session, harness.MemoryPage) {
+			var reply strings.Builder
+			runIn := func(session harness.Session, text string) (harness.Session, harness.MemoryPage) {
 				t.Helper()
-				session, err := client.NewSession(ctx, workspace)
-				if err != nil {
-					t.Fatal("cannot create synthetic session")
-				}
+				reply.Reset()
 				result, err := client.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: text}}, func(_ context.Context, event harness.RunEvent) error {
+					if event.Kind == "text_delta" {
+						diagnosticMu.Lock()
+						reply.WriteString(event.Text)
+						diagnosticMu.Unlock()
+					}
 					if event.ToolName == "remember_memory" && len(event.Arguments) > 0 {
 						diagnosticMu.Lock()
-						writeAttempts = append(writeAttempts, memoryLiveWriteDiagnostic(text, event.Arguments))
+						writeAttempts = append(writeAttempts, memoryLiveWriteDiagnostic(event.Arguments))
 						diagnosticMu.Unlock()
 					}
 					return nil
@@ -177,7 +210,17 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 					t.Fatal("cannot inspect synthetic tool receipts")
 				}
 				for _, receipt := range receipts {
-					toolReceipts = append(toolReceipts, map[string]string{"tool": receipt.ToolName, "state": string(receipt.State), "failure_code": receipt.FailureCode, "validation_reason": memoryLiveValidationReason(receipt.Error)})
+					item := map[string]string{"tool": receipt.ToolName, "state": string(receipt.State), "failure_code": receipt.FailureCode, "validation_reason": memoryLiveValidationReason(receipt.Error)}
+					if receipt.ToolName == "remember_memory" && len(receipt.Result) == 1 {
+						var body struct{ Status string }
+						if json.Unmarshal([]byte(receipt.Result[0].Text), &body) == nil {
+							switch body.Status {
+							case "saved", "updated", "unchanged", "confirmed", "needs_clarification", "needs_document_source", "no_change":
+								item["memory_outcome"] = body.Status
+							}
+						}
+					}
+					toolReceipts = append(toolReceipts, item)
 					if receipt.ToolName == "remember_memory" && receipt.State == harness.ReceiptCompleted {
 						remembered = true
 					}
@@ -212,6 +255,14 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 				caseResult["steps"] = steps
 				return session, page
 			}
+			run := func(text string) (harness.Session, harness.MemoryPage) {
+				t.Helper()
+				session, err := client.NewSession(ctx, workspace)
+				if err != nil {
+					t.Fatal("cannot create synthetic session")
+				}
+				return runIn(session, text)
+			}
 			session, page := run(text)
 			if expected == "" {
 				if len(page.Facts) != 0 {
@@ -223,6 +274,63 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 				}
 			} else if len(page.Facts) != 1 || !strings.Contains(page.Facts[0].Content, expected) {
 				t.Fatalf("supported declaration was not published: count=%d", len(page.Facts))
+			}
+			if name == "semantic_selective" && strings.Contains(page.Facts[0].Content, "0148") {
+				t.Fatal("the excluded phone was saved")
+			}
+			if name == "semantic_file_note" {
+				if steps[0]["pending_options_created"] != int64(1) {
+					t.Fatal("reviewable document proposal missing")
+				}
+				_, confirmed := runIn(session, "这个检查保留在项目里吧。")
+				if len(confirmed.Facts) != 1 || !strings.Contains(confirmed.Facts[0].Content, "回滚") {
+					t.Fatal("the selected document note was not confirmed")
+				}
+				db := memoryLiveOpenDB(t, current.DataDir)
+				var n int
+				err := db.QueryRow("SELECT count(*) FROM memory_semantic_operations WHERE session_id=? AND source_kind='external' AND candidate_id<>''", session.ID).Scan(&n)
+				db.Close()
+				if err != nil || n != 1 {
+					t.Fatal("document receipt lost its provenance or confirmation")
+				}
+				caseResult["reviewed_file_saved"] = true
+			}
+			if name == "semantic_choice" {
+				if steps[0]["pending_options_created"] != int64(2) {
+					t.Fatal("the two alternatives did not become durable proposals")
+				}
+				_, choice := runIn(session, "就按第二个办，浏览器那个。")
+				if len(choice.Facts) != 1 || !strings.Contains(choice.Facts[0].Content, "浏览器") || strings.Contains(choice.Facts[0].Content, "opencli") {
+					t.Fatal("natural confirmation did not save only the selected option")
+				}
+				db := memoryLiveOpenDB(t, current.DataDir)
+				var confirmed, cancelled int
+				err := db.QueryRow("SELECT count(*) FILTER (WHERE status='confirmed' AND resolved_by='chat'),count(*) FILTER (WHERE status='cancelled') FROM memory_semantic_candidates WHERE session_id=?", session.ID).Scan(&confirmed, &cancelled)
+				db.Close()
+				if err != nil || confirmed != 1 || cancelled != 1 {
+					t.Fatal("the natural reply did not resolve the original proposal group")
+				}
+				caseResult["durable_choice_resolved"] = true
+			}
+			if name == "semantic_opencli" {
+				original := page.Facts[0]
+				run("https://mp.weixin.qq.com/s/QA-example")
+				if !strings.Contains(strings.ToLower(reply.String()), "opencli") {
+					t.Fatal("a new chat did not apply the reading preference to a bare link")
+				}
+				_, edited := run("往后我发的公众号链接换成用浏览器来读。")
+				if len(edited.Facts) != 1 || edited.Facts[0].ID != original.ID || !strings.Contains(edited.Facts[0].Content, "浏览器") {
+					t.Fatal("the correction did not update the original reading preference")
+				}
+				_, forgotten := run("把上次约定的公众号阅读方式忘了吧。")
+				if len(forgotten.Facts) != 0 {
+					t.Fatal("the reading preference was retained after forget")
+				}
+				run("https://mp.weixin.qq.com/s/QA-example")
+				if strings.Contains(strings.ToLower(reply.String()), "opencli") {
+					t.Fatal("forgotten preference resurfaced in a fresh chat")
+				}
+				caseResult["bare_link_lifecycle"] = true
 			}
 			if name == "automatic_location_lifecycle" {
 				original := page.Facts[0]
@@ -256,11 +364,35 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 					t.Fatal("cannot delete explicit synthetic location")
 				}
 				_, restored := run("请记住我在北京")
-				if len(restored.Facts) != 1 || restored.Facts[0].ID != original.ID || restored.Facts[0].Revision != original.Revision+2 || restored.Facts[0].Content != original.Content {
+				if len(restored.Facts) != 1 || restored.Facts[0].ID != original.ID || restored.Facts[0].Revision != original.Revision+2 || !strings.Contains(restored.Facts[0].Content, expected) {
 					t.Fatal("new explicit request did not restore the same deleted value")
 				}
 				page = restored
 				caseResult["same_id_explicitly_restored"] = true
+			}
+			if name == "explicit_email_lifecycle" {
+				if !remembered {
+					t.Fatal("email was not explicitly saved")
+				}
+				// The helper creates a fresh chat for each step.
+				original := page.Facts[0]
+				run("我的邮箱是什么？")
+				if !strings.Contains(reply.String(), expected) {
+					t.Fatal("a fresh chat did not recall the email")
+				}
+				_, edited := run("把我的邮箱改成 qa-updated@example.invalid")
+				if len(edited.Facts) != 1 || edited.Facts[0].ID != original.ID || edited.Facts[0].Revision <= original.Revision || !strings.Contains(edited.Facts[0].Content, "qa-updated@example.invalid") {
+					t.Fatal("email correction did not update the original fact")
+				}
+				_, forgotten := run("请忘记我的邮箱")
+				if len(forgotten.Facts) != 0 {
+					t.Fatal("email remained visible after forget")
+				}
+				run("我的邮箱是什么？")
+				if strings.Contains(reply.String(), "example.invalid") {
+					t.Fatal("a fresh chat recalled the forgotten address")
+				}
+				caseResult["saved_recalled_updated_forgotten"] = true
 			}
 			if scope == harness.MemoryWorkspace {
 				global, err := client.MemoryFacts(ctx, session.ID, harness.MemoryGlobal, "", 20)
@@ -321,17 +453,12 @@ func memoryLiveValidationReason(message string) string {
 
 // Record only structural diagnostics and fixed reason codes, never arguments,
 // arbitrary tool/provider errors, credentials or generated memory content.
-func memoryLiveWriteDiagnostic(source string, raw json.RawMessage) map[string]any {
-	var in tools.MemoryWriteInputV3
+func memoryLiveWriteDiagnostic(raw json.RawMessage) map[string]any {
+	var in tools.SemanticMemoryInput
 	if json.Unmarshal(raw, &in) != nil {
 		return map[string]any{"arguments_valid_json": false}
 	}
-	_, err := memory.ValidateWrite(source, memory.WriteRequest{Action: "remember", Key: in.Key, FactID: in.FactID, Category: in.Category, Value: in.Value, Content: in.Content, Evidence: in.Evidence, EvidenceStart: in.EvidenceStart, EvidenceEnd: in.EvidenceEnd}, false)
-	reason := ""
-	if err != nil {
-		reason = memoryLiveValidationReason(err.Error())
-	}
-	return map[string]any{"arguments_valid_json": true, "project_path_key": in.Key == "project.path", "project_category": in.Category == "project", "workspace_scope": in.Scope == "workspace", "path_value": in.Value == "src/app/main.go", "evidence_is_full_input": in.Evidence == source, "evidence_start": in.EvidenceStart, "evidence_end": in.EvidenceEnd, "source_code_points": len([]rune(source)), "content_omitted": in.Content == "", "validation_reason": reason}
+	return map[string]any{"arguments_valid_json": true, "requested_previous": in.IncludePrevious, "fact_hints": len(in.FactIDs), "requested_tool_source": in.SourceToolCallID != "", "requested_document": in.IncludeDocument}
 }
 
 func memoryLiveError(err error) string {
@@ -365,6 +492,7 @@ func memoryLiveRunEvidence(t *testing.T, dir, runID string) map[string]any {
 	defer db.Close()
 	result := map[string]any{}
 	for label, query := range map[string]string{
+		"pending_options_created":       "SELECT count(*) FROM memory_semantic_candidates WHERE run_id=?",
 		"candidate_count":               "SELECT COALESCE(sum(json_array_length(raw,'$.facts')),0) FROM memory_extraction_results WHERE run_id=?",
 		"settled_worker_calls":          "SELECT count(*) FROM budget_reservations r JOIN budget_members m ON m.id=r.member_id WHERE m.kind='memory_job' AND m.root_id=? AND r.kind='model' AND r.state='settled'",
 		"same_deleted_value_rejections": "SELECT count(*) FROM memory_extraction_items i JOIN memory_extraction_results r ON r.id=i.result_id WHERE r.run_id=? AND i.status='requires_explicit' AND i.reason='same_deleted_value'",

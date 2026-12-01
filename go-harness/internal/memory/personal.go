@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS memory_slots (
 CREATE TABLE IF NOT EXISTS memory_operations (
  operation_id TEXT PRIMARY KEY, scope_key TEXT NOT NULL, request_sha TEXT NOT NULL,
  receipt BLOB NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_explicit_evidence (
+ operation_id TEXT PRIMARY KEY REFERENCES memory_operations(operation_id) ON DELETE CASCADE,
+ source_kind TEXT NOT NULL, source_input_id TEXT NOT NULL, text_sha TEXT NOT NULL,
+ evidence_start INTEGER NOT NULL, evidence_end INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_jobs (
  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, input_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
  payload BLOB NOT NULL, result TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -88,6 +92,7 @@ func (s *Store) ChannelPreferences(ctx context.Context, workspace string) (strin
 }
 
 type Mutation struct {
+	semantic         bool            // set only by the host semantic transaction
 	Validated        *ValidatedWrite `json:"-"`
 	OperationID      string          `json:"operation_id"`
 	Action           string          `json:"action"`
@@ -120,6 +125,7 @@ type Receipt struct {
 var slotPattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,95}$`)
 
 const PersonalManagementActor = "single-user-management"
+const WorkspaceManagementActor = "workspace-management"
 
 // Canonical names keep ordinary profile corrections on the same version chain.
 func CanonicalKey(key string) string {
@@ -188,9 +194,11 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 	}
 	switch in.Action {
 	case "edit":
-		if !byID || scope.kind != GlobalScope || in.ExpectedRevision < 1 || in.Category != "" ||
-			in.Source.Kind != "operator" || in.Source.ActorID != PersonalManagementActor || in.Automatic || in.RequireSnapshot ||
-			in.Source.RunID != "" || in.Source.InputID != "" || strings.TrimSpace(in.Content) == "" ||
+		managed := scope.kind == GlobalScope && in.Source.ActorID == PersonalManagementActor ||
+			scope.kind == WorkspaceScope && in.Source.ActorID == WorkspaceManagementActor
+		operatorEdit := managed && !in.RequireSnapshot && in.Source.RunID == "" && in.Source.InputID == ""
+		if !byID || !(operatorEdit || in.semantic && in.RequireSnapshot) || in.ExpectedRevision < 1 || in.Category != "" ||
+			in.Source.Kind != "operator" || in.Automatic || strings.TrimSpace(in.Content) == "" ||
 			!utf8.ValidString(in.Content) || strings.ContainsRune(in.Content, 0) {
 			return Receipt{}, harness.ErrInvalidInput
 		}
@@ -204,7 +212,11 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 	default:
 		return Receipt{}, harness.ErrInvalidInput
 	}
-	if in.Action != "forget" && (len(in.Content) > 2048 || credentialLike.MatchString(in.Content)) {
+	maxContent := 2048
+	if in.semantic || in.Validated != nil && in.Validated.IsOpenNote() || in.Source.ActorID == PersonalManagementActor || in.Source.ActorID == WorkspaceManagementActor {
+		maxContent = MaxExplicitNoteBytes
+	}
+	if in.Action != "forget" && (len(in.Content) > maxContent || credentialLike.MatchString(in.Content)) {
 		return Receipt{}, harness.ErrInvalidInput
 	}
 	raw, _ := json.Marshal(in)
@@ -228,6 +240,25 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Receipt{}, err
+	}
+	// Tool retries can alternate between a model-suggested key and a keyless
+	// note. A single accepted input creates a given open note only once per scope.
+	if in.RequireSnapshot && in.ExpectedRevision == 0 && in.Validated != nil && in.Validated.IsOpenNote() {
+		var prior []byte
+		err = tx.QueryRowContext(ctx, `SELECT o.receipt FROM memory_operation_sources s
+ JOIN memory_operations o ON o.operation_id=s.operation_id
+ JOIN memory_explicit_evidence e ON e.operation_id=o.operation_id
+ JOIN memory_fact_revisions r ON r.fact_id=json_extract(CAST(o.receipt AS TEXT),'$.fact_id') AND r.revision=json_extract(CAST(o.receipt AS TEXT),'$.revision')
+ WHERE s.run_id=? AND s.input_id=? AND s.action='remember' AND o.scope_key=? AND r.content=? AND r.category=? AND r.policy_version=?
+ ORDER BY s.operation_id LIMIT 1`, in.Source.RunID, in.Source.InputID, scope.key, in.Content, in.Category, ExplicitNotePolicy).Scan(&prior)
+		if err == nil {
+			var r Receipt
+			err = json.Unmarshal(prior, &r)
+			return r, err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return Receipt{}, err
+		}
 	}
 	version, err := checkScope(ctx, tx, scope, true)
 	if err != nil {
@@ -253,6 +284,7 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 	superseded := false
 	var manifest InputSnapshot
 	var proof *writeProof
+	var evidence *explicitEvidence
 	if in.RequireSnapshot {
 		pinned, sourceErr := sourceScopeTx(ctx, tx, scope, in.Source, in.Action == "forget" && !in.Automatic)
 		if sourceErr != nil {
@@ -280,6 +312,49 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 			proof, err = mutationWriteProof(manifest, in)
 			if err != nil {
 				return Receipt{}, err
+			}
+			if proof != nil {
+				evidence = proof.evidence
+			}
+			if in.Action == "forget" && in.Source.PolicyVersion == ExplicitNotePolicy {
+				if parts := explicitForget.FindStringSubmatch(cleanSentence(manifest.Text)); len(parts) == 2 && !matchesTargetExactly(parts[1], f, key) {
+					if subject := noteSubject(f.Content); subject != "" && !deleted {
+						if err := uniqueNoteSubject(ctx, tx, scope, subject); err != nil {
+							return Receipt{}, err
+						}
+					}
+				}
+				text := strings.TrimSpace(manifest.Text)
+				start := utf8.RuneCountInString(manifest.Text[:strings.Index(manifest.Text, text)])
+				evidence = &explicitEvidence{kind: "current", inputID: manifest.InputID, sha: fmt.Sprintf("%x", sha256.Sum256([]byte(manifest.Text))), start: start, end: start + utf8.RuneCountInString(text)}
+			}
+			if proof != nil && proof.evidence != nil && proof.evidence.openNote {
+				e := proof.evidence
+				if e.kind != "current" && f.ID != "" {
+					var lastDelete int64
+					if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(revision),0) FROM memory_fact_revisions WHERE fact_id=? AND deleted=1", f.ID).Scan(&lastDelete); err != nil {
+						return Receipt{}, err
+					}
+					if e.priorRevision < lastDelete {
+						return Receipt{}, ErrSourceSuperseded
+					}
+				}
+				if e.editTarget != "" && (f.ID == "" || !explicitTarget(e.editTarget, f, key)) {
+					return Receipt{}, rejectWrite("edit_target")
+				}
+				if f.ID != "" && !deleted && f.Content != in.Content && !matchesTargetExactly(e.editTarget, f, key) {
+					if subject := noteSubject(f.Content); subject != "" {
+						if err := uniqueNoteSubject(ctx, tx, scope, subject); err != nil {
+							return Receipt{}, err
+						}
+					}
+				}
+				if f.ID != "" && !deleted && f.Content != in.Content && f.Revision == in.ExpectedRevision && e.editTarget == "" {
+					subject := noteSubject(in.Content)
+					if subject == "" || subject != noteSubject(f.Content) || e.kind != "current" {
+						return Receipt{}, rejectWrite("edit_target")
+					}
+				}
 			}
 		}
 	}
@@ -388,6 +463,9 @@ func (s *Store) mutateTx(ctx context.Context, tx *sql.Tx, scope Scope, in Mutati
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `UPDATE memory_inputs SET decision='explicit_action' WHERE run_id=? AND input_id=?`, in.Source.RunID, in.Source.InputID)
 		}
+	}
+	if err == nil && evidence != nil {
+		_, err = tx.ExecContext(ctx, "INSERT INTO memory_explicit_evidence(operation_id,source_kind,source_input_id,text_sha,evidence_start,evidence_end) VALUES(?,?,?,?,?,?)", in.OperationID, evidence.kind, evidence.inputID, evidence.sha, evidence.start, evidence.end)
 	}
 	return receipt, err
 }

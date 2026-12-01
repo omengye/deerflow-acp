@@ -2073,6 +2073,23 @@ impl Waku {
                 }
                 _ => None,
             };
+            let native_tool_name = activity.tool_name.as_deref().unwrap_or(&activity.title);
+            let memory_button = (activity.complete && !activity.failed && activity.mcp_server.is_none()
+                && (matches!(native_tool_name, "remember_memory" | "search_memory" | "get_memory_state")
+                    || native_tool_name == "forget_memory" && activity.output.as_deref().or(activity.detail.as_deref())
+                        .is_some_and(|output| output.contains("proposal_id")))
+                && self.selected_session().is_some_and(|s| s.provider == ProviderKind::DeerFlow))
+                .then(|| {
+                    deerflow_settings::df_button(SharedString::from(format!("activity-memory-{id}")),
+                        "管理记忆", false, false, *theme, cx, move |this: &mut Waku, _, cx| {
+                            let raw = this.selected_transcript_blocks().get(block_index)
+                                .and_then(|block| block.activities.iter().find(|item| item.id == id))
+                                .and_then(|item| item.output.as_deref().or(item.detail.as_deref()))
+                                .map(str::to_owned);
+                            this.open_chat_memory(raw.as_deref(), cx);
+                            cx.stop_propagation();
+                        })
+                });
             let shows_diff = reasoning.is_none() && activity_shows_diff(activity);
             let has_detail = reasoning
                 .is_some_and(|reasoning| !reasoning.content.trim().is_empty())
@@ -2159,6 +2176,7 @@ impl Waku {
                         })
                         .children(background_badge)
                         .children(open_file_button)
+                        .children(memory_button)
                         .when(has_detail, |element| {
                             element.child(icon(
                                 if item_expanded {

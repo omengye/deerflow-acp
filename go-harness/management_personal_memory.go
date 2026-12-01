@@ -10,6 +10,11 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
 
+func memoryManagementSource(f memory.Fact) map[string]any {
+	return map[string]any{"kind": f.Source.Kind, "run_id": f.Source.RunID, "input_id": f.Source.InputID,
+		"policy": f.Source.PolicyVersion, "provenance": memory.Provenance(f)}
+}
+
 func (c *Client) personalMemoryRow(ctx context.Context, scope memory.Scope, f memory.Fact) (map[string]any, error) {
 	key, err := c.service.Memory.FactKey(ctx, scope, f.ID)
 	if err != nil {
@@ -18,7 +23,7 @@ func (c *Client) personalMemoryRow(ctx context.Context, scope memory.Scope, f me
 	return map[string]any{
 		"id": f.ID, "key": key, "scope": "global", "revision": f.Revision,
 		"content": f.Content, "category": f.Category, "created_at": f.CreatedAt, "updated_at": f.UpdatedAt,
-		"source": map[string]any{"kind": f.Source.Kind, "run_id": f.Source.RunID, "input_id": f.Source.InputID, "policy": f.Source.PolicyVersion},
+		"source": memoryManagementSource(f),
 	}, nil
 }
 

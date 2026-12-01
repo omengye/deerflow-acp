@@ -171,6 +171,9 @@ type Config struct {
 	// selected local scope. Nil enables sharing; extraction stays local.
 	MemoryIncludeGlobal *bool
 	memoryGlobalID      string
+	// Used by compatibility fixtures to exercise a host that issued an older
+	// checkpoint. Public callers always start new runs on the current protocol.
+	memoryInitialWriteProtocol string
 	// MemoryMode is empty for the Go SDK's original injection-plus-tool surface.
 	// Desktop middleware mode injects facts; tool mode exposes search_memory.
 	MemoryMode string

@@ -164,6 +164,7 @@ impl Waku {
             self.enter_schedules(cx);
         }
         if page == SettingsPage::DeerFlowMemory {
+            self.deerflow_settings.chat_memory = None;
             self.open_global_memory(cx);
         }
         if page.is_deerflow() {
@@ -493,6 +494,9 @@ impl Waku {
             .child(match page {
                 SettingsPage::Channels => self.render_channels(cx),
                 SettingsPage::Schedules => self.render_schedules(cx),
+                SettingsPage::DeerFlowMemory if self.deerflow_settings.chat_memory.is_some() => {
+                    self.render_chat_memory(theme, cx)
+                }
                 SettingsPage::DeerFlowMemory => self.render_global_memory(theme, cx),
                 SettingsPage::DeerFlow
                 | SettingsPage::DeerFlowModels

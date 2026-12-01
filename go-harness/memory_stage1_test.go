@@ -142,7 +142,7 @@ func TestMemoryStage1ForgetByIDProducesDurableReceipt(t *testing.T) {
 	const prompt = "请忘记我之前保存的所在地"
 	var calls atomic.Int32
 	var factID string
-	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+	c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Messages []struct {
 				Role    string
@@ -463,7 +463,7 @@ func TestMemoryStage1ConcurrentSessionsPinEitherSideOfClear(t *testing.T) {
 func TestMemoryStage1StaleExplicitRestoreHasNoUncertainEffect(t *testing.T) {
 	const prompt = "请记住我在北京"
 	var calls atomic.Int32
-	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeAll}, func(w http.ResponseWriter, r *http.Request) {
+	c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeAll}, func(w http.ResponseWriter, r *http.Request) {
 		switch calls.Add(1) {
 		case 1:
 			memoryStage0Completion(t, w, "", "write_file", map[string]any{"path": "result.txt", "content": "done"})

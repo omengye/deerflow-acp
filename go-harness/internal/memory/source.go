@@ -114,6 +114,13 @@ func (s *Store) CaptureInputTx(ctx context.Context, tx *sql.Tx, req harness.RunR
 		(req.RootBudgetID != "" && req.RootBudgetID != req.RunID) {
 		return harness.ErrInvalidInput
 	}
+	if automatic {
+		var err error
+		automatic, err = sessionLearningEnabled(ctx, tx, req.Session.ID)
+		if err != nil {
+			return err
+		}
+	}
 	m := InputSnapshot{Protocol: SourceProtocol, PolicyVersion: "memory-source-delete-v1", WritePolicy: WritePolicy, RunID: req.RunID, InputID: req.InputID,
 		RelearnPolicy: RelearnPolicy,
 		SessionID:     req.Session.ID, ProfileID: profileID, Workspace: req.Session.CWD,
@@ -270,7 +277,7 @@ func sourceScopeTx(ctx context.Context, tx *sql.Tx, scope Scope, source Source, 
 func explicitActionTx(ctx context.Context, tx *sql.Tx, runID, inputID string) (bool, error) {
 	var found bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM memory_operation_sources
- WHERE run_id=? AND input_id=?)`, runID, inputID).Scan(&found)
+ WHERE run_id=?1 AND input_id=?2 UNION ALL SELECT 1 FROM memory_semantic_inputs WHERE run_id=?1 AND input_id=?2)`, runID, inputID).Scan(&found)
 	return found, err
 }
 

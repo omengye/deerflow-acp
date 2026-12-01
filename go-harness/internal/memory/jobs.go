@@ -182,7 +182,9 @@ func (s *Store) ClaimJob(ctx context.Context) (Job, error) {
 		if err := discardLegacyJobsTx(ctx, tx); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE memory_jobs SET status='completed',error_code='explicit_action' WHERE status='queued' AND run_id IN (SELECT id FROM harness_runs WHERE status='completed') AND EXISTS(SELECT 1 FROM memory_operation_sources o WHERE o.run_id=memory_jobs.run_id AND o.input_id=memory_jobs.input_id)`)
+		_, err := tx.ExecContext(ctx, `UPDATE memory_jobs SET status='completed',error_code='explicit_action' WHERE status='queued' AND run_id IN (SELECT id FROM harness_runs WHERE status='completed') AND EXISTS(
+ SELECT 1 FROM memory_operation_sources o WHERE o.run_id=memory_jobs.run_id AND o.input_id=memory_jobs.input_id
+ UNION ALL SELECT 1 FROM memory_semantic_inputs i WHERE i.run_id=memory_jobs.run_id AND i.input_id=memory_jobs.input_id)`)
 		if err != nil {
 			return err
 		}

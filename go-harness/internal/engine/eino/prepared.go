@@ -352,10 +352,13 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		handlers = append(handlers, sealer)
 	}
 	handlers = append(append(handlers, e.config.Handlers...), extensions.Handlers...)
-	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil {
+	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil || extensions.BindToolModel != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
 		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}
+		if extensions.BindToolModel != nil {
+			extensions.BindToolModel(metered)
+		}
 		if extensions.ModelHandlerFactory != nil {
 			modelHandlers, err := extensions.ModelHandlerFactory(ctx, metered)
 			if err != nil {

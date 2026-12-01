@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
@@ -50,8 +51,8 @@ func TestMemoryModelFixInstructionVersionAndPinnedV3(t *testing.T) {
 	if err = json.Unmarshal(modern.State, &state); err != nil {
 		t.Fatal(err)
 	}
-	if state.MemoryWriteProtocol != "memory-tools-v5" || !strings.Contains(modern.InstructionAppend, "project.path is a typed field") {
-		t.Fatal("new runs lack the typed path guide or its pinned instruction version")
+	if state.MemoryWriteProtocol != personalMemoryWriteProtocol || !strings.Contains(modern.InstructionAppend, personalMemoryInstructionV7) {
+		t.Fatal("new runs lack the semantic memory protocol")
 	}
 	state.MemoryWriteProtocol = "memory-tools-v3"
 	pinned, _ := json.Marshal(state)
@@ -88,6 +89,58 @@ func TestMemoryModelFixInstructionVersionAndPinnedV3(t *testing.T) {
 	if len(want) != 0 {
 		t.Fatal("pinned V3 lost a memory tool")
 	}
+	state.MemoryWriteProtocol = personalMemoryWriteProtocolV5
+	pinned, _ = json.Marshal(state)
+	v5, err := factory(t.Context(), req, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v5.Cleanup != nil {
+		defer v5.Cleanup()
+	}
+	if !bytes.Equal(v5.State, pinned) || !strings.Contains(v5.InstructionAppend, personalMemoryInstructionV5) || strings.Contains(v5.InstructionAppend, "evidence_source=previous_assistant") {
+		t.Fatal("V5 checkpoint did not keep its original instruction contract")
+	}
+	state.MemoryWriteProtocol = personalMemoryWriteProtocolV6
+	pinned, _ = json.Marshal(state)
+	v6, err := factory(t.Context(), req, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v6.Cleanup != nil {
+		defer v6.Cleanup()
+	}
+	if !bytes.Equal(v6.State, pinned) || !strings.Contains(v6.InstructionAppend, personalMemoryInstructionV6) {
+		t.Fatal("V6 checkpoint lost its original contract")
+	}
+	for _, ext := range []struct {
+		list     []tool.BaseTool
+		open     bool
+		semantic bool
+	}{{v5.Tools, false, false}, {v6.Tools, true, false}, {modern.Tools, false, true}} {
+		found := false
+		for _, candidate := range ext.list {
+			info, err := candidate.Info(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Name != "remember_memory" {
+				continue
+			}
+			found = true
+			params, err := info.ParamsOneOf.ToJSONSchema()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(params)
+			if err != nil || bytes.Contains(raw, []byte("evidence_source")) != ext.open || bytes.Contains(raw, []byte(`"evidence"`)) == ext.semantic {
+				t.Fatalf("versioned remember_memory schema, open=%v err=%v", ext.open, err)
+			}
+		}
+		if !found {
+			t.Fatal("missing versioned remember_memory")
+		}
+	}
 }
 
 func TestMemoryModelFixSDKTypedPathStillRejectsGenericValue(t *testing.T) {
@@ -99,7 +152,7 @@ func TestMemoryModelFixSDKTypedPathStillRejectsGenericValue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			text := "请记住项目路径是 src/app/main.go"
 			var calls atomic.Int32
-			c, session := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+			c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
 					memoryStage0Completion(t, w, "", "remember_memory", map[string]any{"scope": "workspace", "key": "project.path", "category": "project", "value": value, "evidence": text, "evidence_start": 0, "evidence_end": len([]rune(text)), "expected_revision": 0})
 					return

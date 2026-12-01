@@ -79,7 +79,7 @@ func TestMemoryStage5SDKExplicitToolPreservesRestoreAuthority(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var calls atomic.Int32
-			c, session := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+			c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
 					memoryStage0Completion(t, w, "", "remember_memory", map[string]any{"scope": "global", "key": "city", "category": "profile", "value": "北京", "evidence": text, "evidence_start": 0, "evidence_end": len([]rune(text)), "expected_revision": 2})
 					return

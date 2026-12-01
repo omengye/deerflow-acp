@@ -51,6 +51,10 @@ func (s *Store) Stage(ctx context.Context, runID, inputID, attemptID string, pro
 	}
 	return optionalTransact(ctx, s.db, func(tx *sql.Tx) error {
 		var actualInput, workspace, sessionID, state string
+		semantic, err := semanticDisposition(ctx, tx, InputSnapshot{RunID: runID, InputID: inputID})
+		if err != nil || semantic != "" {
+			return err
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT r.input_id,s.cwd,r.session_id FROM harness_runs r JOIN harness_sessions s ON s.id=r.session_id WHERE r.id=?`, runID).Scan(&actualInput, &workspace, &sessionID); err != nil {
 			return err
 		}
@@ -189,6 +193,16 @@ func (s *Store) SettleStagingTx(ctx context.Context, tx *sql.Tx, runID, attemptI
 	if len(items) > 8 {
 		return 0, harness.ErrInvalidInput
 	}
+	var semantic string
+	if len(items) > 0 {
+		semantic, err = semanticDisposition(ctx, tx, InputSnapshot{RunID: runID, InputID: items[0].inputID})
+		if err != nil {
+			return 0, err
+		}
+		if semantic != "" {
+			promote = false
+		}
+	}
 	promoted := 0
 	scopeChanged := false
 	legacySourceMissing := false
@@ -280,6 +294,9 @@ func (s *Store) SettleStagingTx(ctx context.Context, tx *sql.Tx, runID, attemptI
 		}
 	}
 	auditStatus := "discarded"
+	if semantic != "" {
+		auditStatus = "explicit_action"
+	}
 	if promote {
 		auditStatus = "deduplicated"
 		if legacySourceMissing {

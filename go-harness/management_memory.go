@@ -4,12 +4,79 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 )
+
+func (c *Client) managementSessionLearning(ctx context.Context, r localhost.ManagementRequest) (any, error) {
+	var in struct {
+		Operation string `json:"operation"`
+		SessionID string `json:"session_id"`
+		Enabled   *bool  `json:"enabled"`
+	}
+	if err := decodeManagement(r, &in, "session_id", "enabled"); err != nil {
+		return nil, err
+	}
+	if c.service.Memory == nil || in.Enabled == nil {
+		return nil, managementInvalid("session memory learning requires an enabled flag and an available store")
+	}
+	id, err := managementID(r.Fields, "session_id")
+	if err != nil {
+		return nil, err
+	}
+	x, err := c.service.Store.ManagementSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	scopes, err := c.managementMemoryScopes(x)
+	if err != nil {
+		return nil, err
+	}
+	if err = c.service.Memory.SetSessionLearning(ctx, id, *in.Enabled); err != nil {
+		return nil, err
+	}
+	return c.managementMemorySnapshot(ctx, x, scopes)
+}
+
+func (c *Client) managementMemoryTargets(ctx context.Context, session harness.Session, scopes []managementScope, raw json.RawMessage) (any, error) {
+	var targets []struct {
+		Scope harness.MemoryScope `json:"scope"`
+		ID    string              `json:"fact_id"`
+	}
+	if err := json.Unmarshal(raw, &targets); err != nil || len(targets) == 0 || len(targets) > 12 {
+		return nil, managementInvalid("memory review requires between one and twelve targets")
+	}
+	snapshot, err := c.memorySnapshotHeader(ctx, session, scopes)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[harness.MemoryScope]memory.Scope, len(scopes))
+	for _, s := range scopes {
+		allowed[s.kind] = s.scope
+	}
+	facts := make([]map[string]any, 0, len(targets))
+	for _, target := range targets {
+		scope, ok := allowed[target.Scope]
+		if !ok || len(target.ID) == 0 || len(target.ID) > 256 {
+			return nil, managementInvalid("invalid memory review target")
+		}
+		fact, err := c.service.Memory.Get(ctx, scope, target.ID)
+		if errors.Is(err, harness.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		facts = append(facts, memoryManagementFact(target.Scope, fact))
+	}
+	snapshot["memory"] = map[string]any{"facts": facts}
+	snapshot["truncated"] = false
+	return snapshot, nil
+}
 
 func (c *Client) managementMemory(ctx context.Context, request localhost.ManagementRequest) (any, error) {
 	if c.service.Memory == nil {
@@ -20,7 +87,13 @@ func (c *Client) managementMemory(ctx context.Context, request localhost.Managem
 		if key == "operation" || key == "session_id" || key == "scope" {
 			continue
 		}
+		if !mutation && key == "targets" {
+			continue
+		}
 		if mutation && (key == "fact_id" || key == "expected_revision") {
+			continue
+		}
+		if request.Operation == "memory.edit" && key == "content" {
 			continue
 		}
 		return nil, managementInvalid("unexpected memory management fields")
@@ -71,6 +144,9 @@ func (c *Client) managementMemory(ctx context.Context, request localhost.Managem
 		}
 	}
 	if !mutation {
+		if raw, ok := request.Fields["targets"]; ok {
+			return c.managementMemoryTargets(ctx, x, scopes, raw)
+		}
 		return c.managementMemorySnapshot(ctx, x, scopes)
 	}
 	factID, err := managementID(request.Fields, "fact_id")
@@ -82,8 +158,32 @@ func (c *Client) managementMemory(ctx context.Context, request localhost.Managem
 		if json.Unmarshal(raw, &expected) != nil || expected < 1 {
 			return nil, managementInvalid("invalid memory revision")
 		}
-	} else if request.Operation == "memory.promote" {
-		return nil, managementInvalid("promotion requires the reviewed memory revision")
+	} else if request.Operation == "memory.promote" || request.Operation == "memory.edit" {
+		return nil, managementInvalid("this change requires the reviewed memory revision")
+	}
+	if request.Operation == "memory.edit" {
+		if selected != harness.MemoryWorkspace || len(scopes) != 1 {
+			return nil, managementInvalid("editing project memory requires an explicit workspace scope")
+		}
+		var content string
+		if json.Unmarshal(request.Fields["content"], &content) != nil || content == "" {
+			return nil, managementInvalid("editing project memory requires content")
+		}
+		operation := memory.OperationID("workspace-management-edit", scopes[0].scope.Key(), factID, strconv.FormatInt(expected, 10), content)
+		receipt, err := c.service.Memory.Mutate(ctx, scopes[0].scope, memory.Mutation{OperationID: operation,
+			Action: "edit", FactID: factID, Content: content, ExpectedRevision: expected,
+			Source: memory.Source{ID: operation, Kind: "operator", ActorID: memory.WorkspaceManagementActor, PolicyVersion: "workspace-management-v1"},
+		})
+		if errors.Is(err, memory.ErrVersionConflict) {
+			return nil, &localhost.ManagementError{Code: "memory_conflict", Message: "memory changed; reload and review the current revision"}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if receipt.Status == "not_found" {
+			return nil, managementInvalid("memory was deleted or belongs to another workspace")
+		}
+		return c.managementMemorySnapshot(ctx, x, scopes)
 	}
 	var found *managementScope
 	var revision int64

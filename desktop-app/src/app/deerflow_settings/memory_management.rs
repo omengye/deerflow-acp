@@ -1,5 +1,39 @@
 use serde_json::{Value, json};
 
+pub(super) fn envelope(client: waku_client::DaemonClient, request: Value) -> anyhow::Result<Value> {
+    match client.request(
+        uuid::Uuid::nil(),
+        uuid::Uuid::nil(),
+        waku_client::Command::DeerFlow {
+            operation: "manage-envelope".into(),
+            input: request,
+        },
+    )? {
+        waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
+        _ => anyhow::bail!("服务响应无效"),
+    }
+}
+
+pub(super) fn source_label(source: &Value) -> &str {
+    let policy = source["policy"].as_str().unwrap_or_default();
+    match (source["kind"].as_str(), policy) {
+        (Some("model"), _) => "自动提取",
+        (_, policy) if policy.contains("legacy") => "历史导入",
+        (_, policy)
+            if policy.contains("explicit")
+                && source["run_id"].as_str().is_some_and(|id| !id.is_empty()) =>
+        {
+            "聊天中保存"
+        }
+        (Some("operator"), _) => "用户操作",
+        (Some(other), _) => other,
+        _ => "来源未记录",
+    }
+}
+
+pub(super) const FORGET_NOTICE: &str =
+    "删除后，这条记忆将退出后续召回。原始聊天记录、已生成的回答和其他范围的副本仍会保留。";
+
 pub(super) fn scope_label(scope: &str) -> &str {
     match scope {
         "global" => "全局",

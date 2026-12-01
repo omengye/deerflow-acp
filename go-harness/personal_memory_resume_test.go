@@ -86,7 +86,7 @@ func TestPersonalMemoryMutationPreservesExecutionResume(t *testing.T) {
 			}))
 			defer provider.Close()
 			ctx := context.Background()
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", MemorySingleUser: true, DisableSubagents: true, PermissionMode: harness.PermissionModeAll}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, DisableSubagents: true, PermissionMode: harness.PermissionModeAll}
 			c, err := Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)

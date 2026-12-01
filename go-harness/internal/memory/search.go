@@ -178,7 +178,13 @@ func (s *Store) searchLexical(ctx context.Context, scope Scope, terms []string, 
 	scores := []string{"0.0"}
 	args := []any{}
 	if includePreferences {
-		scores = append(scores, `CASE WHEN deerflow_unicode_lower(r.category) IN ('preference','profile') THEN 0.5 ELSE 0 END`)
+		// Core profile facts get a small prior. Free-form notes (including a
+		// corrected note) need a topical match before entering another chat.
+		scores = append(scores, `CASE WHEN deerflow_unicode_lower(r.category) IN ('preference','profile')
+ AND NOT EXISTS(SELECT 1 FROM memory_fact_revisions origin WHERE origin.fact_id=f.id AND origin.policy_version IN (?,?))
+ THEN 0.5 WHEN r.category='preference' AND EXISTS(SELECT 1 FROM memory_fact_revisions origin WHERE origin.fact_id=f.id AND origin.policy_version=?)
+ THEN 0.35 ELSE 0 END`)
+		args = append(args, ExplicitNotePolicy, SemanticNotePolicy, SemanticNotePolicy)
 	}
 	for _, term := range terms {
 		scores = append(scores, `CASE WHEN instr(deerflow_unicode_lower(r.content),?)>0 THEN 1.0 WHEN instr(deerflow_unicode_lower(r.category),?)>0 THEN 0.25 ELSE 0 END`)
