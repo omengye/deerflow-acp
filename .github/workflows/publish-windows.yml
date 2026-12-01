@@ -1,0 +1,55 @@
+name: Upload Windows release assets
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Desktop or ACP
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DeerFlow-Windows-${{ inputs.package }}-x64
+          path: dist/windows
+      - name: Verify and upload to the published release
+        working-directory: dist/windows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ inputs.package }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          packages=("DeerFlow-${PACKAGE}-Go-windows-x64.zip" "DeerFlow-${PACKAGE}-Go-source.zip")
+          if [[ "$PACKAGE" == Desktop ]]; then
+            shopt -s nullglob
+            installers=(DeerFlow-Desktop-*-windows-x64-Setup.exe)
+            if (( ${#installers[@]} != 1 )); then
+              echo "Expected one Windows desktop installer, found ${#installers[@]}" >&2
+              exit 1
+            fi
+            packages+=("${installers[0]}")
+          fi
+
+          files=()
+          for file in "${packages[@]}"; do
+            sha256sum "$file" | diff - <(tr -d '\r' < "$file.sha256")
+            files+=("$file" "$file.sha256")
+          done
+
+          # The commits endpoint resolves both annotated and lightweight tags.
+          ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq '.sha')
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "Release tag $RELEASE_TAG now points to $commit, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber

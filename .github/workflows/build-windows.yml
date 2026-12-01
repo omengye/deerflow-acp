@@ -37,6 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
@@ -111,6 +112,10 @@ jobs:
           }
       - name: Build and verify Windows packages
         id: build
+        env:
+          # The packaged daemon reports full paths. Use the same spelling in its tests.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: |
           New-Item -ItemType Directory -Path .build-cache/windows-release-logs -Force | Out-Null
           Start-Transcript -Path .build-cache/windows-release-logs/build.txt

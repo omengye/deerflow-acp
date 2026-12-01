@@ -116,7 +116,9 @@ Visual Studio 开发环境会使用实际安装位置，不要求 SDK 位于 C �
 
 race 进一步划分为 runtime、SDK 根包、其余 internal 包三个独立作业。其余 internal 包从 `go list` 动态获取，仅排除已单独运行的 runtime，整体范围仍为 `./internal/... ./`。
 
-在 **Actions → Build Windows MVP → Run workflow** 选择分支与包类型。`All` 在一次作业中生成桌面和 ACP 两套包。**Build Windows Desktop** 与 **Release Windows Portable ACP** 也可手动运行；发布 GitHub Release（含预发布）触发对应标签构建。手动运行只生成 artifact，不创建 Release。新文件提交到对应分支后才能在 GitHub 执行；手动工作流入口通常需要先存在于默认分支。
+发布 GitHub Release（含预发布）时，**Build Windows Desktop** 与 **Release Windows Portable ACP** 会分别检出发布标签对应的提交，在 Windows 上构建并运行回归测试。每个工作流在上传前核对标签仍指向该提交，并校验本包的 SHA-256 文件。Release 页面会收到桌面版的 6 个附件和 ACP 版的 4 个附件。某一作业失败时，可在对应的 Actions 运行页选择 **Re-run failed jobs**。
+
+在 **Actions → Build Windows MVP → Run workflow** 可以选择分支与包类型，`All` 在一次作业中生成桌面和 ACP 两套包。上述两个发布工作流也支持手动构建，产物可在该次运行的 **Artifacts** 中下载。手动工作流入口需先存在于默认分支。
 
 只需要桌面安装包时，打开 **Actions → Build Windows Desktop → Run workflow**，选择分支后运行。成功后在运行摘要点击 **Download the Windows x64 installer**，或在 **Artifacts** 下载 `DeerFlow-Windows-Installer-x64`。登录 GitHub 后下载并解压，运行其中的 `DeerFlow-Desktop-<版本>-windows-x64-Setup.exe`。该独立下载包含安装器及其 SHA-256 文件、对应源码 ZIP 及其 SHA-256 文件；Desktop 和 All 都生成这一下载入口。Actions 产物保留 14 天，过期后需重新运行工作流；正式 Release 的附件不受该保留期影响。无需配置签名证书或额外的 Repository secrets。
 
