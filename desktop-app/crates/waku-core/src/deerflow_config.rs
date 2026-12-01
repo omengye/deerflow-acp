@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
+use agent_client_protocol::schema::v1::{
+    EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -100,23 +102,54 @@ fn runtime_data_directory(user_data: &Path) -> Result<PathBuf> {
     Ok(data_dir)
 }
 
-/// Saving a server in this desktop profile authorizes its exact stdio launch.
+/// The profile authorizes the exact connection saved by the desktop user.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum ClientMcpServer {
+    Stdio(StdioMcpServer),
+    Remote(RemoteMcpServer),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ClientMcpServer {
+struct StdioMcpServer {
     name: String,
     command: PathBuf,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
-    env: Vec<ClientMcpEnv>,
+    env: Vec<McpNameValue>,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    transport: Option<String>,
+    transport: Option<StdioTransport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StdioTransport {
+    Stdio,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ClientMcpEnv {
+struct RemoteMcpServer {
+    name: String,
+    #[serde(rename = "type")]
+    transport: RemoteTransport,
+    url: String,
+    #[serde(default)]
+    headers: Vec<McpNameValue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum RemoteTransport {
+    Http,
+    Sse,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct McpNameValue {
     name: String,
     value: String,
 }
@@ -146,9 +179,13 @@ fn read_client_mcp_config(path: &Path) -> Result<(Vec<ClientMcpServer>, String)>
     Ok((servers, mcp_config_revision(&bytes)))
 }
 
-fn parse_client_mcp_config(value: &Value) -> Result<Vec<ClientMcpServer>> {
-    let servers: Vec<ClientMcpServer> = serde_json::from_value(value.clone())
-        .map_err(|_| anyhow!("会话 MCP 服务器字段结构无效；仅支持 stdio JSON 数组"))?;
+fn parse_client_mcp_config(
+    value: &Value,
+    previous: &[ClientMcpServer],
+) -> Result<Vec<ClientMcpServer>> {
+    let mut servers: Vec<ClientMcpServer> = serde_json::from_value(value.clone())
+        .map_err(|_| anyhow!("会话 MCP 服务器字段结构无效，请检查传输类型及其对应字段"))?;
+    restore_client_mcp_secrets(&mut servers, previous)?;
     validate_client_mcp_servers(&servers)?;
     Ok(servers)
 }
@@ -159,37 +196,44 @@ fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
     }
     let mut names = HashSet::new();
     for server in servers {
-        if server
-            .transport
-            .as_deref()
-            .is_some_and(|kind| kind != "stdio")
-        {
-            bail!("会话 MCP 服务器仅支持 stdio 类型");
-        }
-        if server.name.trim().is_empty()
-            || server.name.len() > 128
-            || server.name.chars().any(char::is_control)
-            || !names.insert(&server.name)
+        let name = match server {
+            ClientMcpServer::Stdio(s) => &s.name,
+            ClientMcpServer::Remote(s) => &s.name,
+        };
+        if name.trim().is_empty()
+            || name.len() > 128
+            || name.chars().any(char::is_control)
+            || !names.insert(name)
         {
             bail!("会话 MCP 服务器名称为空、重复或无效");
         }
-        if !server.command.is_absolute() {
+        match server {
+            ClientMcpServer::Remote(s) => s.validate()?,
+            ClientMcpServer::Stdio(s) => s.validate()?,
+        }
+    }
+    Ok(())
+}
+
+impl StdioMcpServer {
+    fn validate(&self) -> Result<()> {
+        if !self.command.is_absolute() {
             bail!(
                 "会话 MCP 服务器 {} 的 command 必须是绝对文件路径",
-                server.name
+                self.name
             );
         }
-        if server.args.len() > 256
-            || server.env.len() > 128
-            || server
+        if self.args.len() > 256
+            || self.env.len() > 128
+            || self
                 .args
                 .iter()
                 .any(|arg| arg.len() > 64 * 1024 || arg.contains('\0'))
         {
-            bail!("会话 MCP 服务器 {} 的参数超过限制", server.name);
+            bail!("会话 MCP 服务器 {} 的参数超过限制", self.name);
         }
         let mut env_names = HashSet::new();
-        for env in &server.env {
+        for env in &self.env {
             let key = if cfg!(windows) {
                 env.name.to_ascii_uppercase()
             } else {
@@ -202,19 +246,84 @@ fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
                 || env.value.contains('\0')
                 || !env_names.insert(key)
             {
-                bail!("会话 MCP 服务器 {} 的环境变量名称或值无效", server.name);
+                bail!("会话 MCP 服务器 {} 的环境变量名称或值无效", self.name);
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+impl RemoteMcpServer {
+    fn validate(&self) -> Result<()> {
+        let invalid_url = || {
+            anyhow!(
+                "会话 MCP 服务器 {} 需要不含用户信息或片段的 HTTP(S) 绝对地址",
+                self.name
+            )
+        };
+        let (scheme, remainder) = self.url.split_once("://").ok_or_else(invalid_url)?;
+        let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+        let parsed = url::Url::parse(&self.url).map_err(|_| invalid_url())?;
+        if !matches!(scheme, "http" | "https")
+            || !parsed.has_host()
+            || authority.is_empty()
+            || authority.contains('@')
+            || parsed.fragment().is_some()
+            || self.url.contains('\\')
+            || self
+                .url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(invalid_url());
+        }
+        if self.headers.len() > 64 {
+            bail!("会话 MCP 服务器 {} 最多配置 64 个请求头", self.name);
+        }
+        let mut names = HashSet::new();
+        for entry in &self.headers {
+            let name = entry.name.to_ascii_lowercase();
+            if name.len() > 256
+                || tungstenite::http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || entry.value.len() > 64 * 1024
+                || tungstenite::http::HeaderValue::from_bytes(entry.value.as_bytes()).is_err()
+                || matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "mcp-session-id"
+                        | "mcp-protocol-version"
+                )
+                || !names.insert(name)
+            {
+                bail!(
+                    "会话 MCP 服务器 {} 的请求头重复、被协议保留或格式无效",
+                    self.name
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn redacted_client_mcp_config(servers: &[ClientMcpServer]) -> Result<Value> {
     let mut visible = servers.to_vec();
     for server in &mut visible {
-        for env in &mut server.env {
-            if !env.value.is_empty() {
-                env.value = REDACTED_VALUE.to_owned();
+        let values = match server {
+            ClientMcpServer::Stdio(s) => &mut s.env,
+            ClientMcpServer::Remote(s) => {
+                if s.url.contains('?') {
+                    s.url = REDACTED_VALUE.to_owned();
+                }
+                &mut s.headers
+            }
+        };
+        for entry in values {
+            if !entry.value.is_empty() {
+                entry.value = REDACTED_VALUE.to_owned();
             }
         }
     }
@@ -226,26 +335,61 @@ fn restore_client_mcp_secrets(
     previous: &[ClientMcpServer],
 ) -> Result<()> {
     for server in servers {
-        for env in &mut server.env {
-            if env.value == REDACTED_VALUE {
-                let saved = previous
-                    .iter()
-                    .find(|item| {
-                        item.name == server.name
-                            && item.command == server.command
-                            && item.args == server.args
-                    })
-                    .and_then(|item| item.env.iter().find(|item| item.name == env.name))
-                    .filter(|item| !item.value.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "会话 MCP 服务器 {} 的环境变量 {} 已变化，请重新输入值",
-                            server.name,
-                            env.name
-                        )
-                    })?;
-                env.value.clone_from(&saved.value);
+        let (name, values, saved_values, header) = match server {
+            ClientMcpServer::Stdio(s) => {
+                let saved = previous.iter().find_map(|old| match old {
+                    ClientMcpServer::Stdio(old)
+                        if old.name == s.name && old.command == s.command && old.args == s.args =>
+                    {
+                        Some(old.env.as_slice())
+                    }
+                    _ => None,
+                });
+                (&s.name, &mut s.env, saved, false)
             }
+            ClientMcpServer::Remote(s) => {
+                let saved = previous.iter().find_map(|old| match old {
+                    ClientMcpServer::Remote(old)
+                        if old.name == s.name && old.transport == s.transport =>
+                    {
+                        Some(old)
+                    }
+                    _ => None,
+                });
+                if s.url == REDACTED_VALUE {
+                    let old = saved.filter(|old| old.url.contains('?')).ok_or_else(|| {
+                        anyhow!("会话 MCP 服务器 {} 的身份已变化，请重新输入地址", s.name)
+                    })?;
+                    s.url.clone_from(&old.url);
+                }
+                let saved = saved
+                    .filter(|old| old.url == s.url)
+                    .map(|old| old.headers.as_slice());
+                (&s.name, &mut s.headers, saved, true)
+            }
+        };
+        for entry in values
+            .iter_mut()
+            .filter(|entry| entry.value == REDACTED_VALUE)
+        {
+            let old = saved_values
+                .unwrap_or_default()
+                .iter()
+                .find(|old| {
+                    if header {
+                        old.name.eq_ignore_ascii_case(&entry.name)
+                    } else {
+                        old.name == entry.name
+                    }
+                })
+                .filter(|old| !old.value.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "会话 MCP 服务器 {} 的连接或凭据名称已变化，请重新输入值",
+                        name
+                    )
+                })?;
+            entry.value.clone_from(&old.value);
         }
     }
     Ok(())
@@ -253,16 +397,31 @@ fn restore_client_mcp_secrets(
 
 impl ClientMcpServer {
     fn into_acp(self) -> McpServer {
-        let env = self
-            .env
-            .into_iter()
-            .map(|entry| EnvVariable::new(entry.name, entry.value))
-            .collect();
-        McpServer::Stdio(
-            McpServerStdio::new(self.name, self.command)
-                .args(self.args)
-                .env(env),
-        )
+        match self {
+            ClientMcpServer::Stdio(s) => {
+                let env = s
+                    .env
+                    .into_iter()
+                    .map(|entry| EnvVariable::new(entry.name, entry.value))
+                    .collect();
+                McpServer::Stdio(McpServerStdio::new(s.name, s.command).args(s.args).env(env))
+            }
+            ClientMcpServer::Remote(s) => {
+                let headers = s
+                    .headers
+                    .into_iter()
+                    .map(|entry| HttpHeader::new(entry.name, entry.value))
+                    .collect();
+                match s.transport {
+                    RemoteTransport::Http => {
+                        McpServer::Http(McpServerHttp::new(s.name, s.url).headers(headers))
+                    }
+                    RemoteTransport::Sse => {
+                        McpServer::Sse(McpServerSse::new(s.name, s.url).headers(headers))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -452,14 +611,15 @@ impl Paths {
         if input["client_mcp_servers_revision"].as_str() != Some(revision.as_str()) {
             bail!("桌面 MCP 服务器配置已变化，请重新加载后保存");
         }
-        let mut servers = parse_client_mcp_config(&input["client_mcp_servers"])?;
-        restore_client_mcp_secrets(&mut servers, &previous)?;
+        let servers = parse_client_mcp_config(&input["client_mcp_servers"], &previous)?;
         for server in &servers {
-            let already_saved = previous.iter().any(|old|
-                old.name == server.name && old.command == server.command
-            );
-            if !already_saved && !server.command.is_file() {
-                bail!("会话 MCP 服务器 {} 的程序文件不存在", server.name);
+            if let ClientMcpServer::Stdio(s) = server {
+                let already_saved = previous.iter().any(|old|
+                    matches!(old, ClientMcpServer::Stdio(old) if old.name == s.name && old.command == s.command)
+                );
+                if !already_saved && !s.command.is_file() {
+                    bail!("会话 MCP 服务器 {} 的程序文件不存在", s.name);
+                }
             }
         }
         let mut serialized = serde_json::to_vec_pretty(&servers)?;
@@ -475,7 +635,7 @@ impl Paths {
             write_client_mcp_config(&self.client_mcp_config, &serialized)?;
             return Ok(saved);
         }
-        // Keep MCP environment values out of the Go YAML configuration service.
+        // Keep desktop MCP credentials out of the Go YAML configuration service.
         // Waku owns this separate file and sends the values only on ACP session setup.
         let mut config_input = input.clone();
         if let Some(object) = config_input.as_object_mut() {
@@ -1064,15 +1224,13 @@ mod tests {
         let visible = redacted_client_mcp_config(&saved).unwrap();
         assert_eq!(visible[0]["env"][0]["value"], REDACTED_VALUE);
         assert!(!visible.to_string().contains("private-token"));
-        let mut edited = parse_client_mcp_config(&visible).unwrap();
-        restore_client_mcp_secrets(&mut edited, &saved).unwrap();
-        assert_eq!(edited[0].env[0].value, "private-token");
-        let mut retargeted = parse_client_mcp_config(&visible).unwrap();
-        retargeted[0].args = vec!["different".into()];
-        assert!(restore_client_mcp_secrets(&mut retargeted, &saved).is_err());
-        let mut retargeted = parse_client_mcp_config(&visible).unwrap();
-        retargeted[0].command = root.join("other-executable");
-        assert!(restore_client_mcp_secrets(&mut retargeted, &saved).is_err());
+        let edited = parse_client_mcp_config(&visible, &saved).unwrap();
+        let mut retargeted = visible.clone();
+        retargeted[0]["args"] = json!(["different"]);
+        assert!(parse_client_mcp_config(&retargeted, &saved).is_err());
+        let mut retargeted = visible.clone();
+        retargeted[0]["command"] = json!(root.join("other-executable"));
+        assert!(parse_client_mcp_config(&retargeted, &saved).is_err());
         let wire = serde_json::to_value(edited.into_iter().map(ClientMcpServer::into_acp).collect::<Vec<_>>()).unwrap();
         assert_eq!(wire[0]["name"], "workspace");
         assert_eq!(wire[0]["env"][0]["value"], "private-token");
@@ -1092,14 +1250,85 @@ mod tests {
     }
 
     #[test]
-    fn client_mcp_config_rejects_network_and_unknown_fields_without_echoing_secrets() {
-        let invalid = json!([{
-            "name":"remote", "type":"http", "url":"https://example.invalid/mcp",
-            "command":"secret-token"
-        }]);
-        let error = parse_client_mcp_config(&invalid).unwrap_err().to_string();
-        assert!(!error.contains("secret-token"));
-        assert!(parse_client_mcp_config(&json!([{"name":"x","command":"relative"}])).is_err());
+    fn client_mcp_config_rejects_invalid_variants_and_headers_without_echoing_secrets() {
+        for server in [
+            json!({"type":"http","name":"remote","url":"https://example.invalid","command":"fixture-secret"}),
+            json!({"name":"remote","url":"https://example.invalid"}),
+            json!({"name":"local","command":"relative"}),
+            json!({"type":"sse","name":"remote","url":"https://fixture-secret@example.invalid"}),
+            json!({"type":"http","name":"remote","url":"file:///fixture-secret"}),
+            json!({"type":"http","name":"remote","url":"https://example.invalid/#fixture-secret"}),
+            json!({"type":"sse","name":"remote","url":"https://example.invalid","unknown":"fixture-secret"}),
+            json!({"type":"http","name":"remote","url":"https://example.invalid","headers":[{"name":"X-Key","value":"1"},{"name":"x-key","value":"fixture-secret"}]}),
+            json!({"type":"http","name":"remote","url":"https://example.invalid","headers":[{"name":"Host","value":"fixture-secret"}]}),
+            json!({"type":"http","name":"remote","url":"https://example.invalid","headers":[{"name":"X-Key","value":"fixture-secret\r\nBad: yes"}]}),
+        ] {
+            let error = parse_client_mcp_config(&json!([server]), &[])
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("fixture-secret"));
+        }
+    }
+
+    #[test]
+    fn desktop_mcp_saves_remote_servers_and_binds_hidden_headers_to_the_exact_endpoint() {
+        let root =
+            std::env::temp_dir().join(format!("deerflow-remote-mcp-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_root(root.clone()).unwrap();
+        std::fs::create_dir_all(paths.client_mcp_config.parent().unwrap()).unwrap();
+        let servers = json!([
+            {"name":"local","command":std::env::current_exe().unwrap()},
+            {"name":"remote","type":"http","url":"https://example.invalid/mcp?tenant=fixture-query","headers":[{"name":"X-Key","value":"fixture-value"}]},
+            {"name":"events","type":"sse","url":"https://example.invalid/events"}
+        ]);
+        let saved = paths
+            .save_config_document(
+                "save-mcp",
+                &json!({
+                    "client_mcp_servers":servers,"client_mcp_servers_revision":""
+                }),
+            )
+            .unwrap();
+        let mut visible = saved["client_mcp_servers"].clone();
+        assert_eq!(visible[1]["url"], REDACTED_VALUE);
+        assert_eq!(visible[1]["headers"][0]["value"], REDACTED_VALUE);
+        assert!(!saved.to_string().contains("fixture-query"));
+        assert!(!saved.to_string().contains("fixture-value"));
+        assert_eq!(visible[2]["url"], servers[2]["url"]);
+        visible[1]["headers"][0]["name"] = json!("x-key");
+        let (stored, revision) = read_client_mcp_config(&paths.client_mcp_config).unwrap();
+        let wire = parse_client_mcp_config(&visible, &stored)
+            .unwrap()
+            .into_iter()
+            .map(|s| serde_json::to_value(s.into_acp()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(wire[1]["type"], "http");
+        assert_eq!(wire[1]["url"], servers[1]["url"]);
+        assert_eq!(wire[1]["headers"][0]["value"], "fixture-value");
+        assert_eq!(wire[2]["type"], "sse");
+        assert_eq!(wire[2]["headers"], json!([]));
+        for (field, replacement) in [
+            ("type", "sse"),
+            ("name", "renamed"),
+            ("url", "https://example.invalid/mcp?tenant=other"),
+            ("url", "https://example.invalid/other"),
+            ("url", "https://other.invalid/mcp"),
+        ] {
+            let mut changed = visible.clone();
+            changed[1][field] = json!(replacement);
+            assert!(parse_client_mcp_config(&changed, &stored).is_err());
+        }
+        visible[1]["headers"][0]["value"] = json!("fixture-rotated");
+        let rotated = paths
+            .save_config_document(
+                "save-mcp",
+                &json!({
+                    "client_mcp_servers":visible,"client_mcp_servers_revision":revision
+                }),
+            )
+            .unwrap();
+        assert_ne!(rotated["client_mcp_servers_revision"], revision);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

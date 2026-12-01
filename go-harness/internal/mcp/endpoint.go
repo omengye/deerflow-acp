@@ -109,7 +109,17 @@ func (m *Manager) connect(ctx context.Context, b *binding, cwd string, cfg harne
 		u, _ := url.Parse(cfg.URL)
 		e.http = &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: m.policy.ConnectTimeout, ExpectContinueTimeout: time.Second}
 		e.http.ResponseHeaderTimeout = m.policy.ConnectTimeout
-		client := &http.Client{Transport: &credentialTransport{base: e.http, endpoint: u, headers: cfg.Headers, lifetime: lifetime, closeTimeout: max(time.Millisecond, m.policy.CloseTimeout/2)}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("MCP redirects are disabled") }}
+		requests := &credentialTransport{base: e.http, endpoint: u, headers: cfg.Headers, lifetime: lifetime, closeTimeout: max(time.Millisecond, m.policy.CloseTimeout/2)}
+		if desktopID != "" && m.desktop != nil {
+			// SDK background requests (including cleanup) also carry headers.
+			// Consult the current profile before each outbound request.
+			requests.authorized = func() bool {
+				grants, err := m.desktop.grants()
+				grant, exists := grants[cfg.Name]
+				return err == nil && exists && grant.matches(cfg)
+			}
+		}
+		client := &http.Client{Transport: requests, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("MCP redirects are disabled") }}
 		if cfg.Transport == "http" {
 			transport = &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: client}
 		} else {
@@ -131,6 +141,9 @@ func (m *Manager) connect(ctx context.Context, b *binding, cwd string, cfg harne
 	client := sdk.NewClient(&sdk.Implementation{Name: "deerflow-go", Version: "0.1.0"}, options)
 	var err error
 	phase := "启动或协议握手"
+	if cfg.Transport != "stdio" {
+		phase = "连接端点或协议握手"
+	}
 	e.client, err = client.Connect(lifetime, e.transport, nil)
 	if err == nil {
 		phase = "读取工具列表"
@@ -178,11 +191,15 @@ type credentialTransport struct {
 	headers      map[string]string
 	lifetime     context.Context
 	closeTimeout time.Duration
+	authorized   func() bool
 }
 
 func (t *credentialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !strings.EqualFold(req.URL.Host, t.endpoint.Host) || req.URL.Scheme != t.endpoint.Scheme {
 		return nil, errors.New("MCP endpoint origin changed")
+	}
+	if t.authorized != nil && !t.authorized() {
+		return nil, harness.ErrMCPLaunchDenied
 	}
 	// The SDK detaches streamable-HTTP background requests from Connect's
 	// context. Tie their response bodies back to this endpoint's lifetime.

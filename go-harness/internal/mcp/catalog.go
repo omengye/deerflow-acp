@@ -99,8 +99,15 @@ func (s *desktopServer) catalogKey(cwd string, file os.FileInfo) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
+// Remote MCP tool pins need a definition identity, but there is no local file
+// identity. Keep remote catalog summaries in this binding only.
+func (s *desktopServer) remoteKey(cwd string) string {
+	data, _ := json.Marshal([]any{"desktop-remote-v1", pathKey(cwd), s.config})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func (s *desktopServer) loadCatalog(ctx context.Context, m *Manager, cwd string) {
-	if s.check(m, cwd) != nil || m.catalogDB == nil || s.cacheKey == "" {
+	if s.check(m, cwd) != nil || s.config.Transport != "stdio" || m.catalogDB == nil || s.cacheKey == "" {
 		return
 	}
 	var data []byte

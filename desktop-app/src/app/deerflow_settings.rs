@@ -236,7 +236,7 @@ pub(super) struct DeerFlowSettings {
     show_more: bool,
     readiness: Option<Value>,
     selected_mcp: usize,
-    selected_mcp_env: usize,
+    selected_mcp_pair: usize,
     fields: Vec<Field>,
     input_text: Vec<String>,
     errors: HashMap<String, String>,
@@ -336,7 +336,7 @@ impl DeerFlowSettings {
             show_more: false,
             readiness: None,
             selected_mcp: 0,
-            selected_mcp_env: 0,
+            selected_mcp_pair: 0,
             fields: Vec::new(),
             input_text: vec![String::new(); FIELD_COUNT],
             errors: HashMap::new(),
@@ -1527,8 +1527,9 @@ impl Waku {
                 .as_array()
                 .map_or(0, |items| items.len().saturating_sub(1)),
         );
-        state.selected_mcp_env = state.selected_mcp_env.min(
-            doc["client_mcp_servers"][state.selected_mcp]["env"]
+        let server = &doc["client_mcp_servers"][state.selected_mcp];
+        state.selected_mcp_pair = state.selected_mcp_pair.min(
+            server[mcp_editor::pair_key(server)]
                 .as_array()
                 .map_or(0, |items| items.len().saturating_sub(1)),
         );
@@ -4227,12 +4228,12 @@ fn redact_deerflow_message(message: &str, document: Option<&Value>) -> String {
             .into_iter()
             .flatten()
         {
-            for env in server["env"].as_array().into_iter().flatten() {
-                if let Some(value) = env["value"].as_str()
-                    && !value.is_empty()
-                    && value != "__DEERFLOW_REDACTED__"
-                {
-                    secrets.push(value.to_owned());
+            if let Some(url) = server["url"].as_str().filter(|url| url.contains('?')) {
+                secrets.push(url.to_owned());
+            }
+            for key in ["env", "headers"] {
+                for entry in server[key].as_array().into_iter().flatten() {
+                    collect(&entry["value"], true, &mut secrets);
                 }
             }
         }
@@ -4398,15 +4399,24 @@ mod integrity_tests {
     }
     #[test]
     fn service_errors_hide_unsaved_and_nested_secrets() {
-        let doc = json!({"models":[{"api_key":"sk-test-private"}],"tools":[{"https_proxy":"http://fixture:proxy-secret@localhost:11808","headers":{"authorization":"Bearer local-secret"}}],"client_mcp_servers":[{"name":"fixture","env":[{"name":"MCP_KEY","value":"mcp-private"}]}]});
+        let doc = json!({
+            "models":[{"api_key":"sk-test-private"}],
+            "tools":[{"https_proxy":"http://fixture:proxy-secret@localhost:11808","headers":{"authorization":"Bearer local-secret"}}],
+            "client_mcp_servers":[
+                {"name":"fixture","env":[{"name":"MCP_KEY","value":"mcp-private"}]},
+                {"name":"remote","type":"http","url":"https://example.test/mcp?key=query-secret","headers":[{"name":"X-Foo","value":"header-secret"}]}
+            ]
+        });
         let text = redact_deerflow_message(
-            "request sk-test-private failed: Bearer local-secret mcp-private http://fixture:proxy-secret@localhost:11808",
+            "request sk-test-private failed: Bearer local-secret mcp-private http://fixture:proxy-secret@localhost:11808 https://example.test/mcp?key=query-secret header-secret",
             Some(&doc),
         );
         assert!(!text.contains("sk-test-private"));
         assert!(!text.contains("local-secret"));
         assert!(!text.contains("mcp-private"));
         assert!(!text.contains("proxy-secret"));
+        assert!(!text.contains("query-secret"));
+        assert!(!text.contains("header-secret"));
         assert!(text.contains("[REDACTED]"));
     }
     #[test]
@@ -4858,12 +4868,12 @@ impl Waku {
                 }
             } else if top == "client_mcp_servers" {
                 self.deerflow_settings.selected_mcp = index;
-                if let Some(env_index) = path
+                if let Some(pair_index) = path
                     .split('/')
                     .nth(4)
                     .and_then(|item| item.parse::<usize>().ok())
                 {
-                    self.deerflow_settings.selected_mcp_env = env_index;
+                    self.deerflow_settings.selected_mcp_pair = pair_index;
                 }
             }
         }

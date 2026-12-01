@@ -329,7 +329,7 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "MCP 服务器",
         "/client_mcp_servers",
         MCP,
-        "mcp stdio 服务器 集成"
+        "mcp stdio streamable http https sse 远程 端点 请求头 服务器 集成"
     ),
     target!(
         "子代理超时",

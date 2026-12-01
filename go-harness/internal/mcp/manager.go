@@ -95,7 +95,11 @@ func New(policy harness.MCPPolicy) (*Manager, error) {
 	return m, nil
 }
 
-func (m *Manager) MCPCapabilities() (http, sse bool) { return m.policy.AllowHTTP, m.policy.AllowSSE }
+func (m *Manager) MCPCapabilities() (http, sse bool) {
+	// A desktop profile supports both wire formats even before its first
+	// remote service is saved. prepare independently checks each destination.
+	return m.desktop != nil || m.policy.AllowHTTP, m.desktop != nil || m.policy.AllowSSE
+}
 
 // Publish a replacement under the session's idle lifecycle lease. Strict
 // client servers initialize atomically. Saved desktop programs are optional.

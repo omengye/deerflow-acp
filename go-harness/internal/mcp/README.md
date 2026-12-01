@@ -11,9 +11,10 @@ collision-resistant provider-compatible exposed names and fresh metadata copies.
   discovers tools, enforces the aggregate limit, and atomically publishes the new
   generation. Identical configuration is idempotent. Failure preserves the active
   generation. Successful publication immediately cancels stale tool wrappers.
-  Saved desktop stdio services and host stdio recipes with `startup: on_demand`
+  Saved desktop services and host stdio recipes with `startup: on_demand`
   register their definitions here. Targeted discovery or invocation starts one
-  authorized child. Concurrent requests share initialization and tool listing.
+  authorized program or connects to one remote endpoint. Concurrent requests
+  share initialization and tool listing.
 - `Release` closes that session's active and pending generations. `ReleaseOwner`
   first retires the owner, preventing late reconnects, then also closes retired
   generations. Cancellation of the caller's wait does not cancel cleanup.
@@ -127,7 +128,9 @@ Offline `tool_search` and targeted `mcp_discover` are scoped to each agent.
 With `auto`, a complete catalog of at most ten known tools is offered directly.
 Larger or incomplete catalogs offer discovery and expose up to five search hits
 at a time. The original tool handles permissions, credentials and business
-results. The SQLite cache stores discovery summaries and schema digests.
+results. The SQLite cache stores stdio discovery summaries and schema digests.
+A saved remote server keeps its catalog in the current session binding. A new
+binding discovers its tools on first use.
 Standalone clients with an empty `AllowedCommands` have no process authority.
 Every permitted command must be an absolute, existing executable. The manager
 canonicalizes its path and pins file identity when the policy is built. Arguments
@@ -141,9 +144,10 @@ credentials are excluded. Explicit `Env` entries are added for that server.
 The manager owns both pipes and reaps/terminates the direct subprocess on close.
 It does not promise to terminate independently spawned descendant processes.
 
-HTTP and SSE are **outbound MCP transports**, separately disabled unless the
-host policy enables them. They do not start an HTTP API server. Each endpoint has
-its own HTTP transport and credentials. Redirects and cross-origin SSE endpoints
+Desktop profiles authorize **outbound Streamable HTTP and SSE** per saved server
+name, transport, full URL and headers. Standalone clients require the host's
+corresponding transport permission. Each endpoint has its own HTTP transport
+and credentials. Redirects and cross-origin SSE endpoints
 are rejected. The SDK's detached HTTP operations are tied to the endpoint
 lifetime; session DELETE cleanup is bounded and its response body is closed.
 Cancelling a request or closing a network transport does not guarantee that the

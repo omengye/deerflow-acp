@@ -2643,15 +2643,25 @@ mod tests {
     #[test]
     fn deerflow_passes_client_mcp_servers_to_new_resume_and_load() {
         use agent_client_protocol::schema::v1::{
-            EnvVariable, LoadSessionResponse, McpServerStdio, NewSessionResponse,
-            ResumeSessionResponse,
+            EnvVariable, HttpHeader, LoadSessionResponse, McpServerHttp, McpServerSse,
+            McpServerStdio, NewSessionResponse, ResumeSessionResponse,
         };
         let cwd = std::env::temp_dir();
-        let servers = vec![McpServer::Stdio(
-            McpServerStdio::new("workspace", cwd.join("mcp-server"))
-                .args(vec!["serve".into()])
-                .env(vec![EnvVariable::new("MCP_TOKEN", "private")]),
-        )];
+        let servers = vec![
+            McpServer::Stdio(
+                McpServerStdio::new("workspace", cwd.join("mcp-server"))
+                    .args(vec!["serve".into()])
+                    .env(vec![EnvVariable::new("MCP_TOKEN", "private")]),
+            ),
+            McpServer::Http(
+                McpServerHttp::new("remote", "https://example.invalid/mcp")
+                    .headers(vec![HttpHeader::new("X-Key", "fixture-value")]),
+            ),
+            McpServer::Sse(McpServerSse::new(
+                "events",
+                "https://example.invalid/events",
+            )),
+        ];
         for (expected_method, existing, resume_capability) in [
             ("new", None, false),
             ("resume", Some("session-1"), true),
@@ -2694,6 +2704,7 @@ mod tests {
                 "protocolVersion": 1,
                 "agentCapabilities": {
                     "loadSession": true,
+                    "mcpCapabilities": {"http": true, "sse": true},
                     "sessionCapabilities": {"resume": if resume_capability { json!({}) } else { Value::Null }}
                 }
             }))

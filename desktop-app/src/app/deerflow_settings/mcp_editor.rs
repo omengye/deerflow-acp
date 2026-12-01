@@ -1,14 +1,44 @@
-//! Desktop stdio MCP servers and their saved launch configurations.
+//! Desktop MCP servers and their saved connection settings.
 use super::*;
 
 const MAX_SERVERS: usize = 8;
+const TRANSPORTS: [(&str, &str); 3] = [
+    ("stdio", "本地程序（stdio）"),
+    ("http", "Streamable HTTP"),
+    ("sse", "SSE"),
+];
+
+fn transport(server: &Value) -> &str {
+    server["type"].as_str().unwrap_or("stdio")
+}
+
+pub(super) fn pair_key(server: &Value) -> &'static str {
+    if transport(server) == "stdio" {
+        "env"
+    } else {
+        "headers"
+    }
+}
+
+fn switch_transport(server: &mut Value, next: &str) {
+    let name = server["name"].as_str().unwrap_or_default();
+    *server = if next == "stdio" {
+        json!({"name":name, "type":next, "command":"", "args":[], "env":[]})
+    } else {
+        let url = server["url"]
+            .as_str()
+            .filter(|url| *url != "__DEERFLOW_REDACTED__" && !url.contains('?'))
+            .unwrap_or_default();
+        json!({"name":name, "type":next, "url":url, "headers":[]})
+    };
+}
 
 pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
     if state.advanced {
         return vec![Field::new(
             "/client_mcp_servers",
             "MCP 原始配置",
-            "敏感环境值保持脱敏标记。更改服务器名称、命令或参数后，需重新填写其环境变量值。",
+            "保留脱敏标记可沿用已保存的值。更换服务器名称、启动命令、参数、传输方式或端点后，请重新填写对应凭据。",
             Kind::Json,
         )];
     }
@@ -20,42 +50,63 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
     };
     let index = state.selected_mcp.min(servers.len() - 1);
     let root = format!("/client_mcp_servers/{index}");
-    let mut fields = vec![
-        Field::new(
-            format!("{root}/name"),
-            "服务器名称",
-            "使用唯一名称",
-            Kind::Text,
-        ),
-        Field::new(
-            format!("{root}/command"),
-            "程序路径",
-            "选择本机程序，或输入可执行文件的绝对路径",
-            Kind::Text,
-        ),
-        Field::new(
-            format!("{root}/args"),
-            "启动参数",
-            "每行一个参数，行内空格保留；留空表示无参数",
-            Kind::Arguments,
-        ),
-    ];
-    if let Some(env) = servers[index]["env"]
-        .as_array()
-        .filter(|items| !items.is_empty())
-    {
-        let i = state.selected_mcp_env.min(env.len() - 1);
+    let server = &servers[index];
+    let mut fields = vec![Field::new(
+        format!("{root}/name"),
+        "服务器名称",
+        "使用唯一名称",
+        Kind::Text,
+    )];
+    let local = transport(server) == "stdio";
+    if local {
         fields.extend([
             Field::new(
-                format!("{root}/env/{i}/name"),
-                "环境变量名称",
-                "仅传入此 MCP 服务器",
+                format!("{root}/command"),
+                "程序路径",
+                "选择本机程序，或输入可执行文件的绝对路径",
                 Kind::Text,
             ),
             Field::new(
-                format!("{root}/env/{i}/value"),
-                "环境变量值",
-                "脱敏标记保留已有值；输入新值会更新凭据",
+                format!("{root}/args"),
+                "启动参数",
+                "每行一个参数，行内空格保留；留空表示无参数",
+                Kind::Arguments,
+            ),
+        ]);
+    } else {
+        fields.push(Field::new(
+            format!("{root}/url"),
+            "服务端点 URL",
+            "填写完整的 HTTP 或 HTTPS 地址。保留脱敏标记可沿用含查询参数的已保存地址。",
+            Kind::Text,
+        ));
+    }
+    let key = pair_key(server);
+    if let Some(entries) = server[key].as_array().filter(|items| !items.is_empty()) {
+        let i = state.selected_mcp_pair.min(entries.len() - 1);
+        fields.extend([
+            Field::new(
+                format!("{root}/{key}/{i}/name"),
+                if local {
+                    "环境变量名称"
+                } else {
+                    "请求头名称"
+                },
+                if local {
+                    "仅传入此 MCP 服务器"
+                } else {
+                    "例如 Authorization"
+                },
+                Kind::Text,
+            ),
+            Field::new(
+                format!("{root}/{key}/{i}/value"),
+                if local {
+                    "环境变量值"
+                } else {
+                    "请求头值"
+                },
+                "保留脱敏标记以沿用已保存的值",
                 Kind::Text,
             ),
         ]);
@@ -76,12 +127,45 @@ impl Waku {
             .and_then(|doc| doc["client_mcp_servers"].as_array());
         let selected = state.selected_mcp;
         let editable = state.can_edit_field("/client_mcp_servers") && state.errors.is_empty();
-        let mut group = df_group(theme).child(df_label("MCP 服务器", "保存后允许桌面会话按填写的参数和环境启动本地 stdio 程序。添加和移除会在聊天的下一条消息生效。", theme))
-            .child(div().flex().flex_wrap().gap(px(6.0))
-                .child(df_button("df-mcp-back", "返回工具", state.busy(), false, theme, cx, |this, _, cx| this.deerflow_select_section(Section::Tools, cx)))
-                .child(df_button("df-mcp-add", "添加服务器", !editable || servers.is_some_and(|items| items.len() >= MAX_SERVERS), false, theme, cx, |this, _, cx| this.deerflow_mcp_mutation("add", cx)))
-                .child(df_button("df-mcp-pick", "选择程序…", !editable || servers.is_none_or(|items| items.is_empty()), false, theme, cx, |this, _, cx| this.deerflow_pick_mcp_program(cx)))
-                .child(df_button("df-mcp-remove", "移除所选服务器", !editable || servers.is_none_or(|items| items.is_empty()), false, theme, cx, |this, _, cx| this.deerflow_mcp_mutation("remove", cx))));
+        let mut group = df_group(theme)
+            .child(df_label(
+                "MCP 服务器",
+                "保存后，聊天将在下一条消息使用所配置的本地程序或远程 MCP 服务。",
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(df_button(
+                        "df-mcp-back",
+                        "返回工具",
+                        state.busy(),
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.deerflow_select_section(Section::Tools, cx),
+                    ))
+                    .child(df_button(
+                        "df-mcp-add",
+                        "添加服务器",
+                        !editable || servers.is_some_and(|items| items.len() >= MAX_SERVERS),
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.deerflow_mcp_mutation("add", cx),
+                    ))
+                    .child(df_button(
+                        "df-mcp-remove",
+                        "移除所选服务器",
+                        !editable || servers.is_none_or(|items| items.is_empty()),
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.deerflow_mcp_mutation("remove", cx),
+                    )),
+            );
         if let Some(servers) = servers {
             for (index, server) in servers.iter().enumerate() {
                 let name = server["name"]
@@ -98,7 +182,7 @@ impl Waku {
                         cx,
                         move |this, _, cx| {
                             this.deerflow_settings.selected_mcp = index;
-                            this.deerflow_settings.selected_mcp_env = 0;
+                            this.deerflow_settings.selected_mcp_pair = 0;
                             this.deerflow_rebind(cx);
                             cx.notify();
                         },
@@ -107,25 +191,62 @@ impl Waku {
                     .justify_start(),
                 );
             }
-            if let Some(env) = servers
-                .get(selected)
-                .and_then(|server| server["env"].as_array())
-            {
+            if let Some(server) = servers.get(selected) {
+                let kind = transport(server);
+                let mut kinds = div().flex().flex_wrap().gap(px(6.0));
+                for (value, title) in TRANSPORTS {
+                    kinds = kinds.child(df_button(
+                        SharedString::from(format!("df-mcp-type-{value}")),
+                        title,
+                        !editable,
+                        kind == value,
+                        theme,
+                        cx,
+                        move |this, _, cx| this.deerflow_mcp_mutation(value, cx),
+                    ));
+                }
+                let local = kind == "stdio";
+                group = group
+                    .child(df_label(
+                        "传输方式",
+                        "切换方式会清除原连接的程序参数和凭据。",
+                        theme,
+                    ))
+                    .child(kinds);
+                if local {
+                    group = group.child(df_button(
+                        "df-mcp-pick",
+                        "选择程序…",
+                        !editable,
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.deerflow_pick_mcp_program(cx),
+                    ));
+                }
+                let entries = server[pair_key(server)]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
                 let mut choices = div().flex().flex_wrap().gap(px(6.0));
-                for (index, entry) in env.iter().enumerate() {
+                for (index, entry) in entries.iter().enumerate() {
                     let label = entry["name"]
                         .as_str()
                         .filter(|name| !name.is_empty())
-                        .unwrap_or("未命名变量");
+                        .unwrap_or(if local {
+                            "未命名变量"
+                        } else {
+                            "未命名请求头"
+                        });
                     choices = choices.child(df_button(
-                        SharedString::from(format!("df-mcp-env-{index}")),
+                        SharedString::from(format!("df-mcp-pair-{index}")),
                         label.to_owned(),
                         state.busy(),
-                        state.selected_mcp_env == index,
+                        state.selected_mcp_pair == index,
                         theme,
                         cx,
                         move |this, _, cx| {
-                            this.deerflow_settings.selected_mcp_env = index;
+                            this.deerflow_settings.selected_mcp_pair = index;
                             this.deerflow_rebind(cx);
                             cx.notify();
                         },
@@ -133,8 +254,12 @@ impl Waku {
                 }
                 group = group
                     .child(df_label(
-                        "环境变量",
-                        "一次编辑一个变量，已有值不会显示明文。",
+                        if local { "环境变量" } else { "请求头" },
+                        if local {
+                            "仅传给所选程序。"
+                        } else {
+                            "随请求发送至所选端点，可用于身份验证。"
+                        },
                         theme,
                     ))
                     .child(choices)
@@ -143,22 +268,30 @@ impl Waku {
                             .flex()
                             .gap(px(6.0))
                             .child(df_button(
-                                "df-mcp-env-add",
-                                "添加变量",
-                                !editable || env.len() >= 128,
+                                "df-mcp-pair-add",
+                                if local {
+                                    "添加变量"
+                                } else {
+                                    "添加请求头"
+                                },
+                                !editable || entries.len() >= if local { 128 } else { 64 },
                                 false,
                                 theme,
                                 cx,
-                                |this, _, cx| this.deerflow_mcp_mutation("env-add", cx),
+                                |this, _, cx| this.deerflow_mcp_mutation("pair-add", cx),
                             ))
                             .child(df_button(
-                                "df-mcp-env-remove",
-                                "移除所选变量",
-                                !editable || env.is_empty(),
+                                "df-mcp-pair-remove",
+                                if local {
+                                    "移除所选变量"
+                                } else {
+                                    "移除所选请求头"
+                                },
+                                !editable || entries.is_empty(),
                                 false,
                                 theme,
                                 cx,
-                                |this, _, cx| this.deerflow_mcp_mutation("env-remove", cx),
+                                |this, _, cx| this.deerflow_mcp_mutation("pair-remove", cx),
                             )),
                     );
             }
@@ -176,17 +309,27 @@ impl Waku {
             prompt: Some("选择 MCP 服务器程序".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await && let Some(path) = paths.first() {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.first()
+            {
                 let _ = this.update(cx, |this, cx| {
                     let state = &this.deerflow_settings;
-                    if state.section == Section::MCP && state.selected_mcp == selected
-                        && state.edit_generation == generation && state.can_edit_field("/client_mcp_servers") {
-                        this.deerflow_change(&format!("/client_mcp_servers/{selected}/command"), json!(path), cx);
+                    if state.section == Section::MCP
+                        && state.selected_mcp == selected
+                        && state.edit_generation == generation
+                        && state.can_edit_field("/client_mcp_servers")
+                    {
+                        this.deerflow_change(
+                            &format!("/client_mcp_servers/{selected}/command"),
+                            json!(path),
+                            cx,
+                        );
                         this.deerflow_rebind(cx);
                     }
                 });
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn deerflow_mcp_mutation(&mut self, action: &str, cx: &mut Context<Self>) {
@@ -207,27 +350,46 @@ impl Waku {
             "add" if servers.len() < MAX_SERVERS => {
                 servers.push(json!({"name":"","command":"","args":[],"env":[]}));
                 state.selected_mcp = servers.len() - 1;
-                state.selected_mcp_env = 0;
+                state.selected_mcp_pair = 0;
             }
             "remove" if state.selected_mcp < servers.len() => {
                 servers.remove(state.selected_mcp);
                 state.selected_mcp = state.selected_mcp.min(servers.len().saturating_sub(1));
-                state.selected_mcp_env = 0;
+                state.selected_mcp_pair = 0;
             }
-            "env-add" | "env-remove" => {
-                let Some(env) = servers
-                    .get_mut(state.selected_mcp)
-                    .and_then(|server| server["env"].as_array_mut())
+            "stdio" | "http" | "sse" => {
+                let Some(server) = servers.get_mut(state.selected_mcp) else {
+                    return;
+                };
+                if transport(server) == action {
+                    return;
+                }
+                switch_transport(server, action);
+                state.selected_mcp_pair = 0;
+            }
+            "pair-add" | "pair-remove" => {
+                let Some(server) = servers.get_mut(state.selected_mcp) else {
+                    return;
+                };
+                let key = pair_key(server);
+                let limit = if key == "env" { 128 } else { 64 };
+                let Some(object) = server.as_object_mut() else {
+                    return;
+                };
+                let Some(entries) = object
+                    .entry(key)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
                 else {
                     return;
                 };
-                if action == "env-add" && env.len() < 128 {
-                    env.push(json!({"name":"","value":""}));
-                    state.selected_mcp_env = env.len() - 1;
-                } else if action == "env-remove" && state.selected_mcp_env < env.len() {
-                    env.remove(state.selected_mcp_env);
-                    state.selected_mcp_env =
-                        state.selected_mcp_env.min(env.len().saturating_sub(1));
+                if action == "pair-add" && entries.len() < limit {
+                    entries.push(json!({"name":"","value":""}));
+                    state.selected_mcp_pair = entries.len() - 1;
+                } else if action == "pair-remove" && state.selected_mcp_pair < entries.len() {
+                    entries.remove(state.selected_mcp_pair);
+                    state.selected_mcp_pair =
+                        state.selected_mcp_pair.min(entries.len().saturating_sub(1));
                 } else {
                     return;
                 }
@@ -236,8 +398,48 @@ impl Waku {
         }
         state.dirty = true;
         state.edit_generation += 1;
+        state.confirm_reload = false;
         state.notice = None;
         self.deerflow_rebind(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_transport_rebuilds_the_selected_server_without_carrying_credentials() {
+        let mut server = json!({
+            "name":"docs", "command":"local", "args":["--stdio"],
+            "env":[{"name":"TOKEN","value":"old"}]
+        });
+        assert_eq!(pair_key(&server), "env");
+        switch_transport(&mut server, "http");
+        assert_eq!(
+            server,
+            json!({"name":"docs","type":"http","url":"","headers":[]})
+        );
+        assert_eq!(pair_key(&server), "headers");
+
+        server["url"] = json!("https://docs.example/mcp");
+        server["headers"] = json!([{"name":"Authorization","value":"old"}]);
+        switch_transport(&mut server, "sse");
+        assert_eq!(
+            server,
+            json!({"name":"docs","type":"sse","url":"https://docs.example/mcp","headers":[]})
+        );
+        server["url"] = json!("__DEERFLOW_REDACTED__");
+        switch_transport(&mut server, "http");
+        assert_eq!(server["url"], "");
+        server["url"] = json!("https://docs.example/mcp?key=unsaved");
+        switch_transport(&mut server, "sse");
+        assert_eq!(server["url"], "");
+        switch_transport(&mut server, "stdio");
+        assert_eq!(
+            server,
+            json!({"name":"docs","type":"stdio","command":"","args":[],"env":[]})
+        );
     }
 }

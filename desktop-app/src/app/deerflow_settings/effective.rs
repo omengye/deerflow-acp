@@ -152,11 +152,16 @@ pub(super) fn read(status: &Value) -> Vec<Row> {
         ),
         (
             "/mcp/allow_http",
-            "MCP HTTP 出站连接",
+            "ACP 客户端全局授权（MCP Streamable HTTP）",
             Section::Tools,
             false,
         ),
-        ("/mcp/allow_sse", "MCP SSE 出站连接", Section::Tools, false),
+        (
+            "/mcp/allow_sse",
+            "ACP 客户端全局授权（MCP SSE）",
+            Section::Tools,
+            false,
+        ),
         (
             "/skills/include_global",
             "加载全局技能",

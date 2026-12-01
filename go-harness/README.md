@@ -157,8 +157,10 @@ conversation and now reads it in pages. See [history pagination](internal/acp/hi
 
 ACP client MCP servers are scoped to the attached session. Use repeatable
 `--mcp-allow-command` with an absolute executable to allow client stdio servers.
-Outbound MCP HTTP/SSE need `--mcp-allow-http` / `--mcp-allow-sse`. These flags do
-not create an HTTP server. See [MCP lifecycle and policy](internal/mcp/README.md).
+Standalone clients can use `--mcp-allow-http` or `--mcp-allow-sse` to authorize
+outbound MCP connections for the corresponding transport. A desktop profile can
+authorize an individual HTTP or SSE endpoint by saving its URL and request
+headers in Settings. See [MCP lifecycle and policy](internal/mcp/README.md).
 
 The SDK and both executables default to unlimited model/tool calls, unlimited
 aggregate tokens, 4,096 output tokens per request, and no total execution time

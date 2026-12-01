@@ -113,7 +113,7 @@ func (t *mcpDiscoveryTool) Info(context.Context) (*schema.ToolInfo, error) {
 	desc := "Search the authorized local MCP catalog by keyword or exact tool name. Matching tools are available on your next step. For a cold service, use mcp_discover with one of the returned server names."
 	if t.name == "mcp_discover" {
 		params["server"] = &schema.ParameterInfo{Type: schema.String, Required: true, Desc: "Exact server name from the authorized MCP catalog."}
-		desc = "Start or reuse one specified local MCP service and discover its tools. Optionally narrow by query. Call the selected tool by its original exposed name on the next step."
+		desc = "Connect to the specified MCP service and discover its tools. Optionally narrow by query. Call the selected tool by its original exposed name on the next step."
 	}
 	return &schema.ToolInfo{Name: t.name, Desc: desc, ParamsOneOf: schema.NewParamsOneOfByParams(params)}, nil
 }

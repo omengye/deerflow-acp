@@ -16,12 +16,20 @@ import (
 )
 
 type desktopGrant struct {
-	path, target string
-	args         []string
-	env          map[string]string
+	path, target   string
+	args           []string
+	env            map[string]string
+	transport, url string
+	headers        map[string]string
 }
 
 func (g desktopGrant) matches(s harness.MCPServer) bool {
+	if g.transport != s.Transport {
+		return false
+	}
+	if g.transport != "stdio" {
+		return g.url == s.URL && maps.Equal(g.headers, s.Headers)
+	}
 	return g.path == pathKey(filepath.Clean(s.Command)) && slices.Equal(g.args, s.Args) && maps.Equal(g.env, s.Env)
 }
 
@@ -63,15 +71,18 @@ func (p *desktopPolicy) grants() (map[string]desktopGrant, error) {
 	if p.saved != nil && p.revision == revision {
 		return p.saved, nil
 	}
+	type pair struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
 	var entries []struct {
 		Name    string   `json:"name"`
 		Type    string   `json:"type"`
 		Command string   `json:"command"`
 		Args    []string `json:"args"`
-		Env     []struct {
-			Name  string `json:"name"`
-			Value string `json:"value"`
-		} `json:"env"`
+		Env     []pair   `json:"env"`
+		URL     string   `json:"url"`
+		Headers []pair   `json:"headers"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
@@ -80,7 +91,23 @@ func (p *desktopPolicy) grants() (map[string]desktopGrant, error) {
 	}
 	grants := make(map[string]desktopGrant, len(entries))
 	for _, server := range entries {
-		if _, exists := grants[server.Name]; exists || server.Name == "" || (server.Type != "" && server.Type != "stdio") {
+		if _, exists := grants[server.Name]; exists || server.Name == "" {
+			return nil, invalid("invalid desktop server definition")
+		}
+		if server.Type == "http" || server.Type == "sse" {
+			if !validEndpointURL(server.URL) || server.Command != "" || server.Args != nil || server.Env != nil || len(server.Headers) > 64 {
+				return nil, invalid("invalid desktop remote server")
+			}
+			headers := make(map[string]string, len(server.Headers))
+			for _, pair := range server.Headers {
+				if err := addHeader(headers, pair.Name, pair.Value); err != nil {
+					return nil, err
+				}
+			}
+			grants[server.Name] = desktopGrant{transport: server.Type, url: server.URL, headers: headers}
+			continue
+		}
+		if (server.Type != "" && server.Type != "stdio") || server.URL != "" || server.Headers != nil {
 			return nil, invalid("invalid desktop stdio server")
 		}
 		if !filepath.IsAbs(server.Command) {
@@ -100,7 +127,7 @@ func (p *desktopPolicy) grants() (map[string]desktopGrant, error) {
 			}
 			env[pair.Name] = pair.Value
 		}
-		grants[server.Name] = desktopGrant{path: pathKey(path), target: target, args: server.Args, env: env}
+		grants[server.Name] = desktopGrant{transport: "stdio", path: pathKey(path), target: target, args: server.Args, env: env}
 	}
 	p.revision, p.saved = revision, grants
 	return grants, nil

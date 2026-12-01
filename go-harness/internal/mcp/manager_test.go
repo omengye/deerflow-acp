@@ -148,6 +148,14 @@ func saveDesktopServers(t *testing.T, profile string, servers ...harness.MCPServ
 	}
 	entries := []any{}
 	for _, server := range servers {
+		if server.Transport == "http" || server.Transport == "sse" {
+			headers := []map[string]string{}
+			for k, v := range server.Headers {
+				headers = append(headers, map[string]string{"name": k, "value": v})
+			}
+			entries = append(entries, map[string]any{"name": server.Name, "type": server.Transport, "url": server.URL, "headers": headers})
+			continue
+		}
 		env := []map[string]string{}
 		for k, v := range server.Env {
 			env = append(env, map[string]string{"name": k, "value": v})
@@ -160,6 +168,122 @@ func saveDesktopServers(t *testing.T, profile string, servers ...harness.MCPServ
 	}
 	if err := os.WriteFile(filepath.Join(dir, "client-mcp-servers.json"), data, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDesktopRemoteGrantsAndOnDemandCalls(t *testing.T) {
+	for _, transport := range []string{"http", "sse"} {
+		t.Run(transport, func(t *testing.T) {
+			var requests, calls, wrongHeaders atomic.Int32
+			var offline atomic.Bool
+			server := fixtureServer("net", "Echo input", func(_ context.Context, args echoArgs) (string, error) {
+				calls.Add(1)
+				return "net:" + args.Value, nil
+			})
+			findServer := func(*http.Request) *sdk.Server { return server }
+			var handler http.Handler
+			if transport == "http" {
+				handler = sdk.NewStreamableHTTPHandler(findServer, &sdk.StreamableHTTPOptions{JSONResponse: true})
+			} else {
+				handler = sdk.NewSSEHandler(findServer, nil)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Header.Get("Authorization") != "Bearer "+fixtureSecret {
+					wrongHeaders.Add(1)
+				}
+				if offline.Load() && r.URL.Path == "/mcp" {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			ctx, profile := context.Background(), t.TempDir()
+			m := testManager(t, harness.MCPPolicy{})
+			defer m.Close()
+			if h, s := m.MCPCapabilities(); h || s {
+				t.Fatal("standalone manager granted remote connections by default")
+			}
+			m.SetDesktopProfile(profile)
+			if h, s := m.MCPCapabilities(); !h || !s {
+				t.Fatal("desktop must advertise both transports before the first save")
+			}
+			cfg := harness.MCPServer{Name: "remote", Transport: transport, URL: srv.URL + "/mcp?tenant=blue", Headers: map[string]string{"authorization": "Bearer " + fixtureSecret}}
+			sibling := cfg
+			sibling.Name, sibling.URL = "sibling", srv.URL+"/healthy"
+			saveDesktopServers(t, profile, cfg, sibling)
+			reject := func(s harness.MCPServer) {
+				t.Helper()
+				if err := m.Bind(ctx, "owner", "chat", profile, []harness.MCPServer{s}); !errors.Is(err, harness.ErrPermissionDenied) {
+					t.Fatalf("changed destination or credentials accepted: %v", err)
+				}
+			}
+			changed := cfg
+			changed.Name = "unsaved"
+			reject(changed)
+			changed = cfg
+			changed.URL = srv.URL + "/mcp?tenant=red"
+			reject(changed)
+			changed.URL = srv.URL + "/other?tenant=blue"
+			reject(changed)
+			changed = cfg
+			changed.Transport = map[string]string{"http": "sse", "sse": "http"}[transport]
+			reject(changed)
+			changed = cfg
+			changed.Headers = map[string]string{"Authorization": "Bearer rotated-fixture"}
+			reject(changed)
+			changed.Headers = nil
+			reject(changed)
+			if err := m.Bind(ctx, "owner", "chat", profile, []harness.MCPServer{cfg, sibling}); err != nil {
+				t.Fatal(err)
+			}
+			_, _, l, err := m.AcquireForTurn(ctx, "chat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			catalog := l.Catalog()
+			if len(catalog) != 2 || !catalog[0].CanDiscover || catalog[0].Ready || catalog[1].Ready || requests.Load() != 0 {
+				t.Fatal("binding or ordinary catalog access made a network request")
+			}
+			offline.Store(true)
+			if err := l.Discover(ctx, cfg.Name); err == nil || l.Check() != nil {
+				t.Fatalf("remote outage should only affect targeted discovery: %v", err)
+			}
+			if err := l.Discover(ctx, sibling.Name); err != nil {
+				t.Fatalf("healthy sibling unavailable: %v", err)
+			}
+			offline.Store(false)
+			if err := l.Discover(ctx, cfg.Name); err != nil {
+				t.Fatal(err)
+			}
+			catalog = l.Catalog()
+			if len(catalog) != 2 || !catalog[0].Ready || len(catalog[0].Tools) != 1 {
+				t.Fatal("missing live remote tool")
+			}
+			base, _, err := l.Pin(ctx, catalog[0].Tools[0].ToolPin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			call := func() error {
+				_, err := base.(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: `{"value":"hello"}`})
+				return err
+			}
+			if err := call(); err != nil || calls.Load() != 1 || wrongHeaders.Load() != 0 {
+				t.Fatalf("remote invocation or header forwarding failed: %v", err)
+			}
+			rotated := cfg
+			rotated.Headers = map[string]string{"Authorization": "Bearer rotated-fixture"}
+			saveDesktopServers(t, profile, rotated, sibling)
+			if err := call(); err == nil || calls.Load() != 1 {
+				t.Fatal("old tool pin survived credential rotation")
+			}
+			if remaining := l.Catalog(); len(remaining) != 1 || remaining[0].Name != sibling.Name || !remaining[0].Ready {
+				t.Fatal("rotation invalidated other saved services")
+			}
+			reject(cfg)
+		})
 	}
 }
 

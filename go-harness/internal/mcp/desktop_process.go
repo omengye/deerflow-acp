@@ -60,23 +60,33 @@ func sameProgram(a, b os.FileInfo) bool {
 	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
+func (s *desktopServer) invalidate() {
+	if s.process != nil {
+		s.process.cancel()
+	}
+	s.cards, s.complete, s.bytes, s.file, s.cacheKey = nil, false, 0, nil, ""
+}
+
 // Called under mu. Revocation or replacement immediately fences the old
 // adapters, even when the settings change while a permission dialog is open.
 func (s *desktopServer) check(m *Manager, cwd string) error {
-	allowed := s.authorized(m)
+	if !s.authorized(m) {
+		s.invalidate()
+		return harness.ErrMCPLaunchDenied
+	}
+	if s.config.Transport != "stdio" {
+		if s.cacheKey == "" {
+			s.cacheKey = s.remoteKey(cwd)
+		}
+		return nil
+	}
 	real, file, err := executable(s.config.Command)
 	valid := err == nil && pathKey(real) == pathKey(s.target)
 	if !s.saved && valid {
 		valid = sameProgram(m.allowed[pathKey(real)], file)
 	}
-	if !allowed || !valid || !sameProgram(s.file, file) {
-		if s.process != nil {
-			s.process.cancel()
-		}
-		s.cards, s.complete, s.bytes, s.file, s.cacheKey = nil, false, 0, nil, ""
-		if !allowed {
-			return harness.ErrMCPLaunchDenied
-		}
+	if !valid || !sameProgram(s.file, file) {
+		s.invalidate()
 		if !valid {
 			return &harness.MCPSetupError{Server: s.config.Name, Phase: "查找已授权的可执行文件"}
 		}
@@ -232,7 +242,9 @@ func (t *leasedTool) RetainPausedOperation(id string, check func(context.Context
 func (d *desktopProcesses) run(m *Manager, b *binding, s *desktopServer, p *desktopProcess) {
 	defer d.workers.Done()
 	config := s.config
-	config.Command = s.target
+	if config.Transport == "stdio" {
+		config.Command = s.target
+	}
 	e, err := m.connect(p.ctx, b, d.cwd, config, rand.Text())
 	defer func() {
 		p.cancel()
@@ -328,7 +340,9 @@ func (d *desktopProcesses) publish(m *Manager, b *binding, s *desktopServer, p *
 	e.desktopTools.Store(&items)
 	key := s.cacheKey
 	d.mu.Unlock()
-	m.saveCatalog(p.ctx, key, cards)
+	if s.config.Transport == "stdio" {
+		m.saveCatalog(p.ctx, key, cards)
+	}
 	return nil
 }
 

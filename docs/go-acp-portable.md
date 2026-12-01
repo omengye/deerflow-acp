@@ -168,12 +168,17 @@ terminal receipts remain uncertain and require explicit reconciliation.
 
 ## Desktop ACP client MCP
 
-In desktop Settings, open **Tools → Manage MCP servers**, add a stdio server,
-select its program, and enter any arguments and environment variables. Save
-Changes authorizes that exact launch in the current desktop profile. The next
-message in an existing chat uses the updated tools. Removing a server and
-saving withdraws its desktop authorization. A turn already in progress can
-finish. Changes confined to MCP take effect without a daemon restart.
+In desktop Settings, open **Tools → Manage MCP servers** and add a server.
+Choose **stdio** for a local executable and enter its arguments and environment.
+Choose **Streamable HTTP** or **SSE** for a remote server and enter its MCP
+endpoint URL and any required request headers. For a service that uses an API
+key, enter the header name and value supplied by that service.
+
+Save Changes authorizes that server definition in the current desktop profile.
+An existing chat picks up edits on its next message. Targeted discovery or a
+tool call connects to the selected service. Other tools remain available when
+that service is offline. Saving a removal withdraws authorization for future
+calls, including calls waiting for approval.
 
 Program upgrades at the saved path retain authorization. If a program is
 temporarily missing or its MCP handshake fails, the chat can use its other
@@ -193,8 +198,10 @@ Use an existing absolute executable path for each entry. The desktop config
 service validates this list before saving or applying the config; the bridge
 passes it to the Go daemon at startup. An ACP client can choose arguments and
 per-session environment values for an authorized command but cannot add a new
-executable to the host list. The default is disabled. HTTP and SSE client MCP
-servers are outside this desktop configuration path.
+executable to the host list. The default is disabled. Standalone ACP clients
+can receive broader outbound network access through the daemon flags
+`--mcp-allow-http` and `--mcp-allow-sse`. Saving a desktop endpoint grants
+access to that individual definition.
 
 The desktop editor stores its server definitions in
 `user-data/config/client-mcp-servers.json` and sends it with ACP session/new,
@@ -207,11 +214,18 @@ session/load, and session/resume. For example:
     "type": "stdio",
     "command": "C:/absolute/path/to/mcp-server.exe",
     "args": ["serve"],
-    "env": [{"name": "MCP_TOKEN", "value": "your-token"}]
+    "env": []
+  },
+  {
+    "name": "docs",
+    "type": "http",
+    "url": "https://mcp.example.com/mcp",
+    "headers": [{"name": "X-API-Key", "value": "your-api-key"}]
   }
 ]
 ```
 
-The runtime matches the saved server name, executable, arguments and environment.
-Settings snapshots redact environment values and preserve them when saving an
-unchanged server. Emptying the list removes the desktop tools on the next turn.
+For a remote service the runtime matches the saved name, transport, full URL
+and headers. Settings snapshots mask header values. Re-enter them after
+changing the service name, transport or endpoint. A local definition that omits
+`type` continues to use stdio.

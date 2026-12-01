@@ -64,6 +64,10 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 	seen := make(map[string]bool, len(servers))
 	out := make([]harness.MCPServer, 0, len(servers))
 	var desktopGrants map[string]desktopGrant
+	if len(servers) != 0 && m.desktop != nil {
+		// Missing or unreadable desktop definitions confer no authority.
+		desktopGrants, _ = m.desktop.grants()
+	}
 	targets := make(map[string]string)
 	for _, in := range servers {
 		if !m.hostOnly && (in.Startup != "" || in.Description != "" || in.IdleTimeoutSeconds != 0) {
@@ -98,28 +102,15 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 		}
 		headers := make(map[string]string, len(s.Headers))
 		for k, v := range s.Headers {
-			if !validHeaderName(k) || strings.ContainsAny(v, "\r\n\x00") || len(v) > 64<<10 {
-				return nil, "", invalid("header entry is invalid")
+			if err := addHeader(headers, k, v); err != nil {
+				return nil, "", err
 			}
-			name := http.CanonicalHeaderKey(k)
-			if _, ok := headers[name]; ok {
-				return nil, "", invalid("duplicate header name")
-			}
-			switch strings.ToLower(k) {
-			case "host", "content-length", "connection", "transfer-encoding", "upgrade", "mcp-session-id", "mcp-protocol-version":
-				return nil, "", invalid("reserved transport header")
-			}
-			headers[name] = v
 		}
 		s.Headers = headers
 		switch s.Transport {
 		case "stdio":
 			if s.URL != "" || len(s.Headers) > 0 {
 				return nil, "", invalid("stdio configuration cannot contain URL or headers")
-			}
-			if desktopGrants == nil && m.desktop != nil {
-				// Missing or unreadable desktop grants confer no authority.
-				desktopGrants, _ = m.desktop.grants()
 			}
 			if grant, ok := desktopGrants[s.Name]; ok && grant.matches(s) {
 				s.Command = filepath.Clean(s.Command)
@@ -133,15 +124,19 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 			}
 			s.Command = real
 		case "http", "sse":
-			if s.Transport == "http" && !m.policy.AllowHTTP || s.Transport == "sse" && !m.policy.AllowSSE {
-				return nil, "", fmt.Errorf("%w: MCP network transport is disabled", harness.ErrPermissionDenied)
-			}
 			if s.Command != "" || len(s.Args) > 0 || len(s.Env) > 0 {
 				return nil, "", invalid("network configuration cannot contain command or environment")
 			}
-			u, err := url.Parse(s.URL)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+			if !validEndpointURL(s.URL) {
 				return nil, "", invalid("endpoint must be an absolute HTTP(S) URL without userinfo or fragment")
+			}
+			if grant, ok := desktopGrants[s.Name]; ok && grant.matches(s) {
+				targets[s.Name] = "" // A saved remote service has no executable target.
+			} else if s.Transport == "http" && !m.policy.AllowHTTP || s.Transport == "sse" && !m.policy.AllowSSE {
+				if m.desktop != nil {
+					return nil, "", harness.ErrMCPLaunchDenied
+				}
+				return nil, "", fmt.Errorf("%w: MCP network transport is disabled", harness.ErrPermissionDenied)
 			}
 		default:
 			return nil, "", invalid("transport must be stdio, http or sse")
@@ -150,6 +145,27 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return &preparedServers{Servers: out, DesktopTargets: targets}, realCWD, nil
+}
+
+func validEndpointURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") && u.User == nil && !strings.Contains(raw, "#")
+}
+
+func addHeader(headers map[string]string, key, value string) error {
+	if !validHeaderName(key) || strings.ContainsAny(value, "\r\n\x00") || len(value) > 64<<10 {
+		return invalid("header entry is invalid")
+	}
+	name := http.CanonicalHeaderKey(key)
+	if _, ok := headers[name]; ok {
+		return invalid("duplicate header name")
+	}
+	switch name {
+	case "Host", "Content-Length", "Connection", "Transfer-Encoding", "Upgrade", "Mcp-Session-Id", "Mcp-Protocol-Version":
+		return invalid("reserved transport header")
+	}
+	headers[name] = value
+	return nil
 }
 
 func validHeaderName(name string) bool {
