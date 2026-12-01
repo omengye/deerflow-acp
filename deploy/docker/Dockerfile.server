@@ -60,6 +60,7 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         bash \
         ca-certificates \
+        ffmpeg \
         git \
         openssh-client \
         tini \

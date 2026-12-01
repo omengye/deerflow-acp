@@ -24,6 +24,7 @@ exec /opt/deerflow/bin/deerflow-acpd.real "$@" \
   --sandbox-allow-command=/usr/bin/npm \
   --sandbox-allow-command=/usr/bin/npx \
   --sandbox-allow-command=/usr/bin/curl \
+  --sandbox-allow-command=/usr/bin/ffmpeg \
   --sandbox-allow-command=/usr/bin/git \
   --sandbox-allow-command=/bin/bash \
   --sandbox-allow-command=/usr/bin/tar \

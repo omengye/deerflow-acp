@@ -21,6 +21,7 @@ RUN sed -i "s|http://deb.debian.org/debian-security|${DEBIAN_SECURITY_MIRROR}|g;
         nodejs \
         npm \
         curl \
+        ffmpeg \
     && python3 -m venv /opt/deerflow-skill-python \
     && /opt/deerflow-skill-python/bin/python -m pip install --no-cache-dir 'paramiko>=3.4,<5' \
     && /opt/deerflow-skill-python/bin/python -m pip check \
@@ -40,6 +41,7 @@ RUN set -eu; \
     && node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.exit(1); console.log('Node',process.versions.node)" \
     && npm --version \
     && curl --version \
+    && /usr/bin/ffmpeg -version \
     && mv /opt/deerflow/bin/deerflow-acpd /opt/deerflow/bin/deerflow-acpd.real
 
 COPY --chmod=0755 runtime/deerflow-acpd-wrapper.sh /opt/deerflow/bin/deerflow-acpd
