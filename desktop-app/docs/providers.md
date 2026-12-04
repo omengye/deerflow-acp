@@ -28,6 +28,22 @@ comment is the current reference.
 
 ## The driver contract
 
+DeerFlow connections use ACP v2 Preview over stdio for chat, model discovery,
+session lists and history replay. The driver negotiates on each new connection.
+A v2 prompt acknowledgment identifies the inserted user message. Waku keeps the
+turn open while the agent streams its response and completes it on the session's
+terminal foreground state. A peer that selects v1 continues using the v1 turn
+lifecycle.
+
+In a local DeerFlow chat, open the workspace menu below the composer to add
+or remove working directories for that session. Changes apply when the
+session is idle and Waku restores the selection when reopening the chat.
+
+To send audio, select an audio-capable model and attach a WAV or MP3 file
+using the file picker or drag and drop. New desktop profiles include an
+`OpenAI Audio` choice. For existing profiles, enable audio input on a
+compatible Chat Completions model in DeerFlow model settings.
+
 `driver::start(provider, DriverStartOptions, Sender<DriverEvent>)` returns a
 `DriverHandle`. The UI never touches a process: it sends commands through
 `DriverControl` and receives `DriverEvent`s on a `crossbeam` channel that the

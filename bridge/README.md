@@ -1,9 +1,12 @@
 # DeerFlow native ACP bridge
 
 The Rust Bridge keeps the Eino Go `deerflow-acpd` process running between ACP
-connections. It forwards stable ACP v1 over stdio and provides the existing
-draft v2 facade through `--protocol v2`. The daemon owns sessions, tools, model
-execution and persistence; the Bridge owns transport and process startup.
+connections. Its default stdio command selects ACP v2 Preview for clients
+requesting v2 or newer and serves stable v1 for v1 clients. Use `--protocol v1`
+or `--protocol v2` to pin the wire version. Use a matching Go daemon for v2.
+A successful v2 prompt response identifies the inserted user message.
+Clients can reuse an `idempotencyKey` after reconnecting to recover that ID.
+The daemon owns sessions, tools, model execution and persistence.
 
 ## Local Go daemon
 

@@ -38,17 +38,10 @@ Supported `thinking_parameter` values:
 | `enable_thinking` | `enable_thinking: true` | `enable_thinking: false` |
 | `thinking_type` | `thinking: {type: enabled}` | `thinking: {type: disabled}` |
 | `reasoning_effort` | Explicitly selected effort; default is rejected | `reasoning_effort: none` |
-| `claude` | Native thinking enabled with a token budget | Native thinking disabled |
 
 The `enable_thinking`, `thinking_type` and `reasoning_effort` contracts require an OpenAI-compatible provider.
 `reasoning_effort` requires a nonempty `reasoning_efforts` list; selecting this
-contract explicitly asserts the endpoint accepts `none`. `claude` requires a
-Claude/Anthropic provider. Its optional `thinking_budget_tokens` defaults to
-1024, must be at least 1024, and must remain below the effective output limit.
-Runtime budget exhaustion fails rather than silently disabling thinking.
-The `claude` contract is specifically the legacy manual-thinking API, not
-adaptive thinking. Claude effort (`output_config.effort`) is not yet integrated
-by this application; this does not mean the Claude API lacks effort support.
+contract explicitly asserts the endpoint accepts `none`.
 Switching back to provider defaults removes overrides, never picks the first
 allowlisted level. For a shared-parameter endpoint, select a concrete level
 before enabling thinking, or return thinking to default before resetting effort.

@@ -71,7 +71,7 @@ The legacy storage state `pending_review` does not request human approval. See [
 The existing Eino security/quality reviewer recognizes the same broker. All
 content stages and behavior calls commit reservations and settle receipts at the provider boundary.
 Skill model constructors disable provider SDK retries; retry decisions belong
-to the durable job. OpenAI and Claude HTTP failure fixtures verify this.
+to the durable job. OpenAI-compatible HTTP failure fixtures verify this.
 Ordinary conversation model constructors keep their previous retry policy.
 
 `df_skill_generation_inputs` pins the full target/source/workspace identity,

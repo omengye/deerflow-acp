@@ -65,7 +65,7 @@ winget install --id JRSoftware.InnoSetup --exact
 - 创建开始菜单快捷方式，可勾选桌面快捷方式；可从 Windows 已安装应用中卸载。安装向导目前为英文，应用首次启动仍默认简体中文。
 - `user-data` 仍在安装目录内，由应用首次启动创建。覆盖安装保留配置、密钥、历史和技能；卸载只移除安装器管理的程序文件，保留 `user-data`。安装包拒绝包含已使用目录中的个人数据。
 - 升级或卸载前先结束任务，退出桌面并停止该目录的后台服务。安装器检测到目标目录仍有进程就中止，不强杀进程；WMI 不可用时也中止。静默安装不会启动桌面或重启机器。
-- 不自动迁移已有便携版的用户数据，也不自动刷新微信插件的可执行文件哈希绑定。迁移请在所有服务停止后备份并复制 `user-data`；需要刷新微信绑定的旧包升级继续使用经审核的 `scripts/update-deerflow-desktop-go.ps1 -Restart -RefreshBundledWeChat` 流程。
+- 迁移已有便携版时，请在所有服务停止后备份并复制 `user-data`。升级已登记的内置渠道前先核对构建产物的 SHA-256。在 `scripts/update-deerflow-desktop-go.ps1` 的原有更新参数上加 `-Restart`，用 `-RefreshBundledWeChat` 刷新微信插件登记，用 `-RefreshBundledFeishu` 刷新飞书插件登记。两个开关可以同时使用。
 
 安装器校验：
 

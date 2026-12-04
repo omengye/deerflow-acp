@@ -113,7 +113,9 @@ schema version=4 / memory-index-retry-v1 新增 memory_index_failures 与 memory
 
 Flush 固定集合包含既有输入决定及旧 job，不以队列长度或事实数代替。completed/quota_skip、无 job 的 quota_skip、no_facts、requires_explicit 与显式动作都归入 skipped；预算未知保持 blocked，daily_limit/budget_held 为 pending，并保留可用时间。已保存且结算的响应只有原子发布后才完成；Flush 不驱动重放，不释放 hold，也不发起请求。
 
-恢复将 failed/cancelled 来源的 queued job 事务性标记 discarded 并保留 disposition；可恢复来源保持等待，Flush 解释为 blocked/run_unresolved。仍有在途或未知计费时保留既有预算保护。会话删除先通过现有 active/reserved/dispatched/unknown/hold 检查，再同事务标记剩余任务 discarded/session_deleted，保留 no_active_call 处置证据；该标签不表示过去未付费，也不声称释放了未知费用。删除失败会回滚任务状态与处置记录。
+恢复将 failed/cancelled 来源的 queued job 事务性标记 discarded 并保留 disposition。可恢复来源保持等待，Flush 显示 blocked/run_unresolved。
+
+从已连接的桌面会话发起删除时，如果前台对话已结束、记忆提取仍持有租约，删除请求会等待提取收尾，再重新核对执行状态、工具回执和预算。如果提取已记录请求失败、流异常结束、用量缺失或无效的结果，已释放租约，且该会话私有预算根的剩余占额都能逐笔对应这些调用，可以一起删除会话和私有账本。任务处置记录保留 `usage_state=unknown`。执行仍在进行、缺少必要回执或占额无法核对时，删除保护继续生效。其他可丢弃任务记为 discarded/session_deleted、no_active_call。删除失败会回滚任务状态与处置记录。
 
 状态字段、兼容错误与索引配置见[全局记忆说明](eino-global-memory.md#flush-与索引阶段-4)。终态索引失败可由 SDK MemoryIndexFailures 查询，当前不会自动清零相同版本的 terminal；更换模型或产生新 revision 后再建立索引。
 

@@ -1,8 +1,7 @@
 # 桌面模型信息补全
 
 桌面模型设置可以从 models.dev 的公开目录补全 `context_window`、
-`supports_vision` 和当前适配器支持的 `reasoning_efforts`。下载、缓存、匹配和
-建议界面均在桌面 Rust 中实现；沿用 Go 后端已有的配置校验和保存协议。
+`supports_vision` 和当前适配器支持的 `reasoning_efforts`。DeerFlow 服务负责下载，桌面负责缓存、匹配和展示建议。
 `supports_image_generation` 则依据内置的 Responses 官方工具支持规则补全，
 不从目录的图片输出模态或通用 `tool_call` 字段推断。
 
@@ -47,32 +46,33 @@
   服务端图片模型默认值，不强加官方模型名称。参数依据为
   [Responses API 参考](https://developers.openai.com/api/reference/resources/responses/methods/create)。
 
-本期不调整 `thinking_parameter`、思考预算、最大输出或价格。只有 OpenAI
-兼容适配器导入明确声明的 low、medium、high、xhigh、max 档位；Claude 以及
-已经配置 `thinking_parameter=reasoning_effort` 的预设保留其原档位。
+目录仅导入 OpenAI 兼容接口明确声明的 low、medium、high、xhigh、max 档位。
+已配置 `thinking_parameter=reasoning_effort` 的预设保留原档位。
 目录中的 `reasoning=true` 本身不能开启思考开关。
 
 ## 离线与失败行为
 
-目录不是启动、聊天、编辑、保存、配置校验或应用的前置条件。只有模型补全
-操作会触发目录读取，使用独立的后台任务和加载状态，不冻结设置页。
+桌面启动后在后台读取本地目录。首次使用时下载一份，随后按上次成功校验的时间，
+每 12 小时检查一次。应用关闭期间错过的更新会在下次启动时检查。
 
-- 缓存有效期为 24 小时。过期缓存可以立即展示建议，后台尝试更新；自动填入
-  只使用未过期的有效目录。离线时仍可手动采用缓存中的建议。
-- HTTP 连接超时为 2 秒，总请求超时为 5 秒；失败后暂停重试 10 分钟。
-  “刷新目录”跳过正常缓存有效期，但遵守失败冷却。
-- 同时只下载一份目录；其他请求立即使用缓存或返回正在刷新的提示，不等待
-  网络、不占用后台线程等待锁。
-- 无缓存且查询失败时，模型字段保持原样，提示继续手动配置。坏 JSON、无效
-  目录及超限响应不会覆盖最后有效缓存；写缓存失败时仍可使用本次内存结果。
-- 缓存位于系统缓存目录下的 `DeerFlow Desktop/models-dev/catalog-v1.json`，
-  不属于模型运行配置，删除后可重新下载。网络响应及缓存最多 20 MiB。
-- 请求固定访问 `https://models.dev/api.json`；配置密钥、聊天内容和自定义
-  模型端点不会提交给目录服务。远程服务模式仍由桌面电脑下载目录。
+- 打开设置、导入多个模型或重启应用都可以复用同一份缓存。缓存到期后仍可用于
+  补全，断网时也可使用最后一次成功保存的模型信息。
+- 服务器提供 ETag 或 Last-Modified 时，后续请求会带上校验信息。收到
+  HTTP 304 时只更新校验时间，收到新目录时再解析内容并替换本地快照。
+- 同一桌面进程同时只发起一次目录请求，多个首次查询共享下载结果。连接超时为
+  5 秒，总请求超时为 30 秒。失败后等待 10 分钟重试。“刷新目录”可提前检查更新。
+- 无缓存且下载失败时仍可手动配置模型。损坏的响应会保留上次有效缓存，
+  写盘失败时仍可使用本次取得的内存快照。
+- 缓存位于系统缓存目录下的 `DeerFlow Desktop/models-dev/catalog-v1.json`。
+  下载目标固定为 `https://models.dev/api.json`，请求支持 gzip 压缩，解压后的
+  目录上限为 20 MiB。服务使用已保存的 DeerFlow 统一代理与 `no_proxy` 规则，
+  关闭统一代理时沿用服务进程的环境代理。目录请求只携带缓存校验信息，代理凭据由服务端处理。
+- 自定义供应商的“获取模型”仍使用该供应商的地址与凭据，只在用户点击时发起。
 
 ## 实现与验证
 
-目录模块为 `desktop-app/src/app/deerflow_settings/models_dev.rs`；匹配和字段
+下载入口位于 `go-harness/internal/desktopconfig/models_dev.go`。桌面目录缓存位于
+`desktop-app/src/app/deerflow_settings/models_dev.rs`，匹配和字段
 映射位于 `model_metadata_logic.rs`；独立异步状态及草稿交互位于
 `model_metadata.rs`。所有目录扫描、JSON 解析、磁盘及网络操作在后台完成。
 渲染只使用已经缓存的状态，候选列表分页显示。
@@ -81,10 +81,11 @@
 编辑、删除、保存、重载和用户选择建议均可使旧结果失效；更新目录时清除旧
 候选及差异，防止目录已经移除模型后仍应用旧建议。
 
-针对性测试使用本地 HTTP fixture，不调用真实模型接口：
+Go 下载测试使用本地 HTTP 代理，桌面缓存测试使用内存中的目录响应。
 
 ```powershell
-cargo test --locked --offline --release -p waku --lib app::deerflow_settings::model
+go -C go-harness test ./internal/desktopconfig -run TestModelsDev
+cargo test --manifest-path desktop-app/Cargo.toml --locked --offline -p waku --lib app::deerflow_settings::model
 ```
 
 覆盖精确端点匹配、未知网关、显式 false/0、档位过滤、身份变化回退、旧响应、

@@ -6,7 +6,7 @@ Go/Eino harness 可以直接消费便携版的 `config.yaml`。新配置不需�
 ```yaml
 models:
   - name: primary
-    provider: openai  # openai 或 claude
+    provider: openai  # OpenAI 兼容接口
     model: your-model-id
     api_key: ${MODEL_API_KEY}
     base_url: https://your-provider.example/v1
@@ -84,11 +84,11 @@ tools:
 代理连接测试使用当前草稿，经代理访问 `https://example.com` 验证 HTTPS 连接；
 该测试忽略绕过列表，不保存配置，也不调用模型。
 
-统一代理覆盖模型请求、模型连接测试、子代理和后台维护模型，以及 `web_search`、
+统一代理覆盖 models.dev 模型目录下载、模型请求、模型连接测试、子代理和后台维护模型，以及 `web_search`、
 本地 `web_fetch`、DeepSeek Fetch 和 `image_search`。工具或搜索服务已配置的
 独立 `https_proxy` 优先于统一代理。DeepSeek Fetch 使用 DeepSeek 搜索服务的代理设置。
 启用统一代理时，绕过列表同样适用于独立代理，匹配的目标直接连接。
-关闭统一代理保留已保存地址，并恢复原有连接策略：模型可使用进程环境变量代理，
+关闭统一代理保留已保存地址，并恢复原有连接策略：模型和目录下载可使用进程环境变量代理，
 网页工具只使用其独立代理，否则直连。该设置不修改 Windows 系统代理或 PAC，
 也不会替外部浏览器、OpenCLI、shell 命令配置网络。
 

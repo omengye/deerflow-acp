@@ -10,13 +10,14 @@
 
 | 入口 | 用途 |
 | --- | --- |
-| `deerflow-desktop.exe` | Waku 桌面聊天、DeerFlow 设置、任务与技能管理 |
-| `deerflow-acp.exe` | ACP v1 stdio Bridge，多窗口共享 Go daemon；`--protocol v2` 提供 Bridge v2 适配 |
+| `deerflow-desktop.exe` | Waku 桌面聊天、DeerFlow 设置、任务与技能管理，默认使用 ACP v2 Preview 连接 DeerFlow |
+| `deerflow-acp.exe` | stdio Bridge，多窗口共享 Go daemon。默认与 v2 客户端协商 v2，与 v1 客户端协商 v1 |
 | `deerflow-acpd.exe` | 持有 SQLite 状态的 Go daemon，使用认证本地 IPC |
-| `deerflow-acp-go.exe` | 直接运行 Go ACP stdio agent |
+| `deerflow-acp-go.exe` | 独立 stdio Agent。随包 Bridge 提供 v2 协商，Go 进程直接持有运行时 |
 | `deerflow-config-go.exe` | 原生配置初始化、校验、保存与模型测试，由 Waku 调用 |
 | `go-harness/` | 可嵌入的 Go SDK |
 | `integrations/buzz/` | 原生 Go Buzz 适配器，使用官方 CLI 与 ACP v2 Bridge，独立 Windows ZIP 与 CI |
+| `deerflow-channel-feishu` | 企业自建飞书机器人。通过“设置 → 渠道 → 飞书”连接应用，配对后在私聊中派发、审批或停止任务。见[飞书配置说明](docs/channel-plugins.md#feishu)。 |
 
 Linux 的 ACP 可执行文件省略 `.exe`。客户端启动 Bridge 或直连 stdio 程序；`--start-daemon`、`--status`、`--stop-daemon` 用于管理常驻进程。
 
@@ -63,7 +64,7 @@ Waku 桌面发行构建使用 `-Configuration Release -CreateZip`，要求干净
 
 ## 配置与启动
 
-桌面首次启动使用简体中文并创建 `user-data`。在 DeerFlow 设置中填入模型 Provider、模型 ID、Base URL 和 API Key，保存并应用，然后创建会话。支持的 Provider 为 `openai`（含兼容协议服务）和 `claude`，所有模型请求均使用流式传输。记忆、子代理及技能自动维护已预配置，维护模型默认继承所选模型，无需逐项填写；升级不覆盖已有语言和配置。
+桌面首次启动使用简体中文并创建 `user-data`。在 DeerFlow 设置中填入模型 Provider、模型 ID、Base URL 和 API Key，保存并应用，然后创建会话。模型通过 `openai` 适配器接入，支持 Chat Completions 和 Responses，所有模型请求均使用流式传输。记忆、子代理及技能自动维护已预配置，维护模型默认继承所选模型，无需逐项填写；升级不覆盖已有语言和配置。
 
 需要代理时，在“设置 → 常用 → 网络代理”启用并填写代理地址，然后点击“保存更改”。统一代理用于模型、搜索和网页抓取，支持 HTTP、HTTPS、SOCKS5 及绕过地址；工具和搜索服务的独立代理优先。关闭统一代理恢复原有连接配置，详见[网络代理说明](docs/go-native-tools.md#统一网络代理)。
 

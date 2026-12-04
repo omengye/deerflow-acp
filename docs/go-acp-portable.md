@@ -57,8 +57,7 @@ execution does not require WSL.
 
 Configure a model before starting the Bridge. For an OpenAI-compatible model,
 set `DEERFLOW_MODEL`, `DEERFLOW_MODEL_API_KEY`, and optionally
-`DEERFLOW_MODEL_BASE_URL`. `DEERFLOW_MODEL_PROVIDER` defaults to `openai`; `claude`
-is also supported. Set `DEERFLOW_GO_DATA_DIR` to a private directory
+`DEERFLOW_MODEL_BASE_URL`. `DEERFLOW_MODEL_PROVIDER` defaults to `openai`. Set `DEERFLOW_GO_DATA_DIR` to a private directory
 dedicated to this Go implementation. Keep it separate from Python DeerFlow
 state. The Bridge and daemon must use the same dedicated `--runtime-dir`.
 
@@ -90,9 +89,27 @@ runtime="${XDG_RUNTIME_DIR:-$HOME/.cache}/deerflow-go-acp"
 ./deerflow-acp --runtime-dir "$runtime" --stop-daemon
 ```
 
-The default stdio protocol is stable ACP v1. Add `--protocol v2` to the Bridge
-command only for clients that require the draft v2 lifecycle. The direct Go
-stdio binary speaks stable v1. Model requests and configured MCP servers may
+Both packaged stdio commands select ACP v2 Preview when the client requests v2
+or newer and serve stable v1 for clients requesting v1. Waku starts with v2.
+Use `--protocol v1` or `--protocol v2` to pin the version. Package the Bridge,
+Go daemon and direct Go agent from the same build. The direct Go command uses
+the sibling Bridge for negotiation and v2 translation and runs its own Go runtime
+over pipes. A standalone copy of the Go binary supports native v1.
+
+Both packaged commands accept WAV and MP3 audio blocks when the selected
+model supports audio input. The desktop template includes an optional
+`OpenAI Audio` model. For another compatible Chat Completions endpoint, set
+`supports_audio: true` on its model entry, or use `--audio-model` with the
+model ID when configuring models on the command line. Send the original file
+as base64 in an ACP `audio` block with MIME type `audio/wav` or `audio/mpeg`.
+
+Pass absolute paths in `additionalDirectories` when creating or resuming a
+session. File tools resolve relative paths against the primary `cwd` and
+accept absolute paths inside the additional directories. Resume replaces the
+list for the connection. Omitting the field or sending an empty list revokes
+the extra access. Relative directory entries are rejected.
+
+Model requests and configured MCP servers may
 make outbound network requests; this package does not expose an HTTP API.
 
 Legacy Python sessions and checkpoints cannot be resumed by Go. Supported legacy

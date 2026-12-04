@@ -6,7 +6,7 @@ Rust Bridge 和 Waku 使用 Go 配置工具与 daemon。文件格式为 `config_
 
 | 配置 | Go 行为 |
 | --- | --- |
-| `models[].provider` | `openai`、`claude` 的 Eino 模型适配器 |
+| `models[].provider` | `openai`，支持 Chat Completions 和 Responses |
 | `models[].api_key/base_url/model` | 各模型独立的服务端路由；支持完整标量 `$NAME`、`${NAME}`、`${NAME:-fallback}` 环境引用，凭据也可写成 `${secret:NAME}` 密钥库引用（见下文） |
 | `models[].supports_vision/context_window` | 图片输入准入及已知上下文窗口展示 |
 | `local_acp.model_name`、`default_model` | 初始模型选择，未指定时使用首个模型 |

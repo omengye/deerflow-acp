@@ -29,15 +29,19 @@ $env:DEERFLOW_MODEL_BASE_URL = "https://your-provider.example/v1"
 ./bin/deerflow-acp-go.exe --data-dir C:/path/to/separate-go-state
 ```
 
-On Linux, build the same command without `.exe`. Supported provider adapters are
-`openai` and `claude` (`--provider`, or `DEERFLOW_MODEL_PROVIDER`). Provider
-keys may also come from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+On Linux, build the same command without `.exe`. The `openai` adapter supports OpenAI-compatible Chat Completions and Responses
+(`--provider` or `DEERFLOW_MODEL_PROVIDER`). The model key may also come from `OPENAI_API_KEY`.
 
 All model requests use streaming transport, including memory extraction,
 summaries, connection probes and skill maintenance. Synchronous `Generate`
 calls collect a stream rather than requesting non-streaming completions; there
 is no non-streaming fallback. See the [transport audit](../docs/model-streaming-audit-20261010.md).
 Model credentials are accepted through the process environment, never command-line flags.
+
+For ACP v2 Preview, place the matching `deerflow-acp` Bridge beside
+`deerflow-acp-go`. The direct command then negotiates v2 or v1 from the client's
+initialization request without starting a daemon. The Go executable by itself
+serves v1. Both packaged commands accept `--protocol v1` or `--protocol v2`.
 
 Configure your editor's ACP command to launch this executable with `--data-dir`
 and `--model`. The transport is newline-delimited JSON-RPC over stdio. stdout is
@@ -184,15 +188,15 @@ budget policy; start a new request to use a changed policy.
 4096); `--max-output-tokens` overrides it. It is distinct from the aggregate
 `max_run_tokens` spending limit. Reasoning can consume this allowance too.
 Each model route accepts `output_token_parameter: auto|max_tokens|max_completion_tokens`.
-`auto` uses `max_tokens` for Claude and the verified `copilot.tencent.com`
+`auto` uses `max_tokens` for the verified `copilot.tencent.com`
 OpenAI-compatible endpoint, and `max_completion_tokens` for other OpenAI-compatible
 chat routes. An explicit route setting overrides this compatibility rule;
 `--output-token-parameter` configures the default route. Only one wire field
 is sent after the host, role, caller and context-window caps have been applied.
 Thinking settings do not switch that field. `auto` selects a wire parameter,
-not a guessed model output size. OpenAI Responses is not implemented here.
+not a guessed model output size. Responses uses `max_output_tokens` and requires the automatic output parameter.
 
-A provider `length` / Claude `max_tokens` finish now triggers native automatic
+A provider `length` or `max_tokens` finish triggers native automatic
 continuation rather than immediately ending the task. Already streamed text is
 preserved; the next request rechecks compaction and makes a fresh shared-budget
 reservation. Entire truncated tool-call groups are discarded, even if one call

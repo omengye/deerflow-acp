@@ -39,9 +39,9 @@ sessions. Global `off` permits ordinary tools; `dangerous` permits built-in read
 (including `skill`, `skill_inspect` and `list_directory`) without approval;
 `all` requires approval for every tool. Installed-skill edits still require their
 explicit confirmation. Channels never implicitly grant `allow_always`. Native
-durable permission waits remain pending for desktop review instead of being
-rejected because no interactive channel approver exists. No approval is performed
-by a plugin. Legacy WeChat sender/approval policies are preserved until explicit
+durable permission waits can be reviewed in chat when the host offers a
+confirmation, or in the desktop task panel. The host records the decision.
+Legacy WeChat sender/approval policies are preserved until explicit
 re-binding. New scheduled jobs default to Full Access only after trusted local
 or channel scheduling authorization; legacy schedule grants remain unchanged.
 
@@ -62,9 +62,49 @@ so `/permission full` may return to that previously authorized mode. Chat cannot
 create a Full Access grant. Policy changes are audited and rejected during active
 work. Queued messages cannot gain authority from a later upgrade.
 
+## Feishu
+
+The bundled `deerflow-channel-feishu` executable connects an internal Feishu
+custom app to a single local workspace. It uses an outbound WebSocket. Keep
+the daemon running and use one receiving host per App ID. Feishu distributes
+events among the app's connections. [Feishu Go SDK guide](https://open.feishu.cn/document/server-side-sdk/golang-sdk-guide/handle-events.md)
+
+1. Create an enterprise custom app in the mainland Feishu developer console.
+   Enable the bot and request `im:message.p2p_msg:readonly` and
+   `im:message:send_as_bot`. Include the intended owner in the app's availability
+   range. [Receive messages](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [Reply to messages](https://open.feishu.cn/document/server-docs/im-v1/message/reply.md)
+2. Under **Settings → Channels → 飞书**, choose an existing workspace and enter
+   the App ID and App Secret. Enable and connect the channel. In the Feishu
+   console select long connection delivery, add `im.message.receive_v1` and
+   publish the version. The console can detect the running receiver during setup.
+3. Send the displayed `/pair CODE` to the bot in a direct chat within three
+   minutes. Refresh the code in channel settings if it expires. Check that the
+   desktop shows both an established connection and a bound owner.
+4. Send a text question. The bot replies to that source message.
+   Use `/status`, `/stop`, `/new` and the existing approval commands from
+   the same chat. Find the full result in the channel's recent sessions.
+
+The receiver returns success to Feishu after the host commits its batch.
+Message identity includes the tenant and provider message ID, so a repeated
+delivery can reuse the original inbox record. Recent sessions show delivery
+issues separately from the task outcome. If a send has an uncertain result,
+open **最近会话 → 核对投递**. Match the displayed message ID and preview to the
+original Feishu chat, check the desktop task, then choose **已核对此消息**.
+Review releases the hold on queued messages without replaying the task
+or resending the reply. A definite platform rejection records the cause in
+the conversation history. A chat message containing an attachment or an incomplete
+quote receives a text instruction. Groups, native images and interactive cards
+are outside this version's supported message types.
+
+App credentials go through `channel.login.start` as transient `fields.app_id`
+and `fields.app_secret`. The local `channel.pair.refresh` operation takes the
+instance `id` and issues another challenge for an authenticated, unbound
+instance. Keep credentials out of shell history and YAML. Windows uses the
+current user's DPAPI envelope. Unix hosts require a private harness data directory.
+
 ## Chat commands and tool feedback
 
-WeChat sends a short `👌 收到` receipt as soon as an ordinary text message passes
+WeChat and Feishu send a short `👌 收到` receipt as soon as an ordinary text message passes
 owner admission, deduplication and durable inbox storage, including messages queued
 behind an active task. This is a separate text message, not a reaction on the
 user's message. Host commands and unsupported attachments use their normal reply.
@@ -98,8 +138,14 @@ Additional host commands (never sent to the model):
 | `/permission full` | Full Access within an existing local grant |
 | `/permission global` / `/permission read_only` | Lower channel policy |
 | `/resume` | Continue the existing checkpoint without resubmitting the prompt |
+| `/approve` / `/deny` | Approve or reject the single tool call offered in the current direct chat |
 | `/approve CODE` / `/deny CODE` | Decide the exact displayed pending call |
 | `/stop` | Cancel owned running/waiting work and earlier queued prompts, even if the last run already finished |
+
+In WeChat and Feishu, send the standalone command as a new text message after
+receiving the single-call review. With multiple calls, use the code beside each
+one. Send `/status` to see the current requests or refresh an expired code.
+A queued shortcut stays bound to the offer available when its message arrived.
 
 Codes expire after ten minutes and bind identity, conversation, workspace, session,
 execution/intent/config versions, argument digest and policy revision. Complete
@@ -342,7 +388,7 @@ messages and the next cursor together before processing. Limits: 32 instances,
 The default worker is serial within each channel; the host run queue controls
 cross-channel model concurrency.
 
-WeChat records the run and source message together at admission. A foreground
+WeChat and Feishu record the run and source message together at admission. A foreground
 `task_wait` keeps the reply pending in `waiting_task`. The host checks the
 original run after restart and can deliver a result completed by a desktop
 owner. The saved checkpoint, current authorization and automatic retry limit
@@ -365,6 +411,14 @@ Scheduled notifications commit in the scheduler transaction:
 Account and sender must match the enabled instance. The old `notify_wechat` field
 remains compatible but cannot be combined with `notify`.
 
+For a task scheduled from a Feishu chat, the host also records the ID of the
+message that created the task. The notification replies to that message even
+if newer questions have arrived. If the original reply context was deleted,
+recent sessions show that the original message is unavailable. The completed
+task stays available on the desktop and subsequent messages can run. If the
+channel was disabled or its binding changed before delivery, the schedule
+history records the notification as blocked and keeps the task outcome.
+
 ## Migration and deployment
 
 The legacy `wechat` YAML is imported once. Existing credentials, cursor, session
@@ -373,8 +427,8 @@ are quarantined, never replayed. Only the new worker runs. Subsequent channel
 changes live in the host database and do not rewrite unrelated YAML/model secrets.
 Old `wechat.*` management operations remain compatibility aliases.
 
-Build scripts include `deerflow-channel-wechat.exe` on Windows and
-`deerflow-channel-wechat` on Linux. A deployment must include the updated desktop,
+Build scripts include `deerflow-channel-wechat` and `deerflow-channel-feishu`
+(with `.exe` on Windows). A deployment must include the updated desktop,
 host binaries and plugin together. Keep a private pre-migration database backup;
 do not alternate old/new hosts against migrated live data because the old host does
 not understand the new channel records.
@@ -389,5 +443,6 @@ and final-answer delivery while typing cleanup is blocked. Image tests cover
 runtime-to-stdio delivery, `present_files`, permission resume, files larger than
 the stdio frame, byte-exact CDN encryption, upload retries, cancellation, rejected
 URLs, text compatibility, atomic queue persistence, and partial-send recovery.
-Actual WeChat QR login/send/receive requires a separate live-account acceptance
-test. No production account or user database is used by automated tests.
+Live acceptance covers WeChat QR login and a published Feishu app with the
+two DM permissions. For Feishu, pair a user, send a question and check that
+the reply links to the original message. Automated tests use local fixtures.

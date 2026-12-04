@@ -43,7 +43,7 @@ need their separate capability contract.
 
 Model fields use `/models/*/...` descriptors; the desktop matches these to
 array indices. `clear_api_key` is an edit operation with no native YAML path.
-Provider choices are openai/claude and the effective `context_window` is
+The provider is openai and the effective `context_window` is
 explicit. Original-name and credential-presence metadata is validated but not
 written as model parameters. Literal credentials stay hidden; backend changes
 clear old credentials and provider-specific extensions. Unrelated saves retain
