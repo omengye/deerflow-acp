@@ -1735,6 +1735,7 @@ impl Waku {
         });
         let thinking_mode = session.thinking_mode.clone();
         SessionOptions {
+            additional_directories: Some(session.additional_directories.clone()),
             mode: session.runtime_mode,
             model,
             reasoning_effort,
@@ -1835,6 +1836,7 @@ impl Waku {
                 ))
             })?;
         let SessionOptions {
+            additional_directories,
             mode,
             model,
             reasoning_effort,
@@ -1846,6 +1848,7 @@ impl Waku {
             session_id: session.id,
             provider: session.provider,
             options: DriverStartOptions {
+                additional_directories: additional_directories.unwrap_or_default(),
                 binary,
                 cwd,
                 mode,
@@ -2896,7 +2899,7 @@ impl Waku {
                 // second, sailing straight past the 120 ms commit floor.
                 markdown_changed |= matches!(
                     event,
-                    DriverEvent::TextDelta(_) | DriverEvent::ReasoningDelta(_)
+                    DriverEvent::TextDelta(_) | DriverEvent::ReasoningDelta(_) | DriverEvent::AcpMessage(_)
                 );
                 if background_output_delta {
                     // The registry batches log text into SharedString at 10Hz;

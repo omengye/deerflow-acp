@@ -8,7 +8,6 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	openaisdk "github.com/meguminnnnnnnnn/go-openai"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -76,7 +75,6 @@ func skillReviewHTTPStatus(err error) int {
 	var openAI *openai.APIError
 	var request *openaisdk.RequestError
 	var streamAPI *openaisdk.APIError
-	var claude *anthropic.Error
 	switch {
 	case errors.As(err, &openAI):
 		return openAI.HTTPStatusCode
@@ -84,8 +82,6 @@ func skillReviewHTTPStatus(err error) int {
 		return request.HTTPStatusCode
 	case errors.As(err, &streamAPI):
 		return streamAPI.HTTPStatusCode
-	case errors.As(err, &claude):
-		return claude.StatusCode
 	default:
 		return 0
 	}

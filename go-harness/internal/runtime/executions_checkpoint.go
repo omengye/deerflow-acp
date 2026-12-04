@@ -255,8 +255,11 @@ func (s *Store) SuspendExecutionTx(ctx context.Context, tx *sql.Tx, lease Execut
 
 func validateExecutionManifest(ctx context.Context, tx *sql.Tx, row executionRow) error {
 	m := row.Manifest
-	if m == nil || (m.Version != 1 && m.Version != 2) || m.Version == 1 && len(m.TaskWaits) > 0 || m.SessionID != row.State.SessionID || m.RunID != row.State.RunID || m.InputID != row.State.InputID || m.SourceKind != row.SourceKind || m.SourceSHA != row.SourceSHA || m.CheckpointID != "harness/turn/v1/"+row.State.RunID || m.ConfigSHA != executionConfigDigest(row.Config) || m.InputSHA != row.InputDigest {
-		return fmt.Errorf("%w: missing or mismatched checkpoint manifest", harness.ErrExecutionUnresumable)
+	if m == nil {
+		return harness.ErrExecutionCheckpointMissing
+	}
+	if (m.Version != 1 && m.Version != 2) || m.Version == 1 && len(m.TaskWaits) > 0 || m.SessionID != row.State.SessionID || m.RunID != row.State.RunID || m.InputID != row.State.InputID || m.SourceKind != row.SourceKind || m.SourceSHA != row.SourceSHA || m.CheckpointID != "harness/turn/v1/"+row.State.RunID || m.ConfigSHA != executionConfigDigest(row.Config) || m.InputSHA != row.InputDigest {
+		return fmt.Errorf("%w: mismatched checkpoint manifest", harness.ErrExecutionUnresumable)
 	}
 	if err := validateExecutionConfig(ctx, tx, row); err != nil {
 		return err

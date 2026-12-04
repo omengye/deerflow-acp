@@ -27,6 +27,12 @@ type Manifest struct {
 	Previous   *Manifest               `json:"previous,omitempty"`
 }
 
+// These transports support receipts and returning a completed background run
+// to its original message. Existing protocol-v1 plugins keep opt-in behavior.
+func (m *Manifest) supportsTaskMessages() bool {
+	return m.ID == "wechat" || m.ID == "feishu"
+}
+
 func (m Manifest) Validate() error {
 	if !validID(m.ID) || !filepath.IsAbs(m.Command) || len(m.Args) > 16 {
 		return userError("invalid plugin identity or executable path")
@@ -187,11 +193,8 @@ func (p *process) Call(ctx context.Context, method string, input, out any) error
 			return v.err
 		}
 		if v.r.Error != nil {
-			if v.r.Error.Code == -32001 {
-				return channelproto.ErrAuthExpired
-			}
-			if v.r.Error.Code == -32002 {
-				return channelproto.ErrImageNotSent
+			if cause := v.r.Error.KnownCause(); cause != nil {
+				return cause
 			}
 			return fmt.Errorf("channel %s failed (code %d)", method, v.r.Error.Code)
 		}

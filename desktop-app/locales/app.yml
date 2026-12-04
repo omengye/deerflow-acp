@@ -645,6 +645,41 @@ time.saturday:
 time.sunday:
   en: Sunday
 
+acp.foreground_running:
+  en: "Running in foreground"
+acp.waiting_permission:
+  en: "Awaiting approval"
+acp.returned:
+  en: "Result returned"
+acp.reported_failure:
+  en: "Agent reported a failure"
+acp.failed:
+  en: "Call failed"
+acp.unconfirmed:
+  en: "Result unconfirmed"
+acp.waited:
+  en: "%{duration} elapsed"
+acp.latest_activity:
+  en: "Latest activity"
+acp.error_text:
+  en: "Original error"
+acp.task:
+  en: "Task"
+acp.result:
+  en: "Result"
+acp.output:
+  en: "Output received"
+acp.waiting_update:
+  en: "Waiting for the agent’s first activity update."
+acp.approval_note:
+  en: "This call is waiting for your approval."
+acp.no_receipt:
+  en: "No final result was confirmed for this call."
+acp.empty_result:
+  en: "The agent returned without a text result."
+acp.empty_error:
+  en: "No error text was supplied."
+
 activity.count:
   en: "%{count} %{activity}"
 activity.running:
@@ -1208,6 +1243,10 @@ workspace.work_in:
   en: Work in
 workspace.local:
   en: Local
+workspace.add_directory:
+  en: Add workspace directories…
+workspace.remove_directory:
+  en: "Remove %{path}"
 workspace.new_worktree:
   en: New worktree
 workspace.workspace:

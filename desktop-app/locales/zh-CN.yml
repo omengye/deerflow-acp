@@ -311,6 +311,24 @@ time.thursday: 周四
 time.friday: 周五
 time.saturday: 周六
 time.sunday: 周日
+acp.foreground_running: "前台执行中"
+acp.waiting_permission: "等待授权"
+acp.returned: "已返回结果"
+acp.reported_failure: "报告执行失败"
+acp.failed: "调用失败"
+acp.unconfirmed: "结果待核对"
+acp.waited: "已等待 %{duration}"
+acp.latest_activity: "最近活动"
+acp.error_text: "错误原文"
+acp.task: "任务"
+acp.result: "返回结果"
+acp.output: "已收到的输出"
+acp.waiting_update: "正在等待 Agent 上报活动。"
+acp.approval_note: "此调用正在等待你的授权。"
+acp.no_receipt: "尚未收到此调用的最终结果回执。"
+acp.empty_result: "Agent 已返回，未附带文本结果。"
+acp.empty_error: "未收到错误原文。"
+
 activity.count: "%{count} 次%{activity}"
 activity.running: 正在执行：%{activities}
 activity.detail: 活动详情
@@ -582,6 +600,8 @@ branches.choose: 选择分支
 branches.checked_out_elsewhere: 已在另一个工作树中检出
 workspace.work_in: 工作位置
 workspace.local: 本地
+workspace.add_directory: 添加工作目录…
+workspace.remove_directory: "移除 %{path}"
 workspace.new_worktree: 新建工作树
 workspace.workspace: 工作区
 workspace.worktree: 工作树
@@ -929,7 +949,7 @@ usage.shortcut: 用量（%{shortcut}）
 usage.context_window: 上下文窗口
 
 settings.deerflow: 常用
-settings.deerflow_models: 模型
+settings.deerflow_models: 模型设置
 settings.channels: 渠道
 settings.schedules: 定时任务
 settings.schedules_keywords: 定时 任务 时间 schedule cron timer tasks

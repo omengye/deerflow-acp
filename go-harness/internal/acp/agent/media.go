@@ -14,9 +14,10 @@ import (
 const listArtifactsMethod = "_deerflow/artifacts/list"
 
 type promptRequest struct {
-	SessionID string
-	PromptID  string
-	Prompt    []harness.Content
+	SessionID  string
+	PromptID   string
+	Submission *wireSubmission
+	Prompt     []harness.Content
 }
 
 // AssetRef is an internal SDK capability. ACP clients supply supported content
@@ -36,15 +37,20 @@ func decodePrompt(raw json.RawMessage) (promptRequest, error) {
 	if json.Unmarshal(fields["sessionId"], &req.SessionID) != nil || !validID(req.SessionID, 256) {
 		return invalid()
 	}
-	// Metadata belongs to the client. Interpret only DeerFlow's opt-in
-	// correlation key; other clients can continue to send their own metadata.
+	// Other clients may supply their own metadata alongside DeerFlow extensions.
 	var meta struct {
 		Deerflow struct {
-			PromptID json.RawMessage `json:"promptId"`
+			PromptID   json.RawMessage `json:"promptId"`
+			Submission json.RawMessage `json:"v2Submission"`
 		} `json:"deerflow"`
 	}
 	if json.Unmarshal(fields["_meta"], &meta) == nil && meta.Deerflow.PromptID != nil {
 		if json.Unmarshal(meta.Deerflow.PromptID, &req.PromptID) != nil || !validID(req.PromptID, 128) {
+			return invalid()
+		}
+	}
+	if meta.Deerflow.Submission != nil {
+		if json.Unmarshal(meta.Deerflow.Submission, &req.Submission) != nil || req.Submission == nil || !validID(req.Submission.RequestID, 128) || (req.Submission.Key != nil && !validSubmissionKey(*req.Submission.Key)) {
 			return invalid()
 		}
 	}
@@ -74,27 +80,40 @@ func decodePrompt(raw json.RawMessage) (promptRequest, error) {
 			var uri, text, blob, mime string
 			_, hasText := resource["text"]
 			_, hasBlob := resource["blob"]
-			if hasText == hasBlob || json.Unmarshal(resource["uri"], &uri) != nil || json.Unmarshal(resource["mimeType"], &mime) != nil {
+			if hasText == hasBlob || json.Unmarshal(resource["uri"], &uri) != nil || (resource["mimeType"] != nil && json.Unmarshal(resource["mimeType"], &mime) != nil) {
 				return invalid()
 			}
-			if hasText && (json.Unmarshal(resource["text"], &text) != nil || mime != "text/plain") {
+			if hasText && (bytes.Equal(resource["text"], []byte("null")) || json.Unmarshal(resource["text"], &text) != nil) {
 				return invalid()
 			}
 			if hasBlob && (json.Unmarshal(resource["blob"], &blob) != nil || blob == "") {
 				return invalid()
 			}
 			u, err := url.Parse(uri)
+			if req.Submission != nil && err == nil && u.Scheme != "" && u.Scheme != "attachment" && u.User == nil && len(uri) <= 8192 {
+				if hasText {
+					req.Prompt = append(req.Prompt, harness.Content{Type: "resource", URI: uri, Text: text, MimeType: mime})
+				} else {
+					req.Prompt = append(req.Prompt, harness.Content{Type: "resource_blob", URI: uri, Data: blob, MimeType: mime})
+				}
+				continue
+			}
 			if err != nil || u.Scheme != "attachment" || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasPrefix(u.Path, "/") || len(uri) > 2048 {
+				return invalid()
+			}
+			if hasText && mime != "text/plain" {
 				return invalid()
 			}
 			req.Prompt = append(req.Prompt, harness.Content{Type: "attachment", Name: strings.TrimPrefix(u.Path, "/"), Text: text, Data: blob, MimeType: mime})
 			continue
 		case "text":
 			allowed = append(allowed, "text")
+		case "audio":
+			allowed = append(allowed, "data", "mimeType")
 		case "image":
 			allowed = append(allowed, "data", "mimeType", "uri", "name")
 		case "resource_link":
-			allowed = append(allowed, "uri", "name", "mimeType", "size", "description")
+			allowed = append(allowed, "uri", "name", "mimeType", "size", "description", "title", "icons")
 		default:
 			return invalid()
 		}
@@ -111,13 +130,21 @@ func decodePrompt(raw json.RawMessage) (promptRequest, error) {
 			if _, ok := block["text"]; !ok {
 				return invalid()
 			}
-		case "image":
+		case "image", "audio":
 			if c.Data == "" || c.MimeType == "" || c.URI != "" {
 				return invalid()
 			}
 		case "resource_link":
 			if c.URI == "" || c.Name == "" {
 				return invalid()
+			}
+			if req.Submission != nil {
+				u, err := url.Parse(c.URI)
+				if err != nil || u.Scheme == "" || u.User != nil || u.Scheme == "deerflow-asset" || len(c.URI) > 8192 || (c.Size != nil && *c.Size < 0) {
+					return invalid()
+				}
+				// An ACP link describes a resource even if this host cannot open it.
+				c.Type = "resource_reference"
 			}
 		}
 		req.Prompt = append(req.Prompt, c)
@@ -135,9 +162,20 @@ func (a *Agent) wireContent(ctx context.Context, sessionID string, c harness.Con
 	switch c.Type {
 	case "text":
 		return map[string]any{"type": "text", "text": c.Text}, nil
-	case "image":
-		return map[string]any{"type": "image", "data": c.Data, "mimeType": c.MimeType}, nil
-	case "resource_link":
+	case "image", "audio":
+		return map[string]any{"type": c.Type, "data": c.Data, "mimeType": c.MimeType}, nil
+	case "resource", "resource_blob":
+		resource := map[string]string{"uri": c.URI}
+		if c.Type == "resource_blob" {
+			resource["blob"] = c.Data
+		} else {
+			resource["text"] = c.Text
+		}
+		if c.MimeType != "" {
+			resource["mimeType"] = c.MimeType
+		}
+		return map[string]any{"type": "resource", "resource": resource}, nil
+	case "resource_link", "resource_reference":
 		m := map[string]any{"type": "resource_link", "uri": c.URI, "name": c.Name}
 		if c.OutputURI != "" {
 			m["_meta"] = map[string]any{"deerflow": map[string]any{"outputUri": c.OutputURI}}

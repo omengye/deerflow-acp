@@ -256,7 +256,9 @@ func responsesOutput(response responses.Response, incomplete bool) (*schema.Mess
 				}
 			}
 		case "function_call":
-			if !incomplete && (item.CallID == "" || item.Name == "" || !json.Valid([]byte(item.Arguments)) || seen[item.CallID]) {
+			// Preserve arguments verbatim for whole-group validation at the model
+			// retry boundary. Invalid identities remain provider protocol errors.
+			if !incomplete && (item.CallID == "" || item.Name == "" || seen[item.CallID]) {
 				return nil, fmt.Errorf("%w: invalid Responses function call", harness.ErrModelResponseInvalid)
 			}
 			seen[item.CallID] = true

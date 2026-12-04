@@ -17,7 +17,7 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	options := setup(t)
 	doc := run(t, options, "snapshot", nil)
 	first := modelByName(t, doc, "first")
-	first["provider"], first["api_key"] = "claude", "replacement-key"
+	first["api"], first["api_key"] = "responses", "replacement-key"
 	first["context_window"], first["supports_vision"] = 131072, true
 	doc["default_model"] = "second"
 	roles := readObject(doc, "subagents")
@@ -29,8 +29,8 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	roles["custom_agents"] = map[string]any{"reviewer": map[string]any{
 		"description": "Review source evidence", "system_prompt": "Return evidence and uncertainties.", "model": "first",
 		"tools": []string{}, "skills": []string{}, "disallowed_tools": []string{"bash"}, "delegate_to": []string{},
-		"max_turns": 4, "timeout_seconds": 5.5, "thinking_enabled": true,
-		"model_settings": map[string]any{"temperature": 1, "max_tokens": 4096, "thinking_budget_tokens": 2048},
+		"max_turns": 4, "timeout_seconds": 5.5, "reasoning_effort": "high",
+		"model_settings": map[string]any{"temperature": 1, "max_tokens": 4096},
 	}}
 	saved := run(t, options, "save", doc)
 	run(t, options, "validate", saved)
@@ -48,10 +48,10 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	}
 	role := c.CustomAgents["reviewer"]
 	route, ok := cfg.ModelRoutes[role.Model]
-	if !ok || route.Provider != "claude" || route.APIKey != "replacement-key" || cfg.ContextWindows[role.Model] != 131072 || len(cfg.Media.VisionModels) != 1 || cfg.Media.VisionModels[0] != role.Model {
+	if !ok || route.Provider != "openai" || route.API != harness.ModelAPIResponses || route.APIKey != "replacement-key" || cfg.ContextWindows[role.Model] != 131072 || len(cfg.Media.VisionModels) != 1 || cfg.Media.VisionModels[0] != role.Model {
 		t.Fatal("role provider/context/vision route not consumed")
 	}
-	if role.ThinkingEnabled == nil || !*role.ThinkingEnabled || *role.ModelSettings.ThinkingBudgetTokens != 2048 || *role.ModelSettings.MaxTokens != 4096 || *role.ModelSettings.Temperature != 1 {
+	if role.ReasoningEffort != "high" || *role.ModelSettings.MaxTokens != 4096 || *role.ModelSettings.Temperature != 1 {
 		t.Fatal("native generation options lost")
 	}
 	registry, err := agents.New(*c, map[string]bool{cfg.Model: true, role.Model: true})

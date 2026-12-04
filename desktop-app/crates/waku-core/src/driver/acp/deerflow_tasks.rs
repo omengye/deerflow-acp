@@ -2,7 +2,7 @@
 //! produce chat errors or submit model prompts, including on timeout. Explicit
 //! execution recovery has the same turn/permission lifecycle as a prompt.
 use super::*;
-use waku_protocol::deerflow_tasks::{Action, Capabilities, Command, Event, Response};
+use waku_protocol::deerflow_tasks::{Action, Capabilities, Command, Event, Response, StatusChange};
 
 pub(super) struct TaskConnection {
     id: String,
@@ -23,6 +23,7 @@ pub(super) struct NotificationState {
 pub(super) enum EarlyUpdate {
     Session(SessionNotification),
     Lifecycle(Value),
+    Foreground(Value),
     Driver(DriverEvent),
 }
 #[derive(Default)]
@@ -35,7 +36,7 @@ impl EarlyUpdates {
     pub(super) fn push(&mut self, update: EarlyUpdate) {
         let bytes = match &update {
             EarlyUpdate::Session(update) => serde_json::to_vec(update),
-            EarlyUpdate::Lifecycle(update) => serde_json::to_vec(update),
+            EarlyUpdate::Lifecycle(update) | EarlyUpdate::Foreground(update) => serde_json::to_vec(update),
             EarlyUpdate::Driver(update) => Ok(format!("{update:?}").into_bytes()),
         }
         .map(|bytes| bytes.len())
@@ -120,9 +121,29 @@ pub(super) fn receive_update(
         return Ok(());
     }
     match update {
+        EarlyUpdate::Foreground(params) => {
+            let state = stream.deerflow_tasks.as_ref().expect("attached session");
+            if params["sessionId"] == state.session {
+                let active = matches!(params["update"]["state"].as_str(), Some("running" | "requires_action"));
+                let changed = active != stream.remote_foreground;
+                stream.remote_foreground = active;
+                if changed && !has_prompt && state.active.is_none() {
+                    if active {
+                        let _ = events.send(DriverEvent::TurnStarted);
+                    } else if params["update"]["state"] != "idle" {
+                        let _ = events.send(DriverEvent::TurnFinished {
+                            success: false,
+                            summary: Some("无法确认远端任务的最终状态。".into()),
+                        });
+                    } else {
+                        finish_prompt(v2::foreground_result(&params["update"]), stream, events);
+                    }
+                }
+            }
+        }
         EarlyUpdate::Lifecycle(params) => {
             if let Some(state) = &mut stream.deerflow_tasks {
-                state.update(&params, has_prompt, events);
+                state.update(&params, has_prompt || stream.remote_foreground, events);
             }
             deerflow_steering::publish_target(stream, events);
         }
@@ -304,7 +325,26 @@ impl NotificationState {
         let _ = events.send(DriverEvent::DeerFlowTasks(Event::Invalidated {
             connection_id: self.connection.clone(),
             session_id: self.session.clone(),
+            status: None,
         }));
+    }
+
+    pub(super) fn status_changed(&self, params: &Value, events: &impl DriverEventSink) {
+        let (Some(revision), Some(tree), Some(execution), Some(budget)) = (
+            params["revision"].as_u64(),
+            params["tree"].as_bool(),
+            params["execution"].as_bool(),
+            params["budget"].as_bool(),
+        ) else {
+            return;
+        };
+        if params["sessionId"] == self.session && revision > 0 && revision <= i64::MAX as u64 {
+            let _ = events.send(DriverEvent::DeerFlowTasks(Event::Invalidated {
+                connection_id: self.connection.clone(),
+                session_id: self.session.clone(),
+                status: Some(StatusChange { revision, tree, execution, budget }),
+            }));
+        }
     }
 
     pub(super) fn update(
@@ -405,6 +445,7 @@ fn capabilities(value: &Value) -> Capabilities {
             && value["_meta"]["deerflow"]["sessionBudget"]["setMethod"]
                 == "_deerflow/session/budget/set",
         tree: supported,
+        status_updates: supported && tree["statusNotification"] == "_deerflow/runtime/status_changed",
         cancel: supported && tree["cancelMethod"] == "_deerflow/tasks/tree/cancel",
         permission: background["version"] == 1
             && background["permissionMethod"] == "_deerflow/tasks/permission/get"
@@ -885,7 +926,7 @@ impl TaskConnection {
                 return;
             }
         };
-        if !prompt_requests.lock().is_empty() || self.pending.swap(true, Ordering::AcqRel) {
+        if prompt_requests.lock().busy() || self.pending.swap(true, Ordering::AcqRel) {
             failed(
                 events,
                 command,
@@ -911,31 +952,53 @@ impl TaskConnection {
         // session/update and session/request_permission use existing handlers.
         let registered = sent.on_receiving_result(async move |result| {
             callback_pending.store(false, Ordering::Release);
-            if settle_prompt_request(&callback_requests, &callback_id) {
+            let (removed, settled) = callback_requests.lock().remove_request(&callback_id);
+            if removed {
                 let result = result.and_then(|value| {
                     serde_json::from_value::<PromptResponse>(value)
                         .map_err(|_| approval_error("Invalid execution resume response"))
                 });
-                match result {
-                    Ok(response) => {
-                        finish_prompt(Ok(response), &mut callback_stream.lock(), &callback_events);
-                        let _ = callback_events.send(DriverEvent::DeerFlowTasks(Event::Reply {
-                            command: callback_command,
-                            response: Response::ExecutionFinished,
-                        }));
+                let mut stream = callback_stream.lock();
+                if settled {
+                    match result {
+                        Ok(response) => {
+                            finish_prompt(Ok(response), &mut stream, &callback_events);
+                            let _ = callback_events.send(DriverEvent::DeerFlowTasks(Event::Reply {
+                                command: callback_command,
+                                response: Response::ExecutionFinished,
+                            }));
+                        }
+                        Err(error) => {
+                            failed_resume(
+                                &callback_events,
+                                &mut stream,
+                                callback_command,
+                                &error.code.to_string(),
+                                super::deerflow_failure_message(&error)
+                                    .unwrap_or("执行未能恢复，请查看此对话中的最新执行状态。"),
+                            );
+                        }
                     }
-                    Err(error) => {
-                        failed_resume(
-                            &callback_events,
-                            &mut callback_stream.lock(),
-                            callback_command,
-                            &error.code.to_string(),
-                            super::deerflow_failure_message(&error)
-                                .unwrap_or("执行未能恢复，请查看此对话中的最新执行状态。"),
-                        );
+                    flush_early_updates(&mut stream, false, &callback_events)?;
+                } else {
+                    match result {
+                        Ok(_) => {
+                            let _ = callback_events.send(DriverEvent::DeerFlowTasks(Event::Reply {
+                                command: callback_command,
+                                response: Response::ExecutionFinished,
+                            }));
+                        }
+                        Err(error) => {
+                            failed(
+                                &callback_events,
+                                callback_command,
+                                &error.code.to_string(),
+                                super::deerflow_failure_message(&error)
+                                    .unwrap_or("执行未能恢复，请查看此对话中的最新执行状态。"),
+                            );
+                        }
                     }
                 }
-                flush_early_updates(&mut callback_stream.lock(), false, &callback_events)?;
             }
             Ok(())
         });
@@ -986,6 +1049,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_notification_forwards_only_valid_changes_for_this_attachment() {
+        let (events, received) = crate::driver::test_event_channel();
+        let state = NotificationState {
+            connection: "connection".into(),
+            session: "session".into(),
+            active: None,
+            parked: None,
+            announced: false,
+            recent: Default::default(),
+        };
+        let mut change = json!({
+            "sessionId": "other", "revision": 1, "tree": false, "execution": false, "budget": true,
+        });
+        state.status_changed(&change, &events);
+        change["sessionId"] = json!("session");
+        change["revision"] = json!(0);
+        state.status_changed(&change, &events);
+        change["revision"] = json!(2);
+        change["tree"] = Value::Null;
+        state.status_changed(&change, &events);
+        change["tree"] = json!(false);
+        state.status_changed(&change, &events);
+        let received: Vec<_> = received.try_iter().collect();
+        assert!(matches!(received.as_slice(), [DriverEvent::DeerFlowTasks(Event::Invalidated {
+            connection_id, session_id, status: Some(StatusChange { revision: 2, tree: false, execution: false, budget: true }),
+        })] if connection_id == "connection" && session_id == "session"));
+    }
+
+    #[test]
+    fn resumed_foreground_waits_for_its_own_idle_after_attach() {
+        let (events, received) = crate::driver::test_event_channel();
+        let mut stream = AcpStreamState::default();
+        let update = |id, state, reason| EarlyUpdate::Foreground(json!({
+            "sessionId": id, "update":{"sessionUpdate":"state_update","state":state,"stopReason":reason}
+        }));
+        receive_update(&mut stream, update("session", "running", ""), false, &events).unwrap();
+        stream.deerflow_tasks = Some(NotificationState {
+            connection: "connection".into(), session: "session".into(), active: None,
+            parked: None, announced: false, recent: Default::default(),
+        });
+        flush_early_updates(&mut stream, false, &events).unwrap();
+        receive_update(&mut stream, update("other", "idle", "end_turn"), false, &events).unwrap();
+        receive_update(&mut stream, update("session", "requires_action", ""), false, &events).unwrap();
+        receive_update(&mut stream, update("session", "idle", "cancelled"), false, &events).unwrap();
+        receive_update(&mut stream, update("session", "idle", "cancelled"), false, &events).unwrap();
+        let lifecycle: Vec<_> = received.try_iter().filter(|event| matches!(event,
+            DriverEvent::TurnStarted | DriverEvent::TurnCancelled | DriverEvent::TurnFinished { .. })).collect();
+        assert!(matches!(lifecycle.as_slice(), [DriverEvent::TurnStarted, DriverEvent::TurnCancelled]));
+    }
+
+    #[test]
     fn failed_resume_surfaces_in_chat_and_refreshes_the_bound_session() {
         let (events, received) = crate::driver::test_event_channel();
         let mut stream = AcpStreamState::default();
@@ -1013,7 +1127,7 @@ mod tests {
             DriverEvent::DeerFlowTasks(Event::Failed { .. }),
             DriverEvent::Error(message),
             DriverEvent::TurnFinished { success: false, .. },
-            DriverEvent::DeerFlowTasks(Event::Invalidated { connection_id, session_id }),
+            DriverEvent::DeerFlowTasks(Event::Invalidated { connection_id, session_id, status: None }),
         ] if message == "搜索配置校验失败" && connection_id == "connection" && session_id == "session"));
     }
 
@@ -1157,6 +1271,7 @@ mod tests {
                         &SessionId::new("session"),
                         "old prompt".into(),
                         &[],
+                        false,
                         &requests,
                         &events,
                         "session",
@@ -1678,8 +1793,12 @@ mod tests {
         let mut value = json!({"_meta":{"deerflow":{"taskTree":{"version":1,"listMethod":"_deerflow/tasks/tree","getMethod":"_deerflow/tasks/tree/get","cancelMethod":"_deerflow/tasks/tree/cancel"}}}});
         assert!(capabilities(&value).tree);
         assert!(capabilities(&value).cancel);
+        assert!(!capabilities(&value).status_updates);
+        value["_meta"]["deerflow"]["taskTree"]["statusNotification"] = json!("_deerflow/runtime/status_changed");
+        assert!(capabilities(&value).status_updates);
         value["_meta"]["deerflow"]["taskTree"]["listMethod"] = json!("external/mutate");
         assert!(!capabilities(&value).tree);
+        assert!(!capabilities(&value).status_updates);
         assert!(!capabilities(&Value::Null).permission);
     }
     #[test]

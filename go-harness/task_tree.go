@@ -2,16 +2,59 @@ package deerflow
 
 import (
 	"context"
+	"slices"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/acp/delivery"
 )
 
 func (h *backgroundHost) TaskTree(ctx context.Context, actor harness.TaskActor, query harness.TaskTreeQuery) (harness.TaskTreePage, error) {
-	return h.runtime.TaskTree(ctx, actor, query)
+	page, err := h.runtime.TaskTree(ctx, actor, query)
+	if err != nil {
+		return page, err
+	}
+	for i := range page.Nodes {
+		if err = h.externalActivity(ctx, actor, &page.Nodes[i]); err != nil {
+			return harness.TaskTreePage{}, err
+		}
+	}
+	return page, nil
 }
 
 func (h *backgroundHost) TaskTreeNode(ctx context.Context, actor harness.TaskActor, rootID, nodeID string) (harness.TaskTreeNode, error) {
-	return h.runtime.TaskTreeNode(ctx, actor, rootID, nodeID)
+	n, err := h.runtime.TaskTreeNode(ctx, actor, rootID, nodeID)
+	if err == nil {
+		err = h.externalActivity(ctx, actor, &n)
+	}
+	return n, err
+}
+
+func (h *backgroundHost) externalActivity(ctx context.Context, actor harness.TaskActor, n *harness.TaskTreeNode) error {
+	if n.Mode != "background" || n.TaskID == "" || n.External == nil {
+		return nil
+	}
+	h.projectExternalPermission(n)
+	summary, err := delivery.Summary(h.dataDir, n.RootSessionID, n.TaskID)
+	if err != nil {
+		return err
+	}
+	if summary != nil {
+		n.External = summary
+	}
+	if !slices.Contains(n.AllowedActions, "resume") {
+		return nil
+	}
+	pending, err := h.unconfirmedExternalRun(ctx, actor, n.TaskID)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		n.AllowedActions = slices.DeleteFunc(n.AllowedActions, func(action string) bool { return action == "resume" })
+		if n.Waiting != nil {
+			n.Waiting.Resumable = false
+		}
+	}
+	return nil
 }
 
 func (h *backgroundHost) CancelTaskTree(ctx context.Context, actor harness.TaskActor, request harness.TaskTreeCancelRequest) (out harness.TaskTreeNode, err error) {

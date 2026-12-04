@@ -57,20 +57,21 @@ models:
   - name: qwen3.6-plus
   # Opt in only after verifying this model's endpoint supports both on and off.
   # thinking_parameter: enable_thinking
-  # Other contracts: thinking_type, reasoning_effort (none to disable), claude.
+  # Other contracts: thinking_type, reasoning_effort (none to disable).
   # unsupported declares no switching; omitted means capability is unknown.
   # reasoning_effort requires an explicit session effort before thinking=on.
-  # thinking_budget_tokens: 1024 # Claude only; must be below max_output_tokens.
     display_name: Qwen 3.6 Plus
     provider: openai
     model: qwen3.6-plus
     # Or keep the key in DeerFlow's secret vault: api_key: ${secret:DASHSCOPE_API_KEY}
     api_key: ${DASHSCOPE_API_KEY:-not-configured}
     base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
-    # auto: Tencent Copilot and Claude use max_tokens; other chat routes use
+    # auto: Tencent Copilot uses max_tokens; other chat routes use
     # max_completion_tokens. Override for gateways that require the older field.
     output_token_parameter: auto
     supports_vision: false
+    # Enable for a Chat Completions endpoint that accepts WAV and MP3 input.
+    supports_audio: false
     # Opt in to the Responses image_generation tool; not a capability probe.
     # The endpoint/model must support the tool. Independent of image input.
     supports_image_generation: false

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS harness_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT N
 CREATE TABLE IF NOT EXISTS harness_session_configs (session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id),approval_mode TEXT NOT NULL DEFAULT 'ask',subagents INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS harness_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES harness_sessions(id), input_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_inputs (id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES harness_runs(id), content BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS harness_prompt_submissions (session_id TEXT NOT NULL REFERENCES harness_sessions(id) ON DELETE CASCADE, submission_key TEXT NOT NULL, run_id TEXT NOT NULL, PRIMARY KEY(session_id,submission_key));
 CREATE TABLE IF NOT EXISTS harness_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES harness_sessions(id), run_id TEXT NOT NULL, event BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS harness_events_session ON harness_events(session_id,sequence);
 CREATE INDEX IF NOT EXISTS harness_events_run ON harness_events(run_id,sequence);
@@ -220,6 +221,10 @@ func recordRunAdmission(ctx context.Context, tx *sql.Tx, sessionID, runID string
 // BeginRun atomically records accepted input and its replay event before the
 // model sees it. Recovery can distinguish accepted input from a finished turn.
 func (s *Store) BeginRun(ctx context.Context, req harness.RunRequest, prepared ...*assets.Prepared) error {
+	return s.beginRun(ctx, req, nil, prepared...)
+}
+
+func (s *Store) beginRun(ctx context.Context, req harness.RunRequest, submission *PromptSubmission, prepared ...*assets.Prepared) error {
 	input, err := json.Marshal(req.Input)
 	if err != nil {
 		return err
@@ -251,6 +256,9 @@ func (s *Store) BeginRun(ctx context.Context, req harness.RunRequest, prepared .
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_inputs VALUES(?,?,?)`, req.InputID, req.RunID, input); err != nil {
 		return err
 	}
+	if err = submission.record(ctx, tx, req.Session.ID, req.RunID); err != nil {
+		return err
+	}
 	if lease, ok := ctx.Value(executionLeaseKey{}).(ExecutionLease); ok {
 		if s.BudgetLedger == nil {
 			return executionInvalid("durable execution requires budget ledger")
@@ -272,6 +280,12 @@ func (s *Store) BeginRun(ctx context.Context, req harness.RunRequest, prepared .
 	event, err := tx.ExecContext(ctx, `INSERT INTO harness_events(session_id,run_id,event) VALUES(?,?,?)`, req.Session.ID, req.RunID, user)
 	if err != nil {
 		return err
+	}
+	if submission != nil {
+		submission.sequence, err = event.LastInsertId()
+		if err != nil {
+			return err
+		}
 	}
 	if s.CaptureMemoryInput != nil {
 		sequence, err := event.LastInsertId()
@@ -482,6 +496,15 @@ func (s *Store) ReconcileInterrupted(ctx context.Context) error {
 	_, err = tx.ExecContext(ctx, `UPDATE harness_approvals SET decision='cancelled',updated_at=? WHERE decision='pending'`, timestamp())
 	if err != nil {
 		return err
+	}
+	var hasAgentAttempts bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_agent_attempts')`).Scan(&hasAgentAttempts); err != nil {
+		return err
+	}
+	if hasAgentAttempts {
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_agent_attempts SET state='interrupted' WHERE state='active'`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/agent"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
@@ -335,17 +337,26 @@ func TestInitializeNewListAndPromptStreaming(t *testing.T) {
 }
 
 func TestReversePermissionDuringActivePrompt(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) {
+		checkActivePromptPermission(t, "write_file", json.RawMessage(`{"path":"result.txt","text":"ok"}`), "")
+	})
+	t.Run("external_dispatch", func(t *testing.T) {
+		checkActivePromptPermission(t, "invoke_acp_agent", json.RawMessage(`{"agent":"agy","prompt":"write result"}`), "write-1")
+	})
+}
+
+func checkActivePromptPermission(t *testing.T, toolName string, args json.RawMessage, wantParent string) {
+	t.Helper()
 	decision := make(chan harness.PermissionDecision, 1)
 	f := newFixture(t, engineFunc(func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, permission harness.PermissionHandler) (harness.RunResult, error) {
-		args := json.RawMessage(`{"path":"result.txt","text":"ok"}`)
-		if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "write-1", ToolName: "write_file", Status: "pending", Arguments: args}); err != nil {
+		if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "write-1", ToolName: toolName, Status: "pending", Arguments: args}); err != nil {
 			return harness.RunResult{}, err
 		}
 		// Eino may publish the pending card before the model's preceding text.
 		if err := emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "Preparing."}); err != nil {
 			return harness.RunResult{}, err
 		}
-		approved, err := permission(ctx, harness.PermissionRequest{ToolCallID: "write-1", ToolName: "write_file", Arguments: args})
+		approved, err := permission(ctx, harness.PermissionRequest{ToolCallID: "write-1", ToolName: toolName, Arguments: args})
 		decision <- approved
 		if err != nil {
 			return harness.RunResult{}, err
@@ -353,10 +364,10 @@ func TestReversePermissionDuringActivePrompt(t *testing.T) {
 		if approved != harness.AllowOnce {
 			return harness.RunResult{}, harness.ErrPermissionDenied
 		}
-		if err := emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: "write-1", ToolName: "write_file", Status: "in_progress"}); err != nil {
+		if err := emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: "write-1", ToolName: toolName, Status: "in_progress"}); err != nil {
 			return harness.RunResult{}, err
 		}
-		if err := emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: "write-1", ToolName: "write_file", Status: "completed", Text: "wrote result"}); err != nil {
+		if err := emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: "write-1", ToolName: toolName, Status: "completed", Text: "wrote result"}); err != nil {
 			return harness.RunResult{}, err
 		}
 		if err := emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "Done."}); err != nil {
@@ -382,12 +393,22 @@ func TestReversePermissionDuringActivePrompt(t *testing.T) {
 		ToolCall  struct {
 			ID string `json:"toolCallId"`
 		} `json:"toolCall"`
+		Meta struct {
+			DeerFlow map[string]json.RawMessage `json:"deerflow"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(permission.Params, &params); err != nil {
 		t.Fatal(err)
 	}
 	if params.SessionID != sessionID || params.ToolCall.ID != "write-1" {
 		t.Fatalf("permission=%+v", params)
+	}
+	parent, present := params.Meta.DeerFlow["externalAcpParentId"]
+	if wantParent == "" && present {
+		t.Fatalf("ordinary permission unexpectedly specifies external parent %s", parent)
+	}
+	if wantParent != "" && string(parent) != strconv.Quote(wantParent) {
+		t.Fatalf("dispatch permission has parent %s, want %q", parent, wantParent)
 	}
 	c.send(t, map[string]any{"jsonrpc": "2.0", "id": permission.ID, "result": map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "allow_once"}}})
 	update(t, c.read(t), sessionID, "tool_call_update")
@@ -409,6 +430,78 @@ func TestReversePermissionDuringActivePrompt(t *testing.T) {
 	}
 	if persisted != "allow_once" {
 		t.Fatalf("durable decision=%q", persisted)
+	}
+}
+
+type liveExternalPermissionEngine struct{ engineFunc }
+
+func (liveExternalPermissionEngine) DurableExecutions() bool { return true }
+func (liveExternalPermissionEngine) Resume(context.Context, harness.RunRequest, string, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {
+	return harness.RunResult{}, errors.New("live external prompt unexpectedly resumed")
+}
+
+func TestReverseExternalPermissionKeepsParentAndDecision(t *testing.T) {
+	decision := make(chan harness.PermissionDecision, 1)
+	f := newFixture(t, liveExternalPermissionEngine{func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, permission harness.PermissionHandler) (harness.RunResult, error) {
+		outer := harness.RunEvent{Kind: "tool_start", ToolCallID: "delegate/1", ToolName: "invoke_acp_agent", Status: "pending", Arguments: json.RawMessage(`{"agent":"agy","prompt":"write result"}`)}
+		if err := emit(ctx, outer); err != nil {
+			return harness.RunResult{}, err
+		}
+		outer.Kind, outer.Status = "tool_execute", "in_progress"
+		if err := emit(ctx, outer); err != nil {
+			return harness.RunResult{}, err
+		}
+		selected, err := permission(ctx, harness.PermissionRequest{
+			ID: "approval-1", ToolCallID: "delegate/1/child/1", ExternalACPParentID: "delegate/1",
+			SessionID: req.Session.ID, RunID: req.RunID, ConfigVersion: req.Session.ConfigVersion,
+			ToolName: "external_acp/agy/write", Arguments: json.RawMessage(`{"path":"result.txt"}`),
+		})
+		decision <- selected
+		if err != nil {
+			return harness.RunResult{}, err
+		}
+		outer.Kind, outer.Status, outer.Text = "tool_end", "completed", "child declined"
+		return harness.RunResult{StopReason: "end_turn"}, emit(ctx, outer)
+	}})
+	ledger, err := budget.New(f.db.DB(), budget.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.Store.BudgetLedger = ledger
+	c := connect(t, f.service)
+	c.initialize(t)
+	sessionID := c.newSession(t, f.cwd)
+	id := c.request(t, "session/prompt", promptParams(sessionID, "delegate to agy"))
+	update(t, c.read(t), sessionID, "tool_call")
+	update(t, c.read(t), sessionID, "tool_call_update")
+	permission := c.read(t)
+	if permission.Method != "session/request_permission" || permission.ID == nil {
+		t.Fatalf("reverse request=%+v", permission)
+	}
+	var params struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			ID string `json:"toolCallId"`
+		} `json:"toolCall"`
+		Meta struct {
+			DeerFlow struct {
+				ApprovalID string `json:"approvalId"`
+				ParentID   string `json:"externalAcpParentId"`
+			} `json:"deerflow"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(permission.Params, &params); err != nil {
+		t.Fatal(err)
+	}
+	if params.SessionID != sessionID || params.ToolCall.ID != "delegate/1/child/1" ||
+		params.Meta.DeerFlow.ParentID != "delegate/1" || params.Meta.DeerFlow.ApprovalID != "approval-1" {
+		t.Fatalf("unexpected nested permission: %s", permission.Params)
+	}
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": permission.ID, "result": map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "reject_once"}}})
+	update(t, c.read(t), sessionID, "tool_call_update")
+	stopReason(t, c.success(t, id), "end_turn")
+	if got := <-decision; got != harness.RejectOnce {
+		t.Fatalf("engine received decision %q", got)
 	}
 }
 
@@ -515,6 +608,38 @@ func TestLoadReplaysHistoryBeforeResponseAndResumeDoesNot(t *testing.T) {
 	second.success(t, resume)
 	listed := second.request(t, "session/list", map[string]any{})
 	second.success(t, listed)
+}
+
+func TestResumeSnapshotOnlyIncludesANativeTitleWhenSet(t *testing.T) {
+	f := newFixture(t, nil)
+	c := connect(t, f.service)
+	c.success(t, c.request(t, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "deerflow-acp-v2-backend", "version": "1"}}))
+	sid := c.newSession(t, f.cwd)
+	for _, title := range []string{"", "  ", "原来的会话"} {
+		c.success(t, c.request(t, "session/close", map[string]string{"sessionId": sid}))
+		if _, err := f.db.DB().Exec("UPDATE harness_sessions SET title=? WHERE id=?", title, sid); err != nil {
+			t.Fatal(err)
+		}
+		response := c.success(t, c.request(t, "session/resume", map[string]any{"sessionId": sid, "cwd": f.cwd}))
+		var result struct {
+			Meta struct {
+				Deerflow struct {
+					Info map[string]any `json:"sessionInfo"`
+				} `json:"deerflow"`
+			} `json:"_meta"`
+		}
+		if err := json.Unmarshal(response, &result); err != nil {
+			t.Fatal(err)
+		}
+		info := result.Meta.Deerflow.Info
+		if info["sessionUpdate"] != "session_info_update" || info["updatedAt"] == nil {
+			t.Fatalf("missing resume metadata: %v", info)
+		}
+		got, present := info["title"]
+		if present != (strings.TrimSpace(title) != "") || (present && got != title) {
+			t.Fatalf("native title %q produced resume metadata %v", title, info)
+		}
+	}
 }
 
 func TestResumeMCPServersOptionalButLoadRequiresArray(t *testing.T) {

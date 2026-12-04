@@ -72,7 +72,7 @@ func NewSkillModelValidator(ctx context.Context, cfg harness.SkillModelReviewCon
 		if strings.TrimSpace(route.Model) == "" {
 			return nil, fmt.Errorf("%w: skill review model is required", harness.ErrInvalidInput)
 		}
-		chat, err := newModelWithRetryPolicy(ctx, Config{API: route.API, Network: route.Network, Provider: route.Provider, APIKey: route.APIKey, BaseURL: route.BaseURL, Model: route.Model, OutputTokenParameter: route.OutputTokenParameter}, route.Model, true)
+		chat, err := newModel(ctx, Config{ProviderOwnsKey: route.ProviderOwnsKey, API: route.API, Network: route.Network, Provider: route.Provider, APIKey: route.APIKey, BaseURL: route.BaseURL, Model: route.Model, OutputTokenParameter: route.OutputTokenParameter}, route.Model)
 		if err != nil {
 			return nil, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: "validation", DetailCode: "model_initialization_failed"}
 		}
@@ -163,7 +163,6 @@ func (r *skillReviewer) Validate(ctx context.Context, input harness.SkillValidat
 		if i == 1 {
 			route = r.config.Evaluation
 		}
-		tuning := &roleModelTuning{provider: strings.ToLower(route.Provider)}
 		var reviewer model.BaseChatModel = r.models[i]
 		options := []model.Option{model.WithMaxTokens(r.config.MaxOutputTokens)}
 		if r.config.ResponseFormat == "json_schema" {
@@ -176,12 +175,7 @@ func (r *skillReviewer) Validate(ctx context.Context, input harness.SkillValidat
 			}
 			// The candidate tool is still inside the parent's tracked I/O. Reuse
 			// its root ledger and usage sink for every actual review model call.
-			reviewer = &trackedModel{inner: reviewer, budget: runtime.budget, io: runtime.io, sink: runtime.sink, tuning: tuning}
-		} else {
-			options, err = tuning.afterReservation(options)
-			if err != nil {
-				return report, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: stage}
-			}
+			reviewer = &trackedModel{inner: reviewer, budget: runtime.budget, io: runtime.io, sink: runtime.sink}
 		}
 		messages := []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(string(payload))}
 		var answer *schema.Message

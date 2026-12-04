@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/schema"
-	_ "modernc.org/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
 )
 
 // Config controls persistence serialization and task lease limits. A deployment
@@ -28,6 +28,7 @@ type Config struct {
 // applications may use DB for independent business tables in the same database.
 type Store struct {
 	db         *sql.DB
+	Status     *statusfeed.Feed
 	serializer schema.Serializer
 	tasks      *TaskStore
 }
@@ -60,7 +61,7 @@ func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(FULL)")
 	q.Set("_txlock", "immediate")
-	db, err := sql.Open("sqlite", dsn+"?"+q.Encode())
+	db, status, err := statusfeed.Open(dsn + "?" + q.Encode())
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +69,7 @@ func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	// deferred read-to-write upgrade races between distinct Store instances.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Store{db: db, serializer: cfg.EventSerializer}
+	s := &Store{db: db, Status: status, serializer: cfg.EventSerializer}
 	if s.serializer == nil {
 		s.serializer = &canonicalEventSerializer{}
 	}
@@ -87,8 +88,11 @@ func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) DB() *sql.DB  { return s.db }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) DB() *sql.DB { return s.db }
+func (s *Store) Close() error {
+	s.Status.Close()
+	return s.db.Close()
+}
 
 // Tasks exposes the backgroundtask provider separately because its Get method
 // has a different signature from CheckPointStore.Get.

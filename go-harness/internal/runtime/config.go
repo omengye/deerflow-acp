@@ -228,6 +228,12 @@ func (s *Service) configuredPermission(x harness.Session, p harness.PermissionRe
 	return configuredPermission(x, p)
 }
 
+// BackgroundConfiguredPermission applies the same fixed session/tool policy
+// to a child process request before opening a task-owned human review.
+func (s *Service) BackgroundConfiguredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
+	return s.configuredPermission(x, p)
+}
+
 func (s *Store) SaveConfig(ctx context.Context, x harness.Session) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

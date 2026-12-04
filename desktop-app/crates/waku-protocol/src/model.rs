@@ -842,6 +842,8 @@ pub struct AgentSession {
     /// Local project checkout or an isolated Git worktree for this task.
     #[serde(default, skip_serializing_if = "SessionWorkspace::is_local")]
     pub workspace: SessionWorkspace,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<PathBuf>,
     pub provider: ProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -929,6 +931,7 @@ impl AgentSession {
             auto_title: None,
             project_id,
             workspace: SessionWorkspace::Local,
+            additional_directories: Vec::new(),
             provider,
             model: None,
             runtime_mode: RuntimeMode::FullAccess,
@@ -969,6 +972,7 @@ impl AgentSession {
             auto_title: self.auto_title.clone(),
             project_id: self.project_id,
             workspace: SessionWorkspace::Local,
+            additional_directories: Vec::new(),
             provider: self.provider,
             model: self.model.clone(),
             runtime_mode: RuntimeMode::default(),
@@ -1169,6 +1173,7 @@ impl AgentSession {
                 activity.refresh_activity_metadata();
             }
         }
+        self.restore_external_acp_activities();
 
         // Checkpoints written before cached totals were added still have the
         // complete file list. Backfill once on load rather than making every
@@ -1224,6 +1229,20 @@ impl AgentSession {
                 completed_at: Some(completed_at),
                 checkpoint: None,
             });
+        }
+    }
+
+    /// Recover display metadata when opening a transcript saved by an older desktop.
+    pub fn restore_external_acp_activities(&mut self) {
+        if self.provider != ProviderKind::DeerFlow {
+            return;
+        }
+        for block in &mut self.transcript_blocks {
+            for activity in &mut block.activities {
+                if activity.external_acp.is_none() {
+                    activity.restore_external_acp();
+                }
+            }
         }
     }
 
@@ -1590,6 +1609,26 @@ pub enum MessageRole {
     System,
 }
 
+/// Text used to name a task or worktree, including filenames for attachment-only prompts.
+pub fn human_prompt(
+    prompt: &str,
+    display_content: Option<&str>,
+    attachments: &[MessageAttachment],
+) -> String {
+    let visible = display_content.unwrap_or(prompt).trim();
+    if !visible.is_empty() {
+        return visible.to_owned();
+    }
+    if attachments.is_empty() {
+        return prompt.trim().to_owned();
+    }
+    attachments
+        .iter()
+        .map(|attachment| attachment.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A file represented by a composer chip and retained with the sent message.
 ///
 /// Render paths consume only this cached metadata; they never stat the file.
@@ -1845,6 +1884,7 @@ pub enum DriverEvent {
     /// `TurnStarted` continues it — and the session shows it is waiting.
     TurnParked,
     TextDelta(String),
+    AcpMessage(AcpMessage),
     ReasoningDelta(String),
     Activity {
         id: Option<String>,
@@ -1860,6 +1900,7 @@ pub enum DriverEvent {
     BackgroundWork(BackgroundWorkEvent),
     Permission {
         request_id: String,
+        external_acp_parent_id: Option<String>,
         title: String,
         detail: String,
         options: Vec<PermissionOption>,
@@ -1908,6 +1949,18 @@ pub enum DriverEvent {
     },
     Error(String),
     ProcessExited,
+}
+
+/// A rendered patch to one ACP v2 transcript entity. Its identity survives reconnections.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpMessage {
+    pub message_id: String,
+    pub reasoning: bool,
+    pub replace: bool,
+    /// Legacy stream consumers can append this text without duplicating an existing message.
+    pub legacy_delta: bool,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -2186,6 +2239,10 @@ impl ActivityFileChange {
     }
 }
 
+#[path = "external_acp_activity.rs"]
+mod external_acp_activity;
+pub use external_acp_activity::{ExternalAcpActivity, ExternalAcpOutcome};
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ActivityItem {
     pub id: Uuid,
@@ -2196,6 +2253,9 @@ pub struct ActivityItem {
     /// Native tool identity, separate from the human-readable activity title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Foreground external agent projection, attached to its parent tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_acp: Option<ExternalAcpActivity>,
     /// MCP server identity, kept separate so clients need not parse tool names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<String>,
@@ -2248,6 +2308,7 @@ impl ActivityItem {
             kind,
             title,
             tool_name: None,
+            external_acp: None,
             mcp_server: None,
             detail,
             arguments: None,
@@ -3477,6 +3538,7 @@ impl<'de> Deserialize<'de> for TranscriptBlock {
 #[derive(Clone, Debug)]
 pub struct PendingPermission {
     pub request_id: String,
+    pub external_acp_parent_id: Option<String>,
     pub title: String,
     pub detail: String,
     pub options: Vec<PermissionOption>,

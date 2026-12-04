@@ -28,9 +28,6 @@ type SubagentsConfig struct {
 type AgentModelSettings struct {
 	Temperature *float64 `json:"temperature,omitempty" yaml:"temperature,omitempty"`
 	MaxTokens   *int     `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty"`
-	// ThinkingBudgetTokens applies to Claude's explicit thinking mode. A nil
-	// value uses 1024; it is always contained within the granted output cap.
-	ThinkingBudgetTokens *int `json:"thinking_budget_tokens,omitempty" yaml:"thinking_budget_tokens,omitempty"`
 }
 
 type AgentConfig struct {
@@ -43,7 +40,6 @@ type AgentConfig struct {
 	TimeoutSeconds  *float64           `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
 	MaxTurns        *int               `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 	ModelSettings   AgentModelSettings `json:"model_settings" yaml:"model_settings"`
-	ThinkingEnabled *bool              `json:"thinking_enabled,omitempty" yaml:"thinking_enabled,omitempty"`
 	ReasoningEffort string             `json:"reasoning_effort,omitempty" yaml:"reasoning_effort,omitempty"`
 	DelegateTo      []string           `json:"delegate_to" yaml:"delegate_to"`
 }
@@ -146,9 +142,6 @@ func (c SubagentsConfig) Validate(models map[string]bool) error {
 			}
 			if p := agent.ModelSettings.MaxTokens; p != nil && (*p < 1 || *p > 1<<30) {
 				return fmt.Errorf("%s.model_settings.max_tokens must be 1..2^30", path)
-			}
-			if p := agent.ModelSettings.ThinkingBudgetTokens; p != nil && (*p < 1024 || *p >= 1<<30) {
-				return fmt.Errorf("%s.model_settings.thinking_budget_tokens must be 1024..2^30-1", path)
 			}
 			if agent.ReasoningEffort != "" && !slices.Contains([]string{"low", "medium", "high", "xhigh", "max"}, agent.ReasoningEffort) {
 				return fmt.Errorf("%s.reasoning_effort is invalid", path)

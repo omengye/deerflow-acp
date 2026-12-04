@@ -42,6 +42,11 @@ pub(super) fn rebase_document(
         // Redacted environment values can change without changing the visible list.
         return Err(conflict("/client_mcp_servers"));
     }
+    if latest.get("external_agents_revision") != base.get("external_agents_revision")
+        && draft.get("external_agents") != base.get("external_agents")
+    {
+        return Err(conflict("/external_agents"));
+    }
     if latest.get("config_revision") != base.get("config_revision") {
         validate_model_changes(base, draft)?;
         // Tools also contain masked credentials and proxy values. An unchanged
@@ -52,6 +57,7 @@ pub(super) fn rebase_document(
         if draft.get("network") != base.get("network") {
             return Err(conflict("/network"));
         }
+        validate_provider_changes(base, draft)?;
     }
 
     let mut result = Map::new();
@@ -85,6 +91,8 @@ fn server_metadata(key: &str) -> bool {
             | "config_migration"
             | "skill_evolution_migration"
             | "client_mcp_servers_revision"
+            | "external_agents_revision"
+            | "external_agents_effective_revision"
     )
 }
 
@@ -145,6 +153,7 @@ fn validate_model_changes(
         for key in [
             "name",
             "original_name",
+            "provider_id",
             "provider",
             "api",
             "base_url",
@@ -172,6 +181,22 @@ fn validate_model_changes(
                     .any(|old| old["original_name"].as_str() == Some(original)) => {}
             _ => return Err(conflict("/models")),
         }
+    }
+    Ok(())
+}
+
+fn validate_provider_changes(base: &Map<String, Value>, draft: &Map<String, Value>) -> Result<(), String> {
+    if base.get("model_providers") == draft.get("model_providers") { return Ok(()) }
+    let Some(previous) = base.get("model_providers").and_then(Value::as_array) else { return Err(conflict("/model_providers")) };
+    let Some(rows) = draft.get("model_providers").and_then(Value::as_array) else { return Err(conflict("/model_providers")) };
+    // A hidden key may have changed without altering the visible snapshot. A
+    // rename, a catalog hint or an entirely new connection can still be rebased.
+    for old in previous {
+        let Some(id) = old["id"].as_str() else { return Err(conflict("/model_providers")) };
+        let mut matching = rows.iter().filter(|p| p["id"] == id);
+        let Some(row) = matching.next() else { return Err(conflict("/model_providers")) };
+        if matching.next().is_some() || ["api_key", "clear_api_key", "provider", "base_url"].iter()
+            .any(|key| old.get(*key) != row.get(*key)) { return Err(conflict("/model_providers")) }
     }
     Ok(())
 }
@@ -260,6 +285,22 @@ mod tests {
         latest["config_migration"]["source_revision"] = json!("latest");
         latest["skill_evolution_migration"]["source_revision"] = json!("latest");
         latest
+    }
+
+    #[test]
+    fn stale_provider_credential_changes_are_rejected_but_new_connections_and_labels_merge() {
+        let mut base = document();
+        base["model_providers"] = json!([{"id":"relay","name":"First","provider":"openai","base_url":"https://a.example/v1","api_key":"","clear_api_key":false}]);
+        let latest = external_change(&base);
+        let mut draft = base.clone();
+        draft["model_providers"][0]["name"] = "Renamed".into();
+        draft["model_providers"].as_array_mut().unwrap().push(json!({"id":"second","name":"Second"}));
+        assert_eq!(rebase_document(&base, &draft, &latest).unwrap()["model_providers"], draft["model_providers"]);
+        for (field, changed) in [("base_url",json!("https://b.example/v1")),("api_key",json!("fixture")),("clear_api_key",json!(true))] {
+            let mut draft = base.clone();
+            draft["model_providers"][0][field] = changed;
+            assert!(rebase_document(&base, &draft, &latest).is_err());
+        }
     }
 
     fn add_model(document: &mut Value) {

@@ -1,5 +1,4 @@
-//! Optional desktop-only enrichment. No daemon requests, configuration locks or
-//! global settings busy state are involved in catalog reads.
+//! Model metadata lookup and enrichment run on the background executor.
 use super::model_metadata_logic::{self as logic, MetadataChange, RequestGuard};
 use super::models_dev::CatalogSnapshot;
 use super::*;
@@ -55,6 +54,29 @@ impl MetadataState {
         self.selected = None;
         self.changes.clear();
         self.checked.clear();
+    }
+
+    fn finish_lookup(
+        &mut self,
+        snapshot: CatalogSnapshot,
+        indices: Vec<usize>,
+        matched: Option<usize>,
+        automatic: bool,
+    ) -> Option<(usize, bool)> {
+        self.notice = Some(
+            if indices.is_empty() {
+                "未找到精确匹配，可搜索并选择目录中的模型。"
+            } else if matched.is_none() {
+                "请核对供应商并选择目录模型；自定义接口的能力可能不同。"
+            } else if snapshot.stale {
+                "已匹配本地缓存的模型信息，可核对能力参数。"
+            } else {
+                "已匹配模型信息。选择需要填入的字段，保存后生效。"
+            }
+            .into(),
+        );
+        self.replace_catalog(snapshot, indices);
+        matched.map(|index| (index, automatic))
     }
 
     pub(super) fn added(&mut self, index: usize) {
@@ -238,48 +260,25 @@ impl Waku {
         let generation = state.model_metadata.generation;
         let guard = RequestGuard::capture(&model, state.model_metadata.revision);
         state.model_metadata.guard = Some(guard.clone());
+        let daemon = self.daemon.clone();
         cx.spawn(async move |this, cx| {
-            let cached = cx
+            let result = cx
                 .background_executor()
-                .spawn({
-                    let model = model.clone();
-                    async move {
-                        models_dev::load_cached().map(|snapshot| {
-                            let found = candidates(&snapshot, &model, "");
-                            (snapshot, found)
-                        })
-                    }
+                .spawn(async move {
+                    let catalog = if force {
+                        models_dev::refresh(true, &daemon)
+                    } else {
+                        models_dev::catalog_for_use(&daemon)
+                    };
+                    catalog.map(|snapshot| {
+                        let found = candidates(&snapshot, &model, "");
+                        (snapshot, found)
+                    })
                 })
                 .await;
-            let needs_refresh = force || cached.as_ref().is_none_or(|(snapshot, _)| snapshot.stale);
-            if let Some((snapshot, found)) = cached {
-                let _ = this.update(cx, |this, cx| {
-                    this.deerflow_model_metadata_result(
-                        generation,
-                        &guard,
-                        Ok((snapshot, found)),
-                        automatic,
-                        needs_refresh,
-                        cx,
-                    )
-                });
-            }
-            if needs_refresh {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        models_dev::refresh(force).map(|snapshot| {
-                            let found = candidates(&snapshot, &model, "");
-                            (snapshot, found)
-                        })
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.deerflow_model_metadata_result(
-                        generation, &guard, result, automatic, false, cx,
-                    )
-                });
-            }
+            let _ = this.update(cx, |this, cx| {
+                this.deerflow_model_metadata_result(generation, &guard, result, automatic, cx)
+            });
         })
         .detach();
         cx.notify();
@@ -291,12 +290,11 @@ impl Waku {
         guard: &RequestGuard,
         result: Result<(CatalogSnapshot, (Vec<usize>, Option<usize>)), String>,
         automatic: bool,
-        pending: bool,
         cx: &mut Context<Self>,
     ) {
         let state = &mut self.deerflow_settings;
         if state.model_metadata.generation != generation {
-            if automatic && !pending && result.is_ok() && state.model_metadata.automatic_requested {
+            if automatic && result.is_ok() && state.model_metadata.automatic_requested {
                 self.deerflow_schedule_model_metadata(cx);
             }
             return;
@@ -318,27 +316,12 @@ impl Waku {
                     Some(format!("模型信息暂不可用，可继续手动配置。{error}"))
             }
             Ok((snapshot, (indices, matched))) => {
-                // A stale result is still useful for explicit review, but must
-                // not invalidate the fresh result that is on its way.
-                let auto_fill = automatic && !pending && !snapshot.stale;
-                state.model_metadata.pending = pending;
-                let available = !indices.is_empty();
-                state.model_metadata.notice = Some(
-                    if snapshot.stale {
-                        "正在使用缓存中的模型信息；可继续手动配置。"
-                    } else if !available {
-                        "未找到精确匹配，可搜索并选择目录中的模型。"
-                    } else if matched.is_none() {
-                        "请核对供应商并选择目录模型；自定义接口的能力可能不同。"
-                    } else {
-                        "已匹配模型信息。选择需要填入的字段，保存后生效。"
-                    }
-                    .into(),
-                );
-                state.model_metadata.replace_catalog(snapshot, indices);
                 // Do not auto-select an unknown host, even with only one candidate.
-                if let Some(index) = matched {
-                    self.deerflow_select_model_metadata(index, auto_fill, cx);
+                if let Some((index, automatic)) = state
+                    .model_metadata
+                    .finish_lookup(snapshot, indices, matched, automatic)
+                {
+                    self.deerflow_select_model_metadata(index, automatic, cx);
                 }
             }
         }
@@ -487,20 +470,25 @@ impl Waku {
         let generation = state.model_metadata.generation;
         let guard = RequestGuard::capture(&model, state.model_metadata.revision);
         state.model_metadata.guard = Some(guard.clone());
+        let daemon = self.daemon.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(180))
                 .await;
-            let found = cx
+            let (snapshot, found) = cx
                 .background_executor()
-                .spawn(async move { candidates(&snapshot, &model, &query) })
+                .spawn(async move {
+                    let snapshot = models_dev::load_cached().unwrap_or(snapshot);
+                    let found = candidates(&snapshot, &model, &query);
+                    (snapshot, found)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let state = &mut this.deerflow_settings;
                 if state.model_metadata.generation != generation {
                     return;
                 }
-                state.model_metadata.candidates = found.0;
+                state.model_metadata.replace_catalog(snapshot, found.0);
                 state.model_metadata.notice = Some(
                     "请选择实际使用的供应商和模型；选择目录条目不会更改接口地址或模型 ID。".into(),
                 );
@@ -517,7 +505,7 @@ impl Waku {
         let mut group = df_group(theme)
             .child(df_label(
                 "模型信息补全",
-                "models.dev 提供上下文、图片输入和推理强度；Responses 图片生成另按官方工具文档匹配。所有补全先写入草稿。",
+                "models.dev 提供上下文、服务支持的最大输出、图片输入和推理强度。Responses 图片生成另按官方工具文档匹配。所有补全先写入草稿。",
                 theme,
             ))
             .child(
@@ -659,6 +647,7 @@ impl Waku {
                 let field = change.field;
                 let label = match field {
                     "context_window" => "上下文窗口",
+                    "max_supported_output_tokens" => "服务支持的最大输出",
                     "supports_vision" => "支持图片输入",
                     "supports_image_generation" => "启用 Responses 图片生成（官方工具文档）",
                     _ => "推理强度",
@@ -725,6 +714,53 @@ fn display_value(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_lookup_auto_fills_only_exact_untouched_model_fields() {
+        let entry = models_dev::CatalogEntry {
+            provider_id: "openai".into(),
+            provider_name: "OpenAI".into(),
+            model_id: "sample".into(),
+            canonical_id: None,
+            name: "Sample".into(),
+            api: None,
+            context_window: Some(128_000),
+            max_supported_output_tokens: Some(8192),
+            supports_vision: Some(true),
+            reasoning_efforts: vec![],
+        };
+        let snapshot = CatalogSnapshot {
+            catalog: std::sync::Arc::new(models_dev::Catalog {
+                entries: vec![entry],
+            }),
+            fetched_at: 1,
+            stale: true,
+            warning: None,
+        };
+        let mut state = MetadataState::default();
+        state.added(0);
+        state.edited("/models/0/context_window");
+        let model = json!({"provider":"openai","model":"sample","context_window":42});
+        let (indices, matched) = candidates(&snapshot, &model, "");
+        assert_eq!(
+            state.finish_lookup(snapshot.clone(), indices, matched, true),
+            Some((0, true))
+        );
+        let patch = logic::automatic_patch(
+            &snapshot.catalog.entries[0],
+            &model,
+            true,
+            &state.new_models[&0],
+        );
+        assert!(patch.iter().any(|change| change.field == "supports_vision"));
+        assert!(!patch.iter().any(|change| change.field == "context_window"));
+        let (indices, matched) = candidates(
+            &snapshot,
+            &json!({"model":"sample","base_url":"https://other.example/v1"}),
+            "",
+        );
+        assert_eq!(state.finish_lookup(snapshot, indices, matched, true), None);
+    }
 
     #[test]
     fn metadata_edits_and_saves_invalidate_pending_results() {

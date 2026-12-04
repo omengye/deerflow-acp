@@ -39,6 +39,11 @@ func TestImageFailureWireCodeAndAuthPrecedence(t *testing.T) {
 	}{
 		{errors.Join(ErrImageNotSent, errors.New("private snapshot or CDN URL")), -32002},
 		{errors.Join(ErrImageNotSent, ErrAuthExpired), -32001},
+		{errors.Join(ErrPermissionDenied, errors.New("private tenant")), -32003},
+		{ErrReplyUnavailable, -32004},
+		{ErrRateLimited, -32005},
+		{errors.Join(ErrInvalidCredentials, errors.New("private credential")), -32006},
+		{errors.Join(ErrSendRejected, errors.New("private policy")), -32007},
 		{errors.New("send acknowledgement lost"), -32000},
 	} {
 		var out bytes.Buffer
@@ -46,6 +51,9 @@ func TestImageFailureWireCodeAndAuthPrecedence(t *testing.T) {
 		var response Response
 		if err != nil || json.Unmarshal(out.Bytes(), &response) != nil || response.Error == nil || response.Error.Code != tc.code || strings.Contains(out.String(), "private") {
 			t.Fatalf("wrong failure classification: %s, %v", out.String(), err)
+		}
+		if tc.code != -32000 && !errors.Is(tc.cause, response.Error.KnownCause()) {
+			t.Fatalf("wrong decoded cause for %d", tc.code)
 		}
 	}
 }

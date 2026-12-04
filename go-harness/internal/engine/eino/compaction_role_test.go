@@ -10,11 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 )
 
@@ -121,62 +119,5 @@ func TestConfiguredRoleCompactionUsesIndependentThinkingWithinRoleCap(t *testing
 	result, err := engine.Run(context.Background(), request("configured-role-compaction"), nil, allowTool)
 	if err != nil || result.StopReason != "end_turn" || childCalls.Load() != 5 || summaries.Load() < 2 || underlying.calls.Load() != 4 {
 		t.Fatalf("result=%+v childCalls=%d summaries=%d tools=%d err=%v", result, childCalls.Load(), summaries.Load(), underlying.calls.Load(), err)
-	}
-}
-
-func TestCompactionClaudeDisablesThinkingWithoutChangingRoleRecipe(t *testing.T) {
-	var calls atomic.Int32
-	provider := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
-		call := calls.Add(1)
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-			http.Error(w, "bad fixture request", http.StatusBadRequest)
-			return
-		}
-		if body["model"] != "claude-fixture" || body["max_tokens"] != float64(1536) || body["max_completion_tokens"] != nil {
-			t.Errorf("wrong Claude model or cap: model=%v cap=%v", body["model"], body["max_tokens"])
-		}
-		thinking, _ := body["thinking"].(map[string]any)
-		want := "enabled"
-		if call == 1 {
-			want = "disabled"
-		}
-		if thinking["type"] != want || call == 1 && thinking["budget_tokens"] != nil || call == 2 && thinking["budget_tokens"] != float64(1024) {
-			t.Errorf("call=%d Claude thinking=%v want=%s", call, thinking, want)
-		}
-		if body["reasoning_effort"] != nil || body["temperature"] != nil || body["enable_thinking"] != nil {
-			t.Error("Claude request received incompatible tuning")
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-fixture\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-	}))
-	defer provider.Close()
-	ctx := context.Background()
-	cfg := Config{Provider: "claude", Model: "claude-fixture", BaseURL: provider.URL, APIKey: "fixture", ModelThinking: map[string]harness.ThinkingConfig{"claude-fixture": {Parameter: "claude"}}}
-	e := &Engine{config: cfg}
-	chat, err := newModel(ctx, cfg, cfg.Model)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec := agents.Spec{Model: cfg.Model, ThinkingEnabled: rolePointer(true), ModelSettings: harness.AgentModelSettings{MaxTokens: rolePointer(1536), ThinkingBudgetTokens: rolePointer(1024)}}
-	mainTuning, err := e.roleTuning(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	budget := &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 2, MaxOutputTokens: 4096}}
-	lifecycle := newRunIO(ctx)
-	summaryTracked := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: &eventSink{}, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: e.compactionTuning(cfg.Model)}
-	_, err = (&compactionModel{inner: summaryTracked}).Generate(ctx, []*schema.Message{schema.UserMessage(compactionInstruction)}, model.WithMaxTokens(4096))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mainTracked := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: &eventSink{}, settings: spec.ModelSettings, tuning: mainTuning}
-	if _, err = mainTracked.Generate(ctx, []*schema.Message{schema.UserMessage("Continue the role task.")}); err != nil {
-		t.Fatal(err)
-	}
-	lifecycle.closeAndWait()
-	if calls.Load() != 2 || budget.held != 0 || budget.spent != 22 {
-		t.Fatalf("calls=%d held=%d spent=%d", calls.Load(), budget.held, budget.spent)
 	}
 }

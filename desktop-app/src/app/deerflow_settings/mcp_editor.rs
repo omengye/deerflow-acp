@@ -221,7 +221,7 @@ impl Waku {
                         false,
                         theme,
                         cx,
-                        |this, _, cx| this.deerflow_pick_mcp_program(cx),
+                        |this, _, cx| this.deerflow_pick_program(Section::MCP, cx),
                     ));
                 }
                 let entries = server[pair_key(server)]
@@ -299,29 +299,34 @@ impl Waku {
         group.into_any_element()
     }
 
-    fn deerflow_pick_mcp_program(&mut self, cx: &mut Context<Self>) {
-        let selected = self.deerflow_settings.selected_mcp;
+    pub(super) fn deerflow_pick_program(&mut self, section: Section, cx: &mut Context<Self>) {
+        let (selected, path, title) = if section == Section::Agents {
+            (self.deerflow_settings.selected_external_agent, "/external_agents", "选择外部 ACP 程序")
+        } else {
+            (self.deerflow_settings.selected_mcp, "/client_mcp_servers", "选择 MCP 服务器程序")
+        };
         let generation = self.deerflow_settings.edit_generation;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 MCP 服务器程序".into()),
+            prompt: Some(title.into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.first()
+                && let Some(program) = paths.first()
             {
                 let _ = this.update(cx, |this, cx| {
                     let state = &this.deerflow_settings;
-                    if state.section == Section::MCP
-                        && state.selected_mcp == selected
+                    let current = if section == Section::Agents { state.selected_external_agent } else { state.selected_mcp };
+                    if state.section == section
+                        && current == selected
                         && state.edit_generation == generation
-                        && state.can_edit_field("/client_mcp_servers")
+                        && state.can_edit_field(path)
                     {
                         this.deerflow_change(
-                            &format!("/client_mcp_servers/{selected}/command"),
-                            json!(path),
+                            &format!("{path}/{selected}/command"),
+                            json!(program),
                             cx,
                         );
                         this.deerflow_rebind(cx);

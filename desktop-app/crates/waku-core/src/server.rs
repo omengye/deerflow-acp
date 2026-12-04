@@ -1872,6 +1872,7 @@ mod tests {
                 runtime_id,
                 Command::Start {
                     options: WireDriverStartOptions {
+                        additional_directories: Vec::new(),
                         provider: "deerFlow".into(),
                         binary: PathBuf::from("deerflow-acp"),
                         cwd: PathBuf::from("."),
@@ -1940,6 +1941,7 @@ mod tests {
                 runtime_id,
                 Command::Start {
                     options: WireDriverStartOptions {
+                        additional_directories: Vec::new(),
                         provider: "deerFlow".into(),
                         binary: PathBuf::from("deerflow-acp"),
                         cwd: PathBuf::from("."),
@@ -2060,6 +2062,7 @@ mod tests {
                 runtime_id,
                 Command::Start {
                     options: WireDriverStartOptions {
+                        additional_directories: Vec::new(),
                         provider: "deerFlow".into(),
                         binary: PathBuf::from("deerflow-acp"),
                         cwd: PathBuf::from("."),
@@ -2719,6 +2722,7 @@ mod tests {
 
     fn test_start_options() -> WireDriverStartOptions {
         WireDriverStartOptions {
+            additional_directories: Vec::new(),
             provider: "deerFlow".into(),
             binary: PathBuf::from("deerflow-acp"),
             cwd: PathBuf::from("."),

@@ -264,6 +264,7 @@ fn disconnected_client_recovers_beyond_old_replay_and_queue_limits_with_live_eve
             runtime,
             Command::Start {
                 options: WireDriverStartOptions {
+                    additional_directories: Vec::new(),
                     provider: "deerflow".into(),
                     binary: PathBuf::from("unused-fixture"),
                     cwd: PathBuf::from("."),

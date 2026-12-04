@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "acp_messages.rs"]
+mod acp_messages;
+
 impl Waku {
     pub(super) fn finish_streaming_assistant(&mut self, session_id: Uuid) {
         if let Some(session) = self.state.session_mut(session_id) {
@@ -94,7 +97,7 @@ impl Waku {
         &mut self,
         session_id: Uuid,
         runtime: &mut SessionRuntime,
-        item: ActivityItem,
+        mut item: ActivityItem,
     ) {
         if let Some(session) = self
             .state
@@ -120,21 +123,28 @@ impl Waku {
         );
         if let Some(session) = self.state.session_mut(session_id) {
             let turn_id = session.active_turn_id();
+            let provider = session.provider;
+            let scoped_to_turn = item.kind == ActivityKind::Plan
+                || (provider == ProviderKind::DeerFlow && item.external_acp.is_some());
             for block in session.transcript_blocks.iter_mut().rev() {
-                // ACP reuses the plan ID across turns. A new plan must not
-                // overwrite the previous turn's saved progress.
-                if item.kind == ActivityKind::Plan && block.turn_id != turn_id {
+                let same_turn = block.turn_id == turn_id;
+                if !same_turn && scoped_to_turn {
                     continue;
                 }
                 let matching = block.activities.iter_mut().rev().find(|activity| {
-                    item.source_id
-                        .as_ref()
-                        .is_some_and(|id| activity.source_id.as_ref() == Some(id))
-                        || (item.source_id.is_none()
-                            && activity.title == item.title
-                            && !activity.complete)
+                    activity_patch_matches(activity, &item, provider, same_turn)
                 });
                 if let Some(activity) = matching {
+                    let recognized_external_call = activity.external_acp.is_none()
+                        && item.external_acp.is_some();
+                    if provider == ProviderKind::DeerFlow
+                        && !merge_external_acp_update(activity, &mut item)
+                    {
+                        return;
+                    }
+                    if recognized_external_call {
+                        self.transcript_row_kinds_fingerprint.set(None);
+                    }
                     let has_arguments = item.arguments.is_some();
                     let replaces_changes = !item.file_changes.is_empty();
                     let activity_id = activity.id;
@@ -443,6 +453,9 @@ impl Waku {
                     self.append_text_delta(session_id, runtime, delta);
                 }
             }
+            DriverEvent::AcpMessage(patch) => {
+                self.apply_acp_message(session_id, runtime, patch);
+            }
             DriverEvent::ReasoningDelta(delta) => {
                 if self.accepts_turn_output(session_id) {
                     self.append_reasoning_delta(session_id, runtime, delta);
@@ -489,7 +502,7 @@ impl Waku {
                 // `accepts_turn_output` deliberately.
                 self.handle_background_work_event(session_id, event);
             }
-            DriverEvent::DeerFlowTasks(event) => self.handle_deerflow_task_event(session_id, event),
+            DriverEvent::DeerFlowTasks(event) => self.handle_deerflow_task_event(session_id, event, cx),
             DriverEvent::PermissionResolved { request_id } => {
                 if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.request_id == request_id) {
                     runtime.pending_local_permission = None;
@@ -504,6 +517,7 @@ impl Waku {
             }
             DriverEvent::Permission {
                 request_id,
+                external_acp_parent_id,
                 title,
                 detail,
                 options,
@@ -514,6 +528,7 @@ impl Waku {
                     }
                     runtime.pending_permission = Some(PendingPermission {
                         request_id,
+                        external_acp_parent_id,
                         title,
                         detail,
                         options,
@@ -723,17 +738,14 @@ impl Waku {
                 );
                 let previous_kinds = self.snapshot_selected_transcript_rows(session_id);
                 let driver_error = runtime.last_driver_error.take();
-                if self
-                    .state
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == session_id)
-                    .and_then(AgentSession::active_turn_id)
-                    .is_none()
-                {
+                let Some(chat) = self.state.sessions.iter().find(|s| s.id == session_id)
+                    .filter(|s| s.active_turn_id().is_some()) else {
                     return true;
-                }
-                let task_notification = cx.active_window().is_none().then(|| {
+                };
+                let defer_notification = success && !cancelled
+                    && self.deerflow_tasks.get_mut(&session_id)
+                        .is_some_and(|browser| browser.defer_completion_notification(chat));
+                let task_notification = (cx.active_window().is_none() && !defer_notification).then(|| {
                     self.state
                         .sessions
                         .iter()
@@ -1008,6 +1020,90 @@ pub(super) fn should_refresh_branch_after_activity(
         )
 }
 
+fn activity_patch_matches(
+    activity: &ActivityItem,
+    patch: &ActivityItem,
+    provider: ProviderKind,
+    same_turn: bool,
+) -> bool {
+    // Even a patch without tool metadata must not reopen a previous invocation.
+    if !same_turn && provider == ProviderKind::DeerFlow && activity.external_acp.is_some() {
+        return false;
+    }
+    match &patch.source_id {
+        Some(id) => activity.source_id.as_ref() == Some(id),
+        None => activity.title == patch.title && !activity.complete,
+    }
+}
+
+/// Keep the original result and raw output when a late progress event is replayed.
+fn merge_external_acp_update(activity: &mut ActivityItem, update: &mut ActivityItem) -> bool {
+    if let Some(previous) = &activity.external_acp {
+        if previous.outcome.is_some() {
+            return false;
+        }
+        if let Some(incoming) = &mut update.external_acp {
+            incoming.started_at = previous.started_at.or(incoming.started_at);
+            if incoming.latest_activity.is_none() {
+                incoming.latest_activity.clone_from(&previous.latest_activity);
+            }
+        }
+    }
+    if update.external_acp.is_some() {
+        // A terminal notification can have no body. Its previous progress text
+        // belongs to the child activity, not to the completed invocation.
+        if update.complete && update.output.is_none() {
+            activity.output = None;
+        }
+        activity.external_acp = update.external_acp.take();
+    }
+    true
+}
+
+#[cfg(test)]
+mod external_acp_stream_tests {
+    use super::*;
+    use crate::model::{ExternalAcpActivity, ExternalAcpOutcome};
+
+    #[test]
+    fn terminal_receipt_keeps_first_observation_and_survives_late_progress() {
+        let mut call = ActivityItem::new(
+            Some("call".into()), ActivityKind::Tool, "invoke_acp_agent", None, false,
+        );
+        call.external_acp = Some(ExternalAcpActivity {
+            agent: "agy".into(),
+            started_at: Some(100),
+            latest_activity: Some("Web".into()),
+            outcome: None,
+        });
+        call.output = Some("Reading".into());
+        let mut receipt = call.clone();
+        let state = receipt.external_acp.as_mut().unwrap();
+        state.started_at = Some(110);
+        state.latest_activity = None;
+        state.outcome = Some(ExternalAcpOutcome::ReportedFailure);
+        receipt.complete = true;
+        receipt.output = None;
+
+        let mut late_progress = call.clone();
+        assert!(activity_patch_matches(
+            &call, &receipt, ProviderKind::DeerFlow, true
+        ));
+        assert!(!activity_patch_matches(
+            &call, &receipt, ProviderKind::DeerFlow, false
+        ));
+        assert!(merge_external_acp_update(&mut call, &mut receipt));
+        assert!(!merge_external_acp_update(&mut call, &mut late_progress));
+        assert!(call.output.is_none());
+        let state = call.external_acp.unwrap();
+        assert_eq!(state.started_at, Some(100));
+        assert_eq!(state.latest_activity.as_deref(), Some("Web"));
+        assert!(matches!(
+            state.outcome, Some(ExternalAcpOutcome::ReportedFailure)
+        ));
+    }
+}
+
 pub(super) fn push_transcript_activity(
     session: &mut AgentSession,
     item: ActivityItem,
@@ -1034,6 +1130,7 @@ pub(super) fn stream_delta_kind(event: &DriverEvent) -> Option<StreamDeltaKind> 
     match event {
         DriverEvent::TextDelta(_) => Some(StreamDeltaKind::Text),
         DriverEvent::ReasoningDelta(_) => Some(StreamDeltaKind::Reasoning),
+        DriverEvent::AcpMessage(_) => Some(StreamDeltaKind::Acp),
         _ => None,
     }
 }
@@ -1042,6 +1139,7 @@ pub(super) fn stream_delta_text(event: &DriverEvent, kind: StreamDeltaKind) -> O
     match (kind, event) {
         (StreamDeltaKind::Text, DriverEvent::TextDelta(text))
         | (StreamDeltaKind::Reasoning, DriverEvent::ReasoningDelta(text)) => Some(text),
+        (StreamDeltaKind::Acp, DriverEvent::AcpMessage(patch)) => Some(&patch.text),
         _ => None,
     }
 }
@@ -1158,14 +1256,33 @@ pub(super) fn pop_stream_batch(
 ) -> Option<DriverEvent> {
     let mut chunk = String::new();
     let mut latest_cursor = None;
+    let mut acp: Option<crate::model::AcpMessage> = None;
     loop {
         match events.front() {
             Some(DriverEvent::RuntimeEventCursorAdvanced(_)) => {
                 latest_cursor = events.pop_front();
             }
             Some(event) if stream_delta_text(event, kind).is_some() => {
+                if let Some(part) = &acp
+                    && let DriverEvent::AcpMessage(next) = event
+                    && (part.message_id != next.message_id || part.reasoning != next.reasoning)
+                {
+                    break;
+                }
                 let event = events.pop_front()?;
                 match (kind, event) {
+                    (StreamDeltaKind::Acp, DriverEvent::AcpMessage(next)) => {
+                        if let Some(part) = &mut acp {
+                            if next.replace {
+                                part.text = next.text;
+                                part.replace = true;
+                            } else {
+                                part.text.push_str(&next.text);
+                            }
+                        } else {
+                            acp = Some(next);
+                        }
+                    }
                     (StreamDeltaKind::Text, DriverEvent::TextDelta(text))
                     | (StreamDeltaKind::Reasoning, DriverEvent::ReasoningDelta(text)) => {
                         chunk.push_str(&text);
@@ -1180,6 +1297,7 @@ pub(super) fn pop_stream_batch(
         events.push_front(cursor);
     }
     match kind {
+        StreamDeltaKind::Acp => acp.map(DriverEvent::AcpMessage),
         StreamDeltaKind::Text => Some(DriverEvent::TextDelta(chunk)),
         StreamDeltaKind::Reasoning => Some(DriverEvent::ReasoningDelta(chunk)),
     }

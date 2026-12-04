@@ -28,6 +28,7 @@ pub(crate) fn start_remote(
     let runtime_id = uuid::Uuid::new_v4();
     let command = waku_client::Command::Start {
         options: waku_client::WireDriverStartOptions {
+            additional_directories: options.additional_directories,
             provider: waku_client::encode_enum(provider)?,
             binary: options.binary,
             cwd: options.cwd,
@@ -115,7 +116,7 @@ fn connect_remote(
                             let Ok(sequenced) = sequenced else {
                                 break true;
                             };
-                            if replay_cursor.is_some_and(|cursor| {
+                            if sequenced.replayable && replay_cursor.is_some_and(|cursor| {
                                 cursor.runtime_id == sequenced.runtime_id
                                     && cursor.epoch == sequenced.epoch
                                     && cursor.sequence >= sequenced.sequence
@@ -138,7 +139,7 @@ fn connect_remote(
                                 forwarding_steer.store(*supported, Ordering::Release);
                             }
                             if forwarding_events.send(event).is_err()
-                                || forwarding_events
+                                || sequenced.replayable && forwarding_events
                                     .send(DriverEvent::RuntimeEventCursorAdvanced(cursor))
                                     .is_err()
                             {
@@ -526,22 +527,34 @@ impl DriverControl for RemoteDriverControl {
 
     fn deerflow_tasks(&self, command: waku_protocol::deerflow_tasks::Command) {
         // Task management errors stay on the task surface, never fail a chat turn.
+        use waku_protocol::deerflow_tasks::Action;
         let client = self.client.lock().clone();
-        if client
-            .notify(
-                self.session_id,
-                self.runtime_id,
-                waku_client::Command::DeerFlowTasks {
-                    command: command.clone(),
-                },
-            )
-            .is_err()
-        {
+        let request = waku_client::Command::DeerFlowTasks {
+            command: command.clone(),
+        };
+        let sent = if matches!(
+            command.action,
+            Action::List { .. } | Action::ExecutionGet { .. } | Action::BudgetGet
+        ) {
+            // The panel dispatches reads on its background executor. A socket
+            // can close between queueing and delivery, leaving no reply to replay.
+            client
+                .request_with_timeout(self.session_id, self.runtime_id, request, std::time::Duration::from_secs(15))
+                .map(|_| ())
+        } else {
+            client.notify(self.session_id, self.runtime_id, request)
+        };
+        if let Err(error) = sent {
+            let (code, message) = if waku_client::DaemonClient::is_transport_lost(&error) {
+                ("connection_closed", "任务连接已断开，请重新连接后刷新。")
+            } else {
+                ("request_unconfirmed", "状态读取请求未获确认，请刷新重试。")
+            };
             let _ = self.events.send(DriverEvent::DeerFlowTasks(
                 waku_protocol::deerflow_tasks::Event::Failed {
                     command,
-                    code: "connection_closed".into(),
-                    message: "任务连接已断开，请重新连接后刷新。".into(),
+                    code: code.into(),
+                    message: message.into(),
                 },
             ));
         }
@@ -581,6 +594,7 @@ impl DriverControl for RemoteDriverControl {
     fn apply_options(&self, options: SessionOptions) -> bool {
         let options = (|| {
             Ok::<_, anyhow::Error>(waku_client::WireSessionOptions {
+                additional_directories: options.additional_directories,
                 mode: waku_client::encode_enum(options.mode)?,
                 model: options.model,
                 reasoning_effort: options.reasoning_effort,

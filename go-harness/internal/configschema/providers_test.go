@@ -6,13 +6,16 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-func TestModelProvidersUseOnlyOpenAIAndClaude(t *testing.T) {
-	for _, value := range []string{"openai", "claude"} {
-		if err := ValidateValue("/models/*/provider", value); err != nil {
+func TestModelProvidersUseOnlyOpenAI(t *testing.T) {
+	for _, path := range []string{"/models/*/provider", "/model_providers/*/provider"} {
+		if err := ValidateValue(path, "openai"); err != nil {
 			t.Fatal(err)
 		}
+		if err := ValidateValue(path, "claude"); err == nil {
+			t.Fatalf("%s accepts Claude", path)
+		}
 	}
-	for _, value := range []string{"ark", "unknown"} {
+	for _, value := range []string{"ark", "unknown", "claude", "anthropic", "langchain_anthropic:ChatAnthropic"} {
 		if err := ValidateValue("/models/*/provider", value); err == nil {
 			t.Fatalf("provider remains selectable: %s", value)
 		}

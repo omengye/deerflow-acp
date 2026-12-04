@@ -5,27 +5,20 @@ import "testing"
 func TestThinkingConfigurationValidation(t *testing.T) {
 	for _, tc := range []struct {
 		parameter, provider string
-		budget, cap         int
 		efforts             []string
 		valid               bool
 	}{
-		{"", "openai", 0, 4096, nil, true},
-		{"unsupported", "openai", 0, 4096, []string{"high"}, true},
-		{"unsupported", "claude", 0, 4096, nil, true},
-		{"enable_thinking", "openai", 0, 4096, nil, true},
-		{"thinking_type", "openai-compatible", 0, 4096, nil, true},
-		{"reasoning_effort", "openai", 0, 4096, []string{"high"}, true},
-		{"reasoning_effort", "openai", 0, 4096, nil, false},
-		{"enable_thinking", "claude", 0, 4096, nil, false},
-		{"claude", "openai", 0, 4096, nil, false},
-		{"claude", "claude", 0, 4096, nil, true},
-		{"claude", "anthropic", 2048, 4096, nil, true},
-		{"claude", "claude", 100, 4096, nil, false},
-		{"claude", "claude", 4096, 4096, nil, false},
-		{"enable_thinking", "openai", 1024, 4096, nil, false},
-		{"unknown", "openai", 0, 4096, nil, false},
+		{"", "openai", nil, true},
+		{"unsupported", "openai", []string{"high"}, true},
+		{"enable_thinking", "openai", nil, true},
+		{"thinking_type", "openai-compatible", nil, true},
+		{"reasoning_effort", "openai", []string{"high"}, true},
+		{"reasoning_effort", "openai", nil, false},
+		{"enable_thinking", "claude", nil, false},
+		{"claude", "openai", nil, false},
+		{"unknown", "openai", nil, false},
 	} {
-		if err := (ThinkingConfig{Parameter: tc.parameter, BudgetTokens: tc.budget}).Validate(tc.provider, tc.efforts, tc.cap); (err == nil) != tc.valid {
+		if err := (ThinkingConfig{Parameter: tc.parameter}).Validate(tc.provider, tc.efforts); (err == nil) != tc.valid {
 			t.Errorf("%+v: %v", tc, err)
 		}
 	}

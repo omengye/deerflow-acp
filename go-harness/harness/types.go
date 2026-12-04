@@ -116,7 +116,9 @@ type RunEvent struct {
 	Plan         []PlanEntry     `json:"plan,omitempty"`
 	Timing       *ModelTiming    `json:"timing,omitempty"`
 	Receipt      *ToolReceipt    `json:"receipt,omitempty"`
-	Steering     *SteeringRecord `json:"steering,omitempty"`
+	// Public title from a foreground external ACP tool_call notification.
+	ExternalToolActivity string          `json:"externalToolActivity,omitempty"`
+	Steering             *SteeringRecord `json:"steering,omitempty"`
 }
 
 // ModelTiming contains operational metadata only, never request or response text.
@@ -142,6 +144,8 @@ type PermissionRequest struct {
 	ConfigVersion int64  `json:"configVersion"`
 	ToolCallID    string `json:"toolCallId"`
 	ToolName      string `json:"toolName"`
+	// ExternalACPParentID ties a nested permission to the foreground tool row.
+	ExternalACPParentID string `json:"externalAcpParentId,omitempty"`
 	// TrustedBuiltin is assigned by engine constructors, never tool metadata.
 	TrustedBuiltin   bool                    `json:"trustedBuiltin,omitempty"`
 	CredentialTarget string                  `json:"credentialTarget,omitempty"`

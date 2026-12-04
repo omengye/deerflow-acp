@@ -177,18 +177,20 @@ func (a *executionAttempt) publish(emit harness.EventHandler) harness.EventHandl
 	}
 }
 
-func (s *Service) runDurableNew(ctx context.Context, owner string, req harness.RunRequest, prepared *assets.Prepared, emit harness.EventHandler, approve harness.PermissionHandler) (harness.RunResult, error) {
+func (s *Service) runDurableNew(ctx context.Context, owner string, req harness.RunRequest, prepared *assets.Prepared, emit harness.EventHandler, approve harness.PermissionHandler, submission *PromptSubmission) (harness.RunResult, error) {
 	lease := ExecutionLease{Scope: foregroundBudgetScope(req), OwnerID: owner, InputID: req.InputID}
-	if err := s.Store.BeginRun(withExecutionLease(ctx, lease), req, prepared); err != nil {
+	if err := s.Store.beginRun(withExecutionLease(ctx, lease), req, submission, prepared); err != nil {
 		if prepared != nil {
 			err = errors.Join(err, prepared.Finish(false))
 		}
 		return harness.RunResult{}, err
 	}
+	err := submission.notify(ctx, req.RunID, false)
 	if prepared != nil {
-		if err := prepared.Finish(true); err != nil {
-			return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
-		}
+		err = errors.Join(err, prepared.Finish(true))
+	}
+	if err != nil {
+		return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
 	}
 	return s.driveExecution(ctx, req, lease, nil, emit, approve)
 }

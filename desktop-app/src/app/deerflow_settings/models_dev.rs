@@ -5,21 +5,32 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const ENDPOINT: &str = "https://models.dev/api.json";
 const MAX_BYTES: usize = 20 * 1024 * 1024;
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const CACHE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Catalog {
     pub(super) entries: Vec<CatalogEntry>,
+}
+
+impl Catalog {
+    /// The parser orders entries by ID so a multi-model import reads only the
+    /// relevant rows for each ID, even for a gateway with thousands of models.
+    pub(super) fn by_id(&self, id: &str) -> &[CatalogEntry] {
+        let start = self
+            .entries
+            .partition_point(|row| row.model_id.as_str() < id);
+        let matches = &self.entries[start..];
+        &matches[..matches.partition_point(|row| row.model_id == id)]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -27,9 +38,11 @@ pub(super) struct CatalogEntry {
     pub(super) provider_id: String,
     pub(super) provider_name: String,
     pub(super) model_id: String,
+    pub(super) canonical_id: Option<String>,
     pub(super) name: String,
     pub(super) api: Option<String>,
     pub(super) context_window: Option<u64>,
+    pub(super) max_supported_output_tokens: Option<u64>,
     pub(super) supports_vision: Option<bool>,
     pub(super) reasoning_efforts: Vec<String>,
 }
@@ -37,7 +50,7 @@ pub(super) struct CatalogEntry {
 #[derive(Clone, Debug)]
 pub(super) struct CatalogSnapshot {
     pub(super) catalog: Arc<Catalog>,
-    /// Unix seconds at the last successful download, not the last attempt.
+    /// Unix seconds at the last successful download or conditional validation.
     pub(super) fetched_at: u64,
     pub(super) stale: bool,
     pub(super) warning: Option<String>,
@@ -49,9 +62,28 @@ pub(super) fn load_cached() -> Option<CatalogSnapshot> {
 }
 
 /// Refreshes in the background, retaining the last usable catalog on any error.
-/// Explicit refresh skips the 24-hour TTL, but respects the failure cooldown.
-pub(super) fn refresh(force: bool) -> Result<CatalogSnapshot, String> {
-    service().refresh(force)
+/// Explicit refresh skips the 12-hour TTL, but respects the failure cooldown.
+pub(super) fn refresh(
+    force: bool,
+    daemon: &waku_client::DaemonSupervisor,
+) -> Result<CatalogSnapshot, String> {
+    service().refresh_with(force, |validators| download(daemon, validators))
+}
+
+/// Use available local metadata immediately. With no cache, join (or start)
+/// the same request used by automatic maintenance.
+pub(super) fn catalog_for_use(
+    daemon: &waku_client::DaemonSupervisor,
+) -> Result<CatalogSnapshot, String> {
+    load_cached()
+        .map(Ok)
+        .unwrap_or_else(|| refresh(false, daemon))
+}
+
+/// Time until the next automatic check, based on the persisted last success or
+/// this process's last failure. Reads the cache on first use. Background only.
+pub(super) fn next_refresh_after() -> Duration {
+    service().next_refresh_after()
 }
 
 fn service() -> &'static CatalogService {
@@ -63,32 +95,31 @@ fn service() -> &'static CatalogService {
                 .join("models-dev")
                 .join("catalog-v1.json")
         });
-        CatalogService::new(path, ENDPOINT.into(), REQUEST_TIMEOUT)
+        CatalogService::new(path)
     })
 }
 
 #[derive(Default)]
 struct State {
-    initialized: bool,
     in_flight: bool,
     snapshot: Option<CatalogSnapshot>,
+    validators: Validators,
     last_failure: Option<(Instant, String)>,
 }
 
 struct CatalogService {
     path: Option<PathBuf>,
-    // Only the fixed public ENDPOINT is used outside this module's tests.
-    endpoint: String,
-    timeout: Duration,
+    initialized: Once,
+    completed: Condvar,
     state: Mutex<State>,
 }
 
 impl CatalogService {
-    fn new(path: Option<PathBuf>, endpoint: String, timeout: Duration) -> Self {
+    fn new(path: Option<PathBuf>) -> Self {
         Self {
             path,
-            endpoint,
-            timeout,
+            initialized: Once::new(),
+            completed: Condvar::new(),
             state: Mutex::new(State::default()),
         }
     }
@@ -97,50 +128,56 @@ impl CatalogService {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn initialize(&self) -> bool {
-        let mut state = self.lock();
-        if state.initialized {
-            return true;
-        }
-        if state.in_flight {
-            // Do not consume executor workers waiting on another worker's I/O.
-            return false;
-        }
-        state.in_flight = true;
-        drop(state);
-        // No filesystem or network operations occur while the mutex is held.
-        let snapshot = self.path.as_deref().and_then(read_cache);
-        let mut state = self.lock();
-        state.snapshot = snapshot;
-        state.initialized = true;
-        state.in_flight = false;
-        true
+    fn initialize(&self) {
+        self.initialized.call_once(|| {
+            if let Some((snapshot, validators)) = self.path.as_deref().and_then(read_cache) {
+                let mut state = self.lock();
+                state.snapshot = Some(snapshot);
+                state.validators = validators;
+            }
+        });
     }
 
     fn load_cached(&self) -> Option<CatalogSnapshot> {
-        if !self.initialize() {
-            return None;
-        }
+        self.initialize();
         let state = self.lock();
         let mut snapshot = state.snapshot.clone()?;
         snapshot.stale |= expired(snapshot.fetched_at);
         Some(snapshot)
     }
 
-    fn refresh(&self, force: bool) -> Result<CatalogSnapshot, String> {
-        if !self.initialize() {
-            return Err("模型目录正在读取缓存，请稍后重试".into());
+    fn next_refresh_after(&self) -> Duration {
+        self.initialize();
+        let state = self.lock();
+        if let Some((attempt, _)) = &state.last_failure {
+            return FAILURE_COOLDOWN.saturating_sub(attempt.elapsed());
         }
+        state.snapshot.as_ref().map_or(Duration::ZERO, |snapshot| {
+            until_expiry(snapshot.fetched_at, unix_time())
+        })
+    }
+
+    fn refresh_with(
+        &self,
+        force: bool,
+        fetch: impl FnOnce(&Validators) -> Result<Download, String>,
+    ) -> Result<CatalogSnapshot, String> {
+        self.initialize();
         let mut state = self.lock();
         if state.in_flight {
-            return match state.snapshot.clone() {
-                Some(mut snapshot) => {
-                    snapshot.stale |= expired(snapshot.fetched_at);
-                    snapshot.warning = Some("模型目录正在刷新，暂时使用上次成功下载的目录".into());
-                    Ok(snapshot)
-                }
-                None => Err("模型目录正在刷新，请稍后重试".into()),
-            };
+            // A disk-only reader can still use load_cached(). A caller asking
+            // for a refresh joins the outstanding request, including its error.
+            state = self
+                .completed
+                .wait_while(state, |s| s.in_flight)
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((_, error)) = &state.last_failure {
+                return stale_or_error(&state.snapshot, error.clone());
+            }
+            return state
+                .snapshot
+                .clone()
+                .ok_or_else(|| "模型目录尚未就绪".into());
         }
         if let Some((attempt, error)) = &state.last_failure
             && attempt.elapsed() < FAILURE_COOLDOWN
@@ -155,26 +192,71 @@ impl CatalogService {
             return Ok(snapshot.clone());
         }
         state.in_flight = true;
+        let previous = state.snapshot.clone();
+        let validators = state.validators.clone();
         drop(state);
 
-        let fetched = download(&self.endpoint, self.timeout).map(|(catalog, source)| {
+        let fetched = fetch(&validators).and_then(|response| {
             let fetched_at = unix_time();
-            let warning = match self.path.as_deref() {
-                Some(path) => write_cache(path, fetched_at, source).err(),
-                None => Some("无法定位本地缓存目录；本次目录仅保存在内存中".into()),
+            let (catalog, validators, written) = match response {
+                Download::Updated(catalog, source, validators) => {
+                    let written = self.path.as_deref().map(|path| {
+                        write_cache(
+                            path,
+                            &CacheFile {
+                                version: 1,
+                                fetched_at,
+                                validators: validators.clone(),
+                                source,
+                            },
+                        )
+                    });
+                    (Arc::new(catalog), validators, written)
+                }
+                Download::Unchanged(current) => {
+                    let Some(previous) = previous else {
+                        return Err("模型目录返回 304，但本地没有可用的目录".into());
+                    };
+                    let updated = validators.updated_by(current);
+                    let written = self.path.as_deref().map(|path| {
+                        update_cache_validation(
+                            path,
+                            previous.fetched_at,
+                            &validators,
+                            fetched_at,
+                            &updated,
+                        )
+                    });
+                    (previous.catalog, updated, written)
+                }
             };
-            CatalogSnapshot {
-                catalog: Arc::new(catalog),
-                fetched_at,
-                stale: false,
-                warning,
-            }
+            // If disk persistence failed, request a full copy next time so a
+            // repaired/missing cache can recover even when the server's ETag
+            // never changes. Memory-only installations can still use 304.
+            let validators = if written.as_ref().is_some_and(Result::is_err) {
+                Validators::default()
+            } else {
+                validators
+            };
+            let warning = written
+                .unwrap_or_else(|| Err("无法定位本地缓存目录；本次目录仅保存在内存中".into()))
+                .err();
+            Ok((
+                CatalogSnapshot {
+                    catalog,
+                    fetched_at,
+                    stale: false,
+                    warning,
+                },
+                validators,
+            ))
         });
 
         let mut state = self.lock();
         let result = match fetched {
-            Ok(snapshot) => {
+            Ok((snapshot, validators)) => {
                 state.snapshot = Some(snapshot.clone());
+                state.validators = validators;
                 state.last_failure = None;
                 Ok(snapshot)
             }
@@ -188,6 +270,7 @@ impl CatalogService {
             }
         };
         state.in_flight = false;
+        self.completed.notify_all();
         result
     }
 }
@@ -216,44 +299,89 @@ fn unix_time() -> u64 {
 }
 
 fn expired(fetched_at: u64) -> bool {
-    let now = unix_time();
-    fetched_at == 0 || fetched_at > now || now - fetched_at >= CACHE_TTL.as_secs()
+    until_expiry(fetched_at, unix_time()).is_zero()
 }
 
-fn download(endpoint: &str, timeout: Duration) -> Result<(Catalog, Value), String> {
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(2).min(timeout))
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(endpoint == ENDPOINT)
-        .user_agent(concat!("DeerFlow-Desktop/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "无法初始化模型目录下载".to_string())?;
-    let response = client.get(endpoint).send().map_err(|error| {
-        if error.is_timeout() {
-            "模型目录下载超时".to_string()
-        } else {
-            "无法连接 models.dev".to_string()
-        }
-    })?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "模型目录下载失败（HTTP {}）",
-            response.status().as_u16()
-        ));
+fn until_expiry(fetched_at: u64, now: u64) -> Duration {
+    if fetched_at == 0 || fetched_at > now {
+        return Duration::ZERO;
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BYTES as u64)
-    {
+    CACHE_TTL.saturating_sub(Duration::from_secs(now - fetched_at))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Validators {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+}
+
+impl Validators {
+    fn updated_by(&self, validating: Self) -> Self {
+        Self {
+            etag: validating.etag.or_else(|| self.etag.clone()),
+            last_modified: validating
+                .last_modified
+                .or_else(|| self.last_modified.clone()),
+        }
+    }
+}
+
+enum Download {
+    Updated(Catalog, Value, Validators),
+    Unchanged(Validators),
+}
+
+fn download(
+    daemon: &waku_client::DaemonSupervisor,
+    validators: &Validators,
+) -> Result<Download, String> {
+    let response = daemon
+        .client()
+        .request_with_timeout(
+            uuid::Uuid::nil(),
+            uuid::Uuid::nil(),
+            waku_client::Command::DeerFlow {
+                operation: "download-models-dev".into(),
+                input: serde_json::json!(validators),
+            },
+            Duration::from_secs(60),
+        )
+        .map_err(|error| error.to_string())?;
+    let waku_client::ResponsePayload::DeerFlow { data } = response else {
+        return Err("目录下载服务返回了无法识别的响应".into());
+    };
+    decode_download(data, validators)
+}
+
+fn decode_download(data: Value, requested: &Validators) -> Result<Download, String> {
+    let new_validators = serde_json::from_value(data["validators"].clone())
+        .map_err(|_| "目录下载服务返回了无效的缓存标记".to_string())?;
+    if data["unchanged"] == true {
+        if requested.etag.is_none() && requested.last_modified.is_none() {
+            return Err("模型目录返回了意外的 HTTP 304".into());
+        }
+        return Ok(Download::Unchanged(new_validators));
+    }
+    let body = data["body"].as_str().ok_or("模型目录响应为空")?;
+    if body.len() > MAX_BYTES.div_ceil(3) * 4 {
         return Err("模型目录超过 20 MiB 大小限制".into());
     }
-    let bytes =
-        read_bounded(response).map_err(|_| "模型目录读取失败或超过 20 MiB 大小限制".to_string())?;
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .map_err(|_| "模型目录响应编码无效".to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("模型目录超过 20 MiB 大小限制".into());
+    }
+    if data["gzip"] == true {
+        bytes = read_bounded(flate2::read::MultiGzDecoder::new(bytes.as_slice()))
+            .map_err(|_| "模型目录读取失败或超过 20 MiB 大小限制".to_string())?;
+    }
     let source: Value =
         serde_json::from_slice(&bytes).map_err(|_| "模型目录不是有效的 JSON".to_string())?;
     let catalog = parse_catalog(&source)?;
-    Ok((catalog, source))
+    Ok(Download::Updated(catalog, source, new_validators))
 }
 
 fn read_bounded(reader: impl Read) -> std::io::Result<Vec<u8>> {
@@ -302,10 +430,12 @@ fn parse_catalog(source: &Value) -> Result<Catalog, String> {
                     }
                 }
             };
-            let context_window = model
-                .pointer("/limit/context")
-                .and_then(Value::as_u64)
-                .filter(|size| *size > 0 && *size <= 1 << 30);
+            let limit = |field| {
+                model
+                    .pointer(field)
+                    .and_then(Value::as_u64)
+                    .filter(|size| (1..=1 << 30).contains(size))
+            };
             let supports_vision = model
                 .pointer("/modalities/input")
                 .and_then(Value::as_array)
@@ -341,9 +471,15 @@ fn parse_catalog(source: &Value) -> Result<Catalog, String> {
                 provider_id: provider_id.clone(),
                 provider_name: provider_name.clone(),
                 model_id: model_id.clone(),
+                canonical_id: model
+                    .get("canonical_model_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| valid_identifier(id))
+                    .map(str::to_owned),
                 name: display_name(model.get("name"), model_id),
                 api,
-                context_window,
+                context_window: limit("/limit/context"),
+                max_supported_output_tokens: limit("/limit/output"),
                 supports_vision,
                 reasoning_efforts,
             });
@@ -352,6 +488,7 @@ fn parse_catalog(source: &Value) -> Result<Catalog, String> {
     if catalog.entries.is_empty() {
         return Err("模型目录没有可用的模型条目".into());
     }
+    catalog.entries.sort_by(|a, b| a.model_id.cmp(&b.model_id));
     Ok(catalog)
 }
 
@@ -387,10 +524,12 @@ fn display_name(value: Option<&Value>, fallback: &str) -> String {
 struct CacheFile {
     version: u32,
     fetched_at: u64,
+    #[serde(default)]
+    validators: Validators,
     source: Value,
 }
 
-fn read_cache(path: &Path) -> Option<CatalogSnapshot> {
+fn read_cache_file(path: &Path) -> Option<CacheFile> {
     let file = File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_BYTES as u64 {
         return None;
@@ -400,21 +539,42 @@ fn read_cache(path: &Path) -> Option<CatalogSnapshot> {
     if cache.version != 1 || cache.fetched_at == 0 {
         return None;
     }
-    Some(CatalogSnapshot {
-        catalog: Arc::new(parse_catalog(&cache.source).ok()?),
-        fetched_at: cache.fetched_at,
-        stale: expired(cache.fetched_at),
-        warning: None,
-    })
+    Some(cache)
 }
 
-fn write_cache(path: &Path, fetched_at: u64, source: Value) -> Result<(), String> {
+fn read_cache(path: &Path) -> Option<(CatalogSnapshot, Validators)> {
+    let cache = read_cache_file(path)?;
+    Some((
+        CatalogSnapshot {
+            catalog: Arc::new(parse_catalog(&cache.source).ok()?),
+            fetched_at: cache.fetched_at,
+            stale: expired(cache.fetched_at),
+            warning: None,
+        },
+        cache.validators,
+    ))
+}
+
+// Retain the exact validated source on disk rather than keeping the large
+// upstream JSON alive next to the parsed, indexed model table in memory.
+fn update_cache_validation(
+    path: &Path,
+    previous_time: u64,
+    previous: &Validators,
+    fetched_at: u64,
+    current: &Validators,
+) -> Result<(), String> {
+    let mut cache = read_cache_file(path)
+        .filter(|cache| cache.fetched_at == previous_time && &cache.validators == previous)
+        .ok_or_else(|| "模型目录校验成功，但本地缓存已更改".to_string())?;
+    cache.fetched_at = fetched_at;
+    cache.validators = current.clone();
+    write_cache(path, &cache)
+}
+
+fn write_cache(path: &Path, cache: &CacheFile) -> Result<(), String> {
     let persist = || -> Result<(), Box<dyn std::error::Error>> {
-        let bytes = serde_json::to_vec(&CacheFile {
-            version: 1,
-            fetched_at,
-            source,
-        })?;
+        let bytes = serde_json::to_vec(cache)?;
         if bytes.len() > MAX_BYTES {
             return Err("cache too large".into());
         }
@@ -435,8 +595,6 @@ fn write_cache(path: &Path, fetched_at: u64, source: Value) -> Result<(), String
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
     fn fixture() -> Value {
@@ -447,7 +605,7 @@ mod tests {
                 "models": {
                     "vision-model": {
                         "name": "Vision Model",
-                        "limit": { "context": 128000 },
+                        "limit": { "context": 128000, "output": 8192 },
                         "modalities": { "input": ["text", "image/png"] },
                         "reasoning": true,
                         "reasoning_options": [
@@ -478,6 +636,7 @@ mod tests {
         assert_eq!(vision.name, "Vision Model");
         assert_eq!(vision.api.as_deref(), Some("https://api.example.test/v1"));
         assert_eq!(vision.context_window, Some(128000));
+        assert_eq!(vision.max_supported_output_tokens, Some(8192));
         assert_eq!(vision.supports_vision, Some(true));
         // The mapping layer, not the catalog reader, intersects runtime values.
         assert_eq!(vision.reasoning_efforts, ["minimal", "low", "high"]);
@@ -582,11 +741,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.json");
         assert!(read_cache(&path).is_none());
-        write_cache(&path, unix_time(), fixture()).unwrap();
-        assert!(!read_cache(&path).unwrap().stale);
+        let fresh =
+            serde_json::json!({"version": 1, "fetched_at": unix_time(), "source": fixture()});
+        fs::write(&path, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        let (snapshot, validators) = read_cache(&path).unwrap();
+        assert!(!snapshot.stale);
+        assert_eq!(validators, Validators::default());
         let old = unix_time() - CACHE_TTL.as_secs() - 1;
-        write_cache(&path, old, fixture()).unwrap();
-        let cached = read_cache(&path).unwrap();
+        write_fixture(&path, old);
+        let (cached, _) = read_cache(&path).unwrap();
         assert!(cached.stale);
         assert_eq!(cached.fetched_at, old);
         fs::write(&path, b"broken").unwrap();
@@ -597,11 +760,25 @@ mod tests {
         assert!(expired(unix_time() + 1000));
     }
 
+    fn write_fixture(path: &Path, fetched_at: u64) {
+        write_cache(
+            path,
+            &CacheFile {
+                version: 1,
+                fetched_at,
+                validators: Validators::default(),
+                source: fixture(),
+            },
+        )
+        .unwrap();
+    }
+
     struct Reply {
         status: u16,
         body: Vec<u8>,
+        gzip: bool,
         delay: Duration,
-        declared_length: Option<usize>,
+        validators: Validators,
     }
 
     impl Reply {
@@ -609,85 +786,91 @@ mod tests {
             Self {
                 status: 200,
                 body: serde_json::to_vec(&value).unwrap(),
+                gzip: false,
                 delay: Duration::ZERO,
-                declared_length: None,
+                validators: Validators::default(),
             }
         }
     }
 
+    #[derive(Clone)]
     struct Server {
-        endpoint: String,
-        requests: Arc<AtomicUsize>,
-        stop: Arc<AtomicBool>,
-        worker: Option<thread::JoinHandle<()>>,
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        received: Arc<Mutex<Vec<Validators>>>,
     }
 
     impl Server {
         fn start(replies: Vec<Reply>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let endpoint = format!("http://{}/api.json", listener.local_addr().unwrap());
-            let requests = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_requests = requests.clone();
-            let worker_stop = stop.clone();
-            let worker = thread::spawn(move || {
-                let mut replies: VecDeque<_> = replies.into();
-                while !worker_stop.load(Ordering::SeqCst) {
-                    let (mut socket, _) = match listener.accept() {
-                        Ok(connection) => connection,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        Err(error) => panic!("fixture accept failed: {error}"),
-                    };
-                    // Windows accepted sockets inherit the listener's
-                    // nonblocking flag; requests may not have arrived yet.
-                    socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = [0; 4096];
-                    let length = socket.read(&mut request).unwrap();
-                    let request = String::from_utf8_lossy(&request[..length]).to_lowercase();
-                    assert!(request.starts_with("get /api.json http/1.1"));
-                    assert!(!request.contains("authorization:"));
-                    worker_requests.fetch_add(1, Ordering::SeqCst);
-                    let reply = replies
-                        .pop_front()
-                        .expect("unexpected extra catalog request");
-                    thread::sleep(reply.delay);
-                    let header = format!(
-                        "HTTP/1.1 {} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        reply.status,
-                        reply.declared_length.unwrap_or(reply.body.len())
-                    );
-                    let _ = socket.write_all(header.as_bytes());
-                    let _ = socket.write_all(&reply.body);
-                }
-            });
             Self {
-                endpoint,
-                requests,
-                stop,
-                worker: Some(worker),
+                replies: Arc::new(Mutex::new(replies.into())),
+                received: Default::default(),
             }
         }
 
-        fn service(&self, path: PathBuf) -> CatalogService {
-            CatalogService::new(Some(path), self.endpoint.clone(), Duration::from_secs(1))
+        fn fetch(&self, validators: &Validators) -> Result<Download, String> {
+            self.received.lock().unwrap().push(validators.clone());
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected catalog request");
+            thread::sleep(reply.delay);
+            if reply.status != 200 && reply.status != 304 {
+                return Err(format!("HTTP {}", reply.status));
+            }
+            decode_download(
+                serde_json::json!({
+                    "validators": reply.validators, "unchanged": reply.status == 304,
+                    "body": base64::engine::general_purpose::STANDARD.encode(reply.body), "gzip": reply.gzip,
+                }),
+                validators,
+            )
+        }
+
+        fn service(&self, path: PathBuf) -> TestService {
+            TestService {
+                cache: CatalogService::new(Some(path)),
+                server: self.clone(),
+            }
         }
     }
 
-    impl Drop for Server {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            let result = self.worker.take().unwrap().join();
-            if !thread::panicking() {
-                result.expect("catalog fixture worker failed");
-            }
+    struct TestService {
+        cache: CatalogService,
+        server: Server,
+    }
+
+    impl std::ops::Deref for TestService {
+        type Target = CatalogService;
+        fn deref(&self) -> &Self::Target {
+            &self.cache
         }
+    }
+
+    impl TestService {
+        fn refresh(&self, force: bool) -> Result<CatalogSnapshot, String> {
+            self.cache
+                .refresh_with(force, |validators| self.server.fetch(validators))
+        }
+    }
+
+    #[test]
+    fn compressed_catalog_provides_both_token_limits() {
+        let mut reply = Reply::json(fixture());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&reply.body).unwrap();
+        reply.body = encoder.finish().unwrap();
+        reply.gzip = true;
+        let server = Server::start(vec![reply]);
+        let Download::Updated(catalog, _, _) = server.fetch(&Validators::default()).unwrap() else {
+            panic!("expected a full catalog")
+        };
+        let row = &catalog.by_id("vision-model")[0];
+        assert_eq!(
+            (row.context_window, row.max_supported_output_tokens),
+            (Some(128000), Some(8192))
+        );
     }
 
     #[test]
@@ -706,12 +889,12 @@ mod tests {
         assert!(service.load_cached().is_none());
         let first = service.refresh(false).unwrap();
         let disk = fs::read(&path).unwrap();
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.received.lock().unwrap().len(), 1);
         assert!(Arc::ptr_eq(
             &first.catalog,
             &service.refresh(false).unwrap().catalog
         ));
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.received.lock().unwrap().len(), 1);
         let failed = service.refresh(true).unwrap();
         assert!(failed.stale);
         assert!(failed.warning.unwrap().contains("503"));
@@ -719,13 +902,13 @@ mod tests {
         assert_eq!(disk, fs::read(&path).unwrap());
         // Forced refresh cannot hammer an unavailable endpoint.
         assert!(service.refresh(true).unwrap().stale);
-        assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+        assert_eq!(server.received.lock().unwrap().len(), 2);
         assert!(service.load_cached().unwrap().stale);
         // Once the cooldown expires, even a previously fresh snapshot retries.
         service.lock().last_failure.as_mut().unwrap().0 =
             Instant::now() - FAILURE_COOLDOWN - Duration::from_secs(1);
         assert!(!service.refresh(false).unwrap().stale);
-        assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+        assert_eq!(server.received.lock().unwrap().len(), 3);
         assert!(server.service(path).load_cached().is_some());
     }
 
@@ -733,7 +916,7 @@ mod tests {
     fn invalid_and_oversized_responses_never_replace_valid_disk_cache() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.json");
-        write_cache(&path, unix_time(), fixture()).unwrap();
+        write_fixture(&path, unix_time());
         let disk = fs::read(&path).unwrap();
         let replies = vec![
             Reply {
@@ -742,7 +925,7 @@ mod tests {
             },
             Reply::json(serde_json::json!({})),
             Reply {
-                declared_length: Some(MAX_BYTES + 1),
+                body: vec![b'x'; MAX_BYTES + 1],
                 ..Reply::json(fixture())
             },
         ];
@@ -758,27 +941,30 @@ mod tests {
     }
 
     #[test]
-    fn timeout_is_bounded_and_cools_down_without_a_cache() {
+    fn failed_download_cools_down_without_a_cache() {
         let server = Server::start(vec![Reply {
-            delay: Duration::from_millis(250),
+            status: 502,
             ..Reply::json(fixture())
         }]);
         let directory = tempfile::tempdir().unwrap();
-        let service = CatalogService::new(
-            Some(directory.path().join("catalog.json")),
-            server.endpoint.clone(),
-            Duration::from_millis(80),
-        );
-        let started = Instant::now();
-        assert!(service.refresh(false).unwrap_err().contains("超时"));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let service = server.service(directory.path().join("catalog.json"));
+        assert!(service.refresh(false).unwrap_err().contains("502"));
         assert!(service.refresh(true).is_err());
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.received.lock().unwrap().len(), 1);
     }
 
     #[test]
     fn disk_failure_keeps_successful_data_in_memory() {
-        let server = Server::start(vec![Reply::json(fixture())]);
+        let server = Server::start(vec![
+            Reply {
+                validators: Validators {
+                    etag: Some("\"v1\"".into()),
+                    last_modified: None,
+                },
+                ..Reply::json(fixture())
+            },
+            Reply::json(fixture()),
+        ]);
         let directory = tempfile::tempdir().unwrap();
         let blocked = directory.path().join("parent-is-file");
         fs::write(&blocked, b"keep").unwrap();
@@ -788,12 +974,16 @@ mod tests {
         assert!(result.warning.unwrap().contains("缓存"));
         assert_eq!(result.catalog.entries.len(), 2);
         assert!(service.refresh(false).is_ok());
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
-        assert_eq!(fs::read(blocked).unwrap(), b"keep");
+        assert_eq!(server.received.lock().unwrap().len(), 1);
+        assert_eq!(fs::read(&blocked).unwrap(), b"keep");
+        fs::remove_file(&blocked).unwrap();
+        assert!(service.refresh(true).unwrap().warning.is_none());
+        assert!(read_cache(&blocked.join("catalog.json")).is_some());
+        assert!(server.received.lock().unwrap()[1].etag.is_none());
     }
 
     #[test]
-    fn concurrent_force_refreshes_do_not_wait_or_duplicate_the_download() {
+    fn concurrent_force_refreshes_share_one_successful_download() {
         let server = Server::start(vec![Reply {
             delay: Duration::from_millis(150),
             ..Reply::json(fixture())
@@ -816,36 +1006,103 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
-        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 3);
-        assert_eq!(service.load_cached().unwrap().catalog.entries.len(), 2);
+        assert_eq!(server.received.lock().unwrap().len(), 1);
+        let cached = service.load_cached().unwrap();
+        for result in results {
+            assert!(Arc::ptr_eq(&cached.catalog, &result.unwrap().catalog));
+        }
     }
 
     #[test]
-    fn in_progress_initialization_and_refresh_return_without_waiting() {
+    fn revalidation_renews_disk_timestamp_and_uses_saved_validators_after_restart() {
         let directory = tempfile::tempdir().unwrap();
-        let service = CatalogService::new(
-            Some(directory.path().join("catalog.json")),
-            "http://127.0.0.1:1/api.json".into(),
-            Duration::from_secs(1),
+        let path = directory.path().join("catalog.json");
+        let server = Server::start(vec![
+            Reply {
+                validators: Validators {
+                    etag: Some("\"v1\"".into()),
+                    last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
+                },
+                ..Reply::json(fixture())
+            },
+            Reply {
+                status: 304,
+                validators: Validators {
+                    etag: Some("\"v2\"".into()),
+                    last_modified: None,
+                },
+                body: vec![],
+                ..Reply::json(fixture())
+            },
+            Reply {
+                status: 503,
+                ..Reply::json(fixture())
+            },
+        ]);
+        let first = server.service(path.clone());
+        assert!(first.next_refresh_after().is_zero());
+        first.refresh(false).unwrap();
+        let mut disk = read_cache_file(&path).unwrap();
+        disk.fetched_at = unix_time() - CACHE_TTL.as_secs();
+        write_cache(&path, &disk).unwrap();
+        let restarted = server.service(path.clone());
+        assert!(restarted.next_refresh_after().is_zero());
+        let old = restarted.load_cached().unwrap();
+        let renewed = restarted.refresh(false).unwrap();
+        assert!(Arc::ptr_eq(&old.catalog, &renewed.catalog));
+        assert!(!renewed.stale && renewed.warning.is_none());
+        assert!(renewed.fetched_at > old.fetched_at);
+        assert!(restarted.next_refresh_after() >= CACHE_TTL - Duration::from_secs(2));
+        let persisted = read_cache_file(&path).unwrap();
+        assert_eq!(persisted.source, fixture());
+        assert_eq!(persisted.fetched_at, renewed.fetched_at);
+        assert_eq!(persisted.validators.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(
+            persisted.validators.last_modified,
+            disk.validators.last_modified
         );
-        // Simulate the intervals while another worker is outside the mutex.
-        service.lock().in_flight = true;
-        assert!(service.load_cached().is_none());
-        assert!(service.refresh(true).unwrap_err().contains("读取缓存"));
-        {
-            let mut state = service.lock();
-            state.initialized = true;
-            state.snapshot = Some(CatalogSnapshot {
-                catalog: Arc::new(parse_catalog(&fixture()).unwrap()),
-                fetched_at: unix_time(),
-                stale: false,
-                warning: None,
-            });
+        let reloaded = server.service(path);
+        assert!(reloaded.refresh(true).unwrap().stale);
+        assert!(reloaded.next_refresh_after() >= FAILURE_COOLDOWN - Duration::from_secs(2));
+        let requests = server.received.lock().unwrap();
+        assert_eq!(requests[0], Validators::default());
+        assert_eq!(requests[1], disk.validators);
+        assert_eq!(requests[2], persisted.validators);
+    }
+
+    #[test]
+    fn automatic_due_time_uses_the_last_success_instead_of_the_startup_time() {
+        let now = 1_000_000;
+        assert_eq!(CACHE_TTL, Duration::from_secs(12 * 60 * 60));
+        assert_eq!(
+            until_expiry(now - 11 * 60 * 60, now),
+            Duration::from_secs(60 * 60)
+        );
+        for stamp in [0, now + 1, now - 12 * 60 * 60, now - 13 * 60 * 60] {
+            assert!(until_expiry(stamp, now).is_zero());
         }
-        let snapshot = service.refresh(true).unwrap();
-        assert!(snapshot.warning.unwrap().contains("正在刷新"));
-        assert_eq!(snapshot.catalog.entries.len(), 2);
+    }
+
+    #[test]
+    fn unconditional_304_does_not_create_a_catalog_or_refresh_legacy_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.json");
+        let server = Server::start(vec![
+            Reply {
+                status: 304,
+                ..Reply::json(fixture())
+            },
+            Reply {
+                status: 304,
+                ..Reply::json(fixture())
+            },
+        ]);
+        let first = server.service(path.clone());
+        assert!(first.refresh(false).unwrap_err().contains("304"));
+        assert!(!path.exists());
+        write_fixture(&path, unix_time() - CACHE_TTL.as_secs());
+        let old = fs::read(&path).unwrap();
+        assert!(server.service(path.clone()).refresh(false).unwrap().stale);
+        assert_eq!(fs::read(path).unwrap(), old);
     }
 }

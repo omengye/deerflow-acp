@@ -17,9 +17,15 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
+	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
 )
 
 func connectBackgroundACP(t *testing.T, ctx context.Context, client *Client, handler protocol.Handler) *protocol.Peer {
+	t.Helper()
+	return connectBackgroundACPWithStatus(t, ctx, client, handler, false)
+}
+
+func connectBackgroundACPWithStatus(t *testing.T, ctx context.Context, client *Client, handler protocol.Handler, status bool) *protocol.Peer {
 	t.Helper()
 	serverIn, clientOut := io.Pipe()
 	clientIn, serverOut := io.Pipe()
@@ -41,8 +47,15 @@ func connectBackgroundACP(t *testing.T, ctx context.Context, client *Client, han
 		}
 	})
 	var initialize json.RawMessage
-	if err := peer.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}, &initialize); err != nil {
+	caps := map[string]any{}
+	if status {
+		caps["_meta"] = map[string]any{"deerflow": map[string]int{"runtimeStatus": 1}}
+	}
+	if err := peer.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": caps}, &initialize); err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(string(initialize), `"statusNotification":"_deerflow/runtime/status_changed"`) != status {
+		t.Fatalf("runtime status negotiation: %s", initialize)
 	}
 	if !strings.Contains(string(initialize), `"approveMethod":"_deerflow/tasks/approve"`) {
 		t.Fatalf("real host omitted background capability: %s", initialize)
@@ -116,7 +129,16 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	peer := connectBackgroundACP(t, ctx, client, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+	changes := make(chan statusfeed.Change, 32)
+	peer := connectBackgroundACPWithStatus(t, ctx, client, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "_deerflow/runtime/status_changed" {
+			var change statusfeed.Change
+			if err := json.Unmarshal(raw, &change); err != nil {
+				return nil, err
+			}
+			changes <- change
+			return nil, nil
+		}
 		if method == "session/update" {
 			return nil, nil
 		}
@@ -134,7 +156,7 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 		}
 		permissionCalls.Add(1)
 		return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "allow_once"}}, nil
-	})
+	}, true)
 	workspace := t.TempDir()
 	var session struct {
 		ID string `json:"sessionId"`
@@ -155,6 +177,29 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 		t.Fatalf("tasks=%+v err=%v", listed.Tasks, err)
 	}
 	task := listed.Tasks[0]
+	waitForTree := func(want string) {
+		t.Helper()
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("no status notification for %s", want)
+			case change := <-changes:
+				if change.SessionID != session.ID || (!change.Tree && !change.Execution) {
+					continue
+				}
+				var page harness.TaskTreePage
+				if err := peer.Call(ctx, "_deerflow/tasks/tree", map[string]any{"sessionId": session.ID}, &page); err != nil {
+					t.Fatal(err)
+				}
+				for _, node := range page.Nodes {
+					if node.TaskID == task.ID && node.Status == want {
+						return
+					}
+				}
+			}
+		}
+	}
+	waitForTree("waiting_input")
 	params := map[string]any{"sessionId": session.ID, "taskId": task.ID}
 	if err := peer.Call(ctx, "_deerflow/tasks/get", params, &task); err != nil {
 		t.Fatal(err)
@@ -206,6 +251,7 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 	if err := peer.Call(ctx, "_deerflow/tasks/approve", approval, &task); err != nil {
 		t.Fatal(err)
 	}
+	waitForTree("completed")
 	waitTerminal()
 	if task.Status != "completed" {
 		t.Fatalf("approved child=%+v", task)

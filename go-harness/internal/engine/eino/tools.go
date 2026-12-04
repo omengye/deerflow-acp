@@ -19,10 +19,12 @@ import (
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
+	"github.com/tidwall/sjson"
 )
 
 type toolMiddleware struct {
 	adk.BaseChatModelAgentMiddleware
+	externalRole     *ExternalRole
 	sink             *eventSink
 	permissions      harness.PermissionHandler
 	protected        map[string]bool
@@ -101,7 +103,7 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 	return context.WithValue(ctx, availableToolsKey{}, available), &copy, nil
 }
 
-func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args string) error {
+func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args string) (startErr error) {
 	arguments := json.RawMessage(args)
 	if !json.Valid(arguments) {
 		return errors.New("tool arguments are not valid JSON")
@@ -185,6 +187,15 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 	} else if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: append(json.RawMessage(nil), arguments...)}); err != nil {
 		return err
 	}
+	// A new or resumed call now has a pending receipt. A permission interrupt
+	// leaves it open for resume. Other startup failures must settle it once.
+	defer func() {
+		if startErr != nil && !isPermissionInterrupt(startErr) {
+			if err := m.finish(ctx, tc, nil, startErr); err != nil {
+				startErr = errors.Join(startErr, err)
+			}
+		}
+	}()
 	if !governed {
 		if err := m.admitTool(ctx, tc, args, nil); err != nil {
 			return err
@@ -314,6 +325,15 @@ func (m *toolMiddleware) finish(ctx context.Context, tc *adk.ToolContext, conten
 
 func (m *toolMiddleware) nativeDelegation(ctx context.Context, tc *adk.ToolContext) bool {
 	return !unavailableTool(ctx, tc.Name) && (tc.Name == "task" || m.durableTaskWait && tc.Name == "task_wait")
+}
+
+// A denial can be shown to the model only if closing the receipt succeeded.
+func (m *toolMiddleware) toolStartDenied(err error) bool {
+	if !errors.Is(err, harness.ErrPermissionDenied) || isPermissionInterrupt(err) || m.sink.failure() != nil {
+		return false
+	}
+	remaining, _ := removeErrorLeaves(err, func(e error) bool { return e == harness.ErrPermissionDenied })
+	return remaining == nil
 }
 
 func (m *toolMiddleware) requiresPermission(name string) bool {
@@ -446,6 +466,22 @@ func failedEnhancedToolResult(output *schema.ToolResult, err error) *schema.Tool
 	return result
 }
 
+// Models sometimes reuse bash's display-only description on execute. Remove
+// that top-level string without re-encoding any command or credential fields.
+func withoutExecuteDescription(args string) string {
+	var label struct {
+		Description *string `json:"description"`
+	}
+	if json.Unmarshal([]byte(args), &label) != nil || label.Description == nil {
+		return args
+	}
+	cleaned, err := sjson.Delete(args, "description")
+	if err != nil {
+		return args
+	}
+	return cleaned
+}
+
 func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.InvokableToolCallEndpoint, tc *adk.ToolContext) (adk.InvokableToolCallEndpoint, error) {
 	return func(ctx context.Context, args string, opts ...tool.Option) (string, error) {
 		ctx, finish, err := m.begin(ctx, tc)
@@ -457,6 +493,9 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			return m.rejectUnavailableTool(ctx, tc, args)
 		}
 		if prepare := m.preparers[tc.Name]; prepare != nil {
+			if tc.Name == "execute" && m.trusted[tc.Name] {
+				args = withoutExecuteDescription(args)
+			}
 			if tc.Name == "skill_run" && m.trusted[tc.Name] {
 				digest := toolBudgetDigest(tc.Name, args)
 				ctx = context.WithValue(ctx, skillSourceDigestKey{}, digest)
@@ -506,13 +545,10 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			return failedToolModelText("", failure), nil
 		}
 		if err := m.start(ctx, tc, args); err != nil {
-			if isPermissionInterrupt(err) {
-				return "", err
-			}
-			if emitErr := m.finish(ctx, tc, nil, err); emitErr != nil {
-				return "", errors.Join(err, emitErr)
-			}
-			if errors.Is(err, harness.ErrPermissionDenied) {
+			if m.toolStartDenied(err) {
+				if m.externalRole != nil {
+					return "", err
+				}
 				return "Tool permission denied; no operation was performed.", nil
 			}
 			return "", err
@@ -533,22 +569,29 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 				ParentToolCallID:   tc.CallID,
 				ParentArgumentsSHA: fmt.Sprintf("%x", sha256.Sum256([]byte(args))),
 				RegisterCompletion: func(complete func(context.Context) error) { externalCommit = complete },
+				WorkspaceReady: func(ctx context.Context, cwd string) error {
+					if m.externalRole != nil {
+						return m.externalRole.WorkspaceReady(ctx, cwd)
+					}
+					return nil
+				},
 				Usage: func(_ context.Context, usage acpclient.Usage) error {
 					return externalReservation.observe(&schema.Message{ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{
 						PromptTokens: int(usage.InputTokens), CompletionTokens: int(usage.OutputTokens), TotalTokens: int(usage.TotalTokens),
 					}}})
 				},
 				Update: func(_ context.Context, raw json.RawMessage) error {
-					var update struct {
-						SessionUpdate string          `json:"sessionUpdate"`
-						Title         string          `json:"title"`
-						Status        string          `json:"status"`
-						Content       harness.Content `json:"content"`
+					if m.externalRole != nil {
+						if err := m.externalRole.Update(ctx, raw); err != nil {
+							return err
+						}
 					}
-					if err := json.Unmarshal(raw, &update); err != nil {
+					update, err := acpclient.DecodeUpdate(raw)
+					if err != nil {
 						return err
 					}
 					var content []harness.Content
+					var externalToolActivity string
 					switch update.SessionUpdate {
 					case "agent_message_chunk":
 						if update.Content.Type == "text" || update.Content.Type == "resource_link" {
@@ -561,16 +604,27 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 						}
 					case "tool_call", "tool_call_update":
 						content = append(content, harness.Content{Type: "text", Text: "External tool " + update.Title + ": " + update.Status})
+						if m.externalRole == nil {
+							title := []rune(strings.Join(strings.Fields(secrets.MaskOutput(update.Title)), " "))
+							if len(title) > 160 {
+								title = append(title[:159], '…')
+							}
+							externalToolActivity = string(title)
+						}
 					}
 					if len(content) == 0 {
 						return nil
 					}
-					return m.sink.emit(ctx, harness.RunEvent{Kind: "tool_update", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress", Content: content})
+					return m.sink.emit(ctx, harness.RunEvent{Kind: "tool_update", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress", Content: content, ExternalToolActivity: externalToolActivity})
 				},
 				Permission: func(_ context.Context, request acpclient.PermissionRequest) (string, error) {
 					// Only the owning live connection can answer a remote request.
 					// A lost connection stops the process; no stale option is replayed.
-					if m.permissions == nil {
+					permission := m.permissions
+					if m.externalRole != nil {
+						permission = m.externalRole.Permission
+					}
+					if permission == nil {
 						return "", nil
 					}
 					var call struct {
@@ -594,7 +648,18 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 					if !json.Valid(arguments) {
 						arguments = json.RawMessage(`{}`)
 					}
-					decision, err := m.askPermission(ctx, harness.PermissionRequest{ID: m.sink.request.RunID + "/" + tc.CallID + "/external/" + call.ToolCallID, SessionID: m.sink.request.Session.ID, RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion, ToolCallID: tc.CallID + "/" + call.ToolCallID, ToolName: "external_acp/" + invoked.Agent + "/" + call.Title, Arguments: arguments})
+					done := beginRoleActivity(ctx, "approval")
+					decision, err := permission(ctx, harness.PermissionRequest{
+						ID:                  m.sink.request.RunID + "/" + tc.CallID + "/external/" + call.ToolCallID,
+						SessionID:           m.sink.request.Session.ID,
+						RunID:               m.sink.request.RunID,
+						ConfigVersion:       m.sink.request.Session.ConfigVersion,
+						ToolCallID:          tc.CallID + "/" + call.ToolCallID,
+						ToolName:            "external_acp/" + invoked.Agent + "/" + call.Title,
+						Arguments:           arguments,
+						ExternalACPParentID: tc.CallID,
+					})
+					done()
 					if err != nil {
 						return "", err
 					}
@@ -622,6 +687,14 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 		if toolErr == nil {
 			output, toolErr = next(ctx, callArgs, opts...)
 		}
+		if m.externalRole != nil {
+			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			recordErr := m.externalRole.Finish(recordCtx)
+			cancel()
+			if recordErr != nil {
+				m.io.recordError(recordErr)
+			}
+		}
 		var settleErr error
 		if externalReservation != nil {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -641,7 +714,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			output = evidence.ToolResult()
 		}
 		output = secrets.MaskOutput(output)
-		recoverable := settleErr == nil && m.recoverableFailure(ctx, tc, toolErr)
+		recoverable := m.externalRole == nil && settleErr == nil && m.recoverableFailure(ctx, tc, toolErr)
 		modelOutput := output
 		if recoverable {
 			modelOutput = failedToolModelText(output, toolErr)
@@ -695,6 +768,13 @@ func (m *toolMiddleware) WrapStreamableToolCall(_ context.Context, next adk.Stre
 				finish()
 			}
 		}()
+		if unavailableTool(ctx, tc.Name) {
+			text, err := m.rejectUnavailableTool(ctx, tc, args)
+			if err != nil {
+				return nil, err
+			}
+			return schema.StreamReaderFromArray([]string{text}), nil
+		}
 		placeholders, failure := m.secretPlaceholders(ctx, tc, args)
 		if failure != nil {
 			if recoverable, err := m.rejectPlaceholders(ctx, tc, args, failure); !recoverable {
@@ -703,13 +783,7 @@ func (m *toolMiddleware) WrapStreamableToolCall(_ context.Context, next adk.Stre
 			return schema.StreamReaderFromArray([]string{failedToolModelText("", failure)}), nil
 		}
 		if err := m.start(ctx, tc, args); err != nil {
-			if isPermissionInterrupt(err) {
-				return nil, err
-			}
-			if emitErr := m.finish(ctx, tc, nil, err); emitErr != nil {
-				return nil, errors.Join(err, emitErr)
-			}
-			if errors.Is(err, harness.ErrPermissionDenied) {
+			if m.toolStartDenied(err) {
 				return schema.StreamReaderFromArray([]string{"Tool permission denied; no operation was performed."}), nil
 			}
 			return nil, err
@@ -792,6 +866,13 @@ func (m *toolMiddleware) WrapEnhancedInvokableToolCall(_ context.Context, next a
 		if args == nil {
 			return nil, errors.New("nil tool arguments")
 		}
+		if unavailableTool(ctx, tc.Name) {
+			text, err := m.rejectUnavailableTool(ctx, tc, args.Text)
+			if err != nil {
+				return nil, err
+			}
+			return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: text}}}, nil
+		}
 		placeholders, failure := m.secretPlaceholders(ctx, tc, args.Text)
 		if failure != nil {
 			if recoverable, err := m.rejectPlaceholders(ctx, tc, args.Text, failure); !recoverable {
@@ -800,10 +881,10 @@ func (m *toolMiddleware) WrapEnhancedInvokableToolCall(_ context.Context, next a
 			return failedEnhancedToolResult(nil, failure), nil
 		}
 		if err := m.start(ctx, tc, args.Text); err != nil {
-			if isPermissionInterrupt(err) {
-				return nil, err
+			if m.toolStartDenied(err) {
+				return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: "Tool permission denied; no operation was performed."}}}, nil
 			}
-			return nil, errors.Join(err, m.finish(ctx, tc, nil, err))
+			return nil, err
 		}
 		if len(placeholders) > 0 {
 			ctx = secrets.WithPlaceholderUsed(ctx)
@@ -861,6 +942,13 @@ func (m *toolMiddleware) WrapEnhancedStreamableToolCall(_ context.Context, next 
 		if args == nil {
 			return nil, errors.New("nil tool arguments")
 		}
+		if unavailableTool(ctx, tc.Name) {
+			text, err := m.rejectUnavailableTool(ctx, tc, args.Text)
+			if err != nil {
+				return nil, err
+			}
+			return schema.StreamReaderFromArray([]*schema.ToolResult{{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: text}}}}), nil
+		}
 		placeholders, failure := m.secretPlaceholders(ctx, tc, args.Text)
 		if failure != nil {
 			if recoverable, err := m.rejectPlaceholders(ctx, tc, args.Text, failure); !recoverable {
@@ -869,10 +957,10 @@ func (m *toolMiddleware) WrapEnhancedStreamableToolCall(_ context.Context, next 
 			return schema.StreamReaderFromArray([]*schema.ToolResult{failedEnhancedToolResult(nil, failure)}), nil
 		}
 		if err := m.start(ctx, tc, args.Text); err != nil {
-			if isPermissionInterrupt(err) {
-				return nil, err
+			if m.toolStartDenied(err) {
+				return schema.StreamReaderFromArray([]*schema.ToolResult{{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: "Tool permission denied; no operation was performed."}}}}), nil
 			}
-			return nil, errors.Join(err, m.finish(ctx, tc, nil, err))
+			return nil, err
 		}
 		if len(placeholders) > 0 {
 			ctx = secrets.WithPlaceholderUsed(ctx)

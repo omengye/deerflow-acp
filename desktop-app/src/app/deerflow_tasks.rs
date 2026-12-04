@@ -3,6 +3,9 @@
 use super::*;
 mod approvals;
 mod artifacts;
+mod chat_scan;
+mod external;
+mod result_history;
 mod foreground;
 mod receipts;
 pub(super) mod runtime_view;
@@ -12,7 +15,7 @@ use session_budget::BudgetLoadState;
 use std::collections::BTreeMap;
 use waku_protocol::deerflow_tasks::{
     Action, ApprovalDecision, Artifact, ArtifactPage, BackgroundDetail, CancelScope, Capabilities,
-    Command, Decision, Event, Execution, Node, Response,
+    Command, Decision, Event, Execution, Node, Resources, Response,
 };
 
 const PAGE_SIZE: u32 = 40;
@@ -66,6 +69,38 @@ fn digest(value: &str) -> bool {
 }
 fn version(value: u64) -> bool {
     value <= i64::MAX as u64
+}
+fn describe_resources(resources: &Resources) -> anyhow::Result<SharedString> {
+    let descriptor = &resources.descriptor;
+    anyhow::ensure!(
+        bounded(&resources.status, 64) && resources.reason.len() <= 4096,
+        "任务资源描述无效"
+    );
+    if resources.status == "unreconstructable" {
+        anyhow::ensure!(
+            !resources.can_authorize && resources.version == 0 && descriptor.version == 0
+                && descriptor.config_digest.is_empty() && descriptor.schema_digest.is_empty()
+                && descriptor.servers.as_deref().unwrap_or_default().is_empty()
+                && descriptor.tools.as_deref().unwrap_or_default().is_empty(),
+            "任务资源描述无效"
+        );
+        return Ok(format!("连接资源无法恢复\n{}", resources.reason).into());
+    }
+    let (Some(servers), Some(tools)) = (&descriptor.servers, &descriptor.tools) else {
+        anyhow::bail!("任务资源描述无效");
+    };
+    anyhow::ensure!(
+        resources.version > 0 && version(resources.version) && matches!(descriptor.version, 1 | 2)
+            && digest(&descriptor.config_digest) && digest(&descriptor.schema_digest)
+            && servers.len() <= 128 && tools.len() <= 1024
+            && servers.iter().chain(tools).all(|s| bounded(s, 512)),
+        "任务资源描述无效"
+    );
+    Ok(format!(
+        "连接资源：{}\n{}\n服务：{}\n工具：{}\n配置摘要 {}\n工具协议摘要 {}",
+        resources.status, resources.reason, servers.join(", "), tools.join(", "),
+        descriptor.config_digest, descriptor.schema_digest
+    ).into())
 }
 fn key(node: &Node) -> Key {
     (node.root_id.clone(), node.id.clone())
@@ -143,6 +178,7 @@ impl CachedNode {
                 && matches!(node.mode.as_str(), "root" | "foreground" | "background")
                 && node.task_id.len() <= 256
                 && node.invocation_id.len() <= 4096
+                && node.origin_tool_call_id.len() <= 4096
                 && node.parent_id.len() <= 4096
                 && node.parent_id != node.id
                 && node.artifacts.len() <= 128,
@@ -205,6 +241,16 @@ impl CachedNode {
         )];
         if !node.description.is_empty() {
             lines.push(node.description.clone());
+        }
+        if let Some(external) = &node.external {
+            external::validate(external)?;
+            lines.push(format!("外部 Agent：{}\n工作目录：{}", external.agent, external.workspace));
+            if let Some(elapsed) = external::elapsed(&node) {
+                lines.push(format!("已用时间：{elapsed}"));
+            }
+            if !external.last_activity.is_empty() {
+                lines.push(format!("最近活动：{}", external.last_activity));
+            }
         }
         let mut wait_label = String::new();
         if let Some(waiting) = &node.waiting {
@@ -349,7 +395,8 @@ impl CachedNode {
                 format!("\n后台执行 {}", node.task_id)
             }
         ));
-        let title = format!("{} · {}", node.role, status_label(&node.status)).into();
+        let display_role = node.external.as_ref().map_or(node.role.as_str(), |e| e.agent.as_str());
+        let title = format!("{} · {}", display_role, status_label(&node.status)).into();
         let subtitle = format!(
             "{}{}",
             match node.mode.as_str() {
@@ -396,7 +443,10 @@ impl CachedNode {
                 },
             )
             .into();
-        let runtime_metadata: SharedString = format!(
+        let progress = if let Some(external) = node.external.as_ref().filter(|e| !e.last_activity.is_empty()) {
+            SharedString::from(format!("{} · {}", external.agent, external.last_activity))
+        } else { progress };
+        let mut runtime_metadata = format!(
             "{} · {}",
             subtitle,
             if node.model.is_empty() {
@@ -404,8 +454,11 @@ impl CachedNode {
             } else {
                 &node.model
             }
-        )
-        .into();
+        );
+        if node.external.is_some() && let Some(elapsed) = external::elapsed(&node) {
+            runtime_metadata.push_str(&format!(" · {elapsed}"));
+        }
+        let runtime_metadata: SharedString = runtime_metadata.into();
         let started_at = node
             .created_at
             .as_ref()
@@ -434,6 +487,7 @@ struct Preview {
 pub(super) struct TaskBrowser {
     budget: Option<waku_protocol::deerflow_tasks::SessionBudget>,
     budget_inputs: Option<[Entity<TextInput>; 3]>,
+    budget_edit_version: u64,
     budget_retry: Option<Action>,
     budget_open_requested: bool,
     budget_state: BudgetLoadState,
@@ -446,12 +500,20 @@ pub(super) struct TaskBrowser {
     next: Option<Action>,
     queued_action: Option<Action>,
     learning_recovery: Option<(String, Action)>,
-    nodes: BTreeMap<Key, CachedNode>,
+    nodes: BTreeMap<Key, Rc<CachedNode>>,
+    // Conversation activity survives inspector filters and page-window changes.
+    external_nodes: BTreeMap<Key, Rc<CachedNode>>,
+    result_history: result_history::ResultHistory,
     task_index: HashMap<String, Key>,
     live_count: usize,
     detached_count: usize,
     child_active_count: usize,
     approval_target: Option<Key>,
+    external_updates: Vec<Key>,
+    external_approval_count: usize,
+    finished_turn_at: Option<Instant>,
+    tree_scan_started: Option<Instant>,
+    chat_scan: chat_scan::ChatScan,
     pub(super) runtime_view: runtime_view::RuntimeView,
     show_management: bool,
     show_receipts: bool,
@@ -459,6 +521,8 @@ pub(super) struct TaskBrowser {
     uncached_detached: bool,
     partial_view: bool,
     refresh_needed: bool,
+    status_revision: u64,
+    panel_execution_requested: bool,
     rows: Vec<Key>,
     collapsed: HashSet<Key>,
     list: ListState,
@@ -473,6 +537,7 @@ pub(super) struct TaskBrowser {
     last_refresh: Instant,
     error: Option<String>,
     detail: Option<BackgroundDetail>,
+    external_diff: Option<usize>,
     execution: Option<Execution>,
     foreground: foreground::ForegroundRecovery,
     foreground_queue_wait: bool,
@@ -494,6 +559,7 @@ impl Default for TaskBrowser {
         Self {
             budget: None,
             budget_inputs: None,
+            budget_edit_version: 0,
             budget_retry: None,
             budget_open_requested: false,
             budget_state: BudgetLoadState::Idle,
@@ -507,11 +573,18 @@ impl Default for TaskBrowser {
             queued_action: None,
             learning_recovery: None,
             nodes: BTreeMap::new(),
+            external_nodes: BTreeMap::new(),
+            result_history: Default::default(),
             task_index: HashMap::new(),
             live_count: 0,
             detached_count: 0,
             child_active_count: 0,
             approval_target: None,
+            external_updates: Vec::new(),
+            external_approval_count: 0,
+            finished_turn_at: None,
+            tree_scan_started: None,
+            chat_scan: Default::default(),
             runtime_view: Default::default(),
             show_management: false,
             show_receipts: false,
@@ -519,6 +592,8 @@ impl Default for TaskBrowser {
             uncached_detached: false,
             partial_view: false,
             refresh_needed: false,
+            status_revision: 0,
+            panel_execution_requested: false,
             rows: vec![],
             collapsed: HashSet::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.0)),
@@ -533,6 +608,7 @@ impl Default for TaskBrowser {
             last_refresh: Instant::now(),
             error: None,
             detail: None,
+            external_diff: None,
             execution: None,
             foreground: Default::default(),
             foreground_queue_wait: false,
@@ -559,6 +635,8 @@ impl TaskBrowser {
         }
         if self.connection == connection_id && self.session == session_id {
             self.capabilities = capabilities;
+            self.invalidate_status(true, true, false);
+            self.panel_execution_requested = self.budget_panel_visible && self.capabilities.executions;
             self.budget_ready();
             return;
         }
@@ -567,10 +645,12 @@ impl TaskBrowser {
         self.save_selecting = false;
         self.artifact_page = None;
         if self.session != session_id {
+            self.finished_turn_at = None;
             self.budget = None;
             self.budget_inputs = None;
             self.budget_retry = None;
             self.nodes.clear();
+            self.external_nodes.clear();
             self.selected = None;
             self.root_filter = None;
             self.uncached_live = false;
@@ -585,10 +665,15 @@ impl TaskBrowser {
         self.queued_action = None;
         self.next = None;
         self.clear_detail();
+        self.chat_scan = Default::default();
+        self.chat_scan.stale = true;
         self.stale = true;
         self.connection = connection_id;
         self.session = session_id;
         self.capabilities = capabilities;
+        self.status_revision = 0;
+        self.panel_execution_requested = self.budget_panel_visible && self.capabilities.executions;
+        self.invalidate_status(true, false, false);
         self.foreground = foreground::ForegroundRecovery::connected(self.capabilities.executions);
         self.budget_ready();
         if self.show_receipts && self.capabilities.tool_receipts {
@@ -613,13 +698,98 @@ impl TaskBrowser {
             false
         }
     }
+
+    fn invalidate_status(&mut self, tree: bool, execution: bool, budget: bool) {
+        if tree && self.capabilities.tree {
+            self.refresh_needed = true;
+            self.chat_scan.dirty = true;
+        }
+        self.foreground.refresh_needed |= execution && self.capabilities.executions;
+        if budget && self.capabilities.session_budget && self.budget_panel_visible {
+            self.budget_open_requested = true;
+        }
+    }
+
+    fn apply_status_change(
+        &mut self,
+        connection: &str,
+        session: &str,
+        revision: u64,
+        tree: bool,
+        execution: bool,
+        budget: bool,
+    ) -> bool {
+        if self.connection != connection
+            || self.session != session
+            || !self.capabilities.status_updates
+            || revision <= self.status_revision
+        {
+            return false;
+        }
+        let gap = revision != self.status_revision + 1;
+        self.status_revision = revision;
+        // Executions also appear in the tree. A missing notification can affect any section.
+        self.invalidate_status(tree || execution || gap, execution || gap, budget || gap);
+        true
+    }
+
+    fn queue_panel_snapshot(&mut self) {
+        self.invalidate_status(true, true, true);
+        self.panel_execution_requested = self.capabilities.executions;
+    }
+
+    fn periodic_tree_read_due(&self) -> bool {
+        self.capabilities.tree
+            && !self.capabilities.status_updates
+            && !self.has_more
+            && !self.partial_view
+            && self.last_refresh.elapsed() >= Duration::from_secs(5)
+    }
+
     pub(super) fn has_live(&self) -> bool {
         self.live_count > 0 || self.uncached_live
     }
     pub(super) fn has_live_detached(&self) -> bool {
         self.detached_count > 0 || self.uncached_detached
     }
+    pub(super) fn external_activity_label(&self) -> Option<String> {
+        let count = self.external_updates.len();
+        if count == 0 {
+            return self.finished_turn_at.map(|_| if self.activity_syncing() {
+                "状态同步中".into()
+            } else { "工作中".into() });
+        }
+        if self.activity_syncing() {
+            return Some("状态同步中".into());
+        }
+        Some(match (self.external_approval_count, count) {
+            (0, 1) => "工作中".into(),
+            (0, total) => format!("工作中 · {total} 项"),
+            (pending, total) if pending < total => {
+                format!("{} 项运行中 · {pending} 项待确认", total - pending)
+            }
+            (1, _) => "待你确认".into(),
+            (pending, _) => format!("{pending} 项待确认"),
+        })
+    }
+    pub(super) fn defer_completion_notification(&mut self, chat: &AgentSession) -> bool {
+        if !self.capabilities.tree || self.connection.is_empty() && self.external_updates.is_empty() {
+            return false;
+        }
+        if self.external_updates.is_empty() && self.finished_turn_at.is_none()
+            && !result_history::turn_dispatched_background(chat)
+        {
+            return false;
+        }
+        // Dispatch and TurnFinished can arrive before the first tree page
+        // containing the child. Wait for a post-turn snapshot before notifying.
+        self.finished_turn_at = Some(Instant::now());
+        self.invalidate_status(true, false, false);
+        true
+    }
     fn disconnect(&mut self) {
+        self.chat_scan = Default::default();
+        self.chat_scan.stale = true;
         self.foreground.disconnect();
         self.budget_request_started = None;
         if !matches!(self.budget_state, BudgetLoadState::Idle) {
@@ -642,6 +812,7 @@ impl TaskBrowser {
     }
     fn clear_detail(&mut self) {
         self.detail = None;
+        self.external_diff = None;
         self.execution = None;
         self.resource_summary = None;
         self.previews.clear();
@@ -676,17 +847,7 @@ impl TaskBrowser {
         run_id: Option<&str>,
         receipts: bool,
     ) -> bool {
-        if !bounded(native_session, 256)
-            || run_id.is_some_and(|run| !bounded(run, 256))
-            || self.learning_recovery.is_some()
-            || self.queued_action.is_some()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|command| !matches!(command.action, Action::List { .. }))
-            || self.transfer.is_some()
-            || self.save_selecting
-        {
+        if run_id.is_some_and(|run| !bounded(run, 256)) {
             return false;
         }
         let action = if receipts {
@@ -703,6 +864,18 @@ impl TaskBrowser {
                 limit: PAGE_SIZE,
             }
         };
+        self.queue_task_navigation(native_session, action)
+    }
+    fn queue_task_navigation(&mut self, native_session: &str, action: Action) -> bool {
+        if !bounded(native_session, 256)
+            || self.learning_recovery.is_some()
+            || self.queued_action.is_some()
+            || self.pending.as_ref().is_some_and(|command| !matches!(command.action, Action::List { .. }))
+            || self.transfer.is_some()
+            || self.save_selecting
+        {
+            return false;
+        }
         // A list response validates against its original filter and cursor.
         // Keep that view unchanged until the in-flight read has completed.
         self.learning_recovery = Some((native_session.to_owned(), action));
@@ -727,7 +900,7 @@ impl TaskBrowser {
         } else {
             !self.capabilities.tree
         } {
-            self.error = Some("当前服务尚未提供此学习来源记录查询能力。".into());
+            self.error = Some("当前服务尚未提供此任务记录的查询能力。".into());
             return None;
         }
         self.show_management = true;
@@ -766,7 +939,7 @@ impl TaskBrowser {
             .then(|| self.list_action(Some(self.cursor.clone())))
     }
     fn selected(&self) -> Option<&CachedNode> {
-        self.nodes.get(self.selected.as_ref()?)
+        self.nodes.get(self.selected.as_ref()?).map(Rc::as_ref)
     }
     fn artifacts_for<'a>(&'a self, node: &'a Node) -> &'a [Artifact] {
         self.artifact_page
@@ -775,11 +948,20 @@ impl TaskBrowser {
             .map_or(&node.artifacts, |page| &page.artifacts)
     }
     fn rebuild(&mut self) {
+        self.result_history.dirty = true;
         self.task_index.clear();
         self.live_count = 0;
         self.detached_count = 0;
         self.child_active_count = 0;
         self.approval_target = None;
+        self.external_updates.clear();
+        self.external_approval_count = 0;
+        for (key, cached) in &self.external_nodes {
+            if !is_terminal(&cached.node.status) {
+                self.external_approval_count += usize::from(approvals::needs_approval(&cached.node));
+                self.external_updates.push(key.clone());
+            }
+        }
         for (key, cached) in &self.nodes {
             if approvals::needs_approval(&cached.node) && self.approval_target.is_none() {
                 self.approval_target = Some(key.clone());
@@ -798,9 +980,15 @@ impl TaskBrowser {
                 }
             }
         }
+        self.external_updates.sort_by_cached_key(|key| {
+            let node = &self.external_nodes[key].node;
+            let updated = node.updated_at.as_deref()
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
+            std::cmp::Reverse((approvals::needs_approval(node), updated))
+        });
         fn walk(
             key: &Key,
-            nodes: &BTreeMap<Key, CachedNode>,
+            nodes: &BTreeMap<Key, Rc<CachedNode>>,
             children: &BTreeMap<Key, Vec<Key>>,
             collapsed: &HashSet<Key>,
             seen: &mut HashSet<Key>,
@@ -846,7 +1034,7 @@ impl TaskBrowser {
         self.runtime_view.rebuild_agents(&self.nodes);
     }
     fn refreshing(&self) -> bool {
-        self.loaded
+        self.pending.as_ref().is_some_and(|command| self.is_chat_scan(command)) || self.loaded
             && !self.stale
             && self
                 .pending
@@ -865,8 +1053,10 @@ impl TaskBrowser {
             "缓存状态 · 请刷新后操作"
         } else if !self.loaded {
             "正在读取任务状态…"
-        } else if self.refreshing() {
+        } else if self.refresh_needed || self.refreshing() {
             "正在同步 · 保留当前内容"
+        } else if self.capabilities.status_updates {
+            "状态已同步 · 变更时自动更新"
         } else {
             "状态已同步 · 每 5 秒自动更新"
         }
@@ -898,8 +1088,10 @@ impl TaskBrowser {
             if matches!(action, Action::BudgetSet { .. }) {
                 self.budget_state = BudgetLoadState::QueuedSave;
             }
+            if !matches!(action, Action::BudgetGet) {
+                self.confirmation = None;
+            }
             self.queued_action = Some(action);
-            self.confirmation = None;
             return None;
         }
         if self.pending.is_some() {
@@ -910,9 +1102,11 @@ impl TaskBrowser {
         }
         if matches!(&action,Action::List{cursor,..} if cursor.as_ref().is_none_or(String::is_empty))
         {
+            self.refresh_needed = false;
             self.seen.clear();
             self.traversing = true;
             self.partial_view = false;
+            self.tree_scan_started = Some(Instant::now());
         }
         let command = Command {
             request_id: Uuid::new_v4().to_string(),
@@ -939,9 +1133,15 @@ impl TaskBrowser {
             }
             _ => {}
         }
-        self.error = None;
-        self.confirmation = None;
-        self.last_refresh = Instant::now();
+        if !matches!(command.action, Action::BudgetGet | Action::BudgetSet { .. }) {
+            self.error = None;
+        }
+        if !matches!(command.action, Action::BudgetGet) {
+            self.confirmation = None;
+        }
+        if matches!(command.action, Action::List { .. }) {
+            self.last_refresh = Instant::now();
+        }
         Some(command)
     }
     fn accepts(&self, command: &Command) -> bool {
@@ -996,8 +1196,22 @@ impl TaskBrowser {
             retained_bytes + node.bytes <= MAX_CACHE_BYTES,
             "任务结果缓存已达上限，请按根任务筛选后刷新"
         );
+        let node = Rc::new(node);
+        self.cache_external(&key, &node);
         self.nodes.insert(key, node);
         Ok(())
+    }
+    fn cache_external(&mut self, key: &Key, cached: &Rc<CachedNode>) {
+        if cached.node.external.is_none() {
+            self.external_nodes.remove(key);
+            return;
+        }
+        if self.external_nodes.get(key).is_some_and(|old|
+            old.node.task_id == cached.node.task_id && old.node.version > cached.node.version)
+        {
+            return;
+        }
+        self.external_nodes.insert(key.clone(), cached.clone());
     }
     fn accept(&mut self, command: &Command, response: Response) -> anyhow::Result<()> {
         anyhow::ensure!(self.accepts(command), "任务响应已过期");
@@ -1129,6 +1343,11 @@ impl TaskBrowser {
                     self.nodes.retain(|key, _| self.seen.contains(key));
                     self.traversing = false;
                     if self.root_filter.is_none() && !self.partial_view {
+                        self.external_nodes.retain(|key, _| self.seen.contains(key));
+                        self.chat_scan.stale = false;
+                        if !self.refresh_needed {
+                            self.chat_scan.dirty = false;
+                        }
                         self.uncached_live = false;
                         self.uncached_detached = false;
                     }
@@ -1142,13 +1361,26 @@ impl TaskBrowser {
                     self.artifact_page = None;
                     self.clear_detail();
                 }
-                if self.detail.as_ref().is_some_and(|detail| {
+                let refresh_external = self.selected().and_then(|selected| {
+                    let report = selected.node.external.as_ref()?;
+                    let task_id = background_id(&selected.node)?;
+                    self.detail.as_ref().is_none_or(|detail| {
+                        detail.id != task_id
+                            || detail.version != background_version(&selected.node)
+                            || detail.status != selected.node.status
+                            || detail.external.as_ref().is_none_or(|old| old.finished != report.finished)
+                    }).then(|| Action::BackgroundGet { task_id: task_id.to_owned() })
+                });
+                if refresh_external.is_some() || self.detail.as_ref().is_some_and(|detail| {
                     self.selected().is_none_or(|selected| {
                         background_id(&selected.node) != Some(detail.id.as_str())
                             || background_version(&selected.node) != detail.version
                     })
                 }) {
                     self.clear_detail();
+                }
+                if self.next.is_none() && self.queued_action.is_none() {
+                    self.next = refresh_external;
                 }
                 if self
                     .execution
@@ -1199,7 +1431,7 @@ impl TaskBrowser {
                 anyhow::ensure!(&execution.run_id == run_id, "取消响应与当前执行不一致");
                 self.foreground.update(&self.session, execution)?;
                 self.foreground.refresh_needed = true;
-                self.refresh_needed = self.capabilities.tree;
+                self.invalidate_status(true, false, false);
             }
             (Action::ExecutionGet { run_id }, Response::Execution(execution)) => {
                 anyhow::ensure!(
@@ -1275,31 +1507,14 @@ impl TaskBrowser {
                 }
                 self.clear_detail();
                 if let Some(resources) = &detail.resources {
-                    anyhow::ensure!(
-                        resources.version > 0
-                            && version(resources.version)
-                            && resources.descriptor.version == 1
-                            && digest(&resources.descriptor.config_digest)
-                            && digest(&resources.descriptor.schema_digest)
-                            && resources.descriptor.servers.len() <= 128
-                            && resources.descriptor.tools.len() <= 1024
-                            && resources.descriptor.servers.iter().all(|s| bounded(s, 512))
-                            && resources.descriptor.tools.iter().all(|s| bounded(s, 512))
-                            && resources.reason.len() <= 4096,
-                        "任务资源描述无效"
-                    );
-                    self.resource_summary = Some(
-                        format!(
-                            "连接资源：{}\n{}\n服务：{}\n工具：{}\n配置摘要 {}\n工具协议摘要 {}",
-                            resources.status,
-                            resources.reason,
-                            resources.descriptor.servers.join(", "),
-                            resources.descriptor.tools.join(", "),
-                            resources.descriptor.config_digest,
-                            resources.descriptor.schema_digest
-                        )
-                        .into(),
-                    );
+                    self.resource_summary = Some(describe_resources(resources)?);
+                }
+                if let Some(external) = &detail.external {
+                    external::validate(external)?;
+                }
+                if let Some(pending) = &detail.external_pending {
+                    anyhow::ensure!(bounded(&pending.session_id, 512) && bounded(&pending.prompt_id, 512)
+                        && bounded(&pending.agent, 64), "外部任务核对记录无效");
                 }
                 self.detail = Some(detail);
                 if matches!(command.action, Action::BackgroundGet { .. }) {
@@ -1488,16 +1703,25 @@ impl Waku {
             .detach();
         cx.notify();
     }
-    pub(super) fn handle_deerflow_task_event(&mut self, session: Uuid, event: Event) {
+    pub(super) fn handle_deerflow_task_event(&mut self, session: Uuid, event: Event, cx: &mut Context<Self>) {
         let browser = self.deerflow_tasks.entry(session).or_default();
         match event {
             Event::Invalidated {
                 connection_id,
                 session_id,
+                status,
             } => {
+                if let Some(status) = status {
+                    // The event pump restores the driver and dispatches queued reads
+                    // once after the batch, so multiple notices share one snapshot.
+                    browser.apply_status_change(
+                        &connection_id, &session_id, status.revision,
+                        status.tree, status.execution, status.budget,
+                    );
+                    return;
+                }
                 if browser.connection == connection_id && browser.session == session_id {
-                    browser.refresh_needed = true;
-                    browser.foreground.refresh_needed |= browser.capabilities.executions;
+                    browser.invalidate_status(true, true, false);
                 }
             }
             Event::Ready {
@@ -1511,7 +1735,25 @@ impl Waku {
                 if !browser.accepts(&command) {
                     return;
                 }
-                if let Err(error) = browser.accept(&command, response) {
+                let session_snapshot = matches!(&command.action, Action::List { root_id: None, .. })
+                    && matches!(&response, Response::Page(page) if !page.has_more);
+                let chat_scan = browser.is_chat_scan(&command);
+                let result = if chat_scan {
+                    browser.accept_chat_page(response)
+                } else {
+                    browser.accept(&command, response)
+                };
+                if let Err(error) = result {
+                    if chat_scan {
+                        browser.fail_chat_scan();
+                        return;
+                    }
+                    if matches!(command.action, Action::BudgetGet | Action::BudgetSet { .. }) {
+                        browser.fail_budget_request(&command.action, error.to_string());
+                        browser.pending = None;
+                        return;
+                    }
+                    browser.chat_scan.stale |= matches!(command.action, Action::List { .. });
                     browser.foreground.failed(
                         &command.action,
                         "invalid_response",
@@ -1527,6 +1769,25 @@ impl Waku {
                     browser.receipts.invalidate();
                     browser.clear_detail();
                     browser.error = Some(error.to_string());
+                } else if session_snapshot
+                    && browser.finished_turn_at.is_some()
+                    && (if chat_scan { !browser.chat_scan.dirty } else { !browser.refresh_needed && !browser.partial_view })
+                    && (if chat_scan { browser.chat_scan.started } else { browser.tree_scan_started }) >= browser.finished_turn_at
+                    && browser.external_updates.is_empty()
+                    && let Some(chat) = self.state.sessions.iter().find(|s| s.id == session)
+                    && !chat.is_busy()
+                {
+                    browser.finished_turn_at = None;
+                    if cx.active_window().is_none() {
+                        let title = if chat.display_title() == AgentSession::DEFAULT_TITLE {
+                            tr!("session.new_task")
+                        } else {
+                            chat.display_title().to_owned()
+                        };
+                        crate::platform::show_task_notification(
+                            &task_notification_tag(session), &title, "本轮工作已结束，可查看会话结果。", cx,
+                        );
+                    }
                 }
             }
             Event::Failed {
@@ -1537,6 +1798,11 @@ impl Waku {
                 if !browser.accepts(&command) {
                     return;
                 }
+                if browser.is_chat_scan(&command) {
+                    browser.fail_chat_scan();
+                    return;
+                }
+                browser.chat_scan.stale |= matches!(command.action, Action::List { .. });
                 if browser.foreground.failed(&command.action, &code, &message) {
                     browser.pending = None;
                     return;
@@ -1550,6 +1816,9 @@ impl Waku {
                     ),
                 );
                 browser.pending = None;
+                if matches!(command.action, Action::BudgetGet | Action::BudgetSet { .. }) {
+                    return;
+                }
                 browser.queued_action = None;
                 browser.next = None;
                 if let Some(transfer) = &browser.transfer {
@@ -1565,6 +1834,7 @@ impl Waku {
                 ));
             }
         }
+        self.sync_external_result_history(session);
     }
     pub(super) fn disconnect_deerflow_tasks(&mut self, session: Uuid) {
         if let Some(browser) = self.deerflow_tasks.get_mut(&session) {
@@ -1572,6 +1842,9 @@ impl Waku {
         }
     }
     pub(super) fn maybe_refresh_deerflow_tasks(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.state.selected_session && self.sync_external_result_history(id) {
+            cx.notify();
+        }
         if self.daemon.local_transport_unavailable() {
             return;
         }
@@ -1593,8 +1866,7 @@ impl Waku {
                 attach = Some(session.id);
             }
             if browser.sync_runtime(session) {
-                browser.refresh_needed |=
-                    browser.capabilities.tree && !browser.connection.is_empty();
+                browser.invalidate_status(!browser.connection.is_empty(), false, false);
                 cx.notify();
             }
         }
@@ -1607,7 +1879,7 @@ impl Waku {
                 self.active_right_panel_surface(),
                 Some(RightPanelSurface::DeerFlowTasks)
             );
-        let mut budget_reads = vec![];
+        let mut opened_panels = vec![];
         for (session, browser) in &mut self.deerflow_tasks {
             if self.runtimes.get(session).is_some_and(|runtime| runtime.driver.is_local_reconnecting()) {
                 continue;
@@ -1618,16 +1890,17 @@ impl Waku {
                     candidate.id == *session && candidate.provider_cursor.is_some()
                 });
             if browser.observe_budget_panel(panel_visible, can_connect) {
-                budget_reads.push(*session);
+                opened_panels.push(*session);
             }
             if browser.expire_budget_connection() || browser.expire_budget_request() {
                 cx.notify();
             }
         }
-        for session in budget_reads {
-            self.request_session_budget(session, cx);
+        for session in opened_panels {
+            self.queue_deerflow_panel_snapshot(session, cx);
         }
         let mut requests = vec![];
+        let mut chat_requests = vec![];
         let mut queue_drains = vec![];
         for (session, browser) in &mut self.deerflow_tasks {
             if self.runtimes.get(session).is_some_and(|runtime| runtime.driver.is_local_reconnecting()) {
@@ -1666,14 +1939,17 @@ impl Waku {
                 requests.push((*session, action));
             } else if let Some(action) = browser.queued_action.take() {
                 requests.push((*session, action));
-            } else if browser.foreground_lookup_due(selected == Some(*session), || {
-                self.state
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == *session)
-                    .is_some_and(|s| !s.is_busy())
-            }) {
+            } else if browser.panel_execution_requested
+                || browser.foreground_lookup_due(selected == Some(*session), || {
+                    self.state
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == *session)
+                        .is_some_and(|s| !s.is_busy())
+                })
+            {
                 browser.foreground.refresh_needed = false;
+                browser.panel_execution_requested = false;
                 requests.push((
                     *session,
                     Action::ExecutionGet {
@@ -1684,8 +1960,24 @@ impl Waku {
                 requests.push((*session, Action::BudgetGet));
             } else if let Some(action) = browser.next.take() {
                 requests.push((*session, action));
+            } else if browser.chat_scan_due(reviewing || browser.root_filter.is_some()
+                || browser.partial_view || browser.has_more && browser.nodes.len() + PAGE_SIZE as usize > MAX_NODES)
+                && let Some(runtime) = self.runtimes.get(session)
+            {
+                chat_requests.push((runtime.driver.clone(), browser.begin_chat_scan()));
+            } else if browser.has_more
+                && !browser.partial_view
+                && browser.root_filter.is_none()
+                && browser.error.is_none()
+                && !reviewing
+                && browser.nodes.len() + PAGE_SIZE as usize <= MAX_NODES
+                && (browser.finished_turn_at.is_some()
+                    || !browser.external_updates.is_empty()
+                    || selected == Some(*session) && !browser.show_management)
+            {
+                // Chat needs the session's children even with the inspector closed.
+                requests.push((*session, browser.list_action(Some(browser.cursor.clone()))));
             } else if browser.refresh_needed && !reviewing {
-                browser.refresh_needed = false;
                 requests.push((*session, browser.list_action(None)));
             } else if selected == Some(*session)
                 && visible
@@ -1695,13 +1987,11 @@ impl Waku {
                 // Only the visible runtime overview follows historical pages
                 // automatically, until the bounded cache is full.
                 requests.push((*session, browser.runtime_page_action().unwrap()));
-            } else if selected == Some(*session)
-                && visible
-                && browser.capabilities.tree
+            } else if (selected == Some(*session) && visible
+                    || !browser.external_updates.is_empty()
+                    || browser.finished_turn_at.is_some())
                 && !reviewing
-                && browser.last_refresh.elapsed() >= Duration::from_secs(5)
-                && !browser.has_more
-                && !browser.partial_view
+                && browser.periodic_tree_read_due()
             {
                 requests.push((*session, browser.list_action(None)));
             }
@@ -1709,8 +1999,21 @@ impl Waku {
         for (session, action) in requests {
             self.request_deerflow_task(session, action, cx);
         }
+        for (driver, command) in chat_requests {
+            cx.background_executor().spawn(async move { driver.deerflow_tasks(command); }).detach();
+        }
         for session in queue_drains {
             self.drain_queued_message(session, cx);
+        }
+    }
+    fn queue_deerflow_panel_snapshot(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.runtimes.contains_key(&id)
+            && let Some(browser) = self.deerflow_tasks.get_mut(&id)
+            && !browser.connection.is_empty()
+        {
+            browser.queue_panel_snapshot();
+        } else {
+            self.request_session_budget(id, cx);
         }
     }
     pub(super) fn open_deerflow_tasks(&mut self, cx: &mut Context<Self>) {
@@ -1736,7 +2039,8 @@ impl Waku {
             .or_default()
             .budget_panel_visible = true;
         if has_cursor || self.runtimes.contains_key(&id) {
-            self.request_session_budget(id, cx);
+            self.queue_deerflow_panel_snapshot(id, cx);
+            self.maybe_refresh_deerflow_tasks(cx);
         }
     }
 
@@ -1797,6 +2101,43 @@ impl Waku {
     }
     pub(super) fn render_deerflow_runtime(&mut self, cx: &mut Context<Self>) -> AnyElement {
         // Decisions stay outside every scrolling subpage, including task details.
+        let theme = Theme::current(cx);
+        let header = self
+            .selected_session()
+            .filter(|s| s.provider == ProviderKind::DeerFlow)
+            .map(|session| {
+                let id = session.id;
+                let browser = self.deerflow_tasks.get(&id);
+                let disconnected = browser.is_none_or(|b| b.connection.is_empty());
+                let connecting = self.idle_runtime_starts.contains(&id)
+                    || self.runtime_attach_pending.contains(&id);
+                let disabled = connecting
+                    || (session.provider_cursor.is_none() && !self.runtimes.contains_key(&id))
+                    || browser.is_some_and(|b| {
+                        !disconnected
+                            && (b.pending.is_some() || b.panel_execution_requested || b.budget_open_requested)
+                    });
+                let label = if connecting {
+                    "连接中…"
+                } else if disconnected {
+                    "重新连接"
+                } else {
+                    "刷新状态"
+                };
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .child(task_text("运行状态", theme))
+                    .child(task_button("df-runtime-refresh", label, disabled, cx, move |this, _, cx| {
+                        this.queue_deerflow_panel_snapshot(id, cx);
+                        this.maybe_refresh_deerflow_tasks(cx);
+                        cx.notify();
+                    }))
+            });
         let attention = self.render_deerflow_attention(cx);
         let subpage = self
             .state
@@ -1814,6 +2155,7 @@ impl Waku {
             .w_full()
             .flex()
             .flex_col()
+            .children(header)
             .when(subpage, |panel| {
                 panel
                     .children(self.render_conversation_capability(cx))
@@ -1871,41 +2213,10 @@ impl Waku {
                     "已有会话可以重连读取后台任务。新会话发送第一条消息后显示任务树。",
                     theme,
                 ))
-                .child(task_button(
-                    "deerflow-task-connect",
-                    "连接并读取任务",
-                    self.idle_runtime_starts.contains(&session)
-                        || self
-                            .selected_session()
-                            .is_none_or(|session| session.provider_cursor.is_none()),
-                    cx,
-                    |this, _, cx| this.open_deerflow_tasks(cx),
-                ))
                 .into_any_element();
         };
         let busy = browser.controls_busy() || browser.transfer.is_some() || browser.save_selecting;
         let unavailable = busy || browser.connection.is_empty() || !browser.capabilities.tree;
-        let action = browser.list_action(None);
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(task_button(
-                    "df-task-refresh",
-                    "刷新任务树",
-                    unavailable,
-                    cx,
-                    move |this, _, cx| this.request_deerflow_task(session, action.clone(), cx),
-                ))
-                .child(task_button(
-                    "df-task-reconnect",
-                    "重新连接",
-                    !browser.connection.is_empty() || self.idle_runtime_starts.contains(&session),
-                    cx,
-                    |this, _, cx| this.open_deerflow_tasks(cx),
-                )),
-        );
         if !browser.capabilities.tree && !browser.connection.is_empty() {
             panel = panel.child(task_text("此服务尚未提供完整任务树协议。", theme));
         }
@@ -2118,6 +2429,22 @@ impl Waku {
                         ));
                     }
                 }
+            }
+            if let Some(report) = browser.detail.as_ref()
+                .filter(|d| d.id == node.task_id)
+                .and_then(|d| d.external.as_ref())
+            {
+                detail = detail.child(self.external_task_delivery(session, report, cx));
+            }
+            if let Some(pending) = browser.detail.as_ref()
+                .filter(|d| d.id == node.task_id)
+                .and_then(|d| d.external_pending.as_ref()) {
+                let remote = pending.session_id.clone();
+                detail = detail.child(task_text(format!(
+                    "外部执行结果待核对\n{} 的任务缺少已提交的最终回执，请核对远端会话。\n远端会话：{}\n请求：{}",
+                    pending.agent, remote, pending.prompt_id), theme))
+                    .child(task_button("df-copy-external-session", "复制远端会话 ID", false, cx,
+                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(remote.clone()))));
             }
             detail = detail
                 .child(task_text("最终结果", theme))
@@ -2498,6 +2825,57 @@ mod tests {
     use serde_json::{Value, json};
     use waku_protocol::deerflow_tasks::Page;
 
+    #[test]
+    fn status_push_replaces_periodic_reads_and_reconciles_gaps() {
+        let mut b = browser();
+        b.last_refresh = Instant::now() - Duration::from_secs(60);
+        assert!(b.periodic_tree_read_due());
+        b.capabilities.status_updates = true;
+        b.capabilities.session_budget = true;
+        b.budget_panel_visible = true;
+        assert!(!b.periodic_tree_read_due());
+        assert!(b.apply_status_change("connection", "session", 1, false, false, true));
+        assert!(b.budget_open_requested && !b.refresh_needed && !b.foreground.refresh_needed);
+        b.budget_open_requested = false;
+        assert!(!b.apply_status_change("old", "session", 2, true, true, true));
+        assert!(!b.apply_status_change("connection", "other", 2, true, true, true));
+        assert!(!b.apply_status_change("connection", "session", 1, true, true, true));
+        assert!(b.apply_status_change("connection", "session", 3, false, false, false));
+        assert!(b.refresh_needed && b.foreground.refresh_needed && b.budget_open_requested);
+        assert!(b.chat_scan_due(true));
+        b.begin_chat_scan();
+        assert!(!b.chat_scan_due(true));
+    }
+
+    #[test]
+    fn manual_snapshot_and_changes_during_a_tree_read_use_the_serial_queue() {
+        let mut b = browser();
+        b.capabilities.status_updates = true;
+        b.capabilities.session_budget = true;
+        b.budget_panel_visible = true;
+        b.queue_panel_snapshot();
+        assert!(b.panel_execution_requested && b.budget_open_requested && b.refresh_needed);
+        let command = b.begin(b.list_action(None)).unwrap();
+        assert!(!b.refresh_needed);
+        assert!(b.apply_status_change("connection", "session", 1, true, false, false));
+        b.accept(
+            &command,
+            Response::Page(Page {
+                session_id: "session".into(),
+                nodes: vec![],
+                next_cursor: String::new(),
+                has_more: false,
+                consistency: "live_keyset".into(),
+            }),
+        )
+        .unwrap();
+        assert!(b.refresh_needed && b.chat_scan.dirty);
+        b.panel_execution_requested = false;
+        b.ready("connection".into(), "session".into(), b.capabilities.clone());
+        assert!(b.refresh_needed && b.foreground.refresh_needed && b.budget_open_requested);
+        assert!(b.panel_execution_requested);
+    }
+
     pub(super) fn node(id: &str, parent: &str, mode: &str, depth: u32) -> Node {
         serde_json::from_value(json!({"id":id,"rootId":"run","rootSessionId":"session","parentId":parent,
             "invocationId":if mode=="root"{""}else{id},"taskId":if mode=="background"{"task"}else{""},"role":if mode=="root"{"lead"}else{"researcher"},"mode":mode,"depth":depth,
@@ -2607,6 +2985,28 @@ mod tests {
     pub(super) fn load(browser: &mut TaskBrowser, nodes: Vec<Node>) {
         let command = browser.begin(browser.list_action(None)).unwrap();
         browser.accept(&command, page(nodes, "")).unwrap();
+    }
+    #[test]
+    fn deerflow_tree_refreshes_selected_external_detail_on_completion() {
+        let mut b = browser();
+        let mut child = node("worker", "root/run", "background", 1);
+        let report = serde_json::from_value(json!({"agent":"agy","workspace":"/repo"})).unwrap();
+        child.external = Some(report);
+        load(&mut b, vec![child.clone()]);
+        b.selected = Some(key(&child));
+        let mut detail = background();
+        detail.status = "running".into();
+        detail.external = child.external.clone();
+        b.detail = Some(detail);
+        load(&mut b, vec![child.clone()]);
+        assert!(b.detail.is_some() && b.next.is_none());
+
+        child.status = "completed".into();
+        child.version += 1;
+        child.external.as_mut().unwrap().finished = true;
+        load(&mut b, vec![child]);
+        assert!(b.detail.is_none());
+        assert_eq!(b.next, Some(Action::BackgroundGet { task_id: "task".into() }));
     }
     #[test]
     fn learning_recovery_waits_for_list_then_pins_historical_root_through_polling() {
@@ -2747,10 +3147,9 @@ mod tests {
             ],
         );
         b.selected = Some(("run".into(), "worker".into()));
-        b.nodes
+        Rc::get_mut(b.nodes
             .get_mut(b.selected.as_ref().unwrap())
-            .unwrap()
-            .node
+            .unwrap()).unwrap().node
             .allowed_actions
             .push("approve".into());
         let command = b
@@ -2908,10 +3307,9 @@ mod tests {
         assert_eq!(b.rows.len(), 2);
         assert_eq!(b.nodes.len(), 3);
         assert!(b.has_live_detached());
-        b.nodes
+        Rc::get_mut(b.nodes
             .get_mut(&("run".into(), "root/run".into()))
-            .unwrap()
-            .node
+            .unwrap()).unwrap().node
             .status = "completed".into();
         assert!(b.has_live_detached());
         b.disconnect();
@@ -3075,6 +3473,52 @@ mod tests {
         assert!(b.previews.is_empty());
     }
     #[test]
+    fn deerflow_tree_resource_v2_opens_completed_external_delivery() {
+        let mut browser = approval_browser();
+        let detail = serde_json::from_value(json!({
+            "id": "task", "sessionId": "session", "rootSessionId": "session", "childSessionId": "child",
+            "version": 14, "status": "completed",
+            "resources": {"version": 1, "status": "ready", "canAuthorize": false,
+                "descriptor": {"version": 2, "configDigest": "b".repeat(64), "schemaDigest": "c".repeat(64),
+                    "servers": ["desktop-one", "desktop-two"], "tools": []}},
+            "external": {"agent": "agy", "workspace": "/workspace", "finished": true,
+                "changes": [{"path":"app.js","kind":"modified","diff":"+new"},
+                            {"path":"app.test.js","kind":"modified","diff":"+test"}],
+                "tests": [{"command":"node --test","status":"completed","exitCode":0}]}
+        })).unwrap();
+        let command = browser.begin(Action::BackgroundGet { task_id: "task".into() }).unwrap();
+        browser.accept(&command, Response::Background(detail)).unwrap();
+        let delivery = browser.detail.as_ref().unwrap().external.as_ref().unwrap();
+        assert_eq!(delivery.changes[0].diff, "+new");
+        assert_eq!(delivery.changes[1].diff, "+test");
+        assert_eq!(delivery.tests[0].exit_code, Some(0));
+        assert!(browser.resource_summary.as_ref().unwrap().contains("desktop-two"));
+    }
+    #[test]
+    fn deerflow_tree_resources_handles_only_readonly_zero_descriptors_and_known_versions() {
+        let mut resources: Resources = serde_json::from_value(json!({
+            "version": 0, "status": "unreconstructable", "canAuthorize": false,
+            "reason": "older checkpoint", "descriptor": {"version": 0, "configDigest": "",
+                "schemaDigest": "", "servers": null, "tools": null}
+        })).unwrap();
+        assert!(describe_resources(&resources).unwrap().contains("older checkpoint"));
+        resources.can_authorize = true;
+        assert!(describe_resources(&resources).is_err());
+        resources.can_authorize = false;
+        resources.status = "ready".into();
+        assert!(describe_resources(&resources).is_err());
+        resources.version = 1;
+        resources.descriptor.config_digest = "a".repeat(64);
+        resources.descriptor.schema_digest = "c".repeat(64);
+        resources.descriptor.servers = Some(vec!["local".into()]);
+        resources.descriptor.tools = Some(vec![]);
+        resources.descriptor.version = 3;
+        assert!(describe_resources(&resources).is_err());
+        resources.descriptor.version = 2;
+        resources.descriptor.config_digest.clear();
+        assert!(describe_resources(&resources).is_err());
+    }
+    #[test]
     fn deerflow_tree_resource_authorization_and_descendant_wait_never_approve_tools() {
         let mut b = approval_browser();
         let mut detail = background();
@@ -3089,10 +3533,9 @@ mod tests {
         b.accept(&command, Response::Background(detail)).unwrap();
         assert!(b.resource_summary.as_ref().unwrap().contains("mcp/search"));
         assert!(b.approval_action().is_none());
-        b.nodes
+        Rc::get_mut(b.nodes
             .get_mut(b.selected.as_ref().unwrap())
-            .unwrap()
-            .node
+            .unwrap()).unwrap().node
             .allowed_actions
             .push("resume".into());
         assert!(
@@ -3110,10 +3553,9 @@ mod tests {
             b.resume_action(),
             Some(Action::Resume { version: 4, .. })
         ));
-        b.nodes
+        Rc::get_mut(b.nodes
             .get_mut(b.selected.as_ref().unwrap())
-            .unwrap()
-            .node
+            .unwrap()).unwrap().node
             .allowed_actions
             .clear();
         assert!(
@@ -3157,10 +3599,9 @@ mod tests {
         let mut b = browser();
         load(&mut b, vec![node("root/run", "", "root", 0)]);
         b.selected = Some(("run".into(), "root/run".into()));
-        b.nodes
+        Rc::get_mut(b.nodes
             .get_mut(b.selected.as_ref().unwrap())
-            .unwrap()
-            .node
+            .unwrap()).unwrap().node
             .execution = Some(waku_protocol::deerflow_tasks::ExecutionReference {
             run_id: "continuation-run".into(),
             version: 4,

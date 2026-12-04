@@ -52,7 +52,7 @@ func (e *Engine) WithRoleCatalog(catalog *agents.Catalog) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("restore role catalog: %w", err)
 	}
-	if err = config.ValidateModelOptions(providers, e.config.Budget.MaxOutputTokens); err != nil {
+	if err = config.ValidateModelOptions(providers); err != nil {
 		return nil, err
 	}
 	pinned.config.Subagents = &config

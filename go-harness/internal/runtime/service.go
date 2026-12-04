@@ -19,9 +19,11 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
+	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
 )
 
 type Service struct {
+	Status          *statusfeed.Feed
 	CredentialVault *secrets.Vault
 	Store           *Store
 	Coordinator     *session.Coordinator
@@ -218,7 +220,11 @@ func maskPromptInput(input []harness.Content) []harness.Content {
 	return input
 }
 
-func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Content, emit harness.EventHandler, approve harness.PermissionHandler) (result harness.RunResult, runErr error) {
+func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Content, emit harness.EventHandler, approve harness.PermissionHandler) (harness.RunResult, error) {
+	return s.RunSubmitted(ctx, owner, id, input, emit, approve, nil)
+}
+
+func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []harness.Content, emit harness.EventHandler, approve harness.PermissionHandler, submission *PromptSubmission) (result harness.RunResult, runErr error) {
 	// A cancel can arrive immediately after admission, before input reaches SQL
 	// or the engine. It still completes the original ACP prompt normally.
 	defer func() {
@@ -246,6 +252,17 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 	if err := s.Store.requireForegroundSession(ctx, id); err != nil {
 		return harness.RunResult{}, err
 	}
+	// The foreground admission lease serializes this lookup with insertion
+	// across all transports. A duplicate need not reopen the model or tools.
+	if submission != nil && submission.Key != "" {
+		runID, err := s.PromptRun(ctx, owner, id, submission.Key)
+		if err != nil {
+			return harness.RunResult{}, err
+		}
+		if runID != "" {
+			return harness.RunResult{StopReason: "end_turn"}, submission.notify(ctx, runID, true)
+		}
+	}
 	x, err := s.Store.Session(ctx, id)
 	if err != nil {
 		return harness.RunResult{}, err
@@ -264,7 +281,7 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
 		return harness.RunResult{}, err
 	}
-	if handled, err := s.goalCommand(ctx, id, input, emit); handled {
+	if handled, err := s.goalCommand(ctx, id, input, emit, submission); handled {
 		return harness.RunResult{StopReason: "end_turn"}, err
 	}
 	if s.Engine == nil {
@@ -303,21 +320,27 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 		}
 		req.Input = prepared.Input
 		for _, c := range req.Input {
+			if c.Type == "audio" && !s.Media.SupportsAudio(x.Model) {
+				return harness.RunResult{}, errors.Join(harness.ErrModelAudioUnavailable, prepared.Finish(false))
+			}
 			if c.Type == "image" && !s.Media.SupportsVision(x.Model) {
 				return harness.RunResult{}, errors.Join(harness.ErrModelVisionUnavailable, prepared.Finish(false))
 			}
 		}
 	} else {
 		for _, c := range input {
+			if c.Type == "resource_reference" && c.URI != "" && c.Data == "" && c.Asset == nil {
+				continue
+			}
 			if c.Type != "text" || c.Data != "" || c.Asset != nil || c.URI != "" {
 				return harness.RunResult{}, fmt.Errorf("%w: media storage is not configured", harness.ErrInvalidInput)
 			}
 		}
 	}
 	if s.executionEngine() != nil {
-		return s.runDurableNew(ctx, owner, req, prepared, emit, approve)
+		return s.runDurableNew(ctx, owner, req, prepared, emit, approve, submission)
 	}
-	if err = s.Store.BeginRun(ctx, req, prepared); err != nil {
+	if err = s.Store.beginRun(ctx, req, submission, prepared); err != nil {
 		if prepared != nil {
 			err = errors.Join(err, prepared.Finish(false))
 		}
@@ -355,10 +378,12 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 			runErr = errors.Join(runErr, &runPersistenceError{err: finishErr})
 		}
 	}()
+	err = submission.notify(ctx, req.RunID, false)
 	if prepared != nil {
-		if err = prepared.Finish(true); err != nil {
-			return harness.RunResult{}, err
-		}
+		err = errors.Join(err, prepared.Finish(true))
+	}
+	if err != nil {
+		return harness.RunResult{}, err
 	}
 	// Serializes concurrent tool callbacks and their event order; the transport
 	// has a separate reader so pending permissions never block cancellation.

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 )
@@ -23,11 +24,30 @@ func (s service) testModel(request map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	models, _, err := validatedModels([]any{incoming}, list(data, "models"))
+	oldProviders, err := configschema.IndexModelProviders(data["model_providers"])
 	if err != nil {
 		return nil, err
 	}
-	model := models[0].(map[string]any)
+	providers := oldProviders
+	if draft, supplied := request["provider"]; supplied {
+		row, ok := draft.(map[string]any)
+		if !ok || str(row, "id", "") == "" || str(row, "id", "") != str(incoming, "provider_id", "") {
+			return nil, errors.New("无效的模型供应商草稿")
+		}
+		merged, err := mergeModelProvider(row, oldProviders)
+		if err != nil {
+			return nil, err
+		}
+		providers = configschema.ModelProviders{str(row, "id", ""): merged}
+	}
+	models, _, err := validatedModels([]any{incoming}, list(data, "models"), providers, oldProviders)
+	if err != nil {
+		return nil, err
+	}
+	model, err := providers.Effective(models[0].(map[string]any))
+	if err != nil {
+		return nil, err
+	}
 	provider := nativeProvider(model)
 	parameter := harness.OutputTokenParameter(str(model, "output_token_parameter", "auto"))
 	values := s.configValues(model)
@@ -39,10 +59,16 @@ func (s service) testModel(request map[string]any) (map[string]any, error) {
 	if err != nil {
 		return map[string]any{"ok": false, "error_type": "InvalidEndpoint", "note": "请求失败，请检查凭据、地址、模型 ID 和网络；测试最长 30 秒"}, nil
 	}
+	if str(model, "provider_id", "") != "" {
+		if err := configschema.ValidateProviderURL(baseURL); err != nil {
+			return map[string]any{"ok": false, "error_type": "InvalidEndpoint", "note": "供应商地址无效"}, nil
+		}
+		baseURL = configschema.ProviderBaseURL(baseURL)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	started := time.Now()
-	probeConfig := eino.Config{Provider: provider, API: harness.ModelAPI(str(model, "api", "auto")), Model: str(model, "model", ""), BaseURL: baseURL, APIKey: apiKey, Network: network, OutputTokenParameter: parameter}
+	probeConfig := eino.Config{ProviderOwnsKey: str(model, "provider_id", "") != "", Provider: provider, API: harness.ModelAPI(str(model, "api", "auto")), Model: str(model, "model", ""), BaseURL: baseURL, APIKey: apiKey, Network: network, OutputTokenParameter: parameter}
 	profile, _ := request["profile"].(string)
 	if profile != "" && profile != "text" && profile != "agent" {
 		return nil, errors.New("invalid model probe profile")

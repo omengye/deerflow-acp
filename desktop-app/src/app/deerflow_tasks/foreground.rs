@@ -108,8 +108,11 @@ impl TaskBrowser {
         selected: bool,
         session_idle: impl FnOnce() -> bool,
     ) -> bool {
-        (self.foreground.refresh_needed
-            || self.foreground.next_status_poll.is_some_and(|due| Instant::now() >= due))
+        // Cleanup can release its in-memory admission fence after the last
+        // committed execution event. Keep the bounded retry for that response.
+        let retry_due = (!self.capabilities.status_updates || self.foreground.lookup_error.is_some())
+            && self.foreground.next_status_poll.is_some_and(|due| Instant::now() >= due);
+        (self.foreground.refresh_needed || retry_due)
             && self.capabilities.executions
             && (selected || self.foreground_queue_wait)
             && session_idle()
@@ -457,6 +460,25 @@ mod tests {
         assert!(recovery.waiting.is_some());
         assert!(!recovery.awaiting_initial_state(true));
         assert!(!ForegroundRecovery::connected(false).awaiting_initial_state(true));
+    }
+
+    #[test]
+    fn notified_execution_waits_for_a_change_but_retries_pending_cleanup() {
+        let mut b = browser();
+        b.capabilities.status_updates = true;
+        let mut active = state("run", 8);
+        active.status = "resuming".into();
+        b.foreground.update("session", active).unwrap();
+        b.foreground.next_status_poll = Some(Instant::now());
+        assert!(!b.foreground_lookup_due(true, || true));
+        assert!(b.defer_queue_for_foreground());
+        b.apply_status_change("connection", "session", 1, false, true, false);
+        assert!(b.foreground_lookup_due(true, || true));
+        b.foreground.refresh_needed = false;
+        let lookup = Action::ExecutionGet { run_id: String::new() };
+        b.foreground.failed(&lookup, "execution_cleanup_pending", "cleanup pending");
+        b.foreground.next_status_poll = Some(Instant::now());
+        assert!(b.foreground_lookup_due(true, || true));
     }
 
     #[test]

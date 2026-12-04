@@ -12,7 +12,8 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) {
+func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) *string {
+	agentRevision := "disabled"
 	flags.IntVar(&cfg.MaxIterations, "max-iterations", harness.DefaultMaxIterations, "optional model/tool iteration limit per agent run; 0 disables")
 	flags.IntVar(&cfg.MaxActiveRuns, "max-active-runs", 2, "maximum concurrent foreground executions across sessions (1..128)")
 	flags.DurationVar(&cfg.QueueTimeout, "queue-timeout", 0, "time a foreground run may wait for an execution slot; 0 (default) disables the deadline")
@@ -27,6 +28,13 @@ func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) {
 			return fmt.Errorf("vision model ID is empty")
 		}
 		cfg.Media.VisionModels = append(cfg.Media.VisionModels, value)
+		return nil
+	})
+	flags.Func("audio-model", "explicit model ID supporting audio input (repeatable; must also be the default or an allow-model)", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("audio model ID is empty")
+		}
+		cfg.Media.AudioModels = append(cfg.Media.AudioModels, value)
 		return nil
 	})
 	budget := harness.DefaultBudgetLimits()
@@ -70,13 +78,23 @@ func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) {
 	flags.BoolVar(&cfg.MCP.AllowHTTP, "mcp-allow-http", false, "allow outgoing MCP streamable HTTP connections")
 	flags.BoolVar(&cfg.MCP.AllowSSE, "mcp-allow-sse", false, "allow outgoing MCP SSE connections")
 	flags.Func("acp-agents-config", "JSON allowlist for optional external ACP stdio agents", func(path string) error {
-		agents, err := LoadACPAgentsConfig(path)
+		entries, revision, err := ReadACPAgentEntries(path)
+		if err != nil {
+			return err
+		}
+		agents, err := ActiveACPAgents(entries)
 		if err != nil {
 			return err
 		}
 		cfg.ACPAgents = agents
+		if len(agents) != 0 {
+			agentRevision = revision
+		} else {
+			agentRevision = "disabled"
+		}
 		return nil
 	})
+	return &agentRevision
 }
 
 // ApplyLongTaskSafety runs after flags and configuration are resolved. A zero

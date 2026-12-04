@@ -329,6 +329,24 @@ time.friday: 金曜日
 time.saturday: 土曜日
 time.sunday: 日曜日
 
+acp.foreground_running: "フォアグラウンドで実行中"
+acp.waiting_permission: "承認待ち"
+acp.returned: "結果を受信"
+acp.reported_failure: "エージェントが失敗を報告"
+acp.failed: "呼び出し失敗"
+acp.unconfirmed: "結果未確認"
+acp.waited: "経過 %{duration}"
+acp.latest_activity: "最新のアクティビティ"
+acp.error_text: "元のエラー"
+acp.task: "タスク"
+acp.result: "結果"
+acp.output: "受信した出力"
+acp.waiting_update: "エージェントからの最初の更新を待っています。"
+acp.approval_note: "この呼び出しは承認を待っています。"
+acp.no_receipt: "この呼び出しの最終結果は確認できていません。"
+acp.empty_result: "エージェントがテキストの結果を返さずに終了しました。"
+acp.empty_error: "エラーテキストはありません。"
+
 activity.count: "%{activity} %{count} 件"
 activity.running: 実行中：%{activities}
 activity.detail: アクティビティの詳細
@@ -613,6 +631,8 @@ branches.checked_out_elsewhere: 別のワークツリーでチェックアウト
 
 workspace.work_in: 作業場所
 workspace.local: ローカル
+workspace.add_directory: 作業ディレクトリを追加…
+workspace.remove_directory: "%{path} を取り除く"
 workspace.new_worktree: 新しいワークツリー
 workspace.workspace: ワークスペース
 workspace.worktree: ワークツリー

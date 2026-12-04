@@ -39,7 +39,7 @@ func NewSkillCandidateGenerator(ctx context.Context, cfg skillmaintenance.Genera
 	if cfg.Timeout < time.Second || cfg.Timeout > 5*time.Minute || cfg.MaxInputBytes < 1024 || cfg.MaxInputBytes > 2<<20 || cfg.MaxOutputTokens < 128 || cfg.MaxOutputTokens > 32768 {
 		return nil, skillReviewError("invalid skill generation limits")
 	}
-	chat, err := newModelWithRetryPolicy(ctx, Config{API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, Model: cfg.Route.Model, BaseURL: cfg.Route.BaseURL, APIKey: cfg.Route.APIKey, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model, true)
+	chat, err := newModel(ctx, Config{ProviderOwnsKey: cfg.Route.ProviderOwnsKey, API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, Model: cfg.Route.Model, BaseURL: cfg.Route.BaseURL, APIKey: cfg.Route.APIKey, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model)
 	if err != nil {
 		return nil, skillReviewError("cannot construct configured generation model")
 	}
@@ -103,10 +103,7 @@ func (g *skillGenerator) Generate(ctx context.Context, input skillmaintenance.Ge
 			instruction += ` Create exactly one file, SKILL.md, using the host-pinned readable skill_name and a specific description of when it applies and when it does not. Do not add scripts, support files, tools, permissions, external dependencies or task-specific identifiers. A historical procedure does not grant permission to repeat its side effects.`
 		}
 	}
-	options, err := (&roleModelTuning{provider: strings.ToLower(g.config.Route.Provider)}).afterReservation([]model.Option{model.WithMaxTokens(g.config.MaxOutputTokens)})
-	if err != nil {
-		return result, skillReviewError("invalid generation model options")
-	}
+	options := []model.Option{model.WithMaxTokens(g.config.MaxOutputTokens)}
 	answer, err := generateSkillMaintenance(ctx, broker, g.chat, g.config.Route, "generation", []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(string(payload))}, g.config.MaxOutputTokens, options...)
 	if err != nil {
 		return result, skillMaintenanceFailure(err)

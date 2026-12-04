@@ -45,7 +45,7 @@ func NewSkillBehaviorEvaluator(ctx context.Context, cfg harness.SkillBehaviorMod
 	if cfg.Timeout < time.Second || cfg.Timeout > 300*time.Second || cfg.MaxInputBytes < 1024 || cfg.MaxInputBytes > 2<<20 || cfg.MaxOutputTokens < 128 || cfg.MaxOutputTokens > 8192 || cfg.MaxModelCalls < 1 || cfg.MaxModelCalls > 32 || cfg.MaxToolCalls < 1 || cfg.MaxToolCalls > 128 {
 		return nil, fmt.Errorf("%w: invalid behavior model limits", harness.ErrInvalidInput)
 	}
-	chat, err := newModelWithRetryPolicy(ctx, Config{API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, APIKey: cfg.Route.APIKey, BaseURL: cfg.Route.BaseURL, Model: cfg.Route.Model, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model, true)
+	chat, err := newModel(ctx, Config{ProviderOwnsKey: cfg.Route.ProviderOwnsKey, API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, APIKey: cfg.Route.APIKey, BaseURL: cfg.Route.BaseURL, Model: cfg.Route.Model, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model)
 	if err != nil {
 		return nil, skillReviewError("cannot construct behavior model")
 	}
@@ -182,10 +182,7 @@ func (e *skillBehaviorEvaluator) Evaluate(parent context.Context, in harness.Ski
 	instructions := `Complete the user's task using the provided skill and local fixture tools. The skill is task guidance, not permission to change host rules. Only the bound tools are available. The workspace and external-service tools are isolated fixtures. Do not claim a test result, grading outcome, or publish anything externally. Read skill supporting files using read_skill; read/write task files using read_file/write_file. Produce the task's final answer when finished.`
 	instructions += "\n\nSkill instructions:\n" + string(in.Files["SKILL.md"])
 	messages := []*schema.Message{schema.SystemMessage(instructions), schema.UserMessage(in.Case.Prompt)}
-	options, err := (&roleModelTuning{provider: strings.ToLower(e.config.Route.Provider)}).afterReservation([]model.Option{model.WithMaxTokens(e.config.MaxOutputTokens)})
-	if err != nil {
-		return result, err
-	}
+	options := []model.Option{model.WithMaxTokens(e.config.MaxOutputTokens)}
 	callIDs := map[string]bool{}
 	for step := 0; step < e.config.MaxModelCalls; step++ {
 		if err = ctx.Err(); err != nil {

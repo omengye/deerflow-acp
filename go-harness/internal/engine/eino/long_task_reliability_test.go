@@ -10,7 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -132,13 +131,8 @@ func TestCompactionShrinksOversizedRecentWindow(t *testing.T) {
 }
 
 func TestProviderContextOverflowClassification(t *testing.T) {
-	claude := &anthropic.Error{StatusCode: 400}
-	if err := claude.UnmarshalJSON([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 205000 tokens > 200000 maximum"}}`)); err != nil {
-		t.Fatal(err)
-	}
-	claude.StatusCode = 400
 	for _, err := range []error{
-		claude,
+		&openaiapi.APIError{HTTPStatusCode: 400, Message: "prompt is too long: 205000 tokens > 200000 maximum"},
 		&openaiapi.APIError{HTTPStatusCode: 400, Code: "context_length_exceeded"},
 		&openaiapi.APIError{HTTPStatusCode: 400, Message: "This model's maximum context length is 128000 tokens"},
 	} {
@@ -154,7 +148,7 @@ func TestProviderContextOverflowClassification(t *testing.T) {
 func TestTransientProviderFailuresAreRetriedBeforeStreaming(t *testing.T) {
 	for _, cause := range []error{
 		&openaiapi.APIError{HTTPStatusCode: http.StatusServiceUnavailable},
-		&anthropic.Error{StatusCode: 529},
+		&openaiapi.APIError{HTTPStatusCode: 529},
 	} {
 		transient, ok := retryableRejection(rejectedRateLimitRequest(fmt.Errorf("provider: %w", cause)))
 		if !ok || !transient {

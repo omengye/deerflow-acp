@@ -142,20 +142,18 @@ func TestAppliedSubagentSettingsIncludeToolPolicyRestriction(t *testing.T) {
 	}
 }
 
-func TestApplyConfigSubagentClaudeOptions(t *testing.T) {
-	path := writeRoleConfig(t, strings.Replace(roleModels, "provider: openai", "provider: claude", 1)+"subagents:\n  agents:\n    general-purpose:\n      model: main\n      thinking_enabled: true\n")
-	var cfg deerflow.Config
-	connections := 0
-	if _, err := ApplyConfig(path, &cfg, &connections, nil); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Provider != "claude" || cfg.Subagents.Agents["general-purpose"].ThinkingEnabled == nil || !*cfg.Subagents.Agents["general-purpose"].ThinkingEnabled {
-		t.Fatal("Claude role options were not loaded")
-	}
-	// Inherited roles can be selected under either model. Validate every route,
-	// so choosing the OpenAI session model cannot defer failure until execution.
-	path = writeRoleConfig(t, strings.Replace(roleModels, "provider: openai", "provider: claude", 1)+"subagents:\n  agents:\n    general-purpose:\n      thinking_enabled: true\n")
-	if _, err := ApplyConfig(path, &cfg, &connections, nil); err == nil || !strings.Contains(err.Error(), "thinking_enabled") {
-		t.Fatalf("inherited option validation: %v", err)
+func TestApplyConfigRejectsRemovedModelProvider(t *testing.T) {
+	valid := writeRoleConfig(t, roleModels)
+	for _, provider := range []string{"claude", "anthropic", "langchain_anthropic:ChatAnthropic"} {
+		path := writeRoleConfig(t, strings.Replace(roleModels, "provider: openai", "use: "+provider, 1))
+		var cfg deerflow.Config
+		connections := 0
+		if _, err := ApplyConfig(path, &cfg, &connections, nil); err == nil {
+			t.Fatalf("loaded %s", provider)
+		}
+		cfg = deerflow.Config{Provider: provider}
+		if _, err := ApplyConfig(valid, &cfg, &connections, map[string]bool{"provider": true}); err == nil {
+			t.Fatalf("accepted CLI provider %s", provider)
+		}
 	}
 }

@@ -68,6 +68,18 @@ func (s *Service) ImageInputEnabled() bool {
 	return false
 }
 
+func (s *Service) AudioInputEnabled() bool {
+	if s.Assets == nil {
+		return false
+	}
+	for _, model := range s.modelOptions() {
+		if s.Media.SupportsAudio(model.Value) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProjectContent hydrates one authorized event block only for transport. Stored
 // inputs/history and the engine's durable messages keep their AssetRef instead.
 func (s *Service) ProjectContent(ctx context.Context, sessionID string, c harness.Content) (harness.Content, error) {
@@ -78,8 +90,17 @@ func (s *Service) ProjectContent(ctx context.Context, sessionID string, c harnes
 		return harness.Content{}, fmt.Errorf("asset storage is not configured")
 	}
 	switch c.Type {
-	case "image":
-		if c.Asset.Kind != harness.AssetImage {
+	case "resource_blob":
+		if c.Asset.Kind != harness.AssetFile {
+			return harness.Content{}, harness.ErrInvalidInput
+		}
+		data, err := s.Assets.Resolve(ctx, sessionID, *c.Asset)
+		if err != nil {
+			return harness.Content{}, err
+		}
+		c.Data = base64.StdEncoding.EncodeToString(data)
+	case "image", "audio":
+		if c.Asset.Kind != c.Type {
 			return harness.Content{}, harness.ErrInvalidInput
 		}
 		data, err := s.Assets.Resolve(ctx, sessionID, *c.Asset)

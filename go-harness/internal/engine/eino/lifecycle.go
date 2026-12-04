@@ -202,9 +202,8 @@ func (m *trackedModel) Generate(ctx context.Context, input []*schema.Message, op
 }
 
 func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (result *schema.Message, resultErr error) {
-	input = m.budget.inputWithBudgetAdvice(ctx, input)
+	input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	opts = roleModelOptions(m.settings, opts)
-	opts = m.tuning.beforeReservation(opts)
 	ctx, finish, err := m.io.beginEffect(ctx)
 	if err != nil {
 		m.recordAdmissionFailure(err)
@@ -228,11 +227,7 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 	}
 	complete := false
 	defer func() { resultErr = errors.Join(resultErr, m.settle(ctx, reservation, complete && ctx.Err() == nil)) }()
-	opts, err = m.providerOptions(reservation, opts)
-	if err != nil {
-		complete = true // No provider I/O: settle the admission with zero tokens.
-		return nil, err
-	}
+	opts = m.providerOptions(opts)
 	endModel := beginRoleActivity(ctx, "model")
 	if err = m.applySteering(ctx, input); err != nil {
 		endModel()
@@ -277,9 +272,8 @@ func (m *trackedModel) Stream(ctx context.Context, input []*schema.Message, opts
 }
 
 func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	input = m.budget.inputWithBudgetAdvice(ctx, input)
+	input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	opts = roleModelOptions(m.settings, opts)
-	opts = m.tuning.beforeReservation(opts)
 	ctx, finish, err := m.io.beginEffect(ctx)
 	if err != nil {
 		m.recordAdmissionFailure(err)
@@ -303,12 +297,7 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 		finish()
 		return nil, err
 	}
-	opts, err = m.providerOptions(reservation, opts)
-	if err != nil {
-		m.settle(ctx, reservation, true)
-		finish()
-		return nil, err
-	}
+	opts = m.providerOptions(opts)
 	endModel := beginRoleActivity(ctx, "model")
 	if err = m.applySteering(ctx, input); err != nil {
 		endModel()
@@ -371,20 +360,16 @@ func (m *trackedModel) recordAdmissionFailure(err error) {
 	m.io.recordError(remaining)
 }
 
-func (m *trackedModel) providerOptions(reservation *modelReservation, opts []model.Option) ([]model.Option, error) {
-	result, err := m.tuning.afterReservation(opts)
+func (m *trackedModel) providerOptions(opts []model.Option) []model.Option {
+	result := m.tuning.options(opts)
 	// Only visible agent calls may create images. Summarization, memory and
 	// other private model calls must never inherit provider-side media tools.
-	result = append(result, withResponsesImageGeneration(m.nativeEndpoint && m.media.imageGenerationEnabled()))
-	if err != nil {
-		// Reservation succeeded but no provider call has begun. Keep the model
-		// admission count and release every held token, recording zero usage.
-		reservation.known = true
-		m.budget.mu.Lock()
-		m.budget.fail("tokens")
-		m.budget.mu.Unlock()
+	retry := model.GetImplSpecificOptions(&argumentRetryOptions{}, opts...)
+	result = append(result, withResponsesImageGeneration(m.nativeEndpoint && m.media.imageGenerationEnabled() && !retry.imageCompleted))
+	if m.nativeEndpoint {
+		result = append(result, model.WrapImplSpecificOptFn(func(o *responsesTuning) { o.validateAtDispatch = true }))
 	}
-	return result, err
+	return result
 }
 
 func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete bool) error {

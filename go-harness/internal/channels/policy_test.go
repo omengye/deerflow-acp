@@ -160,6 +160,110 @@ func TestChannelConfirmationScopeExpiryDigestAndSingleUse(t *testing.T) {
 	}
 }
 
+func TestApprovalShortcutBindsAtAdmissionToDeliveredReview(t *testing.T) {
+	for _, plugin := range []string{"wechat", "feishu"} {
+		t.Run(plugin, func(t *testing.T) {
+			ctx := t.Context()
+			m, i := fixture(t, nil)
+			i.manifest.ID = plugin
+			d := Dispatch{i.id, i.auth.Account, "alice", "alice", i.cfg.Workspace, "question", i.revision}
+			p := harness.ExecutionInteraction{ID: "intent", Version: 1, ArgumentsDigest: "digest", ConfigVersion: 1}
+			state := harness.ExecutionState{SessionID: "session", RunID: "run", Version: 1, WaitingInputs: []harness.ExecutionInteraction{p}}
+			code, err := m.Confirmation(ctx, d, state, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.run = func(_ context.Context, _, _, prompt, _ string, bind func(string) error) (automation.Outcome, error) {
+				if prompt != "review" {
+					t.Fatalf("unexpected prompt %q", prompt)
+				}
+				return automation.Outcome{Text: "/approve " + code, ConfirmationCode: code, Status: "completed"}, bind(state.SessionID)
+			}
+			accept := func(id, text, chat, quote string, created int64) {
+				t.Helper()
+				msg := message(id, "alice")
+				msg.Text, msg.Conversation, msg.QuotedText, msg.CreatedMS = text, chat, quote, created
+				if err := m.accept(ctx, i, i.auth, i.cfg, channelproto.Batch{Messages: []channelproto.Message{msg}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(id, want string) {
+				t.Helper()
+				var got string
+				if err := m.db.QueryRow(`SELECT text FROM harness_channel_messages WHERE id=?`, id).Scan(&got); err != nil || got != want {
+					t.Fatalf("inbox %s: got %q, want %q (%v)", id, got, want, err)
+				}
+			}
+			now := time.Now().UnixMilli()
+			accept("question", "review", "alice", "", now)
+			accept("early", "/approve", "alice", "", now)
+			transport := &fakeTransport{call: func(_ context.Context, _ string, _, out any) error {
+				return assign(out, map[string]bool{"sent": true})
+			}}
+			if handled, err := m.process(ctx, i, transport, i.auth, i.cfg); err != nil || !handled {
+				t.Fatal(handled, err)
+			}
+			var sent int64
+			if err := m.db.QueryRow(`SELECT confirmation_sent_ms FROM harness_channel_messages WHERE id='question' AND status='sent'`).Scan(&sent); err != nil || sent <= 0 {
+				t.Fatal(sent, err)
+			}
+			// A preemptive command stays unbound, including on provider redelivery.
+			accept("early", "/approve", "alice", "", sent+1)
+			check("early", "/approve")
+			accept("delayed", "/deny", "alice", "", sent-1)
+			check("delayed", "/deny")
+			accept("other-chat", "/approve", "another", "", sent+1)
+			check("other-chat", "/approve")
+			accept("quoted", "/deny", "alice", "an earlier approval notice", sent+1)
+			check("quoted", "/deny")
+			accept("yes", "/approve", "alice", "", sent+1)
+			accept("no", "  /deny  ", "alice", "", sent+1)
+			check("yes", "/approve "+code)
+			check("no", "/deny "+code)
+			if err := m.Decide(ctx, d, state, code, harness.RejectOnce); err != nil {
+				t.Fatal(err)
+			}
+			accept("after-decision", "/approve", "alice", "", sent+2)
+			check("after-decision", "/approve")
+			state.Version++
+			if err := m.Decide(ctx, d, state, code, harness.AllowOnce); err == nil {
+				t.Fatal("a queued approval affected the next checkpoint")
+			}
+		})
+	}
+}
+
+func TestApprovalShortcutMigratesExistingInbox(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	d := Dispatch{i.id, i.auth.Account, "alice", "alice", i.cfg.Workspace, "old", i.revision}
+	state := harness.ExecutionState{SessionID: "session", RunID: "run", Version: 1}
+	code, err := m.Confirmation(ctx, d, state, harness.ExecutionInteraction{ID: "intent", Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.db.Exec(`ALTER TABLE harness_channel_messages DROP COLUMN offered_confirmation;
+ALTER TABLE harness_channel_messages DROP COLUMN confirmation_sent_ms;
+INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,client_id,workspace,created_ms)
+VALUES(?,?,'old','alice','alice','reply','question','sent','key',?,1)`, d.Instance, d.Account, d.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := New(ctx, m.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var offered string
+	var sent int64
+	if err = m.db.QueryRow(`SELECT offered_confirmation,confirmation_sent_ms FROM harness_channel_messages WHERE id='old'`).Scan(&offered, &sent); err != nil || offered != "" || sent != 0 {
+		t.Fatal("old reply acquired a shortcut", offered, sent, err)
+	}
+	if err = upgraded.Decide(ctx, d, state, code, harness.AllowOnce); err != nil {
+		t.Fatal("upgrade invalidated the existing explicit code", err)
+	}
+}
+
 func TestChannelControlsDuringLongRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

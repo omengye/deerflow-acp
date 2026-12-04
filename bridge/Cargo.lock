@@ -552,6 +552,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
  "axum",
+ "blocking",
  "futures",
  "reqwest",
  "serde",

@@ -15,6 +15,7 @@ import (
 func TestSessionReasoningModelWire(t *testing.T) {
 	for _, provider := range []string{"openai", "openai-compatible"} {
 		t.Run(provider, func(t *testing.T) {
+			wantEfforts := []string{"high", "xhigh", "max", ""}
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				call := calls.Add(1)
@@ -22,33 +23,48 @@ func TestSessionReasoningModelWire(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
 				}
-				if call == 1 && body["reasoning_effort"] != "high" || call == 2 && body["reasoning_effort"] != nil {
-					t.Errorf("call %d effort=%v", call, body["reasoning_effort"])
+				if int(call) > len(wantEfforts) {
+					t.Error("unadvertised effort reached the provider")
+					w.WriteHeader(http.StatusBadRequest)
+					return
 				}
-				if call == 1 && (body["max_completion_tokens"] != float64(256) || body["max_tokens"] != nil) {
+				want := wantEfforts[call-1]
+				if (want == "" && body["reasoning_effort"] != nil) || (want != "" && body["reasoning_effort"] != want) {
+					t.Errorf("call %d effort=%v, want %q", call, body["reasoning_effort"], want)
+				}
+				if r.URL.Path != "/v1/chat/completions" || body["model"] != "remote-model" {
+					t.Errorf("unexpected model route: %s model=%v", r.URL.Path, body["model"])
+				}
+				if body["max_completion_tokens"] != float64(256) || body["max_tokens"] != nil {
 					t.Errorf("budget bypass: %v", body)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n")
 			}))
 			defer server.Close()
-			e := newTestEngine(t, Config{Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL, ModelReasoningEfforts: map[string][]string{"fixture": {"low", "high"}}, Budget: harness.BudgetLimits{MaxOutputTokens: 256}})
-			for i, effort := range []string{"high", "", "xhigh", "max"} {
+			e := newTestEngine(t, Config{
+				Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1",
+				ModelRoutes:           map[string]harness.ModelRoute{"configured": {Provider: provider, Model: "remote-model", BaseURL: server.URL + "/v1", APIKey: "fixture"}},
+				ModelReasoningEfforts: map[string][]string{"configured": {"high", "xhigh", "max"}, "fixture": {"low", "high"}},
+				Budget:                harness.BudgetLimits{MaxOutputTokens: 256},
+			})
+			for i, effort := range wantEfforts {
 				req := request(fmt.Sprintf("effort-%d", i))
 				req.Session.ID = fmt.Sprintf("session-%d", i)
-				req.Session.Model, req.Session.ReasoningEffort = "fixture", effort
+				req.Session.Model, req.Session.ReasoningEffort = "configured", effort
 				result, err := e.Run(context.Background(), req, nil, nil)
-				if i < 2 && (err != nil || result.StopReason != "end_turn") {
+				if err != nil || result.StopReason != "end_turn" {
 					t.Fatalf("result=%+v error=%v", result, err)
 				}
-				if i == 3 && err == nil {
-					t.Fatal("max effort should remain unavailable until the model capability list includes it")
-				}
-				if i == 2 && err == nil {
-					t.Fatal("unadvertised effort was accepted")
+			}
+			for _, effort := range []string{"xhigh", "max"} {
+				req := request("unsupported-" + effort)
+				req.Session.Model, req.Session.ReasoningEffort = "fixture", effort
+				if _, err := e.Run(context.Background(), req, nil, nil); err == nil {
+					t.Fatalf("unadvertised effort %q was accepted", effort)
 				}
 			}
-			if calls.Load() != 2 {
+			if int(calls.Load()) != len(wantEfforts) {
 				t.Fatalf("provider calls=%d", calls.Load())
 			}
 		})

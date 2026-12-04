@@ -18,11 +18,8 @@ func TestModelAPICompatibility(t *testing.T) {
 			t.Fatalf("Responses unavailable: provider=%q api=%q err=%v", provider, api, err)
 		}
 	}
-	for _, provider := range []string{"claude", "anthropic"} {
-		if api, err := ResolveModelAPI(provider, ""); err != nil || api != ModelAPIAuto {
-			t.Fatalf("Claude default changed: api=%q err=%v", api, err)
-		}
-		for _, configured := range []ModelAPI{ModelAPIResponses, ModelAPIChatCompletions} {
+	for _, provider := range []string{"claude", "anthropic", "langchain_anthropic:ChatAnthropic"} {
+		for _, configured := range []ModelAPI{"", ModelAPIAuto, ModelAPIResponses, ModelAPIChatCompletions} {
 			if _, err := ResolveModelAPI(provider, configured); err == nil {
 				t.Fatalf("accepted unsupported Claude protocol: %q", configured)
 			}

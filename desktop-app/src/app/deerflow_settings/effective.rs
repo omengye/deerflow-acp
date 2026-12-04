@@ -226,13 +226,11 @@ fn read_groups(rows: &mut Vec<Row>, value: &Value, roles: bool) {
     };
     let role_fields = [
         ("model", "模型"),
-        ("thinking_enabled", "思考"),
         ("reasoning_effort", "推理强度"),
         ("timeout_seconds", "超时（秒）"),
         ("max_turns", "轮次上限"),
         ("model_settings/temperature", "温度"),
         ("model_settings/max_tokens", "输出 Token 上限"),
-        ("model_settings/thinking_budget_tokens", "思考 Token 预算"),
         ("tools", "工具允许列表"),
         ("disallowed_tools", "工具拒绝列表"),
         ("skills", "技能列表"),

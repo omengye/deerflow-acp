@@ -12,6 +12,7 @@ var (
 	ErrExecutionWaitingInput           = errors.New("execution is waiting for input")
 	ErrExecutionCleanupPending         = errors.New("execution cleanup has not finished")
 	ErrExecutionUnresumable            = errors.New("execution checkpoint cannot be resumed safely")
+	ErrExecutionCheckpointMissing      = fmt.Errorf("%w: missing checkpoint manifest", ErrExecutionUnresumable)
 	ErrPinnedExecutionResourcesInvalid = fmt.Errorf("%w: pinned execution resources are invalid", ErrExecutionUnresumable)
 )
 

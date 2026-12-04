@@ -1115,7 +1115,12 @@ pub fn hydrate_session(
         )
         .map_err(to_io_error)?
     {
-        ResponsePayload::Session { session } => Ok(session),
+        ResponsePayload::Session { mut session } => {
+            if let Some(session) = &mut session {
+                session.restore_external_acp_activities();
+            }
+            Ok(session)
+        }
         _ => Err(io::Error::other(
             "Waku daemon returned an invalid session-hydration response",
         )),

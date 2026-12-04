@@ -194,7 +194,7 @@ func TestToolImageHTTPRoundTripKeepsDurableHistoryUnchanged(t *testing.T) {
 func TestToolImageProjectionLeavesOtherProvidersAndTextUntouched(t *testing.T) {
 	data := testImageBase64
 	image := &schema.Message{Role: schema.Tool, ToolCallID: "image", UserInputMultiContent: []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeImageURL, Image: &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &data, MIMEType: "image/png"}}}}}
-	for _, provider := range []string{"claude", "anthropic", "injected"} {
+	for _, provider := range []string{"custom", "injected"} {
 		t.Run(provider, func(t *testing.T) {
 			fake := &scriptedModel{stream: func(_ context.Context, _ int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if len(input) != 1 || input[0] != image {

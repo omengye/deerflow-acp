@@ -11,10 +11,22 @@ import (
 )
 
 func TestWeChatStopWhileCheckingDependency(t *testing.T) {
+	testStopWhileCheckingDependency(t, "wechat")
+}
+
+func TestFeishuStopWhileCheckingDependency(t *testing.T) {
+	testStopWhileCheckingDependency(t, "feishu")
+}
+
+func testStopWhileCheckingDependency(t *testing.T, platform string) {
 	ctx := context.Background()
 	m, i := receiptFixture(t, nil)
+	i.manifest.ID = platform
 	defer m.joinActive(i)
 	batch := channelproto.Batch{Messages: []channelproto.Message{message("original", "alice"), message("stop", "alice")}}
+	for index := range batch.Messages {
+		batch.Messages[index].CreatedMS = 10
+	}
 	batch.Messages[1].Text = "/stop"
 	if err := m.accept(ctx, i, i.auth, i.cfg, batch); err != nil {
 		t.Fatal(err)
@@ -74,6 +86,14 @@ INSERT INTO harness_channel_threads VALUES('test','bot','alice','alice',?,'s')`,
 }
 
 func TestWeChatWaitDeliveryAcrossRestart(t *testing.T) {
+	testWaitDeliveryAcrossRestart(t, "wechat")
+}
+
+func TestFeishuWaitDeliveryAcrossRestart(t *testing.T) {
+	testWaitDeliveryAcrossRestart(t, "feishu")
+}
+
+func testWaitDeliveryAcrossRestart(t *testing.T, platform string) {
 	for _, phase := range []string{"waiting_task", "running", "sending"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := context.Background()
@@ -96,6 +116,10 @@ func TestWeChatWaitDeliveryAcrossRestart(t *testing.T) {
 				}
 				return automation.Outcome{Status: "needs_attention", RunID: "original-run", WaitForTasks: true}, tx.Commit()
 			})
+			i.manifest.ID, i.manifest.Descriptor.ID = platform, platform
+			if err := m.persist(ctx, i); err != nil {
+				t.Fatal(err)
+			}
 			resumed := 0
 			m.Continue = func(_ context.Context, d Dispatch, w TaskWait) (*automation.Outcome, error) {
 				if w.SessionID != "session" || w.RunID != "original-run" || d.MessageID != "question" || d.Account != "bot" {
@@ -114,6 +138,7 @@ func TestWeChatWaitDeliveryAcrossRestart(t *testing.T) {
 			}}
 			i.proc = p
 			batch := channelproto.Batch{Messages: []channelproto.Message{message("question", "alice")}}
+			batch.Messages[0].CreatedMS = 10
 			if err := m.accept(ctx, i, i.auth, i.cfg, batch); err != nil {
 				t.Fatal(err)
 			}

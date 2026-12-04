@@ -18,7 +18,7 @@ func TestRoleDefaultsStaySparseAndNestedRulesReachNative(t *testing.T) {
 	if err := ValidateDraft("subagents", doc); err != nil {
 		t.Fatal(err)
 	}
-	role := map[string]any{"description": "审查", "system_prompt": "使用证据", "model": nil, "tools": []any{}, "skills": nil, "thinking_enabled": nil, "model_settings": map[string]any{"temperature": 0, "max_tokens": nil}, "timeout_seconds": .001}
+	role := map[string]any{"description": "审查", "system_prompt": "使用证据", "model": nil, "tools": []any{}, "skills": nil, "reasoning_effort": nil, "model_settings": map[string]any{"temperature": 0, "max_tokens": nil}, "timeout_seconds": .001}
 	doc["custom_agents"] = map[string]any{"reviewer": role}
 	if err := ValidateDraft("subagents", doc); err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
 const maxHistoryPageBytes = 2 << 20
@@ -16,6 +17,55 @@ type historyCursor struct {
 	Session string `json:"s"`
 	After   int64  `json:"a"`
 	Through int64  `json:"t"`
+}
+
+// SyncSession reads an already-attached session without taking its foreground
+// lease or replacing its tools. Replay is bounded by an immutable sequence
+// so a still-running model cannot extend the snapshot or duplicate new chunks.
+func (s *Service) SyncSession(ctx context.Context, owner, id, cwd string, replay bool, emit harness.EventHandler) (harness.Session, int64, error) {
+	if err := s.Coordinator.Authorize(id, owner); err != nil {
+		return harness.Session{}, 0, err
+	}
+	x, err := s.Store.Session(ctx, id)
+	if err != nil {
+		return x, 0, err
+	}
+	normalized, err := session.NormalizeWorkspace(cwd)
+	if err != nil {
+		return x, 0, err
+	}
+	if !session.SameWorkspace(x.CWD, normalized) {
+		return x, 0, fmt.Errorf("%w: session workspace cannot be changed", harness.ErrInvalidInput)
+	}
+	if !replay {
+		return x, 0, nil
+	}
+	position := historyCursor{Version: 1, Session: id}
+	if err = s.Store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, id).Scan(&position.Through); err != nil {
+		return x, 0, err
+	}
+	encoded, err := json.Marshal(position)
+	if err != nil {
+		return x, 0, err
+	}
+	for cursor := base64.RawURLEncoding.EncodeToString(encoded); cursor != ""; {
+		if err := s.Coordinator.Authorize(id, owner); err != nil {
+			return x, 0, err
+		}
+		page, err := s.Store.HistoryPage(ctx, id, cursor, 128)
+		if err != nil {
+			return x, 0, err
+		}
+		for _, event := range page.Events {
+			if emit != nil {
+				if err := emit(ctx, event); err != nil {
+					return x, 0, err
+				}
+			}
+		}
+		cursor = page.NextCursor
+	}
+	return x, position.Through, s.Coordinator.Authorize(id, owner)
 }
 
 // HistoryPage bounds row count and page memory; a single large immutable event

@@ -186,15 +186,16 @@ func (c *Client) loginAt(ctx context.Context, origin, code, verify string) (Logi
 }
 
 type Message struct {
-	ID       json.RawMessage `json:"message_id"`
-	MsgID    json.RawMessage `json:"msg_id"`
-	ClientID string          `json:"client_id"`
-	Type     int             `json:"message_type"`
-	From     string          `json:"from_user_id"`
-	UserID   string          `json:"ilink_user_id"`
-	Group    string          `json:"group_id"`
-	Context  string          `json:"context_token"`
-	Items    []MessageItem   `json:"item_list"`
+	ID        json.RawMessage `json:"message_id"`
+	MsgID     json.RawMessage `json:"msg_id"`
+	ClientID  string          `json:"client_id"`
+	CreatedMS int64           `json:"create_time_ms"`
+	Type      int             `json:"message_type"`
+	From      string          `json:"from_user_id"`
+	UserID    string          `json:"ilink_user_id"`
+	Group     string          `json:"group_id"`
+	Context   string          `json:"context_token"`
+	Items     []MessageItem   `json:"item_list"`
 }
 
 type MessageItem struct {

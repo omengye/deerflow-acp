@@ -30,6 +30,7 @@ import (
 // Config is internal to the Eino adapter. Business and transport packages use
 // harness.Engine, so alpha API changes stay at this boundary.
 type Config struct {
+	ProviderOwnsKey                               bool
 	API                                           harness.ModelAPI
 	Network                                       harness.NetworkConfig
 	Provider, APIKey, BaseURL, Model, Instruction string
@@ -167,6 +168,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 		config.ToolPolicy.Denylist = append([]string{}, config.ToolPolicy.Denylist...)
 	}
 	config.Handlers = append([]adk.ChatModelAgentMiddleware(nil), config.Handlers...)
+	config.Media.AudioModels = append([]string(nil), config.Media.AudioModels...)
 	config.Media.VisionModels = append([]string(nil), config.Media.VisionModels...)
 	config.Media.ImageGenerationModels = append([]string(nil), config.Media.ImageGenerationModels...)
 	config.ContextWindows = maps.Clone(config.ContextWindows)
@@ -185,6 +187,15 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 		config.ModelRoutes[name] = route
 		if _, err := harness.ResolveOutputTokenParameter(route.Provider, route.BaseURL, route.OutputTokenParameter); err != nil {
 			return nil, err
+		}
+	}
+	for _, name := range config.Media.AudioModels {
+		provider, api := config.Provider, config.API
+		if route, ok := config.ModelRoutes[name]; ok {
+			provider, api = route.Provider, route.API
+		}
+		if err := harness.ValidateAudioInput(provider, api, true); err != nil {
+			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 	}
 	for _, name := range config.Media.ImageGenerationModels {
@@ -208,7 +219,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 		if route, ok := config.ModelRoutes[name]; ok {
 			provider = route.Provider
 		}
-		if err := thinking.Validate(provider, config.ModelReasoningEfforts[name], config.ModelOutputLimits[name].Effective(config.Budget.MaxOutputTokens)); err != nil {
+		if err := thinking.Validate(provider, config.ModelReasoningEfforts[name]); err != nil {
 			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 		if thinking.Parameter == "" {
@@ -282,7 +293,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 		for name, route := range config.ModelRoutes {
 			providers[name] = route.Provider
 		}
-		if err = pinned.ValidateModelOptions(providers, config.Budget.MaxOutputTokens); err != nil {
+		if err = pinned.ValidateModelOptions(providers); err != nil {
 			return nil, err
 		}
 		if pinned.Enabled != nil && !*pinned.Enabled {

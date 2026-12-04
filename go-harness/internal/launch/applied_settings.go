@@ -174,9 +174,6 @@ func appliedRoleOverrides(config *harness.SubagentsConfig) []AppliedSettingsGrou
 			if role.ReasoningEffort != "" {
 				put("reasoning_effort", role.ReasoningEffort)
 			}
-			if role.ThinkingEnabled != nil {
-				put("thinking_enabled", *role.ThinkingEnabled)
-			}
 			if role.TimeoutSeconds != nil {
 				put("timeout_seconds", *role.TimeoutSeconds)
 			}
@@ -188,9 +185,6 @@ func appliedRoleOverrides(config *harness.SubagentsConfig) []AppliedSettingsGrou
 			}
 			if role.ModelSettings.MaxTokens != nil {
 				put("model_settings/max_tokens", *role.ModelSettings.MaxTokens)
-			}
-			if role.ModelSettings.ThinkingBudgetTokens != nil {
-				put("model_settings/thinking_budget_tokens", *role.ModelSettings.ThinkingBudgetTokens)
 			}
 			for _, list := range []struct {
 				key    string

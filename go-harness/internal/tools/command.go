@@ -90,6 +90,7 @@ func CommandTool(backend harness.CommandBackend, provider harness.SandboxProvide
 	if powerShell {
 		desc = "Execute a foreground PowerShell script in this session's workspace. Supply a nonempty script using PowerShell syntax, for example & 'curl.exe' '-s' 'https://example.com'. Executable/args requests are not supported by this provider. Return bounded stdout/stderr, state and exit code. This tool cannot start persistent background jobs."
 	}
+	desc += " Keep any description in the conversation outside the execute arguments. Set timeout_seconds for an optional timeout."
 	var info *schema.ToolInfo
 	var err error
 	switch {

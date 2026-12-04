@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/opencli"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
@@ -400,4 +401,118 @@ func TestInstalledOpenCLIThroughGoOwnedBackend(t *testing.T) {
 		t.Fatal("installed OpenCLI did not return JSON")
 	}
 	t.Logf("installed OpenCLI local list succeeded: %d output bytes, no browser command", len(result.Stdout.Text))
+}
+
+func TestAdditionalWorkspaceRootsProtectPrimaryAndReturnReadablePaths(t *testing.T) {
+	base := testutil.CanonicalTempDir(t)
+	repo := filepath.Join(base, "repo")
+	cwd := filepath.Join(repo, "app")
+	extra := filepath.Join(base, "extra")
+	for _, dir := range []string{cwd, filepath.Join(extra, "sub")} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "a.txt"), []byte("primary-a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extra, "sub", "note.txt"), []byte("extra-needle"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dirs, err := session.AdditionalDirectories(cwd, []string{repo, extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roots session.WorkspaceRoots
+	roots.Replace("sess-1", dirs)
+	ctx := roots.Context(context.Background())
+
+	configs := []harness.BuiltinToolConfig{{Name: "ls"}, {Name: "read_file"}, {Name: "glob"}, {Name: "grep"}, {Name: "move_path"}, {Name: "delete_path"}}
+	items, closeTools, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{ID: "sess-1", CWD: cwd}}, configs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTools()
+	named := map[string]tool.InvokableTool{}
+	for _, item := range items {
+		info, _ := item.Info(ctx)
+		named[info.Name] = item.(tool.InvokableTool)
+	}
+	run := func(name string, args any) (string, error) {
+		raw, _ := json.Marshal(args)
+		return named[name].InvokableRun(ctx, string(raw))
+	}
+
+	// Overlapping ancestor additional root must not bypass delete_path root protection.
+	for _, target := range []string{cwd, repo} {
+		_, err := run("delete_path", map[string]any{"path": target, "recursive": true})
+		var rejected *harness.ToolNotExecutedError
+		if !errors.As(err, &rejected) {
+			t.Fatalf("delete_path(%q) should be rejected before execution: %v", target, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(cwd, "a.txt")); statErr != nil {
+			t.Fatalf("primary workspace was damaged: %v", statErr)
+		}
+	}
+
+	// move_path within primary root must not split across overlapping additional root.
+	if out, err := run("move_path", map[string]any{"source": "a.txt", "destination": filepath.Join(cwd, "b.txt")}); err != nil || out != "OK" {
+		t.Fatalf("move_path inside primary failed: %q %v", out, err)
+	}
+
+	// ls, glob, grep on additional root must return paths directly readable by read_file.
+	lsRaw, err := run("ls", map[string]any{"path": extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lsOut struct {
+		Entries []string `json:"entries"`
+	}
+	if json.Unmarshal([]byte(lsRaw), &lsOut) != nil || len(lsOut.Entries) == 0 || !strings.HasPrefix(lsOut.Entries[0], extra) {
+		t.Fatalf("ls did not return additional-root qualified paths: %s", lsRaw)
+	}
+	globRaw, err := run("glob", map[string]any{"path": extra, "pattern": "**/*.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var globOut struct {
+		Matches []string `json:"matches"`
+	}
+	if json.Unmarshal([]byte(globRaw), &globOut) != nil || len(globOut.Matches) != 1 {
+		t.Fatalf("glob matches: %s", globRaw)
+	}
+	readOut, err := run("read_file", map[string]any{"path": globOut.Matches[0]})
+	if err != nil || !strings.Contains(readOut, "extra-needle") {
+		t.Fatalf("read_file could not open glob match %q: %q %v", globOut.Matches[0], readOut, err)
+	}
+	grepRaw, err := run("grep", map[string]any{"path": extra, "pattern": "extra-needle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grepOut struct {
+		Matches []struct {
+			Path string `json:"path"`
+		} `json:"matches"`
+	}
+	if json.Unmarshal([]byte(grepRaw), &grepOut) != nil || len(grepOut.Matches) != 1 || grepOut.Matches[0].Path != globOut.Matches[0] {
+		t.Fatalf("grep did not return qualified path: %s", grepRaw)
+	}
+
+	// Standard WorkspaceFactory search_files on additional root also returns readable path.
+	stdItems, stdClose, err := WorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{ID: "sess-1", CWD: cwd}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdClose()
+	for _, item := range stdItems {
+		info, _ := item.Info(ctx)
+		if info.Name == "search_files" {
+			raw, _ := json.Marshal(map[string]any{"path": extra, "text": "extra-needle"})
+			out, err := item.(tool.InvokableTool).InvokableRun(ctx, string(raw))
+			var matches []string
+			if err != nil || json.Unmarshal([]byte(out), &matches) != nil || len(matches) != 1 || !strings.HasPrefix(matches[0], globOut.Matches[0]+":") {
+				t.Fatalf("search_files did not return qualified path: %q %v", out, err)
+			}
+		}
+	}
 }

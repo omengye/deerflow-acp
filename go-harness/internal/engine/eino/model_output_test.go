@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
@@ -217,5 +218,36 @@ func TestReasoningOnlyWireStopsAtFixedAllowance(t *testing.T) {
 	}
 	if !strings.Contains(notice, "4096 tokens (4096 reasoning tokens)") {
 		t.Fatalf("usage tail lost: %s", notice)
+	}
+}
+
+// A Chat Completions provider can report a full output allowance in the usage
+// tail and still label an unfinished function argument string as "tool_calls".
+func TestChatCompletionsRepairsToolArgumentsAtOutputCap(t *testing.T) {
+	target := &recordingTool{}
+	var requests atomic.Int32
+	server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
+		var response string
+		switch requests.Add(1) {
+		case 1:
+			response = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"bad","type":"function","function":{"name":"read_workspace","arguments":"{\"value\":\"unfinished\""}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":16384,"total_tokens":16484,"completion_tokens_details":{"reasoning_tokens":4724}}}`
+		case 2:
+			if target.calls.Load() != 0 {
+				t.Error("malformed call was dispatched before correction")
+			}
+			response = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"fixed","type":"function","function":{"name":"read_workspace","arguments":"{\"value\":\"fixed\"}"}}]},"finish_reason":"tool_calls"}]}`
+		default:
+			response = `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`
+		}
+		if err := modelstreamtest.WriteJSON(w, response); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	engine := newTestEngine(t, Config{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture",
+		Budget: harness.BudgetLimits{MaxOutputTokens: 16384}, Tools: []tool.BaseTool{target}})
+	result, err := engine.Run(t.Context(), request("bad-arguments-wire"), nil, allowTool)
+	if err != nil || result.StopReason != "end_turn" || requests.Load() != 3 || target.calls.Load() != 1 {
+		t.Fatalf("result=%+v err=%v model requests=%d tool executions=%d", result, err, requests.Load(), target.calls.Load())
 	}
 }

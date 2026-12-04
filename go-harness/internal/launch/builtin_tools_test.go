@@ -17,7 +17,8 @@ func TestNativeToolConfigurationWithoutPythonUses(t *testing.T) {
     provider: openai
     model: fixture-id
   - name: alternate
-    provider: claude
+    provider: openai
+    base_url: https://alternate.invalid/v1
     model: fixture-other
 default_model: primary
 sandbox:
@@ -50,7 +51,7 @@ tools:
 	if _, err := ApplyConfig(path, &cfg, &connections, nil); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Provider != "openai" || cfg.ModelRoutes["deerflow-config:alternate"].Provider != "claude" || !cfg.HostToolsAllowed || len(cfg.BuiltinTools) != 8 {
+	if cfg.Provider != "openai" || cfg.ModelRoutes["deerflow-config:alternate"].Provider != "openai" || !cfg.HostToolsAllowed || len(cfg.BuiltinTools) != 8 {
 		t.Fatal("native settings not consumed")
 	}
 	if cfg.BuiltinTools[0].APIKey != "fixture-secret" || cfg.BuiltinTools[0].MaxResults != 5 || cfg.BuiltinTools[1].Timeout != 10 || cfg.BuiltinTools[3].Executable != filepath.Join(filepath.Dir(path), "opencli.exe") {

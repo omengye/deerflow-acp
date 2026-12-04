@@ -19,6 +19,49 @@ func (s *Store) purgeSession(ctx context.Context, id string, automatic bool) (bo
 	return s.purgeSessionWithHistory(ctx, id, automatic, nil)
 }
 
+func (s *Store) checkSessionDeletion(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tables, err := sessionTables(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, _, err = sessionDeletionTargetsTx(ctx, tx, id, tables, false)
+	return err
+}
+
+func sessionDeletionTargetsTx(ctx context.Context, tx *sql.Tx, id string, tables map[string]bool, automatic bool) ([]string, []string, error) {
+	children, tasks, err := prepareBackgroundGraphTx(ctx, tx, id, tables, automatic)
+	if err != nil {
+		return nil, nil, err
+	}
+	var unresolved bool
+	if err = tx.QueryRowContext(ctx, sessionCleanupReceiptBlockerSQL, id).Scan(&unresolved); err != nil {
+		return nil, nil, err
+	}
+	if unresolved {
+		return nil, nil, harness.ErrReceiptConflict
+	}
+	targets := append(children, id)
+	for _, target := range targets {
+		if automatic {
+			err = checkArchiveExecutionTx(ctx, tx, target, tables)
+		} else {
+			if err = checkDeletingMemoryJobTx(ctx, tx, target, tables); err != nil {
+				return nil, nil, err
+			}
+			err = checkDeleteExecutionTx(ctx, tx, target, tables)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return targets, tasks, nil
+}
+
 func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automatic bool, history *channelSessionHistory) (bool, []string, error) {
 	if id == "" {
 		return false, nil, harness.ErrInvalidInput
@@ -52,32 +95,11 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 	if err != nil {
 		return false, nil, err
 	}
-	children, tasks, err := prepareBackgroundGraphTx(ctx, tx, id, tables, automatic)
+	targets, tasks, err := sessionDeletionTargetsTx(ctx, tx, id, tables, automatic)
 	if err != nil {
 		return false, nil, err
 	}
-	var unresolved bool
-	if err = tx.QueryRowContext(ctx, sessionCleanupReceiptBlockerSQL, id).Scan(&unresolved); err != nil {
-		return false, nil, err
-	}
-	if unresolved {
-		return false, nil, harness.ErrReceiptConflict
-	}
 	var paths []string
-	targets := append(children, id)
-	// A disconnected process can leave durable attempts or budget holds even
-	// when the coordinator is idle. Explicit deletion also checks whether a
-	// saved wait or legacy fault can be discarded.
-	for _, target := range targets {
-		if automatic {
-			err = checkArchiveExecutionTx(ctx, tx, target, tables)
-		} else {
-			err = checkDeleteExecutionTx(ctx, tx, target, tables)
-		}
-		if err != nil {
-			return false, nil, err
-		}
-	}
 	for _, target := range targets {
 		if err = learning.ForgetSessionTx(ctx, tx, target); err != nil {
 			return false, nil, err
@@ -167,6 +189,7 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 		{"eino_session_events", `DELETE FROM eino_session_events WHERE session_id=?`},
 		{"harness_events", `DELETE FROM harness_events WHERE session_id=?`},
 		{"harness_inputs", `DELETE FROM harness_inputs WHERE run_id IN (SELECT id FROM harness_runs WHERE session_id=?)`},
+		{"harness_prompt_submissions", `DELETE FROM harness_prompt_submissions WHERE session_id=?`},
 		{"harness_runs", `DELETE FROM harness_runs WHERE session_id=?`},
 		{"harness_session_configs", `DELETE FROM harness_session_configs WHERE session_id=?`},
 		{"harness_sessions", `DELETE FROM harness_sessions WHERE id=?`},
@@ -268,7 +291,16 @@ func (s *Service) DeleteAttachedSession(ctx context.Context, owner, id string) (
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	finish, err := s.Coordinator.ReserveOwnerCleanup(ctx, id, owner)
+	// A post-turn model request has a 60s deadline and a final settlement.
+	memoryDeadline := time.Now().Add(70 * time.Second)
+	const cleanupTimeout = 30 * time.Second
+	finish, err := s.Coordinator.ReserveOwnerCleanup(ctx, id, owner, func(check context.Context, id string) error {
+		check, cancel := context.WithDeadlineCause(check, memoryDeadline, harness.ErrBusy)
+		defer cancel()
+		return s.Store.afterMemoryExtraction(check, func() error {
+			return s.Store.checkSessionDeletion(check, id)
+		})
+	})
 	if errors.Is(err, harness.ErrNotAttached) {
 		return s.DeleteSession(ctx, id)
 	}
@@ -277,7 +309,7 @@ func (s *Service) DeleteAttachedSession(ctx context.Context, owner, id string) (
 	}
 	restore := true
 	defer func() { finish(restore) }()
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if err = joinSessionUpdates(cleanup, s.stopSessionUpdates(owner, id)); err != nil {
 		return false, err
@@ -296,15 +328,24 @@ func (s *Service) DeleteAttachedSession(ctx context.Context, owner, id string) (
 	// leave the durable session detached so a fresh load must rebind resources.
 	restore = false
 	s.clearDecisions(owner, id)
-	alreadyDeleted, paths, err := s.Store.purgeSession(cleanup, id, false)
+	// The worker may have claimed a queued job after preflight. Recheck under
+	// the writer transaction, still fenced against another foreground owner.
+	purge, stop := context.WithDeadlineCause(context.WithoutCancel(ctx), memoryDeadline.Add(cleanupTimeout), harness.ErrBusy)
+	defer stop()
+	var alreadyDeleted bool
+	var paths []string
+	err = s.Store.afterMemoryExtraction(purge, func() (err error) {
+		alreadyDeleted, paths, err = s.Store.purgeSession(purge, id, false)
+		return err
+	})
 	if err != nil {
 		return false, err
 	}
 	if s.Assets != nil {
 		if alreadyDeleted {
-			err = s.Assets.CleanupOrphans(cleanup)
+			err = s.Assets.CleanupOrphans(purge)
 		} else {
-			err = s.Assets.RemoveOrphans(cleanup, paths)
+			err = s.Assets.RemoveOrphans(purge, paths)
 		}
 		if err != nil {
 			return alreadyDeleted, postDeletionError(err)

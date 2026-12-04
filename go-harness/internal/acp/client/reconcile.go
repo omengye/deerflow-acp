@@ -1,13 +1,13 @@
 package client
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -27,10 +27,23 @@ func PendingPrompt(root, parentSessionID, agent string) (harness.ExternalPromptS
 	if err != nil {
 		return harness.ExternalPromptState{}, err
 	}
-	lockAny, _ := invocationLocks.LoadOrStore(path, &sync.Mutex{})
-	lock := lockAny.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
+	release, _ := lockInvocation(context.Background(), path)
+	defer release()
+	return pendingAt(path, agent)
+}
+
+// PendingTaskPrompt is scoped by the verified root session and logical task.
+func PendingTaskPrompt(root string, binding TaskBinding, agent string) (harness.ExternalPromptState, error) {
+	path, err := binding.statePath(root, "", agent)
+	if err != nil {
+		return harness.ExternalPromptState{}, err
+	}
+	return pendingAt(path, agent)
+}
+
+func pendingAt(path, agent string) (harness.ExternalPromptState, error) {
+	// Writes replace the state file atomically. Status for a prior physical
+	// task must stay available while a follow-up owns its shared binding.
 	raw, err := readSessionState(path)
 	if err != nil {
 		return harness.ExternalPromptState{}, err
@@ -55,10 +68,22 @@ func AcknowledgePrompt(root, parentSessionID, agent string, expected harness.Ext
 	if err != nil {
 		return err
 	}
-	lockAny, _ := invocationLocks.LoadOrStore(path, &sync.Mutex{})
-	lock := lockAny.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
+	return acknowledgeAt(path, agent, expected)
+}
+
+// AcknowledgeTaskPrompt has the same exact-receipt precondition as
+// AcknowledgePrompt; the controller must validate the review and task owner.
+func AcknowledgeTaskPrompt(root string, binding TaskBinding, agent string, expected harness.ExternalPromptState) error {
+	path, err := binding.statePath(root, "", agent)
+	if err != nil {
+		return err
+	}
+	return acknowledgeAt(path, agent, expected)
+}
+
+func acknowledgeAt(path, agent string, expected harness.ExternalPromptState) error {
+	release, _ := lockInvocation(context.Background(), path)
+	defer release()
 	raw, err := readSessionState(path)
 	if err != nil {
 		return err

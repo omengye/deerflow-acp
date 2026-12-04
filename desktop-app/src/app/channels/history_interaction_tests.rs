@@ -3,6 +3,29 @@ use super::conversation_list::can_open_channel_task;
 use gpui::TestAppContext;
 use serde_json::json;
 
+#[gpui::test]
+fn review_confirms_only_the_selected_pending_message_including_sessionless_rows(
+    cx: &mut TestAppContext,
+) {
+    cx.add_empty_window().update(|window, cx| {
+        let mut state = ChannelSettings::new(window, cx);
+        state.selected = "feishu".into();
+        state.history = vec![
+            json!({"account":"first", "session_id":"", "delivery_status":"rate_limited", "review_message_id":"old"}),
+            json!({"account":"other", "session_id":"task", "review_message_id":"old"}),
+        ];
+        assert!(state.review_request().is_none());
+        state.confirm_review = Some(("first".into(), "old".into()));
+        assert_eq!(state.review_request(), Some(json!({
+            "operation":"channel.review", "id":"feishu", "account":"first", "message_id":"old"
+        })));
+        state.history[0]["review_message_id"] = json!("new");
+        assert!(state.review_request().is_none());
+        state.clear_history();
+        assert!(state.confirm_review.is_none());
+    });
+}
+
 #[test]
 fn channel_tasks_open_for_existing_provider_sessions_and_retained_local_history() {
     for status in ["completed", "running", "waiting_approval", "idle"] {

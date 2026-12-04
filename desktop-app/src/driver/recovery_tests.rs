@@ -83,7 +83,10 @@ fn local_attach_timeout_retries_same_socket_without_replaying_user_controls() {
         assert!(
             matches!(next_request(&mut replacement).command, Command::Prompt { prompt, .. } if prompt == "after recovery")
         );
-        assert!(matches!(replacement.read().unwrap(), Message::Close(_)));
+        let read = next_request(&mut replacement);
+        assert!(matches!(read.command, Command::DeerFlowTasks { .. }));
+        assert!(!read.request_id.is_nil());
+        // Drop the socket before the daemon acknowledges this status read.
     });
 
     let old = waku_client::DaemonClient::connect(&address, "fixture".into()).unwrap();
@@ -137,6 +140,17 @@ fn local_attach_timeout_retries_same_socket_without_replaying_user_controls() {
     assert_eq!(driver.local_connection_generation(), 1);
     assert!(driver.local_reconnecting_since().is_none());
     assert!(driver.try_prompt_with_attachments("after recovery".into(), None, None, vec![]));
+    driver.deerflow_tasks(waku_protocol::deerflow_tasks::Command {
+        request_id: "status-read".into(),
+        connection_id: "connection".into(),
+        session_id: "session".into(),
+        action: waku_protocol::deerflow_tasks::Action::BudgetGet,
+    });
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        DriverEvent::DeerFlowTasks(waku_protocol::deerflow_tasks::Event::Failed { command, .. })
+            if command.request_id == "status-read"
+    ));
     new.disconnect();
     server.join().unwrap();
 }

@@ -13,7 +13,7 @@ func ValidateReasoningEfforts(provider string, efforts []string) error {
 		if seen[effort] || effort == "" {
 			return fmt.Errorf("reasoning_efforts contains an empty or duplicate value")
 		}
-		if err := (AgentConfig{ReasoningEffort: effort}).ValidateModelOptions(provider, 0); err != nil {
+		if err := (AgentConfig{ReasoningEffort: effort}).ValidateModelOptions(provider); err != nil {
 			return err
 		}
 		seen[effort] = true
@@ -44,6 +44,7 @@ type ConfigValue struct {
 // ModelRoute is host-only configuration for an allowed session model choice.
 // APIKey must never be included in ACP config options or persisted sessions.
 type ModelRoute struct {
+	ProviderOwnsKey      bool          `json:",omitempty"`
 	Network              NetworkConfig `json:"-"`
 	Provider             string
 	API                  ModelAPI `json:",omitempty"`

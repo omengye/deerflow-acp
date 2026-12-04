@@ -625,6 +625,7 @@ impl HistoryContext {
         driver::start_local(
             ProviderKind::DeerFlow,
             DriverStartOptions {
+                additional_directories: source.additional_directories.clone(),
                 binary: binary.to_owned(),
                 cwd: cwd.to_owned(),
                 mode: source.runtime_mode,

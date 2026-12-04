@@ -1,6 +1,12 @@
 package harness
 
-import "context"
+import (
+	"context"
+	"errors"
+	"slices"
+)
+
+var ErrModelAudioUnavailable = errors.New("selected model does not support audio input")
 
 const (
 	DefaultMaxArtifactSizeMiB int64 = 500
@@ -11,6 +17,10 @@ const (
 	MaxTextAttachmentBytes          = 1024 * 1024
 	MaxTextAttachments              = 8
 	MaxTextAttachmentTotal          = 4 * 1024 * 1024
+	MaxInputAudioBytes        int64 = 20 << 20
+	MaxInputAudioTotalBytes   int64 = 40 << 20
+	MaxInputAudioClips              = 8
+	AssetAudio                      = "audio"
 	AssetImage                      = "image"
 	AssetFile                       = "file"
 	AssetArtifact                   = "artifact"
@@ -76,6 +86,7 @@ type ModelImageImporter interface {
 // MediaConfig is host policy. Vision support is an explicit per-model allowlist
 // and remains disabled when empty; provider names do not imply capabilities.
 type MediaConfig struct {
+	AudioModels  []string `json:"audioModels,omitempty"`
 	VisionModels []string `json:"visionModels,omitempty"`
 	// ImageGenerationModels enables the Responses image_generation tool for
 	// these session model choices. It does not imply arbitrary image input.
@@ -89,6 +100,10 @@ func (c MediaConfig) SupportsImageGeneration(model string) bool {
 		}
 	}
 	return false
+}
+
+func (c MediaConfig) SupportsAudio(model string) bool {
+	return model != "" && slices.Contains(c.AudioModels, model)
 }
 
 func (c MediaConfig) SupportsVision(model string) bool {

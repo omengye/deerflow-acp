@@ -70,6 +70,23 @@ pub struct DriverHandle {
     inner: Arc<dyn DriverControl>,
 }
 
+#[derive(Debug)]
+pub enum SessionDeleteError {
+    Disconnected,
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for SessionDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disconnected => f.write_str("会话连接已断开"),
+            Self::Rejected(message) => f.write_str(message),
+            Self::Unconfirmed(message) => write!(f, "删除结果尚未确认，请重试删除：{message}"),
+        }
+    }
+}
+
 impl DriverHandle {
     pub fn from_control(control: Arc<dyn DriverControl>) -> Self {
         Self { inner: control }
@@ -112,7 +129,7 @@ impl DriverHandle {
     pub fn delete_session(
         &self,
         expected_native_session_id: String,
-    ) -> Receiver<Result<(), String>> {
+    ) -> Receiver<Result<(), SessionDeleteError>> {
         self.inner.delete_session(expected_native_session_id)
     }
 
@@ -202,11 +219,14 @@ pub trait DriverControl: Send + Sync {
     }
     fn steer_run(&self, _prompt: String, _run_id: String) {}
     fn cancel(&self);
-    fn delete_session(&self, _expected_native_session_id: String) -> Receiver<Result<(), String>> {
+    fn delete_session(
+        &self,
+        _expected_native_session_id: String,
+    ) -> Receiver<Result<(), SessionDeleteError>> {
         let (reply, result) = crossbeam_channel::bounded(1);
-        let _ = reply.send(Err(
-            "Session deletion is not supported by this transport".into()
-        ));
+        let _ = reply.send(Err(SessionDeleteError::Rejected(
+            "Session deletion is not supported by this transport".into(),
+        )));
         result
     }
     fn cancel_computer_use(&self) {}
@@ -237,6 +257,7 @@ pub trait DriverControl: Send + Sync {
 }
 
 pub struct DriverStartOptions {
+    pub additional_directories: Vec<PathBuf>,
     pub binary: PathBuf,
     pub cwd: PathBuf,
     pub mode: RuntimeMode,
@@ -255,6 +276,7 @@ pub struct DriverStartOptions {
 /// the rest have to be restarted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionOptions {
+    pub additional_directories: Option<Vec<PathBuf>>,
     pub mode: RuntimeMode,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,

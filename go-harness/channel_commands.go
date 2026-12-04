@@ -18,12 +18,13 @@ import (
 
 func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace string, command []string, approval string) (out automation.Outcome, err error) {
 	out = automation.Outcome{SessionID: id, Status: "completed"}
+	deciding := command[0] == "/approve" || command[0] == "/deny"
 	if id == "" {
 		out.Text = "尚未创建会话，请发送问题或 /new。"
 		return out, nil
 	}
-	if (command[0] == "/approve" || command[0] == "/deny") && len(command) != 2 || (command[0] != "/approve" && command[0] != "/deny" && len(command) != 1) {
-		out.Text = "命令格式错误。使用 /status、/resume、/stop、/approve 确认码 或 /deny 确认码。"
+	if deciding && len(command) > 2 || !deciding && len(command) != 1 {
+		out.Text = "命令格式错误。使用 /status、/resume、/stop、/approve [确认码] 或 /deny [确认码]。"
 		return out, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
@@ -45,7 +46,7 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 	}
 	if command[0] == "/stop" {
 		if state.Status != harness.ExecutionWaitingInput {
-			out.Text = "当前没有此微信可停止的运行或待确认任务。"
+			out.Text = "当前会话没有可停止的运行或待确认任务。"
 			return out, nil
 		}
 		_, err = c.service.CancelExecution(ctx, owner, id, harness.CancelExecutionRequest{RunID: state.RunID, ExpectedVersion: state.Version})
@@ -54,12 +55,22 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 		}
 		return out, err
 	}
-	if command[0] == "/status" || state.Status != harness.ExecutionWaitingInput || !state.Resumable {
-		out.Text, err = c.channelWaitingNotice(ctx, owner, x, state, approval)
+	if deciding && (state.Status != harness.ExecutionWaitingInput || len(state.WaitingInputs) == 0) {
+		out.Text = "当前会话没有待审批的工具调用。"
+		return out, nil
+	}
+	// A bare command which reached the runner had no delivered, unambiguous
+	// confirmation at inbox admission. Show the current review for a fresh reply.
+	unboundDecision := deciding && len(command) == 1
+	if command[0] == "/status" || state.Status != harness.ExecutionWaitingInput || !state.Resumable || unboundDecision {
+		out.Text, out.ConfirmationCode, err = c.channelWaitingNotice(ctx, owner, x, state, approval)
+		if unboundDecision && err == nil {
+			out.Text = "这条命令未匹配到单项审批，请按下方提示处理。\n" + out.Text
+		}
 		return out, err
 	}
-	if approval == harness.ApprovalReadOnly || (x.ApprovalMode == harness.ApprovalAllowAlways && approval != harness.ApprovalAllowAlways) {
-		out.Text = "当前权限不允许恢复这个任务的原始授权。可用 /stop 取消后重新提问，或 /new 开始新会话。"
+	if !channelResumeAllowed(x, approval) {
+		out.Text = channelResumePermissionNotice
 		return out, nil
 	}
 	dispatch, ok := channels.DispatchFromContext(ctx)
@@ -70,14 +81,21 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 	if err != nil {
 		return out, err
 	}
-	if command[0] == "/approve" || command[0] == "/deny" {
+	var receipt string
+	if deciding {
 		decision := harness.AllowOnce
+		receipt = "已批准本次工具调用。\n"
 		if command[0] == "/deny" {
 			decision = harness.RejectOnce
+			receipt = "已拒绝本次工具调用。\n"
 		}
 		if err = c.channels.Decide(ctx, dispatch, state, command[1], decision); err != nil {
-			out.Text = "确认码无效、已使用或已过期；请发送 /status 获取当前确认。"
-			return out, nil
+			var public *channels.UserError
+			if errors.As(err, &public) {
+				out.Text = public.Message
+				return out, nil
+			}
+			return out, err
 		}
 	}
 	expected := map[string]harness.PermissionRequest{}
@@ -95,7 +113,8 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 		return out, err
 	}
 	if !ready {
-		out.Text, err = c.channelWaitingNotice(ctx, owner, x, state, approval)
+		out.Text, out.ConfirmationCode, err = c.channelWaitingNotice(ctx, owner, x, state, approval)
+		out.Text = receipt + out.Text
 		return out, err
 	}
 	approve := func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -139,13 +158,15 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 	if s := tools.finish(ctx, result.Execution); s != "" {
 		out.Text = s + "\n\n" + out.Text
 	}
+	out.Text = receipt + out.Text
 	if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted {
 		out.Status = "needs_attention"
 		out.Attention = channelAttention(id, result.Execution, err)
 		if result.Execution != nil && result.Execution.Status == harness.ExecutionWaitingInput {
-			notice, e := c.channelWaitingNotice(ctx, owner, x, *result.Execution, approval)
+			notice, code, e := c.channelWaitingNotice(ctx, owner, x, *result.Execution, approval)
 			if e == nil {
 				out.Attention = notice
+				out.ConfirmationCode = code
 			}
 		}
 	}
@@ -163,46 +184,58 @@ func channelPermissionName(mode string) string {
 	}
 }
 
-func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harness.Session, state harness.ExecutionState, approval string) (string, error) {
-	text := "当前权限：" + channelPermissionName(approval) + "\n会话：" + x.ID + "\n任务状态：" + string(state.Status)
+const channelResumePermissionNotice = "当前权限不允许恢复这个任务的原始授权。可用 /stop 取消后重新提问，或 /new 开始新会话。"
+
+func channelResumeAllowed(session harness.Session, approval string) bool {
+	return approval != harness.ApprovalReadOnly && (session.ApprovalMode != harness.ApprovalAllowAlways || approval == harness.ApprovalAllowAlways)
+}
+
+func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harness.Session, state harness.ExecutionState, approval string) (text, confirmationCode string, err error) {
+	text = "当前权限：" + channelPermissionName(approval) + "\n会话：" + x.ID + "\n任务状态：" + string(state.Status)
 	if state.Status != harness.ExecutionWaitingInput {
-		return text, nil
+		return text, "", nil
 	}
 	if state.BlockedReason != "" || state.Automatic != nil && state.Automatic.Status == "blocked" {
-		return text + "\n" + channelBlockedNotice(state), nil
+		return text + "\n" + channelBlockedNotice(state), "", nil
 	}
 	if state.Automatic != nil && state.Automatic.Status == "stopped" {
-		return text + "\n自动续跑已停止。请在桌面查看原任务。", nil
+		return text + "\n自动续跑已停止。请在桌面查看原任务。", "", nil
 	}
 	if channelTaskWait(&state) {
 		if d, ok := channels.DispatchFromContext(ctx); ok && c.channels.TracksTaskWaits(d.Instance) {
 			pending, err := c.channels.HasPendingRun(ctx, d, state.RunID)
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
 			if pending {
-				return text + "\n正在等待后台任务，完成后会继续。", nil
+				return text + "\n正在等待后台任务，完成后会继续。", "", nil
 			}
-			return text + "\n原任务正在等待后台结果。结果就绪后可发送 /resume 或在桌面恢复。", nil
+			return text + "\n原任务正在等待后台结果。结果就绪后可发送 /resume 或在桌面恢复。", "", nil
 		}
-		return text + "\n正在等待后台任务。", nil
+		return text + "\n正在等待后台任务。", "", nil
 	}
 	if len(state.WaitingInputs) > 0 {
 		text += "\n等待工具权限确认。"
 	}
 	if !state.Resumable {
 		if len(state.WaitingTasks) > 0 {
-			return text + "\n后台任务仍在运行，结果就绪后可发送 /status 查看待确认操作。", nil
+			return text + "\n后台任务仍在运行，结果就绪后可发送 /status 查看待确认操作。", "", nil
 		}
-		return text + "\n当前检查点无法安全恢复，请在桌面检查，或 /new 开始新会话。", nil
+		return text + "\n当前检查点无法安全恢复，请在桌面检查，或 /new 开始新会话。", "", nil
+	}
+	if !channelResumeAllowed(x, approval) {
+		return text + "\n" + channelResumePermissionNotice, "", nil
 	}
 	dispatch, ok := channels.DispatchFromContext(ctx)
 	if !ok {
-		return channelAttention(x.ID, &state, nil), nil
+		return channelAttention(x.ID, &state, nil), "", nil
 	}
 	requests, err := c.service.ExecutionPermissions(ctx, owner, x.ID, state)
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	if len(state.WaitingInputs) > 1 {
+		text += "\n有多项待审批，请使用对应的确认码逐项处理。"
 	}
 	for _, p := range state.WaitingInputs {
 		var request harness.PermissionRequest
@@ -218,20 +251,24 @@ func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harne
 		}
 		review, safe := channelConfirmationReview(request)
 		if !safe || len(text)+len(review) > 6500 {
-			text += "\n此调用的完整变更不适合微信展示，请在桌面检查；不会自动批准。"
+			text += "\n请在桌面检查并确认此调用的完整变更。"
 			continue
 		}
 		code, e := c.channels.Confirmation(ctx, dispatch, state, p)
 		if e != nil {
-			return "", e
+			return "", "", e
 		}
 		if code == "" {
 			text += "\n此调用已收到决定，等待其他确认或 /resume。"
 			continue
 		}
 		text += "\n\n" + review + "\n/approve " + code + "\n/deny " + code + "\n（10 分钟有效，仅确认这一次调用）"
+		if len(state.WaitingInputs) == 1 {
+			text += "\n也可直接发送 /approve 批准或 /deny 拒绝这一次调用。"
+			confirmationCode = code
+		}
 	}
-	return text + "\n\n/resume 接着原任务执行，不重跑原问题；/stop 取消；/new 新会话。", nil
+	return text + "\n\n/resume 接着原任务执行，不重跑原问题；/stop 取消；/new 新会话。", confirmationCode, nil
 }
 
 func channelAutoApproves(session harness.Session, approval string, request harness.PermissionRequest) bool {
@@ -247,7 +284,7 @@ func channelConfirmationReview(p harness.PermissionRequest) (string, bool) {
 		if (p.ToolName != "web_fetch" && p.ToolName != "web_search") || p.CredentialScope != nil || harness.ExplicitSecretApproval(p) {
 			return "", false
 		}
-		return "待确认：" + channelToolDescription(p.ToolName) + "\n参数不在微信展示；批准仅针对当前这一条已记录调用。", true
+		return "待确认：" + channelToolDescription(p.ToolName) + "\n请在桌面查看参数。批准仅针对当前这一条已记录调用。", true
 	}
 	var in preparedSkillEdit
 	if json.Unmarshal(p.Arguments, &in) != nil || in.Action != "apply" || in.Review == nil {

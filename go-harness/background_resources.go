@@ -376,16 +376,8 @@ func (h *backgroundHost) bindResourcesTx(ctx context.Context, tx *sql.Tx, b back
 
 // Query is descriptive. It never renews authority just because the client
 // successfully recreated an equivalent MCP transport.
-func (h *backgroundHost) taskResources(ctx context.Context, actor harness.TaskActor, id string) (*harness.BackgroundResources, error) {
-	b, err := h.service.BindingForTask(ctx, actor, id)
-	if err != nil {
-		return nil, err
-	}
-	_, spec, err := h.specs.Load(ctx, b)
-	if err != nil {
-		return nil, err
-	}
-	ref, err := resourceRef(spec.Extension)
+func (h *backgroundHost) taskResources(ctx context.Context, id string, extension json.RawMessage) (*harness.BackgroundResources, error) {
+	ref, err := resourceRef(extension)
 	if errors.Is(err, harness.ErrResourcesIncompatible) {
 		return &harness.BackgroundResources{Status: "unreconstructable", Reason: "This older checkpoint has no rebuildable MCP resource descriptor."}, nil
 	}

@@ -9,6 +9,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub session_budget: bool,
     pub tree: bool,
+    #[serde(default)]
+    pub status_updates: bool,
     pub cancel: bool,
     pub permission: bool,
     pub resume: bool,
@@ -152,6 +154,8 @@ pub struct Page {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalDelivery>,
     pub id: String,
     pub root_id: String,
     pub root_session_id: String,
@@ -159,6 +163,8 @@ pub struct Node {
     pub parent_id: String,
     #[serde(default)]
     pub invocation_id: String,
+    #[serde(default)]
+    pub origin_tool_call_id: String,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
@@ -280,6 +286,10 @@ pub struct BackgroundExecutionReference {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_pending: Option<PendingExternalPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalDelivery>,
     pub id: String,
     pub session_id: String,
     #[serde(default)]
@@ -290,6 +300,52 @@ pub struct BackgroundDetail {
     pub version: u64,
     pub interaction: Option<Interaction>,
     pub resources: Option<Resources>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingExternalPrompt {
+    pub agent: String,
+    pub session_id: String,
+    pub prompt_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalDelivery {
+    pub agent: String,
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_outcome: Option<String>,
+    #[serde(default)]
+    pub last_activity: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub changes: Vec<ExternalFileChange>,
+    #[serde(default)]
+    pub tests: Vec<ExternalTest>,
+    #[serde(default)]
+    pub finished: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ExternalFileChange {
+    pub path: String,
+    pub kind: String,
+    #[serde(default)]
+    pub diff: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTest {
+    pub command: String,
+    #[serde(default)]
+    pub status: String,
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -309,8 +365,9 @@ pub struct ResourceDescriptor {
     pub version: u64,
     pub config_digest: String,
     pub schema_digest: String,
-    pub servers: Vec<String>,
-    pub tools: Vec<String>,
+    // Go emits null slices in the zero descriptor of unreconstructable checkpoints.
+    pub servers: Option<Vec<String>>,
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -432,6 +489,14 @@ pub struct ToolReceipt {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StatusChange {
+    pub revision: u64,
+    pub tree: bool,
+    pub execution: bool,
+    pub budget: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -441,6 +506,9 @@ pub enum Event {
     Invalidated {
         connection_id: String,
         session_id: String,
+        // Older desktops understand the invalidation and ignore the extra scope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<StatusChange>,
     },
     Ready {
         connection_id: String,
@@ -461,6 +529,21 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scoped_status_uses_the_legacy_invalidation_wire_kind() {
+        let legacy = serde_json::json!({
+            "kind": "invalidated", "connectionId": "connection", "sessionId": "session"
+        });
+        let mut event: Event = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), legacy);
+        let Event::Invalidated { status, .. } = &mut event else { panic!() };
+        assert!(status.is_none());
+        *status = Some(StatusChange { revision: 2, tree: true, execution: false, budget: false });
+        let mut scoped = serde_json::to_value(event).unwrap();
+        assert_eq!(scoped.as_object_mut().unwrap().remove("status").unwrap()["revision"], 2);
+        assert_eq!(scoped, legacy);
+    }
+
     #[test]
     fn deerflow_task_wire_roundtrip_keeps_management_errors_separate_and_versions_exact() {
         let command = Command {

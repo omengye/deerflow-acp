@@ -185,11 +185,20 @@ func (s *Service) taskTreeResources(ctx context.Context, actor harness.TaskActor
 	if n.BackgroundExecution != nil {
 		taskID = n.BackgroundExecution.TaskID
 	}
-	task, err := s.Background.BackgroundTask(ctx, actor, taskID)
+	readTask := s.Background.BackgroundTask
+	if reader, ok := s.Background.(interface {
+		BackgroundTaskMetadata(context.Context, harness.TaskActor, string) (harness.BackgroundTask, error)
+	}); ok {
+		readTask = reader.BackgroundTaskMetadata
+	}
+	task, err := readTask(ctx, actor, taskID)
 	if err != nil {
 		return err
 	}
 	n.Resources = task.Resources
+	if n.Mode == "background" && task.External != nil {
+		n.External = &harness.ExternalDelivery{Agent: task.External.Agent, Workspace: task.External.Workspace}
+	}
 	if n.Resources != nil && n.Resources.Status != "ready" {
 		if n.Waiting != nil {
 			n.Waiting.Resumable = false
@@ -317,6 +326,9 @@ func (s *Store) taskTreeNodeTx(ctx context.Context, tx *sql.Tx, session, root, i
 			found = true
 			n.Mode = "background"
 			n.TaskID, n.ContinuationOf = binding.TaskID, binding.ContinuationOf
+			if binding.ParentSessionID == session {
+				n.OriginToolCallID = binding.OriginToolCallID
+			}
 			n.Status, n.Version, n.Attempt = string(task.Status), task.Version, task.Attempt
 			n.BlockedReason = blocked
 			n.Description = task.Spec.Description

@@ -63,6 +63,55 @@ func mediaInitialize(t *testing.T, c *client) bool {
 	return response.Caps.Prompt.Image
 }
 
+func TestPreviewResourceBlocksUseClientContent(t *testing.T) {
+	accepted := make(chan []harness.Content, 1)
+	f := newFixture(t, engineFunc(func(_ context.Context, req harness.RunRequest, _ harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		accepted <- req.Input
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	}))
+	enableMedia(t, f, "fake-model")
+	c := connect(t, f.service)
+	c.success(t, c.request(t, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "deerflow-acp-v2-backend", "version": "1"}}))
+	sid := c.newSession(t, f.cwd)
+	outside := filepath.Join(t.TempDir(), "private.txt")
+	if err := os.WriteFile(outside, []byte("contents from disk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	uri := mediaFileURI(outside)
+	id := c.request(t, "session/prompt", map[string]any{"sessionId": sid, "_meta": map[string]any{"deerflow": map[string]any{"v2Submission": map[string]string{"requestId": "resource-input"}}},
+		"prompt": []any{
+			map[string]any{"type": "resource_link", "name": "private.txt", "uri": uri},
+			map[string]any{"type": "resource", "resource": map[string]string{"uri": uri, "text": "supplied by client"}},
+			map[string]any{"type": "resource", "resource": map[string]string{"uri": "example:binary", "mimeType": "application/octet-stream", "blob": "Ymlu"}},
+		}})
+	if msg := c.read(t); msg.Method != "_deerflow/prompt_inserted" {
+		t.Fatalf("input not accepted: %+v", msg)
+	}
+	stopReason(t, c.success(t, id), "end_turn")
+	input := <-accepted
+	if len(input) != 3 || input[0].Type != "resource_reference" || input[0].Asset != nil || input[0].URI != uri ||
+		input[1].Type != "resource" || input[1].Text != "supplied by client" || input[2].Asset == nil || input[2].Data != "" {
+		t.Fatalf("incorrect normalized resource blocks: %+v", input)
+	}
+	id = c.request(t, "_deerflow/sync_session", map[string]any{"sessionId": sid, "cwd": f.cwd, "replay": true})
+	first := update(t, c.read(t), sid, "user_message_chunk")
+	var link harness.Content
+	if err := json.Unmarshal(first.Update.Content, &link); err != nil || link.Type != "resource_link" || link.URI != uri {
+		t.Fatalf("replayed link: %s", first.Update.Content)
+	}
+	for _, want := range []struct{ uri, key, body string }{{uri, "text", "supplied by client"}, {"example:binary", "blob", "Ymlu"}} {
+		chunk := update(t, c.read(t), sid, "user_message_chunk")
+		var block struct {
+			Type     string
+			Resource map[string]string
+		}
+		if err := json.Unmarshal(chunk.Update.Content, &block); err != nil || block.Type != "resource" || block.Resource["uri"] != want.uri || block.Resource[want.key] != want.body {
+			t.Fatalf("replayed resource: %s", chunk.Update.Content)
+		}
+	}
+	c.success(t, id)
+}
+
 func TestGeneratedImageEventCommitsAndReplaysAsACPImage(t *testing.T) {
 	var f *fixture
 	raw := mediaImage(64)
@@ -410,5 +459,67 @@ func TestACPArtifactAppearsOnceOnLiveAndLoadAndListRequiresOwner(t *testing.T) {
 	id = other.request(t, "_deerflow/artifacts/list", map[string]any{"sessionId": sid})
 	if msg := other.response(t, id); msg.Error == nil {
 		t.Fatal("foreign owner listed artifacts")
+	}
+}
+
+func TestPreviewResourceLinkFallbacksAndBounds(t *testing.T) {
+	accepted := make(chan []harness.Content, 1)
+	f := newFixture(t, engineFunc(func(_ context.Context, req harness.RunRequest, _ harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		accepted <- req.Input
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	}))
+	enableMedia(t, f, "fake-model")
+	c := connect(t, f.service)
+	c.success(t, c.request(t, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "deerflow-acp-v2-backend", "version": "1"}}))
+	sid := c.newSession(t, f.cwd)
+
+	// Workspace directory, .svg file, and external >25 MiB file:// link all remain reference-only.
+	subDir := filepath.Join(f.cwd, "src")
+	if err := os.Mkdir(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	svgFile := filepath.Join(f.cwd, "diagram.svg")
+	if err := os.WriteFile(svgFile, []byte("<svg></svg>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outsideLarge := filepath.Join(t.TempDir(), "archive.bin")
+
+	id := c.request(t, "session/prompt", map[string]any{
+		"sessionId": sid,
+		"_meta":     map[string]any{"deerflow": map[string]any{"v2Submission": map[string]string{"requestId": "ref-fallbacks"}}},
+		"prompt": []any{
+			map[string]any{"type": "resource_link", "name": "src", "title": "Source Dir", "uri": mediaFileURI(subDir)},
+			map[string]any{"type": "resource_link", "name": "diagram.svg", "uri": mediaFileURI(svgFile)},
+			map[string]any{"type": "resource_link", "name": "archive.bin", "uri": mediaFileURI(outsideLarge), "size": 30 << 20},
+			map[string]any{"type": "resource", "resource": map[string]string{"uri": "example://dir/" + strings.Repeat("a", 1200) + ".bin", "mimeType": "application/octet-stream", "blob": "Ymlu"}},
+		},
+	})
+	if msg := c.read(t); msg.Method != "_deerflow/prompt_inserted" {
+		t.Fatalf("input not accepted: %+v", msg)
+	}
+	stopReason(t, c.success(t, id), "end_turn")
+	input := <-accepted
+	if len(input) != 4 {
+		t.Fatalf("expected 4 items, got %+v", input)
+	}
+	for idx := range 3 {
+		if input[idx].Type != "resource_reference" || input[idx].Asset != nil {
+			t.Fatalf("item %d should stay reference-only: %+v", idx, input[idx])
+		}
+	}
+	if input[3].Asset == nil || len(input[3].Asset.Name) > 255 {
+		t.Fatalf("resource_blob asset name not bounded: %+v", input[3].Asset)
+	}
+
+	// Description > 2048 bytes is rejected before durable commit.
+	oversized := c.request(t, "session/prompt", map[string]any{
+		"sessionId": sid,
+		"_meta":     map[string]any{"deerflow": map[string]any{"v2Submission": map[string]string{"requestId": "too-long", "idempotencyKey": "k-too-long"}}},
+		"prompt": []any{
+			map[string]any{"type": "resource_link", "name": "doc", "uri": "https://example.invalid/doc", "description": strings.Repeat("x", 2049)},
+		},
+	})
+	if msg := c.response(t, oversized); msg.Error == nil {
+		t.Fatal("oversized description should fail before commit")
 	}
 }

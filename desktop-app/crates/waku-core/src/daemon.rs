@@ -727,6 +727,7 @@ impl Backend for WakuBackend {
                     );
                 }
                 let options = DriverStartOptions {
+                    additional_directories: options.additional_directories,
                     binary: options.binary,
                     cwd: options.cwd,
                     mode: decode_enum(&options.mode)?,
@@ -842,6 +843,12 @@ impl Backend for WakuBackend {
                                     remove_finished_runtime(&runtimes, session_id, runtime_id);
                                 }
                             }
+                            // The panel reads a fresh snapshot on attach. Replaying old
+                            // invalidations would grow the journal and repeat those reads.
+                            let status_notice = matches!(
+                                &event,
+                                DriverEvent::DeerFlowTasks(waku_protocol::deerflow_tasks::Event::Invalidated { status: Some(_), .. })
+                            );
                             let wire = event_to_wire(event).unwrap_or_else(|error| {
                                 WireDriverEvent::new(
                                     "error",
@@ -850,7 +857,12 @@ impl Backend for WakuBackend {
                                     )),
                                 )
                             });
-                            if events.send(wire).is_err() || exited {
+                            let sent = if status_notice {
+                                events.send_ephemeral(wire)
+                            } else {
+                                events.send(wire)
+                            };
+                            if sent.is_err() || exited {
                                 break;
                             }
                         }
@@ -1045,6 +1057,7 @@ fn merge_stale_session_metadata(existing: &mut AgentSession, incoming: AgentSess
         existing.title = incoming.title;
         existing.project_id = incoming.project_id;
         existing.workspace = incoming.workspace;
+        existing.additional_directories = incoming.additional_directories;
         existing.provider = incoming.provider;
         existing.model = incoming.model;
         existing.runtime_mode = incoming.runtime_mode;
@@ -1240,6 +1253,7 @@ fn handle_driver_command(
         Command::ApplyOptions { options } => {
             return Ok(ResponsePayload::OptionsApplied {
                 applied: driver.apply_options(SessionOptions {
+                    additional_directories: options.additional_directories,
                     mode: decode_enum(&options.mode)?,
                     model: options.model,
                     reasoning_effort: options.reasoning_effort,
@@ -1346,6 +1360,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::TurnStarted => ("turnStarted", Value::Null),
         DriverEvent::TurnParked => ("turnParked", Value::Null),
         DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
+        DriverEvent::AcpMessage(_) => return waku_protocol::event_to_wire(event),
         DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
         DriverEvent::Activity {
             id,
@@ -1368,6 +1383,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::DeerFlowTasks(event) => ("deerflowTasks", serde_json::to_value(event)?),
         DriverEvent::Permission {
             request_id,
+            external_acp_parent_id,
             title,
             detail,
             options,
@@ -1375,6 +1391,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             "permission",
             json!({
                 "requestId": request_id,
+                "externalAcpParentId": external_acp_parent_id,
                 "title": title,
                 "detail": detail,
                 "options": options,
@@ -1446,6 +1463,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
 }
 
 pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
+    if event.acp_message.is_some() { return waku_protocol::event_from_wire(event) }
     let payload = event.payload;
     Ok(match event.kind.as_str() {
         "connected" => DriverEvent::Connected {
@@ -1482,6 +1500,7 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             let permission: PermissionWire = serde_json::from_value(payload)?;
             DriverEvent::Permission {
                 request_id: permission.request_id,
+                external_acp_parent_id: permission.external_acp_parent_id,
                 title: permission.title,
                 detail: permission.detail,
                 options: permission.options,
@@ -1578,6 +1597,7 @@ struct ActivityWire {
 #[serde(rename_all = "camelCase")]
 struct PermissionWire {
     request_id: String,
+    external_acp_parent_id: Option<String>,
     title: String,
     detail: String,
     options: Vec<PermissionOption>,
@@ -1683,6 +1703,7 @@ mod tests {
             &Event::Invalidated {
                 connection_id: "connection".into(),
                 session_id: "native-session".into(),
+                status: None,
             },
         );
         assert_eq!(runtimes.lock().get(&session).unwrap().0, runtime);
@@ -1721,6 +1742,7 @@ mod tests {
             &Event::Invalidated {
                 connection_id: "stale".into(),
                 session_id: "native-session".into(),
+                status: None,
             },
         );
         remove_finished_runtime(&cached, session, stale);

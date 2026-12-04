@@ -98,10 +98,15 @@ func TestSealSecretArgumentsMovesValueOutOfArguments(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range []string{`{"name":"A","value":"one-value","Value":"two-value"}`, `{"name":"A","value":"cut-off`, `null`, `["value"]`, `"value"`, ``} {
+	for _, args := range []string{`{"name":"A","value":"one-value","Value":"two-value"}`, `null`, `["value"]`, `"value"`} {
 		sealed, err := sealSecretArguments(v, "call-1", args)
 		if err != nil || sealed != MalformedSecretArguments {
 			t.Fatalf("%q sealed to %q, %v", args, sealed, err)
+		}
+	}
+	for _, args := range []string{`{"name":"A","value":"cut-off`, ``} {
+		if sealed, err := sealSecretArguments(v, "call-1", args); err != nil || sealed != "" {
+			t.Fatal("invalid JSON must be redacted and remain invalid for group validation")
 		}
 	}
 	plain := `{"action":"delete", "name":"API_TOKEN"}`
@@ -470,6 +475,61 @@ func TestResponsesAPIExtraSealsSecretManageArgumentsAndRejectsUnknownKeys(t *tes
 	misplaced, err := sealSecretArguments(v, "call-r2", `{"action":"set","name":"API_KEY","token":"`+secretVal+`"}`)
 	if err != nil || misplaced != MalformedSecretArguments || strings.Contains(misplaced, secretVal) {
 		t.Fatalf("misplaced field not discarded: %s, %v", misplaced, err)
+	}
+}
+
+func TestInvalidSecretArgumentsWithholdGroupWithoutLeakingValue(t *testing.T) {
+	vault := engineTestVault(t)
+	store := einosession.NewInMemoryStore[*schema.Message](nil)
+	value := randomSecretValue(t, "invalid-call-", 12)
+	args := `{"action":"set","name":"API_KEY","value":"` + value + `"`
+	items, err := json.Marshal([]map[string]string{
+		{"type": "function_call", "name": SecretManageToolName, "call_id": "bad-secret", "arguments": args},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := &recordingTool{}
+	manage := &secretFixtureTool{name: SecretManageToolName, run: func(context.Context, string) (string, error) {
+		t.Error("dispatched a malformed secret call")
+		return "", nil
+	}}
+	fake := &scriptedModel{stream: func(_ context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+		if call == 0 {
+			index := 1
+			return schema.StreamReaderFromArray([]*schema.Message{{
+				Role: schema.Assistant, ResponseMeta: &schema.ResponseMeta{FinishReason: "tool_calls"},
+				ToolCalls: []schema.ToolCall{
+					workspaceCall("withheld", `{}`),
+					{Index: &index, ID: "bad-secret", Type: "function", Function: schema.FunctionCall{Name: SecretManageToolName, Arguments: args}},
+				},
+				Extra: map[string]any{responsesOutputKey: string(items)},
+			}}), nil
+		}
+		data, err := json.Marshal(input)
+		if err != nil || strings.Contains(string(data), value) {
+			t.Error("model input could not be verified as redacted")
+		}
+		return textStream("done"), nil
+	}}
+	engine := newTestEngine(t, Config{ChatModel: fake, Secrets: vault, SessionStore: store, Tools: []tool.BaseTool{manage, sibling}})
+	ctx := context.Background()
+	result, err := engine.Run(ctx, request("invalid-secret"), func(_ context.Context, event harness.RunEvent) error {
+		if event.ToolCallID != "" {
+			t.Errorf("rejected group emitted %s for %s", event.Kind, event.ToolCallID)
+		}
+		return nil
+	}, allowTool)
+	if err != nil || result.StopReason != "end_turn" || fake.calls != 2 || sibling.calls.Load() != 0 {
+		t.Fatalf("stop=%s error=%v model calls=%d sibling calls=%d", result.StopReason, err, fake.calls, sibling.calls.Load())
+	}
+	events, err := store.LoadEvents(ctx, "test-session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := json.Marshal(events.Events)
+	if err != nil || strings.Contains(string(history), value) {
+		t.Fatal("session history including Responses metadata could not be verified as redacted")
 	}
 }
 

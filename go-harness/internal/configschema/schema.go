@@ -84,6 +84,7 @@ func Describe() Schema {
 		{Path: "/memory/include_global", Type: "boolean", Default: true},
 	}
 	fields = append(fields, modelAgentFields()...)
+	fields = append(fields, modelProviderFields()...)
 	fields = append(fields, toolFields()...)
 	fields = append(fields, networkFields()...)
 	fields = append(fields, evolutionFields()...)
@@ -98,14 +99,14 @@ func Describe() Schema {
 		if f.Path == "/skills_enabled" {
 			f.ConfigPath = "skills.enabled"
 		}
-		if f.Path == "/network/proxy/clear_url" || f.Path == "/models/*/clear_api_key" || f.Path == "/config_migration_ack" || f.Path == "/skill_evolution_migration_ack" || f.Path == "/tools/*/clear_api_key" || f.Path == "/tools/*/clear_https_proxy" {
+		if f.Path == "/network/proxy/clear_url" || f.Path == "/models/*/clear_api_key" || f.Path == "/model_providers/*/clear_api_key" || f.Path == "/config_migration_ack" || f.Path == "/skill_evolution_migration_ack" || f.Path == "/tools/*/clear_api_key" || f.Path == "/tools/*/clear_https_proxy" {
 			f.ConfigPath = "" // Credential edit intent, not a native YAML key.
 		}
 		f.Apply = "restart"
 		f.Operations = []string{"validate", "save"}
 		f.Hash = digest(*f)
 	}
-	schema := Schema{Version: Version, Sections: []string{"runtime", "memory", "models", "subagents", "tools", "sandbox", "network", "skill_evolution", "skill_sources"}, Fields: fields}
+	schema := Schema{Version: Version, Sections: []string{"runtime", "memory", "models", "model_providers", "subagents", "tools", "sandbox", "network", "skill_evolution", "skill_sources"}, Fields: fields}
 	schema.HostSettings = []HostSetting{{ConfigPath: "mcp.host_recipes", Apply: "restart", Edit: "host_yaml", Description: "Explicit host-owned MCP recipes for exact workspaces; credentials are excluded from desktop and execution snapshots."}}
 	schema.HostSettings = append(schema.HostSettings, HostSetting{ConfigPath: "search", Apply: "live", Edit: "settings_tools_web_search", Description: "Configure Brave, DeepSeek and SearXNG in Settings > Tools > web_search. Search preferences and credentials are saved separately and apply to new executions without restarting; SearXNG requires a base URL, with an optional Key."})
 	schema.HostSettings = append(schema.HostSettings, HostSetting{ConfigPath: "memory.single_user", Apply: "restart", Edit: "host_yaml", Description: "One persistent personal profile, explicit memory tools and durable extraction."}, HostSetting{ConfigPath: "memory.embedding_url", Apply: "restart", Edit: "host_yaml", Description: "Private embedding service URL; never exposed to model tools."}, HostSetting{ConfigPath: "memory.embedding_model", Apply: "restart", Edit: "host_yaml", Description: "Pinned embedding model identity. Indexes can be rebuilt from current facts."})
@@ -237,7 +238,8 @@ func ValidateNative(document map[string]any) error {
 	if err := validateNativeSkillSources(document); err != nil {
 		return err
 	}
-	for _, field := range Describe().Fields {
+	fields := Describe().Fields
+	for _, field := range fields {
 		if field.ConfigPath == "" || isEvolutionField(field) || field.Path == "/skill_sources" || strings.HasPrefix(field.Path, "/skill_sources/") {
 			continue
 		}
@@ -255,13 +257,21 @@ func ValidateNative(document map[string]any) error {
 			return fmt.Errorf("%s: %w", field.ConfigPath, err)
 		}
 	}
+	providers, err := IndexModelProviders(document["model_providers"])
+	if err != nil {
+		return err
+	}
 	if models, ok := document["models"].([]any); ok {
 		for index, item := range models {
 			model, ok := item.(map[string]any)
 			if !ok {
 				return fmt.Errorf("models.%d: must be an object", index)
 			}
-			for _, field := range Describe().Fields {
+			model, err = providers.Effective(model)
+			if err != nil {
+				return err
+			}
+			for _, field := range fields {
 				key, applies := strings.CutPrefix(field.Path, "/models/*/")
 				if !applies || key == "clear_api_key" {
 					continue
@@ -422,7 +432,18 @@ func validate(field Field, value any) error {
 		if !ok || len(items) > field.MaxItems {
 			return fail(fmt.Sprintf("must be an array of at most %d sources", field.MaxItems))
 		}
-	case "model_catalog", "tool_catalog":
+	case "string_map":
+		m, ok := value.(map[string]any)
+		if !ok || len(m) > 64 {
+			return fail("must contain at most 64 field sources")
+		}
+		for key, source := range m {
+			s, ok := source.(string)
+			if !ok || key == "" || len(key) > 128 || len(s) > 1024 || strings.ContainsAny(key+s, "\r\n\x00") {
+				return fail("invalid field source")
+			}
+		}
+	case "model_catalog", "provider_catalog", "tool_catalog":
 		if _, ok := value.([]any); !ok {
 			return fail("must be a model array")
 		}

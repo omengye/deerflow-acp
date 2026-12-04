@@ -64,7 +64,7 @@ USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.a
 	}
 	// Keep message IDs and final delivery outcomes for transport deduplication
 	// and schedule receipts. Erase the conversation data itself.
-	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',context='',client_id='',conversation='',sender='',workspace='',created_ms=0
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',offered_confirmation='',confirmation_sent_ms=0,context='',client_id='',conversation='',sender='',workspace='',created_ms=0
 WHERE instance=? AND account=? AND session_id=?`, scope...); err != nil {
 		return err
 	}

@@ -12,6 +12,7 @@ mod diagnostics;
 mod discovery;
 mod effective;
 mod evolution;
+mod external_agents;
 mod feedback;
 mod generation;
 mod global_memory;
@@ -26,7 +27,9 @@ mod missing;
 mod model_metadata;
 mod model_metadata_logic;
 mod models_dev;
+mod provider_metadata;
 mod network;
+mod provider_editor;
 pub(super) mod presentation;
 mod publication_state;
 mod readiness;
@@ -43,6 +46,25 @@ use skills::SkillBrowser;
 
 const SINGLE_FIELDS: usize = 40;
 const FIELD_COUNT: usize = 56;
+
+/// One worker per desktop process, independent of the settings window's lifetime.
+pub(crate) fn start_model_catalog_maintenance(daemon: waku_client::DaemonSupervisor, cx: &App) {
+    let executor = cx.background_executor().clone();
+    cx.background_executor()
+        .spawn(async move {
+            loop {
+                let delay = models_dev::next_refresh_after();
+                if delay.is_zero() {
+                    let _ = models_dev::refresh(false, &daemon);
+                } else {
+                    // Recheck the wall clock after sleep or a system time change.
+                    // A fresh cache only needs an in-memory timestamp check.
+                    executor.timer(delay.min(Duration::from_secs(5 * 60))).await;
+                }
+            }
+        })
+        .detach();
+}
 
 // Local transcript IDs cannot identify native Go tasks. Only the provider
 // cursor establishes the session used for reports and learning controls.
@@ -220,7 +242,9 @@ pub(super) struct DeerFlowSettings {
     pub(super) feedback_input: Entity<TextInput>,
     pub(super) missing_input: Entity<TextInput>,
     pub(super) model_metadata_search: Entity<TextInput>,
+    pub(super) provider_model_filter: Entity<TextInput>,
     model_metadata: model_metadata::MetadataState,
+    providers: provider_editor::Editor,
     skills_session_id: Option<String>,
     skills_local_session_id: Option<Uuid>,
     skills_session_title: String,
@@ -237,6 +261,7 @@ pub(super) struct DeerFlowSettings {
     show_more: bool,
     readiness: Option<Value>,
     selected_mcp: usize,
+    selected_external_agent: usize,
     selected_mcp_pair: usize,
     fields: Vec<Field>,
     input_text: Vec<String>,
@@ -322,7 +347,9 @@ impl DeerFlowSettings {
             feedback_input,
             missing_input,
             model_metadata_search,
+            provider_model_filter: cx.new(|cx| TextInput::new(window, cx).placeholder("搜索模型 ID 或显示名称")),
             model_metadata: model_metadata::MetadataState::default(),
+            providers: provider_editor::Editor::new(window, cx),
             skills_session_id: None,
             skills_local_session_id: None,
             skills_session_title: String::new(),
@@ -339,6 +366,7 @@ impl DeerFlowSettings {
             show_more: false,
             readiness: None,
             selected_mcp: 0,
+            selected_external_agent: 0,
             selected_mcp_pair: 0,
             fields: Vec::new(),
             input_text: vec![String::new(); FIELD_COUNT],
@@ -432,6 +460,12 @@ impl DeerFlowSettings {
     }
 
     fn observe_saved_revision(&mut self) {
+        if self.status["running"] == true
+            && let Some(wanted) = self.draft.as_ref().and_then(|doc| doc["external_agents_effective_revision"].as_str())
+            && wanted != self.status["acp_agents_revision"].as_str().unwrap_or("disabled")
+        {
+            self.needs_apply = true;
+        }
         if let (Some(saved), Some(running)) = (
             self.draft
                 .as_ref()
@@ -1084,6 +1118,7 @@ impl Waku {
                             };
                             if this.deerflow_settings.edit_generation == edits {
                                 this.deerflow_settings.model_metadata.reset_draft();
+                                this.deerflow_settings.providers.reset_draft();
                                 this.deerflow_settings.saved_draft = Some(document.clone());
                                 this.deerflow_settings.invalid_text.clear();
                                 this.deerflow_settings.draft = Some(document);
@@ -1137,6 +1172,18 @@ impl Waku {
                             this.deerflow_settings.notice = Some("本地检查完成；网络和实际模型能力未验证。".into());
                         }
                         "validate" => this.deerflow_settings.notice = Some("配置校验通过。".into()),
+                        "test-acp-agent" => {
+                            this.deerflow_settings.notice = Some(format!("ACP 握手成功 · {} {} · ACP v{} · {}",
+                                data["agentInfo"]["name"].as_str().unwrap_or("Agent"),
+                                data["agentInfo"]["version"].as_str().unwrap_or(""),
+                                data["protocolVersion"],
+                                if data["agentCapabilities"]["loadSession"] == true { "支持续接会话" } else { "仅支持单轮" }));
+                        }
+                        "list-provider-models" => {
+                            if this.deerflow_settings.edit_generation == edits {
+                                this.deerflow_receive_provider_models(&management_request["provider"], data, cx);
+                            }
+                        }
                         "test-network" => {
                             if this.deerflow_settings.edit_generation == edits {
                                 this.deerflow_settings.network_probe = Some(network::probe_notice(&data));
@@ -1268,10 +1315,13 @@ impl Waku {
                         }
                         if ready && (applied || this.deerflow_settings.refresh_after_start) {
                             this.deerflow_settings.needs_apply = false;
+                            this.deerflow_settings.observe_saved_revision();
                             this.deerflow_settings.error = None;
                             this.deerflow_settings.refresh_after_start = false;
                             this.deerflow_settings.notice = Some(
-                                if applied {
+                                if this.deerflow_settings.needs_apply {
+                                    "服务已连接，运行配置与已保存版本不一致，请重试应用。"
+                                } else if applied {
                                     "配置已保存并应用。模型列表已请求刷新。"
                                 } else if this.deerflow_settings.status["warmup"] == "warming" {
                                     "ACP 已连接，正在预热 Agent。"
@@ -1424,7 +1474,9 @@ impl Waku {
                     self.deerflow_settings.errors.insert(field.path, error);
                 }
             }
-            self.deerflow_schedule_model_metadata(cx);
+            if self.deerflow_settings.providers.selected.is_none() {
+                self.deerflow_schedule_model_metadata(cx);
+            }
             cx.notify();
             return;
         }
@@ -1443,7 +1495,7 @@ impl Waku {
                     if field.path == "/network/proxy/url" && !text.trim().is_empty() {
                         set_value(document, "/network/proxy/clear_url", json!(false));
                     }
-                    if field.path.starts_with("/models/")
+                    if (field.path.starts_with("/models/") || field.path.starts_with("/model_providers/"))
                         && field.path.ends_with("/api_key")
                         && !text.trim().is_empty()
                     {
@@ -1462,6 +1514,8 @@ impl Waku {
                         self.deerflow_settings
                             .errors
                             .insert(field.path.clone(), error);
+                    } else {
+                        provider_editor::field_changed(document, &field.path);
                     }
                 }
             }
@@ -1474,7 +1528,16 @@ impl Waku {
                     .insert(field.path.clone(), error);
             }
         }
-        if field.path.starts_with("/models/") {
+        if field.path.starts_with("/model_providers/") {
+            self.deerflow_settings.providers.refresh_view();
+            self.deerflow_settings.providers.field_edited(&field.path);
+            if field.path.ends_with("/catalog") { self.schedule_provider_catalog(cx); }
+        } else if field.path.ends_with("/catalog_model") || field.path.ends_with("/catalog_provider") {
+            self.deerflow_settings.providers.refresh_view();
+            self.schedule_provider_catalog(cx);
+        } else if field.path.ends_with("/display_name") && self.deerflow_settings.providers.selected.is_some() {
+            self.deerflow_settings.providers.refresh_view();
+        } else if field.path.starts_with("/models/") && self.deerflow_settings.providers.selected.is_none() {
             self.deerflow_schedule_model_metadata(cx);
         }
         cx.notify();
@@ -1496,6 +1559,10 @@ impl Waku {
                 cx.notify();
                 return;
             }
+            provider_editor::field_changed(document, path);
+        }
+        if path.starts_with("/model_providers/") {
+            self.deerflow_settings.providers.field_edited(path);
         }
         self.deerflow_settings.dirty = true;
         self.deerflow_settings.edit_generation += 1;
@@ -1504,7 +1571,7 @@ impl Waku {
         if self.deerflow_settings.section == Section::Common {
             self.deerflow_rebind(cx);
         }
-        if path.starts_with("/models/") {
+        if path.starts_with("/models/") && self.deerflow_settings.providers.selected.is_none() {
             self.deerflow_schedule_model_metadata(cx);
         }
         cx.notify();
@@ -1527,6 +1594,10 @@ impl Waku {
                 .as_array()
                 .map_or(0, |a| a.len().saturating_sub(1)),
         );
+        if state.section == Section::Models {
+            state.providers.refresh_view();
+            state.providers.align_selection(doc, &mut state.selected_model);
+        }
         state.selected_mcp = state.selected_mcp.min(
             doc["client_mcp_servers"]
                 .as_array()
@@ -1537,6 +1608,9 @@ impl Waku {
             server[mcp_editor::pair_key(server)]
                 .as_array()
                 .map_or(0, |items| items.len().saturating_sub(1)),
+        );
+        state.selected_external_agent = state.selected_external_agent.min(
+            doc["external_agents"].as_array().map_or(0, |rows| rows.len().saturating_sub(1)),
         );
         let mut fields = fields_for(state);
         let (mut single, mut multi) = (0, SINGLE_FIELDS);
@@ -1575,7 +1649,7 @@ impl Waku {
             state.input_text[slot] = text.clone();
             state.inputs[slot].update(cx, |input, cx| {
                 input.set_masked(
-                    field.path.ends_with("/api_key")
+                    (field.path.ends_with("/api_key") && !(field.path.starts_with("/model_providers/") && state.providers.show_key))
                         || field.path.starts_with("/client_mcp_servers/")
                             && field.path.ends_with("/value"),
                     cx,
@@ -1627,6 +1701,12 @@ impl Waku {
     }
 
     fn deerflow_save_or_validate(&mut self, operation: &str, cx: &mut Context<Self>) {
+        self.finish_provider_catalog_edits(cx);
+        if self.deerflow_settings.providers.wait_to_save(operation, self.deerflow_settings.edit_generation) {
+            self.deerflow_settings.notice = Some("正在完成模型目录匹配，随后将提交当前草稿。".into());
+            cx.notify();
+            return;
+        }
         if operation != "validate"
             && self
                 .deerflow_settings
@@ -1711,7 +1791,7 @@ impl Waku {
         {
             number += 1;
         }
-        items.push(json!({"original_name":"", "name":format!("model-{number}"), "display_name":"", "description":"", "provider":"openai", "api":"auto", "model":"", "base_url":"", "api_key":"", "api_key_configured":false, "api_key_literal":false, "clear_api_key":false, "supports_vision":false, "supports_image_generation":false, "context_window":0, "max_output_tokens":0, "max_supported_output_tokens":0, "output_token_parameter":"auto"}));
+        items.push(provider_editor::new_model(format!("model-{number}")));
         self.deerflow_settings.selected_model = items.len() - 1;
         self.deerflow_settings.model_metadata.added(items.len() - 1);
         self.deerflow_settings.dirty = true;
@@ -1749,7 +1829,11 @@ impl Waku {
 }
 
 fn fields_for(state: &DeerFlowSettings) -> Vec<Field> {
-    fields_for_section(state, state.section)
+    let mut fields = fields_for_section(state, state.section);
+    if state.section == Section::Models {
+        state.providers.prepare_fields(state, &mut fields);
+    }
+    fields
 }
 
 fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> {
@@ -1788,12 +1872,12 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                 format!("{root}/provider"),
                 "模型提供商",
                 "使用已接入的 Go 模型适配器",
-                Kind::Choice(&[("openai", "OpenAI 兼容"), ("claude", "Claude")]),
+                Kind::Choice(&[("openai", "OpenAI 兼容")]),
             );
             add(
                 format!("{root}/api"),
                 "接口协议",
-                "自动：OpenAI 使用 Chat Completions，Claude 使用原生接口。需要推理与工具调用的 OpenAI 模型可选择 Responses。",
+                "自动使用 Chat Completions；支持 Responses 的服务也可显式选择该接口。",
                 Kind::Choice(&[
                     ("auto", "自动（沿用提供商默认）"),
                     ("chat_completions", "Chat Completions"),
@@ -1804,6 +1888,12 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                 format!("{root}/supports_vision"),
                 "支持图片输入",
                 "请按服务商实际能力设置",
+                Kind::Bool,
+            );
+            add(
+                format!("{root}/supports_audio"),
+                "支持音频输入",
+                "通过兼容 OpenAI Chat Completions 的音频模型发送 WAV 或 MP3",
                 Kind::Bool,
             );
             add(
@@ -1833,7 +1923,7 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
             add(
                 format!("{root}/reasoning_efforts"),
                 "支持的推理强度",
-                "配置会话选择器的可选档位，每行一个，如 low、medium、high；仅填写模型实际支持的值，不填 on/off。留空不显示强度选择器。本应用尚未接入 Claude 的 output_config.effort，并非 Claude 官方不支持。",
+                "每行填写一个该模型支持的档位，可用值为 low、medium、high、xhigh、max。保存并应用后可在会话中选择。留空隐藏选择器。此设置适用于 OpenAI 兼容接口。",
                 Kind::Names,
             );
             add(
@@ -1846,14 +1936,7 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                     ("enable_thinking", "enable_thinking 布尔值"),
                     ("thinking_type", "thinking.type enabled / disabled"),
                     ("reasoning_effort", "reasoning_effort 档位 / none"),
-                    ("claude", "Claude 手动思考 enabled / disabled（旧式预算）"),
                 ]),
-            );
-            add(
-                format!("{root}/thinking_budget_tokens"),
-                "思考预算（Claude）",
-                "仅适用于支持手动 enabled / disabled 的 Claude 模型；不是推理强度。0 使用 1024，非零值至少 1024，且必须小于输出上限；不适用于仅支持 adaptive 的模型。",
-                Kind::Integer,
             );
             add(
                 format!("{root}/output_token_parameter"),
@@ -1926,6 +2009,7 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                 add(format!("/subagents/{key}"), label, hint, kind);
             }
             fields.extend(state.roles.fields(doc));
+            fields.extend(external_agents::fields(state, doc));
         }
         Section::Memory => {
             add(
@@ -2124,52 +2208,101 @@ pub(super) fn df_label(
                 .child(hint),
         )
 }
+#[derive(Clone, Copy)]
+pub(super) enum SettingsButtonStyle {
+    Standard { selected: bool },
+    ModelAction,
+    ModelEmphasis,
+    ModelNavigation { selected: bool },
+}
+
+impl SettingsButtonStyle {
+    fn model_choice(selected: bool) -> Self {
+        if selected {
+            Self::ModelEmphasis
+        } else {
+            Self::ModelAction
+        }
+    }
+}
+
+impl From<bool> for SettingsButtonStyle {
+    fn from(selected: bool) -> Self {
+        Self::Standard { selected }
+    }
+}
+
 pub(super) fn df_button<E: 'static>(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     disabled: bool,
-    selected: bool,
+    style: impl Into<SettingsButtonStyle>,
     theme: Theme,
     cx: &mut Context<E>,
     action: impl Fn(&mut E, &mut Window, &mut Context<E>) + 'static,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
+    let style = style.into();
+    let model_control = !matches!(style, SettingsButtonStyle::Standard { .. });
+    let (background, border, text, hover) = match style {
+        SettingsButtonStyle::Standard { selected: true } => {
+            (theme.overlay, theme.accent, theme.text, theme.overlay)
+        }
+        SettingsButtonStyle::ModelEmphasis if !disabled => {
+            (theme.overlay, theme.accent, theme.text, theme.overlay_strong)
+        }
+        SettingsButtonStyle::ModelNavigation { selected: true } => (
+            theme.sidebar_item_background,
+            gpui::transparent_black(),
+            theme.text,
+            theme.overlay_strong,
+        ),
+        SettingsButtonStyle::ModelNavigation { selected: false } => (
+            gpui::transparent_black(),
+            gpui::transparent_black(),
+            theme.text_secondary,
+            theme.sidebar_item_background,
+        ),
+        SettingsButtonStyle::Standard { selected: false }
+        | SettingsButtonStyle::ModelAction
+        | SettingsButtonStyle::ModelEmphasis => (
+            theme.raised,
+            theme.border_strong,
+            theme.text_secondary,
+            theme.overlay,
+        ),
+    };
     let button = div()
         .id(id)
-        .tab_index(0)
-        .focus_visible(|style| style.border_color(theme.accent))
+        .when(!model_control || !disabled, |button| {
+            button.tab_index(0).focus_visible(|style| {
+                let style = style.border_color(theme.accent);
+                if model_control { style.border_2() } else { style }
+            })
+        })
         .h(px(29.0))
         .px(px(10.0))
         .rounded(px(7.0))
         .border_1()
-        .border_color(if selected {
-            theme.accent
-        } else {
-            theme.border_strong
-        })
-        .bg(if selected {
-            theme.overlay
-        } else {
-            theme.raised
-        })
+        .border_color(border)
+        .bg(background)
         .flex()
         .flex_none()
         .items_center()
         .cursor_default()
         .text_size(sp(12.5))
-        .text_color(if selected {
-            theme.text
-        } else {
-            theme.text_secondary
-        })
+        .text_color(text)
         .when(disabled, |el| el.opacity(0.5))
-        .when(!disabled, |el| el.hover(|el| el.bg(theme.overlay)))
+        .when(!disabled, |el| el.hover(|el| el.bg(hover)))
         .child(label);
-    if disabled {
+    let button = if disabled {
         button
     } else {
         button.on_activation(cx, action)
-    }
+    };
+    #[cfg(all(test, target_os = "windows"))]
+    let button = provider_editor::ui_tests::record_button(button);
+    button
 }
 
 impl Waku {
@@ -2202,6 +2335,7 @@ impl Waku {
                 "snapshot" => "正在加载…",
                 "validate" => "正在校验…",
                 "test-model" => "正在测试模型…",
+                "test-acp-agent" => "正在测试外部 ACP 连接…",
                 "test-network" => "正在测试代理连接…",
                 _ => "正在处理…",
             }
@@ -2522,6 +2656,10 @@ impl Waku {
         }
         let doc = state.draft.as_ref().unwrap();
         let mut content = div();
+        let empty_model_page = state.section == Section::Models
+            && doc["model_providers"].is_array()
+            && state.providers.selected.is_none()
+            && !state.providers.has_standalone_models;
         if state.section == Section::Overview && !state.applied_values.is_empty() {
             let mut effective = df_group(theme).child(df_label(
                 "当前运行值",
@@ -2596,7 +2734,7 @@ impl Waku {
                     ),
                     (
                         "当前配置的默认模型",
-                        doc["default_model"].as_str().unwrap_or("未配置").to_owned(),
+                        evolution::default_model_label(doc),
                     ),
                     (
                         "模型",
@@ -2641,12 +2779,23 @@ impl Waku {
                 }
                 content = content.child(paths);
             }
+            Section::Models if state.providers.selected.is_some() => {
+                content = content.child(self.render_provider_models(theme, cx));
+            }
+            Section::Models if empty_model_page => {
+                content = content.child(df_group(theme).child(df_label(
+                    "尚未添加供应商",
+                    "在左侧添加供应商，然后选择要使用的模型。",
+                    theme,
+                )));
+            }
             Section::Models => {
                 let key = "models";
                 let items = doc[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 let selected = state.selected_model;
                 let mut picker = div().flex().flex_col().gap(px(6.0));
                 for (index, item) in items.iter().enumerate() {
+                    if provider_editor::linked(item) { continue; }
                     let name = item["name"].as_str().unwrap_or("未命名");
                     let label = format!(
                         "{}{} · {} · {}",
@@ -2700,13 +2849,13 @@ impl Waku {
                     .child(df_button(
                         "df-remove-item",
                         "从草稿移除",
-                        !state.can_edit_field("/models") || invalid || items.len() <= 1,
+                        !state.can_edit_field("/models") || invalid || items.len() <= 1 || items.get(selected).is_none_or(provider_editor::linked),
                         false,
                         theme,
                         cx,
                         move |this, _, cx| this.deerflow_remove_model(cx),
                     ));
-                if items.get(selected).is_some() {
+                if items.get(selected).is_some_and(|model| !provider_editor::linked(model)) {
                     actions = actions
                         .child(df_button(
                             "df-model-default",
@@ -2768,12 +2917,14 @@ impl Waku {
                             .child("名称在切换模型或保存时自动更新草稿引用，无需单独确认；密钥留空保留已有值。更换 provider 或 API 地址会清除旧凭据及原 provider 扩展。测试连接发送一次文本请求；Agent 能力测试最多两次请求，检查流式、工具调用及 usage，不执行工具。"),
                     ),
                 );
-                if items.get(selected).is_some() {
+                if items.get(selected).is_some_and(|model| !provider_editor::linked(model)) {
+                    content = content.child(self.render_provider_transfer(theme, cx));
                     content = content.child(self.render_model_metadata(theme, cx));
                 }
             }
             Section::Agents => {
-                content = content.child(self.render_deerflow_roles(theme, cx));
+                content = content.child(self.render_external_agents(theme, cx))
+                    .child(self.render_deerflow_roles(theme, cx));
             }
             Section::Memory => {
                 content = content.child(df_group(theme).child(df_label(
@@ -2798,9 +2949,16 @@ impl Waku {
             }
             _ => {}
         }
-        content = presentation::compose_settings_content(state.section, content, || {
-            self.render_deerflow_form_fields(theme, cx)
-        });
+        if !empty_model_page {
+            content = presentation::compose_settings_content(state.section, content, || {
+                self.render_deerflow_form_fields(theme, cx)
+            });
+        }
+        if state.section == Section::Models && doc["model_providers"].is_array() {
+            content = div().flex().items_start().gap(px(12.0))
+                .child(self.render_provider_rail(theme, cx))
+                .child(div().flex_1().min_w_0().child(content));
+        }
         body = body.child(self.render_deerflow_panel(content, theme, cx));
         body.into_any_element()
     }
@@ -2817,7 +2975,7 @@ impl Waku {
             .as_ref()
             .and_then(|doc| doc.pointer(&field.path))
             .unwrap_or(&Value::Null);
-        let caption = if field.path.starts_with("/models/") && field.path.ends_with("/api_key") {
+        let caption = if field.path.ends_with("/api_key") && (field.path.starts_with("/models/") || field.path.starts_with("/model_providers/")) {
             let model = field
                 .path
                 .rsplit_once('/')
@@ -2922,27 +3080,13 @@ impl Waku {
                         (json!(true), "开启".into()),
                         (json!(false), "关闭".into()),
                     ]
-                } else if matches!(field.kind, Kind::ConfiguredModelReference) {
-                    evolution::model_options(state.draft.as_ref().unwrap_or(&Value::Null))
-                } else if matches!(field.kind, Kind::InheritableConfiguredModelReference) {
-                    evolution::inheritable_model_options(
-                        state.draft.as_ref().unwrap_or(&Value::Null),
-                    )
                 } else {
-                    let mut options = vec![(Value::Null, "继承父模型".into())];
-                    if let Some(models) = state
-                        .draft
-                        .as_ref()
-                        .and_then(|doc| doc["models"].as_array())
-                    {
-                        options.extend(
-                            models
-                                .iter()
-                                .filter_map(|model| model["name"].as_str())
-                                .map(|name| (json!(name), name.to_owned())),
-                        );
-                    }
-                    options
+                    let first = match field.kind {
+                        Kind::ConfiguredModelReference => (json!(""), "未选择"),
+                        Kind::InheritableConfiguredModelReference => (Value::Null, "继承默认模型"),
+                        _ => (Value::Null, "继承父模型"),
+                    };
+                    evolution::model_options(state.draft.as_ref().unwrap_or(&Value::Null), first)
                 };
                 let mut choices = div().flex().flex_wrap().gap(px(4.0));
                 for (index, (value, caption)) in options.into_iter().enumerate() {
@@ -4800,10 +4944,10 @@ impl Waku {
         // summary and are revalidated after the current field is corrected.
         let top = path.split('/').nth(1).unwrap_or("");
         let section = match top {
-            "models" => Section::Models,
+            "models" | "model_providers" => Section::Models,
             "default_model" => Section::Common,
             "network" => Section::Common,
-            "subagents" => Section::Agents,
+            "subagents" | "external_agents" => Section::Agents,
             "memory" => Section::Memory,
             "skills_enabled" => Section::Common,
             "skill_sources" => Section::Sources,
@@ -4857,6 +5001,10 @@ impl Waku {
             .nth(2)
             .and_then(|part| part.parse::<usize>().ok());
         if let Some(index) = index {
+            if matches!(top, "models" | "model_providers")
+                && let Some(doc) = self.deerflow_settings.draft.as_ref() {
+                self.deerflow_settings.providers.reveal_field(doc, path, index);
+            }
             if top == "models" {
                 self.deerflow_settings.selected_model = index;
                 self.deerflow_settings.model_metadata.invalidate();

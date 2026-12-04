@@ -277,6 +277,7 @@ pub trait DriverControl: Send + Sync {
 }
 
 pub struct DriverStartOptions {
+    pub additional_directories: Vec<PathBuf>,
     pub binary: PathBuf,
     pub cwd: PathBuf,
     pub mode: RuntimeMode,
@@ -292,6 +293,7 @@ pub struct DriverStartOptions {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionOptions {
+    pub additional_directories: Option<Vec<PathBuf>>,
     pub mode: RuntimeMode,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,

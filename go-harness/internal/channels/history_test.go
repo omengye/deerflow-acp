@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
@@ -185,6 +186,9 @@ func TestSessionHistoryGroupsBeforeLimitAndKeepsMessageScope(t *testing.T) {
 	}
 	insert("second", "same", "busy", "/help", "unknown", 400)
 	insert("bot", "same", "", "", "unknown", 500)
+	if _, err = tx.Exec(`UPDATE harness_channel_messages SET status='send_rejected' WHERE session_id='older-100'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = tx.Exec(`INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES('older-100',?,'已保存的标题','default','model','2020-01-01','2020-01-01')`, i.cfg.Workspace); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +201,12 @@ func TestSessionHistoryGroupsBeforeLimitAndKeepsMessageScope(t *testing.T) {
 	}
 	if len(items) != 101 || items[0].Account != "second" || items[0].Title != "渠道会话 busy" || items[1].Title != "播客概要" || items[1].Messages != 123 || items[2].Title != "已保存的标题" || items[99].SessionID != "older-003" || items[100].SessionID != "" {
 		t.Fatalf("wrong session groups: %+v", items)
+	}
+	if items[0].DeliveryStatus != "unknown" || items[1].DeliveryStatus != "" || items[2].DeliveryStatus != "send_rejected" || items[100].DeliveryStatus != "unknown" {
+		t.Fatal("delivery diagnostics crossed session or account boundaries")
+	}
+	if items[0].ReviewMessageID != "" || items[100].ReviewPreview != "" {
+		t.Fatal("non-Feishu sessions exposed a review action")
 	}
 	var before int64
 	seen := map[string]bool{}
@@ -222,5 +232,65 @@ func TestSessionHistoryGroupsBeforeLimitAndKeepsMessageScope(t *testing.T) {
 	p, err := m.SessionMessages(ctx, i.id, "bot", "", 0)
 	if err != nil || len(p.Items) != 1 || p.Items[0].Status != "unknown" {
 		t.Fatal("unbound delivery lost or wrong account reviewed", p, err)
+	}
+}
+
+func TestFeishuSessionReviewAdvancesWithoutReplay(t *testing.T) {
+	ctx := t.Context()
+	m, i := feishuFixture(t)
+	if _, err := hr.NewStore(ctx, m.db); err != nil {
+		t.Fatal(err)
+	}
+	longPrompt := strings.Repeat("消", 100)
+	for _, record := range []struct{ account, session, id, prompt, status string }{
+		{"bot", "s", "one", "/approve PRIVATE", "unknown"},
+		{"bot", "s", "two", longPrompt, "unknown"},
+		{"bot", "s", "final", "reply", "send_rejected"},
+		{"another", "s", "one", "https://example.org/?q=secret", "unknown"},
+		{"bot", "", "unlinked", "", "unknown"},
+	} {
+		_, err := m.db.ExecContext(ctx, `INSERT INTO harness_channel_messages(instance,account,session_id,id,conversation,sender,context,text,status,client_id,workspace,created_ms) VALUES(?,?,?,?,'chat','alice','',?,?,'key',?,1)`, i.id, record.account, record.session, record.id, record.prompt, record.status, i.cfg.Workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id, preview string) {
+		t.Helper()
+		rows, err := m.Sessions(ctx, i.id)
+		if err != nil || len(rows) != 3 {
+			t.Fatalf("review lookup: %d %v", len(rows), err)
+		}
+		for _, s := range rows {
+			switch {
+			case s.Account == "another":
+				if s.ReviewMessageID != "one" || s.ReviewPreview != "example.org" {
+					t.Fatal("foreign account review changed or leaked the URL", s)
+				}
+			case s.SessionID == "":
+				if s.ReviewMessageID != "unlinked" || s.ReviewPreview != "无文本预览" {
+					t.Fatal("sessionless review mixed with linked messages", s)
+				}
+			default:
+				if s.ReviewMessageID != id || s.ReviewPreview != preview || s.DeliveryStatus != "send_rejected" {
+					t.Fatal("wrong pending review", s)
+				}
+			}
+		}
+	}
+	check("one", "/approve")
+	if err := m.ReviewMessage(ctx, i.id, "bot", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ReviewMessage(ctx, i.id, "bot", "one"); err == nil {
+		t.Fatal("used review was accepted twice")
+	}
+	check("two", strings.Repeat("消", 64)+"…")
+	if err := m.ReviewMessage(ctx, i.id, "bot", "two"); err != nil {
+		t.Fatal(err)
+	}
+	check("", "")
+	var reviewed, queued int
+	if err := m.db.QueryRowContext(ctx, `SELECT count(CASE WHEN status='reviewed' THEN 1 END),count(CASE WHEN status IN ('queued','ready','running','sending') THEN 1 END) FROM harness_channel_messages`).Scan(&reviewed, &queued); err != nil || reviewed != 2 || queued != 0 {
+		t.Fatal("review replayed delivery", reviewed, queued, err)
 	}
 }

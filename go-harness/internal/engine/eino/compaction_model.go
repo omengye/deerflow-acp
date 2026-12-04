@@ -92,9 +92,6 @@ func (e *Engine) compactionTuning(selectedModel string) *roleModelTuning {
 		tuning.extraFields = map[string]any{"thinking": map[string]any{"type": "disabled"}}
 	case "reasoning_effort":
 		tuning.effort = "none"
-	case "claude":
-		disabled := false
-		tuning.thinking = &disabled
 	default:
 		return nil
 	}

@@ -2,6 +2,8 @@ use super::right_panel::{DiffRowStyle, render_diff_code_row};
 use super::*;
 use base64::Engine as _;
 
+mod foreground_acp;
+
 const CHANGED_FILES_PREVIEW_LIMIT: usize = 3;
 /// Keep one virtualized transcript row bounded even when a generator touches
 /// hundreds of files. The full immutable list remains one click away in the
@@ -1249,6 +1251,7 @@ impl Waku {
                 })
             }
             TranscriptRowKind::TurnBlock(_)
+            | TranscriptRowKind::ForegroundAcp(_)
             | TranscriptRowKind::TurnFold(_)
             | TranscriptRowKind::ResponseFooter(_, _)
             | TranscriptRowKind::ChangedFiles(_)
@@ -1381,7 +1384,17 @@ impl Waku {
                         // pane) keeps the tick from busting sibling islands.
                         motion::pulse_lease(window.current_view(), cx);
                     }
-                    rendered
+                    match self.external_results_for_message(message.id, cx) {
+                        Some(results) => div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(rendered)
+                            .child(results)
+                            .into_any_element(),
+                        None => rendered,
+                    }
                 })
                 .unwrap_or_else(|| div().into_any_element()),
             TranscriptRowKind::TurnBlock(block_index) => self
@@ -1391,6 +1404,9 @@ impl Waku {
                     self.render_activities_row(&block.activities, block_index, &theme, window, cx)
                 })
                 .unwrap_or_else(|| div().into_any_element()),
+            TranscriptRowKind::ForegroundAcp(block_index) => {
+                self.render_foreground_acp(block_index, &theme, cx)
+            }
             TranscriptRowKind::TurnFold(turn_id) => self.render_turn_fold_row(turn_id, &theme, cx),
             TranscriptRowKind::ResponseFooter(turn_id, message_index) => {
                 self.render_response_footer_row(turn_id, message_index, &theme, cx)
@@ -1997,7 +2013,7 @@ impl Waku {
             .flex()
             .flex_col()
             .gap(px(8.0));
-        for activity in activities {
+        for activity in activities.iter().filter(|item| item.external_acp.is_none()) {
             let id = activity.id;
             let background_work = self
                 .state

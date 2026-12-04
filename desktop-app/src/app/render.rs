@@ -369,8 +369,7 @@ impl Render for Waku {
                     .children(permission)
                     .when(self.selected_project().is_some(), |element| {
                         element
-                            .children(self.render_queued_messages(cx))
-                            .child(self.render_composer(window, cx))
+                            .child(self.render_composer(self.chat_viewport_width(window), window, cx))
                             .child(self.render_workspace_footer(cx))
                     })
                     .relative()

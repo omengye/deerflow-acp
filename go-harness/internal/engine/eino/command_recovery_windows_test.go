@@ -3,17 +3,79 @@ package eino
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
 	nativetools "github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
+
+func TestModelCommandDescriptionsUseToolContract(t *testing.T) {
+	ctx := t.Context()
+	backend, err := sandbox.New(ctx, harness.SandboxConfig{Enabled: true, Provider: harness.SandboxPowerShell, AllowShell: true}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+	execute, err := nativetools.CommandTool(backend, harness.SandboxPowerShell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bash, err := nativetools.BashTool(backend, harness.SandboxPowerShell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		command  tool.BaseTool
+		args     string
+		wantArgs map[string]string
+		state    harness.ReceiptState
+	}{
+		{"execute", execute, `{"description":"explain","script":"Get-Location"}`, map[string]string{"script": "Get-Location"}, harness.ReceiptCompleted},
+		{"bash with description", bash, `{"command":"Get-Location","description":"explain"}`, map[string]string{"command": "Get-Location", "description": "explain"}, harness.ReceiptCompleted},
+		{"bash without description", bash, `{"command":"Get-Location"}`, map[string]string{"command": "Get-Location"}, harness.ReceiptCompleted},
+		{"extra field", execute, `{"script":"Get-Location","description":"explain","other":true}`, nil, harness.ReceiptNotExecuted},
+		{"invalid description type", execute, `{"script":"Get-Location","description":42}`, nil, harness.ReceiptNotExecuted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, session, _ := runtimeWithReceiptInvocation(t, tc.command, tc.args)
+			var args map[string]string
+			dispatches := 0
+			observe := func(_ context.Context, event harness.RunEvent) error {
+				switch event.Kind {
+				case "tool_start":
+					return json.Unmarshal(event.Arguments, &args)
+				case "tool_execute":
+					dispatches++
+				}
+				return nil
+			}
+			_, err := service.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "run"}}, observe, approveReceiptTool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts, err := service.ListToolReceipts(ctx, "owner", session.ID)
+			if err != nil || len(receipts) != 1 || receipts[0].State != tc.state {
+				t.Fatalf("receipts = %+v, err = %v", receipts, err)
+			}
+			wantDispatches := 0
+			if tc.state == harness.ReceiptCompleted {
+				wantDispatches = 1
+			}
+			if !maps.Equal(args, tc.wantArgs) || dispatches != wantDispatches {
+				t.Fatalf("arguments = %v, dispatches = %d", args, dispatches)
+			}
+		})
+	}
+}
 
 // Exercise the real PowerShell process, Eino adapter, durable receipt, model
 // correction, and subsequent prompt. No user paths or external services run.

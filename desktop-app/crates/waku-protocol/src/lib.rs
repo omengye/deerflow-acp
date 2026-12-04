@@ -53,7 +53,7 @@ pub use protocol::{
     APP_EXECUTABLE_ENV, ClientMessage, Command, DAEMON_ADDRESS_ENV, DAEMON_TOKEN_ENV, DaemonReady,
     MAX_WIRE_MESSAGE_BYTES, PROTOCOL_VERSION, PendingHistoryOperation, ReplayCursor, Request,
     ResponseOutcome, ResponsePayload, RpcError, SequencedEvent, ServerMessage,
-    WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions, WireSessionOptions,
+    WireComputerToolRequest, WireDriverEvent, WireDriverStartOptions, WireMessagePatch, WireSessionOptions,
 };
 pub use settings::DaemonSettings;
 pub use workspace::{WorkspaceOperation, WorkspaceResult};

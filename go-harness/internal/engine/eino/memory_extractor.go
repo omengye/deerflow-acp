@@ -28,7 +28,7 @@ type MemoryRequest struct {
 // Provider retries are disabled. The worker must reserve and dispatch every
 // request, and durably save its response/usage before closing the attempt.
 func NewMemoryExtractor(ctx context.Context, cfg Config) (*MemoryExtractor, error) {
-	chat, err := newModelWithRetryPolicy(ctx, cfg, cfg.Model, true)
+	chat, err := newModel(ctx, cfg, cfg.Model)
 	if err != nil {
 		return nil, err
 	}

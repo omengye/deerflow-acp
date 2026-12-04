@@ -98,7 +98,8 @@ func (m *Manager) step(ctx context.Context, i *instance) error {
 func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Auth, cfg Config, batch channelproto.Batch) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.auth.Account != auth.Account {
+	m.updateClockOffsetLocked(i, batch.ServerTimeMS)
+	if i.auth.Account != auth.Account || i.cfg.Workspace != cfg.Workspace || i.cfg.ActiveSinceMS != cfg.ActiveSinceMS {
 		return userError("channel account changed")
 	}
 	if ctx.Err() != nil {
@@ -110,12 +111,17 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 	}
 	defer tx.Rollback()
 	var bound *channelproto.Auth
+	bindingCutoff := cfg.ActiveSinceMS
 	for _, msg := range batch.Messages {
 		if msg.Group || msg.ID == "" || len(msg.ID) > 512 || msg.Sender == "" || len(msg.Sender) > 512 || msg.Conversation == "" || len(msg.Conversation) > 512 || len(msg.Context) > 8192 || !utf8.ValidString(msg.Text) || !utf8.ValidString(msg.QuotedText) {
 			continue
 		}
+		feishu := i.manifest.ID == "feishu"
+		if feishu && (msg.CreatedMS <= 0 || msg.CreatedMS < bindingCutoff) {
+			continue
+		}
 		if !allowed(cfg, auth, msg.Sender) {
-			if auth.Owner == "" && len(cfg.LegacyAllowed) == 0 && i.pairCode != "" && time.Now().Before(i.pairExpires) && strings.TrimSpace(msg.Text) == "/pair "+i.pairCode {
+			if auth.Owner == "" && len(cfg.LegacyAllowed) == 0 && i.pairCode != "" && time.Now().Before(i.pairExpires) && !msg.Unsupported && msg.QuotedText == "" && strings.TrimSpace(msg.Text) == "/pair "+i.pairCode {
 				copy := auth
 				copy.Owner = msg.Sender
 				plain, _ := json.Marshal(copy)
@@ -126,10 +132,28 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 				if _, err = tx.ExecContext(ctx, `UPDATE harness_channels SET auth=? WHERE id=?`, sealed, i.id); err != nil {
 					return err
 				}
+				if feishu {
+					bindingCutoff = msg.CreatedMS + 1
+					current := i.cfg
+					current.ActiveSinceMS = bindingCutoff
+					current.BindingEpoch = max(current.bindingEpoch()+1, bindingCutoff)
+					raw, e := json.Marshal(current)
+					if e != nil {
+						return e
+					}
+					if _, err = tx.ExecContext(ctx, `UPDATE harness_channels SET config=? WHERE id=?`, raw, i.id); err != nil {
+						return err
+					}
+				}
 				bound = &copy
 				auth = copy
 			}
 			continue
+		}
+		if feishu {
+			if fields := strings.Fields(msg.Text); len(fields) > 0 && fields[0] == "/pair" {
+				continue
+			}
 		}
 		status, reply, text := "queued", "", msg.Text
 		if controlCommand(text) {
@@ -141,6 +165,9 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 		if msg.Unsupported || strings.TrimSpace(text) == "" || len(text) > 16384 {
 			status = "ready"
 			reply = "This channel accepts text and complete text quotes only (up to 16 KiB). Paste the quoted text and resend, or use the desktop for attachments."
+			if feishu {
+				reply = "请发送 16 KiB 以内的文字。引用消息请粘贴完整原文，较长内容请分条发送，图片或文件请在桌面端提交。"
+			}
 			text = ""
 		}
 		if i.manifest.Descriptor.RequiresReplyContext && strings.TrimSpace(msg.Context) == "" {
@@ -162,14 +189,21 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 		if count >= 1000 {
 			return userError("channel inbox is full; cursor not advanced")
 		}
-		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,client_id,workspace,created_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, i.id, auth.Account, msg.ID, msg.Conversation, msg.Sender, msg.Context, text, status, reply, "df-"+rand.Text(), cfg.Workspace, time.Now().UnixMilli())
+		if status == "queued" && msg.QuotedText == "" {
+			d := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, i.revision}
+			text, err = bindApprovalShortcut(ctx, tx, d, text, msg.CreatedMS)
+			if err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,client_id,workspace,created_ms,binding_since_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, i.id, auth.Account, msg.ID, msg.Conversation, msg.Sender, msg.Context, text, status, reply, "df-"+rand.Text(), cfg.Workspace, time.Now().UnixMilli(), cfg.bindingEpoch())
 		if err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_admissions VALUES(?,?,?,?)`, i.id, auth.Account, msg.ID, effectiveApproval(cfg, auth)); err != nil {
 			return err
 		}
-		if i.manifest.ID == "wechat" && status == "queued" && wantsReceipt(msg) {
+		if i.manifest.supportsTaskMessages() && status == "queued" && wantsReceipt(msg) {
 			if _, err = tx.ExecContext(ctx, `INSERT INTO harness_channel_receipts(instance,account,id,client_id,status) VALUES(?,?,?,?,'pending')`, i.id, auth.Account, msg.ID, "df-receipt-"+rand.Text()); err != nil {
 				return err
 			}
@@ -184,6 +218,10 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 	i.cursor = batch.Cursor
 	if bound != nil {
 		i.auth = *bound
+		i.cfg.ActiveSinceMS = bindingCutoff
+		if i.manifest.ID == "feishu" {
+			i.cfg.BindingEpoch = max(i.cfg.bindingEpoch()+1, bindingCutoff)
+		}
 		i.pairCode = ""
 	}
 	return nil
@@ -198,6 +236,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	}
 	cfg = i.cfg
 	revision := i.revision
+	clockOffsetMS := i.clockOffsetMS
 	busy := i.active != nil
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
@@ -209,7 +248,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	query += ` ORDER BY CASE WHEN (` + controlSQL + `) THEN 0 ELSE 1 END,rowid LIMIT 1`
 	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace)
 	empty := errors.Is(err, sql.ErrNoRows)
-	if !busy && m.Continue != nil && i.manifest.ID == "wechat" && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
+	if !busy && m.Continue != nil && i.manifest.supportsTaskMessages() && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
 		if handled, waitErr := m.continueWaiting(ctx, i, auth, cfg, revision); handled || waitErr != nil {
 			return handled, waitErr
 		}
@@ -294,10 +333,28 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	terminal := "sent"
 	if err != nil {
 		terminal = "unknown"
+		if i.manifest.ID == "feishu" {
+			// Only explicit provider rejections are known to be unsent.
+			// A lost response always retains the review fence.
+			switch {
+			case errors.Is(err, channelproto.ErrPermissionDenied):
+				terminal = "permission_denied"
+			case errors.Is(err, channelproto.ErrReplyUnavailable):
+				terminal = "reply_unavailable"
+			case errors.Is(err, channelproto.ErrRateLimited):
+				terminal = "rate_limited"
+			case errors.Is(err, channelproto.ErrInvalidCredentials):
+				terminal = "invalid_credentials"
+			case errors.Is(err, channelproto.ErrSendRejected):
+				terminal = "send_rejected"
+			}
+		}
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, saveErr := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status=? WHERE instance=? AND account=? AND id=? AND status='sending'`, terminal, i.id, auth.Account, msg.ID)
+	_, saveErr := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status=?1,
+confirmation_sent_ms=CASE WHEN ?1='sent' AND offered_confirmation<>'' THEN ?2 ELSE 0 END
+WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, terminal, time.Now().UnixMilli()+clockOffsetMS, i.id, auth.Account, msg.ID)
 	if err != nil {
 		i.mu.Lock()
 		if i.proc == p {
@@ -401,14 +458,29 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 	if err = json.Unmarshal(rawCfg, &cfg); err != nil {
 		return err
 	}
+	// A declined notification is a terminal audit record for the original
+	// destination. Its status belongs to the delivery, not to the task result.
+	recordBlocked := func() error {
+		if manifest.ID != "feishu" {
+			return nil
+		}
+		_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,'','','blocked',?,'',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, occ.Outcome.SessionID, spec.Workspace, time.Now().UnixMilli())
+		return e
+	}
 	if !cfg.Enabled || len(rawAuth) == 0 {
-		return nil
+		return recordBlocked()
 	}
 	plain, err := openCredentials(rawAuth)
 	if err != nil {
+		if manifest.ID == "feishu" {
+			return recordBlocked()
+		}
 		return err
 	}
 	if err = json.Unmarshal(plain, &auth); err != nil {
+		if manifest.ID == "feishu" {
+			return recordBlocked()
+		}
 		return err
 	}
 	copyTarget := *target
@@ -417,16 +489,36 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 	}
 	target = &copyTarget
 	if auth.Account != target.Account || !allowed(cfg, auth, target.Sender) || cfg.Workspace != spec.Workspace {
-		return nil
+		return recordBlocked()
 	}
 	var contextToken string
-	err = tx.QueryRowContext(ctx, `SELECT context FROM harness_channel_messages WHERE instance=? AND account=? AND conversation=? AND sender=? AND context<>'' ORDER BY rowid DESC LIMIT 1`, target.Channel, target.Account, target.Conversation, target.Sender).Scan(&contextToken)
+	if manifest.ID == "feishu" {
+		if src := spec.Source; src != nil && src.Kind == target.Channel && !allowsSchedule(cfg, auth, *src, true) {
+			return recordBlocked()
+		}
+		var bindingSince int64
+		err = tx.QueryRowContext(ctx, `SELECT context,binding_since_ms FROM harness_channel_messages WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=? AND id=? AND history_deleted=0`, target.Channel, target.Account, target.Conversation, target.Sender, cfg.Workspace, target.ReplyTo).Scan(&contextToken, &bindingSince)
+		if err == nil && bindingSince != cfg.bindingEpoch() {
+			// Returning to a previous account/workspace must not reauthorize
+			// old replies, including when two changes share a millisecond.
+			return recordBlocked()
+		}
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT context FROM harness_channel_messages WHERE instance=? AND account=? AND conversation=? AND sender=? AND context<>'' ORDER BY rowid DESC LIMIT 1`, target.Channel, target.Account, target.Conversation, target.Sender).Scan(&contextToken)
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	state := "ready"
-	if contextToken == "" && manifest.Descriptor.RequiresReplyContext {
-		state = "unknown"
+	if contextToken == "" {
+		switch {
+		case manifest.ID == "feishu":
+			// No provider send was attempted. Missing or deleted source
+			// messages must not fence subsequent work in the same chat.
+			state = "reply_unavailable"
+		case manifest.Descriptor.RequiresReplyContext:
+			state = "unknown"
+		}
 	}
 	reply := boundedText(fmt.Sprintf("Scheduled task: %s\nStatus: %s\nSession: %s\n%s", spec.Name, occ.Outcome.Status, occ.Outcome.SessionID, occ.Outcome.Text))
 	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli())
@@ -476,12 +568,16 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 	if runErr != nil || out.Status != "completed" {
 		notice := out.Attention
 		if notice == "" {
-			notice = "任务需要在桌面端检查权限或恢复状态。会话：" + session + "\n请打开设置 > 渠道 > 微信 > 查看最近会话。本条消息不会自动重试；也可发送 /new 开始新会话。"
+			notice = "任务需要在桌面端检查权限或恢复状态。会话：" + session + "\n请打开设置 > 渠道，选择此渠道并查看最近会话。也可发送 /new 开始新会话。"
 		}
 		reply = attentionReply(notice, reply)
 	}
-	if reply == "" && len(out.Images) == 0 {
-		reply = "Completed. Desktop session: " + session
+	if strings.TrimSpace(reply) == "" {
+		if len(out.Images) == 0 {
+			reply = "Completed. Desktop session: " + session
+		} else {
+			reply = ""
+		}
 	}
 	reply = boundedText(reply)
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -495,15 +591,16 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		return err
 	}
 	defer tx.Rollback()
-	if i.manifest.ID == "wechat" && m.Continue != nil && out.RunID != "" {
+	if i.manifest.supportsTaskMessages() && m.Continue != nil && out.RunID != "" {
 		var otherWaiting bool
 		err = tx.QueryRowContext(persist, `SELECT EXISTS(SELECT 1 FROM harness_channel_runs r JOIN harness_channel_messages m USING(instance,account,id) WHERE r.run_id=? AND m.status='waiting_task')`, out.RunID).Scan(&otherWaiting)
 		if err != nil {
 			return err
 		}
 		if otherWaiting {
-			reply = "原任务的结果将回复到原微信消息。"
+			reply = "原任务的结果将回复到发起任务的消息。"
 			out.Images = nil
+			out.ConfirmationCode = ""
 		} else if out.WaitForTasks {
 			change, err := tx.ExecContext(persist, `UPDATE harness_channel_runs SET notice='pending' WHERE instance=? AND account=? AND id=? AND session_id=? AND run_id=?`, i.id, auth.Account, msg.ID, session, out.RunID)
 			if err != nil {
@@ -526,7 +623,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 			terminal = "waiting_task"
 		}
 	}
-	updated, err := tx.ExecContext(persist, `UPDATE harness_channel_messages SET status=?,reply=?,session_id=? WHERE instance=? AND account=? AND id=? AND status='running'`, terminal, reply, session, i.id, auth.Account, msg.ID)
+	updated, err := tx.ExecContext(persist, `UPDATE harness_channel_messages SET status=?,reply=?,session_id=?,offered_confirmation=? WHERE instance=? AND account=? AND id=? AND status='running'`, terminal, reply, session, out.ConfirmationCode, i.id, auth.Account, msg.ID)
 	if err != nil {
 		return err
 	}
@@ -548,7 +645,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 // Preserve a complete confirmation even when model prose needs truncation.
 func attentionReply(notice, text string) string {
 	if len(notice) > 9000 {
-		return "确认详情过长，请在桌面端查看；本条不提供微信批准。"
+		return "确认详情过长，请在桌面端查看并处理。"
 	}
 	remaining := 9900 - len(notice)
 	if len(text) > remaining {

@@ -24,11 +24,6 @@ func ResolveOutputTokenParameter(provider, baseURL string, configured OutputToke
 	}
 	provider = strings.ToLower(provider)
 	switch provider {
-	case "claude", "anthropic":
-		if configured == OutputTokensCompletion {
-			return "", fmt.Errorf("Claude Messages requires output_token_parameter=max_tokens or auto")
-		}
-		return OutputTokensLegacy, nil
 	case "", "openai", "openai-compatible":
 		if configured != "" && configured != OutputTokensAuto {
 			return configured, nil

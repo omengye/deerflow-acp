@@ -99,7 +99,7 @@ func (s *Store) RecordGoalEvaluation(ctx context.Context, req harness.RunRequest
 
 // This is parsed only from an entire user prompt, never from tool output or
 // model-generated text. It remains under the normal foreground admission lease.
-func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Content, emit harness.EventHandler) (bool, error) {
+func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Content, emit harness.EventHandler, submission *PromptSubmission) (bool, error) {
 	if len(input) != 1 || input[0].Type != "text" {
 		return false, nil
 	}
@@ -112,17 +112,40 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 		if err := s.Store.requireNoWaitingExecution(ctx, id); err != nil {
 			return true, err
 		}
-		if arg == "clear" {
-			if _, err := s.Store.db.ExecContext(ctx, `DELETE FROM harness_goals WHERE session_id=?`, id); err != nil {
-				return true, err
+		if !utf8.ValidString(arg) || len(arg) > 8192 {
+			return true, fmt.Errorf("%w: goal must be UTF-8 and at most 8192 bytes", harness.ErrInvalidInput)
+		}
+	}
+	var runID string
+	if arg != "" || submission != nil {
+		err := withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
+			if submission != nil {
+				runID = NewID()
+				if err := submission.record(ctx, tx, id, runID); err != nil {
+					return err
+				}
+				event, err := appendEventTx(ctx, tx, harness.RunEvent{SessionID: id, RunID: runID, Kind: "user_message", Content: input})
+				if err != nil {
+					return err
+				}
+				submission.sequence = event.Sequence
 			}
-		} else {
-			if !utf8.ValidString(arg) || len(arg) > 8192 {
-				return true, fmt.Errorf("%w: goal must be UTF-8 and at most 8192 bytes", harness.ErrInvalidInput)
+			switch arg {
+			case "":
+				return nil
+			case "clear":
+				_, err := tx.ExecContext(ctx, `DELETE FROM harness_goals WHERE session_id=?`, id)
+				return err
+			default:
+				_, err := tx.ExecContext(ctx, `INSERT INTO harness_goals(session_id,id,objective) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET id=excluded.id,objective=excluded.objective`, id, NewID(), arg)
+				return err
 			}
-			if _, err := s.Store.db.ExecContext(ctx, `INSERT INTO harness_goals(session_id,id,objective) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET id=excluded.id,objective=excluded.objective`, id, NewID(), arg); err != nil {
-				return true, err
-			}
+		})
+		if err != nil {
+			return true, err
+		}
+		if err = submission.notify(ctx, runID, false); err != nil {
+			return true, err
 		}
 	}
 	g, err := s.Store.Goal(ctx, id)
@@ -133,7 +156,7 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 	if g != nil {
 		message = fmt.Sprintf("Goal (%s): %s\nThe next prompt will use this objective. Evaluation is evidence-based but not a correctness guarantee; normal permission and budget limits still apply.", g.Status, g.Objective)
 	}
-	e, err := s.Store.Append(ctx, harness.RunEvent{SessionID: id, Kind: "text_delta", Text: message}, nil)
+	e, err := s.Store.Append(ctx, harness.RunEvent{SessionID: id, RunID: runID, Kind: "text_delta", Text: message}, nil)
 	if err == nil && emit != nil {
 		err = emit(ctx, e)
 	}

@@ -17,6 +17,8 @@ func TestLegacyAndOfficialCredentialReuse(t *testing.T) {
 	}{
 		{"legacy", `tools: [{name: web_search, api_key: legacy-key, https_proxy: http://127.0.0.1:11808}]`, true, false},
 		{"official", `models: [{base_url: https://api.deepseek.com/v1, api_key: official-key}]`, false, true},
+		{"linked-official", "model_providers: [{id: official, base_url: https://api.deepseek.com/v1, api_key: official-key}]\nmodels: [{provider_id: official}]", false, true},
+		{"unused-provider", "model_providers: [{id: official, base_url: https://api.deepseek.com/v1, api_key: official-key}]\nmodels: []", false, false},
 		{"relay", `models: [{base_url: https://relay.example.test/v1, api_key: relay-key}]`, false, false},
 		{"lookalike", `models: [{base_url: https://api.deepseek.com.attacker.test/v1, api_key: relay-key}]`, false, false},
 		{"url-userinfo", `models: [{base_url: 'https://user:pass@api.deepseek.com/v1', api_key: key}]`, false, false},

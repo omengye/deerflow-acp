@@ -17,6 +17,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
+	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 )
 
 func TestChannelFullAccessAndCheckpointResumeWithoutReplay(t *testing.T) {
@@ -138,6 +139,62 @@ func TestChannelExplicitSkillReviewIsBounded(t *testing.T) {
 	p.ToolName = "bash"
 	if _, ok = channelConfirmationReview(p); ok {
 		t.Fatal("unreviewable shell confirmation")
+	}
+}
+
+func TestChannelParallelApprovalsRequireIndividualCodes(t *testing.T) {
+	workspace, cfg := skillFixture(t)
+	cfg.PermissionMode = harness.PermissionModeAll
+	cfg.BuiltinTools = []harness.BuiltinToolConfig{{Name: "web_fetch"}}
+	var fetches, modelCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		w.Write([]byte("fixture result"))
+	}))
+	defer target.Close()
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if modelCalls.Add(1) != 1 {
+			skillToolResponse(w, true, "", "", "done")
+			return
+		}
+		var calls []map[string]any
+		for _, id := range []string{"first", "second"} {
+			args, _ := json.Marshal(map[string]string{"url": target.URL + "/" + id})
+			calls = append(calls, map[string]any{"id": id, "type": "function", "function": map[string]string{"name": "web_fetch", "arguments": string(args)}})
+		}
+		message := map[string]any{"role": "assistant", "tool_calls": calls}
+		if err := modelstreamtest.WriteCompletion(w, map[string]any{"choices": []any{map[string]any{"message": message, "finish_reason": "tool_calls"}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer provider.Close()
+	cfg.Provider, cfg.Model, cfg.BaseURL, cfg.APIKey = "openai", "fixture", provider.URL+"/v1", "fixture"
+	c, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := channels.WithDispatch(t.Context(), setupChannelCommandFixture(t, c, workspace))
+	var session string
+	bind := func(id string) error { session = id; return nil }
+	first, err := c.channelRun(ctx, session, workspace, "fetch both", harness.ApprovalGlobal, bind)
+	codes := regexp.MustCompile(`/approve ([A-Z2-7]{12})`).FindAllStringSubmatch(first.Attention, -1)
+	if err != nil || len(codes) != 2 || codes[0][1] == codes[1][1] || first.ConfirmationCode != "" {
+		t.Fatal(first, err)
+	}
+	for _, command := range []string{"/approve", "/deny", "/approve " + codes[0][1], "/deny"} {
+		out, err := c.channelRun(ctx, session, workspace, command, harness.ApprovalGlobal, bind)
+		if err != nil || out.ConfirmationCode != "" || !strings.Contains(out.Text, "对应的确认码") || fetches.Load() != 0 || modelCalls.Load() != 1 {
+			t.Fatal(command, out, err, fetches.Load(), modelCalls.Load())
+		}
+	}
+	out, err := c.channelRun(ctx, session, workspace, "/deny "+codes[1][1], harness.ApprovalGlobal, bind)
+	if err != nil || out.Status != "completed" || !strings.Contains(out.Text, "已拒绝本次工具调用") || fetches.Load() != 1 || modelCalls.Load() != 2 {
+		t.Fatal(out, err, fetches.Load(), modelCalls.Load())
+	}
+	out, err = c.channelRun(ctx, session, workspace, "/approve", harness.ApprovalGlobal, bind)
+	if err != nil || !strings.Contains(out.Text, "没有待审批") || modelCalls.Load() != 2 {
+		t.Fatal(out, err)
 	}
 }
 

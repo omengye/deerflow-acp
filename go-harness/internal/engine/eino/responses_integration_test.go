@@ -22,6 +22,15 @@ func writeIntegrationResponseEvent(w http.ResponseWriter, event map[string]any) 
 }
 
 func TestResponsesSelectedRouteEngineToolRoundTripUsesProxy(t *testing.T) {
+	for _, effort := range []string{"high", "xhigh", "max"} {
+		t.Run(effort, func(t *testing.T) {
+			testResponsesSelectedRoute(t, effort)
+		})
+	}
+}
+
+func testResponsesSelectedRoute(t *testing.T, effort string) {
+	t.Helper()
 	const opaque = "OPAQUE_RESPONSES_REASONING_FIXTURE"
 	const args = `{"value":"fixture"}`
 	const answer = "The workspace check completed."
@@ -39,7 +48,7 @@ func TestResponsesSelectedRouteEngineToolRoundTripUsesProxy(t *testing.T) {
 			return
 		}
 		reasoning, _ := body["reasoning"].(map[string]any)
-		if body["model"] != "responses-model" || body["stream"] != true || body["store"] != false || body["max_output_tokens"] != float64(128) || reasoning["effort"] != "high" {
+		if body["model"] != "responses-model" || body["stream"] != true || body["store"] != false || body["max_output_tokens"] != float64(128) || reasoning["effort"] != effort {
 			t.Errorf("route, streaming, reasoning or fixed output cap lost: model=%v stream=%v store=%v cap=%v reasoning=%v", body["model"], body["stream"], body["store"], body["max_output_tokens"], reasoning)
 		}
 		if body["max_completion_tokens"] != nil || body["max_tokens"] != nil || body["reasoning_effort"] != nil {
@@ -118,12 +127,12 @@ func TestResponsesSelectedRouteEngineToolRoundTripUsesProxy(t *testing.T) {
 	e := newTestEngine(t, Config{
 		Provider: "openai", Model: "root", BaseURL: "http://root.fixture.invalid/v1", APIKey: "fixture-key", Network: policy,
 		ModelRoutes:           map[string]harness.ModelRoute{"alternate": {Provider: "openai-compatible", Model: "responses-model", API: harness.ModelAPIResponses, BaseURL: "http://responses.fixture.invalid/v1", APIKey: "fixture-key", Network: policy}},
-		ModelReasoningEfforts: map[string][]string{"alternate": {"high"}},
+		ModelReasoningEfforts: map[string][]string{"alternate": {"high", "xhigh", "max"}},
 		ModelOutputLimits:     map[string]harness.ModelOutputLimits{"alternate": {MaxOutputTokens: 128}},
 		Budget:                harness.BudgetLimits{MaxOutputTokens: 512, MaxModelCalls: 3}, Tools: []tool.BaseTool{underlying},
 	})
 	req := request("responses-proxy-roundtrip")
-	req.Session.Model, req.Session.ReasoningEffort = "alternate", "high"
+	req.Session.Model, req.Session.ReasoningEffort = "alternate", effort
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var text strings.Builder

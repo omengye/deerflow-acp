@@ -258,12 +258,6 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "thinking 思考 开启 关闭 接口"
     ),
     target!(
-        "思考预算",
-        "/models/*/thinking_budget_tokens",
-        Models,
-        "thinking Claude 思考 预算"
-    ),
-    target!(
         "上下文窗口",
         "/models/*/context_window",
         Models,
@@ -275,6 +269,7 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         Models,
         "vision 图片 视觉"
     ),
+    target!("音频输入", "/models/*/supports_audio", Models, "audio 语音 音频 WAV MP3"),
     target!(
         "图片生成",
         "/models/*/supports_image_generation",
@@ -599,9 +594,12 @@ impl Waku {
             }
         }
         let path = if target.path.starts_with("/models/*/") {
-            target
-                .path
-                .replacen('*', &self.deerflow_settings.selected_model.to_string(), 1)
+            let state = &mut self.deerflow_settings;
+            if let Some(doc) = state.draft.as_ref() {
+                state.providers.reveal_field(doc, &target.path, state.selected_model);
+            }
+            state.draft.as_ref().and_then(|doc| state.providers.connection_field(doc, &target.path))
+                .unwrap_or_else(|| target.path.replacen('*', &state.selected_model.to_string(), 1))
         } else if target.path.starts_with("/tools/*/") {
             tools::index(
                 self.deerflow_settings
@@ -676,6 +674,8 @@ impl Waku {
         };
         let state = &mut self.deerflow_settings;
         state.draft = Some(saved);
+        state.providers.reset_draft();
+        state.model_metadata.reset_draft();
         state.network_probe = None;
         state.invalid_text.clear();
         state.pending_model_names.clear();
@@ -692,7 +692,8 @@ impl Waku {
 
     pub(in crate::app) fn render_deerflow_save_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.deerflow_settings;
-        if !state.dirty && !state.needs_apply && !state.applying() {
+        let provider_page = state.section == Section::Models && state.providers.selected.is_some();
+        if !state.dirty && !state.needs_apply && !state.applying() && !provider_page {
             return div().into_any_element();
         }
         let theme = Theme::current(cx);
@@ -719,36 +720,54 @@ impl Waku {
                         "有未保存的更改".into()
                     } else if state.applying() && state.status["starting"] == true {
                         "ACP 正在启动；可修改配置".into()
+                    } else if !state.needs_apply && !state.applying() {
+                        "更改已保存".into()
                     } else {
                         "配置已保存，尚未生效".into()
                     }),
             );
         if state.dirty {
-            bar = bar
-                .child(df_button(
-                    "df-undo",
-                    "撤销更改",
-                    !state.can_edit(),
-                    false,
-                    theme,
-                    cx,
-                    |this, _, cx| this.deerflow_undo_draft(cx),
-                ))
-                .child(df_button(
-                    "df-save",
-                    "保存更改",
-                    !state.can_edit() || !state.errors.is_empty(),
-                    true,
-                    theme,
-                    cx,
-                    |this, _, cx| this.deerflow_save_or_validate("save", cx),
-                ));
+            bar = bar.child(df_button(
+                "df-undo",
+                "撤销更改",
+                !state.can_edit(),
+                if provider_page {
+                    SettingsButtonStyle::ModelAction
+                } else {
+                    false.into()
+                },
+                theme,
+                cx,
+                |this, _, cx| this.deerflow_undo_draft(cx),
+            ));
+        }
+        if state.dirty || (provider_page && !state.needs_apply && !state.applying()) {
+            let save = df_button(
+                "df-save",
+                if provider_page { "保存并应用" } else { "保存更改" },
+                !state.dirty || !state.can_edit() || !state.errors.is_empty(),
+                if provider_page {
+                    SettingsButtonStyle::ModelEmphasis
+                } else {
+                    true.into()
+                },
+                theme,
+                cx,
+                |this, _, cx| this.deerflow_save_or_validate("save", cx),
+            );
+            bar = bar.child(save.when(provider_page, |button| {
+                button.debug_selector(|| "df-provider-save".into())
+            }));
         } else if state.needs_apply && !state.applying() {
             bar = bar.child(df_button(
                 "df-apply",
                 "重试应用",
                 state.busy(),
-                true,
+                if provider_page {
+                    SettingsButtonStyle::ModelAction
+                } else {
+                    true.into()
+                },
                 theme,
                 cx,
                 |this, _, cx| this.deerflow_request("apply", json!({}), cx),
@@ -889,10 +908,21 @@ impl Waku {
                 }
             }
             body = body.child(group);
+        } else if state.section == Section::Models && state.providers.selected.is_some() {
+            if state.providers.details {
+                let mut group = df_group(theme);
+                for field in state.fields.iter().filter(|field| field.path.starts_with("/models/")) {
+                    if !matches!(field.path.rsplit('/').next(), Some("catalog_model" | "catalog_provider" | "context_window" | "max_supported_output_tokens")) {
+                        group = group.child(self.render_deerflow_field(field, theme, cx));
+                    }
+                }
+                body = body.child(group.child(self.render_provider_model_advanced(theme, cx)));
+            }
+            return body.into_any_element();
         } else if !state.fields.is_empty() {
             let mut group = df_group(theme);
             for field in &state.fields {
-                if visible_field(state, field) {
+                if !field.path.starts_with("/external_agents/") && visible_field(state, field) {
                     group = group.child(self.render_deerflow_field(field, theme, cx));
                 }
             }
@@ -1094,11 +1124,11 @@ mod tests {
         for key in [
             "description",
             "supports_vision",
+            "supports_audio",
             "supports_image_generation",
             "context_window",
             "reasoning_efforts",
             "thinking_parameter",
-            "thinking_budget_tokens",
             "output_token_parameter",
         ] {
             assert!(

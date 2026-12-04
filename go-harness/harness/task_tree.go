@@ -50,6 +50,7 @@ type TaskTreeNode struct {
 	ParentID            string                       `json:"parentId,omitempty"`
 	InvocationID        string                       `json:"invocationId,omitempty"`
 	TaskID              string                       `json:"taskId,omitempty"`
+	OriginToolCallID    string                       `json:"originToolCallId,omitempty"`
 	ContinuationOf      string                       `json:"continuationOf,omitempty"`
 	Role                string                       `json:"role"`
 	Model               string                       `json:"model,omitempty"`
@@ -68,6 +69,7 @@ type TaskTreeNode struct {
 	Budget              *TaskTreeBudget              `json:"budget,omitempty"`
 	Result              *TaskTreeResult              `json:"result,omitempty"`
 	Artifacts           []TaskTreeArtifact           `json:"artifacts,omitempty"`
+	External            *ExternalDelivery            `json:"external,omitempty"` // compact activity only; task get includes the delivery
 	AllowedActions      []string                     `json:"allowedActions"`
 	CreatedAt           *time.Time                   `json:"createdAt,omitempty"`
 	UpdatedAt           *time.Time                   `json:"updatedAt,omitempty"`

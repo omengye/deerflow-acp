@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
-	"github.com/cloudwego/eino-ext/components/model/claude"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -40,13 +38,6 @@ func ProbeModelWithConfig(ctx context.Context, cfg Config) error {
 }
 
 func newModel(ctx context.Context, cfg Config, name string) (model.ToolCallingChatModel, error) {
-	// Tracked model calls own bounded retries and meter every HTTP attempt.
-	return newModelWithRetryPolicy(ctx, cfg, name, true)
-}
-
-// Maintenance workers own their bounded, persisted retries. Provider SDK
-// retries must not create extra requests under one admitted model call.
-func newModelWithRetryPolicy(ctx context.Context, cfg Config, name string, disableRetries bool) (model.ToolCallingChatModel, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("model is required")
 	}
@@ -74,25 +65,8 @@ func newModelWithRetryPolicy(ctx context.Context, cfg Config, name string, disab
 			return nil, err
 		}
 	}
-	switch strings.ToLower(cfg.Provider) {
-	case "", "openai", "openai-compatible":
-		if api == harness.ModelAPIResponses {
-			return wrap(newResponsesModel(ctx, cfg, name, client))
-		}
-		return wrap(openai.NewChatModel(ctx, &openai.ChatModelConfig{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: name, HTTPClient: client}))
-	case "claude", "anthropic":
-		conf := &claude.Config{APIKey: cfg.APIKey, Model: name, MaxTokens: 8192, DisableRetries: disableRetries}
-		if client != nil {
-			// Preserve the Anthropic SDK's response-header deadline without
-			// introducing a total timeout that would truncate long streams.
-			client.Transport.(*http.Transport).ResponseHeaderTimeout = 10 * time.Minute
-			conf.HTTPClient = client
-		}
-		if cfg.BaseURL != "" {
-			conf.BaseURL = &cfg.BaseURL
-		}
-		return wrap(claude.NewChatModel(ctx, conf))
-	default:
-		return nil, fmt.Errorf("unsupported model provider %q", cfg.Provider)
+	if api == harness.ModelAPIResponses {
+		return wrap(newResponsesModel(ctx, cfg, name, client))
 	}
+	return wrap(openai.NewChatModel(ctx, &openai.ChatModelConfig{APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: name, HTTPClient: client}))
 }

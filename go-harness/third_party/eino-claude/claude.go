@@ -233,6 +233,9 @@ type Config struct {
 	// Optional. Example: "https://custom-claude-api.example.com"
 	BaseURL *string
 
+	// DisableEnvironmentAuth uses the configured endpoint without ambient credentials.
+	DisableEnvironmentAuth bool
+
 	// APIKey is your Anthropic API key for direct Anthropic API access.
 	// Obtain from: https://console.anthropic.com/account/keys
 	// Optional when AuthToken is set.
@@ -353,7 +356,7 @@ type ChatModel struct {
 }
 
 func hasDirectAnthropicConfigAuth(config *Config) bool {
-	return config.APIKey != "" || config.AuthToken != ""
+	return config.DisableEnvironmentAuth || config.APIKey != "" || config.AuthToken != ""
 }
 
 func newDirectAnthropicClient(opts ...option.RequestOption) (r anthropic.Client) {
@@ -1454,7 +1457,19 @@ func convOutputMessage(resp *anthropic.Message) (*schema.Message, error) {
 }
 
 type streamContext struct {
-	toolIndex *int
+	toolIndex  *int
+	toolBlocks map[int64]*streamToolBlock
+}
+
+type streamToolBlock struct {
+	index             *int
+	emptyStart        bool
+	emittedEmptyDelta bool
+}
+
+func emptyJSONObject(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' && strings.TrimSpace(s[1:len(s)-1]) == ""
 }
 
 func convContentBlockToEinoMsg(
@@ -1547,7 +1562,15 @@ func convStreamEvent(event anthropic.MessageStreamEventUnion, streamCtx *streamC
 		setCacheCreationInputTokens(result, int(e.Usage.CacheCreationInputTokens))
 		return result, nil
 
-	case anthropic.MessageStopEvent, anthropic.ContentBlockStopEvent:
+	case anthropic.MessageStopEvent:
+		return nil, nil
+	case anthropic.ContentBlockStopEvent:
+		block := streamCtx.toolBlocks[e.Index]
+		delete(streamCtx.toolBlocks, e.Index)
+		if block != nil && block.emptyStart && !block.emittedEmptyDelta {
+			result.ToolCalls = []schema.ToolCall{{Index: block.index, Function: schema.FunctionCall{Arguments: "{}"}}}
+			return result, nil
+		}
 		return nil, nil
 	case anthropic.ContentBlockStartEvent:
 		//	case anthropic.TextBlock:
@@ -1559,6 +1582,19 @@ func convStreamEvent(event anthropic.MessageStreamEventUnion, streamCtx *streamC
 		err := convContentBlockToEinoMsg(e.ContentBlock.AsAny(), result, streamCtx)
 		if err != nil {
 			return nil, err
+		}
+		if len(result.ToolCalls) > 0 {
+			call := &result.ToolCalls[0]
+			block := &streamToolBlock{index: call.Index, emptyStart: emptyJSONObject(call.Function.Arguments)}
+			if block.emptyStart {
+				// Claude starts streamed calls with {} before emitting argument
+				// fragments. Only the matching block stop confirms an empty input.
+				call.Function.Arguments = ""
+			}
+			if streamCtx.toolBlocks == nil {
+				streamCtx.toolBlocks = make(map[int64]*streamToolBlock)
+			}
+			streamCtx.toolBlocks[e.Index] = block
 		}
 		return result, nil
 
@@ -1575,8 +1611,22 @@ func convStreamEvent(event anthropic.MessageStreamEventUnion, streamCtx *streamC
 			setThinking(result, delta.Thinking)
 			result.ReasoningContent = delta.Thinking
 		case anthropic.InputJSONDelta:
-			result.ToolCalls = append(result.ToolCalls,
-				toolEvent(false, "", "", delta.PartialJSON, streamCtx))
+			call := toolEvent(false, "", "", delta.PartialJSON, streamCtx)
+			if block := streamCtx.toolBlocks[e.Index]; block != nil {
+				call.Index = block.index
+				if block.emptyStart && delta.PartialJSON != "" {
+					if emptyJSONObject(delta.PartialJSON) {
+						// Some providers repeat {} for a parameterless call.
+						if block.emittedEmptyDelta {
+							return nil, nil
+						}
+						block.emittedEmptyDelta = true
+					} else {
+						block.emptyStart = false
+					}
+				}
+			}
+			result.ToolCalls = append(result.ToolCalls, call)
 		case anthropic.SignatureDelta:
 			if currentSig, hasSig := getThinkingSignature(result); hasSig {
 				setThinkingSignature(result, currentSig+delta.Signature)
@@ -1639,13 +1689,6 @@ func toolEvent(isStart bool, toolCallID, toolName string, input any, sc *streamC
 		arguments = string(rm)
 	} else if arg, ok_ := input.(string); ok_ {
 		arguments = arg
-	}
-
-	// If the arguments of the tool call are empty,
-	// Claude will repeatedly output multiple identical streaming chunks, and the arguments are all "{}"
-	// There will be problems when concat streaming chunks.
-	if arguments == "{}" {
-		arguments = ""
 	}
 
 	return schema.ToolCall{

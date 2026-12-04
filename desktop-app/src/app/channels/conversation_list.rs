@@ -10,6 +10,19 @@ pub(super) fn can_open_channel_task(entry: &Value) -> bool {
 }
 
 impl ChannelSettings {
+    pub(super) fn review_request(&self) -> Option<Value> {
+        let (account, message) = self.confirm_review.as_ref()?;
+        let still_pending = self.history.iter().any(|entry| {
+            entry["account"] == account.as_str() && entry["review_message_id"] == message.as_str()
+        });
+        (still_pending && !account.is_empty() && !message.is_empty()).then(|| {
+            json!({
+                "operation": "channel.review", "id": self.selected,
+                "account": account, "message_id": message
+            })
+        })
+    }
+
     pub(super) fn remove_history_row(&mut self, account: &Value, session_id: &Value) {
         self.history
             .retain(|entry| entry["account"] != *account || entry["session_id"] != *session_id);
@@ -151,6 +164,7 @@ impl Waku {
                                 cx,
                                 |this, _, cx| {
                                     this.channel_settings.confirm_delete_session = None;
+                                    this.channel_settings.confirm_review = None;
                                     this.channel_settings.history_page =
                                         this.channel_settings.history_page.saturating_sub(1);
                                     cx.notify();
@@ -165,6 +179,7 @@ impl Waku {
                                 cx,
                                 |this, _, cx| {
                                     this.channel_settings.confirm_delete_session = None;
+                                    this.channel_settings.confirm_review = None;
                                     this.channel_settings.history_page += 1;
                                     this.channel_settings.clamp_history_page();
                                     cx.notify();
@@ -247,6 +262,19 @@ impl Waku {
                             .child(label.to_owned()),
                     )
                     .child(div().min_w_0().truncate().child(meta)),
+            )
+            .when_some(
+                entry["delivery_status"]
+                    .as_str()
+                    .and_then(delivery_status_label),
+                |el, reason| {
+                    el.child(
+                        div()
+                            .text_size(sp(12.0))
+                            .text_color(theme.warning)
+                            .child(reason),
+                    )
+                },
             );
         let mut row = div()
             .w_full()
@@ -258,6 +286,54 @@ impl Waku {
             .border_t_1()
             .border_color(theme.border)
             .child(summary);
+        if channel["descriptor"]["id"] == "feishu"
+            && let Some(message) = entry["review_message_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            && let Some(account) = entry["account"].as_str().filter(|id| !id.is_empty())
+        {
+            let key = (account.to_owned(), message.to_owned());
+            let button = SharedString::from(format!("channel-review-{index}"));
+            if self.channel_settings.confirm_review.as_ref() == Some(&key) {
+                let preview = entry["review_preview"].as_str().unwrap_or("");
+                return div().flex().flex_col().child(row).child(
+                    div().flex().flex_col().px(px(16.0)).pb(px(12.0)).gap(px(6.0))
+                        .child(format!("飞书消息 ID：{message}"))
+                        .when(!preview.is_empty(), |panel| panel.child(format!("消息摘要：{preview}")))
+                        .child("请先在飞书和桌面任务中核对实际结果。确认后，后续排队消息可以继续，原任务及回复不会重试。")
+                        .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                            if !busy && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                                this.channel_settings.confirm_review = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .child(div().flex().gap(px(8.0))
+                            .child(df_button(button, "取消", busy, false, theme, cx, |this, _, cx| {
+                                this.channel_settings.confirm_review = None;
+                                cx.notify();
+                            }))
+                            .child(df_button(SharedString::from(format!("channel-review-confirm-{index}")), "已核对此消息", busy, false, theme, cx, |this, _, cx| {
+                                if let Some(request) = this.channel_settings.review_request() {
+                                    this.channel_request(request, cx);
+                                }
+                            })))
+                );
+            }
+            row = row.child(df_button(
+                button,
+                "核对投递",
+                busy,
+                false,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    this.channel_settings.confirm_delete_session = None;
+                    this.channel_settings.confirm_review = Some(key.clone());
+                    cx.notify();
+                },
+            ));
+        }
         let Some(session_id) = entry["session_id"].as_str().filter(|id| !id.is_empty()) else {
             return row;
         };
@@ -332,6 +408,7 @@ impl Waku {
             theme,
             cx,
             move |this, _, cx| {
+                this.channel_settings.confirm_review = None;
                 this.channel_settings.confirm_delete_session = Some(key.clone());
                 cx.notify();
             },

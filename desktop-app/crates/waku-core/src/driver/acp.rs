@@ -6,15 +6,14 @@
 
 use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientCapabilities, ContentBlock, Implementation, InitializeRequest,
+    CancelNotification, ClientCapabilities, ContentBlock, DeleteSessionRequest,
     InitializeResponse, LoadSessionRequest, McpServer, NewSessionRequest, PermissionOptionKind,
     PromptRequest, PromptResponse, RequestId, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigKind,
@@ -35,11 +34,13 @@ use super::activity;
 mod deerflow_steering;
 mod deerflow_tasks;
 mod deerflow_user_input;
+pub(crate) mod v2;
 use crate::driver::{
-    DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionOptions,
+    DriverControl, DriverEventSender, DriverEventSink, DriverStartOptions, SessionDeleteError,
+    SessionOptions,
 };
 use crate::model::{
-    ActivityKind, DriverEvent, PermissionOption, ProviderKind, ProviderModel, ProviderResumeCursor,
+    ActivityKind, DriverEvent, ExternalAcpActivity, PermissionOption, ProviderKind, ProviderModel, ProviderResumeCursor,
     RuntimeMode, UserInputAnswer, UserInputOption, UserInputQuestion,
 };
 
@@ -54,7 +55,7 @@ enum CommandMessage {
     Prompt(String, Vec<crate::model::MessageAttachment>),
     Steer(String, Option<String>),
     Cancel,
-    DeleteSession(String, crossbeam_channel::Sender<Result<(), String>>),
+    DeleteSession(String, crossbeam_channel::Sender<Result<(), SessionDeleteError>>),
     History {
         method: String,
         params: Value,
@@ -164,6 +165,7 @@ impl AcpDriver {
         events: DriverEventSender,
     ) -> anyhow::Result<Self> {
         let DriverStartOptions {
+            additional_directories,
             binary,
             cwd,
             mode,
@@ -221,6 +223,7 @@ impl AcpDriver {
                     reasoning_effort,
                     thinking_mode,
                     resume_session_id,
+                    additional_directories,
                     client_mcp_servers,
                     command_rx,
                     thread_events.clone(),
@@ -253,7 +256,7 @@ fn sdk_agent(
     _cwd: &Path,
     mut launch: AcpLaunch,
     stderr_lines: Arc<Mutex<Vec<String>>>,
-) -> anyhow::Result<AcpAgent> {
+) -> anyhow::Result<v2::DesktopAgent> {
     let binary = binary
         .to_str()
         .ok_or_else(|| anyhow!("the ACP executable path is not valid UTF-8"))?;
@@ -286,7 +289,7 @@ fn sdk_agent(
     let (program, args) = (binary.to_owned(), launch.args);
 
     let config = AcpAgentConfig::new(program).args(args).envs(environment);
-    Ok(AcpAgent::new(config).with_debug(move |line, direction| {
+    let agent = AcpAgent::new(config).with_debug(move |line, direction| {
         if direction != LineDirection::Stderr || line.trim().is_empty() {
             return;
         }
@@ -295,7 +298,8 @@ fn sdk_agent(
             lines.remove(0);
         }
         lines.push(line.to_owned());
-    }))
+    });
+    Ok(v2::DesktopAgent::new(agent))
 }
 
 /// Builds a short-lived ACP process for session discovery or history replay.
@@ -310,7 +314,7 @@ pub(crate) fn catalog_agent(
     binary: &Path,
     cwd: &Path,
     auto_start: bool,
-) -> anyhow::Result<AcpAgent> {
+) -> anyhow::Result<v2::DesktopAgent> {
     anyhow::ensure!(provider.is_available(), "Archived sessions are read-only");
     let mut launch = deerflow_launch()?;
     if !auto_start {
@@ -390,6 +394,8 @@ type PendingAcpUserInputs = Arc<Mutex<HashMap<String, PendingAcpUserInput>>>;
 #[derive(Default)]
 struct PendingPrompts {
     requests: Vec<PendingPrompt>,
+    attached_session: Option<String>,
+    remote_foreground: bool,
     user_inputs: Option<PendingAcpUserInputs>,
     user_input_stopped: bool,
 }
@@ -415,27 +421,33 @@ impl PendingPrompts {
     }
 
     fn accepts_user_input(&self, session_id: &str) -> bool {
+        let attached_work = self.remote_foreground && self.attached_session.as_deref() == Some(session_id);
         !self.user_input_stopped
-            && self
-                .requests
-                .iter()
-                .any(|prompt| prompt.session_id == session_id)
+            && (attached_work || self.requests.iter().any(|prompt| prompt.session_id == session_id))
     }
 
-    fn settle_request(&mut self, request_id: &RequestId) -> bool {
+    fn busy(&self) -> bool {
+        self.remote_foreground || !self.requests.is_empty()
+    }
+
+    fn remove_request(&mut self, request_id: &RequestId) -> (bool, bool) {
         let Some(index) = self
             .requests
             .iter()
             .position(|prompt| &prompt.request_id == request_id)
         else {
-            return false;
+            return (false, false);
         };
         self.requests.remove(index);
-        self.finish_if_idle()
+        (true, self.finish_if_idle())
+    }
+
+    fn settle_request(&mut self, request_id: &RequestId) -> bool {
+        self.remove_request(request_id).1
     }
 
     fn finish_if_idle(&self) -> bool {
-        if !self.requests.is_empty() {
+        if self.busy() {
             return false;
         }
         if let Some(pending) = &self.user_inputs {
@@ -449,7 +461,7 @@ type PendingPromptRequests = Arc<Mutex<PendingPrompts>>;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_sdk_connection(
-    agent: AcpAgent,
+    agent: v2::DesktopAgent,
     provider: ProviderKind,
     cwd: std::path::PathBuf,
     mode: RuntimeMode,
@@ -459,6 +471,7 @@ async fn run_sdk_connection(
     reasoning_effort: Option<String>,
     thinking_mode: Option<String>,
     resume_session_id: Option<String>,
+    mut additional_directories: Vec<PathBuf>,
     client_mcp_config: (Vec<McpServer>, String),
     commands: smol::channel::Receiver<CommandMessage>,
     events: DriverEventSender,
@@ -474,6 +487,7 @@ async fn run_sdk_connection(
     let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashMap::new()));
     let pending_user_inputs: PendingAcpUserInputs = Arc::new(Mutex::new(HashMap::new()));
     let prompt_requests = Arc::new(Mutex::new(PendingPrompts {
+        attached_session: resume_session_id.clone(),
         user_inputs: Some(pending_user_inputs.clone()),
         ..PendingPrompts::default()
     }));
@@ -511,9 +525,34 @@ async fn run_sdk_connection(
                 let prompt_requests = prompt_requests.clone();
                 let stream_state = stream_state.clone();
                 async move |notification: UntypedMessage, _connection| {
+                    if notification.method() == "_waku/foreground" {
+                        let params = notification.params();
+                        let mut stream = stream_state.lock();
+                        let has_local = {
+                            let mut prompts = prompt_requests.lock();
+                            if prompts.attached_session.is_none() || params["sessionId"].as_str() != prompts.attached_session.as_deref() {
+                                return Ok(());
+                            }
+                            let active = matches!(params["update"]["state"].as_str(), Some("running" | "requires_action"));
+                            if active && !prompts.remote_foreground && prompts.is_empty() {
+                                prompts.user_input_stopped = false;
+                            }
+                            prompts.remote_foreground = active;
+                            if !active { prompts.finish_if_idle(); }
+                            !prompts.is_empty()
+                        };
+                        deerflow_tasks::receive_update(&mut stream, deerflow_tasks::EarlyUpdate::Foreground(params.clone()), has_local, &events)?;
+                    }
                     if notification.method() == "_deerflow/executions/updated" {
                         let mut stream = stream_state.lock();
                         deerflow_tasks::receive_update(&mut stream,deerflow_tasks::EarlyUpdate::Lifecycle(notification.params().clone()),!prompt_requests.lock().is_empty(),&events)?;
+                    }
+                    if notification.method() == "_deerflow/runtime/status_changed" {
+                        // Attach queues an initial snapshot. Once attached, invalidations
+                        // remain independent of prompt/replay output buffering.
+                        if let Some(tasks) = &stream_state.lock().deerflow_tasks {
+                            tasks.status_changed(notification.params(), &events);
+                        }
                     }
                     if notification.method() == "_deerflow/steering/target" {
                         deerflow_steering::receive_target(&mut stream_state.lock(), notification.params(), &events);
@@ -556,18 +595,18 @@ async fn run_sdk_connection(
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
             let client_capabilities = ClientCapabilities::new().terminal(false).meta(deerflow_user_input::capability());
             let initialize = connection
-                .send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(client_capabilities)
-                        .client_info(Implementation::new("waku", env!("CARGO_PKG_VERSION"))),
-                )
+                .send_request(crate::acp_session::initialize_request(client_capabilities))
                 .block_task()
                 .await?;
+            let skipped_mcp = Arc::new(Mutex::new(Vec::<String>::new()));
             let ((session_id, _modes, config_options), mut mcp_revision) =
                 apply_session_mcp(client_mcp_config, async |servers| {
+                    let (servers, skipped) = filter_supported_mcp_servers(&initialize, servers);
+                    *skipped_mcp.lock() = skipped;
                     establish_session(&connection, &initialize, resume_session_id.as_deref(),
-                        &cwd, &servers, &suppress_session_updates).await
+                        &cwd, &additional_directories, &servers, &suppress_session_updates).await
                 }).await?;
+            prompt_requests.lock().attached_session = Some(session_id.to_string());
             let approval_config_id = deerflow_approval_option(config_options.as_deref())
                 .map(|option| option.id.to_string())
                 .unwrap_or_else(|| "tool_approval".to_owned());
@@ -606,6 +645,13 @@ async fn run_sdk_connection(
                     native_session_id.clone(),
                 )),
             });
+            let skipped = std::mem::take(&mut *skipped_mcp.lock());
+            if !skipped.is_empty() {
+                let _ = events.send(DriverEvent::Error(format!(
+                    "当前 Agent 不支持该远程 MCP 传输方式（如 SSE），已跳过：{}",
+                    skipped.join("、")
+                )));
+            }
             let task_connection = (provider == ProviderKind::DeerFlow).then(|| deerflow_tasks::TaskConnection::new(&initialize, &native_session_id, &events));
             stream_state.lock().deerflow_tasks = task_connection.as_ref().map(deerflow_tasks::TaskConnection::notifications);
             if provider == ProviderKind::DeerFlow {
@@ -672,8 +718,13 @@ async fn run_sdk_connection(
                             continue;
                         }
                         let _ = events.send(DriverEvent::TurnStarted);
-                        if let Err(error) = refresh_session_mcp(&connection, &session_id, &cwd, &mut mcp_revision).await {
-                            let _ = events.send(DriverEvent::Error(format!("当前会话应用 MCP 配置失败：{error}")));
+                        if let Err(error) = check_workspace_capability(&initialize, &additional_directories) {
+                            let _ = events.send(DriverEvent::Error(error.to_string()));
+                            let _ = events.send(DriverEvent::TurnFinished { success: false, summary: None });
+                            continue;
+                        }
+                        if let Err(error) = refresh_session_mcp(&connection, &initialize, &session_id, &cwd, &additional_directories, &mut mcp_revision, &events).await {
+                            let _ = events.send(DriverEvent::Error(format!("当前会话应用工作目录或 MCP 配置失败：{error}")));
                             let _ = events.send(DriverEvent::TurnFinished { success: false, summary: None });
                             continue;
                         }
@@ -682,6 +733,7 @@ async fn run_sdk_connection(
                             &session_id,
                             text,
                             &attachments,
+                            initialize.agent_capabilities.prompt_capabilities.audio,
                             &prompt_requests,
                             &events,
                             &native_session_id,
@@ -743,7 +795,7 @@ async fn run_sdk_connection(
                             let _ = reply.send(Err("Tool approval change expired before it could be sent".into()));
                             continue;
                         }
-                        if !prompt_requests.lock().is_empty() {
+                        if prompt_requests.lock().busy() {
                             let _ = reply.send(Err("Tool approvals can only change while the DeerFlow session is idle".into()));
                             continue;
                         }
@@ -754,12 +806,25 @@ async fn run_sdk_connection(
                         }
                     }
                     CommandMessage::Options(options) => {
-                        if !prompt_requests.lock().is_empty() {
+                        if prompt_requests.lock().busy() {
                             let _ = events.send(DriverEvent::Error("Wait for the current turn before changing model settings.".into()));
                             if let Some(options) = &stream_state.lock().deerflow_config_options {
                                 report_deerflow_models(options, &events);
                             }
                             continue;
+                        }
+                        if let Some(roots) = options.additional_directories
+                            && roots != additional_directories
+                        {
+                            additional_directories = roots;
+                            mcp_revision = None;
+                            let result = match check_workspace_capability(&initialize, &additional_directories) {
+                                Ok(()) => refresh_session_mcp(&connection, &initialize, &session_id, &cwd, &additional_directories, &mut mcp_revision, &events).await,
+                                Err(error) => Err(error.into()),
+                            };
+                            if let Err(error) = result {
+                                let _ = events.send(DriverEvent::Error(format!("更新工作目录失败：{error}")));
+                            }
                         }
                         model = options.model;
                         reasoning_effort = options.reasoning_effort;
@@ -780,7 +845,7 @@ async fn run_sdk_connection(
                             || !matches!(method.as_str(), "_deerflow/history/turns" | "_deerflow/history/fork" | "_deerflow/history/rewind")
                             || params["sessionId"] != native_session_id
                             || Instant::now() >= deadline
-                            || !prompt_requests.lock().is_empty()
+                            || prompt_requests.lock().busy()
                             || !pending_permissions.lock().is_empty()
                             || !pending_user_inputs.lock().is_empty()
                         {
@@ -807,25 +872,21 @@ async fn run_sdk_connection(
                     }
                     CommandMessage::DeleteSession(expected, reply) => {
                         if expected != native_session_id {
-                            let _ = reply.send(Err("rejected: Native session identity mismatch".into()));
+                            let _ = reply.send(Err(SessionDeleteError::Rejected("会话后端身份不匹配，未执行删除".into())));
                             continue;
                         }
-                        let request = UntypedMessage::new("session/delete", json!({"sessionId": native_session_id}));
-                        match request {
-                            Ok(request) => {
-                                let fallback = reply.clone();
-                                if let Err(error) = connection.send_request(request).on_receiving_result(async move |result| {
-                                    let _ = reply.send(result.map(|_| ()).map_err(|error| {
-                                        let code: i32 = error.code.into();
-                                        let outcome = if matches!(code, -32600 | -32601 | -32602 | -32000 | -32010 | -32011) { "rejected" } else { "unknown" };
-                                        format!("{outcome}: {error}")
-                                    }));
-                                    Ok(())
-                                }) {
-                                    let _ = fallback.send(Err(error.to_string()));
-                                }
-                            }
-                            Err(error) => { let _ = reply.send(Err(error.to_string())); }
+                        let request = DeleteSessionRequest::new(session_id.clone());
+                        let fallback = reply.clone();
+                        if let Err(error) = connection.send_request(request).on_receiving_result(async move |result| {
+                            let _ = reply.send(result.map(|_| ()).map_err(session_delete_error));
+                            Ok(())
+                        }) {
+                            let failure = if connection.is_incoming_closed() {
+                                SessionDeleteError::Disconnected
+                            } else {
+                                session_delete_error(error)
+                            };
+                            let _ = fallback.send(Err(failure));
                         }
                     }
                     CommandMessage::Shutdown => break,
@@ -836,6 +897,19 @@ async fn run_sdk_connection(
             Ok(())
         })
         .await
+}
+
+fn session_delete_error(error: agent_client_protocol::Error) -> SessionDeleteError {
+    if agent_client_protocol::is_incoming_transport_closed(&error) {
+        SessionDeleteError::Disconnected
+    } else if matches!(
+        i32::from(error.code),
+        -32600 | -32601 | -32602 | -32000 | -32010 | -32011
+    ) {
+        SessionDeleteError::Rejected(error.to_string())
+    } else {
+        SessionDeleteError::Unconfirmed(error.to_string())
+    }
 }
 
 fn deerflow_history_capability(initialize: &Value) -> bool {
@@ -1016,6 +1090,7 @@ async fn establish_session(
     initialize: &InitializeResponse,
     resume_session_id: Option<&str>,
     cwd: &Path,
+    additional_directories: &[PathBuf],
     client_mcp_servers: &[McpServer],
     suppress_session_updates: &AtomicBool,
 ) -> agent_client_protocol::Result<(
@@ -1023,6 +1098,9 @@ async fn establish_session(
     Option<SessionModeState>,
     Option<Vec<SessionConfigOption>>,
 )> {
+    check_workspace_capability(initialize, additional_directories)?;
+    let (client_mcp_servers, _) =
+        filter_supported_mcp_servers(initialize, client_mcp_servers.to_vec());
     if let Some(existing) = resume_session_id {
         let mut failures = Vec::new();
         if initialize
@@ -1034,6 +1112,7 @@ async fn establish_session(
             match connection
                 .send_request(
                     ResumeSessionRequest::new(existing.to_owned(), cwd)
+                        .additional_directories(additional_directories.to_vec())
                         .mcp_servers(client_mcp_servers.to_vec()),
                 )
                 .block_task()
@@ -1056,6 +1135,7 @@ async fn establish_session(
             let response = connection
                 .send_request(
                     LoadSessionRequest::new(existing.to_owned(), cwd)
+                        .additional_directories(additional_directories.to_vec())
                         .mcp_servers(client_mcp_servers.to_vec()),
                 )
                 .block_task()
@@ -1090,7 +1170,7 @@ async fn establish_session(
     }
 
     let response = connection
-        .send_request(NewSessionRequest::new(cwd).mcp_servers(client_mcp_servers.to_vec()))
+        .send_request(NewSessionRequest::new(cwd).additional_directories(additional_directories.to_vec()).mcp_servers(client_mcp_servers.to_vec()))
         .block_task()
         .await?;
     Ok((response.session_id, response.modes, response.config_options))
@@ -1120,19 +1200,59 @@ async fn apply_session_mcp<T>(
     apply(Vec::new()).await.map(|value| (value, None))
 }
 
+fn check_workspace_capability(initialize: &InitializeResponse, roots: &[PathBuf]) -> agent_client_protocol::Result<()> {
+    if !roots.is_empty() && initialize.agent_capabilities.session_capabilities.additional_directories.is_none() {
+        return Err(agent_client_protocol::Error::invalid_params().data("The connected agent does not support additional workspace directories."));
+    }
+    Ok(())
+}
+
+fn filter_supported_mcp_servers(
+    initialize: &InitializeResponse,
+    servers: Vec<McpServer>,
+) -> (Vec<McpServer>, Vec<String>) {
+    let caps = &initialize.agent_capabilities.mcp_capabilities;
+    let mut supported = Vec::with_capacity(servers.len());
+    let mut skipped = Vec::new();
+    for server in servers {
+        match &server {
+            McpServer::Stdio(_) => supported.push(server),
+            McpServer::Http(http) if caps.http => supported.push(server),
+            McpServer::Http(http) => skipped.push(http.name.clone()),
+            McpServer::Sse(sse) if caps.sse => supported.push(server),
+            McpServer::Sse(sse) => skipped.push(sse.name.clone()),
+            _ => {}
+        }
+    }
+    (supported, skipped)
+}
+
 async fn refresh_session_mcp(
     connection: &ConnectionTo<Agent>,
+    initialize: &InitializeResponse,
     session_id: &SessionId,
     cwd: &std::path::Path,
+    additional_directories: &[PathBuf],
     applied_revision: &mut Option<String>,
+    events: &DriverEventSender,
 ) -> anyhow::Result<()> {
     let config = smol::unblock(crate::deerflow_config::client_mcp_servers).await;
     if applied_revision.as_ref() != Some(&config.1) {
+        let skipped_mcp = Arc::new(Mutex::new(Vec::<String>::new()));
         // Resume rebinds under the idle session lease, without replaying the transcript.
         let (_, revision) = apply_session_mcp(config, async |servers| {
-            connection.send_request(ResumeSessionRequest::new(session_id.clone(), cwd).mcp_servers(servers))
+            let (servers, skipped) = filter_supported_mcp_servers(initialize, servers);
+            *skipped_mcp.lock() = skipped;
+            connection.send_request(ResumeSessionRequest::new(session_id.clone(), cwd).additional_directories(additional_directories.to_vec()).mcp_servers(servers))
                 .block_task().await
         }).await?;
+        let skipped = std::mem::take(&mut *skipped_mcp.lock());
+        if !skipped.is_empty() {
+            let _ = events.send(DriverEvent::Error(format!(
+                "当前 Agent 不支持该远程 MCP 传输方式（如 SSE），已跳过：{}",
+                skipped.join("、")
+            )));
+        }
         *applied_revision = revision;
     }
     Ok(())
@@ -1487,12 +1607,16 @@ fn send_prompt(
     session_id: &SessionId,
     text: String,
     attachments: &[crate::model::MessageAttachment],
+    supports_audio: bool,
     prompt_requests: &PendingPromptRequests,
     events: &DriverEventSender,
     native_session_id: &str,
     stream_state: Arc<Mutex<AcpStreamState>>,
 ) -> agent_client_protocol::Result<()> {
     stream_state.lock().produced_content = false;
+    if !supports_audio && attachments.iter().any(|attachment| audio_mime(&attachment.name).is_some()) {
+        return Err(image_attachment_error("当前 Agent 未声明音频输入能力。请在模型设置中启用支持音频输入的模型。"));
+    }
     let content = deerflow_prompt_content(text, attachments, &waku_protocol::identity::desktop_data_directory())?;
     let mut request = PromptRequest::new(session_id.clone(), content);
     let foreground_id = {
@@ -1522,7 +1646,7 @@ fn send_prompt(
     let callback_foreground = foreground_id.clone();
     let registered = sent.on_receiving_result(async move |result| {
         let stream_state = callback_stream;
-        let settled = settle_prompt_request(&callback_requests, &callback_request_id);
+        let (removed, settled) = callback_requests.lock().remove_request(&callback_request_id);
         if let Some(id) = &callback_foreground {
             let mut stream = stream_state.lock();
             if let Some(state) = &mut stream.deerflow_steering {
@@ -1539,6 +1663,11 @@ fn send_prompt(
                 tasks.invalidate(&callback_events);
             }
             deerflow_tasks::flush_early_updates(&mut stream, false, &callback_events)?;
+        } else if removed && let Err(error) = result {
+            let message = deerflow_failure_message(&error)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Prompt failed: {error}"));
+            let _ = callback_events.send(DriverEvent::Error(message));
         }
         Ok(())
     });
@@ -1697,6 +1826,14 @@ fn deerflow_prompt_content(
     Ok(content)
 }
 
+fn audio_mime(name: &str) -> Option<&'static str> {
+    match Path::new(name).extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "wav" | "wave" => Some("audio/wav"),
+        "mp3" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
 fn deerflow_text_attachments(
     attachments: &[crate::model::MessageAttachment],
     data_root: &Path,
@@ -1715,6 +1852,7 @@ fn deerflow_text_attachments(
     let mut result = Vec::new();
     let mut total = 0;
     let mut document_total = 0;
+    let mut audio_total = 0;
     for attachment in files {
         let extension = Path::new(&attachment.name)
             .extension()
@@ -1729,8 +1867,9 @@ fn deerflow_text_attachments(
             "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
             _ => None,
         };
+        let audio = audio_mime(&attachment.name);
         if attachment.is_dir
-            || !matches!(
+            || audio.is_none() && !matches!(
                 extension.as_str(),
                 "txt"
                     | "md"
@@ -1747,7 +1886,7 @@ fn deerflow_text_attachments(
             )
         {
             return Err(image_attachment_error(
-                "Supported files: UTF-8 text, PDF, DOCX and XLSX. Directories and other binary formats are not supported.",
+                "Supported files: UTF-8 text, PDF, DOCX, XLSX, WAV and MP3. Use the workspace menu to add a directory.",
             ));
         }
         if attachment.name.len() > 255
@@ -1778,14 +1917,16 @@ fn deerflow_text_attachments(
         let metadata = file
             .metadata()
             .map_err(|_| image_attachment_error("Could not inspect attachment."))?;
-        let limit: u64 = if document_mime.is_some() {
+        let limit: u64 = if audio.is_some() {
+            20 * 1024 * 1024
+        } else if document_mime.is_some() {
             8 * 1024 * 1024
         } else {
             1024 * 1024
         };
         if !metadata.is_file() || metadata.len() > limit {
             return Err(image_attachment_error(
-                "Attachments must be regular files: text up to 1 MiB; PDF/DOCX/XLSX up to 8 MiB.",
+                "Attachments must be regular files: text up to 1 MiB; PDF/DOCX/XLSX up to 8 MiB; audio up to 20 MiB.",
             ));
         }
         let mut bytes = Vec::new();
@@ -1796,6 +1937,16 @@ fn deerflow_text_attachments(
             return Err(image_attachment_error(
                 "Attachment grew beyond its size limit.",
             ));
+        }
+        if let Some(mime) = audio {
+            audio_total += bytes.len();
+            if bytes.is_empty() || audio_total > 40 * 1024 * 1024 {
+                return Err(image_attachment_error("Audio files must be nonempty and no larger than 40 MiB in total."));
+            }
+            result.push(ContentBlock::Audio(agent_client_protocol::schema::v1::AudioContent::new(
+                base64::engine::general_purpose::STANDARD.encode(bytes), mime,
+            )));
+            continue;
         }
         let mut uri = url::Url::parse("attachment:///").expect("fixed attachment URI");
         uri.path_segments_mut()
@@ -2086,6 +2237,14 @@ fn handle_permission_request(
     if events
         .send(DriverEvent::Permission {
             request_id: request_id.clone(),
+            external_acp_parent_id: if provider == ProviderKind::DeerFlow {
+                params.pointer("/_meta/deerflow/externalAcpParentId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            },
             title,
             detail,
             options,
@@ -2108,6 +2267,34 @@ fn handle_session_update(
 ) -> agent_client_protocol::Result<()> {
     let update = serde_json::to_value(notification.update)?;
     let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    let projection = notification.meta.as_ref();
+    if let Some(replace) = projection
+        .and_then(|meta| meta.get("_wakuMessageReplace"))
+        .and_then(Value::as_bool)
+        && let Some(message_id) = update["messageId"].as_str()
+        && matches!(kind, Some("agent_message_chunk" | "agent_thought_chunk"))
+    {
+        let reasoning = kind == Some("agent_thought_chunk");
+        let text = if reasoning {
+            update.pointer("/content/text").and_then(Value::as_str).map(str::to_owned)
+        } else {
+            crate::acp_session::content_markdown(&update["content"], state.image_store.as_deref())
+        };
+        if let Some(text) = text.or_else(|| replace.then(String::new)) {
+            state.produced_content = true;
+            let _ = events.send(DriverEvent::AcpMessage(crate::model::AcpMessage {
+                message_id: message_id.to_owned(),
+                reasoning,
+                replace,
+                text,
+                legacy_delta: projection
+                    .and_then(|meta| meta.get("_wakuMessageLegacyDelta"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }));
+        }
+        return Ok(());
+    }
     if matches!(
         kind,
         Some(
@@ -2146,7 +2333,7 @@ fn handle_session_update(
                 let _ = events.send(DriverEvent::ReasoningDelta(text.to_owned()));
             }
         }
-        Some("tool_call" | "tool_call_update") => tool_activity(&update, events, state),
+        Some("tool_call" | "tool_call_update") => tool_activity(provider, &update, events, state),
         Some("plan") => {
             let entries = update.get("entries").and_then(Value::as_array);
             let completed = entries.map_or(0, |entries| {
@@ -2216,12 +2403,17 @@ fn handle_session_update(
             }
         }
         Some("session_info_update") => {
-            if update.get("title").is_some() {
-                let title = update
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let _ = events.send(DriverEvent::AutoTitleUpdated(title));
+            if let Some(title) = update.get("title") {
+                // Older DeerFlow agents send an empty string on every resume.
+                // An explicit ACP null still requests a title reset.
+                if provider == ProviderKind::DeerFlow
+                    && title.as_str().is_some_and(|value| value.trim().is_empty())
+                {
+                    return Ok(());
+                }
+                let _ = events.send(DriverEvent::AutoTitleUpdated(
+                    title.as_str().map(str::to_owned),
+                ));
             }
         }
         Some("usage_update") => {
@@ -2257,11 +2449,19 @@ struct AcpStreamState {
     deerflow_tasks: Option<deerflow_tasks::NotificationState>,
     deerflow_early: deerflow_tasks::EarlyUpdates,
     deerflow_buffering: bool,
-    tools: HashMap<String, (ActivityKind, String)>,
+    remote_foreground: bool,
+    tools: HashMap<String, AcpTool>,
     /// Whether the running turn has produced anything visible. A turn that
     /// ends having produced nothing is the shape a swallowed provider error
     /// takes, which is what makes a native failure worth looking up.
     produced_content: bool,
+}
+
+#[derive(Clone)]
+struct AcpTool {
+    kind: ActivityKind,
+    title: String,
+    external: Option<ExternalAcpActivity>,
 }
 
 /// Pull the agent's explanation out of a permission request's tool call.
@@ -2299,7 +2499,18 @@ fn truncate(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpStreamState) {
+fn external_acp_text(blocks: &Value) -> Option<Value> {
+    let mut texts = Vec::new();
+    for block in blocks.as_array()? {
+        if block["type"] != "content" || block["content"]["type"] != "text" {
+            return None;
+        }
+        texts.push(block["content"]["text"].as_str()?);
+    }
+    (!texts.is_empty()).then(|| Value::String(texts.join("\n\n")))
+}
+
+fn tool_activity(provider: ProviderKind, update: &Value, events: &impl DriverEventSink, state: &mut AcpStreamState) {
     let id = update
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -2313,16 +2524,11 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
 
     let wire_kind = update.get("kind").and_then(Value::as_str);
     let wire_title = update.get("title").and_then(Value::as_str);
-    let stored = id.as_ref().and_then(|id| {
-        if complete {
-            state.tools.remove(id)
-        } else {
-            state.tools.get(id).cloned()
-        }
-    });
+    let stored = id.as_ref().and_then(|id| state.tools.remove(id))
+        .filter(|_| update["sessionUpdate"] == "tool_call_update");
     let mut kind = wire_kind
         .map(classify)
-        .or_else(|| stored.as_ref().map(|(kind, _)| *kind))
+        .or_else(|| stored.as_ref().map(|tool| tool.kind))
         .unwrap_or(ActivityKind::Tool);
     if matches!(kind, ActivityKind::Search | ActivityKind::Tool)
         && let Some(wire_title) = wire_title
@@ -2339,24 +2545,43 @@ fn tool_activity(update: &Value, events: &impl DriverEventSink, state: &mut AcpS
                 .filter(|title| !title.is_empty())
                 .map(str::to_owned)
         })
-        .or_else(|| stored.map(|(_, title)| title))
+        .or_else(|| stored.as_ref().map(|tool| tool.title.clone()))
         .unwrap_or_else(|| "Tool".to_owned());
-    if !complete && let Some(id) = id.as_ref() {
-        state.tools.insert(id.clone(), (kind, title.clone()));
+
+    let mut external = stored.and_then(|tool| tool.external);
+    if external.is_none() && provider == ProviderKind::DeerFlow && wire_title == Some("invoke_acp_agent") {
+        external = arguments.and_then(ExternalAcpActivity::from_input);
     }
 
     let output = update
         .get("content")
         .filter(|value| !value.is_null())
         .or_else(|| update.get("rawOutput").filter(|value| !value.is_null()));
-    let item =
-        activity::tool_activity(id, kind, title, arguments, output, output, failed, complete)
+    let visible_text = external.as_ref().and_then(|_| output.and_then(external_acp_text));
+    let mut item =
+        activity::tool_activity(id.clone(), kind, title.clone(), arguments, visible_text.as_ref().or(output), output, failed, complete)
             .with_tool_name(
                 arguments
                     .and_then(|input| input.get("tool_name"))
                     .and_then(Value::as_str)
                     .or_else(|| wire_title.filter(|title| title.starts_with("mcp__"))),
             );
+    if let Some(activity) = external.as_mut() {
+        activity.started_at = activity.started_at.or_else(|| update.pointer("/_meta/deerflow/externalStartedAt").and_then(Value::as_u64));
+        if let Some(latest) = update.pointer("/_meta/deerflow/externalToolActivity").and_then(Value::as_str).filter(|v| !v.trim().is_empty()) {
+            activity.latest_activity = Some(truncate(latest, 160));
+        }
+        if let Some(input) = arguments {
+            item.set_external_acp_description(input);
+        }
+        if complete && update.pointer("/_meta/deerflow/receipt/state").and_then(Value::as_str) != Some("uncertain") {
+            activity.outcome = Some(activity.terminal_outcome(failed, item.output.as_deref()));
+        }
+        item.external_acp = Some(activity.clone());
+    }
+    if !complete && let Some(id) = id {
+        state.tools.insert(id, AcpTool { kind, title, external });
+    }
     let _ = events.send(DriverEvent::RichActivity(item));
 }
 
@@ -2375,7 +2600,7 @@ impl DriverControl for AcpDriver {
     fn delete_session(
         &self,
         expected_native_session_id: String,
-    ) -> crossbeam_channel::Receiver<Result<(), String>> {
+    ) -> crossbeam_channel::Receiver<Result<(), SessionDeleteError>> {
         let (reply, result) = crossbeam_channel::bounded(1);
         if self
             .commands
@@ -2385,7 +2610,7 @@ impl DriverControl for AcpDriver {
             ))
             .is_err()
         {
-            let _ = reply.send(Err("The DeerFlow ACP connection is closed".into()));
+            let _ = reply.send(Err(SessionDeleteError::Disconnected));
         }
         result
     }
@@ -2625,6 +2850,7 @@ mod tests {
                     Some("original-session"),
                     &cwd,
                     &[],
+                    &[],
                     &suppression_state,
                 )
                 .await
@@ -2641,7 +2867,7 @@ mod tests {
     }
 
     #[test]
-    fn deerflow_passes_client_mcp_servers_to_new_resume_and_load() {
+    fn deerflow_passes_workspace_roots_and_mcp_servers_to_new_resume_and_load() {
         use agent_client_protocol::schema::v1::{
             EnvVariable, HttpHeader, LoadSessionResponse, McpServerHttp, McpServerSse,
             McpServerStdio, NewSessionResponse, ResumeSessionResponse,
@@ -2667,7 +2893,7 @@ mod tests {
             ("resume", Some("session-1"), true),
             ("load", Some("session-1"), false),
         ] {
-            let calls = Arc::new(Mutex::new(Vec::<(&'static str, Vec<McpServer>)>::new()));
+            let calls = Arc::new(Mutex::new(Vec::<(&'static str, Vec<McpServer>, Vec<PathBuf>)>::new()));
             let new_calls = calls.clone();
             let resume_calls = calls.clone();
             let load_calls = calls.clone();
@@ -2677,7 +2903,7 @@ mod tests {
                     async move |request: NewSessionRequest,
                                 responder: Responder<NewSessionResponse>,
                                 _connection| {
-                        new_calls.lock().push(("new", request.mcp_servers));
+                        new_calls.lock().push(("new", request.mcp_servers, request.additional_directories));
                         responder.respond(NewSessionResponse::new("session-1"))
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2686,7 +2912,7 @@ mod tests {
                     async move |request: ResumeSessionRequest,
                                 responder: Responder<ResumeSessionResponse>,
                                 _connection| {
-                        resume_calls.lock().push(("resume", request.mcp_servers));
+                        resume_calls.lock().push(("resume", request.mcp_servers, request.additional_directories));
                         responder.respond(ResumeSessionResponse::new())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2695,7 +2921,7 @@ mod tests {
                     async move |request: LoadSessionRequest,
                                 responder: Responder<LoadSessionResponse>,
                                 _connection| {
-                        load_calls.lock().push(("load", request.mcp_servers));
+                        load_calls.lock().push(("load", request.mcp_servers, request.additional_directories));
                         responder.respond(LoadSessionResponse::new())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2705,7 +2931,7 @@ mod tests {
                 "agentCapabilities": {
                     "loadSession": true,
                     "mcpCapabilities": {"http": true, "sse": true},
-                    "sessionCapabilities": {"resume": if resume_capability { json!({}) } else { Value::Null }}
+                    "sessionCapabilities": {"additionalDirectories": {}, "resume": if resume_capability { json!({}) } else { Value::Null }}
                 }
             }))
             .unwrap();
@@ -2716,14 +2942,104 @@ mod tests {
                     &initialize,
                     existing,
                     &cwd,
+                    &[cwd.join("shared")],
                     &servers,
                     &suppression,
                 )
                 .await
             }))
             .unwrap();
-            assert_eq!(*calls.lock(), [(expected_method, servers.clone())]);
+            assert_eq!(*calls.lock(), [(expected_method, servers.clone(), vec![cwd.join("shared")])]);
         }
+    }
+
+    #[test]
+    fn v2_filters_unsupported_sse_mcp_servers_during_establish_and_refresh() {
+        use agent_client_protocol::schema::v1::{HttpHeader, McpServerHttp, McpServerSse, McpServerStdio};
+        let cwd = std::env::temp_dir();
+        let servers = vec![
+            McpServer::Stdio(McpServerStdio::new("stdio-one", cwd.join("mcp-server"))),
+            McpServer::Http(
+                McpServerHttp::new("http-one", "https://example.invalid/mcp")
+                    .headers(vec![HttpHeader::new("X-Key", "val")]),
+            ),
+            McpServer::Sse(McpServerSse::new("sse-one", "https://example.invalid/events")),
+        ];
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let seen_requests = seen.clone();
+        let agent = Agent.v2().on_receive_request(
+            async move |request: UntypedMessage, responder: Responder<Value>, _connection| {
+                let method = request.method().to_owned();
+                let params = request.params().clone();
+                if method == "initialize" {
+                    return responder.respond(json!({
+                        "protocolVersion": 2,
+                        "info": {"name": "v2-fixture", "version": "1"},
+                        "capabilities": {
+                            "session": {
+                                "mcp": {"stdio": {}, "http": {}},
+                                "additionalDirectories": {}
+                            }
+                        }
+                    }));
+                }
+                let names = params["mcpServers"]
+                    .as_array()
+                    .unwrap_or(&Vec::new())
+                    .iter()
+                    .filter_map(|item| item["name"].as_str().map(str::to_owned))
+                    .collect();
+                seen_requests.lock().push((method, names));
+                responder.respond(json!({"sessionId": "session-v2"}))
+            },
+            agent_client_protocol::on_receive_request!(),
+        );
+        let desktop_agent = v2::DesktopAgent::new(agent);
+        let suppression = AtomicBool::new(false);
+        smol::block_on(Client.builder().connect_with(desktop_agent, async |connection| {
+            let initialize = connection
+                .send_request(crate::acp_session::initialize_request(
+                    ClientCapabilities::new().terminal(false),
+                ))
+                .block_task()
+                .await?;
+            assert!(initialize.agent_capabilities.mcp_capabilities.http);
+            assert!(!initialize.agent_capabilities.mcp_capabilities.sse);
+            let (filtered, skipped) = filter_supported_mcp_servers(&initialize, servers.clone());
+            assert_eq!(skipped, vec!["sse-one".to_owned()]);
+            let (session_id, _, _) = establish_session(
+                &connection,
+                &initialize,
+                None,
+                &cwd,
+                &[],
+                &servers,
+                &suppression,
+            )
+            .await?;
+            assert_eq!(session_id.to_string(), "session-v2");
+            connection
+                .send_request(
+                    ResumeSessionRequest::new(session_id, &cwd).mcp_servers(filtered),
+                )
+                .block_task()
+                .await?;
+            Ok::<_, agent_client_protocol::Error>(())
+        }))
+        .unwrap();
+        assert_eq!(
+            *seen.lock(),
+            [
+                (
+                    "session/new".to_owned(),
+                    vec!["stdio-one".to_owned(), "http-one".to_owned()]
+                ),
+                (
+                    "session/resume".to_owned(),
+                    vec!["stdio-one".to_owned(), "http-one".to_owned()]
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -3720,6 +4036,18 @@ mod tests {
     }
 
     #[test]
+    fn deerflow_audio_attachment_uses_an_acp_audio_block() {
+        let root = std::env::temp_dir().join(format!("deerflow-acp-audio-{}", uuid::Uuid::new_v4()));
+        let data = b"RIFF....WAVEfmt ";
+        let mut clip = stored_image_attachment(&root, "voice.WAV", data);
+        clip.is_image = false;
+        let content = deerflow_prompt_content(String::new(), &[clip], &root).unwrap();
+        assert_eq!(serde_json::to_value(&content[1]).unwrap(),
+            json!({"type":"audio","mimeType":"audio/wav","data":base64::engine::general_purpose::STANDARD.encode(data)}));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn deerflow_text_resources_are_explicit_bounded_utf8_snapshots() {
         let root = std::env::temp_dir().join(format!("deerflow-acp-text-{}", uuid::Uuid::new_v4()));
         let mut file =
@@ -4309,6 +4637,55 @@ mod tests {
     }
 
     #[test]
+    fn external_acp_activity_tracks_only_the_correlated_deerflow_tool() {
+        use crate::model::ExternalAcpOutcome;
+        let (events, rx) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState::default();
+        let start = json!({"sessionUpdate":"tool_call", "toolCallId":"a", "title":"invoke_acp_agent", "status":"pending","rawInput":{"agent":"agy","prompt":"check"}, "_meta":{"deerflow":{"externalStartedAt":100}}});
+        let call = |provider, update, state: &mut AcpStreamState| {
+            let notice = serde_json::from_value(json!({"sessionId":"s","update":update})).unwrap();
+            handle_session_update(provider, notice, &events, state).unwrap();
+            let DriverEvent::RichActivity(item) = rx.try_recv().unwrap() else { panic!("missing tool activity") };
+            item
+        };
+        assert!(call(ProviderKind::Cursor, start.clone(), &mut AcpStreamState::default()).external_acp.is_none());
+        let mut mcp = start.clone();
+        mcp["title"] = json!("mcp__foreign__invoke_acp_agent");
+        assert!(call(ProviderKind::DeerFlow, mcp, &mut AcpStreamState::default()).external_acp.is_none());
+        let initial = call(ProviderKind::DeerFlow, start.clone(), &mut state);
+        assert_eq!(initial.external_acp.unwrap().started_at, Some(100));
+        let child = json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","_meta":{"deerflow":{"externalToolActivity":"Read weather"}}});
+        let sent = call(ProviderKind::DeerFlow, child, &mut state);
+        assert_eq!(sent.external_acp.unwrap().latest_activity.as_deref(), Some("Read weather"));
+        let update = |id: &str,status: &str,text: &str| json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":status,"content":[{"type":"content","content":{"type":"text","text":text}}]});
+        let unrelated = call(ProviderKind::DeerFlow, update("b","in_progress","External tool pretend: pending"), &mut state);
+        assert!(unrelated.external_acp.is_none());
+        let sent = call(ProviderKind::DeerFlow, update("a","in_progress","External tool pretend: pending"), &mut state);
+        assert_eq!(sent.external_acp.unwrap().latest_activity.as_deref(), Some("Read weather"));
+        let exact = "⚠ failed to construct executor: plan model not specified; you must specify a valid model";
+        let sent = call(ProviderKind::DeerFlow, update("a","completed",exact), &mut state);
+        let projection = sent.external_acp.unwrap();
+        assert_eq!(projection.latest_activity.as_deref(), Some("Read weather"));
+        assert_eq!(projection.started_at, Some(100));
+        assert_eq!(projection.outcome, Some(ExternalAcpOutcome::ReportedFailure));
+        assert_eq!(sent.output.as_deref(), Some(exact));
+        assert!(sent.complete && !sent.failed);
+        for (status, receipt, expected) in [
+            ("completed","completed",Some(ExternalAcpOutcome::Returned)),
+            ("failed","not_executed",Some(ExternalAcpOutcome::Failed)),
+            ("failed","uncertain",None),
+        ] {
+            call(ProviderKind::DeerFlow, start.clone(), &mut state);
+            let sent = call(ProviderKind::DeerFlow, json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":status,"_meta":{"deerflow":{"receipt":{"state":receipt}}}}), &mut state);
+            assert_eq!(sent.external_acp.unwrap().outcome, expected);
+        }
+        call(ProviderKind::DeerFlow, start, &mut state);
+        let reused = json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"read_file","status":"pending","rawInput":{"path":"notes.txt"}});
+        assert!(call(ProviderKind::DeerFlow, reused, &mut state).external_acp.is_none());
+        assert!(call(ProviderKind::DeerFlow, update("a","completed","done"), &mut state).external_acp.is_none());
+    }
+
+    #[test]
     fn typed_updates_preserve_text_reasoning_and_correlated_tools() {
         let (events, event_rx) = crossbeam_channel::unbounded();
         let mut state = AcpStreamState::default();
@@ -4346,6 +4723,26 @@ mod tests {
                 context_window: Some(500000),
             }
         ));
+    }
+
+    #[test]
+    fn deerflow_resume_title_updates_preserve_local_names() {
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState::default();
+        for update in [
+            json!({"sessionUpdate":"session_info_update", "updatedAt":"2026-12-01T00:00:00Z"}),
+            json!({"sessionUpdate":"session_info_update", "title":""}),
+            json!({"sessionUpdate":"session_info_update", "title":"  "}),
+            json!({"sessionUpdate":"session_info_update", "title":"原来的会话"}),
+            json!({"sessionUpdate":"session_info_update", "title":null}),
+        ] {
+            let notification = serde_json::from_value(json!({"sessionId":"s", "update":update})).unwrap();
+            handle_session_update(ProviderKind::DeerFlow, notification, &events, &mut state).unwrap();
+        }
+        let seen = received.try_iter().collect::<Vec<_>>();
+        assert!(matches!(seen.as_slice(), [
+            DriverEvent::AutoTitleUpdated(Some(title)), DriverEvent::AutoTitleUpdated(None)
+        ] if title == "原来的会话"));
     }
 
     #[test]

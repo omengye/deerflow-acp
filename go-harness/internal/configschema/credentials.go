@@ -209,6 +209,11 @@ type credentialFinder struct {
 
 // runtimeSettings lists the settings whose values the runtime resolves.
 func (f *credentialFinder) runtimeSettings(root *yaml.Node) {
+	for i, provider := range sequenceItems(mappingValue(root, "model_providers")) {
+		id := itemName(provider, "id", i)
+		f.add(provider, "api_key", "model_providers["+id+"].api_key", SecretName("MODEL_PROVIDER", id, "API_KEY"), false, "")
+		f.add(provider, "base_url", "model_providers["+id+"].base_url", SecretName("MODEL_PROVIDER", id, "BASE_URL"), true, "")
+	}
 	for i, model := range sequenceItems(mappingValue(root, "models")) {
 		name := itemName(model, "name", i)
 		f.add(model, "api_key", "models["+name+"].api_key", SecretName("MODEL", name, "API_KEY"), false, "")

@@ -7,6 +7,7 @@ import (
 
 	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/acp/delivery"
 )
 
 func backgroundAPIError(err error) error {
@@ -20,22 +21,40 @@ func backgroundAPIError(err error) error {
 	}
 }
 
-func (h *backgroundHost) task(ctx context.Context, actor harness.TaskActor, id string) (harness.BackgroundTask, error) {
+// BackgroundTaskMetadata identifies the accepted external agent even before its
+// process has started. Task-tree polling uses this view to avoid loading diffs.
+func (h *backgroundHost) BackgroundTaskMetadata(ctx context.Context, actor harness.TaskActor, id string) (harness.BackgroundTask, error) {
 	for range 3 {
 		task, err := h.service.Get(ctx, actor, id)
 		if err != nil {
 			return task, err
 		}
-		task.Resources, err = h.taskResources(ctx, actor, id)
+		binding, err := h.service.BindingForTask(ctx, actor, id)
+		if err != nil {
+			return task, err
+		}
+		_, spec, err := h.specs.Load(ctx, binding)
+		if err != nil {
+			return task, err
+		}
+		if job := spec.External; job != nil {
+			task.External = &harness.ExternalDelivery{Agent: job.Agent}
+			if job.SessionWorkspace && !job.Worktree {
+				task.External.Workspace = binding.Workspace
+			}
+		}
+		task.Resources, err = h.taskResources(ctx, id, spec.Extension)
 		if err != nil {
 			return task, err
 		}
 		if task.Status != "waiting_input" {
+			if task.Status == "running" {
+				if pending := h.externalPermissions.current(task.RootSessionID, id); pending != nil {
+					task.Status = "waiting_input"
+					task.Interaction = pending.interaction(task.Version)
+				}
+			}
 			return task, nil
-		}
-		binding, err := h.service.BindingForTask(ctx, actor, id)
-		if err != nil {
-			return task, err
 		}
 		pending, err := h.interactions.Interaction(ctx, actor, binding)
 		if err != nil {
@@ -52,7 +71,34 @@ func (h *backgroundHost) task(ctx context.Context, actor harness.TaskActor, id s
 
 func (h *backgroundHost) BackgroundTask(ctx context.Context, actor harness.TaskActor, id string) (out harness.BackgroundTask, err error) {
 	defer func() { err = backgroundAPIError(err) }()
-	return h.task(ctx, actor, id)
+	return h.externalTaskView(ctx, actor, id, true)
+}
+
+func (h *backgroundHost) externalTaskView(ctx context.Context, actor harness.TaskActor, id string, withDiff bool) (harness.BackgroundTask, error) {
+	out, err := h.BackgroundTaskMetadata(ctx, actor, id)
+	if err == nil && out.External != nil {
+		root := out.RootSessionID
+		if root == "" {
+			root = out.SessionID
+		}
+		var report *harness.ExternalDelivery
+		report, err = delivery.Read(h.dataDir, root, out.ID)
+		if report != nil {
+			out.External = report
+		}
+		if !withDiff {
+			for i := range out.External.Changes {
+				out.External.Changes[i].Diff = ""
+			}
+		}
+		if err == nil {
+			out.ExternalPending, err = h.externalPending(ctx, actor, out)
+			if out.ExternalPending != nil && out.Interaction != nil {
+				out.Interaction.Resumable = false
+			}
+		}
+	}
+	return out, err
 }
 
 func (h *backgroundHost) BackgroundTasks(ctx context.Context, actor harness.TaskActor, after string, limit int) (out []harness.BackgroundTask, err error) {
@@ -65,7 +111,7 @@ func (h *backgroundHost) BackgroundTasks(ctx context.Context, actor harness.Task
 		return nil, err
 	}
 	for i := range tasks {
-		tasks[i], err = h.task(ctx, actor, tasks[i].ID)
+		tasks[i], err = h.BackgroundTaskMetadata(ctx, actor, tasks[i].ID)
 		if err != nil {
 			return nil, err
 		}
@@ -84,7 +130,7 @@ func (h *backgroundHost) WaitBackgroundTask(ctx context.Context, actor harness.T
 	if err != nil && !(errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
 		return harness.BackgroundTask{}, err
 	}
-	return h.task(ctx, actor, id)
+	return h.BackgroundTaskMetadata(ctx, actor, id)
 }
 
 func (h *backgroundHost) CancelBackgroundTask(ctx context.Context, actor harness.TaskActor, id string) (out harness.BackgroundTask, err error) {
@@ -94,12 +140,15 @@ func (h *backgroundHost) CancelBackgroundTask(ctx context.Context, actor harness
 
 func (h *backgroundHost) ResumeBackgroundTask(ctx context.Context, actor harness.TaskActor, id string, version int64) (out harness.BackgroundTask, err error) {
 	defer func() { err = backgroundAPIError(err) }()
-	task, err := h.task(ctx, actor, id)
+	task, err := h.externalTaskView(ctx, actor, id, false)
 	if err != nil {
 		return out, err
 	}
 	if task.Version != version {
 		return out, harness.ErrExecutionConflict
+	}
+	if task.ExternalPending != nil {
+		return out, harness.ErrBackgroundUncertain
 	}
 	if task.Status == "waiting_input" && task.Interaction != nil && task.Interaction.Kind == "cancelled_roles" {
 		if !task.Interaction.Resumable || len(task.Interaction.WaitingInputs) != 0 {
@@ -115,6 +164,19 @@ func (h *backgroundHost) ResumeBackgroundTask(ctx context.Context, actor harness
 
 func (h *backgroundHost) ApproveBackgroundTask(ctx context.Context, actor harness.TaskActor, id string, request harness.TaskApproval) (out harness.BackgroundTask, err error) {
 	defer func() { err = backgroundAPIError(err) }()
+	if pending := h.externalPermissions.current(actor.SessionID, id); pending != nil {
+		task, err := h.service.Get(ctx, actor, id)
+		if err != nil {
+			return out, err
+		}
+		if !pending.acceptsVersion(request.TaskVersion, task) {
+			return out, harness.ErrExecutionConflict
+		}
+		if err = h.authorizeExternalReply(ctx, pending, request); err != nil {
+			return out, err
+		}
+		return task, nil
+	}
 	return h.service.ResolveApproval(ctx, actor, id, request)
 }
 
@@ -139,7 +201,7 @@ func (h *backgroundHost) AuthorizeBackgroundResources(ctx context.Context, actor
 	if err = h.authorizeResources(ctx, actor, id, taskVersion, resourceVersion); err != nil {
 		return out, err
 	}
-	return h.task(ctx, actor, id)
+	return h.BackgroundTaskMetadata(ctx, actor, id)
 }
 
 var _ harness.BackgroundResourceAuthorizer = (*backgroundHost)(nil)

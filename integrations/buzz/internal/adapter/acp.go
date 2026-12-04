@@ -236,10 +236,11 @@ func (t *turnTracker) apply(u map[string]any) {
 	}
 	if kind == "state_update" {
 		state, _ := u["state"].(string)
-		if state == "running" {
+		if state == "running" || state == "requires_action" {
 			t.running = true
 		}
 		if state == "idle" && t.running {
+			t.running = false
 			select {
 			case t.done <- u:
 			default:
@@ -264,7 +265,7 @@ func (t *turnTracker) apply(u map[string]any) {
 						t.messages[id] = append(t.messages[id], value)
 					}
 				}
-			} else if u["content"] == nil {
+			} else if content, present := u["content"]; present && content == nil {
 				t.messages[id] = nil
 			}
 		}
@@ -305,6 +306,7 @@ func (e *PromptError) Error() string { return e.Detail }
 
 type ACPClient struct {
 	Config         Config
+	openMu         sync.Mutex
 	mu             sync.Mutex
 	peer           *rpcPeer
 	cmd            *exec.Cmd
@@ -321,6 +323,8 @@ func NewACP(c Config) *ACPClient {
 	return &ACPClient{Config: c, turns: map[string]*turnTracker{}, attached: map[string]bool{}, stderr: bytesSink{}}
 }
 func (a *ACPClient) Open(ctx context.Context) error {
+	a.openMu.Lock()
+	defer a.openMu.Unlock()
 	a.mu.Lock()
 	if a.peer != nil {
 		select {
@@ -389,20 +393,23 @@ func (a *ACPClient) Open(ctx context.Context) error {
 	var response struct {
 		Version      int `json:"protocolVersion"`
 		Capabilities struct {
-			Session struct {
+			Session *struct {
 				Prompt map[string]any `json:"prompt"`
 			} `json:"session"`
 		} `json:"capabilities"`
 	}
 	err = peer.call(requestCtx, "initialize", map[string]any{"protocolVersion": 2, "info": map[string]string{"name": "buzz-deerflow-adapter-go", "version": "0.3.0"}, "capabilities": map[string]any{}}, &response)
-	if err != nil || response.Version != 2 || response.Capabilities.Session.Prompt == nil {
+	if err != nil || response.Version != 2 || response.Capabilities.Session == nil {
 		a.Close()
 		if err != nil {
 			return err
 		}
 		return errors.New("Bridge did not negotiate ACP v2 session support")
 	}
-	_, a.SupportsImages = response.Capabilities.Session.Prompt["image"]
+	_, supportsImages := response.Capabilities.Session.Prompt["image"]
+	a.mu.Lock()
+	a.SupportsImages = supportsImages
+	a.mu.Unlock()
 	return nil
 }
 func (a *ACPClient) Close() {
@@ -450,7 +457,11 @@ func (a *ACPClient) AttachOrCreate(ctx context.Context, existing string) (string
 			return existing, nil
 		}
 		var rpc *RPCError
-		if !errors.As(err, &rpc) || rpc.Code != -32602 || !strings.Contains(strings.ToLower(rpc.Message), "not found") {
+		if !errors.As(err, &rpc) {
+			return "", err
+		}
+		legacyNotFound := rpc.Code == -32602 && strings.Contains(strings.ToLower(rpc.Message), "not found")
+		if rpc.Code != -32002 && !legacyNotFound {
 			return "", err
 		}
 		delete(params, "sessionId")
@@ -499,6 +510,10 @@ func (a *ACPClient) Prompt(ctx context.Context, session string, blocks []map[str
 	err := peer.call(ackCtx, "session/prompt", map[string]any{"sessionId": session, "prompt": blocks}, nil)
 	ackCancel()
 	if err != nil {
+		var rejected *RPCError
+		if errors.As(err, &rejected) {
+			return "", &PromptError{Detail: fmt.Sprintf("prompt rejected by agent (ACP %d)", rejected.Code)}
+		}
 		return "", &PromptError{Detail: "prompt submission failed; execution outcome must be checked", Uncertain: true}
 	}
 	select {
@@ -510,7 +525,7 @@ func (a *ACPClient) Prompt(ctx context.Context, session string, blocks []map[str
 			return "", &PromptError{Detail: "Tool permission was declined by the Buzz adapter policy"}
 		}
 		reason, _ := idle["stopReason"].(string)
-		if reason == "_deerflow_error" || reason == "cancelled" {
+		if reason == "error" || reason == "_deerflow_error" || reason == "cancelled" {
 			return "", &PromptError{Detail: "DeerFlow task ended with " + reason}
 		}
 		return turn.text(), nil

@@ -110,15 +110,9 @@ pub(crate) fn discover_deerflow_models(binary: &Path) -> Vec<ProviderModel> {
         Err(_) => return Vec::new(),
     };
 
-    let client_info =
-        agent_client_protocol::schema::v1::Implementation::new("waku", env!("CARGO_PKG_VERSION"));
     let client_capabilities =
         agent_client_protocol::schema::v1::ClientCapabilities::new().terminal(false);
-    let initialize_req = agent_client_protocol::schema::v1::InitializeRequest::new(
-        agent_client_protocol::schema::ProtocolVersion::V1,
-    )
-    .client_capabilities(client_capabilities)
-    .client_info(client_info);
+    let initialize_req = crate::acp_session::initialize_request(client_capabilities);
 
     let session_cwd = cwd.clone();
     let probe = agent_client_protocol::Client

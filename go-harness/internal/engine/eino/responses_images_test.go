@@ -15,6 +15,7 @@ import (
 	chatapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
@@ -186,6 +187,99 @@ func TestResponsesImageGenerationSurvivesRestartAndContinuesEditing(t *testing.T
 	}
 }
 
+func TestResponsesToolArgumentRecoveryKeepsGeneratedImage(t *testing.T) {
+	ref, data := testImageAsset(t)
+	resolver := &testAssetResolver{ref: ref, data: data}
+	importer := &testModelImageImporter{ref: ref}
+	target := &recordingTool{}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input json.RawMessage         `json:"input"`
+			Tools []struct{ Type string } `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		call := calls.Add(1)
+		enabled := false
+		for _, item := range body.Tools {
+			enabled = enabled || item.Type == "image_generation"
+		}
+		repairing := call == 2 || call == 3
+		if enabled == repairing {
+			t.Errorf("request %d: image generation enabled=%v", call, enabled)
+		}
+		input := string(body.Input)
+		wantImages := 0
+		if call > 1 {
+			wantImages = 1
+		}
+		if strings.Count(input, "data:image/png;base64,"+testImageBase64) != wantImages ||
+			strings.Contains(input, "call_bad") || strings.Contains(input, "ig_private") {
+			t.Errorf("request %d: lost the completed image or replayed rejected provider items", call)
+		}
+		var output []any
+		switch call {
+		case 1, 2, 3:
+			if call == 1 {
+				output = append(output, map[string]any{"type": "image_generation_call", "id": "ig_private", "status": "completed", "result": testImageBase64, "output_format": "png"})
+			}
+			id, args := "call_bad", `{"value":`
+			if call == 3 {
+				id, args = "call_fixed", `{"value":"ok"}`
+			}
+			output = append(output, map[string]any{"type": "function_call", "call_id": id, "name": "read_workspace", "arguments": args})
+		case 4, 5:
+			if call == 4 && (!strings.Contains(input, "function_call_output") || !strings.Contains(input, "call_fixed")) {
+				t.Error("corrected local tool result was lost")
+			}
+			output = []any{map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "done"}}}}
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "extra request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeResponseAdapterEvent(w, map[string]any{"type": "response.completed", "response": map[string]any{
+			"status": "completed", "output": output, "usage": map[string]int{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+		}})
+	}))
+	defer server.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	imageEvents := 0
+	for _, id := range []string{"image-and-function", "followup-after-restart"} {
+		store, err := sqlite.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := newTestEngine(t, Config{
+			Provider: "openai", API: harness.ModelAPIResponses, Model: "fixture", BaseURL: server.URL + "/v1", APIKey: "fixture",
+			Media: harness.MediaConfig{ImageGenerationModels: []string{"fixture"}}, AssetResolver: resolver, ModelImageImporter: importer,
+			SessionStore: store, Tools: []tool.BaseTool{target},
+		})
+		req := request(id)
+		req.Session.Model = "fixture"
+		result, runErr := engine.Run(context.Background(), req, func(_ context.Context, event harness.RunEvent) error {
+			assertNoImageBytes(t, event)
+			if event.Kind == "image_delta" {
+				imageEvents++
+			}
+			return nil
+		}, allowTool)
+		closeErr := store.Close()
+		if runErr != nil || closeErr != nil || result.StopReason != "end_turn" {
+			t.Fatalf("%s: result=%+v err=%v", id, result, errors.Join(runErr, closeErr))
+		}
+	}
+	if calls.Load() != 5 || target.calls.Load() != 1 || imageEvents != 1 || importer.calls.Load() != 1 {
+		t.Fatalf("requests=%d executions=%d image events=%d imports=%d", calls.Load(), target.calls.Load(), imageEvents, importer.calls.Load())
+	}
+}
+
 func TestResponsesGeneratedImageDoesNotLeakProviderIdentityAcrossOrigins(t *testing.T) {
 	var response responses.Response
 	encoded, _ := json.Marshal(map[string]any{"output": []any{map[string]any{"type": "image_generation_call", "id": "ig_private", "status": "completed", "result": testImageBase64}}})
@@ -271,10 +365,7 @@ func TestResponsesPrivateModelCallsDoNotGenerateImages(t *testing.T) {
 	m := &trackedModel{media: &mediaProjection{model: "image", allowImageGeneration: true, policy: harness.MediaConfig{ImageGenerationModels: []string{"image"}}, importer: &testModelImageImporter{}, publish: func(context.Context, harness.Content) error { return nil }}}
 	for _, native := range []bool{false, true} {
 		m.nativeEndpoint = native
-		opts, err := m.providerOptions(nil, []model.Option{withResponsesImageGeneration(true)})
-		if err != nil {
-			t.Fatal(err)
-		}
+		opts := m.providerOptions([]model.Option{withResponsesImageGeneration(true)})
 		params, err := (&responsesModel{name: "fixture"}).request([]*schema.Message{schema.UserMessage("summarize")}, opts...)
 		if err != nil {
 			t.Fatal(err)

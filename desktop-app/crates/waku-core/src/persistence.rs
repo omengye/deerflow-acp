@@ -1286,7 +1286,8 @@ impl StateStore {
         // Only the columns the session list needs. Transcripts and messages are
         // fetched per session by `hydrate`, so startup cost does not grow with
         // how much history exists.
-        let mut sessions = connection
+        let transaction = connection.unchecked_transaction().map_err(to_io_error)?;
+        let mut sessions = transaction
             .prepare(
                 "SELECT id, project_id, title, auto_title, provider, model, status,
                         created_at, updated_at, last_reply_at
@@ -1318,6 +1319,8 @@ impl StateStore {
             })
             .collect();
         drop(sessions);
+        backfill_deerflow_titles(&transaction, &mut state.sessions).map_err(to_io_error)?;
+        transaction.commit().map_err(to_io_error)?;
 
         state.migrate_loaded();
         let app_settings = state.app_settings();
@@ -1398,6 +1401,7 @@ impl StateStore {
         session.turns = stored.turns;
         session.queued_messages = stored.queued_messages;
         session.workspace = stored.workspace;
+        session.additional_directories = stored.additional_directories;
         session.provider_cursor = stored.provider_cursor;
         session.runtime_mode = stored.runtime_mode;
         session.reasoning_effort = stored.reasoning_effort;
@@ -1678,6 +1682,43 @@ type SessionColumns = (
     Option<i64>,
 );
 
+/// Earlier DeerFlow resume snapshots could clear the prompt-derived title.
+/// Recover just that column from the first user message, before publishing the catalog.
+fn backfill_deerflow_titles(
+    connection: &Connection,
+    sessions: &mut [AgentSession],
+) -> rusqlite::Result<()> {
+    for session in sessions.iter_mut().filter(|session| {
+        session.provider == ProviderKind::DeerFlow
+            && session.title == AgentSession::DEFAULT_TITLE
+            && session.auto_title.is_none()
+    }) {
+        let id = session.id.to_string();
+        let prompt = connection
+            .prepare_cached(
+                "SELECT content, display_content, attachments FROM messages
+                 WHERE session_id = ?1 AND role = 'user' ORDER BY position LIMIT 1",
+            )?
+            .query_row([&id], |row| {
+                let content: String = row.get(0)?;
+                let display: Option<String> = row.get(1)?;
+                let attachments: String = row.get(2)?;
+                let attachments: Vec<MessageAttachment> =
+                    serde_json::from_str(&attachments).unwrap_or_default();
+                Ok(crate::model::human_prompt(&content, display.as_deref(), &attachments))
+            })
+            .optional()?;
+        let Some(prompt) = prompt else { continue };
+        session.set_title_from_prompt(&prompt);
+        if let Some(title) = &session.auto_title {
+            connection
+                .prepare_cached("UPDATE sessions SET auto_title = ?1 WHERE id = ?2")?
+                .execute(params![title, id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Builds a list-only session from its columns. `messages`,
 /// `transcript_blocks` and `turns` stay empty until [`StateStore::hydrate`].
 ///
@@ -1703,6 +1744,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         auto_title,
         project_id: Uuid::parse_str(&project_id).ok()?,
         workspace: SessionWorkspace::Local,
+        additional_directories: Vec::new(),
         provider: serde_json::from_value(serde_json::Value::String(provider)).ok()?,
         model,
         // Hydration replaces these; the list never reads them.
@@ -2346,6 +2388,38 @@ mod tests {
     }
 
     #[test]
+    fn catalog_recovers_a_cleared_deerflow_title_from_the_first_visible_prompt() {
+        let directory = temporary_directory();
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let session = &mut state.sessions[0];
+        session.push_message(MessageRole::System, "system message");
+        session.begin_turn_with_presentation(
+            "transport prompt with file paths",
+            Some("恢复  这个 会话 的 标题 保留 七 个 词".into()),
+            Vec::new(),
+        );
+        session.push_message(MessageRole::User, "follow-up");
+        let updated_at = session.updated_at;
+        let expected = "恢复 这个 会话 的 标题 保留 七";
+        store_in(&directory).save(&mut state).unwrap();
+
+        let store = store_in(&directory);
+        let mut restored = store.load().unwrap();
+        let session = &mut restored.sessions[0];
+        assert!(!session.detail_loaded);
+        assert_eq!(session.display_title(), expected);
+        store.hydrate(session).unwrap();
+        assert_eq!(session.display_title(), expected);
+        assert_eq!(session.title, AgentSession::DEFAULT_TITLE);
+        assert_eq!(session.updated_at, updated_at);
+        let connection = Connection::open(directory.join("app.db")).unwrap();
+        let saved: String = connection
+            .query_row("SELECT auto_title FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
     fn load_returns_list_columns_and_hydrate_fills_the_transcript() {
         let directory = temporary_directory();
         let store = store_in(&directory);
@@ -2356,6 +2430,7 @@ mod tests {
             path: PathBuf::from("/tmp/worktrees/investigate"),
             branch: "waku/investigate".into(),
         };
+        state.sessions[0].additional_directories = vec![PathBuf::from("/tmp/shared-lib")];
         state.sessions[0].begin_turn("Ask");
         state.sessions[0].push_message(MessageRole::Assistant, "an answer");
         state.sessions[0].finish_active_turn(crate::model::TurnStatus::Completed);
@@ -2389,6 +2464,10 @@ mod tests {
                 path: PathBuf::from("/tmp/worktrees/investigate"),
                 branch: "waku/investigate".into(),
             }
+        );
+        assert_eq!(
+            session.additional_directories,
+            vec![PathBuf::from("/tmp/shared-lib")]
         );
         assert!(
             session

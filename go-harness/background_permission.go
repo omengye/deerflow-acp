@@ -12,6 +12,16 @@ func (h *backgroundHost) BackgroundPermission(ctx context.Context, actor harness
 	if err != nil {
 		return out, err
 	}
+	if p := h.externalPermissions.current(actor.SessionID, query.TaskID); p != nil {
+		task, err := h.service.Get(ctx, actor, query.TaskID)
+		if err != nil {
+			return out, err
+		}
+		if query.InteractionID != p.id || query.IntentID != p.id || !p.acceptsVersion(query.TaskVersion, task) {
+			return out, harness.ErrExecutionConflict
+		}
+		return p.request, nil
+	}
 	return h.interactions.Permission(ctx, actor, binding, query)
 }
 

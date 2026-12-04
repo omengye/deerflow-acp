@@ -26,6 +26,7 @@ func CleanupOrphans(ctx context.Context, root string, db *sql.DB) error {
 		return err
 	}
 	known := make(map[string]bool)
+	knownWorktrees := make(map[string]bool)
 	for rows.Next() {
 		var id string
 		if err = rows.Scan(&id); err != nil {
@@ -33,6 +34,7 @@ func CleanupOrphans(ctx context.Context, root string, db *sql.DB) error {
 		}
 		identity := sha256.Sum256([]byte(id))
 		known[fmt.Sprintf("%x", identity[:])] = true
+		knownWorktrees[fmt.Sprintf("%x", identity[:16])] = true
 	}
 	if err == nil {
 		err = rows.Err()
@@ -43,7 +45,7 @@ func CleanupOrphans(ctx context.Context, root string, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	for _, category := range []string{"acp-workspaces", "acp-agent-sessions"} {
+	for _, category := range []string{"acp-workspaces", "acp-agent-sessions", gitTaskTrees} {
 		base := filepath.Join(root, category)
 		if _, statErr := os.Stat(base); errors.Is(statErr, os.ErrNotExist) {
 			continue
@@ -69,13 +71,22 @@ func CleanupOrphans(ctx context.Context, root string, db *sql.DB) error {
 		for {
 			entries, readErr := directory.ReadDir(256)
 			for _, entry := range entries {
-				if !privateSessionDir.MatchString(entry.Name()) || known[entry.Name()] {
+				worktreeOwner := category == gitTaskTrees
+				if worktreeOwner && (len(entry.Name()) != 32 || strings.Trim(entry.Name(), "0123456789abcdef") != "" || knownWorktrees[entry.Name()]) {
+					continue
+				}
+				if !worktreeOwner && (!privateSessionDir.MatchString(entry.Name()) || known[entry.Name()]) {
 					continue
 				}
 				if err = ctx.Err(); err != nil {
 					break
 				}
-				if err = removePrivateTree(base, filepath.Join(base, entry.Name())); err != nil {
+				if category == gitTaskTrees {
+					err = cleanupGitTrees(ctx, root, filepath.Join(base, entry.Name()))
+				} else {
+					err = removePrivateTree(base, filepath.Join(base, entry.Name()))
+				}
+				if err != nil {
 					break
 				}
 			}
@@ -107,21 +118,15 @@ func CleanupSession(root, sessionID string) error {
 	identity := sha256.Sum256([]byte(sessionID))
 	segment := fmt.Sprintf("%x", identity[:])
 	var result error
+	if err := cleanupGitTrees(context.Background(), root, filepath.Join(root, gitTaskTrees, segment[:32])); err != nil {
+		result = errors.Join(result, err)
+	}
 	for _, category := range []string{"acp-workspaces", "acp-agent-sessions"} {
 		base := filepath.Join(root, category)
 		target := filepath.Join(base, segment)
 		if err := removePrivateTree(base, target); err != nil {
 			result = errors.Join(result, err)
 		}
-	}
-	if result == nil {
-		prefix := filepath.Join(root, "acp-agent-sessions", segment) + string(filepath.Separator)
-		invocationLocks.Range(func(key, _ any) bool {
-			if path, ok := key.(string); ok && strings.HasPrefix(path, prefix) {
-				invocationLocks.Delete(key)
-			}
-			return true
-		})
 	}
 	return result
 }
@@ -165,8 +170,14 @@ func removePrivateTree(base, target string) error {
 		return err
 	}
 	rel, err := filepath.Rel(baseAbs, targetAbs)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return errors.New("external ACP cleanup target escapes its private directory")
+	expected := filepath.Base(target)
+	if err != nil || rel != expected || !privateSessionDir.MatchString(expected) {
+		return errors.New("external ACP cleanup target differs from its private session directory")
 	}
-	return os.RemoveAll(targetAbs)
+	owned, err := os.OpenRoot(baseAbs)
+	if err != nil {
+		return err
+	}
+	defer owned.Close()
+	return owned.RemoveAll(expected)
 }

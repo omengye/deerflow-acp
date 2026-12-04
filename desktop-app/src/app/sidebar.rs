@@ -1801,6 +1801,9 @@ impl Waku {
             session.status,
             SessionStatus::Connecting | SessionStatus::Working
         );
+        let external_activity = self.deerflow_tasks.get(&session_id)
+            .and_then(|browser| browser.external_activity_label());
+        let has_external_activity = external_activity.is_some();
         let project = self
             .state
             .projects
@@ -1906,7 +1909,10 @@ impl Waku {
                     .overflow_hidden()
                     .line_height(sp(18.0))
                     .child(title)
-                    .when(working, |element| {
+                    .when(has_external_activity, |element| {
+                        element.child(div().size(px(6.0)).flex_none().rounded_full().bg(theme.accent))
+                    })
+                    .when(working && !has_external_activity, |element| {
                         element.child(motion::spin_slow(icon(
                             "icons/loader-circle.svg",
                             12.0,
@@ -1956,13 +1962,15 @@ impl Waku {
                     })
                     .when(!has_detail_label, |element| element.child(div().flex_1()))
                     .when_some(
-                        session_time_label(session, unix_time()),
+                        external_activity.or_else(|| session_time_label(session, unix_time())),
                         |element, label| {
                             element.child(
                                 div()
                                     .flex_none()
                                     .text_size(sp(12.5))
-                                    .text_color(if session.is_busy() {
+                                    .text_color(if has_external_activity {
+                                        theme.accent
+                                    } else if session.is_busy() {
                                         theme.text_tertiary
                                     } else {
                                         theme.text_ghost
@@ -2150,6 +2158,12 @@ impl Waku {
         let title = session
             .map(localized_session_title)
             .unwrap_or_else(|| tr!("session.new_task"));
+        let activity = session.filter(|chat| chat.provider == ProviderKind::DeerFlow)
+            .and_then(|chat| {
+                self.deerflow_tasks.get(&chat.id).and_then(|b| b.external_activity_label())
+                    .or_else(|| matches!(chat.status, SessionStatus::Working | SessionStatus::Connecting)
+                        .then(|| "工作中".to_owned()))
+            });
         let left_window_controls = (!self.sidebar_visible)
             .then(|| {
                 self.render_client_window_controls(
@@ -2245,7 +2259,11 @@ impl Waku {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text)
                                 .child(SharedString::from(title)),
-                        ),
+                        )
+                        .when_some(activity, |row, label| row.child(
+                            div().flex_none().text_size(sp(12.0)).text_color(theme.accent)
+                                .child(SharedString::from(label)),
+                        )),
                     cx,
                 ),
             )

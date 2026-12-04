@@ -5,10 +5,37 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
+
+// Bind a standalone approval to an already delivered offer at inbox admission.
+// Queued messages and redeliveries must never pick up a later checkpoint's code.
+func bindApprovalShortcut(ctx context.Context, tx *sql.Tx, d Dispatch, text string, createdMS int64) (string, error) {
+	command := strings.TrimSpace(text)
+	if command != "/approve" && command != "/deny" {
+		return text, nil
+	}
+	var code string
+	err := tx.QueryRowContext(ctx, `SELECT c.code FROM harness_channel_threads t
+JOIN harness_channel_messages m USING(instance,account,conversation,sender,workspace,session_id)
+JOIN harness_channel_confirmations c ON c.code=m.offered_confirmation
+WHERE t.instance=? AND t.account=? AND t.conversation=? AND t.sender=? AND t.workspace=?
+ AND m.status='sent' AND m.confirmation_sent_ms>0 AND (?=0 OR m.confirmation_sent_ms<=?)
+ AND c.scope=? AND c.session_id=t.session_id AND c.policy_revision=? AND c.used=0 AND c.decision='' AND c.expires_ms>?
+ORDER BY m.confirmation_sent_ms DESC,m.rowid DESC LIMIT 1`,
+		d.Instance, d.Account, d.Conversation, d.Sender, d.Workspace, createdMS, createdMS,
+		d.scope(), d.Revision, time.Now().UnixMilli()).Scan(&code)
+	if errors.Is(err, sql.ErrNoRows) {
+		return command, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return command + " " + code, nil
+}
 
 func (m *Manager) checkDispatch(d Dispatch) (*instance, error) {
 	i, err := m.get(d.Instance)

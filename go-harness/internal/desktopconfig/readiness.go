@@ -78,7 +78,13 @@ func capabilityReadinessWithSearch(data map[string]any, configDir, configPath st
 			break
 		}
 	}
-	if model == nil || str(model, "model", "") == "" {
+	providers, providerErr := configschema.IndexModelProviders(data["model_providers"])
+	if providerErr == nil {
+		model, providerErr = providers.Effective(model)
+	}
+	if providerErr != nil {
+		add("model", "not_configured", "模型供应商配置无效，请检查关联和地址。", "models")
+	} else if model == nil || str(model, "model", "") == "" {
 		add("model", "not_configured", "请选择默认模型并填写模型 ID。", "models")
 	} else if _, err := harness.NativeModelProvider(nativeProvider(model)); err != nil {
 		add("model", "not_configured", "模型 Provider 不受支持。", "models")

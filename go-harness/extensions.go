@@ -30,6 +30,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	"github.com/omengye/deerflow-acp/go-harness/internal/opencli"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 	"github.com/omengye/deerflow-acp/go-harness/internal/websearch"
@@ -601,6 +602,10 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		if readOnly {
 			req.Session.Mode = "plan"
 		}
+		if dirs := session.RootsFromContext(ctx).Paths(req.Session.ID); len(dirs) != 0 {
+			paths, _ := json.Marshal(dirs)
+			out.ForegroundInstructionAppend += "\nAdditional workspace directories (JSON path data): " + string(paths) + ". Use absolute paths for these roots. Relative paths use the primary workspace.\n"
+		}
 		out.Tools, out.Cleanup, err = tools.ConfiguredWorkspaceFactory(ctx, req, cfg.BuiltinTools)
 		if err != nil {
 			return out, err
@@ -752,7 +757,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			out.Tools = append(out.Tools, invoke)
 		}
 		if len(cfg.ACPAgents) > 0 {
-			invoke, err := acpclient.Tool(cfg.DataDir, req.Session, cfg.ACPAgents)
+			invoke, err := acpclient.ToolForContext(ctx, cfg.DataDir, req.Session, cfg.ACPAgents, cfg.Network)
 			if err != nil {
 				return out, err
 			}

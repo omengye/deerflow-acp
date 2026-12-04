@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,9 +31,22 @@ type Config struct {
 	Options    map[string]string `json:"options,omitempty"`
 	Approval   string            `json:"approval,omitempty"`
 	FullAccess *FullAccessGrant  `json:"full_access,omitempty"`
+	// Feishu compares the platform's message creation time with this durable
+	// boundary so a redelivery cannot cross a binding or workspace change.
+	ActiveSinceMS int64 `json:"active_since_ms,omitempty"`
+	// BindingEpoch tracks durable binding/workspace authorization changes for
+	// scheduled notifications without advancing on simple enable/disable toggles.
+	BindingEpoch int64 `json:"binding_epoch,omitempty"`
 	// Legacy policy is preserved on migration, but never editable by plugins.
 	LegacyAllowed  []string `json:"legacy_allowed,omitempty"`
 	LegacyApproval string   `json:"legacy_approval,omitempty"`
+}
+
+func (c Config) bindingEpoch() int64 {
+	if c.BindingEpoch > 0 {
+		return c.BindingEpoch
+	}
+	return c.ActiveSinceMS
 }
 type Runner func(context.Context, string, string, string, string, func(string) error) (automation.Outcome, error)
 type instance struct {
@@ -53,9 +67,22 @@ type instance struct {
 	connected   bool
 	lastSuccess time.Time
 	lastError   string
-	active      *activeDispatch
-	poller      *channelPoller
-	wake        chan struct{}
+	active          *activeDispatch
+	poller          *channelPoller
+	wake            chan struct{}
+	clockOffsetMS   int64
+	clockCalibrated bool
+}
+
+func (m *Manager) updateClockOffsetLocked(i *instance, serverTimeMS int64) {
+	if serverTimeMS > 0 {
+		i.clockOffsetMS = serverTimeMS - time.Now().UnixMilli()
+		i.clockCalibrated = true
+	}
+}
+
+func feishuNowMS(i *instance) int64 {
+	return time.Now().UnixMilli() + i.clockOffsetMS
 }
 type Manager struct {
 	db     *sql.DB
@@ -78,7 +105,7 @@ func New(ctx context.Context, db *sql.DB, run Runner) (*Manager, error) {
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS harness_channels(id TEXT PRIMARY KEY,manifest BLOB NOT NULL,config BLOB NOT NULL,revision INTEGER NOT NULL,auth BLOB,cursor TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,history_deleted INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(instance,account,id));
+CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,history_deleted INTEGER NOT NULL DEFAULT 0,binding_since_ms INTEGER NOT NULL DEFAULT 0,offered_confirmation TEXT NOT NULL DEFAULT '',confirmation_sent_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(instance,account,id));
 CREATE INDEX IF NOT EXISTS harness_channel_pending ON harness_channel_messages(instance,status,created_ms);
 CREATE INDEX IF NOT EXISTS harness_channel_message_id ON harness_channel_messages(id);
 CREATE INDEX IF NOT EXISTS harness_channel_session_messages ON harness_channel_messages(instance,account,session_id,created_ms);
@@ -91,18 +118,30 @@ CREATE TABLE IF NOT EXISTS harness_channel_receipts(instance TEXT NOT NULL,accou
 CREATE INDEX IF NOT EXISTS harness_channel_receipts_pending ON harness_channel_receipts(instance,account,status);
 CREATE TABLE IF NOT EXISTS harness_channel_confirmations(code TEXT PRIMARY KEY,scope TEXT NOT NULL,session_id TEXT NOT NULL,run_id TEXT NOT NULL,execution_version INTEGER NOT NULL,intent_id TEXT NOT NULL,intent_version INTEGER NOT NULL,digest TEXT NOT NULL,config_version INTEGER NOT NULL,policy_revision INTEGER NOT NULL,expires_ms INTEGER NOT NULL,decision TEXT NOT NULL DEFAULT '',used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS harness_channel_policy_audit(id INTEGER PRIMARY KEY,instance TEXT NOT NULL,account TEXT NOT NULL,owner TEXT NOT NULL,workspace TEXT NOT NULL,approval TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS harness_channel_feishu_receivers(instance TEXT PRIMARY KEY,account TEXT NOT NULL UNIQUE);
 UPDATE harness_channel_messages AS m SET status='waiting_task' WHERE status='running' AND EXISTS(SELECT 1 FROM harness_channel_runs r WHERE r.instance=m.instance AND r.account=m.account AND r.id=m.id AND r.session_id=m.session_id);
 UPDATE harness_channel_messages SET status='unknown' WHERE status IN ('running','sending');
 UPDATE harness_channel_images SET status='unknown' WHERE status='sending';`)
 	if err != nil {
 		return nil, err
 	}
-	var historyFlag bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='history_deleted')`).Scan(&historyFlag); err != nil {
+	var historyFlag, bindingStamp, confirmationOffer bool
+	if err = tx.QueryRowContext(ctx, `SELECT MAX(name='history_deleted'), MAX(name='binding_since_ms'), MAX(name='offered_confirmation') FROM pragma_table_info('harness_channel_messages')`).Scan(&historyFlag, &bindingStamp, &confirmationOffer); err != nil {
 		return nil, err
 	}
 	if !historyFlag {
 		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN history_deleted INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	if !bindingStamp {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN binding_since_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	if !confirmationOffer {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN offered_confirmation TEXT NOT NULL DEFAULT '';
+ALTER TABLE harness_channel_messages ADD COLUMN confirmation_sent_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return nil, err
 		}
 	}
@@ -197,39 +236,45 @@ func (m *Manager) available() bool { m.mu.Lock(); defer m.mu.Unlock(); return !m
 
 // Bundled binaries are discovered only beside the host executable, never in cwd/PATH.
 func (m *Manager) EnsureBundled(ctx context.Context) error {
-	m.mu.Lock()
-	_, exists := m.items["wechat"]
-	m.mu.Unlock()
-	if exists {
-		return nil
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	name := "deerflow-channel-wechat"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	path := filepath.Join(filepath.Dir(exe), name)
-	bytes, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(bytes)
+	return m.ensureBundledIn(ctx, filepath.Dir(exe))
+}
+
+func (m *Manager) ensureBundledIn(ctx context.Context, dir string) error {
 	// Registration of the bundled transport must not make an unrelated desktop
 	// startup depend on a plugin process. Validate/handshake on first use instead.
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	manifest := Manifest{ID: "wechat", Command: path, SHA256: hex.EncodeToString(sum[:]), Descriptor: wechat.Descriptor()}
-	i := &instance{id: "wechat", manifest: manifest, revision: 1, cfg: Config{Options: map[string]string{}}}
-	if err = m.persist(ctx, i); err != nil {
-		return err
+	for _, d := range []channelproto.Descriptor{wechat.Descriptor(), channelproto.FeishuDescriptor()} {
+		if m.items[d.ID] != nil {
+			continue
+		}
+		path := filepath.Join(dir, "deerflow-channel-"+d.ID)
+		if runtime.GOOS == "windows" {
+			path += ".exe"
+		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		manifest := Manifest{ID: d.ID, Command: path, SHA256: hex.EncodeToString(h.Sum(nil)), Descriptor: d}
+		i := &instance{id: d.ID, manifest: manifest, revision: 1, cfg: Config{Options: map[string]string{}}}
+		if err = m.persist(ctx, i); err != nil {
+			return err
+		}
+		m.items[i.id] = i
 	}
-	m.items[i.id] = i
 	return nil
 }
 func (m *Manager) Install(ctx context.Context, id string, manifest Manifest) (any, error) {
@@ -264,14 +309,38 @@ func (m *Manager) Install(ctx context.Context, id string, manifest Manifest) (an
 	return map[string]any{"id": id, "descriptor": d}, nil
 }
 func (m *Manager) persist(ctx context.Context, i *instance) error {
-	return m.persistWith(ctx, m.db, i)
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = m.persistWith(ctx, tx, i); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-type executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func (m *Manager) persistWith(ctx context.Context, db executor, i *instance) error {
+func (m *Manager) persistWith(ctx context.Context, db *sql.Tx, i *instance) error {
+	// A unique reservation in the same transaction covers login, disable,
+	// re-enable and credential loss, even for differently named instances.
+	if i.manifest.ID == "feishu" {
+		if _, err := db.ExecContext(ctx, `DELETE FROM harness_channel_feishu_receivers WHERE instance=?`, i.id); err != nil {
+			return err
+		}
+		if i.cfg.Enabled && len(i.auth.Secret) != 0 {
+			result, err := db.ExecContext(ctx, `INSERT INTO harness_channel_feishu_receivers(instance,account) VALUES(?,?) ON CONFLICT(account) DO NOTHING`, i.id, i.auth.Account)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return userError("此飞书应用已由另一个渠道实例接收，请先停用该实例。")
+			}
+		}
+	}
 	manifest, err := json.Marshal(i.manifest)
 	if err != nil {
 		return err
@@ -429,6 +498,17 @@ func (m *Manager) Configure(ctx context.Context, id string, revision int64, work
 	previous := i.cfg
 	i.cfg.Enabled = enabled
 	i.cfg.Workspace = workspace
+	if i.manifest.ID == "feishu" && (oldWorkspace != workspace || !previous.Enabled && enabled) {
+		nowMS := feishuNowMS(i) + 1
+		if i.clockCalibrated {
+			i.cfg.ActiveSinceMS = nowMS
+		} else {
+			i.cfg.ActiveSinceMS = max(i.cfg.ActiveSinceMS+1, nowMS)
+		}
+		if oldWorkspace != workspace {
+			i.cfg.BindingEpoch = max(i.cfg.bindingEpoch()+1, nowMS)
+		}
+	}
 	if oldWorkspace != workspace {
 		i.cfg.FullAccess = nil
 		i.cfg.Approval = "global"
@@ -629,9 +709,11 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 	if operation == "login.start" {
 		i.login = ""
 		i.pairCode = ""
-		_, err = m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
-		if err != nil {
-			return nil, err
+		if i.manifest.ID != "feishu" {
+			_, err = m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if operation == "login.poll" && (loginID == "" || i.login != loginID) {
@@ -648,6 +730,10 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		i.proc = nil
 		i.login = ""
 		m.startWorkerLocked(i)
+		if diagnostic := providerDiagnostic(err); diagnostic != "" {
+			i.lastError = diagnostic
+			return nil, userError(diagnostic)
+		}
 		return nil, err
 	}
 	if operation == "login.start" && v.State != "confirmed" {
@@ -680,13 +766,28 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		if v.Auth == nil || v.Auth.Account == "" || len(v.Auth.Account) > 512 || len(v.Auth.Owner) > 512 || len(v.Auth.Secret) == 0 || len(v.Auth.Secret) > 32768 {
 			return nil, userError("invalid plugin credentials")
 		}
+		m.updateClockOffsetLocked(i, v.ServerTimeMS)
 		previousAuth, previousCfg, previousCursor := i.auth, i.cfg, i.cursor
 		i.auth = *v.Auth
+		refresh := i.manifest.ID == "feishu" && previousAuth.Account == i.auth.Account && previousAuth.Owner != ""
+		if refresh {
+			i.auth.Owner = previousAuth.Owner
+		} else if i.manifest.ID == "feishu" {
+			nowMS := feishuNowMS(i) + 1
+			if v.ServerTimeMS > 0 {
+				i.cfg.ActiveSinceMS = nowMS
+			} else {
+				i.cfg.ActiveSinceMS = max(i.cfg.ActiveSinceMS+1, nowMS)
+			}
+			i.cfg.BindingEpoch = max(i.cfg.bindingEpoch()+1, nowMS)
+		}
 		if !fullAccessAuthorized(i.cfg, i.auth) {
 			i.cfg.FullAccess = nil
 			i.cfg.Approval = "global"
 		}
-		i.cursor = ""
+		if !refresh {
+			i.cursor = ""
+		}
 		i.login = ""
 		i.cfg.LegacyAllowed = nil
 		i.cfg.LegacyApproval = ""
@@ -696,10 +797,11 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		if e != nil {
 			i.auth, i.cfg, i.cursor = previousAuth, previousCfg, previousCursor
 			i.revision--
+			m.startWorkerLocked(i)
 			return nil, e
 		}
 		err = m.persistWith(ctx, tx, i)
-		if err == nil {
+		if err == nil && !refresh {
 			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
 		}
 		if err == nil {
@@ -710,12 +812,13 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		if err != nil {
 			i.auth, i.cfg, i.cursor = previousAuth, previousCfg, previousCursor
 			i.revision--
+			m.startWorkerLocked(i)
 			return nil, err
 		}
 		if i.auth.Owner == "" {
-			i.pairCode = rand.Text()
-			i.pairExpires = time.Now().Add(3 * time.Minute)
+			i.newPairCode()
 			v.State = "binding_required"
+			v.ExpiresIn = 180
 		}
 		m.startWorkerLocked(i)
 	}
@@ -725,4 +828,33 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 	}
 	// The unredacted Auth response never crosses the host management boundary.
 	return map[string]any{"id": v.ID, "state": v.State, "qrcode_content": v.QR, "expires_in": v.ExpiresIn, "account": i.auth.Account, "owner": i.auth.Owner, "pairing_code": i.pairCode}, nil
+}
+
+func (i *instance) newPairCode() {
+	i.pairCode = rand.Text()
+	i.pairExpires = time.Now().Add(3 * time.Minute)
+}
+
+// RefreshPair replaces only an unbound application's local challenge. It
+// neither opens another WebSocket nor changes the account's admission state.
+func (m *Manager) RefreshPair(ctx context.Context, id string) (any, error) {
+	i, err := m.get(id)
+	if err != nil {
+		return nil, err
+	}
+	i.op.Lock()
+	defer i.op.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !m.available() {
+		return nil, userError("channels stopped")
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.manifest.ID != "feishu" || !i.cfg.Enabled || len(i.auth.Secret) == 0 || i.auth.Owner != "" {
+		return nil, userError("请先在未绑定的飞书渠道验证应用凭据。")
+	}
+	i.newPairCode()
+	return map[string]any{"state": "binding_required", "pairing_code": i.pairCode, "account": i.auth.Account, "expires_in": 180}, nil
 }

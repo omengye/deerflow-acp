@@ -18,8 +18,8 @@ import (
 // model output before any event, history row, checkpoint or receipt sees it.
 const SecretManageToolName = "secret_manage"
 
-// MalformedSecretArguments replaces secret_manage arguments that are not a
-// JSON object, since they may still contain a value that cannot be sealed.
+// MalformedSecretArguments replaces well-formed JSON that cannot be sealed
+// as a secret_manage request. The tool can report its ordinary input error.
 const MalformedSecretArguments = `{"malformed_arguments":true}`
 
 // secretArgumentSealer must be the outermost WrapModel handler: the ADK event
@@ -185,6 +185,11 @@ var secretManageAllowedKeys = map[string]bool{
 func sealSecretArguments(v *secrets.Vault, callID, arguments string) (string, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(arguments), &fields); err != nil || fields == nil {
+		// Discard the secret while preserving the syntax failure for the model
+		// retry boundary. Returning a JSON object would admit its sibling calls.
+		if !json.Valid([]byte(arguments)) {
+			return "", nil
+		}
 		return MalformedSecretArguments, nil
 	}
 	var raw json.RawMessage

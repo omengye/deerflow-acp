@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,13 @@ type backgroundTaskInput struct {
 	TaskID string `json:"taskId" jsonschema:"required,description=Task ID returned by background_agent in this parent session"`
 }
 
+type externalBackgroundInput struct {
+	backgroundAgentInput
+	ExternalAgent  string `json:"externalAgent,omitempty" jsonschema:"description=Configured ACP agent name; dispatch directly in the background"`
+	FollowupTaskID string `json:"followupTaskId,omitempty" jsonschema:"description=Completed external task ID in this chat whose conversation and working directory to continue"`
+	Worktree       bool   `json:"worktree,omitempty" jsonschema:"description=Create an isolated Git worktree for an independent coding task; followups inherit their original workspace"`
+}
+
 type backgroundTaskWaitInput struct {
 	TaskID       string `json:"taskId" jsonschema:"required,description=Task ID returned by background_agent in this parent session"`
 	AfterVersion int64  `json:"afterVersion" jsonschema:"required,description=Last observed task version; waiting behavior is defined by this tool's description"`
@@ -51,6 +59,7 @@ type backgroundTaskWaitInput struct {
 
 type backgroundTool struct {
 	toolidentity.Native
+	externalHost     *backgroundHost
 	resolveRole      func(string) (agents.Spec, error)
 	roles            *agents.Catalog
 	tree             bool
@@ -114,6 +123,22 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 			t.(*backgroundTool).tree = true
 			t.(*backgroundTool).mixed = true
 			t.(*backgroundTool).depth = 1
+			bt := t.(*backgroundTool)
+			if bt.info.Name == "task_status" && len(h.externalAgents) > 0 {
+				bt.externalHost = h
+			}
+			if bt.info.Name == "background_agent" && len(h.externalAgents) != 0 && h.allowExternal {
+				bt.externalHost = h
+				var names []string
+				for name := range h.externalAgents {
+					names = append(names, name)
+				}
+				slices.Sort(names)
+				bt.info, err = utils.GoStruct2ToolInfo[externalBackgroundInput]("background_agent", bt.info.Desc+" For an external agent use externalAgent (configured: "+strings.Join(names, ", ")+"). Use a fresh task per independent job (worktree=true for parallel edits); use followupTaskId to continue a specific completed external task. Return the task ID to the user while the worker runs.")
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	return tools, nil
@@ -308,7 +333,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 	var task harness.BackgroundTask
 	switch t.info.Name {
 	case "background_agent":
-		var in backgroundAgentInput
+		var in externalBackgroundInput
 		if err = decodeBackgroundArguments(args, &in); err != nil || !backgroundText(in.Instruction, 64<<10, false) || !backgroundText(in.Description, 4096, true) || !backgroundText(in.ChildSessionID, 4096, true) {
 			return "", harness.ErrInvalidInput
 		}
@@ -317,6 +342,21 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 			return "", fmt.Errorf("%w: background submission requires an active tool call", harness.ErrPermissionDenied)
 		}
 		spec := hr.BackgroundExecutionSpec{Version: 1, Parent: t.run.Session, AgentVersion: backgroundAgentVersion, HostPolicy: t.policy, Input: []harness.Content{{Type: "text", Text: in.Instruction}}, Extension: bytes.Clone(t.state), OriginArguments: args}
+		if in.ExternalAgent != "" || in.FollowupTaskID != "" || in.Worktree {
+			if t.externalHost == nil || in.Role != "" || in.ChildSessionID != "" {
+				return "", harness.MarkToolNotExecuted(harness.ErrInvalidInput)
+			}
+			spec.External, err = t.externalHost.externalSubmission(ctx, actor, in, t.run.Session.CWD)
+			if err != nil {
+				return "", backgroundAdmissionError(err)
+			}
+			if in.Description == "" {
+				in.Description = in.ExternalAgent + ": " + in.Instruction
+				if len([]rune(in.Description)) > 200 {
+					in.Description = string([]rune(in.Description)[:200])
+				}
+			}
+		}
 		if t.resolveRole != nil {
 			role, roleErr := t.resolveRole(in.Role)
 			if roleErr != nil {
@@ -330,6 +370,9 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 					if t.mixed {
 						spec.Version, spec.AgentVersion, spec.ParentInvocationID = 5, backgroundMixedVersion, t.parentInvocation
 						spec.Automatic = hr.ContinuationPolicy(t.roles)
+						if spec.External != nil {
+							spec.Automatic = nil
+						}
 					}
 				}
 			}
@@ -359,7 +402,11 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 			}
 		}
 		if t.info.Name == "task_status" {
-			task, err = t.service.Get(ctx, actor, in.TaskID)
+			if t.externalHost != nil {
+				task, err = t.externalHost.externalTaskView(ctx, actor, in.TaskID, false)
+			} else {
+				task, err = t.service.Get(ctx, actor, in.TaskID)
+			}
 			if err != nil {
 				return "", backgroundAdmissionError(err)
 			}

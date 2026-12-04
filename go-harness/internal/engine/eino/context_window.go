@@ -7,7 +7,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -37,10 +36,6 @@ func providerContextOverflow(err error) bool {
 		if contextOverflowMessage(string(request.Body)) || request.Err != nil && contextOverflowMessage(request.Err.Error()) {
 			return true
 		}
-	}
-	var claude *anthropic.Error
-	if errors.As(err, &claude) && claude.StatusCode == 400 && contextOverflowMessage(claude.RawJSON()) {
-		return true
 	}
 	return false
 }

@@ -110,20 +110,21 @@ func TestCleanupReservationFencesReconnect(t *testing.T) {
 func TestOwnerCleanupAtomicallyDetachesIdleSession(t *testing.T) {
 	c := NewCoordinator()
 	ctx := context.Background()
-	if _, err := c.ReserveOwnerCleanup(ctx, "missing", "owner"); !errors.Is(err, harness.ErrNotAttached) {
+	eligible := func(context.Context, string) error { return nil }
+	if _, err := c.ReserveOwnerCleanup(ctx, "missing", "owner", eligible); !errors.Is(err, harness.ErrNotAttached) {
 		t.Fatalf("unknown session: %v", err)
 	}
 	if _, err := c.Attach("session", "owner"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ReserveOwnerCleanup(ctx, "session", "other"); !errors.Is(err, harness.ErrAttachedElsewhere) {
+	if _, err := c.ReserveOwnerCleanup(ctx, "session", "other", eligible); !errors.Is(err, harness.ErrAttachedElsewhere) {
 		t.Fatalf("foreign delete: %v", err)
 	}
 	_, releaseRun, err := c.Begin(context.Background(), "session", "owner")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.ReserveOwnerCleanup(ctx, "session", "owner"); !errors.Is(err, harness.ErrBusy) {
+	if _, err = c.ReserveOwnerCleanup(ctx, "session", "owner", eligible); !errors.Is(err, harness.ErrBusy) {
 		t.Fatalf("running delete: %v", err)
 	}
 	releaseRun()
@@ -133,11 +134,11 @@ func TestOwnerCleanupAtomicallyDetachesIdleSession(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err = c.ReserveOwnerCleanup(cancelled, "session", "owner"); !errors.Is(err, context.Canceled) {
+	if _, err = c.ReserveOwnerCleanup(cancelled, "session", "owner", eligible); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled delete waiting for maintenance: %v", err)
 	}
 	time.AfterFunc(20*time.Millisecond, releaseMaintenance)
-	finish, err := c.ReserveOwnerCleanup(ctx, "session", "owner")
+	finish, err := c.ReserveOwnerCleanup(ctx, "session", "owner", eligible)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,13 +155,48 @@ func TestOwnerCleanupAtomicallyDetachesIdleSession(t *testing.T) {
 	if _, err = c.Attach("session", "owner"); err != nil {
 		t.Fatal(err)
 	}
-	finish, err = c.ReserveOwnerCleanup(ctx, "session", "owner")
+	finish, err = c.ReserveOwnerCleanup(ctx, "session", "owner", eligible)
 	if err != nil {
 		t.Fatal(err)
 	}
 	finish(false)
 	if err = c.Authorize("session", "owner"); !errors.Is(err, harness.ErrNotAttached) {
 		t.Fatalf("deleted attachment survived: %v", err)
+	}
+}
+
+func TestDisconnectDuringDeleteCheckCleansUpOriginalAttachment(t *testing.T) {
+	c := NewCoordinator()
+	ctx := t.Context()
+	if _, err := c.Attach("session", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	checking := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		finish, err := c.ReserveOwnerCleanup(ctx, "session", "owner", func(checkCtx context.Context, _ string) error {
+			close(checking)
+			<-checkCtx.Done()
+			return nil
+		})
+		if finish != nil {
+			finish(false)
+		}
+		done <- err
+	}()
+	<-checking
+	cleaned := false
+	if err := c.DisconnectWithCleanup(ctx, "owner", func(context.Context, string) error {
+		cleaned = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrDisconnected) || !cleaned {
+		t.Fatalf("delete check completed after owner disconnected: err=%v cleaned=%v", err, cleaned)
+	}
+	if _, err := c.Attach("session", "next"); err != nil {
+		t.Fatalf("aborted check left a deletion fence: %v", err)
 	}
 }
 

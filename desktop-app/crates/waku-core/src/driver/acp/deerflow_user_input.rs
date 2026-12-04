@@ -16,7 +16,8 @@ pub(super) fn capability() -> Map<String, Value> {
         "deerflow".into(),
         json!({
             "userInput": {"version": 1, "requestMethod": METHOD},
-            "mobileCredentials": 2
+            "mobileCredentials": 2,
+            "runtimeStatus": 1
         }),
     )])
 }
@@ -410,6 +411,7 @@ mod tests {
                         &SessionId::new("session"),
                         "ask".into(),
                         &[],
+                        false,
                         &prompts,
                         &events,
                         "session",

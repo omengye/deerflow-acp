@@ -37,15 +37,30 @@ type ConfigSource struct {
 	Settings  AppliedSettings
 }
 
+// ApplyModelKeyFallback retains the legacy CLI environment defaults, while
+// allowing a shared provider to explicitly use an unauthenticated endpoint.
+func ApplyModelKeyFallback(cfg *deerflow.Config) {
+	if cfg.ProviderOwnsKey || cfg.APIKey != "" {
+		return
+	}
+	if key := os.Getenv("DEERFLOW_MODEL_API_KEY"); key != "" {
+		cfg.APIKey = key
+	} else {
+		cfg.APIKey = os.Getenv("OPENAI_API_KEY")
+	}
+}
+
 type modelDocument struct {
 	Name                     string                       `yaml:"name"`
 	DisplayName              string                       `yaml:"display_name"`
 	Use                      string                       `yaml:"use"`
 	Provider                 string                       `yaml:"provider"`
+	ProviderID               string                       `yaml:"provider_id"`
 	API                      harness.ModelAPI             `yaml:"api"`
 	Model                    string                       `yaml:"model"`
 	APIKey                   string                       `yaml:"api_key"`
 	BaseURL                  string                       `yaml:"base_url"`
+	SupportsAudio            bool                         `yaml:"supports_audio"`
 	SupportsVision           bool                         `yaml:"supports_vision"`
 	SupportsImageGeneration  bool                         `yaml:"supports_image_generation"`
 	ContextWindow            int                          `yaml:"context_window"`
@@ -53,7 +68,6 @@ type modelDocument struct {
 	MaxSupportedOutputTokens int                          `yaml:"max_supported_output_tokens"`
 	ReasoningEfforts         []string                     `yaml:"reasoning_efforts"`
 	ThinkingParameter        string                       `yaml:"thinking_parameter"`
-	ThinkingBudgetTokens     int                          `yaml:"thinking_budget_tokens"`
 	OutputTokenParameter     harness.OutputTokenParameter `yaml:"output_token_parameter"`
 }
 
@@ -145,6 +159,17 @@ func (m modelDocument) provider() string {
 	return m.Use
 }
 
+func (m modelDocument) baseURL(values ConfigValues) (string, error) {
+	base, err := values.Resolve(m.BaseURL)
+	if err != nil || m.ProviderID == "" {
+		return base, err
+	}
+	if err := configschema.ValidateProviderURL(base); err != nil {
+		return "", err
+	}
+	return configschema.ProviderBaseURL(base), nil
+}
+
 func configToolNames(values []string) []string {
 	return configschema.NormalizeToolNames(values)
 }
@@ -202,6 +227,23 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	}
 	if err = configschema.ValidateNative(native); err != nil {
 		return result, err
+	}
+	providers, err := configschema.IndexModelProviders(native["model_providers"])
+	if err != nil {
+		return result, err
+	}
+	for i := range source.Models {
+		model := &source.Models[i]
+		if model.ProviderID == "" {
+			continue
+		}
+		// ValidateNative has checked this reference and its capabilities.
+		p := providers[model.ProviderID]
+		model.Provider, _ = p["provider"].(string)
+		api, _ := p["api"].(string)
+		model.API = harness.ModelAPI(api)
+		model.BaseURL, _ = p["base_url"].(string)
+		model.APIKey, _ = p["api_key"].(string)
 	}
 	cfg.ConfigPath = abs
 	values := ReadConfigValues(abs, cfg.DataDir, native)
@@ -340,12 +382,14 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	if err != nil {
 		return result, err
 	}
-	baseURL, err := values.Resolve(model.BaseURL)
+	baseURL, err := model.baseURL(values)
 	if err != nil {
 		return result, err
 	}
 	if !explicit["provider"] {
 		cfg.Provider = provider
+	} else if _, err := harness.ResolveModelAPI(cfg.Provider, harness.ModelAPIAuto); err != nil {
+		return result, err
 	}
 	if !explicit["model"] {
 		cfg.Model = model.Model
@@ -357,6 +401,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	// service. Never carry the selected Python model's credential or advertised
 	// model capabilities across that boundary.
 	sameBackend := cfg.Provider == provider && cfg.BaseURL == baseURL
+	cfg.ProviderOwnsKey = sameBackend && model.ProviderID != ""
 	if sameBackend && cfg.Model == model.Model {
 		cfg.API, err = harness.CanonicalModelAPI(provider, model.API)
 		if err != nil {
@@ -570,9 +615,9 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	cfg.ModelReasoningEfforts = make(map[string][]string)
 	cfg.ModelThinking = make(map[string]harness.ThinkingConfig)
 	cfg.ModelOutputLimits = make(map[string]harness.ModelOutputLimits)
-	thinkingOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
+	hostOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
 	if cfg.Budget != nil {
-		thinkingOutputLimit = cfg.Budget.MaxOutputTokens
+		hostOutputLimit = cfg.Budget.MaxOutputTokens
 	}
 	if configuredRoutes {
 		cfg.ModelRoutes = make(map[string]harness.ModelRoute)
@@ -600,7 +645,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			return result, fmt.Errorf("model %q: %w", option.Name, err)
 		}
 		key, keyErr := values.Resolve(option.APIKey)
-		url, urlErr := values.Resolve(option.BaseURL)
+		url, urlErr := option.baseURL(values)
 		if keyErr != nil || urlErr != nil {
 			continue
 		}
@@ -617,7 +662,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 				return result, fmt.Errorf("configured model choices must be unique")
 			}
 			usedChoices[choice] = true
-			cfg.ModelRoutes[choice] = harness.ModelRoute{Provider: optionProvider, API: optionAPI, Model: option.Model, BaseURL: url, APIKey: key, OutputTokenParameter: option.OutputTokenParameter, Network: cfg.Network}
+			cfg.ModelRoutes[choice] = harness.ModelRoute{ProviderOwnsKey: option.ProviderID != "", Provider: optionProvider, API: optionAPI, Model: option.Model, BaseURL: url, APIKey: key, OutputTokenParameter: option.OutputTokenParameter, Network: cfg.Network}
 		}
 		if option.Name == selected {
 			choice = cfg.Model
@@ -631,12 +676,12 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		}
 		cfg.ModelReasoningEfforts[choice] = append([]string(nil), option.ReasoningEfforts...)
 		output := harness.ModelOutputLimits{MaxOutputTokens: option.MaxOutputTokens, MaxSupportedOutputTokens: option.MaxSupportedOutputTokens}
-		if err := output.Validate(thinkingOutputLimit); err != nil {
+		if err := output.Validate(hostOutputLimit); err != nil {
 			return result, fmt.Errorf("model %q: %w", option.Name, err)
 		}
 		cfg.ModelOutputLimits[choice] = output
-		thinking := harness.ThinkingConfig{Parameter: option.ThinkingParameter, BudgetTokens: option.ThinkingBudgetTokens}
-		if err := thinking.Validate(optionProvider, option.ReasoningEfforts, output.Effective(thinkingOutputLimit)); err != nil {
+		thinking := harness.ThinkingConfig{Parameter: option.ThinkingParameter}
+		if err := thinking.Validate(optionProvider, option.ReasoningEfforts); err != nil {
 			return result, fmt.Errorf("model %q: %w", option.Name, err)
 		}
 		cfg.ModelThinking[choice] = thinking
@@ -647,12 +692,21 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		if name == "" {
 			name = option.Name
 		}
+		if option.ProviderID != "" {
+			name = providers[option.ProviderID]["name"].(string) + " / " + name
+		}
 		cfg.Models = append(cfg.Models, harness.ConfigValue{Value: choice, Name: name})
 		if option.ContextWindow > 0 && !(explicit["context-window"] && choice == cfg.Model) {
 			if cfg.ContextWindows == nil {
 				cfg.ContextWindows = make(map[string]int)
 			}
 			cfg.ContextWindows[choice] = option.ContextWindow
+		}
+		if err := harness.ValidateAudioInput(optionProvider, optionAPI, option.SupportsAudio); err != nil {
+			return result, fmt.Errorf("model %q: %w", option.Name, err)
+		}
+		if option.SupportsAudio {
+			cfg.Media.AudioModels = append(cfg.Media.AudioModels, choice)
 		}
 		if option.SupportsVision {
 			cfg.Media.VisionModels = append(cfg.Media.VisionModels, choice)
@@ -714,7 +768,7 @@ func applySkillEvolution(configPath string, source runtimeDocument, cfg *deerflo
 		if route, ok := cfg.ModelRoutes[choice]; ok {
 			return route
 		}
-		return harness.ModelRoute{Provider: cfg.Provider, API: cfg.API, Model: choice, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, OutputTokenParameter: cfg.OutputTokenParameter, Network: cfg.Network}
+		return harness.ModelRoute{ProviderOwnsKey: cfg.ProviderOwnsKey, Provider: cfg.Provider, API: cfg.API, Model: choice, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, OutputTokenParameter: cfg.OutputTokenParameter, Network: cfg.Network}
 	}
 	validator, err := deerflow.NewSkillModelValidator(context.Background(), settings.ModelConfig(resolve(settings.PrimaryModel)))
 	if err != nil {
@@ -836,11 +890,7 @@ func applySubagents(source runtimeDocument, cfg *deerflow.Config, explicit map[s
 		for name, route := range cfg.ModelRoutes {
 			providers[name] = route.Provider
 		}
-		limits := harness.DefaultBudgetLimits()
-		if cfg.Budget != nil {
-			limits = *cfg.Budget
-		}
-		if err := cfg.Subagents.ValidateModelOptions(providers, limits.MaxOutputTokens); err != nil {
+		if err := cfg.Subagents.ValidateModelOptions(providers); err != nil {
 			return err
 		}
 	}

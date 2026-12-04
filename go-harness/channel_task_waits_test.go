@@ -18,13 +18,22 @@ import (
 // The real channel worker and Eino runtime share a temporary database. The
 // provider, channel transport and write target are local test fixtures.
 func TestWeChatTaskWaitFinishesOnceWithEitherOwner(t *testing.T) {
-	for _, owner := range []string{"wechat", "desktop", "restart", "permission_changed"} {
+	testChannelTaskWaitFinishesOnce(t, "wechat", []string{"wechat", "desktop", "restart", "permission_changed"})
+}
+
+func TestFeishuTaskWaitSurvivesHostRestart(t *testing.T) {
+	testChannelTaskWaitFinishesOnce(t, "feishu", []string{"restart"})
+}
+
+func testChannelTaskWaitFinishesOnce(t *testing.T, plugin string, owners []string) {
+	t.Helper()
+	for _, owner := range owners {
 		t.Run(owner, func(t *testing.T) {
 			gate := make(chan struct{})
 			releaseChild := sync.OnceFunc(func() { close(gate) })
 			f := automaticUpdatesFixture(t, false, gate)
 			defer releaseChild()
-			d := setupChannelPluginFixture(t, f.c, f.sess.CWD, "wechat")
+			d := setupChannelPluginFixture(t, f.c, f.sess.CWD, plugin)
 			if _, err := f.c.channels.SetPermissions(f.ctx, d.Instance, d.Revision, harness.ApprovalAllowAlways); err != nil {
 				t.Fatal(err)
 			}
@@ -177,5 +186,66 @@ VALUES(?,?,'question',?,?,'reply-token','delegate then write','queued','final-an
 				t.Fatalf("root write %q: %v", data, err)
 			}
 		})
+	}
+}
+
+func TestGlobalSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
+	gate := make(chan struct{})
+	releaseChild := sync.OnceFunc(func() { close(gate) })
+	f := automaticUpdatesFixture(t, false, gate)
+	defer releaseChild()
+	d := setupChannelPluginFixture(t, f.c, f.sess.CWD, "feishu")
+	db := f.c.store.DB()
+	x, err := f.c.service.NewSession(f.ctx, "test-owner", d.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Session created under global policy (ApprovalMode == "ask" or "global")
+	// resumed under FullAccess ("allow_always") must allow task wait continuation.
+	x.ApprovalMode = harness.ApprovalGlobal
+	if err = f.c.service.Store.SaveConfig(f.ctx, x); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.c.service.Disconnect(f.ctx, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT INTO harness_runs(id,session_id,input_id,status,created_at,updated_at) VALUES('run-wait',?,'in-wait','waiting_input','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, x.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(`INSERT INTO harness_inputs(id,run_id,content) VALUES('in-wait','run-wait','[]')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(`INSERT INTO harness_executions(run_id,session_id,input_id,status,version,attempt_id,attempt,root_budget_id,config,input_digest,manifest,created_at,updated_at) VALUES('run-wait',?,'in-wait','waiting_input',1,'att-1',1,'run-wait','{}','digest',NULL,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`, x.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	blocked, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
+		SessionID: x.ID,
+		RunID:     "run-wait",
+		Approval:  harness.ApprovalReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked == nil || !strings.Contains(blocked.Text, "权限与原任务不一致") {
+		t.Fatalf("expected permission mismatch under read_only, got %+v", blocked)
+	}
+	out, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
+		SessionID: x.ID,
+		RunID:     "run-wait",
+		Approval:  harness.ApprovalAllowAlways,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != nil && strings.Contains(out.Text, "权限与原任务不一致") {
+		t.Fatalf("unexpected permission mismatch after global -> allow_always resume: %+v", out)
 	}
 }

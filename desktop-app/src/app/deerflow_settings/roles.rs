@@ -14,7 +14,6 @@ const KEYS: &[&str] = &[
     "timeout_seconds",
     "max_turns",
     "model_settings",
-    "thinking_enabled",
     "reasoning_effort",
     "delegate_to",
 ];
@@ -103,7 +102,7 @@ impl RoleEditor {
                     if field == "model_settings" && !value.is_null() {
                         if let Some(options) = value.as_object() {
                             for option in options.keys() {
-                                if !["temperature", "max_tokens", "thinking_budget_tokens"]
+                                if !["temperature", "max_tokens"]
                                     .contains(&option.as_str())
                                 {
                                     self.diagnostics.push(format!("subagents.{collection}.{name}.model_settings.{option} 尚未支持；原值已保留。"));
@@ -179,25 +178,13 @@ impl RoleEditor {
         add(
             "model_settings/temperature",
             "Temperature",
-            "留空继承；0–2，Claude 为 0–1，开启 thinking 时须为 1",
+            "留空继承，可设为 0–2",
             Kind::OptionalNumber,
         );
         add(
             "model_settings/max_tokens",
             "输出 Token 上限",
             "留空继承；1–1073741824，实际仍受宿主和根任务预算限制",
-            Kind::OptionalInteger,
-        );
-        add(
-            "thinking_enabled",
-            "Thinking",
-            "继承 / 开启 / 关闭；仅 Claude 支持显式设置",
-            Kind::OptionalBool,
-        );
-        add(
-            "model_settings/thinking_budget_tokens",
-            "Thinking Token 预算",
-            "留空使用默认；仅 Claude 开启 thinking 时可设置，须小于实际输出上限",
             Kind::OptionalInteger,
         );
         add(
@@ -570,7 +557,7 @@ mod tests {
 
     fn fixture() -> Value {
         json!({"subagents":{"agents":{"general-purpose":{"delegate_to":["writer"]}},"custom_agents":{
-            "writer":{"description":"Write", "system_prompt":"Use evidence", "tools":null, "skills":[], "thinking_enabled":false, "model_settings":{"temperature":0}},
+            "writer":{"description":"Write", "system_prompt":"Use evidence", "tools":null, "skills":[], "reasoning_effort":"high", "model_settings":{"temperature":0}},
             "coordinator":{"description":"Coordinate", "system_prompt":"Delegate", "delegate_to":["writer"]}
         }}})
     }
@@ -592,7 +579,7 @@ mod tests {
             name: "bash".into(),
         };
         let fields = editor.fields(&doc);
-        assert_eq!(fields.len(), 14);
+        assert_eq!(fields.len(), 12);
         assert!(!fields.iter().any(|field| matches!(field.kind, Kind::Json)));
         assert!(
             fields.iter().filter(|field| field.kind.multiline()).count()
@@ -617,15 +604,15 @@ mod tests {
                 value
             );
         }
-        for value in [Value::Null, json!(true), json!(false)] {
+        for value in [Value::Null, json!("low"), json!("high")] {
             set_field(
                 &mut edited,
-                "/subagents/agents/bash/thinking_enabled",
+                "/subagents/agents/bash/reasoning_effort",
                 value.clone(),
             )
             .unwrap();
             assert_eq!(
-                edited["subagents"]["agents"]["bash"]["thinking_enabled"],
+                edited["subagents"]["agents"]["bash"]["reasoning_effort"],
                 value
             );
         }

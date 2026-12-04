@@ -1,6 +1,7 @@
 package desktopconfig
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,20 @@ func Run(options Options, operation string, input json.RawMessage) (any, error) 
 	if operation == "check-readiness" {
 		return s.readiness()
 	}
+	if operation == "download-models-dev" {
+		var validators catalogValidators
+		if err := decodeRequest(input, &validators); err != nil {
+			return nil, err
+		}
+		return s.downloadModelsDev(context.Background(), validators)
+	}
+	if operation == "list-provider-models" {
+		var request map[string]any
+		if err := decodeRequest(input, &request); err != nil {
+			return nil, err
+		}
+		return s.listProviderModels(request)
+	}
 	if err := s.init(); err != nil {
 		return nil, err
 	}
@@ -69,7 +84,13 @@ func Run(options Options, operation string, input json.RawMessage) (any, error) 
 		if err != nil {
 			return nil, err
 		}
-		return bridgePolicy(data)
+		policy, err := bridgePolicy(data)
+		if err != nil {
+			return nil, err
+		}
+		return s.externalAgentPolicy(policy)
+	case "test-acp-agent":
+		return s.probeAgent(input)
 	case "validate", "save":
 		var document map[string]any
 		if err := decodeRequest(input, &document); err != nil {

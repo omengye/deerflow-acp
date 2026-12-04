@@ -44,6 +44,7 @@ import (
 )
 
 type Config struct {
+	ProviderOwnsKey        bool   // A linked provider supplies its own credential, including an empty one.
 	RuntimeProfile         string // Host-selected portable user-data; empty for standalone SDK clients.
 	EvolutionMigrationID   string // Internal startup journal identity.
 	EvolutionMigrationPath string // Host launch path; not a customer setting.
@@ -337,17 +338,18 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		return nil, err
 	}
 	cfg.Network = network.Clone(cfg.Network)
+	cfg.Media.AudioModels = slices.Clone(cfg.Media.AudioModels)
 	cfg.Media.VisionModels = slices.Clone(cfg.Media.VisionModels)
 	cfg.Media.ImageGenerationModels = slices.Clone(cfg.Media.ImageGenerationModels)
 	cfg.ModelRoutes = maps.Clone(cfg.ModelRoutes)
 	cfg.ModelThinking = maps.Clone(cfg.ModelThinking)
-	thinkingOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
+	hostOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
 	if cfg.Budget != nil {
-		thinkingOutputLimit = cfg.Budget.MaxOutputTokens
+		hostOutputLimit = cfg.Budget.MaxOutputTokens
 	}
 	cfg.ModelOutputLimits = maps.Clone(cfg.ModelOutputLimits)
 	for name, output := range cfg.ModelOutputLimits {
-		if err := output.Validate(thinkingOutputLimit); err != nil {
+		if err := output.Validate(hostOutputLimit); err != nil {
 			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 	}
@@ -356,7 +358,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if route, ok := cfg.ModelRoutes[name]; ok {
 			provider = route.Provider
 		}
-		if err := thinking.Validate(provider, cfg.ModelReasoningEfforts[name], cfg.ModelOutputLimits[name].Effective(thinkingOutputLimit)); err != nil {
+		if err := thinking.Validate(provider, cfg.ModelReasoningEfforts[name]); err != nil {
 			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 	}
@@ -782,7 +784,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
-		engine, err = einoengine.New(ctx, einoengine.Config{API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
+		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
 		if err != nil {
 			return nil, err
 		}
@@ -801,9 +803,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			return acknowledgeExternalPrompt(ctx, service, cfg.DataDir, cfg.ACPAgents, owner, sessionID, agent, promptID)
 		}
 	}
-	if len(cfg.ACPAgents) > 0 {
-		service.SessionCleanup = func(id string) error { return acpclient.CleanupSession(cfg.DataDir, id) }
-	}
+	// A disabled external agent can still own history, deliveries and clean
+	// worktrees from earlier runs. Purge them with the owning session.
+	service.SessionCleanup = func(id string) error { return acpclient.CleanupSession(cfg.DataDir, id) }
 	service.Memory, service.MemoryUserID = memoryStore, cfg.MemoryUserID
 	service.MemoryAsync = cfg.MemorySingleUser
 	service.MemoryGlobalID = cfg.memoryGlobalID
@@ -826,6 +828,10 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		}
 	}
 	if background != nil {
+		if err = store.Status.Enable(ctx); err != nil {
+			return nil, err
+		}
+		service.Status = store.Status
 		if err = background.service.StartWorkers(context.Background()); err != nil {
 			return nil, err
 		}

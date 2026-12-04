@@ -110,11 +110,11 @@ func (c *Coordinator) ReserveCleanup(id string) (func(), error) {
 	}, nil
 }
 
-// ReserveOwnerCleanup atomically replaces an idle owner's attachment with a
-// deletion fence after periodic housekeeping releases it. finish(true) restores
-// a closing attachment if resource cleanup fails, fencing prompts until retry.
-// finish(false) leaves it detached after resource release or purge.
-func (c *Coordinator) ReserveOwnerCleanup(ctx context.Context, id, owner string) (func(bool), error) {
+// ReserveOwnerCleanup checks eligibility while the idle owner still has its
+// resources. A refusal releases the operation normally. On success the lease
+// becomes a deletion fence without admitting another prompt in between.
+// finish(true) retains a closing attachment after a resource cleanup failure.
+func (c *Coordinator) ReserveOwnerCleanup(ctx context.Context, id, owner string, check func(context.Context, string) error) (func(bool), error) {
 	c.mu.Lock()
 	if b := c.bindings[id]; b != nil && b.owner == owner && b.maintenance {
 		if err := c.awaitMaintenanceLocked(ctx, id); err != nil {
@@ -135,9 +135,21 @@ func (c *Coordinator) ReserveOwnerCleanup(ctx context.Context, id, owner string)
 		c.mu.Unlock()
 		return nil, harness.ErrAttachedElsewhere
 	}
-	if b.busy || b.closing {
+	checkCtx, release, err := c.beginLocked(ctx, id, owner)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err = check(checkCtx, id); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	// Disconnect or cancellation during the check keeps its normal cleanup
+	// path. The binding cannot change owners while the operation is held.
+	if err = context.Cause(checkCtx); err != nil {
 		c.mu.Unlock()
-		return nil, harness.ErrBusy
+		return nil, err
 	}
 	delete(c.bindings, id)
 	c.cleanups[id] = true

@@ -83,3 +83,42 @@ func TestChannelToolFeedbackBoundedAndRedacted(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+type channelOutageEngine struct{ engineFunc }
+
+func (channelOutageEngine) DurableExecutions() bool { return true }
+
+func (channelOutageEngine) Resume(context.Context, harness.RunRequest, string, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {
+	return harness.RunResult{}, errors.New("unexpected resume of terminal run")
+}
+
+func TestChannelModelOutageWithoutCheckpointAllowsNextMessage(t *testing.T) {
+	ctx := context.Background()
+	const privateDetail = "private-upstream-detail"
+	providerErr := fmt.Errorf("%s: %w", privateDetail, harness.ErrModelUnavailable)
+	calls := 0
+	engine := channelOutageEngine{func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		calls++
+		if calls == 1 {
+			return harness.RunResult{}, providerErr
+		}
+		return harness.RunResult{StopReason: "end_turn"}, emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "ok"})
+	}}
+	client, err := Open(ctx, Config{DataDir: t.TempDir(), Engine: engine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	workspace := testutil.CanonicalTempDir(t)
+	bind := func(string) error { return nil }
+	failed, err := client.channelRun(ctx, "", workspace, "question", harness.ApprovalGlobal, bind)
+	if !errors.Is(err, harness.ErrModelUnavailable) || failed.RunID == "" || failed.SessionID == "" ||
+		!strings.Contains(failed.Attention, "模型服务暂时不可用") || !strings.Contains(failed.Attention, failed.SessionID) ||
+		strings.Contains(failed.Attention, privateDetail) || strings.Contains(failed.Attention, "打开任务") {
+		t.Fatalf("unexpected channel failure: %+v, %v", failed, err)
+	}
+	next, err := client.channelRun(ctx, failed.SessionID, workspace, "question", harness.ApprovalGlobal, bind)
+	if err != nil || calls != 2 || next.SessionID != failed.SessionID || next.RunID == failed.RunID || next.Status != "completed" || next.Text != "ok" {
+		t.Fatalf("second message: %+v, calls=%d, error=%v", next, calls, err)
+	}
+}

@@ -122,7 +122,7 @@ impl TaskBrowser {
             .or_else(|| {
                 self.approval_target
                     .as_ref()
-                    .and_then(|key| self.nodes.get(key))
+                    .and_then(|key| self.nodes.get(key)).map(Rc::as_ref)
             })
     }
 

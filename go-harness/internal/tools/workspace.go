@@ -78,9 +78,10 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 		_ = root.Close()
 		return nil, nil, fmt.Errorf("workspace directory changed while opening")
 	}
-	result, err := workspaceTools(ctx, req, root)
+	paths := workspacePaths{root, req.Session, session.RootsFromContext(ctx)}
+	result, err := workspaceTools(ctx, req, paths)
 	if err == nil && len(configured) > 0 {
-		result, err = migratedWorkspaceTools(ctx, req, root, result, configured)
+		result, err = migratedWorkspaceTools(ctx, req, paths, result, configured)
 	}
 	if err != nil {
 		_ = root.Close()
@@ -89,12 +90,76 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 	return result, root.Close, nil
 }
 
-func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) ([]tool.BaseTool, error) {
-	read, err := inferTool("read_file", workspaceReadDescription, func(ctx context.Context, in readInput) (string, error) {
-		if in.Offset == 0 && in.Limit == 0 {
-			return readVersionedFile(ctx, root, in.Path)
+type workspacePaths struct {
+	primary *os.Root
+	session harness.Session
+	roots   *session.WorkspaceRoots
+}
+
+func (w workspacePaths) open(path string, migrated bool) (*os.Root, string, func(), error) {
+	root, rel, _, done, err := w.openWithOrigin(path, migrated)
+	return root, rel, done, err
+}
+
+func (w workspacePaths) openWithOrigin(path string, migrated bool) (*os.Root, string, bool, func(), error) {
+	// Prefer the primary root before additional roots so overlapping
+	// ancestor/descendant directories cannot bypass primary protections.
+	if migrated {
+		if relative, err := migratedLocalPath(w.session.CWD, path); err == nil {
+			return w.primary, relative, false, func() {}, nil
 		}
-		return readVersionedFileRange(ctx, root, in.Path, in.Offset, in.Limit)
+	} else if !filepath.IsAbs(path) {
+		relative, err := localPath(path)
+		return w.primary, relative, false, func() {}, harness.MarkToolNotExecuted(err)
+	} else if relative, ok := session.RelativeInside(w.session.CWD, path); ok {
+		return w.primary, relative, false, func() {}, nil
+	}
+	// The migrated tools' virtual mount remains an alias for the primary root.
+	if filepath.IsAbs(path) && !(migrated && (path == "/mnt/acp-workspace" || strings.HasPrefix(path, "/mnt/acp-workspace/"))) {
+		root, rel, err := w.roots.OpenAdditional(w.session.ID, path)
+		if err != nil {
+			return nil, "", false, nil, harness.MarkToolNotExecuted(err)
+		}
+		if root != nil {
+			relative, err := localPath(rel)
+			if err != nil {
+				root.Close()
+				return nil, "", false, nil, harness.MarkToolNotExecuted(err)
+			}
+			return root, relative, true, func() { _ = root.Close() }, nil
+		}
+	}
+	var relative string
+	var err error
+	if migrated {
+		relative, err = migratedLocalPath(w.session.CWD, path)
+	} else {
+		relative, err = localPath(path)
+	}
+	return w.primary, relative, false, func() {}, harness.MarkToolNotExecuted(err)
+}
+
+func formatResultPath(root *os.Root, additional bool, name string) string {
+	if !additional {
+		return name
+	}
+	if name == "." || name == "" {
+		return root.Name()
+	}
+	return filepath.Join(root.Name(), filepath.FromSlash(name))
+}
+
+func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths) ([]tool.BaseTool, error) {
+	read, err := inferTool("read_file", workspaceReadDescription, func(ctx context.Context, in readInput) (string, error) {
+		root, path, done, err := paths.open(in.Path, false)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		if in.Offset == 0 && in.Limit == 0 {
+			return readVersionedFile(ctx, root, path)
+		}
+		return readVersionedFileRange(ctx, root, path, in.Offset, in.Limit)
 	})
 	if err != nil {
 		return nil, err
@@ -103,10 +168,11 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		path, err := localPath(in.Path)
+		root, path, done, err := paths.open(in.Path, false)
 		if err != nil {
 			return nil, err
 		}
+		defer done()
 		f, err := openRead(root, path)
 		if err != nil {
 			return nil, err
@@ -137,10 +203,11 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) 
 		if in.Text == "" {
 			return nil, fmt.Errorf("text is required")
 		}
-		path, err := localPath(in.Path)
+		root, path, additional, done, err := paths.openWithOrigin(in.Path, false)
 		if err != nil {
 			return nil, err
 		}
+		defer done()
 		var out []string
 		count := 0
 		err = fs.WalkDir(boundedRootFS{root}, filepath.ToSlash(path), func(p string, d fs.DirEntry, walkErr error) error {
@@ -185,7 +252,7 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) 
 					if len(line) > 400 {
 						line = line[:400]
 					}
-					out = append(out, fmt.Sprintf("%s:%d:%s", p, n+1, line))
+					out = append(out, fmt.Sprintf("%s:%d:%s", formatResultPath(root, additional, p), n+1, line))
 					if len(out) >= 100 {
 						return fs.SkipAll
 					}
@@ -203,7 +270,12 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) 
 		return result, nil
 	}
 	write, err := inferTool("write_file", "Write UTF-8 text inside the workspace; maximum 512 KiB. Existing files require expected_version from read_file. Omitted version or absent means create-only. Conflicts require a fresh read.", func(ctx context.Context, in writeInput) (string, error) {
-		return mutateVersionedFile(ctx, root, in.Path, in.ExpectedVersion, func(original string, _ bool) (string, error) {
+		root, path, done, err := paths.open(in.Path, false)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		return mutateVersionedFile(ctx, root, path, in.ExpectedVersion, func(original string, _ bool) (string, error) {
 			return restoreSecretMarkersInFile(ctx, in.Content, original)
 		})
 	})
@@ -214,7 +286,12 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root) 
 		if in.OldText == "" {
 			return "", harness.MarkToolNotExecuted(fmt.Errorf("old_text must not be empty"))
 		}
-		return mutateVersionedFile(ctx, root, in.Path, in.ExpectedVersion, func(original string, exists bool) (string, error) {
+		root, path, done, err := paths.open(in.Path, false)
+		if err != nil {
+			return "", err
+		}
+		defer done()
+		return mutateVersionedFile(ctx, root, path, in.ExpectedVersion, func(original string, exists bool) (string, error) {
 			oldText, err := restoreSecretMarkersInFile(ctx, in.OldText, original)
 			if err != nil {
 				return "", err

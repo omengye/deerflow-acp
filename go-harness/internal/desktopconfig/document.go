@@ -71,9 +71,29 @@ func (s service) snapshot() (map[string]any, error) {
 		return nil, err
 	}
 	models := make([]any, 0)
+	providers, err := configschema.IndexModelProviders(data["model_providers"])
+	if err != nil {
+		return nil, err
+	}
+	providerRows := make([]any, 0, len(providers))
+	for _, item := range list(data, "model_providers") {
+		raw := item.(map[string]any)
+		providerRows = append(providerRows, modelProviderDocument(providers[str(raw, "id", "")]))
+	}
 	for _, item := range list(data, "models") {
 		if raw, ok := item.(map[string]any); ok {
-			models = append(models, modelDocument(raw))
+			effective, err := providers.Effective(raw)
+			if err != nil {
+				return nil, err
+			}
+			doc := modelDocument(effective)
+			if str(raw, "provider_id", "") != "" {
+				doc["api_key"], doc["api_key_literal"] = "", false
+			}
+			if err := configschema.ProjectModelCatalogMetadata(raw, doc); err != nil {
+				return nil, err
+			}
+			models = append(models, doc)
 		}
 	}
 	defaultModel := str(data, "default_model", "")
@@ -159,6 +179,11 @@ func (s service) snapshot() (map[string]any, error) {
 	}
 	subagents["enabled"], subagents["max_concurrent"] = controls.Enabled, controls.MaxConcurrent
 
+	entries, agentRevision, err := s.agentEntries()
+	if err != nil {
+		return nil, err
+	}
+
 	return map[string]any{
 		"config_migration": map[string]any{
 			"required": controls.Legacy, "target_version": configschema.NativeConfigVersion,
@@ -168,10 +193,13 @@ func (s service) snapshot() (map[string]any, error) {
 			"removed_paths": []string{"local_acp.subagent_enabled", "local_acp.max_concurrent_subagents"},
 			"cli_note":      "新版显式 --disable-subagents 参数优先于 subagents.enabled；旧版 subagents.enabled=false 不可被 CLI 重新开启的规则仅保留在未迁移文件中。迁移前请核对自定义启动参数。",
 		},
-		"config_migration_ack": "",
-		"config_schema":        configschema.Describe(),
-		"config_revision":      configRevision, "extensions_revision": extensionsRevision,
-		"default_model": defaultModel, "models": models, "runtime": runtime, "memory": memory,
+		"config_migration_ack":               "",
+		"config_schema":                      configschema.Describe(),
+		"external_agents":                    agentRows(entries),
+		"external_agents_revision":           agentRevision,
+		"external_agents_effective_revision": activeRevision(entries, agentRevision),
+		"config_revision":                    configRevision, "extensions_revision": extensionsRevision,
+		"default_model": defaultModel, "models": models, "model_providers": providerRows, "runtime": runtime, "memory": memory,
 		"subagents": subagents, "sandbox": sandbox, "network": network,
 		"tools": tools, "tool_diagnostics": toolDiagnostics,
 		"search_plugins":           searchStatus,
@@ -183,10 +211,6 @@ func (s service) snapshot() (map[string]any, error) {
 }
 
 func modelDocument(raw map[string]any) map[string]any {
-	thinkingBudget := any(0)
-	if value := raw["thinking_budget_tokens"]; value != nil {
-		thinkingBudget = value
-	}
 	maxOutput, maxSupportedOutput := any(0), any(0)
 	if value := raw["max_output_tokens"]; value != nil {
 		maxOutput = value
@@ -212,10 +236,10 @@ func modelDocument(raw map[string]any) map[string]any {
 		"base_url":               str(raw, "base_url", ""),
 		"output_token_parameter": str(raw, "output_token_parameter", "auto"),
 		"supports_vision":        boolValue(raw, "supports_vision", false), "context_window": contextWindow,
+		"supports_audio":              boolValue(raw, "supports_audio", false),
 		"supports_image_generation":   boolValue(raw, "supports_image_generation", false),
 		"reasoning_efforts":           raw["reasoning_efforts"],
 		"thinking_parameter":          str(raw, "thinking_parameter", ""),
-		"thinking_budget_tokens":      thinkingBudget,
 		"max_output_tokens":           maxOutput,
 		"max_supported_output_tokens": maxSupportedOutput,
 	}

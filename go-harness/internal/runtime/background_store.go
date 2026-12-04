@@ -37,6 +37,16 @@ type BackgroundExecutionSpec struct {
 	// Legacy tasks stay explicit-only; later settings cannot opt them in.
 	Automatic    *AutomaticContinuationPolicy `json:"automatic,omitempty"`
 	Continuation *BackgroundContinuationRef   `json:"continuation,omitempty"`
+	External     *ExternalACPTask             `json:"external,omitempty"`
+}
+
+// TaskID is the original conversation binding. It is empty for the first
+// turn and resolved by the host from an authorized completed task for followups.
+type ExternalACPTask struct {
+	Agent            string `json:"agent"`
+	TaskID           string `json:"taskId,omitempty"`
+	Worktree         bool   `json:"worktree,omitempty"`
+	SessionWorkspace bool   `json:"sessionWorkspace,omitempty"`
 }
 
 type BackgroundContinuationRef struct {
@@ -149,6 +159,9 @@ func (s BackgroundExecutionSpec) Contract() (string, error) {
 		Description    string `json:"description,omitempty"`
 		ChildSessionID string `json:"childSessionId,omitempty"`
 		Role           string `json:"role,omitempty"`
+		ExternalAgent  string `json:"externalAgent,omitempty"`
+		FollowupTaskID string `json:"followupTaskId,omitempty"`
+		Worktree       bool   `json:"worktree,omitempty"`
 	}
 	decoder := json.NewDecoder(bytes.NewBufferString(s.OriginArguments))
 	decoder.DisallowUnknownFields()
@@ -158,6 +171,14 @@ func (s BackgroundExecutionSpec) Contract() (string, error) {
 	}
 	if s.Role == nil && arguments.Role != "" {
 		return "", harness.ErrInvalidInput
+	}
+	if s.External != nil {
+		if s.Version != 5 || s.Depth != 1 || s.Role == nil || arguments.Role != "" || arguments.ChildSessionID != "" || s.External.Agent == "" || s.External.Agent != arguments.ExternalAgent ||
+			(arguments.FollowupTaskID == "") != (s.External.TaskID == "") || (arguments.FollowupTaskID == "" || arguments.Worktree) && arguments.Worktree != s.External.Worktree || s.Automatic != nil {
+			return "", harness.ErrTaskOriginConflict
+		}
+	} else if arguments.ExternalAgent != "" || arguments.FollowupTaskID != "" || arguments.Worktree {
+		return "", harness.ErrTaskOriginConflict
 	}
 	if s.Role != nil {
 		role := arguments.Role

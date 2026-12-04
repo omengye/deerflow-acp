@@ -187,6 +187,7 @@ checksum = "d5c231915b4ab578c722eca2d1bd7df4d300bfd6cac3b8e9f0d1e3ddc95b187c"
 dependencies = [
  "anyhow",
  "derive_more",
+ "diffy",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -1795,6 +1796,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "diffy"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
+dependencies = [
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -6319,9 +6329,7 @@ checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
 dependencies = [
  "base64",
  "bytes",
- "futures-channel",
  "futures-core",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -8630,7 +8638,6 @@ dependencies = [
  "ratex-types",
  "raw-window-handle",
  "regex",
- "reqwest",
  "ropey",
  "rquickjs",
  "rust-i18n",
@@ -8698,6 +8705,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "dirs",
+ "futures",
  "image",
  "libc",
  "nucleo-matcher",

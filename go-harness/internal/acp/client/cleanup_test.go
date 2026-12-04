@@ -12,6 +12,29 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func TestCleanupRejectsWorkspaceRedirectedToAnotherParent(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "acp-workspaces")
+	survivor := filepath.Join(base, identityDigest("other-parent"))
+	if err := os.MkdirAll(survivor, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(survivor, "work.txt")
+	if err := os.WriteFile(file, []byte("still owned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	redirect := filepath.Join(base, identityDigest("deleted-parent"))
+	if err := os.Symlink(survivor, redirect); err != nil {
+		t.Skipf("host cannot create directory links: %v", err)
+	}
+	if err := CleanupSession(root, "deleted-parent"); err == nil {
+		t.Fatal("redirected private directory accepted for deletion")
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("other parent's work was deleted: %v", err)
+	}
+}
+
 func TestCleanupOrphansKeepsLiveSessions(t *testing.T) {
 	root := t.TempDir()
 	db, err := sql.Open("sqlite", ":memory:")

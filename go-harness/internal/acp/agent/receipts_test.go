@@ -17,6 +17,54 @@ import (
 const receiptListMethod = "_deerflow/tool_receipts/list"
 const receiptReviewMethod = "_deerflow/tool_receipts/reconcile"
 
+func TestExternalAcpActivitySharesWireMetadataWithReceipt(t *testing.T) {
+	f := newFixture(t, engineFunc(func(ctx context.Context, _ harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		for _, event := range []harness.RunEvent{
+			{Kind: "tool_start", Status: "pending", Arguments: json.RawMessage(`{"agent":"agy","prompt":"check"}`)},
+			{Kind: "tool_execute", Status: "in_progress"},
+			{Kind: "tool_update", Status: "in_progress", ExternalToolActivity: "Read files"},
+			{Kind: "tool_end", Status: "completed", Text: "answer"},
+		} {
+			event.ToolName, event.ToolCallID = "invoke_acp_agent", "parent"
+			if err := emit(ctx, event); err != nil {
+				return harness.RunResult{}, err
+			}
+		}
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	}))
+	c := connect(t, f.service)
+	c.initialize(t)
+	sid := c.newSession(t, f.cwd)
+	id := c.request(t, "session/prompt", promptParams(sid, "fixture"))
+	var started int64
+	for i, wantState := range []string{"pending", "started", "started", "completed"} {
+		frame := c.read(t)
+		var notice struct {
+			Update struct {
+				Meta struct {
+					DeerFlow struct {
+						ExternalStartedAt    int64
+						ExternalToolActivity string
+						Receipt              struct{ State string }
+					}
+				} `json:"_meta"`
+			}
+		}
+		if err := json.Unmarshal(frame.Params, &notice); err != nil {
+			t.Fatal(err)
+		}
+		meta := notice.Update.Meta.DeerFlow
+		if i == 0 {
+			started = meta.ExternalStartedAt
+		}
+		if started <= 0 || meta.ExternalStartedAt != started || meta.Receipt.State != wantState ||
+			(i == 2) != (meta.ExternalToolActivity == "Read files") {
+			t.Fatalf("event %d metadata: %+v", i, meta)
+		}
+	}
+	stopReason(t, c.success(t, id), "end_turn")
+}
+
 func TestReceiptPagedRecoveryKeepsLaterUncertainCallsReachable(t *testing.T) {
 	f := newFixture(t, engineFunc(func(ctx context.Context, _ harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
 		for _, id := range []string{"a", "b"} {

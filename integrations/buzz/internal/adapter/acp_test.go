@@ -51,12 +51,19 @@ func TestHelperProcess(t *testing.T) {
 		}
 		switch m.Method {
 		case "initialize":
+			if mode == "text-only" {
+				send(m.ID, map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{}}})
+				continue
+			}
 			send(m.ID, map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{"image": map[string]any{}}}}})
 		case "session/new":
 			send(m.ID, map[string]string{"sessionId": "session"})
 		case "session/resume":
-			if mode == "resume-notfound" || mode == "resume-busy" {
+			if mode == "resume-notfound" || mode == "resume-notfound-v2" || mode == "resume-busy" {
 				code, message := -32602, "Requested session or tool receipt was not found"
+				if mode == "resume-notfound-v2" {
+					code, message = -32002, "Session not found"
+				}
 				if mode == "resume-busy" {
 					code = -32000
 					message = "session busy"
@@ -102,7 +109,11 @@ func TestHelperProcess(t *testing.T) {
 				_ = json.Unmarshal(scanner.Bytes(), &reply)
 				update(map[string]any{"sessionUpdate": "agent_message", "messageId": "m", "content": []map[string]any{{"type": "text", "text": reply.Result.Outcome.Outcome + ":" + reply.Result.Outcome.OptionID}}})
 			}
-			update(map[string]any{"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+			reason := "end_turn"
+			if mode == "error-v2" {
+				reason = "error"
+			}
+			update(map[string]any{"sessionUpdate": "state_update", "state": "idle", "stopReason": reason})
 		case "session/cancel":
 			os.Exit(0)
 		}
@@ -120,7 +131,7 @@ func fakeACP(t *testing.T, mode string) *ACPClient {
 	return a
 }
 func TestACPV2ProjectionAndResume(t *testing.T) {
-	for _, mode := range []string{"normal", "resume-notfound", "resume-busy"} {
+	for _, mode := range []string{"normal", "resume-notfound", "resume-notfound-v2", "resume-busy", "text-only", "error-v2"} {
 		t.Run(mode, func(t *testing.T) {
 			a := fakeACP(t, mode)
 			ctx := context.Background()
@@ -137,10 +148,16 @@ func TestACPV2ProjectionAndResume(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if mode == "normal" {
+			if mode == "normal" || mode == "text-only" || mode == "error-v2" {
 				s = "session"
 			}
 			body, e := a.Prompt(ctx, s, []map[string]any{{"type": "text", "text": "test"}}, nil)
+			if mode == "error-v2" {
+				if e == nil || body != "" {
+					t.Fatalf("failed turn returned %q, %v", body, e)
+				}
+				return
+			}
 			if e != nil || body != "complete" {
 				t.Fatal(body, e)
 			}

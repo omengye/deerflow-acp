@@ -47,6 +47,14 @@ models:
     api_key: ${OPENAI_API_KEY:-not-configured}
     base_url: https://api.openai.com/v1
     supports_vision: true
+  - name: openai-audio
+    display_name: OpenAI Audio
+    provider: openai
+    model: gpt-audio
+    api: chat_completions
+    api_key: ${OPENAI_API_KEY:-not-configured}
+    base_url: https://api.openai.com/v1
+    supports_audio: true
 
 default_model: openai
 

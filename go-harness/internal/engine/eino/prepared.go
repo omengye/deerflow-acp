@@ -137,6 +137,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			if !ok {
 				return p, fmt.Errorf("%w: session model is not configured", harness.ErrInvalidInput)
 			}
+			selected.ProviderOwnsKey = route.ProviderOwnsKey
 			selected.Provider, selected.BaseURL, selected.APIKey = route.Provider, route.BaseURL, route.APIKey
 			selected.OutputTokenParameter = route.OutputTokenParameter
 			selected.API = route.API
@@ -305,6 +306,15 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			invocationID = restored
 		}
 		child := e.newRole(spec, agents.Parent{Model: selectedModel}, chatModel, placement.Depth, resources, invocationID)
+		if job, ok := ctx.Value(externalRoleKey{}).(*ExternalRole); ok {
+			if !spec.Tools.Allows("invoke_acp_agent") {
+				return p, harness.ErrPermissionDenied
+			}
+			child.prepare = func(ctx context.Context, lifecycle *runIO) (adk.ResumableAgent, error) {
+				return e.externalRoleAgent(ctx, name, job, resources, lifecycle)
+			}
+			p.bindContract("external-acp-stdio-v1")
+		}
 		child.parentID = placement.ParentID
 		child.agentName = name
 		p.Agent = child
@@ -410,7 +420,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	p.Agent, err = deep.New(ctx, &deep.Config{
 		Name: name, Description: "DeerFlow workspace assistant", Instruction: e.config.Instruction + extensions.InstructionAppend + extensions.ForegroundInstructionAppend + toolFailureInstruction + stoppedToolInstruction(ctx) + media.imageGenerationInstruction(),
 		ChatModel: chatModel, MaxIteration: nativeMaxIterations(e.config.MaxIterations),
-		ModelRetryConfig: retryPolicy,
+		ModelRetryConfig: withToolArgumentRecovery(retryPolicy),
 		ToolsConfig:      adk.ToolsConfig{ToolsNodeConfig: node},
 		Handlers:         handlers, WithoutWriteTodos: !e.config.ToolPolicy.Allows("write_todos"),
 		SubAgents:              children,

@@ -144,7 +144,7 @@ func TestSkillMaintenanceReviewChargesBothStages(t *testing.T) {
 }
 
 func TestSkillMaintenanceProviderRetriesAreHostOwned(t *testing.T) {
-	for _, provider := range []string{"openai", "claude"} {
+	for _, provider := range []string{"openai", "openai-compatible"} {
 		t.Run(provider, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {

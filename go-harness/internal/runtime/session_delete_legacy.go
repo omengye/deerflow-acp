@@ -11,13 +11,29 @@ import (
 // whose automatic recovery is exhausted. Both durable records must agree.
 // Archival uses its own terminal allowlist.
 func checkDeleteExecutionTx(ctx context.Context, tx *sql.Tx, id string, tables map[string]bool) error {
+	// A tool reservation counts one call at admission and holds no tokens.
+	// An unknown one can be discarded only with its exact interrupted attempt.
+	// checkDeleteInterruptedAttemptsTx below verifies that attempt's execution.
+	memoryCalls := failedMemoryCallsForDeletion(tables)
+	reservations := memoryCalls + `SELECT EXISTS(SELECT 1 FROM budget_reservations v JOIN budget_roots r ON r.id=v.root_id
+ WHERE r.session_id=?1 AND v.state IN ('reserved','dispatched','unknown')
+ AND NOT EXISTS(SELECT 1 FROM failed_memory_calls f WHERE f.operation_id=v.id)`
+	if tables["budget_attempts"] {
+		reservations += ` AND NOT (v.state='unknown' AND v.kind='tool'
+ AND v.held_tokens=0 AND v.input_tokens=0 AND v.output_cap=0 AND EXISTS(
+ SELECT 1 FROM budget_attempts a WHERE a.id=v.attempt_id AND a.root_id=v.root_id
+ AND a.member_id=v.member_id AND a.session_id=v.session_id AND a.fence=v.fence
+ AND a.state='unknown' AND a.outcome='interrupted'))`
+	}
 	for _, check := range []struct{ table, query string }{
 		{"harness_runs", `SELECT EXISTS(SELECT 1 FROM harness_runs WHERE session_id=? AND status NOT IN ('completed','failed','cancelled','needs_reconciliation','waiting_input'))`},
 		{"harness_executions", `SELECT EXISTS(SELECT 1 FROM harness_executions WHERE session_id=? AND status NOT IN ('completed','failed','cancelled','needs_reconciliation','waiting_input'))`},
 		{"harness_execution_attempts", `SELECT EXISTS(SELECT 1 FROM harness_execution_attempts a JOIN harness_runs r ON r.id=a.run_id WHERE r.session_id=? AND a.status='running')`},
 		{"budget_attempts", `SELECT EXISTS(SELECT 1 FROM budget_attempts a JOIN budget_roots r ON r.id=a.root_id WHERE r.session_id=? AND a.state='active')`},
-		{"budget_reservations", `SELECT EXISTS(SELECT 1 FROM budget_reservations v JOIN budget_roots r ON r.id=v.root_id WHERE r.session_id=? AND v.state IN ('reserved','dispatched','unknown'))`},
-		{"budget_roots", `SELECT EXISTS(SELECT 1 FROM budget_roots WHERE session_id=? AND held_tokens<>0)`},
+		{"budget_reservations", reservations + `)`},
+		{"budget_roots", memoryCalls + `SELECT EXISTS(SELECT 1 FROM budget_roots r WHERE r.session_id=?1
+ AND r.held_tokens<>COALESCE((SELECT SUM(f.held_tokens) FROM failed_memory_calls f WHERE f.root_id=r.id),0))`},
+		{"harness_agent_attempts", `SELECT EXISTS(SELECT 1 FROM harness_agent_attempts a JOIN harness_agent_invocations i ON i.id=a.invocation_id JOIN budget_roots r ON r.id=i.root_id WHERE r.session_id=? AND a.state NOT IN ('ended','interrupted'))`},
 	} {
 		if !tables[check.table] {
 			continue
@@ -90,14 +106,16 @@ func checkDeleteInterruptedAttemptsTx(ctx context.Context, tx *sql.Tx, id string
 	// deletion may discard that historical marker only when the same fenced
 	// execution attempt durably ended and its run is terminal. No ledger state
 	// or tool outcome is rewritten; archival retains its stricter guard.
-	query := `SELECT EXISTS(SELECT 1 FROM budget_attempts a JOIN budget_roots root ON root.id=a.root_id WHERE root.session_id=? AND a.state='unknown'`
+	query := failedMemoryCallsForDeletion(tables) + `SELECT EXISTS(SELECT 1 FROM budget_attempts a JOIN budget_roots root ON root.id=a.root_id
+ WHERE root.session_id=?1 AND a.state='unknown' AND NOT EXISTS(SELECT 1 FROM failed_memory_calls f WHERE f.attempt_id=a.id)`
 	if tables["harness_execution_attempts"] && tables["harness_executions"] && tables["harness_runs"] {
 		query += ` AND NOT EXISTS(
  SELECT 1 FROM harness_execution_attempts x
  JOIN harness_executions e ON e.run_id=x.run_id
  JOIN harness_runs r ON r.id=e.run_id
  WHERE x.id=a.id AND x.run_id=a.member_id AND x.ordinal=a.fence
- AND x.status IN ('completed','failed','cancelled','disconnected') AND x.finished_at<>''
+ AND a.outcome='interrupted' AND x.status IN ('completed','failed','cancelled','disconnected','interrupted') AND x.finished_at<>''
+ AND (x.ordinal<e.attempt OR (x.ordinal=e.attempt AND x.id=e.attempt_id))
  AND e.session_id=a.session_id AND e.root_budget_id=a.root_id
  AND r.session_id=e.session_id AND r.input_id=e.input_id AND r.status=e.status
  AND r.status IN ('completed','failed','cancelled'))`

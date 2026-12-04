@@ -124,3 +124,120 @@ func TestExplicitDeleteInterruptedAttemptRequiresTerminalEvidence(t *testing.T) 
 		})
 	}
 }
+
+func recoverToolForDeletion(t *testing.T, f *executionFixture) *Service {
+	t.Helper()
+	ctx := t.Context()
+	f.pending(t)
+	call, err := f.ledger.ReserveTool(ctx, f.lease.Scope, budget.ToolRequest{OperationID: NewID(), Digest: "interrupted-tool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.ledger.MarkDispatched(ctx, call); err != nil {
+		t.Fatal(err)
+	}
+	// A process exit loses the tool outcome. Startup fences its budget and
+	// loading the original session finalizes the interrupted execution.
+	if err = f.ledger.ReconcileInterrupted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.s.BudgetLedger = f.ledger
+	service := NewService(f.s, nil, "")
+	if _, err = service.Load(ctx, "desktop", f.req.Session.ID, f.req.Session.CWD, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	return service
+}
+
+func TestExplicitDeleteRecoveredToolHistory(t *testing.T) {
+	f := newExecutionFixture(t)
+	service := recoverToolForDeletion(t, f)
+	ctx, id := t.Context(), f.req.Session.ID
+	service.Engine = testEngine(func(context.Context, harness.RunRequest, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	})
+	if _, err := service.Run(ctx, "desktop", id, []harness.Content{{Type: "text", Text: "follow-up"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var reservation, attempt, outcome string
+	if err := f.s.db.QueryRow(`SELECT v.state,x.status,a.outcome FROM budget_reservations v
+ JOIN budget_attempts a ON a.id=v.attempt_id JOIN harness_execution_attempts x ON x.id=a.id
+ WHERE v.root_id=? AND v.kind='tool'`, f.req.RootBudgetID).Scan(&reservation, &attempt, &outcome); err != nil ||
+		reservation != "unknown" || attempt != "interrupted" || outcome != "interrupted" {
+		t.Fatalf("recovery evidence: %s %s %s %v", reservation, attempt, outcome, err)
+	}
+	if already, err := service.DeleteAttachedSession(ctx, "desktop", id); err != nil || already {
+		t.Fatalf("delete recovered history: %t %v", already, err)
+	}
+	if already, err := service.DeleteSession(ctx, id); err != nil || !already {
+		t.Fatalf("retry: %t %v", already, err)
+	}
+}
+
+func TestExplicitDeleteRecoveredToolWithCompletedChild(t *testing.T) {
+	f := newExecutionWaitFixture(t)
+	f.complete(t)
+	service := recoverToolForDeletion(t, f.executionFixture)
+	ctx, id := t.Context(), f.req.Session.ID
+	if _, err := service.DeleteAttachedSession(ctx, "desktop", id); !errors.Is(err, harness.ErrBusy) {
+		t.Fatalf("unacknowledged child notification: %v", err)
+	}
+	if _, err := f.s.db.Exec(`DELETE FROM eino_task_notifications WHERE task_id=?`, f.child.binding.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.DeleteAttachedSession(ctx, "desktop", id); err != nil {
+		t.Fatalf("terminal child sharing the interrupted foreground budget: %v", err)
+	}
+}
+
+func TestRefusedToolHistoryDeletePreservesAttachment(t *testing.T) {
+	for name, change := range map[string]string{
+		"reserved":         `UPDATE budget_reservations SET state='reserved'`,
+		"dispatched":       `UPDATE budget_reservations SET state='dispatched'`,
+		"model":            `UPDATE budget_reservations SET kind='model'`,
+		"unsettled_tokens": `UPDATE budget_reservations SET held_tokens=1`,
+		"wrong_scope":      `UPDATE budget_reservations SET fence=fence+1`,
+		"wrong_attempt":    `UPDATE harness_executions SET attempt_id='another-attempt'`,
+		"unfinished":       `UPDATE harness_execution_attempts SET finished_at=''`,
+		"callback_pending": `UPDATE harness_tool_receipts SET state='started'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newExecutionFixture(t)
+			service := recoverToolForDeletion(t, f)
+			ctx, id := t.Context(), f.req.Session.ID
+			if _, err := f.s.db.Exec(change); err != nil {
+				t.Fatal(err)
+			}
+			expected := harness.ErrBusy
+			if name == "callback_pending" {
+				expected = harness.ErrReceiptConflict
+			}
+			if _, err := service.DeleteAttachedSession(ctx, "desktop", id); !errors.Is(err, expected) {
+				t.Fatalf("delete: %v", err)
+			}
+			if _, err := f.s.Session(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+			_, release, err := service.Admit(ctx, "desktop", id)
+			if err != nil {
+				t.Fatalf("owner lost its attachment after refusing deletion: %v", err)
+			}
+			release()
+		})
+	}
+}
+
+func TestExplicitDeleteInterruptedSubagentAttemptRecovers(t *testing.T) {
+	ctx := t.Context()
+	f := newExecutionFixture(t)
+	if _, err := f.s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS harness_agent_invocations (id TEXT PRIMARY KEY, root_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS harness_agent_attempts (id TEXT PRIMARY KEY, invocation_id TEXT NOT NULL, state TEXT NOT NULL);
+INSERT INTO harness_agent_invocations(id,root_id) VALUES('inv-1',?);
+INSERT INTO harness_agent_attempts(id,invocation_id,state) VALUES('att-1','inv-1','active');`, f.req.RootBudgetID); err != nil {
+		t.Fatal(err)
+	}
+	service := recoverToolForDeletion(t, f)
+	if already, err := service.DeleteAttachedSession(ctx, "desktop", f.req.Session.ID); err != nil || already {
+		t.Fatalf("expected interrupted subagent attempt to be reconciled and deletable: already=%t err=%v", already, err)
+	}
+}

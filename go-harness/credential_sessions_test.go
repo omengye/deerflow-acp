@@ -112,7 +112,7 @@ func TestInvalidCredentialCommandsReturnErrorsBeforeInteraction(t *testing.T) {
 	}
 	binding := map[string]string{"service": "ssh://fixture.example", "key_env": "FIXTURE_TOKEN"}
 	provider, seen := secretProvider(t, []secretToolStep{
-		{"execute", map[string]any{"executable": exe, "credential": binding, "description": "extra field"}},
+		{"execute", map[string]any{"executable": exe, "credential": binding, "other": "extra field"}},
 		{"execute", map[string]any{"executable": exe, "credential": map[string]string{"service": "invalid origin", "key_env": "FIXTURE_TOKEN"}}},
 		{"execute", map[string]any{"executable": exe, "credential": binding, "timeout_seconds": 60}},
 	})

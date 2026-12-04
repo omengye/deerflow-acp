@@ -22,7 +22,6 @@ type Spec struct {
 	MaxTurns        int                        `json:"maxTurns"`
 	TimeoutSeconds  float64                    `json:"timeoutSeconds"`
 	ModelSettings   harness.AgentModelSettings `json:"modelSettings"`
-	ThinkingEnabled *bool                      `json:"thinkingEnabled,omitempty"`
 	ReasoningEffort string                     `json:"reasoningEffort,omitempty"`
 	DelegateTo      []string                   `json:"delegateTo"`
 	Version         string                     `json:"version,omitempty"`
@@ -98,7 +97,7 @@ func (r *Registry) spec(name string, c harness.AgentConfig) Spec {
 	}
 	return Spec{Name: name, Description: c.Description, Instruction: c.SystemPrompt, Model: c.Model,
 		Tools: harness.ToolPolicy{Allowlist: c.Tools, Denylist: c.DisallowedTools}, Skills: c.Skills,
-		MaxTurns: turns, TimeoutSeconds: timeout, ModelSettings: c.ModelSettings, ThinkingEnabled: c.ThinkingEnabled, ReasoningEffort: c.ReasoningEffort, DelegateTo: c.DelegateTo}
+		MaxTurns: turns, TimeoutSeconds: timeout, ModelSettings: c.ModelSettings, ReasoningEffort: c.ReasoningEffort, DelegateTo: c.DelegateTo}
 }
 
 func (r *Registry) Names() []string {

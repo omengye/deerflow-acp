@@ -2,7 +2,9 @@
 //! No operation in this module removes a workspace or worktree directory.
 
 use super::*;
+use crate::driver::SessionDeleteError;
 use crate::persistence::{ComposerDraftChange, ComposerDraftTarget, SessionDeletion};
+use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -70,7 +72,7 @@ impl DeletionContext {
     fn remove_with(
         &self,
         session_id: Uuid,
-        delete_provider: impl FnOnce(&SessionDeletion) -> Result<(), DeleteFailure>,
+        delete_provider: impl FnOnce(&SessionDeletion) -> Result<(), SessionDeleteError>,
     ) -> anyhow::Result<()> {
         let mut entry = {
             let mut state = self.task_state.lock();
@@ -146,12 +148,12 @@ impl DeletionContext {
         };
         if entry.stage == "pending" {
             if let Err(failure) = delete_provider(&entry) {
-                if failure.definite_refusal {
+                if matches!(failure, SessionDeleteError::Rejected(_)) {
                     let _state = self.task_state.lock();
                     self.task_store.cancel_session_deletion(&entry)?;
                     self.removed_session_ids.lock().remove(&session_id);
                 }
-                bail!("{}", failure.message);
+                bail!("{failure}");
             }
             self.task_store.mark_session_backend_deleted(&entry)?;
             entry.stage = "backend_deleted".into();
@@ -178,7 +180,7 @@ impl DeletionContext {
         Ok(())
     }
 
-    fn delete_provider(&self, entry: &SessionDeletion) -> Result<(), DeleteFailure> {
+    fn delete_provider(&self, entry: &SessionDeletion) -> Result<(), SessionDeleteError> {
         let Some(native_id) = entry.native_session_id.as_ref() else {
             return Ok(());
         };
@@ -187,57 +189,60 @@ impl DeletionContext {
             .lock()
             .get(&entry.session_id)
             .map(|(_, driver)| driver.clone());
-        if let Some(driver) = driver {
-            return driver
-                .delete_session(native_id.clone())
-                .recv_timeout(Duration::from_secs(35))
-                .map_err(|error| {
-                    DeleteFailure::unknown(format!("删除结果尚未确认，请重试删除：{error}"))
-                })?
-                .map_err(|message| DeleteFailure {
-                    definite_refusal: message.starts_with("rejected:"),
-                    message,
-                });
-        }
-        let envelope = self
-            .deerflow
-            .request(
+        let attached = driver.map(|driver| driver.delete_session(native_id.clone()));
+        confirm_native_deletion(native_id, attached, |id| {
+            self.deerflow.request(
                 "manage-envelope",
-                json!({"operation":"session.delete","session_id":native_id}),
+                json!({"operation":"session.delete","session_id":id}),
             )
-            .map_err(|error| {
-                DeleteFailure::unknown(format!("删除结果尚未确认，请重试删除：{error:#}"))
-            })?;
-        if envelope["ok"] == true {
-            return Ok(());
-        }
-        // These codes are emitted before purge by Go's management endpoint.
-        // Other failures can occur after SQL commit and must keep the intent.
-        let definite_refusal = matches!(
-            envelope["code"].as_str(),
-            Some("busy" | "unresolved_receipts" | "invalid_input" | "permission_denied")
-        );
-        Err(DeleteFailure {
-            definite_refusal,
-            message: envelope["error"]
-                .as_str()
-                .unwrap_or("删除未完成，请重试")
-                .to_owned(),
         })
     }
 }
 
-struct DeleteFailure {
-    definite_refusal: bool,
-    message: String,
-}
-
-impl DeleteFailure {
-    fn unknown(message: String) -> Self {
-        Self {
-            definite_refusal: false,
-            message,
+fn confirm_native_deletion(
+    native_id: &str,
+    attached: Option<Receiver<Result<(), SessionDeleteError>>>,
+    manage_delete: impl FnOnce(&str) -> anyhow::Result<Value>,
+) -> Result<(), SessionDeleteError> {
+    if let Some(reply) = &attached {
+        // The native owner allows up to 100s for post-turn memory extraction
+        // and resource cleanup. The desktop request has a 120s deadline.
+        match reply.recv_timeout(Duration::from_secs(105)) {
+            // The old owner may have committed before losing its reply.
+            // MANAGE rechecks the deletion guards for the same durable ID.
+            Ok(Err(SessionDeleteError::Disconnected)) | Err(RecvTimeoutError::Disconnected) => {}
+            Ok(result) => return result,
+            Err(error @ RecvTimeoutError::Timeout) => {
+                return Err(SessionDeleteError::Unconfirmed(error.to_string()));
+            }
         }
+    }
+    let envelope = manage_delete(native_id)
+        .map_err(|error| SessionDeleteError::Unconfirmed(format!("{error:#}")))?;
+    if envelope["ok"] == true {
+        if envelope["data"]["deleted"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(native_id)))
+        {
+            return Ok(());
+        }
+        return Err(SessionDeleteError::Unconfirmed("后端未确认目标会话".into()));
+    }
+    let message = envelope["error"]
+        .as_str()
+        .unwrap_or("删除未完成")
+        .to_owned();
+    // A refusal of the second request cannot settle an earlier ACP request
+    // that lost its reply: 'busy' can mean that purge is still in progress.
+    if attached.is_none()
+        && matches!(
+            envelope["code"].as_str(),
+            Some("busy" | "unresolved_receipts" | "invalid_input" | "permission_denied")
+        )
+    {
+        Err(SessionDeleteError::Rejected(message))
+    } else {
+        Err(SessionDeleteError::Unconfirmed(message))
     }
 }
 
@@ -304,6 +309,60 @@ mod tests {
         }
     }
 
+    fn attached_reply(
+        result: Result<(), SessionDeleteError>,
+    ) -> Receiver<Result<(), SessionDeleteError>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(result).unwrap();
+        rx
+    }
+
+    #[test]
+    fn session_deletion_lost_acp_reply_confirms_the_durable_target() {
+        let f = Fixture::new();
+        for already_deleted in [false, true] {
+            let closed = attached_reply(Err(SessionDeleteError::Disconnected));
+            confirm_native_deletion("native", Some(closed), |id| {
+                assert_eq!(id, "native");
+                Ok(json!({"ok":true,"data":{"deleted":[id],"already_deleted":already_deleted}}))
+            })
+            .unwrap();
+        }
+        for envelope in [
+            json!({"ok":true,"data":{"deleted":["different-session"]}}),
+            json!({"ok":false,"code":"busy","error":"cleanup in progress"}),
+        ] {
+            let closed = attached_reply(Err(SessionDeleteError::Disconnected));
+            assert!(
+                f.context
+                    .remove_with(f.id, |entry| {
+                        confirm_native_deletion(
+                            entry.native_session_id.as_deref().unwrap(),
+                            Some(closed),
+                            |_| Ok(envelope),
+                        )
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                f.context.task_store.session_deletions().unwrap()[0].stage,
+                "pending"
+            );
+            assert_eq!(f.context.task_store.load().unwrap().sessions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn session_deletion_honors_an_attached_refusal_without_retry() {
+        let refusal = attached_reply(Err(SessionDeleteError::Rejected("busy".into())));
+        assert!(matches!(
+            confirm_native_deletion("native", Some(refusal), |_| panic!(
+                "attached owner refused"
+            )),
+            Err(SessionDeleteError::Rejected(_))
+        ));
+    }
+
     #[test]
     fn session_deletion_unknown_result_retries_same_durable_target() {
         let f = Fixture::new();
@@ -315,7 +374,7 @@ mod tests {
                 Some("go-native-fixture")
             );
             assert_eq!(f.context.task_store.session_deletions().unwrap()[0], *entry);
-            Err(DeleteFailure::unknown("connection lost".into()))
+            Err(SessionDeleteError::Unconfirmed("connection lost".into()))
         });
         assert!(result.is_err());
         assert_eq!(f.context.task_store.load().unwrap().sessions.len(), 1);
@@ -353,10 +412,9 @@ mod tests {
     fn session_deletion_refusal_preserves_history_and_allows_retry() {
         let f = Fixture::new();
         let result = f.context.remove_with(f.id, |_| {
-            Err(DeleteFailure {
-                definite_refusal: true,
-                message: "unresolved tool receipt".into(),
-            })
+            Err(SessionDeleteError::Rejected(
+                "unresolved tool receipt".into(),
+            ))
         });
         assert!(result.is_err());
         assert!(f.context.task_store.session_deletions().unwrap().is_empty());
@@ -387,10 +445,7 @@ mod tests {
         let mut checked_native = false;
         let result = f.context.remove_with(f.id, |_| {
             checked_native = true;
-            Err(DeleteFailure {
-                definite_refusal: true,
-                message: "rejected: session is busy".into(),
-            })
+            Err(SessionDeleteError::Rejected("session is busy".into()))
         });
         assert!(checked_native);
         assert!(result.is_err());

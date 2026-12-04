@@ -44,10 +44,60 @@ fn composer_toolbar(controls: Div, actions: impl IntoElement) -> Div {
         .child(div().flex_none().child(actions))
 }
 
+fn composer_stack(width: f32, task: Option<AnyElement>, queued: Option<Div>, composer: Div) -> Div {
+    div()
+        .flex_none()
+        .px(px(if width < 540.0 { 16.0 } else { 24.0 }))
+        .child(
+            div()
+                .w_full()
+                .max_w(px(CONTENT_MAX_WIDTH))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .when_some(task, |stack, task| {
+                    stack.pt(px(16.0)).child(div().w_full().mb(px(12.0)).child(task))
+                })
+                .children(queued)
+                .child(composer),
+        )
+}
+
 #[cfg(test)]
 mod selector_tests {
     use super::*;
     use gpui::{FontStyle, TestAppContext, size};
+
+    struct ComposerStackHarness;
+
+    impl Render for ComposerStackHarness {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let task = div().w_full().h(px(90.0)).debug_selector(|| "active-task".into());
+            let input = div().w_full().h(px(84.0)).debug_selector(|| "message-input".into());
+            composer_stack(
+                f32::from(window.viewport_size().width),
+                Some(task.into_any_element()),
+                None,
+                input,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn external_task_and_input_keep_the_same_width_and_a_gap(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ComposerStackHarness);
+        for width in [320.0, 650.0, CONTENT_MAX_WIDTH + 240.0] {
+            cx.simulate_resize(size(px(width), px(400.0)));
+            cx.run_until_parked();
+            let task = cx.debug_bounds("active-task").unwrap();
+            let input = cx.debug_bounds("message-input").unwrap();
+            assert_eq!(task.left(), input.left());
+            assert_eq!(task.right(), input.right());
+            assert!(task.left() >= px(16.0));
+            assert_eq!(task.top(), px(16.0));
+            assert_eq!(input.top() - task.bottom(), px(12.0));
+        }
+    }
 
     struct ToolbarHarness {
         model_disabled: bool,
@@ -2574,7 +2624,7 @@ impl Waku {
     /// single card tucked against the composer's top edge, one row per queued
     /// message. A row pulls its text back into the composer on click and
     /// carries steer/remove/more controls on the right.
-    pub(super) fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_queued_messages(&self, cx: &mut Context<Self>) -> Option<Div> {
         let session_id = self.state.selected_session?;
         let session = self.selected_session()?;
         if session.queued_messages.is_empty() {
@@ -2756,31 +2806,22 @@ impl Waku {
             );
         }
         Some(
-            div().flex_none().px(px(20.0)).child(
+            div().w_full().flex_none().px(px(14.0)).child(
                 div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH))
-                    .mx_auto()
-                    .px(px(14.0))
-                    .child(
-                        div()
-                            .rounded_tl(px(12.0))
-                            .rounded_tr(px(12.0))
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .bg(theme.composer)
-                            // Row hover fills are full-width rectangles; clip
-                            // them to the card's rounded corners.
-                            .overflow_hidden()
-                            .child(list),
-                    ),
+                    .rounded_tl(px(12.0))
+                    .rounded_tr(px(12.0))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .bg(theme.composer)
+                    .overflow_hidden()
+                    .child(list),
             ),
         )
     }
 
-    pub(super) fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_composer(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
         if let Some(archived) = session.filter(|session| !session.provider.is_available()) {
@@ -2835,11 +2876,12 @@ impl Waku {
         // compositing over it.
         let drop_wash = theme.composer.blend(theme.overlay_strong);
         let drop_ring = theme.accent.opacity(0.7);
-        div().flex_none().px(px(20.0)).child(
+        composer_stack(
+            width,
+            self.external_running_card(cx),
+            self.render_queued_messages(cx),
             div()
                 .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
-                .mx_auto()
                 .rounded(px(13.0))
                 .border_1()
                 .border_color(theme.border)
@@ -3552,15 +3594,19 @@ impl Waku {
         } else {
             "icons/fork.svg"
         };
+        let root_session = self.selected_session()
+            .filter(|session| session.provider == ProviderKind::DeerFlow && session.detail_loaded && !session.is_busy() && !self.daemon.is_remote())
+            .map(|session| (session.id, session.additional_directories.clone()));
+        let workspace_menu_enabled = can_configure_workspace || root_session.is_some();
         let worktree_handle = self.menu_handle("workspace-worktree", cx);
         let worktree_trigger = MenuChip::new("workspace-worktree")
             .icon(workspace_icon, theme.text_tertiary)
             .label(workspace_label)
             .caret(false)
-            .disabled(!can_configure_workspace)
-            .selected(can_configure_workspace && worktree_handle.is_open())
+            .disabled(!workspace_menu_enabled)
+            .selected(workspace_menu_enabled && worktree_handle.is_open())
             .max_w(px(180.0));
-        let worktree_selector = if can_configure_workspace {
+        let worktree_selector = if workspace_menu_enabled {
             let local_selected = workspace.is_local();
             let worktree_selected = workspace.is_worktree();
             let weak = cx.entity().downgrade();
@@ -3572,7 +3618,7 @@ impl Waku {
                 move |_| {
                     let local = weak.clone();
                     let worktree = weak.clone();
-                    vec![
+                    let mut items = vec![
                         MenuItem::Header(tr!("workspace.work_in").into()),
                         MenuItem::new(tr!("workspace.local"), move |_, cx| {
                             let _ = local.update(cx, |this, cx| {
@@ -3580,7 +3626,8 @@ impl Waku {
                             });
                         })
                         .icon("icons/laptop.svg")
-                        .selected(local_selected),
+                        .selected(local_selected)
+                        .disabled(!can_configure_workspace),
                         MenuItem::new(tr!("workspace.new_worktree"), move |_, cx| {
                             let _ = worktree.update(cx, |this, cx| {
                                 this.select_workspace(
@@ -3591,8 +3638,24 @@ impl Waku {
                         })
                         .icon("icons/fork.svg")
                         .selected(worktree_selected)
-                        .disabled(projectless_selected),
-                    ]
+                        .disabled(!can_configure_workspace || projectless_selected),
+                    ];
+                    if let Some((id, directories)) = &root_session {
+                        let id = *id;
+                        let picker = weak.clone();
+                        items.push(MenuItem::Separator);
+                        items.push(MenuItem::new(tr!("workspace.add_directory"), move |_, cx| {
+                            let _ = picker.update(cx, |this, cx| this.pick_workspace_directories(id, cx));
+                        }).icon("icons/folder-new.svg"));
+                        for directory in directories {
+                            let remove = weak.clone();
+                            let path = directory.clone();
+                            items.push(MenuItem::new(tr!("workspace.remove_directory", path = path.display()), move |_, cx| {
+                                let _ = remove.update(cx, |this, cx| this.update_workspace_directories(id, &[], Some(&path), cx));
+                            }).icon("icons/x.svg"));
+                        }
+                    }
+                    items
                 },
             )
         } else {

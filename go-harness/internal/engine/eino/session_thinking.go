@@ -25,14 +25,6 @@ func (e *Engine) sessionTuning(selectedModel string, session harness.Session) (*
 		return e.roleTuning(agents.Spec{Model: selectedModel, ReasoningEffort: effort})
 	}
 	enabled := session.ThinkingMode == "on"
-	if config.Parameter == "claude" {
-		spec := agents.Spec{Model: selectedModel, ThinkingEnabled: &enabled}
-		if enabled {
-			budget := config.EnabledBudget()
-			spec.ModelSettings.ThinkingBudgetTokens = &budget
-		}
-		return e.roleTuning(spec)
-	}
 	provider := e.config.Provider
 	api := e.config.API
 	if route, ok := e.config.ModelRoutes[selectedModel]; ok {

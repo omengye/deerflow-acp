@@ -188,6 +188,7 @@ enum StreamPhase {
 enum StreamDeltaKind {
     Text,
     Reasoning,
+    Acp,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -362,23 +363,11 @@ impl ComposerSubmission {
     /// attachment-only submission uses basenames instead of its transport
     /// paths; providers still receive `prompt` unchanged.
     fn human_prompt(&self) -> String {
-        let visible = self
-            .display_content
-            .as_deref()
-            .unwrap_or(&self.prompt)
-            .trim();
-        if !visible.is_empty() {
-            return visible.to_owned();
-        }
-        if !self.attachments.is_empty() {
-            return self
-                .attachments
-                .iter()
-                .map(|attachment| attachment.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        self.prompt.trim().to_owned()
+        waku_protocol::model::human_prompt(
+            &self.prompt,
+            self.display_content.as_deref(),
+            &self.attachments,
+        )
     }
 }
 
@@ -1655,6 +1644,7 @@ use background_work::{
 };
 pub use command_palette::init as init_command_palette;
 pub use commit_dialog::init as init_commit_dialog_keys;
+pub(crate) use deerflow_settings::start_model_catalog_maintenance;
 use components::*;
 pub use image_preview::init as init_image_preview_keys;
 pub use settings::init as init_settings_keys;
@@ -1953,6 +1943,31 @@ impl Waku {
         cx: &mut App,
         daemon: waku_client::DaemonSupervisor,
     ) -> Entity<Self> {
+        let (entity, startup_live_session_ids) = Self::build_window(window, cx, daemon);
+        // Launch discovery and synchronization once there is a view to notify.
+        entity.update(cx, |this, cx| {
+            this.restart_task_state_sync();
+            this.auto_start_deerflow(cx);
+            for session_id in startup_live_session_ids {
+                this.start_runtime_attachment(session_id, cx);
+            }
+            this.start_pending_checkpoint_captures(cx);
+            // Prefetch command and file completions for the first prompt.
+            this.refresh_composer_sources(cx);
+            // Provider detection starts model and version discovery for installed CLIs.
+            this.refresh_provider_detection(None);
+            // Populate Skills settings and the "open project in app" menu before they open.
+            this.ensure_skills_catalog(false, cx);
+            this.detect_open_in_apps(cx);
+        });
+        entity
+    }
+
+    fn build_window(
+        window: &mut Window,
+        cx: &mut App,
+        daemon: waku_client::DaemonSupervisor,
+    ) -> (Entity<Self>, Vec<Uuid>) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let store = StateStore::remote(daemon.clone());
         let daemon_hostname = crate::daemon::local_hostname().unwrap_or_else(|| "this-mac".into());
@@ -2648,6 +2663,11 @@ impl Waku {
                 })
                 .detach();
             }
+            cx.subscribe(&deerflow_settings.provider_model_filter, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Edited) {
+                    this.deerflow_provider_filter_changed(cx);
+                }
+            }).detach();
             for input in [&schedule_settings.value, &schedule_settings.timezone] {
                 cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
@@ -3072,32 +3092,7 @@ impl Waku {
         }
         let initial_row_count = entity.read(cx).transcript_row_count();
         entity.read(cx).reset_transcript_rows(initial_row_count);
-        // Everything launch needs from `git` or the filesystem, started now
-        // that there is an entity to notify and deliberately not before the
-        // first frame.
-        entity.update(cx, |this, cx| {
-            this.restart_task_state_sync();
-            this.auto_start_deerflow(cx);
-            for session_id in startup_live_session_ids {
-                this.start_runtime_attachment(session_id, cx);
-            }
-            this.start_pending_checkpoint_captures(cx);
-            // The autocomplete indexes prefetch alongside, so typing `/` or
-            // `@` into the very first prompt already has data to draw.
-            this.refresh_composer_sources(cx);
-            // Re-detect providers after resolving the user's login-shell
-            // environment off-thread. Detection then starts model and version
-            // discovery for every CLI it finds, including nvm/fnm-managed
-            // installs.
-            this.refresh_provider_detection(None);
-            // The skill library too: the Skills settings page must open onto
-            // data, not a scan.
-            this.ensure_skills_catalog(false, cx);
-            // And the header's "open project in app" targets, so its menu
-            // lists installed apps and icons without ever probing on a frame.
-            this.detect_open_in_apps(cx);
-        });
-        entity
+        (entity, startup_live_session_ids)
     }
 }
 

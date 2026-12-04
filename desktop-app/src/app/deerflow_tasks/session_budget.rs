@@ -76,7 +76,7 @@ impl TaskBrowser {
 
     pub(super) fn fail_budget_request(&mut self, action: &Action, message: String) {
         if matches!(action, Action::BudgetGet | Action::BudgetSet { .. }) {
-            self.budget_open_requested = false;
+            // A change received after this read started still needs a fresh snapshot.
             self.budget_request_started = None;
             self.budget_state = BudgetLoadState::Error(message);
         } else if matches!(self.queued_action, Some(Action::BudgetSet { .. })) {
@@ -255,6 +255,7 @@ impl Waku {
             &snapshot.requested.max_model_calls,
             &snapshot.requested.max_tool_calls,
         ];
+        browser.budget_edit_version = snapshot.version;
         browser.budget_inputs = Some(std::array::from_fn(|index| {
             cx.new(|cx| {
                 let mut input = TextInput::new(window, cx).tab_stop(index as isize);
@@ -291,7 +292,7 @@ impl Waku {
                 return;
             }
             None => Action::BudgetSet {
-                expected_version: snapshot.version,
+                expected_version: browser.budget_edit_version,
                 operation_id: Uuid::new_v4().to_string(),
                 limits,
             },
@@ -333,31 +334,7 @@ impl Waku {
             .p(px(12.0))
             .border_b_1()
             .border_color(theme.border);
-        section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(task_text("后续任务资源上限", theme))
-                .child(task_button(
-                    "df-budget-load",
-                    match &browser.budget_state {
-                        BudgetLoadState::Connecting(_) => "连接中…",
-                        BudgetLoadState::Queued => "等待读取…",
-                        BudgetLoadState::QueuedSave => "等待保存…",
-                        BudgetLoadState::Loading => "读取中…",
-                        BudgetLoadState::Saving => "保存中…",
-                        BudgetLoadState::Error(_) => "重试读取",
-                        _ if browser.budget.is_some() => "刷新",
-                        _ => "读取资源上限",
-                    },
-                    browser.budget_state.busy()
-                        || matches!(browser.budget_state, BudgetLoadState::Unsupported)
-                        || !can_connect,
-                    cx,
-                    move |this, _, cx| this.request_session_budget(id, cx),
-                )),
-        );
+        section = section.child(task_text("后续任务资源上限", theme));
         let status = match &browser.budget_state {
             BudgetLoadState::Idle if !can_connect => {
                 Some("尚未开始会话，发送消息后将自动读取资源上限。".to_string())
@@ -420,17 +397,18 @@ impl Waku {
                     ),
                     theme,
                 ));
-                section = section.child(task_button(
-                    "df-budget-save",
-                    if browser.budget_retry.is_some() {
-                        "重试保存"
-                    } else {
-                        "保存资源上限"
-                    },
-                    busy,
-                    cx,
-                    move |this, _, cx| this.save_session_budget(id, cx),
-                ));
+                if snapshot.version != browser.budget_edit_version {
+                    section = section
+                        .child(task_text("编辑期间生效上限已更新。可载入新值后继续调整。", theme))
+                        .child(task_button("df-budget-reedit", "按最新值编辑", busy, cx,
+                            move |this, window, cx| this.edit_session_budget(id, window, cx)));
+                } else {
+                    section = section.child(task_button(
+                        "df-budget-save",
+                        if browser.budget_retry.is_some() { "重试保存" } else { "保存资源上限" },
+                        busy, cx, move |this, _, cx| this.save_session_budget(id, cx),
+                    ));
+                }
             } else {
                 section = section.child(task_text(
                     format!(
@@ -595,6 +573,13 @@ mod tests {
         );
         assert!(!browser.budget_open_requested);
         assert!(browser.queue_budget_read(true));
+        let read = browser.begin(Action::BudgetGet).unwrap();
+        browser.budget_panel_visible = true;
+        browser.capabilities.status_updates = true;
+        assert!(browser.apply_status_change("connection", "session", 1, false, false, true));
+        browser.fail_budget_request(&read.action, "read interrupted".into());
+        browser.pending = None;
+        assert!(browser.budget_open_requested);
         let read = browser.begin(Action::BudgetGet).unwrap();
         browser
             .accept(&read, Response::Budget(snapshot(2)))

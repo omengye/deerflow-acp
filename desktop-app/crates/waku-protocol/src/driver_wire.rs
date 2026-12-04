@@ -52,6 +52,15 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::TurnStarted => ("turnStarted", Value::Null),
         DriverEvent::TurnParked => ("turnParked", Value::Null),
         DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
+        DriverEvent::AcpMessage(patch) => {
+            let kind = if patch.reasoning { "reasoningDelta" } else { "textDelta" };
+            let (delta, edit) = if patch.legacy_delta { (patch.text, None) } else { (String::new(), Some(patch.text)) };
+            let mut wire = WireDriverEvent::new(kind, Value::String(delta));
+            wire.acp_message = Some(crate::protocol::WireMessagePatch {
+                message_id: patch.message_id, replace: patch.replace, text: edit,
+            });
+            return Ok(wire);
+        }
         DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
         DriverEvent::Activity {
             id,
@@ -74,6 +83,7 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::DeerFlowTasks(event) => ("deerflowTasks", serde_json::to_value(event)?),
         DriverEvent::Permission {
             request_id,
+            external_acp_parent_id,
             title,
             detail,
             options,
@@ -81,6 +91,7 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             "permission",
             json!({
                 "requestId": request_id,
+                "externalAcpParentId": external_acp_parent_id,
                 "title": title,
                 "detail": detail,
                 "options": options,
@@ -152,6 +163,13 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
 }
 
 pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
+    if let Some(patch) = event.acp_message && matches!(event.kind.as_str(), "textDelta" | "reasoningDelta") {
+        let legacy_delta = patch.text.is_none();
+        let text = match patch.text { Some(edit) => edit, None => serde_json::from_value(event.payload)? };
+        return Ok(DriverEvent::AcpMessage(crate::model::AcpMessage {
+            message_id: patch.message_id, replace: patch.replace, reasoning: event.kind == "reasoningDelta", text, legacy_delta,
+        }));
+    }
     let payload = event.payload;
     Ok(match event.kind.as_str() {
         "connected" => DriverEvent::Connected {
@@ -188,6 +206,7 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             let permission: PermissionWire = serde_json::from_value(payload)?;
             DriverEvent::Permission {
                 request_id: permission.request_id,
+                external_acp_parent_id: permission.external_acp_parent_id,
                 title: permission.title,
                 detail: permission.detail,
                 options: permission.options,
@@ -284,6 +303,7 @@ struct ActivityWire {
 #[serde(rename_all = "camelCase")]
 struct PermissionWire {
     request_id: String,
+    external_acp_parent_id: Option<String>,
     title: String,
     detail: String,
     options: Vec<PermissionOption>,
@@ -336,6 +356,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn acp_patches_preserve_legacy_delta_payloads() {
+        for (reasoning, replace, legacy_delta, text) in [
+            (false, false, true, "hello"),
+            (false, true, true, "initial snapshot"),
+            (true, true, false, "corrected"),
+            (true, true, false, ""),
+            (false, false, false, "second block of a correction"),
+        ] {
+            let event = DriverEvent::AcpMessage(crate::model::AcpMessage {
+                message_id: "one".into(), reasoning, replace, legacy_delta, text: text.into(),
+            });
+            let wire = event_to_wire(event).unwrap();
+            assert_eq!(wire.kind, if reasoning {"reasoningDelta"} else {"textDelta"});
+            assert_eq!(wire.payload, json!(if legacy_delta {text} else {""}));
+            let mut plain = serde_json::to_value(&wire).unwrap();
+            plain.as_object_mut().unwrap().remove("acpMessage");
+            let legacy = event_from_wire(serde_json::from_value(plain).unwrap()).unwrap();
+            assert!(matches!(legacy, DriverEvent::ReasoningDelta(s) | DriverEvent::TextDelta(s)
+                if s == if legacy_delta {text} else {""}));
+            assert!(matches!(event_from_wire(wire).unwrap(), DriverEvent::AcpMessage(p)
+                if p.message_id == "one" && p.text == text && p.reasoning == reasoning && p.replace == replace && p.legacy_delta == legacy_delta));
+        }
+    }
+
+    #[test]
     fn cancelled_turn_round_trips_without_changing_an_older_completion() {
         let wire = event_to_wire(DriverEvent::TurnCancelled).unwrap();
         assert_eq!(wire.kind, "turnFinished");
@@ -343,6 +388,24 @@ mod tests {
         assert!(matches!(event_from_wire(wire).unwrap(), DriverEvent::TurnCancelled));
         let legacy = WireDriverEvent::new("turnFinished", json!({"success":true}));
         assert!(matches!(event_from_wire(legacy).unwrap(), DriverEvent::TurnFinished { success: true, .. }));
+    }
+
+    #[test]
+    fn external_acp_permission_keeps_parent_identity_separate_from_approval_id() {
+        let permission = DriverEvent::Permission {
+            request_id: "approval".into(),
+            external_acp_parent_id: Some("parent/one".into()),
+            title: "external_acp/agy/read".into(),
+            detail: String::new(),
+            options: Vec::new(),
+        };
+        let mut wire = event_to_wire(permission).unwrap();
+        assert!(matches!(event_from_wire(wire.clone()).unwrap(),
+            DriverEvent::Permission { request_id, external_acp_parent_id: Some(parent), .. }
+            if request_id == "approval" && parent == "parent/one"));
+        wire.payload.as_object_mut().unwrap().remove("externalAcpParentId");
+        assert!(matches!(event_from_wire(wire).unwrap(),
+            DriverEvent::Permission { external_acp_parent_id: None, .. }));
     }
 
     #[test]

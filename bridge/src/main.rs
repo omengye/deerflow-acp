@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 mod data_directory;
 mod gateway;
 mod remote;
+mod stdio;
 mod v2;
 #[cfg(windows)]
 mod windows_daemon;
@@ -58,6 +59,7 @@ enum Mode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AcpProtocol {
+    Auto,
     V1,
     V2,
 }
@@ -70,6 +72,7 @@ struct Cli {
     daemon: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     mcp_allow_commands: Vec<PathBuf>,
+    acp_agents_config: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     auto_start: bool,
     gateway_listen: String,
@@ -106,10 +109,11 @@ deerflow-acp --manage [--config PATH]\n  \
 deerflow-acp --gateway --workspace PATH [--listen ADDR] [--config PATH]\n  \
 deerflow-acp --remote URL [--token-env NAME]\n\n\
 Options:\n  --config PATH       DeerFlow config.yaml used when starting the daemon\n  \
---protocol VERSION  ACP wire protocol for stdio proxy mode: v1 (default) or v2\n  \
+--protocol VERSION  ACP stdio version: auto (default, prefers v2), v1, or v2\n  \
 --daemon PATH       Eino Go deerflow-acpd executable (default: sibling file)\n  --runtime-dir PATH  Override daemon endpoint directory\n  \
 --data-dir PATH     Requested database directory (must match a portable binding)\n  \
 --mcp-allow-command PATH  Host-authorized absolute MCP executable for Go daemon (repeatable)\n  \
+--acp-agents-config PATH  Host-owned JSON allowlist of external ACP agents\n  \
 --no-auto-start      Fail instead of starting a missing daemon\n  --status             Check daemon status\n  \
 --start-daemon       Start the daemon without entering ACP proxy mode\n  --stop-daemon        Stop the daemon\n  \
 --manage             Send one JSON management request from stdin\n  \
@@ -133,19 +137,16 @@ fn push_mcp_allow_command(commands: &mut Vec<PathBuf>, command: PathBuf) -> Resu
     Ok(())
 }
 
-fn parse_cli() -> Result<Cli> {
-    parse_args(env::args_os().skip(1))
-}
-
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
     let mut mode = Mode::Proxy;
-    let mut protocol = AcpProtocol::V1;
+    let mut protocol = AcpProtocol::Auto;
     let mut config = None;
     let mut daemon = None;
     let mut data_dir = env::var_os("DEERFLOW_GO_DATA_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let mut mcp_allow_commands = Vec::new();
+    let mut acp_agents_config = None;
     let mut runtime_dir = None;
     let mut auto_start = true;
     let mut gateway_listen = "127.0.0.1:8787".to_owned();
@@ -159,10 +160,11 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
             "--protocol" => {
                 let version = args
                     .next()
-                    .ok_or("--protocol requires v1 or v2")?
+                    .ok_or("--protocol requires auto, v1 or v2")?
                     .to_string_lossy()
                     .into_owned();
                 protocol = match version.to_ascii_lowercase().as_str() {
+                    "auto" => AcpProtocol::Auto,
                     "1" | "v1" => AcpProtocol::V1,
                     "2" | "v2" => AcpProtocol::V2,
                     _ => return Err(format!("unsupported ACP protocol: {version}").into()),
@@ -191,6 +193,13 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
                     &mut mcp_allow_commands,
                     PathBuf::from(args.next().ok_or("--mcp-allow-command requires a path")?),
                 )?;
+            }
+            "--acp-agents-config" => {
+                let path = PathBuf::from(args.next().ok_or("--acp-agents-config requires a path")?);
+                if acp_agents_config.is_some() || !path.is_absolute() || !path.is_file() {
+                    return Err("--acp-agents-config requires one existing absolute file".into());
+                }
+                acp_agents_config = Some(path);
             }
             "--runtime-dir" => {
                 runtime_dir = Some(PathBuf::from(
@@ -256,6 +265,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
         daemon,
         data_dir,
         mcp_allow_commands,
+        acp_agents_config,
         runtime_dir,
         auto_start,
         gateway_listen,
@@ -661,6 +671,10 @@ fn spawn_daemon(cli: &Cli, runtime_dir: &Path) -> Result<DaemonProcess> {
         args.push(data_dir.as_os_str().to_owned());
     }
     args.extend(mcp_daemon_arguments(&cli.mcp_allow_commands));
+    if let Some(path) = &cli.acp_agents_config {
+        args.push(OsString::from("--acp-agents-config"));
+        args.push(path.as_os_str().to_owned());
+    }
     args.push(OsString::from("--runtime-dir"));
     args.push(runtime_dir.as_os_str().to_owned());
     let process = spawn_detached(&daemon, &args, cwd).map_err(|error| {
@@ -782,7 +796,8 @@ fn connect_proxy(cli: &Cli, path: &Path) -> Result<TcpStream> {
     }
 }
 
-fn proxy(mut stream: TcpStream) -> Result<()> {
+fn proxy(mut stream: TcpStream, first_frame: &[u8]) -> Result<()> {
+    stream.write_all(first_frame)?;
     let mut upload = stream.try_clone()?;
     thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -876,7 +891,12 @@ fn manage(cli: &Cli, path: &Path) -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let mut cli = parse_cli()?;
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--direct-go-stdio") {
+        args.next();
+        return stdio::direct_go(args).await;
+    }
+    let mut cli = parse_args(args)?;
     if cli.config.is_none() {
         cli.config = env::var_os("DEER_FLOW_CONFIG_PATH")
             .filter(|value| !value.is_empty())
@@ -932,13 +952,25 @@ async fn run() -> Result<()> {
 
 async fn run_local_mode(cli: &Cli, path: &Path) -> Result<()> {
     match cli.mode {
-        Mode::Proxy => match cli.protocol {
-            AcpProtocol::V1 => proxy(connect_proxy(cli, path)?),
-            AcpProtocol::V2 => {
-                ensure_running(cli, path)?;
-                v2::run(path).await
+        Mode::Proxy => {
+            let stream = connect_proxy(cli, path)?;
+            let Some((version, first_frame)) = stdio::select(cli.protocol)? else {
+                return Ok(());
+            };
+            match version {
+                stdio::Version::One => proxy(stream, &first_frame),
+                stdio::Version::Two => {
+                    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+                    stream.set_nonblocking(true)?;
+                    let (reader, writer) = tokio::net::TcpStream::from_std(stream)?.into_split();
+                    let backend = agent_client_protocol::ByteStreams::new(
+                        writer.compat_write(),
+                        reader.compat(),
+                    );
+                    v2::run(backend, first_frame).await
+                }
             }
-        },
+        }
         Mode::Status => {
             let (endpoint, response) = checked_status(cli, path)?;
             println!(
@@ -1256,6 +1288,18 @@ mod process_tests {
         assert!(push_mcp_allow_command(&mut commands, temporary.path().join("missing")).is_err());
         push_mcp_allow_command(&mut commands, allowed).unwrap();
         assert_eq!(commands.len(), 1);
+    }
+
+    #[test]
+    fn external_acp_profile_is_an_explicit_absolute_host_file() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("外部 agents.json");
+        fs::write(&profile, b"{}").unwrap();
+        let args = vec![OsString::from("--acp-agents-config"), profile.clone().into_os_string()];
+        let cli = parse_args(args.clone().into_iter()).unwrap();
+        assert_eq!(cli.acp_agents_config.as_deref(), Some(profile.as_path()));
+        assert!(parse_args(args.clone().into_iter().chain(args)).is_err());
+        assert!(parse_args(["--acp-agents-config", "profile.json"].into_iter().map(OsString::from)).is_err());
     }
 
     #[test]

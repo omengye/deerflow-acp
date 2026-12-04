@@ -193,7 +193,10 @@ func prepareBackgroundGraphTx(ctx context.Context, tx *sql.Tx, parent string, ta
 		}
 		var runSession, runStatus, budgetSession, budgetBlocked string
 		err = tx.QueryRowContext(ctx, `SELECT r.session_id,r.status,root.session_id,root.blocked_reason FROM harness_runs r JOIN budget_members m ON m.id=r.id JOIN budget_roots root ON root.id=m.root_id WHERE r.id=?`, b.id).Scan(&runSession, &runStatus, &budgetSession, &budgetBlocked)
-		if err != nil || runSession != b.child || budgetSession != parent || budgetBlocked != "" || !terminalBackgroundRun(status, runStatus) {
+		// A terminal child can share a root with an interrupted foreground
+		// attempt. Explicit deletion checks every reservation in that root.
+		if err != nil || runSession != b.child || budgetSession != parent || !terminalBackgroundRun(status, runStatus) ||
+			(budgetBlocked != "" && (automatic || budgetBlocked != "unknown")) {
 			return nil, nil, graphBlocked(err)
 		}
 		for _, check := range []struct{ query, id string }{

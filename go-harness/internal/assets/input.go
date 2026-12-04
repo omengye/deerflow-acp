@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/documents"
@@ -29,6 +30,8 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 			returnErr = errors.Join(returnErr, p.Finish(false))
 		}
 	}()
+	var audioCount int
+	var audioBytes int64
 	var imageCount int
 	var imageBytes int64
 	var textCount, textBytes int
@@ -38,10 +41,47 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(content.Name) > 1024 || len(content.Description) > 16384 {
+		if len(content.Name) > 1024 || len(content.Description) > 2048 {
 			return nil, invalid("attachment metadata is too large")
 		}
 		switch content.Type {
+		case "resource", "resource_blob":
+			u, err := url.Parse(content.URI)
+			if err != nil || u.Scheme == "" || u.User != nil || len(content.URI) > 8192 || len(content.MimeType) > 255 || content.Asset != nil {
+				return nil, invalid("invalid embedded resource")
+			}
+			textCount++
+			if textCount > harness.MaxTextAttachments {
+				return nil, invalid("too many embedded resources")
+			}
+			if content.Type == "resource" {
+				textBytes += len(content.Text)
+				if content.Data != "" || len(content.Text) > harness.MaxTextAttachmentBytes || textBytes > harness.MaxTextAttachmentTotal {
+					return nil, invalid("embedded resource text exceeds the session input limit")
+				}
+				p.Input = append(p.Input, content)
+			} else {
+				if content.Text != "" || len(content.Data) > base64.StdEncoding.EncodedLen(documents.MaxBytes) {
+					return nil, invalid("embedded blob exceeds the session input limit")
+				}
+				data, err := base64.StdEncoding.Strict().DecodeString(content.Data)
+				documentBytes += len(data)
+				if err != nil || len(data) > documents.MaxBytes || documentBytes > 16<<20 || len(data) == 0 {
+					return nil, invalid("invalid embedded blob")
+				}
+				// Import the supplied bytes; never open the URI of an embedded resource.
+				mimeType := normalizeMIME(content.MimeType)
+				if mimeType == "" {
+					mimeType = "application/octet-stream"
+				}
+				ref, err := p.snapshot(ctx, bytes.NewReader(data), safeName(filepath.Base(u.Path), "resource"), mimeType, harness.AssetFile, documents.MaxBytes)
+				if err != nil {
+					return nil, err
+				}
+				content.Asset, content.Data = &ref, ""
+				p.Input = append(p.Input, content)
+			}
+			hasContent = true
 		case "attachment":
 			textCount++
 			if content.Data != "" {
@@ -78,7 +118,7 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 			}
 			p.Input = append(p.Input, harness.Content{Type: "text", Text: content.Text})
 			hasContent = hasContent || strings.TrimSpace(content.Text) != ""
-		case "image", "resource_link":
+		case "image", "audio", "resource_link", "resource_reference":
 			var normalized harness.Content
 			if content.Asset != nil {
 				if content.Data != "" || content.URI != harness.AssetURI(*content.Asset) {
@@ -90,11 +130,28 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 				if content.Type == "image" && content.Asset.Kind != harness.AssetImage {
 					return nil, invalid("asset is not an input image")
 				}
+				if (content.Type == "audio") != (content.Asset.Kind == harness.AssetAudio) {
+					return nil, invalid("audio content requires an audio asset")
+				}
 				if content.Type == "resource_link" && content.Asset.Kind == harness.AssetImage {
 					return nil, invalid("image assets require image content")
 				}
 				p.refs = append(p.refs, *content.Asset)
 				normalized = assetContent(*content.Asset, content.Description)
+			} else if content.Type == "audio" {
+				if content.URI != "" || content.Text != "" || content.Data == "" || len(content.Data) > base64.StdEncoding.EncodedLen(int(harness.MaxInputAudioBytes)) || strings.ContainsAny(content.Data, "\r\n\t ") {
+					return nil, invalid("audio must contain inline base64 data up to 20 MiB")
+				}
+				data, err := base64.StdEncoding.Strict().DecodeString(content.Data)
+				mimeType, ext := audioFormat(data, normalizeMIME(content.MimeType))
+				if err != nil || ext == "" {
+					return nil, invalid("expected WAV or MP3 data matching the audio MIME type")
+				}
+				ref, err := p.snapshot(ctx, bytes.NewReader(data), safeName(content.Name, "audio"+ext), mimeType, harness.AssetAudio, harness.MaxInputAudioBytes)
+				if err != nil {
+					return nil, err
+				}
+				normalized = assetContent(ref, content.Description)
 			} else if content.Type == "image" {
 				if content.URI != "" || content.Text != "" {
 					return nil, invalid("remote images are not downloaded; send inline image data or a workspace file link")
@@ -116,12 +173,29 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 				if parseErr != nil {
 					return nil, invalid("invalid resource URI")
 				}
+				if content.Type == "resource_reference" {
+					if u.Scheme == "" || u.Scheme == "deerflow-asset" || u.User != nil || len(content.URI) > 8192 || (content.Size != nil && *content.Size < 0) {
+						return nil, invalid("invalid resource link")
+					}
+					// Leave inaccessible links and remote resources as metadata. A
+					// local workspace file can still supply the usual Buzz attachment.
+					if u.Scheme != "file" || u.Host != "" && u.Host != "localhost" || u.RawQuery != "" || u.Fragment != "" || (content.Size != nil && *content.Size > harness.MaxInputFileBytes) {
+						p.Input = append(p.Input, content)
+						hasContent = true
+						continue
+					}
+				}
 				if content.Size != nil && (*content.Size < 0 || *content.Size > harness.MaxInputFileBytes) {
 					return nil, invalid("file resource exceeds its size limit")
 				}
 				switch u.Scheme {
 				case "file":
 					ref, fileErr := p.snapshotResource(ctx, content, u)
+					if errors.Is(fileErr, errReferenceOnly) {
+						p.Input = append(p.Input, content)
+						hasContent = true
+						continue
+					}
 					if fileErr != nil {
 						return nil, fileErr
 					}
@@ -135,6 +209,13 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 					return nil, invalid("unsupported resource URI")
 				}
 			}
+			if normalized.Type == "audio" {
+				audioCount++
+				audioBytes += normalized.Asset.Size
+				if audioCount > harness.MaxInputAudioClips || audioBytes > harness.MaxInputAudioTotalBytes {
+					return nil, invalid("a prompt supports at most 8 audio clips and 40 MiB of audio")
+				}
+			}
 			if normalized.Type == "image" {
 				imageCount++
 				imageBytes += normalized.Asset.Size
@@ -145,7 +226,7 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 			p.Input = append(p.Input, normalized)
 			hasContent = true
 		default:
-			return nil, invalid("only text, image, attachment and resource_link prompt content is supported")
+			return nil, invalid("only text, image, audio, attachment and resource_link prompt content is supported")
 		}
 	}
 	if !hasContent {
@@ -156,11 +237,27 @@ func (s *Store) Prepare(ctx context.Context, x harness.Session, input []harness.
 
 func assetContent(ref harness.AssetRef, description string) harness.Content {
 	typeName := "resource_link"
-	if ref.Kind == harness.AssetImage {
-		typeName = "image"
+	if ref.Kind == harness.AssetImage || ref.Kind == harness.AssetAudio {
+		typeName = ref.Kind
 	}
 	size := ref.Size
 	return harness.Content{Type: typeName, URI: harness.AssetURI(ref), Name: ref.Name, MimeType: ref.MimeType, Size: &size, Description: description, Asset: &ref}
+}
+
+// ID3 is optional. MP3 elementary streams can start at an MPEG Layer III frame.
+func audioFormat(data []byte, mimeType string) (string, string) {
+	switch mimeType {
+	case "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave":
+		if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
+			return "audio/wav", ".wav"
+		}
+	case "audio/mpeg", "audio/mp3", "audio/mpeg3", "audio/x-mp3":
+		if (len(data) >= 10 && string(data[:3]) == "ID3") ||
+			(len(data) >= 4 && data[0] == 0xff && data[1]&0xe6 == 0xe2 && data[1]&0x18 != 0x08 && data[2]&0x0c != 0x0c && data[2]&0xf0 != 0xf0) {
+			return "audio/mpeg", ".mp3"
+		}
+	}
+	return "", ""
 }
 
 func normalizeMIME(value string) string {
@@ -216,6 +313,21 @@ func safeName(value, fallback string) string {
 	if value == "." || value == "" {
 		value = "attachment"
 	}
+	if len(value) > 255 {
+		ext := filepath.Ext(value)
+		if len(ext) > 32 {
+			ext = ""
+		}
+		limit := 255 - len(ext)
+		stem := value[:min(len(value), limit)]
+		for len(stem) > 0 && !utf8.ValidString(stem) {
+			stem = stem[:len(stem)-1]
+		}
+		if stem == "" {
+			return "attachment" + ext
+		}
+		value = stem + ext
+	}
 	return value
 }
 
@@ -248,6 +360,8 @@ func validateImage(data []byte, declared string) (string, error) {
 	return detected, nil
 }
 
+var errReferenceOnly = errors.New("resource is not a readable workspace file")
+
 func (p *Prepared) snapshotResource(ctx context.Context, content harness.Content, u *url.URL) (harness.AssetRef, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return harness.AssetRef{}, invalid("local file references cannot contain query or fragment")
@@ -262,8 +376,22 @@ func (p *Prepared) snapshotResource(ctx context.Context, content harness.Content
 	if runtime.GOOS == "windows" && len(path) > 3 && (path[0] == '/' || path[0] == '\\') && path[2] == ':' {
 		path = path[1:]
 	}
-	f, err := openWorkspaceFile(p.session.CWD, path)
+	// Select the granted root before performing any lookup of the supplied path.
+	extra, rel, err := session.RootsFromContext(ctx).OpenAdditional(p.session.ID, path)
 	if err != nil {
+		return harness.AssetRef{}, err
+	}
+	var f *os.File
+	if extra != nil {
+		defer extra.Close()
+		f, err = openRead(extra, rel)
+	} else {
+		f, err = openWorkspaceFile(p.session.CWD, path)
+	}
+	if err != nil {
+		if content.Type == "resource_reference" {
+			return harness.AssetRef{}, errReferenceOnly
+		}
 		return harness.AssetRef{}, err
 	}
 	defer f.Close()
@@ -272,6 +400,9 @@ func (p *Prepared) snapshotResource(ctx context.Context, content harness.Content
 		return harness.AssetRef{}, err
 	}
 	if !before.Mode().IsRegular() || before.Size() > harness.MaxInputFileBytes {
+		if content.Type == "resource_reference" {
+			return harness.AssetRef{}, errReferenceOnly
+		}
 		return harness.AssetRef{}, invalid("resource must be a regular workspace file at most 25 MiB")
 	}
 	name := safeName(content.Name, filepath.Base(path))
@@ -292,6 +423,9 @@ func (p *Prepared) snapshotResource(ctx context.Context, content harness.Content
 		}
 		mediaType, err = validateImage(data, content.MimeType)
 		if err != nil {
+			if content.Type == "resource_reference" {
+				return harness.AssetRef{}, errReferenceOnly
+			}
 			return harness.AssetRef{}, err
 		}
 		source = bytes.NewReader(data)

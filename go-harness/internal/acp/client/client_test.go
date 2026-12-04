@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
 func TestExternalACPProcess(t *testing.T) {
@@ -255,11 +256,17 @@ func TestInvokeToolBlocksAfterRemotePromptBecomesUncertain(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	tool, err := Tool(root, harness.Session{ID: "parent-uncertain"}, map[string]harness.ACPAgentConfig{"fixture": {Command: executable, Args: []string{"-test.run=^TestInvokeToolBlocksAfterRemotePromptBecomesUncertain$"}, Env: map[string]string{"DEERFLOW_ACP_HELPER": "1"}, TimeoutSeconds: 1}})
+	tool, err := Tool(root, harness.Session{ID: "parent-uncertain"}, map[string]harness.ACPAgentConfig{"fixture": {Command: executable, Args: []string{"-test.run=^TestInvokeToolBlocksAfterRemotePromptBecomesUncertain$"}, Env: map[string]string{"DEERFLOW_ACP_HELPER": "1"}, TimeoutSeconds: 20}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"hang"}`); !errors.Is(err, harness.ErrCommandUncertain) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = WithCallbacks(ctx, Callbacks{PromptReady: func(context.Context, string) error {
+		time.AfterFunc(100*time.Millisecond, cancel)
+		return nil
+	}})
+	if _, err := tool.InvokableRun(ctx, `{"agent":"fixture","prompt":"hang"}`); !errors.Is(err, harness.ErrCommandUncertain) {
 		t.Fatalf("timed-out remote prompt was not marked uncertain: %v", err)
 	}
 	if _, err := tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"retry"}`); !errors.Is(err, harness.ErrCommandUncertain) {
@@ -334,6 +341,26 @@ func helperAgent() {
 		if len(frame.ID) > 0 && frame.Method == "" {
 			continue
 		}
+		if path := os.Getenv("DEERFLOW_ACP_CWD_LOG"); path != "" && (frame.Method == "session/new" || frame.Method == "session/load") {
+			var params struct {
+				CWD string `json:"cwd"`
+			}
+			cwd, err := os.Getwd()
+			if err == nil {
+				cwd, err = session.NormalizeWorkspace(cwd)
+			}
+			if err != nil || json.Unmarshal(frame.Params, &params) != nil || !session.SameWorkspace(cwd, params.CWD) {
+				os.Exit(8)
+			}
+			file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			if err != nil {
+				os.Exit(9)
+			}
+			err = json.NewEncoder(file).Encode(map[string]string{"method": frame.Method, "cwd": cwd})
+			if closeErr := file.Close(); err != nil || closeErr != nil {
+				os.Exit(10)
+			}
+		}
 		switch frame.Method {
 		case "initialize":
 			write(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "result": map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true}}})
@@ -359,7 +386,7 @@ func helperAgent() {
 				continue
 			}
 			write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "child-1", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "hello"}}}})
-			write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "child-1", "update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "nested-1", "title": "read_file", "status": "pending"}}})
+			write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "child-1", "update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "nested-1", "title": "read_file", "status": "pending", "content": []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "read marker"}}}}}})
 			write(map[string]any{"jsonrpc": "2.0", "id": "permission-1", "method": "session/request_permission", "params": map[string]any{"sessionId": "child-1", "toolCall": map[string]any{"toolCallId": "nested-1", "title": "read_file", "status": "pending"}, "options": []map[string]string{{"optionId": "allow_once", "kind": "allow_once"}, {"optionId": "reject_once", "kind": "reject_once"}}}})
 			// The client may cancel by default or select an offered option.
 			if !reader.Scan() {

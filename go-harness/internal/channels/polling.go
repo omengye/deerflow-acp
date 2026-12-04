@@ -80,6 +80,11 @@ func (m *Manager) startPollerLocked(ctx context.Context, i *instance) {
 				i.mu.Unlock()
 				if len(batch.Messages) > 0 {
 					m.wakeWorker(i)
+					// The next poll carries the SQLite-committed cursor and
+					// releases the SDK callback within Feishu's ACK window.
+					if manifest.ID == "feishu" {
+						continue
+					}
 				}
 			}
 			timer := time.NewTimer(delay)
@@ -125,12 +130,20 @@ func (m *Manager) workerError(i *instance, err error) {
 	defer i.mu.Unlock()
 	i.connected = false
 	i.lastError = "Channel unavailable; retrying"
-	if errors.Is(err, channelproto.ErrAuthExpired) {
+	if diagnostic := providerDiagnostic(err); diagnostic != "" {
+		i.lastError = diagnostic
+	}
+	if errors.Is(err, channelproto.ErrAuthExpired) || errors.Is(err, channelproto.ErrInvalidCredentials) {
 		if i.active != nil {
 			i.active.cancel()
 		}
+		if i.poller != nil {
+			i.poller.cancel()
+		}
 		i.auth = channelproto.Auth{}
-		i.lastError = "Login expired; sign in again"
+		if errors.Is(err, channelproto.ErrAuthExpired) {
+			i.lastError = "Login expired; sign in again"
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = m.persist(ctx, i)

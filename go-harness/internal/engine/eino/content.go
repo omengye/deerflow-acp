@@ -89,6 +89,16 @@ func validateImagePart(part schema.MessageInputPart, sessionID string) (harness.
 	return ref, nil
 }
 
+func validateAudioAsset(ref harness.AssetRef, sessionID string) error {
+	if err := validateAsset(ref, sessionID, false); err != nil {
+		return err
+	}
+	if ref.Kind != harness.AssetAudio || ref.Size <= 0 || ref.Size > harness.MaxInputAudioBytes || (ref.MimeType != "audio/wav" && ref.MimeType != "audio/mpeg") {
+		return invalidMedia("unsupported audio asset")
+	}
+	return nil
+}
+
 func attachmentText(content harness.Content) (string, error) {
 	if content.Data != "" || content.URI == "" || len(content.URI) > 8192 || len(content.Name) > 1024 || len(content.Description) > 2048 {
 		return "", invalidMedia("attachment must be a bounded reference without inline data")
@@ -103,6 +113,10 @@ func attachmentText(content harness.Content) (string, error) {
 		}
 		if content.URI != harness.AssetURI(*content.Asset) {
 			return "", invalidMedia("attachment URI does not match its asset")
+		}
+	} else if content.Type == "resource_reference" {
+		if uri.Scheme == "" || uri.Scheme == "deerflow-asset" {
+			return "", invalidMedia("invalid resource link")
 		}
 	} else {
 		if uri.Scheme != "http" && uri.Scheme != "https" {
@@ -140,6 +154,22 @@ func convertContent(role schema.RoleType, content []harness.Content) (*schema.Me
 		case "", "text":
 			text.WriteString(part.Text)
 			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: part.Text})
+		case "audio":
+			if role != schema.User || part.Asset == nil || part.Data != "" || part.URI != harness.AssetURI(*part.Asset) || part.MimeType != part.Asset.MimeType {
+				return nil, invalidMedia("user audio requires a normalized session asset")
+			}
+			if err := validateAudioAsset(*part.Asset, ""); err != nil {
+				return nil, err
+			}
+			encoded, err := json.Marshal(part.Asset)
+			if err != nil {
+				return nil, err
+			}
+			uri := part.URI
+			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeAudioURL,
+				Audio: &schema.MessageInputAudio{MessagePartCommon: schema.MessagePartCommon{URL: &uri, MIMEType: part.MimeType}},
+				Extra: map[string]any{assetRefExtraKey: string(encoded)}})
+			multimodal = true
 		case "image":
 			if role != schema.User || part.Asset == nil || part.Data != "" {
 				return nil, invalidMedia("user images must be normalized into session assets before execution")
@@ -153,7 +183,21 @@ func convertContent(role schema.RoleType, content []harness.Content) (*schema.Me
 			}
 			parts = append(parts, image)
 			multimodal = true
-		case "resource_link", "file":
+		case "resource":
+			resource, err := json.Marshal(map[string]string{"uri": part.URI, "mimeType": part.MimeType, "text": part.Text})
+			if err != nil {
+				return nil, err
+			}
+			block := "\n[User-supplied embedded resource] " + string(resource) + "\n"
+			text.WriteString(block)
+			parts = append(parts, schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: block})
+		case "resource_blob", "resource_link", "resource_reference", "file":
+			if part.Type == "resource_blob" {
+				if part.Asset == nil || part.Asset.Kind != harness.AssetFile {
+					return nil, invalidMedia("embedded blob must be a normalized asset")
+				}
+				part.URI, part.Name, part.MimeType = harness.AssetURI(*part.Asset), part.Asset.Name, part.Asset.MimeType
+			}
 			attachment, err := attachmentText(part)
 			if err != nil {
 				return nil, err
@@ -253,12 +297,14 @@ func (p *mediaProjection) hydrate(ctx context.Context, input []*schema.Message, 
 	if override := model.GetCommonOptions(&model.Options{}, opts...).Model; override != nil {
 		selectedModel = *override
 	}
-	type cachedImage struct {
+	type cachedMedia struct {
 		ref  harness.AssetRef
 		data string
 	}
-	cache := make(map[string]cachedImage)
+	cache := make(map[string]cachedMedia)
 	var resolvedBytes int64
+	var resolvedAudioBytes int64
+	audioCache := make(map[string]cachedMedia)
 	for _, message := range output {
 		if message == nil {
 			continue
@@ -274,6 +320,50 @@ func (p *mediaProjection) hydrate(ctx context.Context, input []*schema.Message, 
 		for i, part := range message.UserInputMultiContent {
 			switch part.Type {
 			case schema.ChatMessagePartTypeText, schema.ChatMessagePartTypeToolSearchResult:
+			case schema.ChatMessagePartTypeAudioURL:
+				if !p.policy.SupportsAudio(selectedModel) {
+					return nil, harness.ErrModelAudioUnavailable
+				}
+				if p.resolver == nil || part.Audio == nil || part.Audio.URL == nil || part.Audio.Base64Data != nil {
+					return nil, invalidMedia("audio requires a session asset resolver and a normalized reference")
+				}
+				ref, err := assetFromPart(part.Extra)
+				if err != nil {
+					return nil, err
+				}
+				if err := validateAudioAsset(ref, p.sessionID); err != nil {
+					return nil, err
+				}
+				key := *part.Audio.URL
+				if key != harness.AssetURI(ref) || part.Audio.MIMEType != ref.MimeType {
+					return nil, invalidMedia("audio metadata does not match its asset")
+				}
+				cached, ok := audioCache[key]
+				if ok && cached.ref != ref {
+					return nil, invalidMedia("conflicting audio references")
+				}
+				if !ok {
+					if len(audioCache) >= 32 || resolvedAudioBytes+ref.Size > harness.MaxInputAudioTotalBytes {
+						return nil, invalidMedia("model request exceeds audio hydration limits")
+					}
+					data, err := p.resolver.Resolve(ctx, p.sessionID, ref)
+					if err != nil {
+						return nil, err
+					}
+					if int64(len(data)) != ref.Size || fmt.Sprintf("%x", sha256.Sum256(data)) != strings.ToLower(ref.SHA256) {
+						return nil, invalidMedia("audio asset integrity check failed")
+					}
+					cached = cachedMedia{ref: ref, data: base64.StdEncoding.EncodeToString(data)}
+					audioCache[key] = cached
+					resolvedAudioBytes += ref.Size
+				}
+				part.Audio.URL, part.Audio.Base64Data = nil, &cached.data
+				// The pinned Eino OpenAI adapter maps this alias to input_audio.format=mp3.
+				if ref.MimeType == "audio/mpeg" {
+					part.Audio.MIMEType = "audio/mpeg3"
+				}
+				delete(part.Extra, assetRefExtraKey)
+				message.UserInputMultiContent[i] = part
 			case schema.ChatMessagePartTypeImageURL:
 				ref, err := validateImagePart(part, p.sessionID)
 				if err != nil {
@@ -305,7 +395,7 @@ func (p *mediaProjection) hydrate(ctx context.Context, input []*schema.Message, 
 						return nil, invalidMedia("resolved image does not match asset metadata")
 					}
 					data = base64.StdEncoding.EncodeToString(bytes)
-					cache[key] = cachedImage{ref: ref, data: data}
+					cache[key] = cachedMedia{ref: ref, data: data}
 					resolvedBytes += ref.Size
 				}
 				part.Image.URL, part.Image.Base64Data = nil, &data
@@ -357,7 +447,7 @@ func (p *mediaProjection) hydrate(ctx context.Context, input []*schema.Message, 
 					return nil, invalidMedia("resolved generated image does not match asset metadata")
 				}
 				data = base64.StdEncoding.EncodeToString(bytes)
-				cache[key] = cachedImage{ref: ref, data: data}
+				cache[key] = cachedMedia{ref: ref, data: data}
 				resolvedBytes += ref.Size
 			}
 			part.Image.URL, part.Image.Base64Data = nil, &data

@@ -54,9 +54,11 @@ pub(crate) fn catalog_working_directory() -> anyhow::Result<PathBuf> {
     Ok(directory)
 }
 
-fn initialize_request() -> InitializeRequest {
+/// The desktop driver uses the SDK's v1 types internally. DesktopAgent turns
+/// this request into the v2 offer and handles negotiation for every stdio caller.
+pub(crate) fn initialize_request(capabilities: ClientCapabilities) -> InitializeRequest {
     InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(ClientCapabilities::new().terminal(false))
+        .client_capabilities(capabilities)
         .client_info(Implementation::new("waku", env!("CARGO_PKG_VERSION")))
 }
 
@@ -111,7 +113,7 @@ pub fn list_provider_sessions(
         agent,
         async move |connection: ConnectionTo<Agent>| {
             let initialize = connection
-                .send_request(initialize_request())
+                .send_request(initialize_request(ClientCapabilities::new().terminal(false)))
                 .block_task()
                 .await?;
             if initialize
@@ -219,7 +221,7 @@ pub fn provider_session_history(
         )
         .connect_with(agent, async move |connection: ConnectionTo<Agent>| {
             let initialize = connection
-                .send_request(initialize_request())
+                .send_request(initialize_request(ClientCapabilities::new().terminal(false)))
                 .block_task()
                 .await?;
             if !initialize.agent_capabilities.load_session {
@@ -342,6 +344,11 @@ fn history_from_updates_with_images(
 /// Preserve user-openable ACP artifact links in live replies and replay.
 pub(crate) fn content_text(content: &Value) -> Option<String> {
     match content.get("type").and_then(Value::as_str) {
+        Some("audio") => Some(format!("[音频 · {}]", match content["mimeType"].as_str() {
+            Some("audio/mpeg" | "audio/mp3") => "MP3",
+            Some("audio/wav" | "audio/x-wav") => "WAV",
+            _ => "Audio",
+        })),
         Some("resource_link") => {
             let mut uri = url::Url::parse(content.get("uri")?.as_str()?).ok()?;
             if !matches!(uri.scheme(), "file" | "http" | "https") {

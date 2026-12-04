@@ -71,12 +71,12 @@ func (c *Client) continueChannelRun(ctx context.Context, d channels.Dispatch, wa
 		_, err := c.service.CancelExecution(ctx, owner, sessionID, harness.CancelExecutionRequest{RunID: runID, ExpectedVersion: state.Version})
 		return nil, err
 	}
-	if x.ApprovalMode != wait.Approval {
-		out.Text = "恢复受阻：微信当前权限与原任务不一致。请在桌面检查会话 " + sessionID
+	if wait.Approval == harness.ApprovalReadOnly || (x.ApprovalMode != wait.Approval && !(x.ApprovalMode == harness.ApprovalGlobal && wait.Approval == harness.ApprovalAllowAlways)) {
+		out.Text = "恢复受阻：渠道当前权限与原任务不一致。请在桌面检查会话 " + sessionID
 		return out, nil
 	}
 	if !channelTaskWait(&state) {
-		out.Text, err = c.channelWaitingNotice(ctx, owner, x, state, wait.Approval)
+		out.Text, out.ConfirmationCode, err = c.channelWaitingNotice(ctx, owner, x, state, wait.Approval)
 		return out, err
 	}
 	result, err := c.service.ContinueTaskWait(ctx, owner, state, harness.SessionUpdates{
@@ -133,8 +133,12 @@ func (c *Client) channelRunAnswer(ctx context.Context, out *automation.Outcome) 
 	}
 	out.Text = strings.ToValidUTF8(answer.String(), "")
 	images.finish(out)
-	if out.Text == "" && len(out.Images) == 0 {
-		out.Text = "任务已完成。桌面会话：" + out.SessionID
+	if strings.TrimSpace(out.Text) == "" {
+		if len(out.Images) == 0 {
+			out.Text = "任务已完成。桌面会话：" + out.SessionID
+		} else {
+			out.Text = ""
+		}
 	}
 	return out, rows.Err()
 }

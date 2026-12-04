@@ -291,6 +291,34 @@ impl Waku {
         self.select_session(id, cx);
     }
 
+    pub(super) fn pick_workspace_directories(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(tr!("workspace.add_directory").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| this.update_workspace_directories(session_id, &paths, None, cx));
+            }
+        }).detach();
+    }
+
+    pub(super) fn update_workspace_directories(&mut self, id: Uuid, add: &[PathBuf], remove: Option<&Path>, cx: &mut Context<Self>) {
+        let Some(session) = self.state.session_mut(id) else { return };
+        if !session.detail_loaded || session.is_busy() { return; }
+        session.additional_directories.retain(|path| Some(path.as_path()) != remove);
+        for path in add {
+            if path.is_absolute() && !session.additional_directories.contains(path) {
+                session.additional_directories.push(path.clone());
+            }
+        }
+        self.apply_session_options(id, cx);
+        self.save();
+        cx.notify();
+    }
+
     pub(super) fn select_workspace(&mut self, workspace: SessionWorkspace, cx: &mut Context<Self>) {
         let Some(session) = self.selected_session_mut() else {
             return;
@@ -1795,6 +1823,7 @@ mod tests {
     fn permission_response_requires_current_request_and_offered_option() {
         let mut permission = PendingPermission {
             request_id: "current-request".into(),
+            external_acp_parent_id: None,
             title: "write_file".into(),
             detail: "report.md".into(),
             options: vec![

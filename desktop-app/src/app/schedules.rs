@@ -220,7 +220,7 @@ fn notification_label(status: &str) -> &'static str {
         "blocked" | "ignored" => "授权或渠道状态变化，未发送",
         "unknown" => "送达结果未知，不自动重发",
         "reviewed" => "已人工核对",
-        _ => "无渠道通知记录",
+        _ => super::channels::delivery_status_label(status).unwrap_or("无渠道通知记录"),
     }
 }
 
@@ -1137,6 +1137,16 @@ mod tests {
         assert_eq!(notification_label("unknown"), "送达结果未知，不自动重发");
         assert_eq!(notification_label("delivered"), "已送达");
         assert_eq!(notification_label("sent"), "已送达");
+        assert_eq!(notification_label("blocked"), "授权或渠道状态变化，未发送");
+        for status in [
+            "permission_denied",
+            "reply_unavailable",
+            "rate_limited",
+            "invalid_credentials",
+            "send_rejected",
+        ] {
+            assert_ne!(notification_label(status), "无渠道通知记录", "{status}");
+        }
         assert_eq!(outcome_label("completed"), "已完成");
     }
 

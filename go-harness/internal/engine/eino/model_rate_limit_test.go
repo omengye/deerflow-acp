@@ -13,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
@@ -65,7 +64,6 @@ func TestModelRateLimitClassifiesOnlyTypedProviderFailures(t *testing.T) {
 	for _, cause := range []error{
 		rateLimitFixtureError(),
 		&openaisdk.RequestError{HTTPStatusCode: http.StatusTooManyRequests, Err: errors.New("private body")},
-		&anthropic.Error{StatusCode: http.StatusTooManyRequests},
 	} {
 		wrapped := fmt.Errorf("provider: %w", cause)
 		got := (&trackedModel{}).modelError(wrapped)
@@ -144,7 +142,7 @@ func TestModelRateLimitRetriesAreBoundedWithBackoff(t *testing.T) {
 	}
 }
 
-func TestProviderRateLimitClaudeHTTPRequestsMatchBudget(t *testing.T) {
+func TestProviderRateLimitHTTPRequestsMatchBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		mode     string
@@ -162,16 +160,15 @@ func TestProviderRateLimitClaudeHTTPRequestsMatchBudget(t *testing.T) {
 				if calls.Add(1) <= tc.rejected {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusTooManyRequests)
-					fmt.Fprint(w, `{"type":"error","error":{"type":"rate_limit_error","message":"fixture rate limit"}}`)
+					fmt.Fprint(w, `{"error":{"type":"rate_limit_error","message":"fixture rate limit"}}`)
 					return
 				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"fixture\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`)
 			}))
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			chat, err := newModel(ctx, Config{Provider: "claude", Model: "fixture", BaseURL: server.URL, APIKey: "fixture"}, "fixture")
+			chat, err := newModel(ctx, Config{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture"}, "fixture")
 			if err != nil {
 				t.Fatal(err)
 			}

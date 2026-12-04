@@ -76,13 +76,11 @@ func (c BuiltinToolConfig) Validate() error {
 }
 
 // NativeModelProvider canonicalizes old configuration tags on read. New
-// configuration files store provider=openai/claude rather than Python classes.
+// configuration files store provider=openai rather than Python classes.
 func NativeModelProvider(value string) (string, error) {
 	switch value {
 	case "openai", "openai-compatible", "langchain_openai:ChatOpenAI", "deerflow.models.patched_openai:PatchedChatOpenAI":
 		return "openai", nil
-	case "claude", "anthropic", "langchain_anthropic:ChatAnthropic":
-		return "claude", nil
 	default:
 		return "", fmt.Errorf("unsupported Go model provider %q", value)
 	}

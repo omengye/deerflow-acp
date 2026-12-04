@@ -52,9 +52,9 @@ func hostCommand(text string) bool {
 // stopped means the transport was retired (or its identity changed).
 func (m *Manager) sendReceipts(ctx context.Context, i *instance, p transport, auth channelproto.Auth, cfg Config) (stopped bool, err error) {
 	i.mu.Lock()
-	wechat := i.manifest.ID == "wechat"
+	supported := i.manifest.supportsTaskMessages()
 	i.mu.Unlock()
-	if !wechat {
+	if !supported {
 		return false, nil
 	}
 	receiptCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -118,7 +118,7 @@ WHERE r.instance=?1 AND r.account=?2 AND r.notice='pending' AND m.status='waitin
 				i.proc = nil
 			}
 			i.mu.Unlock()
-			if errors.Is(err, channelproto.ErrAuthExpired) {
+			if errors.Is(err, channelproto.ErrAuthExpired) || errors.Is(err, channelproto.ErrInvalidCredentials) {
 				return true, err
 			}
 			// Let the worker reconnect without the normal ten-second delivery

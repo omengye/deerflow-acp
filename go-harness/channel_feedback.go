@@ -56,6 +56,7 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 				status, statusErr := c.channelExecutionCommand(ctx, out.SessionID, workspace, []string{"/status"}, approval)
 				if statusErr == nil {
 					out.Attention = status.Text
+					out.ConfirmationCode = status.ConfirmationCode
 					if out.RunID == "" {
 						out.Attention += "\n这条新问题尚未执行。原任务结束后可以重新发送。"
 					}
@@ -169,6 +170,13 @@ func channelToolDescription(name string) string {
 }
 
 func channelAttention(session string, state *harness.ExecutionState, err error) string {
+	// A provider outage can exhaust the engine's bounded retries and leave a
+	// terminal run with no checkpoint. Forward only the host classification.
+	var persistence interface{ PersistenceFailure() bool }
+	if state != nil && state.Status == harness.ExecutionFailed && (state.BlockedReason == "" || state.BlockedReason == harness.ErrExecutionCheckpointMissing.Error()) &&
+		errors.Is(err, harness.ErrModelUnavailable) && !(errors.As(err, &persistence) && persistence.PersistenceFailure()) {
+		return "模型服务暂时不可用，本次执行已结束。如果任务涉及工具操作，请先核对已完成的步骤。稍后可在当前聊天重新发送仍需处理的问题。\n会话：" + session
+	}
 	lines := []string{"任务尚未完成，需要在桌面端检查或恢复。"}
 	if state != nil && state.Status == harness.ExecutionWaitingInput {
 		lines[0] = "当前会话有待确认的任务，尚未完成。"
@@ -180,7 +188,7 @@ func channelAttention(session string, state *harness.ExecutionState, err error) 
 			lines = append(lines, "待确认工具："+channelToolDescription(pending.ToolName))
 		}
 		if len(state.WaitingInputs) > 0 {
-			lines = append(lines, "当前权限策略要求桌面端确认这些调用；微信不会自动批准。")
+			lines = append(lines, "当前权限策略要求在桌面端确认这些调用。")
 		}
 		if !state.Resumable {
 			lines = append(lines, "此任务目前不能直接恢复，请先在桌面端检查。")
@@ -188,6 +196,6 @@ func channelAttention(session string, state *harness.ExecutionState, err error) 
 	} else if errors.Is(err, harness.ErrAttachedElsewhere) || errors.Is(err, harness.ErrBusy) {
 		lines[0] = "当前会话正被桌面端或其他执行占用，本条消息未开始执行。"
 	}
-	lines = append(lines, "会话："+session, "请打开设置 > 渠道 > 微信 > 查看最近会话 > 打开任务。", "处理后请在微信重新发送未执行的问题。也可发送 /new 切换到新会话；旧任务和记录会保留。本条消息不会自动重试。")
+	lines = append(lines, "会话："+session, "请在设置 > 渠道中选择当前渠道，进入最近会话并打开任务。", "处理后请在当前聊天重新发送未执行的问题，也可发送 /new 切换到新会话。旧任务和记录会保留，本条消息不会自动重试。")
 	return strings.Join(lines, "\n")
 }

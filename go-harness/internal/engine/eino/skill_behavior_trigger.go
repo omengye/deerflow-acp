@@ -94,10 +94,7 @@ func (e *skillBehaviorEvaluator) evaluateTrigger(ctx context.Context, broker ski
 	binding, _ := json.Marshal([]any{e.identity, in.EvaluationID, in.CaseID, in.Variant, in.Version, in.Repetition, in.SkillName, in.Case, digest, toolData})
 	measured := &behaviorBroker{inner: broker, result: &result, toolBytes: len(toolData), binding: skillbehavior.Hash(binding), calls: map[string]skillmaintenance.ModelCall{}}
 	defer func() { result.UsageEstimated = result.UsageEstimated || len(measured.calls) != 0 }()
-	options, err := (&roleModelTuning{provider: strings.ToLower(e.config.Route.Provider)}).afterReservation([]model.Option{model.WithMaxTokens(e.config.MaxOutputTokens)})
-	if err != nil {
-		return result, err
-	}
+	options := []model.Option{model.WithMaxTokens(e.config.MaxOutputTokens)}
 	answer, err := generateSkillMaintenance(ctx, measured, chat, e.config.Route, "behavior", messages, e.config.MaxOutputTokens, options...)
 	if err != nil {
 		result.ErrorCode = behaviorErrorCode(err)

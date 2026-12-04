@@ -47,13 +47,21 @@ func Defaults() harness.SearchConfig {
 // SeedYAML reuses legacy Brave settings and official DeepSeek model credentials.
 // The same projection is used by first-install configuration and the daemon.
 func SeedYAML(body []byte) (harness.SearchConfig, error) {
+	type connection struct {
+		APIKey  string `yaml:"api_key"`
+		BaseURL string `yaml:"base_url"`
+	}
 	var doc struct {
 		Search yaml.Node   `yaml:"search"`
 		Tools  []yaml.Node `yaml:"tools"`
 		Models []struct {
-			APIKey  string `yaml:"api_key"`
-			BaseURL string `yaml:"base_url"`
+			Connection connection `yaml:",inline"`
+			ProviderID string     `yaml:"provider_id"`
 		} `yaml:"models"`
+		ModelProviders []struct {
+			Connection connection `yaml:",inline"`
+			ID         string     `yaml:"id"`
+		} `yaml:"model_providers"`
 	}
 	if yaml.Unmarshal(body, &doc) != nil {
 		return harness.SearchConfig{}, errors.New("invalid search configuration YAML")
@@ -71,10 +79,18 @@ func SeedYAML(body []byte) (harness.SearchConfig, error) {
 		}
 	}
 	var deepseekKey string
+	connections := make(map[string]connection, len(doc.ModelProviders))
+	for _, p := range doc.ModelProviders {
+		connections[p.ID] = p.Connection
+	}
 	for _, model := range doc.Models {
-		u, err := url.Parse(resolve(model.BaseURL))
-		if err == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.deepseek.com") && (u.Port() == "" || u.Port() == "443") && u.User == nil && resolve(model.APIKey) != "" {
-			deepseekKey = model.APIKey
+		endpoint := model.Connection
+		if model.ProviderID != "" {
+			endpoint = connections[model.ProviderID]
+		}
+		u, err := url.Parse(resolve(endpoint.BaseURL))
+		if err == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "api.deepseek.com") && (u.Port() == "" || u.Port() == "443") && u.User == nil && resolve(endpoint.APIKey) != "" {
+			deepseekKey = endpoint.APIKey
 			break
 		}
 	}

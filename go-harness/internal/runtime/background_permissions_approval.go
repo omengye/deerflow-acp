@@ -81,6 +81,18 @@ func backgroundAnswers(request harness.TaskApproval, m backgroundPermissionManif
 	return result, nil
 }
 
+// LiveBackgroundPermissionDecision applies the same one-shot decision and
+// per-intent evidence rules as a saved native approval. The live host separately
+// fences the process attempt and the admissible task versions across heartbeats.
+func LiveBackgroundPermissionDecision(request harness.TaskApproval, id string) (harness.PermissionDecision, error) {
+	manifest := backgroundPermissionManifest{ID: id, TaskVersion: request.TaskVersion, Interrupts: []interaction.ExecutionInterruptBinding{{IntentID: id, IntentVersion: 1}}}
+	answers, err := backgroundAnswers(request, manifest)
+	if err != nil {
+		return "", err
+	}
+	return answers[id].Decision, nil
+}
+
 func (s *BackgroundInteractionStore) waitingApprovalTx(ctx context.Context, tx *sql.Tx, actor harness.TaskActor, binding background.Binding, request harness.TaskApproval) (backgroundPermissionManifest, map[string]backgroundIntentAnswer, error) {
 	var empty backgroundPermissionManifest
 	if err := s.authorize(ctx, actor, binding); err != nil {

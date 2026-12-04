@@ -65,6 +65,7 @@ pub(super) struct ChannelSettings {
     requests: ChannelRequests,
     polling: bool,
     login: Value,
+    pairing_expires: Option<Instant>,
     qr: Option<Arc<gpui::Image>>,
     error: Option<String>,
     poll_error: Option<String>,
@@ -72,6 +73,7 @@ pub(super) struct ChannelSettings {
     confirm_logout: bool,
     confirm_full_access: bool,
     confirm_delete_session: Option<(String, String)>,
+    confirm_review: Option<(String, String)>,
     login_after_save: bool,
     history: Vec<Value>,
     history_loaded: bool,
@@ -94,6 +96,7 @@ impl ChannelSettings {
             requests: ChannelRequests::default(),
             polling: false,
             login: Value::Null,
+            pairing_expires: None,
             qr: None,
             error: None,
             poll_error: None,
@@ -101,6 +104,7 @@ impl ChannelSettings {
             confirm_logout: false,
             confirm_full_access: false,
             confirm_delete_session: None,
+            confirm_review: None,
             login_after_save: false,
             history: vec![],
             history_loaded: false,
@@ -122,6 +126,7 @@ impl ChannelSettings {
     fn clear_history(&mut self) {
         self.history.clear();
         self.confirm_delete_session = None;
+        self.confirm_review = None;
         self.history_loaded = false;
         self.history_loading = false;
         self.history_page = 0;
@@ -147,8 +152,26 @@ fn task_status_label(status: &str) -> &str {
     }
 }
 
+pub(super) fn delivery_status_label(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "permission_denied" => "飞书拒绝发送，请检查机器人发信权限和应用可用范围",
+        "reply_unavailable" => "原消息已不可回复",
+        "rate_limited" => "飞书发送频率受限，回复未送达",
+        "invalid_credentials" => "应用凭据失效，请重新验证",
+        "send_rejected" => "飞书拒绝发送，回复未送达",
+        "unknown" => "发送或执行结果待核对",
+        _ => return None,
+    })
+}
+
 fn channel_view_changed(previous: &Value, next: &Value) -> bool {
-    // Heartbeats and queue counters are cached but do not affect this page.
+    // Feishu displays pending reviews and the time of the last successful poll to the minute.
+    if next["descriptor"]["id"] == "feishu"
+        && (previous["unknown"] != next["unknown"]
+            || channel_success_minute(previous) != channel_success_minute(next))
+    {
+        return true;
+    }
     [
         "id",
         "descriptor",
@@ -170,6 +193,41 @@ fn channel_view_changed(previous: &Value, next: &Value) -> bool {
     .any(|key| previous[*key] != next[*key])
 }
 
+fn channel_success_minute(item: &Value) -> Option<i64> {
+    let timestamp = chrono::DateTime::parse_from_rfc3339(item["last_success"].as_str()?)
+        .ok()?
+        .timestamp();
+    (timestamp > 0).then_some(timestamp / 60)
+}
+
+fn feishu_pairing_command(
+    login: &Value,
+    expires: Option<Instant>,
+    now: Instant,
+) -> Option<(String, u64)> {
+    let code = login["pairing_code"].as_str()?.trim();
+    let remaining = expires?.saturating_duration_since(now);
+    if login["state"] != "binding_required" || code.is_empty() || remaining.is_zero() {
+        return None;
+    }
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    Some((format!("/pair {code}"), seconds))
+}
+
+fn feishu_connection_label(item: &Value) -> &'static str {
+    if item["enabled"] != true {
+        "已停用"
+    } else if item["authenticated"] != true {
+        "等待验证应用凭据"
+    } else if item["connected"] == true {
+        "长连接已就绪"
+    } else if item["error"].as_str().is_some_and(|e| !e.is_empty()) {
+        "连接异常"
+    } else {
+        "正在建立长连接"
+    }
+}
+
 fn channel_should_rebind(form: &Value, item: &Value, has_draft: bool) -> bool {
     !has_draft
         && ["id", "descriptor", "workspace", "options", "revision"]
@@ -188,6 +246,17 @@ fn visible_channel_fields(descriptor: &Value) -> impl Iterator<Item = (usize, &V
         .filter(move |(_, field)| {
             !(wechat && matches!(field["key"].as_str(), Some("progress_mode" | "typing")))
         })
+}
+
+fn channel_field_placeholder(item: &Value, field: &Value) -> &'static str {
+    if item["descriptor"]["id"] == "feishu"
+        && item["authenticated"] == true
+        && matches!(field["key"].as_str(), Some("app_id" | "app_secret"))
+    {
+        "留空保留已保存的密钥"
+    } else {
+        ""
+    }
 }
 
 fn channel_login_changed(previous: &Value, next: &Value) -> bool {
@@ -211,7 +280,7 @@ fn phase_label(value: &str) -> &'static str {
         "login_required" => "需要登录",
         "login_pending" | "pending" => "等待扫码",
         "scanned" => "已扫码，请在手机确认",
-        "verification_required" => "需要输入微信验证码",
+        "verification_required" => "需要输入验证码",
         "binding_required" => "需要确认使用者",
         "connecting" => "正在连接",
         "connected" => "已连接",
@@ -237,6 +306,14 @@ impl Waku {
                     if this.settings_page != Some(SettingsPage::Channels) {
                         this.channel_settings.polling = false;
                         return false;
+                    }
+                    if this.channel_settings.login["state"] == "binding_required"
+                        && let Some(expires) = this.channel_settings.pairing_expires
+                    {
+                        if Instant::now() >= expires {
+                            this.channel_settings.pairing_expires = None;
+                        }
+                        cx.notify();
                     }
                     if !this.channel_settings.requests.busy() {
                         let state = &this.channel_settings;
@@ -278,6 +355,7 @@ impl Waku {
         self.channel_settings.poll_error = None;
         self.channel_settings.selected = id;
         self.channel_settings.login = Value::Null;
+        self.channel_settings.pairing_expires = None;
         self.channel_settings.qr = None;
         self.channel_settings.confirm_logout = false;
         self.channel_settings.confirm_full_access = false;
@@ -362,9 +440,12 @@ impl Waku {
         }
         if matches!(
             request["operation"].as_str(),
-            Some("channel.sessions" | "channel.session.delete")
+            Some("channel.sessions" | "channel.session.delete" | "channel.review")
         ) {
             self.channel_settings.history_error = None;
+            if request["operation"] != "channel.review" {
+                self.channel_settings.confirm_review = None;
+            }
         }
         if mode == ChannelRequestMode::Action {
             self.channel_freeze_inputs(!read_only, cx);
@@ -434,6 +515,9 @@ impl Waku {
                             this.channel_settings.history_error = Some(format!("无法加载最近会话：{error}"));
                         } else if operation == "channel.session.delete" {
                             this.channel_settings.history_error = Some(format!("无法删除会话：{error}"));
+                        } else if operation == "channel.review" {
+                            this.channel_settings.confirm_review = None;
+                            this.channel_settings.history_error = Some(format!("无法登记核对结果，请刷新最近会话：{error}"));
                         } else if mode == ChannelRequestMode::Poll {
                             let error = Some(error.to_string());
                             changed |= this.channel_settings.poll_error != error;
@@ -500,12 +584,12 @@ impl Waku {
                                 ) {
                                     this.channel_rebind(cx);
                                 }
-                                if this.channel_settings.current()["owner"]
-                                    .as_str()
-                                    .is_some_and(|v| !v.is_empty())
+                                let item = this.channel_settings.current();
+                                if (item["bound"] == true || item["authenticated"] != true)
                                     && this.channel_settings.login["state"] == "binding_required"
                                 {
                                     this.channel_settings.login = Value::Null;
+                                    this.channel_settings.pairing_expires = None;
                                     changed = true;
                                 }
                             }
@@ -533,10 +617,10 @@ impl Waku {
                             }
                             "channel.permissions" => {
                                 this.channel_settings.confirm_full_access = false;
-                                this.channel_settings.notice = Some("权限已保存。新消息使用当前策略；旧待确认任务可在微信发送 /resume。".into());
+                                this.channel_settings.notice = Some("权限已保存。新消息使用当前策略；可在原会话发送 /resume 恢复待确认任务。".into());
                                 this.channel_request(json!({"operation":"channel.list"}),cx);
                             }
-                            "channel.login.start" | "channel.login.poll" => {
+                            "channel.login.start" | "channel.login.poll" | "channel.pair.refresh" => {
                                 changed |= channel_login_changed(&this.channel_settings.login, &data);
                                 if image.is_some()
                                     && (this.channel_settings.qr.is_none()
@@ -549,6 +633,13 @@ impl Waku {
                                     data["state"].as_str(),
                                     Some("confirmed" | "binding_required" | "expired" | "failed")
                                 );
+                                this.channel_settings.pairing_expires =
+                                    if data["state"] == "binding_required" && this.channel_settings.current()["descriptor"]["id"] == "feishu" {
+                                        data["expires_in"].as_u64().filter(|&s| (1..=180).contains(&s))
+                                            .map(|seconds| Instant::now() + Duration::from_secs(seconds))
+                                    } else {
+                                        None
+                                    };
                                 this.channel_settings.login = data;
                                 if terminal {
                                     this.channel_settings.qr = None;
@@ -569,6 +660,15 @@ impl Waku {
                                 this.channel_settings.verify.update(cx, |input, cx| input.set_content("", cx));
                                 this.channel_settings.confirm_logout = false;
                                 this.channel_request(json!({"operation":"channel.list"}), cx)
+                            }
+                            "channel.review" => {
+                                this.channel_settings.confirm_review = None;
+                                if data["reviewed_without_replay"] == true {
+                                    this.channel_settings.notice = Some("该消息已标记为已核对。".into());
+                                    this.channel_request(json!({"operation":"channel.sessions", "id":sent["id"]}), cx);
+                                } else {
+                                    this.channel_settings.history_error = Some("服务未确认核对结果，请刷新最近会话。".into());
+                                }
                             }
                             "channel.session.delete" => {
                                 if let Some(release_local) = data["release_local"].as_bool() {
@@ -634,7 +734,9 @@ impl Waku {
                 }
             }
         }
-        self.channel_settings.login_after_save = enabled && item["authenticated"] != true;
+        self.channel_settings.login_after_save = enabled
+            && item["authenticated"] != true
+            && (item["descriptor"]["id"] != "feishu" || self.feishu_credentials_entered(cx));
         self.channel_settings.login = Value::Null;
         self.channel_settings.qr = None;
         self.channel_request(
@@ -786,8 +888,26 @@ impl Waku {
         })
         .detach();
     }
+    fn feishu_credentials_entered(&self, cx: &App) -> bool {
+        let state = &self.channel_settings;
+        state.form["descriptor"]["fields"]
+            .as_array()
+            .is_some_and(|fields| {
+                fields.iter().take(16).enumerate().all(|(index, field)| {
+                    field["login"] != true
+                        || field["required"] != true
+                        || !state.options[index].read(cx).content().trim().is_empty()
+                })
+            })
+    }
+
     fn channel_login(&mut self, cx: &mut Context<Self>) {
         let item = self.channel_settings.current();
+        if item["descriptor"]["id"] == "feishu" && !self.feishu_credentials_entered(cx) {
+            self.channel_settings.error = Some("请输入飞书应用的 App ID 和 App Secret。".into());
+            cx.notify();
+            return;
+        }
         let mut fields = serde_json::Map::new();
         if let Some(list) = item["descriptor"]["fields"].as_array() {
             for (index, field) in list.iter().take(16).enumerate() {
@@ -849,12 +969,13 @@ impl Waku {
             ));
         }
         if s.items.is_empty() {
-            body = body.child(
-                "暂无可用渠道插件。请安装随包提供的微信插件，或通过本地管理命令注册可信插件。",
-            );
+            body = body
+                .child("暂无可用渠道插件。请检查安装包是否完整，或通过本地管理命令注册可信插件。");
         }
         if !item.is_null() {
             let enabled = item["enabled"] == true;
+            let feishu = item["descriptor"]["id"] == "feishu";
+            let authenticated = item["authenticated"] == true;
             let mut card = div()
                 .p(px(18.0))
                 .rounded(px(12.0))
@@ -881,7 +1002,11 @@ impl Waku {
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(div().flex_1().child(s.workspace.clone()))
+                    .child(
+                        TextField::new("channel-workspace", s.workspace.clone())
+                            .min_w_0()
+                            .flex_1(),
+                    )
                     .child(df_button(
                         "channel-directory",
                         "选择目录",
@@ -892,10 +1017,21 @@ impl Waku {
                         |this, _, cx| this.channel_pick_workspace(cx),
                     )),
             );
+            if feishu && !authenticated {
+                card = card.child("在飞书开放平台创建企业自建应用并启用机器人，开通 im:message.p2p_msg:readonly 和 im:message:send_as_bot。")
+                    .child("填写应用凭据并连接后，在「事件与回调」选择长连接，订阅 im.message.receive_v1，发布版本并将自己加入可用范围。");
+            }
             for (index, field) in visible_channel_fields(&item["descriptor"]) {
+                s.options[index].update(cx, |input, cx| {
+                    input.set_placeholder(channel_field_placeholder(&item, field), cx);
+                });
                 card = card
                     .child(field["label"].as_str().unwrap_or("插件配置").to_owned())
-                    .child(s.options[index].clone());
+                    .child(
+                        TextField::new(("channel-option", index), s.options[index].clone())
+                            .w_full()
+                            .flex_none(),
+                    );
             }
             card = card.child(df_button(
                 "channel-save",
@@ -930,8 +1066,26 @@ impl Waku {
                 ))
                 .child(format!(
                     "连接状态：{}",
-                    phase_label(item["phase"].as_str().unwrap_or(""))
+                    if feishu {
+                        feishu_connection_label(&item)
+                    } else {
+                        phase_label(item["phase"].as_str().unwrap_or(""))
+                    }
                 ));
+            if feishu {
+                if authenticated {
+                    card = card.child("飞书应用凭据已验证");
+                }
+                if let Some(minute) = channel_success_minute(&item) {
+                    card = card.child(format!(
+                        "上次成功连接：{}",
+                        format_message_time((minute * 60) as u64)
+                    ));
+                }
+                if let Some(count) = item["unknown"].as_u64().filter(|&n| n > 0) {
+                    card = card.child(format!("{count} 条消息待核对，请查看最近会话。"));
+                }
+            }
             if let Some(account) = item["account"].as_str().filter(|s| !s.is_empty()) {
                 card = card.child(format!("账号：{account}"));
             }
@@ -970,7 +1124,11 @@ impl Waku {
             if let Some(error) = item["error"].as_str().filter(|s| !s.is_empty()) {
                 card = card.child(error.to_owned());
             }
-            let login_label = if item["descriptor"]["login"]
+            let login_label = if feishu && authenticated {
+                "重新验证应用凭据"
+            } else if feishu {
+                "验证并连接飞书应用"
+            } else if item["descriptor"]["login"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == "qr"))
             {
@@ -991,6 +1149,10 @@ impl Waku {
                         cx,
                         |this, _, cx| this.channel_login(cx),
                     ))
+                    .when(feishu && authenticated && item["bound"] != true, |row| row.child(df_button(
+                        "channel-pair-refresh", "获取新配对码", busy || !enabled, false, theme, cx,
+                        |this, _, cx| this.channel_request(json!({"operation":"channel.pair.refresh","id":this.channel_settings.selected}), cx),
+                    )))
                     .child(df_button(
                         "channel-logout",
                         "退出登录",
@@ -1021,7 +1183,11 @@ impl Waku {
                 if s.login["state"] == "verification_required" {
                     card = card
                         .child("输入平台显示的验证码")
-                        .child(s.verify.clone())
+                        .child(
+                            TextField::new("channel-verification-code", s.verify.clone())
+                                .w_full()
+                                .flex_none(),
+                        )
                         .child(df_button(
                             "channel-verify",
                             "提交验证码",
@@ -1040,10 +1206,53 @@ impl Waku {
                         ));
                 }
                 if let Some(code) = s.login["pairing_code"].as_str().filter(|s| !s.is_empty()) {
-                    card = card.child(format!("平台未返回账号身份，请在 3 分钟内向机器人发送 /pair {code}。不会自动绑定首个发消息的人。"));
+                    if feishu {
+                        if let Some((command, seconds)) =
+                            feishu_pairing_command(&s.login, s.pairing_expires, Instant::now())
+                        {
+                            card = card.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(format!(
+                                        "在飞书私聊机器人并发送 {command}（剩余 {seconds} 秒）。"
+                                    ))
+                                    .child(df_button(
+                                        "channel-copy-pairing-command",
+                                        "复制配对命令",
+                                        busy,
+                                        false,
+                                        theme,
+                                        cx,
+                                        move |this, _, cx| {
+                                            let state = &this.channel_settings;
+                                            if feishu_pairing_command(
+                                                &state.login,
+                                                state.pairing_expires,
+                                                Instant::now(),
+                                            )
+                                            .is_some_and(|(current, _)| current == command)
+                                            {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    command.clone(),
+                                                ));
+                                                this.show_success_toast("配对命令已复制");
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                            );
+                        } else {
+                            card = card.child("配对码已过期，请获取新配对码。");
+                        }
+                    } else {
+                        card = card.child(format!("请在 3 分钟内向机器人发送 /pair {code}。"));
+                    }
                 }
                 if s.login["id"].as_str().is_some_and(|id| !id.is_empty())
-                    || s.login["state"] == "binding_required"
+                    || (!feishu && s.login["state"] == "binding_required")
                 {
                     card = card.child(df_button("channel-login-cancel", "取消登录", busy, false, theme, cx, |this, _, cx| {
                         this.channel_request(json!({"operation": "channel.login.cancel", "id": this.channel_settings.selected}), cx);
@@ -1082,6 +1291,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_credential_hint_follows_feishu_authentication() {
+        let mut item = json!({"descriptor": {"id": "feishu"}});
+        for key in ["app_id", "app_secret"] {
+            let field = json!({"key": key});
+            item["authenticated"] = json!(false);
+            assert_eq!(channel_field_placeholder(&item, &field), "");
+            item["authenticated"] = json!(true);
+            assert_eq!(
+                channel_field_placeholder(&item, &field),
+                "留空保留已保存的密钥"
+            );
+        }
+        assert_eq!(
+            channel_field_placeholder(&item, &json!({"key": "other"})),
+            ""
+        );
+        item["descriptor"]["id"] = json!("other");
+        assert_eq!(
+            channel_field_placeholder(&item, &json!({"key": "app_secret"})),
+            ""
+        );
+    }
+
+    #[test]
+    fn feishu_pairing_command_is_available_only_until_expiration() {
+        let now = Instant::now();
+        let expires = now + Duration::from_millis(250);
+        let mut login = json!({"state": "binding_required", "pairing_code": "012345"});
+        assert_eq!(
+            feishu_pairing_command(&login, Some(expires), now),
+            Some(("/pair 012345".into(), 1)),
+        );
+        assert_eq!(feishu_pairing_command(&login, Some(expires), expires), None);
+        assert_eq!(feishu_pairing_command(&login, None, now), None);
+        login["state"] = json!("confirmed");
+        assert_eq!(feishu_pairing_command(&login, Some(expires), now), None);
+    }
+
+    #[test]
     fn wechat_feedback_fields_are_hidden_without_shifting_other_inputs() {
         let mut descriptor = json!({
             "id": "wechat",
@@ -1098,6 +1346,24 @@ mod tests {
     fn status_labels_distinguish_binding_and_transport() {
         assert_ne!(phase_label("confirmed"), phase_label("connected"));
         assert_ne!(phase_label("disabled"), phase_label("login_required"));
+    }
+
+    #[test]
+    fn feishu_connection_can_be_healthy_before_owner_binding() {
+        let mut previous = status();
+        previous["descriptor"]["id"] = json!("feishu");
+        previous["bound"] = json!(false);
+        previous["phase"] = json!("binding_required");
+        assert_eq!(feishu_connection_label(&previous), "长连接已就绪");
+        let mut next = previous.clone();
+        next["last_success"] = json!("2026-10-17T15:00:12Z");
+        assert!(!channel_view_changed(&previous, &next));
+        next["last_success"] = json!("2026-10-17T15:01:00Z");
+        assert!(channel_view_changed(&previous, &next));
+        next["connected"] = json!(false);
+        assert_eq!(feishu_connection_label(&next), "正在建立长连接");
+        next["last_success"] = json!("0001-01-01T00:00:00Z");
+        assert_eq!(channel_success_minute(&next), None);
     }
 
     #[test]

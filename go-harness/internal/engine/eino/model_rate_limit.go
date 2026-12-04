@@ -11,7 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/schema"
 	openaisdk "github.com/meguminnnnnnnnn/go-openai"
@@ -45,8 +44,6 @@ func modelTransientResponse(err error) bool {
 		return transientStatus(api.HTTPStatusCode)
 	case *openaisdk.RequestError:
 		return transientStatus(api.HTTPStatusCode)
-	case *anthropic.Error:
-		return transientStatus(api.StatusCode)
 	case *url.Error, *net.OpError:
 		return true
 	}
@@ -59,8 +56,6 @@ func modelRateLimitResponse(err error) bool {
 		return api.HTTPStatusCode == http.StatusTooManyRequests
 	case *openaisdk.RequestError:
 		return api.HTTPStatusCode == http.StatusTooManyRequests
-	case *anthropic.Error:
-		return api.StatusCode == http.StatusTooManyRequests
 	}
 	return false
 }

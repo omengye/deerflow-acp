@@ -463,7 +463,7 @@ impl Waku {
         let inner = div()
             .w_full()
             .max_w(px(match page {
-                SettingsPage::DeerFlowSkillCenter => 1120.0,
+                SettingsPage::DeerFlowSkillCenter | SettingsPage::DeerFlowModels => 1120.0,
                 _ => SETTINGS_CONTENT_MAX_WIDTH,
             }))
             .mx_auto()

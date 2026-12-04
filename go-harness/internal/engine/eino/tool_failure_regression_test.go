@@ -145,3 +145,48 @@ func TestToolFailureRegressionReadOnly(t *testing.T) {
 		t.Fatal("confirmed failure incorrectly stopped the conversation")
 	}
 }
+
+func TestEnhancedMCPPermissionDeniedReturnsModelFeedback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	server := sdk.NewServer(&sdk.Implementation{Name: "deny-fixture", Version: "1"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "mutate", Description: "Mutate fixture"}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
+		t.Fatal("denied MCP tool must not execute")
+		return nil, nil, nil
+	})
+	httpServer := httptest.NewServer(sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, &sdk.StreamableHTTPOptions{JSONResponse: true}))
+	defer httpServer.Close()
+	manager, err := nativeMCP.New(harness.MCPPolicy{AllowHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if err = manager.Bind(ctx, "fixture-owner", "fixture-session", t.TempDir(), []harness.MCPServer{{Name: "audit", Transport: "http", URL: httpServer.URL}}); err != nil {
+		t.Fatal(err)
+	}
+	found, err := manager.EnhancedTools(ctx, "fixture-session")
+	if err != nil || len(found) != 1 {
+		t.Fatalf("tools=%d err=%v", len(found), err)
+	}
+	info, err := found[0].Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawDenied bool
+	model := &scriptedModel{stream: func(_ context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+		if call == 0 {
+			return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "mcp-deny", Type: "function", Function: schema.FunctionCall{Name: info.Name, Arguments: `{}`}}}}}), nil
+		}
+		data, _ := json.Marshal(input)
+		sawDenied = strings.Contains(string(data), "Tool permission denied; no operation was performed.")
+		return textStream("acknowledged denial"), nil
+	}}
+	service, session, _ := runtimeWithReceiptModel(t, found[0], model)
+	deny := func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+		return harness.RejectOnce, nil
+	}
+	result, runErr := service.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "fixture"}}, nil, deny)
+	if runErr != nil || result.StopReason != "end_turn" || !sawDenied {
+		t.Fatalf("denied enhanced tool failed turn: result=%+v err=%v sawDenied=%t", result, runErr, sawDenied)
+	}
+}

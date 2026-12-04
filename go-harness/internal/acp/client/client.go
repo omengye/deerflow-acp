@@ -17,7 +17,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
+	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
 )
 
@@ -27,6 +29,7 @@ type Config struct {
 	Args    []string
 	Env     map[string]string
 	Timeout time.Duration
+	Network harness.NetworkConfig `json:"-"`
 }
 
 type PermissionRequest struct {
@@ -42,6 +45,8 @@ type Callbacks struct {
 	ParentRunID        string
 	ParentToolCallID   string
 	ParentArgumentsSHA string
+	// WorkspaceReady observes the actual normalized cwd before remote dispatch.
+	WorkspaceReady func(context.Context, string) error
 	// SessionReady persists a newly created remote session before prompt is
 	// dispatched. A failure stops the invocation without sending the prompt.
 	SessionReady func(context.Context, string) error
@@ -89,8 +94,8 @@ func Run(ctx context.Context, cfg Config, workspace, remoteSessionID, prompt str
 		defer cancel()
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	cmd.Dir = workspace
-	cmd.Env = childEnvironment(cfg.Env)
+	cmd.Dir = processDirectory(workspace)
+	cmd.Env = agentEnvironment(cfg.Env, cfg.Network)
 	tree, err := sandbox.PrepareOwnedProcess(cmd)
 	if err != nil {
 		return Result{}, err
@@ -155,20 +160,20 @@ func Run(ctx context.Context, cfg Config, workspace, remoteSessionID, prompt str
 			if !active {
 				return nil, nil
 			}
-			var chunk struct {
-				SessionUpdate string `json:"sessionUpdate"`
-				Content       struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-					URI  string `json:"uri"`
-				} `json:"content"`
-			}
-			if err := json.Unmarshal(event.Update, &chunk); err != nil {
+			chunk, err := DecodeUpdate(event.Update)
+			if err != nil {
 				return nil, report(err)
 			}
 			if chunk.Content.Type == "resource_link" {
 				if err := safeResourceLink(workspace, chunk.Content.URI); err != nil {
 					return nil, report(err)
+				}
+			}
+			for _, item := range chunk.ToolContent {
+				if item.Content.Type == "resource_link" {
+					if err := safeResourceLink(workspace, item.Content.URI); err != nil {
+						return nil, report(err)
+					}
 				}
 			}
 			if chunk.SessionUpdate == "agent_message_chunk" && chunk.Content.Type == "text" {
@@ -245,18 +250,9 @@ func Run(ctx context.Context, cfg Config, workspace, remoteSessionID, prompt str
 	// setup deadline is deliberately not inherited by the multi-day prompt.
 	setupCtx, cancelSetup := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancelSetup()
-	initRequest := map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "deerflow-go", "version": "0.1.0-dev"}, "clientCapabilities": map[string]any{}}
-	var initialized struct {
-		ProtocolVersion   int `json:"protocolVersion"`
-		AgentCapabilities struct {
-			LoadSession bool `json:"loadSession"`
-		} `json:"agentCapabilities"`
-	}
-	if err := peer.Call(setupCtx, "initialize", initRequest, &initialized); err != nil {
+	initialized, err := initializeAgent(setupCtx, peer)
+	if err != nil {
 		return Result{}, fmt.Errorf("initialize external agent: %w", err)
-	}
-	if initialized.ProtocolVersion != 1 {
-		return Result{}, fmt.Errorf("external agent protocol version %d is unsupported", initialized.ProtocolVersion)
 	}
 	if remoteSessionID == "" {
 		var created struct {
@@ -278,7 +274,7 @@ func Run(ctx context.Context, cfg Config, workspace, remoteSessionID, prompt str
 			}
 		}
 	} else {
-		if !initialized.AgentCapabilities.LoadSession {
+		if !initialized.Capabilities.LoadSession {
 			return Result{}, errors.New("external agent does not support session/load")
 		}
 		if err := peer.Call(setupCtx, "session/load", map[string]any{"sessionId": sessionID, "cwd": workspace, "mcpServers": []any{}}, nil); err != nil {
@@ -335,6 +331,9 @@ func Run(ctx context.Context, cfg Config, workspace, remoteSessionID, prompt str
 }
 
 func validate(cfg Config, workspace, remoteSessionID, prompt string) error {
+	if err := network.Validate(cfg.Network); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(cfg.Command) || !filepath.IsAbs(workspace) || prompt == "" || len(prompt) > 128<<10 || cfg.Timeout < 0 || len(remoteSessionID) > 512 {
 		return errors.New("external ACP command and workspace must be absolute; prompt, session ID and timeout must be valid")
 	}
@@ -347,24 +346,6 @@ func validate(cfg Config, workspace, remoteSessionID, prompt string) error {
 		return errors.New("external ACP workspace is not a directory")
 	}
 	return nil
-}
-
-func childEnvironment(extra map[string]string) []string {
-	allowed := []string{"PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL"}
-	values := make(map[string]string, len(allowed)+len(extra))
-	for _, name := range allowed {
-		if value, ok := os.LookupEnv(name); ok {
-			values[name] = value
-		}
-	}
-	for name, value := range extra {
-		values[name] = value
-	}
-	result := make([]string, 0, len(values))
-	for name, value := range values {
-		result = append(result, name+"="+value)
-	}
-	return result
 }
 
 func safeResourceLink(workspace, raw string) error {

@@ -208,7 +208,7 @@ func (b *runBudget) reserve(input []*schema.Message, opts []model.Option) (*mode
 }
 
 func (b *runBudget) reserveContext(ctx context.Context, input []*schema.Message, opts []model.Option) (*modelReservation, []model.Option, error) {
-	encoded, imageTokens, err := budgetMessageEncoding(input)
+	encoded, mediaTokens, err := budgetMessageEncoding(input)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -219,7 +219,7 @@ func (b *runBudget) reserveContext(ctx context.Context, input []*schema.Message,
 	}
 	// A byte estimate, not model-specific tokenization. Provider usage replaces
 	// it at settlement; providers can exceed this estimate on the in-flight call.
-	estimate := estimatedTextTokens(encoded) + estimatedTextTokens(toolBytes) + int64(len(input))*8 + imageTokens
+	estimate := estimatedTextTokens(encoded) + estimatedTextTokens(toolBytes) + int64(len(input))*8 + mediaTokens
 	if b.ledger != nil {
 		return b.reserveDurable(ctx, estimate, encoded, toolBytes, common, opts)
 	}
@@ -263,7 +263,7 @@ const estimatedImageTokens int64 = 4096
 
 func budgetMessageEncoding(input []*schema.Message) ([]byte, int64, error) {
 	messages := make([]*schema.Message, len(input))
-	var imageTokens int64
+	var mediaTokens int64
 	for i, original := range input {
 		if original == nil {
 			continue
@@ -272,15 +272,32 @@ func budgetMessageEncoding(input []*schema.Message) ([]byte, int64, error) {
 		message.UserInputMultiContent = append([]schema.MessageInputPart(nil), original.UserInputMultiContent...)
 		for j, part := range message.UserInputMultiContent {
 			if part.Type == schema.ChatMessagePartTypeImageURL {
-				imageTokens += estimatedImageTokens
+				mediaTokens += estimatedImageTokens
 				part.Image, part.Extra = nil, nil
+				message.UserInputMultiContent[j] = part
+			}
+			if part.Type == schema.ChatMessagePartTypeAudioURL && part.Audio != nil {
+				// Approximate 10 tokens/s at 16 kHz mono PCM or 64 kbit/s MP3.
+				// Settle using provider usage. Base64 characters are not text tokens.
+				var size int64
+				if part.Audio.Base64Data != nil {
+					size = int64(len(*part.Audio.Base64Data)) * 3 / 4
+				} else if ref, err := assetFromPart(part.Extra); err == nil {
+					size = ref.Size
+				}
+				bytesPerToken := int64(3200)
+				if part.Audio.MIMEType != "audio/wav" {
+					bytesPerToken = 800
+				}
+				mediaTokens += max(1, (size+bytesPerToken-1)/bytesPerToken)
+				part.Audio, part.Extra = nil, nil
 				message.UserInputMultiContent[j] = part
 			}
 		}
 		message.MultiContent = append([]schema.ChatMessagePart(nil), original.MultiContent...)
 		for j, part := range message.MultiContent {
 			if part.Type == schema.ChatMessagePartTypeImageURL {
-				imageTokens += estimatedImageTokens
+				mediaTokens += estimatedImageTokens
 				part.ImageURL = nil
 				message.MultiContent[j] = part
 			}
@@ -288,7 +305,7 @@ func budgetMessageEncoding(input []*schema.Message) ([]byte, int64, error) {
 		message.AssistantGenMultiContent = append([]schema.MessageOutputPart(nil), original.AssistantGenMultiContent...)
 		for j, part := range message.AssistantGenMultiContent {
 			if part.Type == schema.ChatMessagePartTypeImageURL {
-				imageTokens += estimatedImageTokens
+				mediaTokens += estimatedImageTokens
 				part.Image, part.Extra = nil, nil
 				message.AssistantGenMultiContent[j] = part
 			}
@@ -296,7 +313,7 @@ func budgetMessageEncoding(input []*schema.Message) ([]byte, int64, error) {
 		messages[i] = &message
 	}
 	data, err := json.Marshal(messages)
-	return data, imageTokens, err
+	return data, mediaTokens, err
 }
 
 // withoutBudgetTermination removes only expected budget/cancellation leaves.

@@ -167,7 +167,7 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 			if m.From == "" {
 				m.From = m.UserID
 			}
-			msg := channelproto.Message{ID: m.key(), Conversation: m.From, Sender: m.From, Context: m.Context, Group: m.Group != ""}
+			msg := channelproto.Message{ID: m.key(), CreatedMS: m.CreatedMS, Conversation: m.From, Sender: m.From, Context: m.Context, Group: m.Group != ""}
 			var text strings.Builder
 			var quotes strings.Builder
 			for _, item := range m.Items {

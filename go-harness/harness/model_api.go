@@ -27,10 +27,8 @@ func ResolveModelAPI(provider string, configured ModelAPI) (ModelAPI, error) {
 		case ModelAPIResponses:
 			return ModelAPIResponses, nil
 		}
-	case "claude", "anthropic":
-		if configured == ModelAPIAuto {
-			return ModelAPIAuto, nil
-		}
+	default:
+		return "", fmt.Errorf("unsupported model provider %q", provider)
 	}
 	return "", fmt.Errorf("api must use auto, or chat_completions/responses for an OpenAI-compatible provider")
 }
@@ -42,6 +40,17 @@ func ValidateModelAPIOptions(provider string, configured ModelAPI, output Output
 	}
 	if api == ModelAPIResponses && output != "" && output != OutputTokensAuto {
 		return fmt.Errorf("Responses requires output_token_parameter auto; its output limit uses max_output_tokens")
+	}
+	return nil
+}
+
+func ValidateAudioInput(provider string, configured ModelAPI, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	api, err := ResolveModelAPI(provider, configured)
+	if err != nil || api != ModelAPIChatCompletions {
+		return fmt.Errorf("supports_audio requires an OpenAI-compatible Chat Completions endpoint")
 	}
 	return nil
 }

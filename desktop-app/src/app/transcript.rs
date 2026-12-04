@@ -377,7 +377,16 @@ impl Waku {
     }
 
     pub(super) fn remeasure_transcript_block(&self, block_index: usize) {
-        self.remeasure_transcript_row(TranscriptRowKind::TurnBlock(block_index));
+        self.sync_transcript_rows();
+        let kinds = self.transcript_row_kinds.borrow();
+        let belongs = |kind: &TranscriptRowKind| matches!(
+            *kind, TranscriptRowKind::TurnBlock(i) | TranscriptRowKind::ForegroundAcp(i)
+                if i == block_index
+        );
+        if let Some(first) = kinds.iter().position(belongs) {
+            let count = kinds[first..].iter().take_while(|kind| belongs(kind)).count();
+            self.remeasure_transcript_rows(first..first + count);
+        }
     }
 
     pub(super) fn remeasure_transcript_message(&self, message_index: usize) {
@@ -412,6 +421,8 @@ impl Waku {
 pub(super) enum TranscriptRowKind {
     Message(usize),
     TurnBlock(usize),
+    /// Foreground external agent calls stay in their response when its other work folds.
+    ForegroundAcp(usize),
     TurnFold(Uuid),
     /// Actions and completion time for one settled response. This is a turn
     /// row rather than part of an assistant message so tool activity that
@@ -630,6 +641,7 @@ pub(super) fn assistant_response_footer(
             .filter_map(|row| match *row {
                 TranscriptRowKind::Message(index) => session.messages.get(index),
                 TranscriptRowKind::TurnBlock(_)
+                | TranscriptRowKind::ForegroundAcp(_)
                 | TranscriptRowKind::TurnFold(_)
                 | TranscriptRowKind::ResponseFooter(_, _)
                 | TranscriptRowKind::ChangedFiles(_)
@@ -850,6 +862,9 @@ pub(super) fn transcript_rows_fingerprint(
         // be folded in rather than assumed fixed at insertion.
         hash = mix(hash, block.after_message as u64);
         hash = mix_turn_id(hash, block.turn_id);
+        // New activities can add or remove the need for a separate ACP row.
+        // A streamed update first identifying an existing call also invalidates the cache.
+        hash = mix(hash, block.activities.len() as u64);
     }
 
     hash = mix(hash, session.turns.len() as u64);
@@ -929,7 +944,8 @@ pub(super) fn folded_transcript_row_kinds(
             response_footers.insert(turn.id, message_index);
         }
         let hidden = &turn_rows[..turn_answer_start(session, &turn_rows)];
-        let Some(anchor) = hidden.first().copied() else {
+        let Some(anchor) = hidden.iter().copied().find(|row| has_foldable_work(session, *row))
+        else {
             continue;
         };
         fold_anchors.insert(anchor, turn.id);
@@ -943,8 +959,16 @@ pub(super) fn folded_transcript_row_kinds(
         }
         let expanded =
             row_turn_id(session, row).is_some_and(|turn_id| expanded_turns.contains(&turn_id));
-        if expanded || !hidden_rows.contains(&row) {
+        if (expanded || !hidden_rows.contains(&row)) && has_foldable_work(session, row) {
             rows.push(row);
+        }
+        if let TranscriptRowKind::TurnBlock(index) = row
+            && session.transcript_blocks[index]
+                .activities
+                .iter()
+                .any(|item| item.external_acp.is_some())
+        {
+            rows.push(TranscriptRowKind::ForegroundAcp(index));
         }
     }
     // A busy session with a live turn closes with the working indicator. The
@@ -1029,6 +1053,16 @@ pub(super) fn folded_transcript_row_kinds(
     with_footers
 }
 
+fn has_foldable_work(session: &AgentSession, row: TranscriptRowKind) -> bool {
+    match row {
+        TranscriptRowKind::TurnBlock(index) => {
+            let activities = &session.transcript_blocks[index].activities;
+            activities.is_empty() || activities.iter().any(|item| item.external_acp.is_none())
+        }
+        _ => true,
+    }
+}
+
 /// The rows the turn *produced*, in transcript order: its assistant text parts
 /// merged with its blocks at their anchors, exactly the turn's subsequence of
 /// [`transcript_row_kinds`]. The user's prompt opens a turn and carries its id,
@@ -1072,6 +1106,7 @@ fn response_footer_message_index_from_rows(
     let message_index = turn_rows.iter().rev().find_map(|row| match *row {
         TranscriptRowKind::Message(message_index) => Some(message_index),
         TranscriptRowKind::TurnBlock(_)
+        | TranscriptRowKind::ForegroundAcp(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
         | TranscriptRowKind::ChangedFiles(_)
@@ -1086,6 +1121,7 @@ fn response_footer_message_index_from_rows(
         .filter_map(|row| match *row {
             TranscriptRowKind::Message(message_index) => session.messages.get(message_index),
             TranscriptRowKind::TurnBlock(_)
+            | TranscriptRowKind::ForegroundAcp(_)
             | TranscriptRowKind::TurnFold(_)
             | TranscriptRowKind::ResponseFooter(_, _)
             | TranscriptRowKind::ChangedFiles(_)
@@ -1109,6 +1145,7 @@ fn turn_answer_start(session: &AgentSession, turn_rows: &[TranscriptRowKind]) ->
             .get(message_index)
             .is_some_and(|message| !message.content.trim().is_empty()),
         TranscriptRowKind::TurnBlock(_)
+        | TranscriptRowKind::ForegroundAcp(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
         | TranscriptRowKind::ChangedFiles(_)
@@ -1126,7 +1163,9 @@ fn turn_answer_start(session: &AgentSession, turn_rows: &[TranscriptRowKind]) ->
 fn row_turn_id(session: &AgentSession, row: TranscriptRowKind) -> Option<Uuid> {
     match row {
         TranscriptRowKind::Message(index) => session.messages.get(index)?.turn_id,
-        TranscriptRowKind::TurnBlock(index) => session.transcript_blocks.get(index)?.turn_id,
+        TranscriptRowKind::TurnBlock(index) | TranscriptRowKind::ForegroundAcp(index) => {
+            session.transcript_blocks.get(index)?.turn_id
+        }
         TranscriptRowKind::TurnFold(turn_id) => Some(turn_id),
         TranscriptRowKind::ResponseFooter(turn_id, _) => Some(turn_id),
         TranscriptRowKind::ChangedFiles(turn_id) => Some(turn_id),
@@ -1148,6 +1187,7 @@ pub(super) fn response_row_turn_id(session: &AgentSession, row: TranscriptRowKin
         }
         TranscriptRowKind::WorkingIndicator => None,
         TranscriptRowKind::TurnBlock(_)
+        | TranscriptRowKind::ForegroundAcp(_)
         | TranscriptRowKind::TurnFold(_)
         | TranscriptRowKind::ResponseFooter(_, _)
         | TranscriptRowKind::ChangedFiles(_) => row_turn_id(session, row),

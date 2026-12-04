@@ -27,14 +27,19 @@ import (
 )
 
 // A real stdio plugin records only this test's synthetic messages. It makes the
-// model-to-channel-to-plugin boundary observable without a live WeChat account.
-type nativeFeedbackFixture struct{ dir string }
+// model-to-channel-to-plugin boundary observable without a live account.
+type nativeFeedbackFixture struct{ dir, plugin string }
 
 func (p nativeFeedbackFixture) Handle(_ context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
 	case "initialize":
+		if p.plugin == "feishu" {
+			return channelproto.FeishuDescriptor(), nil
+		}
 		d := wechat.Descriptor()
-		d.ID, d.Name, d.IndependentPoll = "fixture", "Fixture", false
+		if p.plugin == "fixture" {
+			d.ID, d.Name, d.IndependentPoll = "fixture", "Fixture", false
+		}
 		return d, nil
 	case "login.start":
 		return channelproto.Login{State: "confirmed", Auth: &channelproto.Auth{Account: "bot", Owner: "alice", Secret: json.RawMessage(`{"token":"fixture"}`)}}, nil
@@ -63,6 +68,9 @@ func (p nativeFeedbackFixture) Handle(_ context.Context, method string, raw json
 				return nil, err
 			}
 			name = "reply-" + in.Message.ID + ".json"
+			if strings.HasPrefix(in.Key, "df-receipt-") {
+				name = "receipt-" + in.Message.ID + ".json"
+			}
 			if strings.HasSuffix(in.Key, "-image-notice") {
 				name = "image-notice-" + in.Message.ID + ".json"
 			}
@@ -92,16 +100,22 @@ func (p nativeFeedbackFixture) Handle(_ context.Context, method string, raw json
 }
 
 func TestNativeFeedbackFixtureChild(t *testing.T) {
-	if len(os.Args) < 3 || os.Args[len(os.Args)-2] != "native-feedback-fixture" {
+	if len(os.Args) < 4 || os.Args[len(os.Args)-3] != "native-feedback-fixture" {
 		return
 	}
-	if err := channelproto.Serve(context.Background(), os.Stdin, os.Stdout, nativeFeedbackFixture{os.Args[len(os.Args)-1]}); err != nil {
+	plugin := nativeFeedbackFixture{dir: os.Args[len(os.Args)-1], plugin: os.Args[len(os.Args)-2]}
+	if err := channelproto.Serve(context.Background(), os.Stdin, os.Stdout, plugin); err != nil {
 		os.Exit(1)
 	}
 	os.Exit(0)
 }
 
 func setupNativeFeedbackFixture(t *testing.T, c *Client, workspace, dir, mode string) {
+	t.Helper()
+	setupFeedbackPlugin(t, c, workspace, dir, mode, "fixture")
+}
+
+func setupFeedbackPlugin(t *testing.T, c *Client, workspace, dir, mode, plugin string) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -112,22 +126,28 @@ func setupNativeFeedbackFixture(t *testing.T, c *Client, workspace, dir, mode st
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(body)
-	manifest := channels.Manifest{ID: "fixture", Command: exe, Args: []string{"-test.run=^TestNativeFeedbackFixtureChild$", "native-feedback-fixture", dir}, SHA256: hex.EncodeToString(sum[:])}
+	manifest := channels.Manifest{ID: plugin, Command: exe, Args: []string{"-test.run=^TestNativeFeedbackFixtureChild$", "native-feedback-fixture", plugin, dir}, SHA256: hex.EncodeToString(sum[:])}
 	ctx := context.Background()
 	if _, err = c.channels.Install(ctx, "native-test", manifest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.channels.Configure(ctx, "native-test", 1, workspace, map[string]string{"progress_mode": mode}, true); err != nil {
+	options := map[string]string{"progress_mode": mode}
+	var fields map[string]string
+	if plugin == "feishu" {
+		options = nil
+		fields = map[string]string{"app_id": "cli_fixture", "app_secret": "fixture"}
+	}
+	if _, err = c.channels.Configure(ctx, "native-test", 1, workspace, options, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.channels.Login(ctx, "native-test", "login.start", "", ""); err != nil {
+	if _, err = c.channels.LoginWithFields(ctx, "native-test", "login.start", "", "", fields); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func putFeedbackMessage(t *testing.T, dir string, n int, text string) {
 	t.Helper()
-	msg := channelproto.Message{ID: strconv.Itoa(n), Sender: "alice", Conversation: "alice", Context: "fixture-context", Text: text}
+	msg := channelproto.Message{ID: strconv.Itoa(n), Sender: "alice", Conversation: "alice", Context: "fixture-context", Text: text, CreatedMS: time.Now().UnixMilli()}
 	body, _ := json.Marshal(msg)
 	target := filepath.Join(dir, fmt.Sprintf("in-%d.json", n))
 	if err := os.WriteFile(target+".tmp", body, 0600); err != nil {
@@ -289,6 +309,15 @@ func TestChannelNativeFeedbackAndTextFallbackThroughPlugin(t *testing.T) {
 }
 
 func TestChannelNativeFeedbackOnPermissionWaitAndResume(t *testing.T) {
+	for _, plugin := range []string{"wechat", "feishu"} {
+		for _, command := range []string{"/approve", "/deny"} {
+			t.Run(plugin+command, func(t *testing.T) { testChannelPermissionReply(t, plugin, command) })
+		}
+	}
+}
+
+func testChannelPermissionReply(t *testing.T, plugin, command string) {
+	t.Helper()
 	dir := t.TempDir()
 	workspace, cfg := skillFixture(t)
 	cfg.PermissionMode = harness.PermissionModeAll
@@ -303,8 +332,11 @@ func TestChannelNativeFeedbackOnPermissionWaitAndResume(t *testing.T) {
 		// instant fixture must not finish (or reach the permission wait) before
 		// that process is up, or native progress correctly degrades to the
 		// text summary and the native assertions below race process startup.
-		if err := awaitTypingStarts(r.Context(), dir, int(modelCalls.Add(1))); err != nil {
-			t.Error(err)
+		call := modelCalls.Add(1)
+		if plugin == "wechat" {
+			if err := awaitTypingStarts(r.Context(), dir, int(call)); err != nil {
+				t.Error(err)
+			}
 		}
 		var req struct {
 			Stream   bool
@@ -330,18 +362,46 @@ func TestChannelNativeFeedbackOnPermissionWaitAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	setupNativeFeedbackFixture(t, c, workspace, dir, "native")
+	setupFeedbackPlugin(t, c, workspace, dir, "native", plugin)
 	putFeedbackMessage(t, dir, 1, "fetch")
 	first := feedbackReply(t, dir, 1)
 	code := regexp.MustCompile(`/approve ([A-Z2-7]{12})`).FindStringSubmatch(first.Text)
-	if len(code) != 2 || toolCalls.Load() != 0 {
+	if len(code) != 2 || !strings.Contains(first.Text, "直接发送 /approve") || toolCalls.Load() != 0 {
 		t.Fatal("permission notice or execution boundary lost", first.Text)
 	}
-	waitFeedbackFile(t, dir, "progress-*.json", func(body []byte) bool { return strings.Contains(string(body), `"status":"blocked"`) })
-	putFeedbackMessage(t, dir, 2, "/approve "+code[1])
+	if plugin == "wechat" {
+		waitFeedbackFile(t, dir, "progress-*.json", func(body []byte) bool { return strings.Contains(string(body), `"status":"blocked"`) })
+	}
+	// The fixture writes the reply just before acknowledging send. Wait for
+	// the host's durable delivery receipt before simulating the human response.
+	ctx, cancel := context.WithTimeout(t.Context(), feedbackWaitTimeout)
+	defer cancel()
+	for {
+		var sent bool
+		if err := c.store.DB().QueryRowContext(ctx, `SELECT status='sent' FROM harness_channel_messages WHERE instance='native-test' AND id='1'`).Scan(&sent); err != nil {
+			t.Fatal(err)
+		}
+		if sent {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	putFeedbackMessage(t, dir, 2, command)
 	final := feedbackReply(t, dir, 2)
-	if !strings.Contains(final.Text, "resumed answer") || strings.Contains(final.Text, "工具调用摘要") || toolCalls.Load() != 1 || modelCalls.Load() != 2 {
+	if command == "/deny" {
+		if !strings.Contains(final.Text, "已拒绝本次工具调用") || !strings.Contains(final.Text, "resumed answer") || toolCalls.Load() != 0 || modelCalls.Load() != 2 {
+			t.Fatal("rejected call ran or lost its reply", final.Text, toolCalls.Load(), modelCalls.Load())
+		}
+		return
+	}
+	if !strings.Contains(final.Text, "已批准本次工具调用") || !strings.Contains(final.Text, "resumed answer") || toolCalls.Load() != 1 || modelCalls.Load() != 2 {
 		t.Fatal("resume lost progress, answer or replay protection", final.Text, toolCalls.Load(), modelCalls.Load())
+	}
+	if plugin == "feishu" {
+		return
+	}
+	if strings.Contains(final.Text, "工具调用摘要") {
+		t.Fatal("native progress lost", final.Text)
 	}
 	waitFeedbackFile(t, dir, "progress-*.json", func(body []byte) bool { return strings.Contains(string(body), `"status":"completed"`) })
 	paths, _ := filepath.Glob(filepath.Join(dir, "progress-*.json"))

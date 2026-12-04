@@ -20,6 +20,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
 type migratedPath struct {
@@ -79,11 +80,7 @@ type migratedMove struct {
 
 // Mutations share a process-wide lock. All operations use the pinned os.Root,
 // including recursive deletion; no absolute path is passed to a shell.
-func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *os.Root, standard []tool.BaseTool, configs []harness.BuiltinToolConfig) ([]tool.BaseTool, error) {
-	path := func(value string) (string, error) {
-		p, err := migratedLocalPath(req.Session.CWD, value)
-		return p, harness.MarkToolNotExecuted(err)
-	}
+func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths, standard []tool.BaseTool, configs []harness.BuiltinToolConfig) ([]tool.BaseTool, error) {
 	add := func(t tool.BaseTool, err error) error {
 		if err != nil {
 			return err
@@ -110,10 +107,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 		switch c.Name {
 		case "ls":
 			err = add(inferTool("ls", "List workspace entries up to two levels deep, with bounded pages and a version-checked cursor.", func(ctx context.Context, in migratedLS) (string, error) {
-				p, err := path(in.Path)
+				root, p, additional, done, err := paths.openWithOrigin(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				limit := in.MaxEntries
 				if limit == 0 {
 					limit = 200
@@ -135,7 +133,7 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 						}
 						return nil
 					}
-					entry := name
+					entry := formatResultPath(root, additional, name)
 					if d.IsDir() {
 						entry += "/"
 					}
@@ -168,10 +166,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 			}))
 		case "read_file":
 			err = add(inferTool("read_file", "Read a UTF-8 workspace file with line ranges or version-checked byte continuation. Returns content, version and next_offset. At most 1 MiB per page; files up to 16 MiB.", func(ctx context.Context, in migratedRead) (string, error) {
-				p, err := path(in.Path)
+				root, p, done, err := paths.open(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				return migratedReadFile(ctx, root, p, in)
 			}))
 		case "write_file":
@@ -179,10 +178,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 				continue
 			}
 			err = add(inferTool("write_file", "Atomically write or append UTF-8 text, at most 512 KiB total. Existing files require expected_version from read_file; absent or omitted means create-only. Re-read on conflict.", func(ctx context.Context, in migratedWrite) (string, error) {
-				p, err := path(in.Path)
+				root, p, done, err := paths.open(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				return mutateVersionedFile(ctx, root, p, in.ExpectedVersion, func(old string, _ bool) (string, error) {
 					content, err := restoreSecretMarkersInFile(ctx, in.Content, old)
 					if err != nil {
@@ -199,10 +199,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 				continue
 			}
 			err = add(inferTool("str_replace", "Replace old_str with new_str in a workspace text file. Requires expected_version from read_file. Without replace_all, old_str must appear exactly once.", func(ctx context.Context, in migratedReplace) (string, error) {
-				p, err := path(in.Path)
+				root, p, done, err := paths.open(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				if in.OldStr == "" {
 					return "", harness.MarkToolNotExecuted(errors.New("old_str must not be empty"))
 				}
@@ -228,10 +229,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 			}))
 		case "glob":
 			err = add(inferTool("glob", "Find workspace paths by glob, including **. Bounded traversal; returns matches and truncation/coverage flags.", func(ctx context.Context, in migratedGlob) (string, error) {
-				p, err := path(in.Path)
+				root, p, additional, done, err := paths.openWithOrigin(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				if !doublestar.ValidatePattern(in.Pattern) || in.Pattern == "" {
 					return "", errors.New("invalid glob pattern")
 				}
@@ -255,7 +257,7 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 							truncated = true
 							return fs.SkipAll
 						}
-						matches = append(matches, name)
+						matches = append(matches, formatResultPath(root, additional, name))
 					}
 					return nil
 				}, &truncated)
@@ -266,10 +268,11 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 			}))
 		case "grep":
 			err = add(inferTool("grep", "Search text with RE2 regex or literal matching; optional glob filter and case sensitivity. Skips symlinks, binary files and files over 512 KiB; bounded traversal.", func(ctx context.Context, in migratedGrep) (string, error) {
-				p, err := path(in.Path)
+				root, p, additional, done, err := paths.openWithOrigin(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				if in.Pattern == "" || len(in.Pattern) > 4096 {
 					return "", errors.New("pattern must contain 1..4096 bytes")
 				}
@@ -342,7 +345,7 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 								truncated = true
 								return fs.SkipAll
 							}
-							matches = append(matches, map[string]any{"path": name, "line_number": n + 1, "line": truncateRunes(line, 400)})
+							matches = append(matches, map[string]any{"path": formatResultPath(root, additional, name), "line_number": n + 1, "line": truncateRunes(line, 400)})
 						}
 					}
 					return nil
@@ -359,11 +362,15 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 			err = add(inferTool("delete_path", "Delete a workspace file/symlink or empty directory. recursive explicitly allows a directory tree. Workspace root cannot be deleted.", func(ctx context.Context, in migratedDelete) (string, error) {
 				workspaceMutationMu.Lock()
 				defer workspaceMutationMu.Unlock()
-				p, err := path(in.Path)
+				root, p, done, err := paths.open(in.Path, true)
 				if err != nil {
 					return "", err
 				}
+				defer done()
 				if p == "." {
+					return "", harness.MarkToolNotExecuted(errors.New("cannot delete workspace root"))
+				}
+				if _, inside := session.RelativeInside(filepath.Join(root.Name(), p), req.Session.CWD); inside {
 					return "", harness.MarkToolNotExecuted(errors.New("cannot delete workspace root"))
 				}
 				if err := ctx.Err(); err != nil {
@@ -386,13 +393,18 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, root *o
 			err = add(inferTool("move_path", "Move/rename within the workspace. Creates destination parents. Existing file/symlink requires overwrite=true; existing directories cannot be overwritten.", func(ctx context.Context, in migratedMove) (string, error) {
 				workspaceMutationMu.Lock()
 				defer workspaceMutationMu.Unlock()
-				src, err := path(in.Source)
+				root, src, done, err := paths.open(in.Source, true)
 				if err != nil {
 					return "", err
 				}
-				dst, err := path(in.Destination)
+				defer done()
+				dstRoot, dst, releaseDst, err := paths.open(in.Destination, true)
 				if err != nil {
 					return "", err
+				}
+				defer releaseDst()
+				if !session.SameWorkspace(root.Name(), dstRoot.Name()) {
+					return "", harness.MarkToolNotExecuted(errors.New("move_path requires source and destination in the same workspace root"))
 				}
 				if src == "." || dst == "." || src == dst {
 					return "", harness.MarkToolNotExecuted(errors.New("cannot move workspace root or move path onto itself"))
@@ -432,11 +444,11 @@ func migratedLocalPath(workspace, value string) (string, error) {
 		value = strings.TrimPrefix(value, virtual+"/")
 	}
 	if filepath.IsAbs(value) {
-		var err error
-		value, err = filepath.Rel(workspace, value)
-		if err != nil {
+		rel, ok := session.RelativeInside(workspace, value)
+		if !ok {
 			return "", errors.New("path must stay inside the workspace")
 		}
+		value = rel
 	}
 	return localPath(value)
 }

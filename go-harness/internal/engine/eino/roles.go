@@ -358,7 +358,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	child, err := deep.New(ctx, &deep.Config{
 		Name: name, Description: spec.Description, Instruction: e.config.Instruction + "\n\n" + spec.Instruction + extensions.InstructionAppend + toolFailureInstruction + stoppedToolInstruction(ctx) + media.imageGenerationInstruction(),
 		ChatModel: chat, MaxIteration: nativeMaxIterations(spec.MaxTurns),
-		ModelRetryConfig: outputContinuationPolicy(compaction),
+		ModelRetryConfig: withToolArgumentRecovery(outputContinuationPolicy(compaction)),
 		ToolsConfig:      adk.ToolsConfig{ToolsNodeConfig: node},
 		Handlers:         handlers, SubAgents: children, WithoutGeneralSubAgent: true, WithoutWriteTodos: !spec.Tools.Allows("write_todos"),
 	})
@@ -393,6 +393,7 @@ func (e *Engine) roleModel(ctx context.Context, reference, parentReference strin
 	}
 	selected := e.config
 	if route, ok := e.config.ModelRoutes[reference]; ok {
+		selected.ProviderOwnsKey = route.ProviderOwnsKey
 		selected.Provider, selected.BaseURL, selected.APIKey = route.Provider, route.BaseURL, route.APIKey
 		selected.OutputTokenParameter = route.OutputTokenParameter
 		selected.API = route.API

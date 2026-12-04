@@ -72,6 +72,11 @@ impl Capabilities {
                     .iter()
                     .all(|key| self.allowed.contains(&format!("/tools/*/{key}")));
         }
+        if path == "/model_providers" || path.starts_with("/model_providers/") {
+            return self.allowed.contains("/model_providers")
+                && PROVIDER_FIELDS.iter().all(|field| self.allowed.contains(&format!("/model_providers/*/{field}")))
+                && self.allowed.contains(&schema_path(path));
+        }
         if matches!(path, "/subagents/agents" | "/subagents/custom_agents") {
             return self.allowed.contains(path)
                 && ROLE_FIELDS
@@ -136,6 +141,9 @@ impl Capabilities {
             && (document.get("config_migration_ack").is_none()
                 || self.allowed.contains("/config_migration_ack"))
             && self.allowed.contains("/models")
+            && document.get("model_providers").is_none_or(|items| {
+                items.as_array().is_some_and(|providers| providers.is_empty() || self.allows("/model_providers"))
+            })
             && self.allows("/tools")
             && document["tools"].as_array().is_some_and(|tools| {
                 tools.iter().all(|tool| {
@@ -224,6 +232,8 @@ fn scoped(path: &str) -> bool {
         || path.starts_with("/runtime/")
         || path.starts_with("/memory/")
         || path == "/models"
+        || path == "/model_providers"
+        || path.starts_with("/model_providers/")
         || path == "/default_model"
         || path == "/subagents"
         || path.starts_with("/models/")
@@ -256,8 +266,8 @@ fn schema_path(path: &str) -> String {
             }
         );
     }
-    if parts.len() == 4 && parts[1] == "models" && parts[2].parse::<usize>().is_ok() {
-        return format!("/models/*/{}", parts[3]);
+    if parts.len() == 4 && matches!(parts[1], "models" | "model_providers") && parts[2].parse::<usize>().is_ok() {
+        return format!("/{}/*/{}", parts[1], parts[3]);
     }
     if parts.len() == 4 && parts[1] == "tools" && parts[2].parse::<usize>().is_ok() {
         return format!("/tools/*/{}", parts[3]);
@@ -288,12 +298,10 @@ const ROLE_FIELDS: &[&str] = &[
     "/delegate_to",
     "/timeout_seconds",
     "/max_turns",
-    "/thinking_enabled",
     "/reasoning_effort",
     "/model_settings",
     "/model_settings/temperature",
     "/model_settings/max_tokens",
-    "/model_settings/thinking_budget_tokens",
 ];
 
 const SOURCE_SETTINGS: &[&str] = &["import_path", "export_root", "include_global", "managed"];
@@ -309,6 +317,7 @@ const TOOL_FIELDS: &[&str] = &[
     "executable",
     "allowed_sites",
 ];
+const PROVIDER_FIELDS: &[&str] = &["id", "name", "base_url", "api_key", "clear_api_key", "provider", "api", "catalog"];
 
 fn expected_type(path: &str) -> Option<&'static str> {
     match path {
@@ -328,10 +337,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
                 "/tools" | "/disallowed_tools" => Some("tool_names"),
                 "/skills" | "/delegate_to" => Some("role_names"),
                 "/timeout_seconds" | "/model_settings/temperature" => Some("number"),
-                "/max_turns"
-                | "/model_settings/max_tokens"
-                | "/model_settings/thinking_budget_tokens" => Some("integer"),
-                "/thinking_enabled" => Some("boolean"),
+                "/max_turns" | "/model_settings/max_tokens" => Some("integer"),
                 _ => None,
             };
         }
@@ -372,9 +378,15 @@ fn expected_type(path: &str) -> Option<&'static str> {
         | "/models/*/thinking_parameter"
         | "/models/*/base_url" => Some("string"),
         "/models" => Some("model_catalog"),
+        "/model_providers" => Some("provider_catalog"),
+        "/model_providers/*/clear_api_key" => Some("boolean"),
+        "/model_providers/*/id" | "/model_providers/*/name" | "/model_providers/*/base_url"
+        | "/model_providers/*/api_key" | "/model_providers/*/provider" | "/model_providers/*/api"
+        | "/model_providers/*/catalog" | "/models/*/provider_id" | "/models/*/catalog_model"
+        | "/models/*/catalog_provider" => Some("string"),
+        "/models/*/metadata_sources" => Some("string_map"),
         "/models/*/reasoning_efforts" => Some("reasoning_efforts"),
         "/models/*/context_window"
-        | "/models/*/thinking_budget_tokens"
         | "/models/*/max_output_tokens"
         | "/models/*/max_supported_output_tokens"
         | "/subagents/max_turns"
@@ -384,6 +396,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
         | "/subagents/max_tasks_per_root"
         | "/subagents/max_auto_continuations" => Some("integer"),
         "/models/*/supports_vision"
+        | "/models/*/supports_audio"
         | "/models/*/supports_image_generation"
         | "/models/*/clear_api_key"
         | "/subagents/enabled"
@@ -464,7 +477,6 @@ mod tests {
             ("/models/*/output_token_parameter", "string"),
             ("/models/*/api", "string"),
             ("/models/*/thinking_parameter", "string"),
-            ("/models/*/thinking_budget_tokens", "integer"),
             ("/models/*/max_output_tokens", "integer"),
             ("/models/*/max_supported_output_tokens", "integer"),
         ] {
@@ -697,7 +709,7 @@ mod tests {
     fn deerflow_nested_roles_intersect_each_field_and_guard_collection_edits() {
         let mut doc = document();
         doc["subagents"]["agents"] = json!({});
-        doc["subagents"]["custom_agents"] = json!({"reviewer":{"model_settings":{"temperature":0},"thinking_enabled":null,"tools":[]}});
+        doc["subagents"]["custom_agents"] = json!({"reviewer":{"model_settings":{"temperature":0},"reasoning_effort":"high","tools":[]}});
         let fields = doc["config_schema"]["fields"].as_array_mut().unwrap();
         for collection in ["agents", "custom_agents"] {
             let root = format!("/subagents/{collection}");
@@ -725,7 +737,7 @@ mod tests {
         assert!(!partial.can_save(&doc));
         assert!(!partial.allows("/subagents/custom_agents"));
         assert!(!partial.allows("/subagents/custom_agents/reviewer/model_settings/temperature"));
-        assert!(partial.allows("/subagents/custom_agents/reviewer/thinking_enabled"));
+        assert!(partial.allows("/subagents/custom_agents/reviewer/reasoning_effort"));
         assert_eq!(doc, original);
         doc["subagents"]["custom_agents"]["reviewer"]["model_settings"]["unknown"] = json!(1);
         assert!(!Capabilities::read(&doc, &Value::Null).can_save(&doc));

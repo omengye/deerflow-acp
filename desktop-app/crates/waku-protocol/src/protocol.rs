@@ -284,6 +284,8 @@ pub enum Command {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireDriverStartOptions {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<PathBuf>,
     pub provider: String,
     pub binary: PathBuf,
     pub cwd: PathBuf,
@@ -302,6 +304,8 @@ pub struct WireDriverStartOptions {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireSessionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_directories: Option<Vec<PathBuf>>,
     pub mode: String,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -325,6 +329,18 @@ pub struct WireDriverEvent {
     pub kind: String,
     #[serde(default)]
     pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_message: Option<WireMessagePatch>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireMessagePatch {
+    pub message_id: String,
+    pub replace: bool,
+    /// Content of an in-place edit that an append-only older client cannot apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl WireDriverEvent {
@@ -332,6 +348,7 @@ impl WireDriverEvent {
         Self {
             kind: kind.into(),
             payload,
+            acp_message: None,
         }
     }
 }

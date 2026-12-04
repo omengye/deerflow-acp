@@ -2,6 +2,7 @@ package eino
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,7 @@ import (
 )
 
 const maxOutputContinuations = 4
+const maxToolArgumentRetries = 2
 const outputContinuationKey = "deerflow_output_continuation"
 const outputConsolidatedKey = "deerflow_output_consolidated"
 
@@ -99,6 +101,82 @@ func outputExhausted(msg *schema.Message) bool {
 
 func isOutputContinuation(msg *schema.Message) bool {
 	return msg != nil && msg.Role == schema.User && msg.Extra[outputContinuationKey] == true
+}
+
+// Inspect the assembled response before the tools node can start any member of a
+// parallel group. Only retry a completed model response; provider and settlement
+// errors, and explicit output limits, retain their existing handling.
+func withToolArgumentRecovery(base *adk.ModelRetryConfig) *adk.ModelRetryConfig {
+	policy := *base
+	policy.ShouldRetry = func(ctx context.Context, attempt *adk.RetryContext) *adk.RetryDecision {
+		msg := attempt.OutputMessage
+		if attempt.Err == nil && msg != nil && !outputExhausted(msg) && hasInvalidToolArguments(msg) {
+			return retryToolArguments(ctx, attempt, policy.MaxRetries)
+		}
+		return base.ShouldRetry(ctx, attempt)
+	}
+	return &policy
+}
+
+func hasInvalidToolArguments(msg *schema.Message) bool {
+	for _, call := range msg.ToolCalls {
+		if !json.Valid([]byte(call.Function.Arguments)) {
+			return true
+		}
+	}
+	return false
+}
+
+type argumentRetryOptions struct {
+	count          int
+	imageCompleted bool
+}
+
+func argumentRetryInput(input []*schema.Message, opts []model.Option) []*schema.Message {
+	retry := model.GetImplSpecificOptions(&argumentRetryOptions{}, opts...)
+	if retry.count == 0 {
+		return input
+	}
+	correction := "A tool call in your last response had invalid JSON arguments. None of the local calls in that group were dispatched. Reissue only the still-needed calls with complete JSON arguments. Use smaller operations where possible. Keep earlier completed tool results and do not repeat those operations."
+	if retry.imageCompleted {
+		correction += " The generated image is already saved and included in the context. Continue using it without generating it again."
+	}
+	return append(input[:len(input):len(input)], schema.UserMessage(correction))
+}
+
+func retryToolArguments(ctx context.Context, attempt *adk.RetryContext, sharedLimit int) *adk.RetryDecision {
+	if err := ctx.Err(); err != nil {
+		return &adk.RetryDecision{RewriteError: err}
+	}
+	// The provider may already have generated an image before returning the
+	// local tool group. Preserve just the imported asset references in history.
+	images := responsesAssistantImages(attempt.OutputMessage)
+	input := attempt.InputMessages
+	if len(images) > 0 {
+		completed := &schema.Message{Role: schema.Assistant, AssistantGenMultiContent: images}
+		if err := validateModelOutput(completed, ""); err != nil {
+			return &adk.RetryDecision{RewriteError: err}
+		}
+		event := &adk.SessionEvent[*schema.Message]{Kind: adk.SessionEventMessage, Message: completed}
+		if err := adk.SendEvent(ctx, &adk.AgentEvent{SessionEventVariant: &adk.SessionEventVariant[*schema.Message]{Event: event}}); err != nil {
+			return &adk.RetryDecision{RewriteError: err}
+		}
+		input = append(input[:len(input):len(input)], completed)
+	}
+	// ADK carries these options only across attempts of this model step, even
+	// if an intervening output-limit or goal retry rewrites its input messages.
+	retries := model.GetImplSpecificOptions(&argumentRetryOptions{}, attempt.Options...)
+	if retries.count >= maxToolArgumentRetries || attempt.RetryAttempt > sharedLimit {
+		return &adk.RetryDecision{RewriteError: fmt.Errorf("%w: tool arguments are not valid JSON after bounded retries; the tool group was withheld", harness.ErrModelResponseInvalid)}
+	}
+	return &adk.RetryDecision{
+		Retry: true, ModifiedInputMessages: input, PersistModifiedInputMessages: len(images) > 0,
+		AdditionalOptions: []model.Option{model.WrapImplSpecificOptFn(func(o *argumentRetryOptions) {
+			o.count++
+			o.imageCompleted = o.imageCompleted || len(images) > 0
+		})},
+		RejectReason: "Invalid tool arguments; requesting a corrected tool-call group before dispatch.",
+	}
 }
 
 // Use the native model retry boundary, not a new agent run: completed tools are

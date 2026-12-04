@@ -23,7 +23,7 @@ type outputTokenModel struct {
 }
 
 func (m *outputTokenModel) options(opts []model.Option) []model.Option {
-	if m.responses || m.provider == "claude" || m.provider == "anthropic" || m.provider == "injected" {
+	if m.responses || m.provider == "injected" {
 		return opts
 	}
 	common := model.GetCommonOptions(nil, opts...)

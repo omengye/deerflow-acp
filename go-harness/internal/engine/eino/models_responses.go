@@ -35,9 +35,10 @@ type responsesModel struct {
 }
 
 type responsesTuning struct {
-	effort          string
-	extraFields     map[string]any
-	imageGeneration bool
+	effort             string
+	extraFields        map[string]any
+	imageGeneration    bool
+	validateAtDispatch bool
 }
 
 func withResponsesImageGeneration(enabled bool) model.Option {
@@ -56,6 +57,12 @@ func newResponsesModel(_ context.Context, cfg Config, name string, client *http.
 		baseURL = "https://api.openai.com/v1"
 	}
 	opts := []option.RequestOption{option.WithAPIKey(cfg.APIKey), option.WithMaxRetries(0), option.WithBaseURL(strings.TrimRight(baseURL, "/") + "/")}
+	if cfg.ProviderOwnsKey {
+		opts = append(opts, option.WithHeaderDel("OpenAI-Organization"), option.WithHeaderDel("OpenAI-Project"))
+		if cfg.APIKey == "" {
+			opts = append(opts, option.WithHeaderDel("Authorization"))
+		}
+	}
 	if client != nil {
 		opts = append(opts, option.WithHTTPClient(client))
 	}
@@ -211,6 +218,7 @@ func (m *responsesModel) Generate(ctx context.Context, input []*schema.Message, 
 }
 
 func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	validateAtDispatch := model.GetImplSpecificOptions(&responsesTuning{}, opts...).validateAtDispatch
 	request, err := m.request(input, opts...)
 	if err != nil {
 		return nil, err
@@ -310,6 +318,11 @@ func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, op
 				message, err := responsesOutput(event.Response, event.Type == "response.incomplete")
 				if err != nil {
 					fail(err)
+					return
+				}
+				// Standalone probes and maintenance models have no ADK retry policy.
+				if !validateAtDispatch && event.Type == "response.completed" && hasInvalidToolArguments(message) {
+					fail(fmt.Errorf("%w: invalid Responses function call", harness.ErrModelResponseInvalid))
 					return
 				}
 				if !strings.HasPrefix(message.Content, text.String()) {

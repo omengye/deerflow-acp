@@ -283,15 +283,23 @@ func discardFailedSourcesTx(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// Called inside the session purge transaction after budget deletion eligibility
-// checks have excluded active/unknown calls. Keep dispositions after run removal.
+// UnknownUsageErrorsSQL lists extractor outcomes recorded after model I/O
+// has ended without trustworthy final usage.
+const UnknownUsageErrorsSQL = "('model_request_failed','model_stream_failed','stream_incomplete','usage_missing','invalid_usage')"
+
+// Keep the disposition after purge, including unknown usage for a finished
+// extraction whose failed response didn't report final usage.
 func DiscardSessionJobsTx(ctx context.Context, tx *sql.Tx, session string) error {
 	var exists bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='memory_job_dispositions')").Scan(&exists); err != nil || !exists {
 		return err
 	}
 	ids := `SELECT j.id FROM memory_jobs j LEFT JOIN harness_runs r ON r.id=j.run_id LEFT JOIN memory_inputs i ON i.job_id=j.id WHERE (r.session_id=? OR i.session_id=?) AND j.status IN ('queued','running','blocked')`
-	if _, err := tx.ExecContext(ctx, `INSERT INTO memory_job_dispositions(job_id,reason,usage_state) SELECT id,'session_deleted','no_active_call' FROM memory_jobs WHERE id IN (`+ids+`) ON CONFLICT(job_id) DO NOTHING`, session, session); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO memory_job_dispositions(job_id,reason,usage_state)
+SELECT id,'session_deleted',CASE WHEN status='blocked' AND error_code='budget_unknown' AND EXISTS(
+ SELECT 1 FROM memory_job_leases l WHERE l.job_id=memory_jobs.id AND l.response_saved=1 AND l.error_code IN `+UnknownUsageErrorsSQL+`
+) THEN 'unknown' ELSE 'no_active_call' END
+FROM memory_jobs WHERE id IN (`+ids+`) ON CONFLICT(job_id) DO NOTHING`, session, session); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE memory_job_leases SET lease_id='',lease_ns=0 WHERE job_id IN (`+ids+`)`, session, session); err != nil {

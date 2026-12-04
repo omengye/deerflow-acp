@@ -1,7 +1,6 @@
 package configschema
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -15,16 +14,16 @@ func modelAgentFields() []Field {
 		{Path: "/models/*/name", Type: "string", Default: "", MaxLength: 256},
 		{Path: "/models/*/display_name", Type: "string", Default: "", MaxLength: 4096},
 		{Path: "/models/*/description", Type: "string", Default: "", MaxLength: 4096},
-		{Path: "/models/*/provider", Type: "string", Default: "openai", Enum: []string{"openai", "claude"}},
+		{Path: "/models/*/provider", Type: "string", Default: "openai", Enum: []string{"openai"}},
 		{Path: "/models/*/api", Type: "string", Default: "auto", Enum: []string{"auto", "chat_completions", "responses"}},
 		{Path: "/models/*/model", Type: "string", Default: "", MaxLength: 256},
 		{Path: "/models/*/api_key", Type: "string", Default: ""},
 		{Path: "/models/*/base_url", Type: "string", Default: ""},
 		{Path: "/models/*/output_token_parameter", Type: "string", Default: "auto", Enum: []string{"auto", "max_tokens", "max_completion_tokens"}},
+		{Path: "/models/*/supports_audio", Type: "boolean", Default: false},
 		{Path: "/models/*/supports_vision", Type: "boolean", Default: false},
 		{Path: "/models/*/supports_image_generation", Type: "boolean", Default: false},
-		{Path: "/models/*/thinking_parameter", Type: "string", Default: "", Enum: []string{"", "unsupported", "enable_thinking", "thinking_type", "reasoning_effort", "claude"}},
-		numeric("models/*", "thinking_budget_tokens", "integer", 0, 0, (1<<30)-1),
+		{Path: "/models/*/thinking_parameter", Type: "string", Default: "", Enum: []string{"", "unsupported", "enable_thinking", "thinking_type", "reasoning_effort"}},
 		{Path: "/models/*/reasoning_efforts", Type: "reasoning_efforts", Nullable: true, Default: nil},
 		numeric("models/*", "context_window", "integer", 0, 0, 1<<30),
 		numeric("models/*", "max_output_tokens", "integer", 0, 0, 1<<30),
@@ -53,7 +52,32 @@ func modelAgentFields() []Field {
 		fields = append(fields, field)
 	}
 	fields = append(fields, roleFields()...)
+	fields = append(fields, modelCatalogFields()...)
 	return fields
+}
+
+func modelCatalogFields() []Field {
+	return []Field{
+		{Path: "/models/*/provider_id", Type: "string", Default: "", MaxLength: 256},
+		{Path: "/models/*/catalog_model", Type: "string", Default: "", MaxLength: 256},
+		{Path: "/models/*/catalog_provider", Type: "string", Default: "", MaxLength: 256},
+		{Path: "/models/*/metadata_sources", Type: "string_map", Default: map[string]any{}},
+	}
+}
+
+// ProjectModelCatalogMetadata limits the settings document to the public
+// catalog match and per-field source strings, including for hand-edited YAML.
+func ProjectModelCatalogMetadata(raw, doc map[string]any) error {
+	for _, field := range modelCatalogFields() {
+		key := strings.TrimPrefix(field.Path, "/models/*/")
+		if v, present := raw[key]; present {
+			if err := validate(field, v); err != nil {
+				return err
+			}
+			doc[key] = v
+		}
+	}
+	return nil
 }
 
 func roleFields() []Field {
@@ -66,7 +90,6 @@ func roleFields() []Field {
 			Field{Path: root + "/description", Type: "string", Nullable: true, Default: nil, MaxBytes: 4096},
 			Field{Path: root + "/system_prompt", Type: "string", Nullable: true, Default: nil, MaxBytes: 65536},
 			Field{Path: root + "/model", Type: "string", Nullable: true, Default: nil, MaxBytes: 256},
-			Field{Path: root + "/thinking_enabled", Type: "boolean", Nullable: true, Default: nil},
 			Field{Path: root + "/reasoning_effort", Type: "string", Nullable: true, Default: nil, Enum: []string{"", "low", "medium", "high", "xhigh", "max"}},
 		)
 		for _, key := range []string{"tools", "disallowed_tools", "skills", "delegate_to"} {
@@ -84,7 +107,6 @@ func roleFields() []Field {
 			{"max_turns", "integer", 0, 10000},
 			{"model_settings/temperature", "number", 0, 2},
 			{"model_settings/max_tokens", "integer", 1, 1 << 30},
-			{"model_settings/thinking_budget_tokens", "integer", 1024, (1 << 30) - 1},
 		} {
 			field := numeric(strings.TrimPrefix(root, "/"), spec.key, spec.kind, nil, spec.min, spec.max)
 			field.ZeroIsDefault = spec.key == "timeout_seconds"
@@ -139,6 +161,12 @@ func validateRoleMaps(document map[string]any) error {
 // exposed through an unrestricted draft object.
 func ValidateModelDraft(model map[string]any) error {
 	metadata := map[string]string{"original_name": "string", "api_key_configured": "boolean", "api_key_literal": "boolean"}
+	definitions := make(map[string]Field)
+	for _, field := range modelAgentFields() {
+		if key, ok := strings.CutPrefix(field.Path, "/models/*/"); ok {
+			definitions[key] = field
+		}
+	}
 	for key, value := range model {
 		if kind, ok := metadata[key]; ok {
 			if err := validate(Field{Path: "/models/*/" + key, Type: kind}, value); err != nil {
@@ -146,18 +174,19 @@ func ValidateModelDraft(model map[string]any) error {
 			}
 			continue
 		}
-		if err := ValidateValue("/models/*/"+key, value); err != nil {
+		field, supported := definitions[key]
+		if !supported {
+			return fmt.Errorf("/models/*/%s: unsupported setting", key)
+		}
+		if err := validate(field, value); err != nil {
 			return err
 		}
 	}
-	for _, field := range Describe().Fields {
-		if key, ok := strings.CutPrefix(field.Path, "/models/*/"); ok {
-			if key == "api" || key == "supports_image_generation" || key == "reasoning_efforts" || key == "output_token_parameter" || key == "thinking_parameter" || key == "thinking_budget_tokens" || key == "max_output_tokens" || key == "max_supported_output_tokens" {
-				continue // Older desktop drafts preserve these optional settings.
-			}
-			if _, exists := model[key]; !exists {
-				return fmt.Errorf("%s: missing setting", field.Path)
-			}
+	// Newer options may be omitted by older clients. Preserve the original
+	// required fields and use stored settings for optional fields on save.
+	for _, key := range []string{"name", "display_name", "description", "provider", "model", "api_key", "base_url", "supports_vision", "context_window", "clear_api_key"} {
+		if _, exists := model[key]; !exists {
+			return fmt.Errorf("/models/*/%s: missing setting", key)
 		}
 	}
 	for _, key := range []string{"name", "model"} {
@@ -179,12 +208,22 @@ func validateModelReasoning(model map[string]any) error {
 	provider, _ := model["provider"].(string)
 	if provider == "" {
 		legacy, _ := model["use"].(string)
-		provider, _ = harness.NativeModelProvider(legacy)
+		if legacy != "" {
+			var err error
+			provider, err = harness.NativeModelProvider(legacy)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	parameter, _ := model["output_token_parameter"].(string)
 	api, _ := model["api"].(string)
 	if err := harness.ValidateModelAPIOptions(provider, harness.ModelAPI(api), harness.OutputTokenParameter(parameter)); err != nil {
 		return fmt.Errorf("/models/*/api: %w", err)
+	}
+	audio, _ := model["supports_audio"].(bool)
+	if err := harness.ValidateAudioInput(provider, harness.ModelAPI(api), audio); err != nil {
+		return fmt.Errorf("/models/*/supports_audio: %w", err)
 	}
 	imageGeneration, _ := model["supports_image_generation"].(bool)
 	if err := harness.ValidateImageGeneration(provider, harness.ModelAPI(api), imageGeneration); err != nil {
@@ -207,25 +246,5 @@ func validateModelReasoning(model map[string]any) error {
 		return err
 	}
 	thinkingParameter, _ := model["thinking_parameter"].(string)
-	budget := 0
-	if value := model["thinking_budget_tokens"]; value != nil {
-		switch value := value.(type) {
-		case int:
-			budget = value
-		case int64:
-			budget = int(value)
-		case uint64:
-			budget = int(value)
-		case float64:
-			budget = int(value)
-		case json.Number:
-			number, err := value.Int64()
-			if err != nil {
-				return fmt.Errorf("thinking_budget_tokens: %w", err)
-			}
-			budget = int(number)
-		}
-	}
-	// The configuration loader validates against the actual host output limit.
-	return (harness.ThinkingConfig{Parameter: thinkingParameter, BudgetTokens: budget}).Validate(provider, efforts, output.Effective(1<<30))
+	return (harness.ThinkingConfig{Parameter: thinkingParameter}).Validate(provider, efforts)
 }

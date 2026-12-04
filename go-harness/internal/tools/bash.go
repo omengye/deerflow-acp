@@ -28,7 +28,7 @@ type bashSecretInput struct {
 
 func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (tool.InvokableTool, error) {
 	o := applyCommandOptions(options)
-	desc := "Run a foreground shell command in the workspace using the configured " + string(provider) + " provider. On Windows powershell, use PowerShell syntax. Requires host shell opt-in and session permission. Returns bounded stdout/stderr and exit code; background jobs are not supported."
+	desc := "Run a foreground shell command in the workspace using the configured " + string(provider) + " provider. Put the shell text in command. Optionally supply a short description and a timeout in seconds. On Windows powershell, use PowerShell syntax. Requires host shell opt-in and session permission. Returns bounded stdout/stderr and exit code; background jobs are not supported."
 	if backend == nil {
 		return nil, errors.New("command backend is required")
 	}

@@ -66,6 +66,8 @@ type BackgroundTask struct {
 	UpdatedAt          time.Time              `json:"updatedAt"`
 	Interaction        *BackgroundInteraction `json:"interaction,omitempty"`
 	Resources          *BackgroundResources   `json:"resources,omitempty"`
+	External           *ExternalDelivery      `json:"external,omitempty"`
+	ExternalPending    *ExternalPromptState   `json:"externalPending,omitempty"`
 }
 
 // BackgroundInteraction exposes descriptive permission intents. Native

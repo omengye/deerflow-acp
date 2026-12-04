@@ -5,7 +5,7 @@ pub(super) fn fields() -> Vec<Field> {
         Field::new(
             "/network/proxy/enabled",
             "启用统一代理",
-            "用于模型请求、网页搜索和网页抓取；关闭后恢复原有连接配置",
+            "用于模型请求、models.dev 目录下载、网页搜索和网页抓取。",
             Kind::Bool,
         ),
         Field::new(
@@ -78,7 +78,7 @@ impl Waku {
             });
         let mut group = df_group(theme).child(df_label(
             "网络代理",
-            "统一设置模型、网页搜索和网页抓取的网络连接；工具中单独设置的代理优先。",
+            "模型请求、models.dev 目录下载、网页搜索和网页抓取共用此代理。工具中单独设置的代理优先。",
             theme,
         ));
         for field in &state.fields {

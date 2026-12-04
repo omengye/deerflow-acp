@@ -59,8 +59,20 @@ func (s *Service) recoverIdleExecutionTx(ctx context.Context, tx *sql.Tx, sessio
 		}
 		err = s.Store.BudgetLedger.EndAttemptTx(ctx, tx, recovery.Scope, budget.OutcomeInterrupted)
 	}
-	if err != nil || s.Memory == nil {
+	if err != nil {
 		return err
+	}
+	var hasAgentAttempts bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_agent_attempts')`).Scan(&hasAgentAttempts); err != nil {
+		return err
+	}
+	if hasAgentAttempts {
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_agent_attempts SET state='interrupted' WHERE state='active' AND invocation_id IN (SELECT id FROM harness_agent_invocations WHERE root_id=?)`, recovery.Scope.RootBudgetID); err != nil {
+			return err
+		}
+	}
+	if s.Memory == nil {
+		return nil
 	}
 	if _, err = s.Memory.SettleStagingTx(ctx, tx, runID, recovery.Scope.AttemptID, false); err != nil {
 		return err

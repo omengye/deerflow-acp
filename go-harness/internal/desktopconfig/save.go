@@ -37,6 +37,10 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 		return nil, err
 	}
 	defer lock.Unlock()
+	agentConfig, err := s.prepareAgentSave(document)
+	if err != nil {
+		return nil, err
+	}
 	data, configRevision, err := readYAMLWithRevision(s.config)
 	if err != nil {
 		return nil, err
@@ -59,7 +63,15 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	if !validateOnly && controls.Legacy && document["config_migration_ack"] != configRevision {
 		return nil, errors.New("旧子代理配置需显式迁移：先查看转换结果及 CLI 优先级变化并确认迁移，再保存；原文件尚未修改")
 	}
-	models, names, err := validatedModels(list(document, "models"), list(data, "models"))
+	providerRows, modelProviders, err := mergedModelProviders(document, data)
+	if err != nil {
+		return nil, err
+	}
+	oldProviders, err := configschema.IndexModelProviders(data["model_providers"])
+	if err != nil {
+		return nil, err
+	}
+	models, names, err := validatedModels(list(document, "models"), list(data, "models"), modelProviders, oldProviders)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +124,10 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	}
 	providers := make(map[string]string, len(models))
 	for _, item := range models {
-		model := item.(map[string]any)
+		model, err := modelProviders.Effective(item.(map[string]any))
+		if err != nil {
+			return nil, err
+		}
 		providers[str(model, "name", "")] = str(model, "provider", "")
 	}
 	subagents, err := validatedSubagents(subagentsDoc, names, providers)
@@ -127,6 +142,11 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	candidate := cloneMap(data)
 	candidate["config_version"] = configschema.NativeConfigVersion
 	candidate["models"] = models
+	if len(providerRows) > 0 {
+		candidate["model_providers"] = providerRows
+	} else {
+		delete(candidate, "model_providers")
+	}
 	candidate["default_model"] = defaultModel
 	candidate["memory"] = memory
 	candidate["sandbox"] = sandbox
@@ -205,6 +225,11 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	if err := writeYAMLAtomic(s.config, candidate); err != nil {
 		return nil, fmt.Errorf("保存主配置失败: %w", err)
 	}
+	if agentConfig != nil {
+		if err := writeAtomic(s.agentFile(), agentConfig); err != nil {
+			return nil, s.rollback(paths, backup, fmt.Errorf("保存外部 ACP 配置失败: %w", err))
+		}
+	}
 	result, err := s.snapshot()
 	if err != nil {
 		return nil, err
@@ -213,7 +238,7 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	return result, nil
 }
 
-func validatedModels(incoming, existing []any) ([]any, map[string]bool, error) {
+func validatedModels(incoming, existing []any, providers, oldProviders configschema.ModelProviders) ([]any, map[string]bool, error) {
 	previous := make(map[string]map[string]any)
 	for _, item := range existing {
 		if model, ok := item.(map[string]any); ok {
@@ -227,6 +252,20 @@ func validatedModels(incoming, existing []any) ([]any, map[string]bool, error) {
 		model, ok := item.(map[string]any)
 		if !ok {
 			return nil, nil, errors.New("模型条目结构无效")
+		}
+		original := str(model, "original_name", "")
+		old := previous[original]
+		if _, specified := model["provider_id"]; !specified && str(old, "provider_id", "") != "" {
+			return nil, nil, errors.New("供应商关联信息缺失，请重新加载模型设置")
+		}
+		linked := str(model, "provider_id", "") != ""
+		model, err := providers.Effective(model)
+		if err != nil {
+			return nil, nil, err
+		}
+		if linked {
+			model["api_key"] = ""
+			model["clear_api_key"] = false
 		}
 		if err := configschema.ValidateModelDraft(model); err != nil {
 			return nil, nil, err
@@ -244,17 +283,19 @@ func validatedModels(incoming, existing []any) ([]any, map[string]bool, error) {
 		if providerErr != nil {
 			return nil, nil, fmt.Errorf("模型 %s 的提供商不受 Go ACP 支持", name)
 		}
-		original := str(model, "original_name", "")
 		if original != "" {
 			if usedOriginal[original] {
 				return nil, nil, errors.New("两个模型不能引用同一原始模型")
 			}
 			usedOriginal[original] = true
 		}
-		old := previous[original]
+		oldBackend, err := oldProviders.Effective(old)
+		if err != nil {
+			return nil, nil, err
+		}
 		baseURL := strings.TrimSpace(str(model, "base_url", ""))
 		// A redacted credential is reusable only for the same named provider and endpoint.
-		sameBackend := old != nil && nativeProvider(old) == provider && str(old, "base_url", "") == baseURL
+		sameBackend := old != nil && str(old, "provider_id", "") == str(model, "provider_id", "") && nativeProvider(oldBackend) == provider && str(oldBackend, "base_url", "") == baseURL
 		raw := map[string]any{}
 		if sameBackend {
 			// Preserve migration data only on its original backend. An endpoint
@@ -270,7 +311,7 @@ func validatedModels(incoming, existing []any) ([]any, map[string]bool, error) {
 		if parameter, present := model["output_token_parameter"]; present {
 			raw["output_token_parameter"] = parameter
 		}
-		for _, key := range []string{"api", "supports_image_generation", "thinking_parameter", "thinking_budget_tokens", "max_output_tokens", "max_supported_output_tokens"} {
+		for _, key := range []string{"api", "supports_audio", "supports_image_generation", "thinking_parameter", "max_output_tokens", "max_supported_output_tokens"} {
 			if value, present := model[key]; present {
 				raw[key] = value
 			}
@@ -308,8 +349,25 @@ func validatedModels(incoming, existing []any) ([]any, map[string]bool, error) {
 		if err := harness.ValidateModelAPIOptions(provider, harness.ModelAPI(str(raw, "api", "auto")), harness.OutputTokenParameter(str(raw, "output_token_parameter", "auto"))); err != nil {
 			return nil, nil, fmt.Errorf("模型 %s: %w", name, err)
 		}
+		if err := harness.ValidateAudioInput(provider, harness.ModelAPI(str(raw, "api", "auto")), boolValue(raw, "supports_audio", false)); err != nil {
+			return nil, nil, fmt.Errorf("模型 %s: %w", name, err)
+		}
 		if err := harness.ValidateImageGeneration(provider, harness.ModelAPI(str(raw, "api", "auto")), boolValue(raw, "supports_image_generation", false)); err != nil {
 			return nil, nil, fmt.Errorf("模型 %s: %w", name, err)
+		}
+		for _, key := range []string{"provider_id", "catalog_model", "catalog_provider", "metadata_sources"} {
+			if value, present := model[key]; present {
+				if value == "" {
+					delete(raw, key)
+				} else {
+					raw[key] = value
+				}
+			}
+		}
+		if linked {
+			for _, key := range []string{"provider", "api", "base_url", "api_key"} {
+				delete(raw, key)
+			}
 		}
 		output = append(output, raw)
 		names[name] = true
@@ -383,7 +441,7 @@ func validatedSubagents(document map[string]any, models map[string]bool, provide
 	if err != nil {
 		return nil, err
 	}
-	if err := config.ValidateModelOptions(providers, harness.DefaultBudgetLimits().MaxOutputTokens); err != nil {
+	if err := config.ValidateModelOptions(providers); err != nil {
 		return nil, err
 	}
 	return cloneMap(document), nil
@@ -404,7 +462,7 @@ func (s service) backup(paths configPaths) (string, error) {
 	if err := os.MkdirAll(backup, 0700); err != nil {
 		return "", err
 	}
-	for _, path := range []string{s.config, paths.extensions} {
+	for _, path := range []string{s.config, paths.extensions, s.agentFile()} {
 		body, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue

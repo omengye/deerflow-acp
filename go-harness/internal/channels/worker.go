@@ -58,6 +58,7 @@ func (m *Manager) joinActive(i *instance) {
 func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Auth, cfg Config, msg channelproto.Message, session string) error {
 	command := strings.TrimSpace(msg.Text)
 	reply := ""
+	var confirmationCode string
 	var dropped int64
 	i.mu.Lock()
 	if i.auth.Account != auth.Account || i.auth.Owner != auth.Owner || i.cfg.Workspace != cfg.Workspace {
@@ -93,7 +94,7 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	}
 	switch {
 	case command == "/help":
-		reply = "/new 新会话\n/status 当前权限和任务状态\n/permission full|global|read_only 切换权限\n/resume 恢复待确认任务\n/approve 确认码 或 /deny 确认码\n/stop 停止当前微信任务\nFull Access 不绕过本机工具限制。"
+		reply = "/new 新会话\n/status 查看任务和待审批调用\n/permission full|global|read_only 切换权限\n/resume 恢复待确认任务\n/approve 批准或 /deny 拒绝聊天中提示的单项调用\n多项待审批时，发送 /approve 确认码 或 /deny 确认码\n/stop 停止当前任务\nFull Access 不绕过本机工具限制。"
 	case command == "/permission":
 		reply = "当前权限：" + approvalLabel(policy) + "。使用 /permission full、/permission global 或 /permission read_only。"
 	case strings.HasPrefix(command, "/permission "):
@@ -103,7 +104,7 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 		}
 		if active != nil {
 			reply = "任务正在运行，先发送 /stop 并等待结束，再修改权限。"
-		} else if err := m.setPermissionsLocked(ctx, i, mode, false, "wechat", msg.ID); err != nil {
+		} else if err := m.setPermissionsLocked(ctx, i, mode, false, i.id, msg.ID); err != nil {
 			var public *UserError
 			if errors.As(err, &public) {
 				reply = public.Message
@@ -116,7 +117,7 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 			return nil
 		}
 	case active != nil && active.matches(auth, cfg, msg) && (active.waitSession == "" || active.waitSession == session) && command == "/stop":
-		if i.manifest.ID == "wechat" && active.messageID != "" {
+		if i.manifest.supportsTaskMessages() && active.messageID != "" {
 			// A stop can land while the worker is only inspecting dependencies.
 			// Fence the idle wait as well as cancelling any in-flight attempt.
 			_, err := m.db.ExecContext(ctx, `UPDATE harness_channel_runs SET stop_requested=1,next_check_ms=0 WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, active.messageID)
@@ -140,6 +141,7 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	if reply == "" {
 		out, err := m.run(ctx, session, cfg.Workspace, command, policy, func(string) error { return nil })
 		reply = out.Text
+		confirmationCode = out.ConfirmationCode
 		if out.Attention != "" {
 			reply = attentionReply(out.Attention, reply)
 		}
@@ -152,6 +154,6 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, err := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status='ready',reply=?,session_id=? WHERE instance=? AND account=? AND id=? AND status='running'`, boundedText(reply), session, i.id, auth.Account, msg.ID)
+	_, err := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status='ready',reply=?,session_id=?,offered_confirmation=? WHERE instance=? AND account=? AND id=? AND status='running'`, boundedText(reply), session, confirmationCode, i.id, auth.Account, msg.ID)
 	return err
 }

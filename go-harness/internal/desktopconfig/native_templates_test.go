@@ -193,8 +193,13 @@ func TestDesktopTemplatesMatchAndContainNoPersonalSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	models := list(raw, "models")
-	if len(models) != 1 || models[0].(map[string]any)["api_key"] != "${OPENAI_API_KEY:-not-configured}" {
-		t.Fatal("desktop template must contain only a placeholder model credential")
+	if len(models) != 2 || raw["default_model"] != "openai" || models[1].(map[string]any)["supports_audio"] != true {
+		t.Fatal("expected the default OpenAI model and an optional audio model")
+	}
+	for _, model := range models {
+		if model.(map[string]any)["api_key"] != "${OPENAI_API_KEY:-not-configured}" {
+			t.Fatal("desktop template must contain only placeholder credentials")
+		}
 	}
 	for _, item := range list(raw, "tools") {
 		tool := item.(map[string]any)

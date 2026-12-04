@@ -34,21 +34,25 @@ const backgroundMixedVersion = "deerflow-mixed-v5"
 // It is process-owned; no foreground tool/provider closure is registered with
 // the native task manager. Public assembly enables it only with the full broker.
 type backgroundHost struct {
-	store             *sqlite.Store
-	runtime           *hr.Service
-	engine            *einoengine.Engine
-	assets            *assets.Store
-	mcp               *mcp.Manager
-	specs             *hr.BackgroundExecutionStore
-	interactions      *hr.BackgroundInteractionStore
-	ledger            *background.LedgerAdapter
-	service           *background.Service
-	policy            string
-	legacyPolicy      string
-	roleV2Policy      string
-	resourceMu        sync.Mutex
-	resourceAdmission sync.RWMutex
-	resourceAttempts  map[string]*backgroundResourceAttempt
+	dataDir             string
+	externalAgents      map[string]harness.ACPAgentConfig
+	allowExternal       bool
+	externalPermissions externalPermissionQueue
+	store               *sqlite.Store
+	runtime             *hr.Service
+	engine              *einoengine.Engine
+	assets              *assets.Store
+	mcp                 *mcp.Manager
+	specs               *hr.BackgroundExecutionStore
+	interactions        *hr.BackgroundInteractionStore
+	ledger              *background.LedgerAdapter
+	service             *background.Service
+	policy              string
+	legacyPolicy        string
+	roleV2Policy        string
+	resourceMu          sync.Mutex
+	resourceAdmission   sync.RWMutex
+	resourceAttempts    map[string]*backgroundResourceAttempt
 }
 
 type backgroundSpecKey struct{}
@@ -97,8 +101,11 @@ func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, run
 	if store == nil || runtime == nil || engine == nil || ledger == nil {
 		return nil, harness.ErrBackgroundUnavailable
 	}
-	h := &backgroundHost{store: store, runtime: runtime, engine: engine, assets: assets, mcp: manager}
+	h := &backgroundHost{dataDir: cfg.DataDir, store: store, runtime: runtime, engine: engine, assets: assets, mcp: manager}
+	h.externalPermissions.changed = store.Status.ExternalChanged
 	var err error
+	h.externalAgents = cfg.ACPAgents
+	h.allowExternal = cfg.ToolPolicy.Allows("invoke_acp_agent")
 	if h.policy, err = backgroundHostPolicyVersion(cfg, 3); err != nil {
 		return nil, err
 	}
@@ -362,6 +369,9 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(budget.WithScope(ctx, background.BudgetScope(scope)))
+	if spec.External != nil {
+		ctx = h.externalTaskContext(ctx, scope, spec)
+	}
 	broker, err := h.interactions.OpenAttempt(ctx, scope, h.checkAttemptTx)
 	if err != nil {
 		cancel()

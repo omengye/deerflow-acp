@@ -1047,7 +1047,9 @@ pub(super) fn fenced_code(content: &str) -> Option<String> {
 
 pub(super) fn activity_summary(activities: &[ActivityItem]) -> String {
     let mut counts: Vec<(crate::model::ActivityKind, usize)> = Vec::new();
-    for activity in activities {
+    let mut running = false;
+    for activity in activities.iter().filter(|item| item.external_acp.is_none()) {
+        running |= !activity.complete;
         if let Some(entry) = counts.iter_mut().find(|(kind, _)| *kind == activity.kind) {
             entry.1 += 1;
         } else {
@@ -1065,7 +1067,6 @@ pub(super) fn activity_summary(activities: &[ActivityItem]) -> String {
             )
         })
         .collect::<Vec<_>>();
-    let running = activities.iter().any(|activity| !activity.complete);
     if running {
         tr!("activity.running", activities = parts.join(" · "))
     } else {
@@ -1087,7 +1088,9 @@ pub(super) fn activity_header_title(
     live_group: bool,
     live_reasoning_id: Option<Uuid>,
 ) -> String {
-    if live_group && let Some(activity) = activities.last() {
+    if live_group
+        && let Some(activity) = activities.iter().rfind(|item| item.external_acp.is_none())
+    {
         return activity.reasoning.as_ref().map_or_else(
             || activity_display_title(activity),
             |reasoning| reasoning_activity_title(reasoning, live_reasoning_id == Some(activity.id)),

@@ -19,7 +19,7 @@ import (
 )
 
 func TestModelConstructorsAndToolBindingAlwaysUseStreaming(t *testing.T) {
-	for _, provider := range []string{"", "openai", "openai-compatible", "claude", "anthropic"} {
+	for _, provider := range []string{"", "openai", "openai-compatible"} {
 		t.Run(provider, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
@@ -31,29 +31,22 @@ func TestModelConstructorsAndToolBindingAlwaysUseStreaming(t *testing.T) {
 				if len(body["tools"].([]any)) != 1 {
 					t.Error("tool binding was lost")
 				}
-				if provider == "claude" || provider == "anthropic" {
-					w.Header().Set("Content-Type", "text/event-stream")
-					fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"fixture\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-				} else {
-					_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`)
-				}
+				_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`)
 			}))
 			defer server.Close()
-			for _, maintenance := range []bool{false, true} {
-				chat, err := newModelWithRetryPolicy(context.Background(), Config{Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL}, "fixture", maintenance)
-				if err != nil {
-					t.Fatal(err)
-				}
-				chat, err = chat.WithTools([]*schema.ToolInfo{{Name: "noop", Desc: "Do nothing"}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				answer, err := chat.Generate(context.Background(), []*schema.Message{schema.UserMessage("Reply OK")}, model.WithMaxTokens(384))
-				if err != nil || answer.Content != "OK" || answer.ResponseMeta.Usage.TotalTokens != 11 {
-					t.Fatalf("answer=%+v err=%v", answer, err)
-				}
+			chat, err := newModel(context.Background(), Config{Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL}, "fixture")
+			if err != nil {
+				t.Fatal(err)
 			}
-			if calls.Load() != 2 {
+			chat, err = chat.WithTools([]*schema.ToolInfo{{Name: "noop", Desc: "Do nothing"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer, err := chat.Generate(context.Background(), []*schema.Message{schema.UserMessage("Reply OK")}, model.WithMaxTokens(384))
+			if err != nil || answer.Content != "OK" || answer.ResponseMeta.Usage.TotalTokens != 11 {
+				t.Fatalf("answer=%+v err=%v", answer, err)
+			}
+			if calls.Load() != 1 {
 				t.Fatalf("unexpected retry or duplicate request: %d", calls.Load())
 			}
 		})
@@ -61,12 +54,27 @@ func TestModelConstructorsAndToolBindingAlwaysUseStreaming(t *testing.T) {
 }
 
 func TestModelConnectivityProbeUsesStreaming(t *testing.T) {
-	server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, _ *http.Request) {
+	const modelID = "claude-via-gateway"
+	var calls atomic.Int32
+	server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body struct{ Model string }
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != modelID {
+			t.Error("model ID did not reach its OpenAI-compatible route")
+		}
 		_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`)
 	}))
 	defer server.Close()
-	if err := ProbeModel(context.Background(), "openai", "fixture", server.URL, "fixture"); err != nil {
+	if err := ProbeModel(t.Context(), "openai", modelID, server.URL+"/v1", "fixture"); err != nil {
 		t.Fatal(err)
+	}
+	for _, provider := range []string{"claude", "anthropic", "langchain_anthropic:ChatAnthropic"} {
+		if err := ProbeModel(t.Context(), provider, modelID, server.URL+"/v1", "fixture"); err == nil {
+			t.Fatalf("accepted removed provider %q", provider)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("unexpected model requests: %d", calls.Load())
 	}
 }
 

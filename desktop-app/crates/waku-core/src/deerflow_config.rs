@@ -565,9 +565,17 @@ impl Paths {
         ]
     }
 
-    fn go_mcp_arguments(&self) -> Result<Vec<String>> {
+    fn host_agent_arguments(&self) -> Result<Vec<String>> {
         let policy = self.config_command("bridge-policy", &Value::Null)?;
-        mcp_bridge_arguments(&policy)
+        let mut args = mcp_bridge_arguments(&policy)?;
+        if let Some(file) = policy["acp_agents_config"].as_str() {
+            let expected = self.user_data.join("config/acp-agents.json");
+            if Path::new(file) != expected || !expected.is_file() {
+                bail!("外部 ACP 配置文件与当前桌面配置目录不匹配");
+            }
+            args.extend(["--acp-agents-config".to_owned(), file.to_owned()]);
+        }
+        Ok(args)
     }
 
     fn config_snapshot(&self) -> Result<Value> {
@@ -662,7 +670,19 @@ impl Paths {
             .arg(&self.resources)
             .arg(operation)
             .envs(self.environment());
-        decode_envelope(&run(command, Some(input), Duration::from_secs(100))?)
+        // A 20 MiB catalog encoded as base64 fits in 28 MiB, below the
+        // daemon's 48 MiB frame limit. Other commands retain their usual cap.
+        let stdout_limit = if operation == "download-models-dev" {
+            28 << 20
+        } else {
+            MAX_OUTPUT
+        };
+        decode_envelope(&run(
+            command,
+            Some(input),
+            Duration::from_secs(100),
+            stdout_limit,
+        )?)
     }
 
     fn bridge_command(&self, mode: &str, input: Option<&Value>) -> Result<String> {
@@ -671,7 +691,7 @@ impl Paths {
         }
         let mcp_arguments = if mode == "--start-daemon" {
             self.verify_running_data_directory(false)?;
-            self.go_mcp_arguments()?
+            self.host_agent_arguments()?
         } else {
             Vec::new()
         };
@@ -685,7 +705,7 @@ impl Paths {
             .arg("--runtime-dir")
             .arg(&self.runtime)
             .envs(self.environment());
-        let output = run(command, input, bridge_command_timeout(mode))?;
+        let output = run(command, input, bridge_command_timeout(mode), MAX_OUTPUT)?;
         if mode == "--start-daemon" {
             self.verify_running_data_directory(true)?;
         }
@@ -771,7 +791,7 @@ pub fn launch_arguments() -> Result<Vec<String>> {
         paths.config.to_string_lossy().into_owned(),
     ];
     arguments.extend(paths.backend_arguments());
-    arguments.extend(paths.go_mcp_arguments()?);
+    arguments.extend(paths.host_agent_arguments()?);
     arguments.extend([
         "--runtime-dir".into(),
         paths.runtime.to_string_lossy().into_owned(),
@@ -824,8 +844,14 @@ impl DeerFlowService {
         let paths = Paths::discover()?;
         if !matches!(
             operation,
-            "check-readiness" | "search-status" | "search-select" | "search-configure"
-        ) || operation.starts_with("search-") && !paths.config.is_file()
+            "check-readiness"
+                | "list-provider-models"
+                | "download-models-dev"
+                | "search-status"
+                | "search-select"
+                | "search-configure"
+        ) || (operation.starts_with("search-") || operation == "download-models-dev")
+            && !paths.config.is_file()
         {
             paths.bootstrap()?;
         }
@@ -835,8 +861,10 @@ impl DeerFlowService {
             "search-status" => paths
                 .manage(&json!({"operation":"search.status"}))
                 .or_else(|_| paths.config_command(operation, &input)),
-            "test-model" | "test-network" | "check-readiness" | "search-select"
-            | "search-configure" => paths.config_command(operation, &input),
+            "test-model" | "test-network" | "test-acp-agent" | "check-readiness" | "search-select"
+            | "search-configure" | "list-provider-models" | "download-models-dev" => {
+                paths.config_command(operation, &input)
+            }
             "save" | "save-and-apply" | "save-mcp" => {
                 let _guard = self.state.mutation.lock();
                 if operation == "save-mcp" {
@@ -1027,6 +1055,9 @@ fn ensure_operation(operation: &str) -> Result<()> {
             | "save-and-apply"
             | "validate"
             | "test-model"
+            | "list-provider-models"
+            | "download-models-dev"
+            | "test-acp-agent"
             | "test-network"
             | "check-readiness"
             | "search-status"
@@ -1046,7 +1077,7 @@ fn ensure_operation(operation: &str) -> Result<()> {
 }
 
 fn decode_envelope(output: &str) -> Result<Value> {
-    let envelope: Value =
+    let mut envelope: Value =
         serde_json::from_str(output.trim()).context("DeerFlow 返回了无效 JSON")?;
     if envelope["ok"] != true {
         bail!(
@@ -1055,8 +1086,8 @@ fn decode_envelope(output: &str) -> Result<Value> {
         );
     }
     envelope
-        .get("data")
-        .cloned()
+        .get_mut("data")
+        .map(Value::take)
         .ok_or_else(|| anyhow!("DeerFlow 响应缺少数据"))
 }
 
@@ -1106,14 +1137,19 @@ fn hidden_command(program: &Path) -> Command {
     command
 }
 
-fn run(mut command: Command, input: Option<&Value>, timeout: Duration) -> Result<String> {
+fn run(
+    mut command: Command,
+    input: Option<&Value>,
+    timeout: Duration,
+    stdout_limit: u64,
+) -> Result<String> {
     let mut child = command.spawn().context("无法启动 DeerFlow 服务进程")?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
-            .take(MAX_OUTPUT + 1)
+            .take(stdout_limit + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes)
     });
@@ -1151,7 +1187,7 @@ fn run(mut command: Command, input: Option<&Value>, timeout: Duration) -> Result
     let errors = err
         .join()
         .map_err(|_| anyhow!("读取 DeerFlow 错误输出失败"))??;
-    if output.len() as u64 > MAX_OUTPUT || errors.len() as u64 > MAX_OUTPUT {
+    if output.len() as u64 > stdout_limit || errors.len() as u64 > MAX_OUTPUT {
         bail!("DeerFlow 响应超过大小限制");
     }
     let output = String::from_utf8(output).context("DeerFlow 输出不是 UTF-8")?;
@@ -1612,6 +1648,8 @@ mod tests {
             assert!(ensure_operation(operation).is_err());
         }
         assert!(ensure_operation("validate").is_ok());
+        assert!(ensure_operation("list-provider-models").is_ok());
+        assert!(ensure_operation("download-models-dev").is_ok());
         assert!(ensure_operation("manage-envelope").is_ok());
     }
 

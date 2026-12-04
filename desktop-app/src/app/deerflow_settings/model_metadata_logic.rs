@@ -9,6 +9,22 @@ use url::Url;
 const MAX_CONTEXT_WINDOW: u64 = 1 << 30;
 const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+pub(super) fn can_import_reasoning_efforts(wire_adapter: &str, model: &Value) -> bool {
+    // A user-configured on/off interface depends on its explicitly chosen levels.
+    wire_adapter == "openai" && string_field(model, "thinking_parameter") != "reasoning_effort"
+}
+
+pub(super) fn supported_reasoning_efforts<'a>(
+    declared: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<Value> {
+    REASONING_EFFORTS
+        .iter()
+        .copied()
+        .filter(|level| declared.clone().any(|value| value == *level))
+        .map(Value::from)
+        .collect()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct CandidateMatches {
     /// Exact model-ID matches, including hosts that require a manual choice.
@@ -31,41 +47,44 @@ pub(super) fn match_candidates(catalog: &Catalog, model: &Value) -> CandidateMat
         .filter_map(|(index, entry)| (entry.model_id == model_id).then_some(index))
         .collect();
     let base_url = string_field(model, "base_url");
-    let endpoint = normalized_endpoint(base_url);
-    let default_provider = if base_url.is_empty() {
-        match adapter(model) {
-            "openai" => Some("openai"),
-            "claude" => Some("anthropic"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let mut exact_endpoints = indices.iter().copied().filter(|index| {
-        let entry = &catalog.entries[*index];
-        if let Some(provider) = default_provider {
-            // Empty native API URLs use the SDK's official provider default.
-            return entry.provider_id == provider;
-        }
-        let Some(endpoint) = endpoint.as_ref() else {
-            return false;
-        };
-        let known_api = entry
-            .api
-            .as_deref()
-            .or_else(|| match entry.provider_id.as_str() {
-                "openai" => Some("https://api.openai.com/v1"),
-                "anthropic" => Some("https://api.anthropic.com"),
-                _ => None,
-            });
-        known_api.and_then(normalized_endpoint).as_ref() == Some(endpoint)
-    });
+    let mut exact_endpoints = indices
+        .iter()
+        .copied()
+        .filter(|index| matches_endpoint(&catalog.entries[*index], base_url, adapter(model)));
     let first = exact_endpoints.next();
     let automatic = first.filter(|_| exact_endpoints.next().is_none());
     CandidateMatches { indices, automatic }
 }
 
+pub(super) fn matches_endpoint(entry: &CatalogEntry, base_url: &str, adapter: &str) -> bool {
+    if base_url.is_empty() {
+        return adapter == "openai" && entry.provider_id == "openai";
+    }
+    let Some(endpoint) = normalized_endpoint(base_url) else {
+        return false;
+    };
+    let known = entry.api.as_deref().or(match entry.provider_id.as_str() {
+        "openai" => Some("https://api.openai.com/v1"),
+        _ => None,
+    });
+    known.and_then(normalized_endpoint).as_ref() == Some(&endpoint)
+}
+
 pub(super) fn normalized_endpoint(raw: &str) -> Option<String> {
+    normalize_url(raw, &[])
+}
+
+/// Mirror configschema.ProviderBaseURL when matching a *provider* draft.
+/// Legacy standalone models retain their original exact endpoint semantics.
+pub(super) fn provider_endpoint(raw: &str, adapter: &str) -> Option<String> {
+    let suffixes: &[&str] = match adapter {
+        "openai" => &["/chat/completions", "/responses"],
+        _ => &[],
+    };
+    normalize_url(raw, suffixes)
+}
+
+fn normalize_url(raw: &str, suffixes: &[&str]) -> Option<String> {
     let url = Url::parse(raw.trim()).ok()?;
     if !matches!(url.scheme(), "https" | "http")
         || url.host_str().is_none()
@@ -76,11 +95,12 @@ pub(super) fn normalized_endpoint(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "{}{}",
-        url.origin().ascii_serialization(),
-        url.path().trim_end_matches('/')
-    ))
+    let path = url.path().trim_end_matches('/');
+    let base = suffixes
+        .iter()
+        .find_map(|suffix| path.strip_suffix(suffix))
+        .unwrap_or(path);
+    Some(format!("{}{base}", url.origin().ascii_serialization()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +131,9 @@ pub(super) fn suggested_patch(entry: &CatalogEntry, model: &Value) -> Vec<Metada
     {
         add("context_window", context.into());
     }
+    if let Some(output) = entry.max_supported_output_tokens {
+        add("max_supported_output_tokens", output.into());
+    }
     if let Some(vision) = entry.supports_vision {
         add("supports_vision", vision.into());
     }
@@ -122,21 +145,9 @@ pub(super) fn suggested_patch(entry: &CatalogEntry, model: &Value) -> Vec<Metada
     {
         add("supports_image_generation", true.into());
     }
-    // This adapter supports a narrower set than the external catalog. Changing
-    // levels underneath an explicitly configured on/off interface can invalidate
-    // its current choices, so leave that configuration entirely user-owned.
-    if adapter(model) == "openai" && string_field(model, "thinking_parameter") != "reasoning_effort"
-    {
-        let efforts: Vec<Value> = REASONING_EFFORTS
-            .iter()
-            .filter(|effort| {
-                entry
-                    .reasoning_efforts
-                    .iter()
-                    .any(|value| value == **effort)
-            })
-            .map(|effort| Value::String((*effort).to_owned()))
-            .collect();
+    if can_import_reasoning_efforts(adapter(model), model) {
+        let efforts =
+            supported_reasoning_efforts(entry.reasoning_efforts.iter().map(String::as_str));
         if !efforts.is_empty() {
             add("reasoning_efforts", Value::Array(efforts));
         }
@@ -213,9 +224,11 @@ mod tests {
             provider_id: provider.into(),
             provider_name: provider.into(),
             model_id: "shared-model".into(),
+            canonical_id: None,
             name: "Shared model".into(),
             api: api.map(str::to_owned),
             context_window: Some(128_000),
+            max_supported_output_tokens: None,
             supports_vision: Some(true),
             reasoning_efforts: vec!["high".into(), "low".into()],
         }
@@ -297,7 +310,7 @@ mod tests {
         current["base_url"] = "".into();
         assert_eq!(match_candidates(&catalog, &current).automatic, Some(1));
         current["provider"] = "claude".into();
-        assert_eq!(match_candidates(&catalog, &current).automatic, Some(2));
+        assert_eq!(match_candidates(&catalog, &current).automatic, None);
         current["provider"] = "unknown-adapter".into();
         assert_eq!(match_candidates(&catalog, &current).automatic, None);
     }

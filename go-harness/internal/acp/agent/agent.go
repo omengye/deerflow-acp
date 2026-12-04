@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	acp "github.com/coder/acp-go-sdk"
@@ -20,18 +24,23 @@ import (
 )
 
 type Agent struct {
-	service       *hr.Service
-	owner         string
-	peer          *protocol.Peer
-	mu            sync.Mutex
-	initialized   bool
-	capabilities  acp.ClientCapabilities
-	userInputSlot chan struct{}
-	subagents     map[subagentKey]bool
-	contentIDs    map[contentKey]contentState
-	updatesCtx    context.Context
-	updates       map[string]*sessionUpdatePump
-	updatesWG     sync.WaitGroup
+	service        *hr.Service
+	owner          string
+	peer           *protocol.Peer
+	mu             sync.Mutex
+	initialized    bool
+	used           bool
+	capabilities   acp.ClientCapabilities
+	v2Bridge       atomic.Bool
+	workspaceRoots session.WorkspaceRoots
+	resourceHashes map[string][32]byte
+	userInputSlot  chan struct{}
+	subagents      map[subagentKey]bool
+	contentIDs     map[contentKey]contentState
+	updatesCtx     context.Context
+	updates        map[string]*sessionUpdatePump
+	updatesWG      sync.WaitGroup
+	statusUpdates  bool
 }
 
 type subagentKey struct{ sessionID, runID, callID string }
@@ -59,6 +68,7 @@ func (a *Agent) Serve(ctx context.Context) error {
 		stopUpdates()
 	}()
 	err := a.peer.Serve(ctx)
+	a.workspaceRoots.Clear()
 	stopUpdates()
 	<-watchDone
 	// Peer.Serve has joined request handlers, so no new pump can be added.
@@ -69,13 +79,20 @@ func (a *Agent) Serve(ctx context.Context) error {
 }
 func (a *Agent) Close() error { return a.peer.Close() }
 
-func (a *Agent) ready() bool { a.mu.Lock(); defer a.mu.Unlock(); return a.initialized }
+func (a *Agent) acceptRequest() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.initialized {
+		a.used = true
+	}
+	return a.initialized
+}
 func (a *Agent) admit(ctx context.Context, method string, raw json.RawMessage) (context.Context, func(), error) {
 	if method != "session/prompt" && method != resumeExecutionMethod && method != processBackgroundNotificationMethod {
 		return ctx, nil, nil
 	}
 	ctx = hr.WithTransportCancellation(ctx)
-	if !a.ready() {
+	if !a.acceptRequest() {
 		return nil, nil, rpcError(protocol.InvalidRequest, "initialize must complete first")
 	}
 	if method == resumeExecutionMethod {
@@ -98,7 +115,7 @@ func (a *Agent) admit(ctx context.Context, method string, raw json.RawMessage) (
 		return nil, nil, err
 	}
 	ctx, release, err := a.service.Admit(ctx, a.owner, req.SessionID)
-	return ctx, release, mapError(err)
+	return ctx, release, a.mapAgentError(err)
 }
 
 func rpcError(code int, message string) error { return &protocol.Error{Code: code, Message: message} }
@@ -173,6 +190,8 @@ func mapError(err error) (mapped error) {
 		return rpcError(protocol.InvalidParams, "Requested session or tool receipt was not found")
 	case errors.As(err, &skillConflict):
 		return &protocol.Error{Code: protocol.InvalidParams, Message: "存在重复启用的同名技能，暂时无法继续。请打开技能中心，对照技能名称和来源，仅保留需要的一份启用，再重新发送消息。无需删除聊天记录。", Data: map[string]any{"kind": "skill_name_conflict", "skillName": skillConflict.Name, "sources": []string{skillConflict.FirstSource, skillConflict.SecondSource}, "automaticReplay": false}}
+	case errors.Is(err, harness.ErrModelAudioUnavailable):
+		return &protocol.Error{Code: protocol.InvalidParams, Message: "当前模型未启用音频输入。请选择支持音频输入的模型。", Data: map[string]any{"kind": "model_audio_unavailable"}}
 	case errors.Is(err, harness.ErrModelVisionUnavailable):
 		return &protocol.Error{Code: protocol.InvalidParams, Message: "当前输入或会话历史中包含图片，但所选模型未配置图片理解能力。请切换到支持图片的模型，或确认该模型支持图片后在模型设置中启用视觉能力；也可新建纯文本会话继续。", Data: map[string]any{"kind": "model_vision_unavailable", "automaticReplay": false}}
 	case errors.Is(err, harness.ErrCheckpointTooLarge), errors.Is(err, harness.ErrCheckpointInvalid), errors.Is(err, harness.ErrCheckpointCommit):
@@ -209,10 +228,26 @@ func mapError(err error) (mapped error) {
 	return err
 }
 
+func (a *Agent) mapAgentError(err error) error {
+	mapped := mapError(err)
+	if a.v2Bridge.Load() {
+		var rpc *protocol.Error
+		if errors.As(mapped, &rpc) && rpc.Data == nil {
+			switch {
+			case errors.Is(err, harness.ErrNotAttached):
+				rpc.Data = map[string]string{"kind": "not_attached"}
+			case errors.Is(err, harness.ErrNotFound):
+				rpc.Data = map[string]string{"kind": "not_found"}
+			}
+		}
+	}
+	return mapped
+}
+
 func (a *Agent) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	ctx = a.userInputContext(ctx)
+	ctx = a.workspaceRoots.Context(a.userInputContext(ctx))
 	result, err := a.handle(ctx, method, raw)
-	return result, mapError(err)
+	return result, a.mapAgentError(err)
 }
 func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if protocol.IsNotification(ctx) && method != "session/cancel" {
@@ -228,15 +263,23 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.initialized {
+		// During v2 version negotiation the client may retry initialize with
+		// different capabilities before sending its first application request.
+		bridge := req.ClientInfo != nil && req.ClientInfo.Name == "deerflow-acp-v2-backend"
+		if a.initialized && (!a.v2Bridge.Load() || !bridge || a.used) {
 			return nil, rpcError(protocol.InvalidRequest, "connection is already initialized")
 		}
 		a.initialized = true
 		a.capabilities = req.ClientCapabilities
+		a.v2Bridge.Store(bridge)
+		clientDF, _ := req.ClientCapabilities.Meta["deerflow"].(map[string]any)
+		a.statusUpdates = a.service.Status != nil && clientDF["runtimeStatus"] == float64(1) &&
+			(!bridge || clientDF["runtimeStatusBridge"] == true)
 		httpMCP, sseMCP := a.service.MCPCapabilities()
-		response := map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "deerflow-go", "title": "DeerFlow Go Harness", "version": "0.1.0-dev"}, "authMethods": []any{}, "agentCapabilities": map[string]any{"loadSession": true, "promptCapabilities": map[string]bool{"image": a.service.ImageInputEnabled(), "audio": false, "embeddedContext": a.service.Assets != nil}, "mcpCapabilities": map[string]bool{"http": httpMCP, "sse": sseMCP}, "sessionCapabilities": map[string]any{"list": map[string]any{}, "close": map[string]any{}, "resume": map[string]any{}, "delete": map[string]any{}}}, "_meta": map[string]any{"deerflow": map[string]any{"toolReceipts": receiptCapabilities(), "history": map[string]any{"version": 1, "listMethod": historyListMethod}, "artifacts": map[string]any{"version": 1, "listMethod": listArtifactsMethod}}}}
+		response := map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "deerflow-go", "title": "DeerFlow Go Harness", "version": "0.1.0-dev"}, "authMethods": []any{}, "agentCapabilities": map[string]any{"loadSession": true, "promptCapabilities": map[string]bool{"image": a.service.ImageInputEnabled(), "audio": a.service.AudioInputEnabled(), "embeddedContext": a.service.Assets != nil}, "mcpCapabilities": map[string]bool{"http": httpMCP, "sse": sseMCP}, "sessionCapabilities": map[string]any{"additionalDirectories": map[string]any{}, "list": map[string]any{}, "close": map[string]any{}, "resume": map[string]any{}, "delete": map[string]any{}}}, "_meta": map[string]any{"deerflow": map[string]any{"toolReceipts": receiptCapabilities(), "history": map[string]any{"version": 1, "listMethod": historyListMethod}, "artifacts": map[string]any{"version": 1, "listMethod": listArtifactsMethod}}}}
 		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["goals"] = map[string]any{"version": 1, "command": "/goal", "maxAutoContinuations": 3}
 		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["sessionBudget"] = sessionBudgetCapabilities()
+		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["v2Submission"] = map[string]int{"version": 1}
 		if a.service.Assets != nil {
 			response["_meta"].(map[string]any)["deerflow"].(map[string]any)["documents"] = map[string]any{"version": 1, "formats": []string{"pdf", "docx", "xlsx", "csv", "tsv"}, "maxDocumentBytes": 8 << 20, "maxDocumentTotalBytes": 16 << 20, "pdfDependency": "pdftotext", "ocr": false}
 		}
@@ -266,6 +309,9 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 			}
 			response["_meta"].(map[string]any)["deerflow"].(map[string]any)["background"] = caps
 			if treeCaps := taskTreeCapabilities(a.service.Background); treeCaps != nil {
+				if a.statusUpdates {
+					treeCaps["statusNotification"] = runtimeStatusMethod
+				}
 				response["_meta"].(map[string]any)["deerflow"].(map[string]any)["taskTree"] = treeCaps
 			}
 		}
@@ -274,10 +320,14 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		}
 		return response, nil
 	}
-	if !a.ready() {
+	if !a.acceptRequest() {
 		return nil, rpcError(protocol.InvalidRequest, "initialize must complete first")
 	}
 	switch method {
+	case lookupPromptMethod:
+		return a.lookupPrompt(ctx, raw)
+	case syncSessionMethod:
+		return a.syncSession(ctx, raw)
 	case submitSteeringMethod, listSteeringMethod:
 		return a.steeringRequest(ctx, method, raw)
 	case getSessionBudgetMethod, setSessionBudgetMethod:
@@ -320,7 +370,8 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if err := req.Validate(); err != nil {
 			return nil, rpcError(protocol.InvalidParams, err.Error())
 		}
-		if err := validateResources(req.AdditionalDirectories); err != nil {
+		dirs, err := session.AdditionalDirectories(req.Cwd, req.AdditionalDirectories)
+		if err != nil {
 			return nil, err
 		}
 		servers, err := a.mcpServers(raw, false)
@@ -331,8 +382,10 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		a.workspaceRoots.Replace(x.ID, dirs)
+		a.rememberResources(x.ID, servers)
 		a.startSessionUpdates(x.ID)
-		return a.sessionResponse(x, true), nil
+		return a.sessionResponse(x, true, nil), nil
 	case "session/load", "session/resume":
 		var sessionID, cwd string
 		var additional []string
@@ -358,19 +411,22 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if sessionID == "" {
 			return nil, rpcError(protocol.InvalidParams, "sessionId is required")
 		}
-		if err := validateResources(additional); err != nil {
+		dirs, err := session.AdditionalDirectories(cwd, additional)
+		if err != nil {
 			return nil, err
 		}
 		servers, err := a.mcpServers(raw, method == "session/resume")
 		if err != nil {
 			return nil, err
 		}
-		x, err := a.service.Load(ctx, a.owner, sessionID, cwd, method == "session/load", a.emitReplay, servers...)
+		x, err := a.service.Load(ctx, a.owner, sessionID, cwd, method == "session/load", a.replayEmitter(), servers...)
 		if err != nil {
 			return nil, err
 		}
+		a.workspaceRoots.Replace(x.ID, dirs)
+		a.rememberResources(x.ID, servers)
 		a.startSessionUpdates(x.ID)
-		return a.sessionResponse(x, false), nil
+		return a.sessionResponse(x, false, nil), nil
 	case "session/list":
 		var req acp.ListSessionsRequest
 		if err := decode(raw, &req); err != nil {
@@ -378,14 +434,29 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		}
 		cwd, cursor := "", ""
 		if req.Cwd != nil {
-			var err error
-			cwd, err = session.NormalizeWorkspace(*req.Cwd)
-			if err != nil {
-				return nil, err
+			// A list filter can name a workspace that no longer exists.
+			if filepath.IsAbs(*req.Cwd) {
+				if _, statErr := os.Stat(*req.Cwd); os.IsNotExist(statErr) {
+					cwd = filepath.Clean(*req.Cwd)
+				}
+			}
+			if cwd == "" {
+				var err error
+				cwd, err = session.NormalizeWorkspace(*req.Cwd)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		if req.Cursor != nil {
 			cursor = *req.Cursor
+			anchor, err := a.service.Store.ManagementSession(ctx, cursor)
+			if errors.Is(err, harness.ErrNotFound) || (err == nil && cwd != "" && !session.SameWorkspace(anchor.CWD, cwd)) {
+				return nil, rpcError(protocol.InvalidParams, "Invalid session list cursor")
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 		xs, err := a.service.Store.List(ctx, cwd, cursor, 51)
 		if err != nil {
@@ -398,7 +469,11 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		}
 		items := make([]any, 0, len(xs))
 		for _, x := range xs {
-			items = append(items, map[string]any{"sessionId": x.ID, "cwd": x.CWD, "title": x.Title, "updatedAt": x.UpdatedAt.Format(time.RFC3339Nano)})
+			item := map[string]any{"sessionId": x.ID, "cwd": x.CWD, "title": x.Title, "updatedAt": x.UpdatedAt.Format(time.RFC3339Nano)}
+			if paths := a.workspaceRoots.Paths(x.ID); len(paths) != 0 {
+				item["additionalDirectories"] = paths
+			}
+			items = append(items, item)
 		}
 		result := map[string]any{"sessions": items}
 		if next != "" {
@@ -480,7 +555,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 			})
 		}
 		return a.runResponse(func(emit harness.EventHandler) (harness.RunResult, error) {
-			return a.service.Run(hr.WithTransportCancellation(ctx), a.owner, req.SessionID, req.Prompt, emit, a.permission)
+			return a.service.RunSubmitted(hr.WithTransportCancellation(ctx), a.owner, req.SessionID, req.Prompt, emit, a.permission, a.promptSubmission(req))
 		})
 	case "session/cancel":
 		if !protocol.IsNotification(ctx) {
@@ -500,29 +575,34 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 	}
 }
 
-func validateResources(additional []string) error {
-	if len(additional) > 0 {
-		return rpcError(protocol.InvalidParams, "additionalDirectories is not supported")
-	}
-	return nil
-}
-func (a *Agent) sessionResponse(x harness.Session, includeID bool) map[string]any {
+func (a *Agent) sessionResponse(x harness.Session, includeID bool, replayThrough *int64) map[string]any {
 	r := map[string]any{"modes": map[string]any{"currentModeId": x.Mode, "availableModes": []any{map[string]any{"id": "default", "name": "Default", "description": "Execute tasks with approved tools."}, map[string]any{"id": "plan", "name": "Plan", "description": "Inspect and plan using read-only workspace tools."}}}}
 	r["configOptions"] = a.service.ConfigOptions(x)
 	if includeID {
 		r["sessionId"] = x.ID
+	} else if a.v2Bridge.Load() {
+		info := map[string]any{"sessionUpdate": "session_info_update", "updatedAt": x.UpdatedAt.Format(time.RFC3339Nano)}
+		// A resume snapshot can update the timestamp without replacing a client's local title.
+		if strings.TrimSpace(x.Title) != "" {
+			info["title"] = x.Title
+		}
+		meta := map[string]any{"sessionInfo": info}
+		if replayThrough != nil {
+			meta["replayThrough"] = *replayThrough
+		}
+		r["_meta"] = map[string]any{"deerflow": meta}
 	}
 	return r
 }
 func (a *Agent) update(ctx context.Context, id string, update any) error {
-	return a.connectionError(ctx, a.peer.Notify(ctx, "session/update", map[string]any{"sessionId": id, "update": update}))
+	return a.connectionError(ctx, a.peer.Notify(ctx, "session/update", a.updateParams(ctx, id, update)))
 }
 
 func (a *Agent) updateAsync(ctx context.Context, id string, update any) error {
 	if replay, _ := ctx.Value(replayUpdateKey{}).(bool); replay {
 		return a.update(ctx, id, update)
 	}
-	return a.connectionError(ctx, a.peer.NotifyAsync(ctx, "session/update", map[string]any{"sessionId": id, "update": update}))
+	return a.connectionError(ctx, a.peer.NotifyAsync(ctx, "session/update", a.updateParams(ctx, id, update)))
 }
 
 type replayUpdateKey struct{}
@@ -531,6 +611,11 @@ type replayUpdateKey struct{}
 // through the writer so a long history cannot overflow the live event queue
 // and disconnect before its final image. The request context bounds the wait.
 func (a *Agent) emitReplay(ctx context.Context, e harness.RunEvent) error {
+	// Usage and private steering state describe live activity. They must not
+	// overwrite the resuming client's current values with an old snapshot.
+	if a.v2Bridge.Load() && (e.Kind == "context_usage" || e.Kind == "steering_updated") {
+		return nil
+	}
 	return a.emit(context.WithValue(ctx, replayUpdateKey{}, true), e)
 }
 
@@ -550,6 +635,9 @@ func (a *Agent) connectionError(ctx context.Context, err error) error {
 }
 
 func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
+	if a.v2Bridge.Load() && e.Sequence > 0 && e.Kind != "context_usage" && e.Kind != "steering_updated" {
+		ctx = context.WithValue(ctx, updateSequenceKey{}, e.Sequence)
+	}
 	var update map[string]any
 	switch e.Kind {
 	case "steering_updated":
@@ -643,8 +731,18 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 	default:
 		return nil
 	}
-	if e.Receipt != nil {
-		update["_meta"] = map[string]any{"deerflow": map[string]any{"receipt": map[string]any{"runId": e.Receipt.RunID, "toolCallId": e.Receipt.ToolCallID, "state": e.Receipt.State, "version": e.Receipt.Version, "review": e.Receipt.Review}}}
+	if e.Receipt != nil || e.ExternalToolActivity != "" {
+		meta := map[string]any{}
+		if e.ExternalToolActivity != "" {
+			meta["externalToolActivity"] = e.ExternalToolActivity
+		}
+		if r := e.Receipt; r != nil {
+			meta["receipt"] = map[string]any{"runId": r.RunID, "toolCallId": r.ToolCallID, "state": r.State, "version": r.Version, "review": r.Review}
+			if r.ToolName == "invoke_acp_agent" && !r.CreatedAt.IsZero() {
+				meta["externalStartedAt"] = r.CreatedAt.Unix()
+			}
+		}
+		update["_meta"] = map[string]any{"deerflow": meta}
 	}
 	if err := a.updateAsync(ctx, e.SessionID, update); err != nil {
 		return err
@@ -756,6 +854,8 @@ func (a *Agent) emitSubagent(ctx context.Context, e harness.RunEvent) error {
 func (a *Agent) clearSubagents(sessionID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.resourceHashes, sessionID)
+	a.workspaceRoots.Replace(sessionID, nil)
 	for key := range a.subagents {
 		if key.sessionID == sessionID {
 			delete(a.subagents, key)
@@ -780,6 +880,11 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 	options := []map[string]string{{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow identical calls in this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject identical calls in this session", "kind": "reject_always"}}
 	call := map[string]any{"toolCallId": p.ToolCallID, "title": p.ToolName, "status": "pending", "rawInput": p.Arguments}
 	meta := map[string]any{"approvalId": p.ID, "configVersion": p.ConfigVersion}
+	if p.ExternalACPParentID != "" {
+		meta["externalAcpParentId"] = p.ExternalACPParentID
+	} else if p.ToolName == "invoke_acp_agent" && p.ToolCallID != "" {
+		meta["externalAcpParentId"] = p.ToolCallID
+	}
 	explicit := harness.ExplicitSecretApproval(p)
 	var enrollment *secrets.Enrollment
 	if p.CredentialScope != nil && a.service.CredentialVault != nil && !a.localCredentialForm() {

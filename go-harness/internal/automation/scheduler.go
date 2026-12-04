@@ -53,12 +53,14 @@ type Schedule struct {
 }
 type Outcome struct {
 	// Channel-only identity of a run actually started or explicitly resumed.
-	RunID        string             `json:"-"`
-	WaitForTasks bool               `json:"-"`
-	SessionID    string             `json:"session_id"`
-	Status       string             `json:"status"`
-	Text         string             `json:"text"`
-	Images       []harness.AssetRef `json:"images,omitempty"`
+	RunID        string `json:"-"`
+	WaitForTasks bool   `json:"-"`
+	// ConfirmationCode is the sole approval offered by this channel reply.
+	ConfirmationCode string             `json:"-"`
+	SessionID        string             `json:"session_id"`
+	Status           string             `json:"status"`
+	Text             string             `json:"text"`
+	Images           []harness.AssetRef `json:"images,omitempty"`
 	// Attention is a host-authored, credential-free channel recovery notice.
 	Attention string `json:"attention,omitempty"`
 }

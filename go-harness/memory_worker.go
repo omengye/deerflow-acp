@@ -29,7 +29,7 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 			return nil
 		}
 	}
-	extract, err := einoengine.NewMemoryExtractor(ctx, einoengine.Config{API: cfg.API, Network: cfg.Network, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter})
+	extract, err := einoengine.NewMemoryExtractor(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter})
 	if err != nil {
 		return err
 	}

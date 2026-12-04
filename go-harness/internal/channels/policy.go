@@ -67,10 +67,14 @@ func (m *Manager) AuthorizeSchedule(s automation.Source, full bool) bool {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if !i.cfg.Enabled || i.auth.Account != s.Account || i.cfg.Workspace != s.Workspace || !allowed(i.cfg, i.auth, s.Sender) {
+	return allowsSchedule(i.cfg, i.auth, s, full)
+}
+
+func allowsSchedule(cfg Config, auth channelproto.Auth, s automation.Source, full bool) bool {
+	if !cfg.Enabled || auth.Account != s.Account || cfg.Workspace != s.Workspace || !allowed(cfg, auth, s.Sender) {
 		return false
 	}
-	return !full || s.Grant != "" && fullAccessAuthorized(i.cfg, i.auth) && effectiveApproval(i.cfg, i.auth) == harness.ApprovalAllowAlways && s.Grant == fmt.Sprint(i.cfg.FullAccess.GrantedAt)
+	return !full || s.Grant != "" && fullAccessAuthorized(cfg, auth) && effectiveApproval(cfg, auth) == harness.ApprovalAllowAlways && s.Grant == fmt.Sprint(cfg.FullAccess.GrantedAt)
 }
 
 func fullAccessAuthorized(cfg Config, auth channelproto.Auth) bool {
@@ -158,7 +162,7 @@ func (m *Manager) setPermissionsLocked(ctx context.Context, i *instance, approva
 		return userError("请先绑定本人账号并选择工作目录")
 	}
 	if approval == harness.ApprovalAllowAlways && !local && !fullAccessAuthorized(i.cfg, i.auth) {
-		return userError("本机尚未授权此微信绑定使用 Full Access，请先在渠道设置授权一次")
+		return userError("请先在本机渠道设置中为此绑定授权 Full Access。")
 	}
 	old := i.cfg
 	i.cfg.Approval = approval

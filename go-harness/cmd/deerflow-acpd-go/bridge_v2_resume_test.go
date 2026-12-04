@@ -28,7 +28,6 @@ func TestExistingRustBridgeV2ResumeLargeHistoryWithoutReplay(t *testing.T) {
 	if err := json.Unmarshal(raw, &created); err != nil || created.SessionID == "" {
 		t.Fatalf("create session: %s %v", raw, err)
 	}
-	client.waitState(t, created.SessionID, "idle")
 	client.close(t)
 
 	// Seed only this test's private database; no model or production data is used.
@@ -58,10 +57,7 @@ func TestExistingRustBridgeV2ResumeLargeHistoryWithoutReplay(t *testing.T) {
 	resumed := launchBridgeV2(t, bridge, dataDir, runtimeDir)
 	resumed.request(t, "initialize", initialize)
 	resumed.request(t, "session/resume", map[string]any{"sessionId": created.SessionID, "cwd": workspace, "mcpServers": []any{}})
-	resumed.waitState(t, created.SessionID, "idle")
-	if len(resumed.seen) != 1 {
-		t.Fatalf("no-replay resume emitted %d updates, want only ready state", len(resumed.seen))
-	}
+	requireResumeSync(t, resumed.seen, created.SessionID, false)
 	resumed.close(t)
 	conn, _, line := connectCommand(t, ep, "STOP")
 	_ = conn.Close()

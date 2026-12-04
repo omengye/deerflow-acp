@@ -45,14 +45,17 @@ type Auth struct {
 	Secret  json.RawMessage `json:"secret"`
 }
 type Login struct {
-	ID        string `json:"id"`
-	State     string `json:"state"`
-	QR        string `json:"qr,omitempty"`
-	ExpiresIn int    `json:"expires_in,omitempty"`
-	Auth      *Auth  `json:"auth,omitempty"`
+	ID           string `json:"id"`
+	State        string `json:"state"`
+	QR           string `json:"qr,omitempty"`
+	ExpiresIn    int    `json:"expires_in,omitempty"`
+	Auth         *Auth  `json:"auth,omitempty"`
+	ServerTimeMS int64  `json:"server_time_ms,omitempty"`
 }
 type Message struct {
-	ID           string `json:"id"`
+	ID string `json:"id"`
+	// CreatedMS is the provider's creation time, preserved across redelivery.
+	CreatedMS    int64  `json:"created_ms,omitempty"`
 	Conversation string `json:"conversation"`
 	Sender       string `json:"sender"`
 	Context      string `json:"context"`
@@ -62,8 +65,9 @@ type Message struct {
 	Group        bool   `json:"group,omitempty"`
 }
 type Batch struct {
-	Messages []Message `json:"messages"`
-	Cursor   string    `json:"cursor"`
+	Messages     []Message `json:"messages"`
+	Cursor       string    `json:"cursor"`
+	ServerTimeMS int64     `json:"server_time_ms,omitempty"`
 }
 type Poll struct {
 	Auth    Auth              `json:"auth"`
@@ -153,6 +157,50 @@ var ErrAuthExpired = errors.New("channel authentication expired")
 // It allows the host to deliver a failure notice without replaying the image.
 var ErrImageNotSent = errors.New("image was not sent")
 
+// These errors describe a definite provider rejection. Transport failures and
+// ambiguous sends must retain the generic wire error.
+var (
+	ErrPermissionDenied   = errors.New("provider permission denied")
+	ErrReplyUnavailable   = errors.New("original message unavailable")
+	ErrRateLimited        = errors.New("provider rate limit reached")
+	ErrInvalidCredentials = errors.New("invalid application credentials")
+	ErrSendRejected       = errors.New("message was not sent")
+)
+
+// Only the code crosses the trust boundary on decode; never display an error
+// message supplied by a plugin. Ordering preserves auth precedence for joins.
+var knownErrors = []struct {
+	code    int
+	cause   error
+	message string
+}{
+	{-32001, ErrAuthExpired, "authentication expired"},
+	{-32002, ErrImageNotSent, "image was not sent"},
+	{-32003, ErrPermissionDenied, "provider permission denied"},
+	{-32004, ErrReplyUnavailable, "original message unavailable"},
+	{-32005, ErrRateLimited, "provider rate limit reached"},
+	{-32006, ErrInvalidCredentials, "invalid application credentials"},
+	{-32007, ErrSendRejected, "message was not sent"},
+}
+
+func (e *Error) KnownCause() error {
+	for _, item := range knownErrors {
+		if item.code == e.Code {
+			return item.cause
+		}
+	}
+	return nil
+}
+
+func wireError(err error) *Error {
+	for _, item := range knownErrors {
+		if errors.Is(err, item.cause) {
+			return &Error{Code: item.code, Message: item.message}
+		}
+	}
+	return &Error{Code: -32000, Message: "channel operation failed"}
+}
+
 type Handler interface {
 	Handle(context.Context, string, json.RawMessage) (any, error)
 }
@@ -170,14 +218,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, handler Handler) er
 		value, err := handler.Handle(ctx, request.Method, request.Params)
 		response := Response{JSONRPC: "2.0", ID: request.ID}
 		if err != nil {
-			response.Error = &Error{Code: -32000, Message: "channel operation failed"}
-			if errors.Is(err, ErrAuthExpired) {
-				response.Error.Code = -32001
-				response.Error.Message = "authentication expired"
-			} else if errors.Is(err, ErrImageNotSent) {
-				response.Error.Code = -32002
-				response.Error.Message = "image was not sent"
-			}
+			response.Error = wireError(err)
 		} else {
 			response.Result, err = json.Marshal(value)
 			if err != nil || len(response.Result) > MaxFrame-256 {

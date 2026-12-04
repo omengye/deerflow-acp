@@ -7,15 +7,31 @@ import (
 )
 
 type sessionSummary struct {
-	SessionID string `json:"session_id"`
-	Account   string `json:"account"`
-	Workspace string `json:"workspace"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	CreatedMS int64  `json:"created_ms"`
-	UpdatedMS int64  `json:"updated_ms"`
-	Messages  int    `json:"message_count"`
+	SessionID       string `json:"session_id"`
+	Account         string `json:"account"`
+	Workspace       string `json:"workspace"`
+	Title           string `json:"title"`
+	Status          string `json:"status"`
+	DeliveryStatus  string `json:"delivery_status,omitempty"`
+	ReviewMessageID string `json:"review_message_id,omitempty"`
+	ReviewPreview   string `json:"review_preview,omitempty"`
+	CreatedMS       int64  `json:"created_ms"`
+	UpdatedMS       int64  `json:"updated_ms"`
+	Messages        int    `json:"message_count"`
 }
+
+const deliveryIssuesSQL = "('unknown','permission_denied','reply_unavailable','rate_limited','invalid_credentials','send_rejected')"
+
+// The rowid join ties the preview to the exact message reviewed by the
+// operator. The installed manifest also covers user-named Feishu instances.
+const sessionReviewJoinSQL = ` LEFT JOIN harness_channel_messages review ON
+ (SELECT json_extract(CAST(manifest AS TEXT),'$.id') FROM harness_channels WHERE id=?1)='feishu'
+ AND review.rowid=(SELECT m.rowid FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account
+ AND m.session_id=a.session_id AND m.status='unknown' AND m.history_deleted=0 AND length(CAST(m.id AS BLOB)) BETWEEN 1 AND 512 ORDER BY m.rowid LIMIT 1) `
+
+const deliverySummarySQL = `
+ COALESCE((SELECT m.status FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account AND m.session_id=a.session_id AND m.history_deleted=0 AND m.status IN ` + deliveryIssuesSQL + ` ORDER BY m.rowid DESC LIMIT 1),''),
+ COALESCE(review.id,''), COALESCE(substr(review.text,1,1024),'')`
 
 // Restrict title fallback to user prompts. Slash commands (including approval
 // codes) and automatically enqueued outbound messages cannot name a session.
@@ -40,13 +56,13 @@ const channelSessionsSQL = `WITH groups AS (
  LEFT JOIN harness_automatic_stops stop ON stop.root_id=e.root_budget_id
  ORDER BY updated_ms DESC,g.session_id,g.account LIMIT 100
 )
-SELECT a.session_id,a.account,a.workspace,a.title,a.task_status,a.first_ms,a.updated_ms,a.messages,
+SELECT a.session_id,a.account,a.workspace,a.title,a.task_status,a.first_ms,a.updated_ms,a.messages,` + deliverySummarySQL + `,
  COALESCE((SELECT substr(prompt,1,1024) FROM (
    SELECT text AS prompt, trim(replace(replace(replace(text,char(9),' '),char(10),' '),char(13),' ')) AS normalized, created_ms,rowid AS position
    FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account AND m.session_id=a.session_id AND m.history_deleted=0)
  WHERE normalized<>'' AND substr(normalized,1,instr(normalized||' ',' ')-1) NOT IN ('/new','/status','/help','/permission','/resume','/approve','/deny','/stop','/pair')
  ORDER BY created_ms,position LIMIT 1),'')
-FROM activity a ORDER BY updated_ms DESC,session_id,account`
+FROM activity a ` + sessionReviewJoinSQL + ` ORDER BY a.updated_ms DESC,a.session_id,a.account`
 
 func messagePreview(text string) string {
 	words := strings.Fields(text)
@@ -58,15 +74,25 @@ func messagePreview(text string) string {
 	}
 	if u, err := url.Parse(words[0]); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
 		if len(words) == 1 {
-			return u.Hostname()
+			words[0] = u.Hostname()
+		} else {
+			words = words[1:]
 		}
-		words = words[1:]
 	}
 	runes := []rune(strings.Join(words, " "))
 	if len(runes) > 64 {
 		return string(runes[:64]) + "…"
 	}
 	return string(runes)
+}
+
+func (s *sessionSummary) redactReviewPreview() {
+	if s.ReviewMessageID != "" {
+		s.ReviewPreview = messagePreview(s.ReviewPreview)
+		if s.ReviewPreview == "" {
+			s.ReviewPreview = "无文本预览"
+		}
+	}
 }
 
 func (m *Manager) Sessions(ctx context.Context, id string) ([]sessionSummary, error) {
@@ -78,10 +104,11 @@ func (m *Manager) Sessions(ctx context.Context, id string) ([]sessionSummary, er
 	for rows.Next() {
 		var s sessionSummary
 		var prompt string
-		if err := rows.Scan(&s.SessionID, &s.Account, &s.Workspace, &s.Title, &s.Status, &s.CreatedMS, &s.UpdatedMS, &s.Messages, &prompt); err != nil {
+		if err := rows.Scan(&s.SessionID, &s.Account, &s.Workspace, &s.Title, &s.Status, &s.CreatedMS, &s.UpdatedMS, &s.Messages, &s.DeliveryStatus, &s.ReviewMessageID, &s.ReviewPreview, &prompt); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		s.redactReviewPreview()
 		if strings.TrimSpace(s.Title) == "" {
 			s.Title = messagePreview(prompt)
 		}
@@ -97,16 +124,20 @@ func (m *Manager) Sessions(ctx context.Context, id string) ([]sessionSummary, er
 	}
 	// Keep messages without a session (including unknown sends) reachable
 	// without consuming one of the 100 session slots.
-	rows, err = m.db.QueryContext(ctx, `SELECT account,count(*),min(created_ms),max(created_ms) FROM harness_channel_messages WHERE instance=? AND session_id='' GROUP BY account ORDER BY max(created_ms) DESC`, id)
+	rows, err = m.db.QueryContext(ctx, `WITH groups AS (
+ SELECT instance,account,session_id,count(*) AS messages,min(created_ms) AS first_ms,max(created_ms) AS last_ms
+ FROM harness_channel_messages WHERE instance=?1 AND session_id='' AND history_deleted=0 GROUP BY instance,account,session_id)
+ SELECT a.account,a.messages,a.first_ms,a.last_ms,`+deliverySummarySQL+` FROM groups a `+sessionReviewJoinSQL+` ORDER BY a.last_ms DESC`, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		s := sessionSummary{Title: "未关联会话的消息"}
-		if err := rows.Scan(&s.Account, &s.Messages, &s.CreatedMS, &s.UpdatedMS); err != nil {
+		if err := rows.Scan(&s.Account, &s.Messages, &s.CreatedMS, &s.UpdatedMS, &s.DeliveryStatus, &s.ReviewMessageID, &s.ReviewPreview); err != nil {
 			return nil, err
 		}
+		s.redactReviewPreview()
 		items = append(items, s)
 	}
 	return items, rows.Err()

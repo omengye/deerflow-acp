@@ -85,6 +85,8 @@ func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRe
 	case "channel.permissions":
 		v, err := c.channels.SetPermissions(ctx, in.ID, in.Revision, in.Approval)
 		return v, channelManagementError(err)
+	case "channel.pair.refresh":
+		return c.channels.RefreshPair(ctx, in.ID)
 	case "channel.history":
 		_, scoped := r.Fields["session_id"]
 		_, account := r.Fields["account"]

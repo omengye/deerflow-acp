@@ -23,7 +23,7 @@ func (m *Manager) TracksTaskWaits(id string) bool {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return m.Continue != nil && i.manifest.ID == "wechat"
+	return m.Continue != nil && i.manifest.supportsTaskMessages()
 }
 
 func BindRunTx(ctx context.Context, tx *sql.Tx, d Dispatch, sessionID, runID string) error {
@@ -124,7 +124,7 @@ func (m *Manager) finishWaiting(ctx context.Context, d Dispatch, sessionID strin
 	}
 	defer tx.Rollback()
 	reply := boundedText(out.Text)
-	change, err := tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='ready',reply=? WHERE instance=? AND account=? AND id=? AND session_id=? AND status='waiting_task'`, reply, d.Instance, d.Account, d.MessageID, sessionID)
+	change, err := tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='ready',reply=?,offered_confirmation=? WHERE instance=? AND account=? AND id=? AND session_id=? AND status='waiting_task'`, reply, out.ConfirmationCode, d.Instance, d.Account, d.MessageID, sessionID)
 	if err != nil {
 		return err
 	}

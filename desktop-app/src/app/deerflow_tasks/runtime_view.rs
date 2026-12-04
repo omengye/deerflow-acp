@@ -243,7 +243,7 @@ impl RuntimeView {
         }
     }
 
-    pub(super) fn rebuild_agents(&mut self, nodes: &BTreeMap<Key, CachedNode>) {
+    pub(super) fn rebuild_agents(&mut self, nodes: &BTreeMap<Key, Rc<CachedNode>>) {
         self.latest_root = nodes
             .iter()
             .filter(|(_, cached)| cached.node.mode == "root")
@@ -429,7 +429,7 @@ mod tests {
                 "depth": if mode == "root" { 0 } else { 1 }, "status": status, "version": 1, "attempt": 1,
                 "createdAt": created_at, "allowedActions": []
             })).unwrap();
-            nodes.insert(key(&node), CachedNode::parse(node, "session").unwrap());
+            nodes.insert(key(&node), Rc::new(CachedNode::parse(node, "session").unwrap()));
         }
         let mut view = RuntimeView::default();
         view.rebuild_agents(&nodes);
@@ -450,8 +450,7 @@ mod tests {
             view.agent_heading_index() + 3
         );
         assert_eq!(view.list.logical_scroll_top().offset_in_item, px(17.0));
-        nodes
-            .get_mut(&("old".into(), "old-live".into()))
+        Rc::get_mut(nodes.get_mut(&("old".into(), "old-live".into())).unwrap())
             .unwrap()
             .node
             .status = "completed".into();
@@ -675,18 +674,6 @@ impl Waku {
                 .flex()
                 .flex_wrap()
                 .gap(px(6.0))
-                .child(task_button(
-                    "df-runtime-refresh",
-                    if disconnected {
-                        "连接运行状态"
-                    } else {
-                        "刷新状态"
-                    },
-                    self.idle_runtime_starts.contains(&session_id)
-                        || browser.is_some_and(|browser| browser.controls_busy()),
-                    cx,
-                    |this, _, cx| this.open_deerflow_tasks(cx),
-                ))
                 .child(task_button(
                     "df-runtime-management",
                     "任务详情与管理",

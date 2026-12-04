@@ -41,7 +41,7 @@ func ProbeAgentCapabilitiesWithNetwork(ctx context.Context, provider, name, base
 }
 
 func ProbeAgentCapabilitiesWithConfig(ctx context.Context, cfg Config) (AgentProbe, error) {
-	chat, err := newModelWithRetryPolicy(ctx, cfg, cfg.Model, true)
+	chat, err := newModel(ctx, cfg, cfg.Model)
 	if err != nil {
 		return AgentProbe{}, err
 	}

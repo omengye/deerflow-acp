@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/anthropics/anthropic-sdk-go"
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	openaisdk "github.com/meguminnnnnnnnn/go-openai"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -95,7 +94,7 @@ func TestSkillReviewRequestFailureRecognizesTypedCauses(t *testing.T) {
 		{"sdk-stream-service", "review_temporarily_unavailable", "http_503", &openaisdk.APIError{HTTPStatusCode: 503, Message: "private-secret"}, true},
 		{"request-status-before-nested-error", "review_temporarily_unavailable", "http_503", &openaisdk.RequestError{HTTPStatusCode: 503, Err: &net.DNSError{IsNotFound: true, Name: "private-secret"}}, true},
 		{"request-status-before-eof", "review_request_failed", "http_400", &openaisdk.RequestError{HTTPStatusCode: 400, Err: io.EOF}, false},
-		{"anthropic-service", "review_temporarily_unavailable", "http_529", &anthropic.Error{StatusCode: 529}, true},
+		{"overloaded-service", "review_temporarily_unavailable", "http_529", &openaisdk.RequestError{HTTPStatusCode: 529}, true},
 		{"interrupted-stream", "review_temporarily_unavailable", "connection_interrupted", io.ErrUnexpectedEOF, true},
 		{"connection-closed", "review_temporarily_unavailable", "connection_interrupted", io.EOF, true},
 		{"connection-reset", "review_temporarily_unavailable", "connection_interrupted", &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},

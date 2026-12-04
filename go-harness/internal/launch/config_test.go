@@ -65,11 +65,11 @@ models:
 	if cfg.Retention.Enabled || cfg.Retention.InactiveDays != 7 || cfg.Retention.ClosedDays != 0 || cfg.Retention.CheckInterval != 2*time.Minute {
 		t.Fatalf("retention mapping: %+v", cfg.Retention)
 	}
-	cfg.Model, cfg.Provider, cfg.BaseURL, cfg.DataDir = "flag-model", "claude", "https://flag.test", "flag-state"
+	cfg.Model, cfg.Provider, cfg.BaseURL, cfg.DataDir = "flag-model", "openai-compatible", "https://flag.test", "flag-state"
 	connections = 2
 	cfg.Retention = harness.RetentionPolicy{Enabled: true, InactiveDays: 90, ClosedDays: 60, CheckInterval: time.Hour}
 	_, err = ApplyConfig(path, &cfg, &connections, map[string]bool{"model": true, "provider": true, "base-url": true, "data-dir": true, "max-connections": true, "disable-subagents": true, "session-cleanup-enabled": true, "inactive-session-retention-days": true, "closed-session-retention-days": true, "session-cleanup-interval": true})
-	if err != nil || cfg.Model != "flag-model" || cfg.Provider != "claude" || cfg.BaseURL != "https://flag.test" || cfg.DataDir != "flag-state" || connections != 2 {
+	if err != nil || cfg.Model != "flag-model" || cfg.Provider != "openai-compatible" || cfg.BaseURL != "https://flag.test" || cfg.DataDir != "flag-state" || connections != 2 {
 		t.Fatalf("explicit flags lost: %+v %d %v", cfg, connections, err)
 	}
 	if !cfg.Retention.Enabled || cfg.Retention.InactiveDays != 90 || cfg.Retention.ClosedDays != 60 || cfg.Retention.CheckInterval != time.Hour {
@@ -100,8 +100,10 @@ models:
     base_url: https://second.example/v1
     supports_vision: true
     context_window: 128000
-  - name: anthropic
-    use: langchain_anthropic:ChatAnthropic
+  - name: relay
+    provider: openai
+    api: responses
+    base_url: https://relay.example/v1
     model: claude-fixture
     api_key: third-fixture-key
 `
@@ -121,8 +123,8 @@ models:
 	if cfg.Models[1].Value != choice || route.Provider != "openai" || route.Model != "routed-model" || route.BaseURL != "https://second.example/v1" || route.APIKey != "second-fixture-key" || cfg.ContextWindows[choice] != 128000 || cfg.Media.VisionModels[0] != choice {
 		t.Fatal("different OpenAI-compatible endpoint was not routed by its own host configuration")
 	}
-	choice = "deerflow-config:anthropic"
-	if cfg.Models[2].Value != choice || cfg.ModelRoutes[choice].Provider != "claude" || cfg.ModelRoutes[choice].APIKey != "third-fixture-key" {
+	choice = "deerflow-config:relay"
+	if cfg.Models[2].Value != choice || cfg.ModelRoutes[choice].API != harness.ModelAPIResponses || cfg.ModelRoutes[choice].Model != "claude-fixture" || cfg.ModelRoutes[choice].APIKey != "third-fixture-key" {
 		t.Fatal("different provider was not routed by its own host configuration")
 	}
 	public, err := json.Marshal(cfg.Models)
@@ -383,7 +385,7 @@ models:
 		provider string
 		baseURL  string
 	}{
-		{"provider", "claude", "https://python.example/v1"},
+		{"provider", "openai-compatible", "https://python.example/v1"},
 		{"endpoint", "openai", "https://other.example/v1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
