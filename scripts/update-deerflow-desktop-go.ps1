@@ -7,15 +7,20 @@ param(
     [string]$SkillCreatorExpectedHash = '',
     [string]$SkillCreatorExpectedManifest = '',
     [switch]$Restart,
-    [switch]$RefreshBundledWeChat
+    [switch]$RefreshBundledWeChat,
+    [switch]$RefreshBundledFeishu
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'deerflow-data-directory.ps1')
-if ($RefreshBundledWeChat -and -not $Restart) { throw 'Refreshing the bundled channel requires -Restart' }
-$channelUpdater = Join-Path $PSScriptRoot 'update-deerflow-bundled-wechat.ps1'
-if ($RefreshBundledWeChat -and -not (Test-Path -LiteralPath $channelUpdater -PathType Leaf)) { throw 'Bundled channel updater is missing' }
+$refreshChannels = @(
+    if ($RefreshBundledWeChat) { 'wechat' }
+    if ($RefreshBundledFeishu) { 'feishu' }
+)
+if ($refreshChannels.Count -and -not $Restart) { throw 'Refreshing a bundled channel requires -Restart' }
+$channelUpdater = Join-Path $PSScriptRoot 'update-deerflow-bundled-channel.ps1'
+if ($refreshChannels.Count -and -not (Test-Path -LiteralPath $channelUpdater -PathType Leaf)) { throw 'Bundled channel updater is missing' }
 $source = (Resolve-Path -LiteralPath $PackageDirectory).Path.TrimEnd('\')
 $target = (Resolve-Path -LiteralPath $TargetDirectory).Path.TrimEnd('\')
 $backup = [IO.Path]::GetFullPath($BackupDirectory).TrimEnd('\')
@@ -27,7 +32,7 @@ foreach ($root in @($source, $target)) {
     if ($entries | Where-Object {($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0}) { throw "Refusing a package containing reparse points: $root" }
 }
 if (Test-Path -LiteralPath (Join-Path $source 'user-data')) { throw 'New build must not contain user-data' }
-$names = @('deerflow-desktop.exe', 'waku-daemon.exe', 'deerflow-acp.exe', 'deerflow-acpd.exe', 'deerflow-config-go.exe', 'deerflow-acp-go.exe', 'deerflow-skill-go.exe', 'deerflow-control-go.exe', 'deerflow-channel-wechat.exe')
+$names = @('deerflow-desktop.exe', 'waku-daemon.exe', 'deerflow-acp.exe', 'deerflow-acpd.exe', 'deerflow-config-go.exe', 'deerflow-acp-go.exe', 'deerflow-skill-go.exe', 'deerflow-control-go.exe', 'deerflow-channel-wechat.exe', 'deerflow-channel-feishu.exe')
 foreach ($name in $names) {
     $file = Get-Item -LiteralPath (Join-Path $source $name)
     if ($file.Length -eq 0) { throw "Empty executable: $name" }
@@ -101,8 +106,10 @@ function Replace-CreatorTree([string]$From) {
 }
 
 $processes = Get-InstalledProcesses
-if (($processes | Where-Object {$_.Name -eq 'deerflow-channel-wechat.exe'}) -and -not $RefreshBundledWeChat) {
-    throw 'The bundled WeChat plugin is running and pins its executable hash. Review its registration, then use -Restart -RefreshBundledWeChat to update the pin through the host.'
+foreach ($channel in @('WeChat', 'Feishu')) {
+    if (($processes | Where-Object {$_.Name -eq "deerflow-channel-$channel.exe"}) -and $refreshChannels -notcontains $channel) {
+        throw "The bundled $channel plugin is running and pins its executable hash. Review its registration, then use -Restart -RefreshBundled$channel to update the pin through the host."
+    }
 }
 $runtime = Join-Path $userData 'runtime\acp-go'
 $control = Join-Path $target 'deerflow-control-go.exe'
@@ -227,10 +234,11 @@ if ($Restart) {
     }
     if (-not $restartedStatus -or -not $restartedStatus.ok) { throw "Updated desktop did not start its backend. Backup: $backup" }
     Assert-DeerFlowDataDirectory $restartedStatus $expectedDataDirectory
-    if ($RefreshBundledWeChat) {
-        $pluginHash = (Get-FileHash -LiteralPath (Join-Path $source 'deerflow-channel-wechat.exe') -Algorithm SHA256).Hash
-        $channelUpdate = & $channelUpdater -TargetDirectory $target -ExpectedSha256 $pluginHash | ConvertFrom-Json
-        $channelUpdate | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $backup 'channel-update.json') -Encoding utf8NoBOM
+    foreach ($channel in $refreshChannels) {
+        $pluginHash = (Get-FileHash -LiteralPath (Join-Path $source "deerflow-channel-$channel.exe") -Algorithm SHA256).Hash
+        $channelUpdate = & $channelUpdater -Channel $channel -TargetDirectory $target -ExpectedSha256 $pluginHash | ConvertFrom-Json
+        $recordName = if ($channel -eq 'wechat') { 'channel-update.json' } else { "channel-update-$channel.json" }
+        $channelUpdate | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $backup $recordName) -Encoding utf8NoBOM
     }
 }
 Write-Output "Replaced and verified $($names.Count) EXEs. User data preserved. Backup: $backup"

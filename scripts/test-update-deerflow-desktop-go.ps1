@@ -12,10 +12,13 @@ $newCreator = Join-Path $source 'resources\skills\public\skill-creator'
 function Assert-Test([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 try {
     foreach ($path in @($creator, (Join-Path $newCreator 'references'))) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
-    $names = @('deerflow-desktop.exe','waku-daemon.exe','deerflow-acp.exe','deerflow-acpd.exe','deerflow-config-go.exe','deerflow-acp-go.exe','deerflow-skill-go.exe','deerflow-control-go.exe','deerflow-channel-wechat.exe')
+    $names = @('deerflow-desktop.exe','waku-daemon.exe','deerflow-acp.exe','deerflow-acpd.exe','deerflow-config-go.exe','deerflow-acp-go.exe','deerflow-skill-go.exe','deerflow-control-go.exe','deerflow-channel-wechat.exe','deerflow-channel-feishu.exe')
     foreach ($name in $names) {
         [IO.File]::WriteAllText((Join-Path $source $name), 'new-fixture-not-executable')
-        [IO.File]::WriteAllText((Join-Path $target $name), 'old-fixture-not-executable')
+        # Existing installations predate the bundled Feishu channel.
+        if ($name -ne 'deerflow-channel-feishu.exe') {
+            [IO.File]::WriteAllText((Join-Path $target $name), 'old-fixture-not-executable')
+        }
     }
     [IO.File]::WriteAllText((Join-Path $creator 'SKILL.md'), 'reviewed old source')
     [IO.File]::WriteAllText((Join-Path $creator 'old.txt'), 'old support')
@@ -39,6 +42,13 @@ try {
     Assert-Test ([IO.File]::ReadAllText((Join-Path $backup 'user-data\skills\public\skill-creator\old.txt')) -eq 'old support') 'Full skill backup missing'
     Assert-Test ([IO.File]::ReadAllText((Join-Path $target 'user-data\preserve.txt')) -eq 'private fixture data') 'Unrelated user data changed'
     foreach ($name in $names) { Assert-Test ((Get-FileHash -LiteralPath (Join-Path $source $name)).Hash -eq (Get-FileHash -LiteralPath (Join-Path $target $name)).Hash) "Executable mismatch: $name" }
+    $rejected = $false
+    try {
+        & (Join-Path $PSScriptRoot 'update-deerflow-bundled-channel.ps1') -Channel Feishu -TargetDirectory $target -ExpectedSha256 ('0' * 64)
+    } catch {
+        $rejected = $_.Exception.Message -eq 'Bundled feishu executable does not match the reviewed build'
+    }
+    Assert-Test $rejected 'Feishu pin refresh accepted an unreviewed executable or contacted the daemon before the hash check'
     $selected = Join-Path $target 'user-data\config\go-harness-state'
     New-Item -ItemType Directory -Path $selected -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $selected 'harness.db') -Value 'original history'

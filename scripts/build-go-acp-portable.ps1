@@ -46,6 +46,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Go local control tool build failed" }
     & go build -trimpath -p=2 -o (Join-Path $outputRoot "deerflow-channel-wechat.exe") ./cmd/deerflow-channel-wechat
     if ($LASTEXITCODE -ne 0) { throw "Go WeChat channel plugin build failed" }
+    & go build -trimpath -p=2 -o (Join-Path $outputRoot "deerflow-channel-feishu.exe") ./cmd/deerflow-channel-feishu
+    if ($LASTEXITCODE -ne 0) { throw "Go Feishu channel plugin build failed" }
     & (Join-Path $PSScriptRoot "build-wsl-helper.ps1") -OutputDirectory $outputRoot
 }
 finally {
@@ -59,7 +61,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot "docs\skill-business-suites.md") -De
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\deerflow-capabilities.md") -Destination (Join-Path $outputRoot "deerflow-capabilities.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\channel-plugins.md") -Destination (Join-Path $outputRoot "channel-plugins.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "resources\skill-behavior") -Destination (Join-Path $outputRoot "skill-behavior") -Recurse
-foreach ($binary in @("deerflow-acp.exe", "deerflow-acpd.exe", "deerflow-acp-go.exe", "deerflow-skill-go.exe", "deerflow-control-go.exe", "deerflow-channel-wechat.exe", "deerflow-wsl-helper-linux-amd64")) {
+foreach ($binary in @("deerflow-acp.exe", "deerflow-acpd.exe", "deerflow-acp-go.exe", "deerflow-skill-go.exe", "deerflow-control-go.exe", "deerflow-channel-wechat.exe", "deerflow-channel-feishu.exe", "deerflow-wsl-helper-linux-amd64")) {
     if ((Get-Item -LiteralPath (Join-Path $outputRoot $binary)).Length -eq 0) {
         throw "Package binary is empty: $binary"
     }

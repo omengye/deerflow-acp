@@ -47,6 +47,7 @@ $goStdioBinary = Join-Path $goBinaryRoot "deerflow-acp-go.exe"
 $goSkillBinary = Join-Path $goBinaryRoot "deerflow-skill-go.exe"
 $goControlBinary = Join-Path $goBinaryRoot "deerflow-control-go.exe"
 $goWeChatBinary = Join-Path $goBinaryRoot "deerflow-channel-wechat.exe"
+$goFeishuBinary = Join-Path $goBinaryRoot "deerflow-channel-feishu.exe"
 $goWSLHelper = Join-Path $goBinaryRoot "deerflow-wsl-helper-linux-amd64"
 $cargoArguments = @("build", "--locked")
 if ($Configuration -eq "Release") { $cargoArguments += "--release" }
@@ -78,6 +79,8 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw "Go local control tool build failed" }
         & go build -trimpath -p=2 -o $goWeChatBinary ./cmd/deerflow-channel-wechat
         if ($LASTEXITCODE -ne 0) { throw "Go WeChat channel plugin build failed" }
+        & go build -trimpath -p=2 -o $goFeishuBinary ./cmd/deerflow-channel-feishu
+        if ($LASTEXITCODE -ne 0) { throw "Go Feishu channel plugin build failed" }
         & (Join-Path $PSScriptRoot "build-wsl-helper.ps1") -OutputDirectory $goBinaryRoot
     } finally { Pop-Location }
 }
@@ -92,6 +95,7 @@ $binaries = @{
     "deerflow-skill-go.exe" = $goSkillBinary
     "deerflow-control-go.exe" = $goControlBinary
     "deerflow-channel-wechat.exe" = $goWeChatBinary
+    "deerflow-channel-feishu.exe" = $goFeishuBinary
     "deerflow-wsl-helper-linux-amd64" = $goWSLHelper
     "deerflow-wsl-helper-linux-amd64.sha256" = "$goWSLHelper.sha256"
     "deerflow-wsl-helper-linux-amd64.json" = "$goWSLHelper.json"
@@ -123,6 +127,7 @@ foreach ($name in $binaries.Keys) { Copy-Item -LiteralPath $binaries[$name] -Des
 Copy-Item -LiteralPath $desktopDefault -Destination (Join-Path $packageResources "default-config.yaml")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\go-native-tools.md") -Destination (Join-Path $packageResources "go-native-tools.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\search-plugins.md") -Destination (Join-Path $packageResources "search-plugins.md")
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\eino-external-acp.md") -Destination (Join-Path $packageResources "eino-external-acp.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\model-output-limits.md") -Destination (Join-Path $packageResources "model-output-limits.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\skill-python-support-20261018.md") -Destination (Join-Path $packageResources "skill-python-support-20261018.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\harness-reliability-20261012.md") -Destination (Join-Path $packageResources "harness-reliability-20261012.md")
@@ -161,6 +166,8 @@ daemon and the Rust ACP Bridge. It does not include or require a Python runtime.
 Desktop history and preferences: user-data/desktop
 DeerFlow config: user-data/config/config.yaml
 Desktop MCP servers: user-data/config/client-mcp-servers.json
+External ACP agents: user-data/config/acp-agents.json. See resources/eino-external-acp.md
+for the agy preset, session working directory, proxy settings and task controls.
 Go harness state: selected by user-data/config/runtime-data.json when present;
 fresh profiles use user-data/config/go-harness-state and persist their binding. Preserve the binding and
 the complete user-data directory during updates. Never merge historical stores.
@@ -184,7 +191,7 @@ No personal credentials or proxies are bundled. Configure and switch Brave,
 DeepSeek and SearXNG in Settings > Tools > web_search without restarting.
 Brave and DeepSeek require an API key; SearXNG requires an instance URL and
 accepts an optional Key. See resources/search-plugins.md.
-Models use provider=openai/claude; sandbox uses provider=local. Native tools are
+Models use provider=openai; sandbox uses provider=local. Native tools are
 selected by name without Python class paths. See resources/go-native-tools.md.
 Optional host_opencli calls an installed OpenCLI/Node.js; browser commands need
 the user's OpenCLI browser bridge. It does not require Python.

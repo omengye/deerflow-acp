@@ -32,7 +32,7 @@ try {
     foreach ($relative in @(
         'deerflow-desktop.exe', 'waku-daemon.exe', 'deerflow-acp.exe', 'deerflow-acpd.exe',
         'deerflow-config-go.exe', 'deerflow-acp-go.exe', 'deerflow-skill-go.exe',
-        'deerflow-control-go.exe', 'deerflow-channel-wechat.exe',
+        'deerflow-control-go.exe', 'deerflow-channel-wechat.exe', 'deerflow-channel-feishu.exe',
         'deerflow-wsl-helper-linux-amd64', 'deerflow-wsl-helper-linux-amd64.sha256',
         'deerflow-wsl-helper-linux-amd64.json', 'README.txt', 'FORK.md', 'BUILD_COMMIT.txt',
         'resources\default-config.yaml', 'resources\licenses\DeerFlow.txt',
@@ -59,7 +59,7 @@ try {
     ((Get-FileHash -LiteralPath "$package-source.zip").Hash.ToLowerInvariant() + '  package with spaces-source.zip') |
         Set-Content -LiteralPath "$package-source.zip.sha256" -Encoding ascii
     $files = @(Get-DeerFlowInstallerFiles $package)
-    Assert-Installer ($files.Count -eq 22) 'complete input manifest including resources and licenses'
+    Assert-Installer ($files.Count -eq 23) 'complete input manifest including both channel plugins, resources and licenses'
     Set-Content -LiteralPath "$package-source.zip.sha256" -Value 'wrong'
     Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'source ZIP checksum mismatch'
     ((Get-FileHash -LiteralPath "$package-source.zip").Hash.ToLowerInvariant() + '  package with spaces-source.zip') |
