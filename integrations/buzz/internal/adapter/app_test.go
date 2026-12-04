@@ -47,6 +47,7 @@ func offlineApp(t *testing.T) (*App, *fakeAgent) {
 }
 func TestAppBootstrapAndNewMessage(t *testing.T) {
 	a, agent := offlineApp(t)
+	a.Buzz.Config.Buzz.Channels = []string{"channel", "next"}
 	old, newMessage := testMessage(t, "a", 100), testMessage(t, "b", 100)
 	messages := []Message{old}
 	sends := 0
@@ -59,6 +60,12 @@ func TestAppBootstrapAndNewMessage(t *testing.T) {
 		if args[1] == "send" {
 			sends++
 			return []byte(`{"accepted":true,"event_id":"` + strings.Repeat("c", 64) + `"}`), nil
+		}
+		if args[3] == "next" {
+			if len(messages) > 1 && reactions != 1 {
+				t.Fatalf("polled the next channel before acknowledging the new message (reactions=%d)", reactions)
+			}
+			return []byte(`[]`), nil
 		}
 		limit := 200
 		for i, arg := range args {
@@ -92,7 +99,7 @@ func TestAppBootstrapAndNewMessage(t *testing.T) {
 func TestAppReplyRetryNeverRepeatsPrompt(t *testing.T) {
 	a, agent := offlineApp(t)
 	m := testMessage(t, "a", 1)
-	_ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
+	_, _ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
 	fail := true
 	reactions := 0
 	a.Buzz.runner = func(_ context.Context, args []string, _ string, _ bool, _ io.Writer, _ int64) ([]byte, error) {
@@ -125,7 +132,7 @@ func TestAppQuarantinesUncertainWork(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			a, agent := offlineApp(t)
 			m := testMessage(t, "a", 1)
-			_ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
+			_, _ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			sends := 0
@@ -159,7 +166,7 @@ func TestAppQuarantinesUncertainWork(t *testing.T) {
 func TestAppAcknowledgesBatchBeforeACP(t *testing.T) {
 	a, agent := offlineApp(t)
 	m1, m2 := testMessage(t, "a", 1), testMessage(t, "b", 2)
-	if err := a.State.EnqueueAndAdvance(context.Background(), m1.Channel, 2, []Message{m1, m2}, "thread"); err != nil {
+	if _, err := a.State.EnqueueAndAdvance(context.Background(), m1.Channel, 2, []Message{m1, m2}, "thread"); err != nil {
 		t.Fatal(err)
 	}
 	var events []string
@@ -187,7 +194,7 @@ func TestAppReactionFailureDoesNotBlockACP(t *testing.T) {
 			a, agent := offlineApp(t)
 			a.Config.Buzz.Acknowledgement.Timeout = .01
 			m := testMessage(t, "a", 1)
-			if err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
+			if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
 				t.Fatal(err)
 			}
 			reactions := 0
@@ -226,7 +233,7 @@ func TestAppReactionFailureDoesNotBlockACP(t *testing.T) {
 func TestAppReactionPersistsAcrossRestart(t *testing.T) {
 	a, agent := offlineApp(t)
 	m := testMessage(t, "a", 1)
-	if err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
+	if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
 		t.Fatal(err)
 	}
 	agent.openFailure = errors.New("ACP temporarily unavailable")
@@ -284,7 +291,7 @@ func TestAppReactionOnlyForEligibleWork(t *testing.T) {
 			case "self":
 				m.Author = a.Config.Buzz.AgentPubkey
 			}
-			if err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
+			if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
 				t.Fatal(err)
 			}
 			if mode == "saved reply" {

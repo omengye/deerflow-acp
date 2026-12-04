@@ -122,18 +122,19 @@ func (s *State) SeedCursor(channel string, created int64) error {
 	return err
 }
 
-// Inbox insertion and cursor advancement are one transaction. A crash cannot
-// move a cursor past messages which were never durably admitted.
-func (s *State) EnqueueAndAdvance(ctx context.Context, channel string, created int64, messages []Message, scope string) error {
+// Return newly admitted event IDs for acknowledgement after the inbox and
+// cursor have committed together.
+func (s *State) EnqueueAndAdvance(ctx context.Context, channel string, created int64, messages []Message, scope string) ([]string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	var admitted []string
 	for _, m := range messages {
 		tags, e := json.Marshal(m.Tags)
 		if e != nil {
-			return e
+			return nil, e
 		}
 		if m.Tags == nil {
 			tags = []byte("[]")
@@ -142,14 +143,25 @@ func (s *State) EnqueueAndAdvance(ctx context.Context, channel string, created i
 		if m.DM {
 			dm = 1
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO inbox_messages(message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content,is_dm,tags_json,schedule_allowed) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM seeded_events WHERE event_id=?)`, m.ID, m.conversation(scope), m.Channel, m.ID, m.Created, m.Author, m.Kind, m.Content, dm, string(tags), m.ScheduleAllowed, m.ID); err != nil {
-			return err
+		result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO inbox_messages(message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content,is_dm,tags_json,schedule_allowed) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM seeded_events WHERE event_id=?)`, m.ID, m.conversation(scope), m.Channel, m.ID, m.Created, m.Author, m.Kind, m.Content, dm, string(tags), m.ScheduleAllowed, m.ID)
+		if err != nil {
+			return nil, err
+		}
+		inserted, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if inserted == 1 {
+			admitted = append(admitted, m.ID)
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO channel_cursors(channel_id,created_at) VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET created_at=MAX(channel_cursors.created_at,excluded.created_at),updated_at=CURRENT_TIMESTAMP`, channel, created); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return admitted, nil
 }
 func (s *State) Seed(ctx context.Context, channel string, created int64, messages []Message) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -214,8 +226,8 @@ func (s *State) PutSession(conversation, id, workspace, backend string) error {
 
 // Persist the acknowledgement attempt before publishing. A lost receipt or a
 // restart must not repeat the reaction, and must not quarantine the ACP task.
-func (s *State) ClaimAcknowledgement(ctx context.Context, key string) (bool, error) {
-	r, err := s.db.ExecContext(ctx, `UPDATE inbox_messages SET acknowledgement_attempted=1 WHERE message_key=? AND status='pending' AND response_content IS NULL AND acknowledgement_attempted=0`, key)
+func (s *State) ClaimAcknowledgement(ctx context.Context, eventID string) (bool, error) {
+	r, err := s.db.ExecContext(ctx, `UPDATE inbox_messages SET acknowledgement_attempted=1 WHERE event_id=? AND status='pending' AND response_content IS NULL AND acknowledgement_attempted=0`, eventID)
 	if err != nil {
 		return false, err
 	}

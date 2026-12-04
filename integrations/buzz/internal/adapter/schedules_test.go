@@ -19,11 +19,11 @@ func TestScheduleAdmissionIsPinnedAndSenderSessionsAreIsolated(t *testing.T) {
 			t.Fatal("senders share trusted session", scope)
 		}
 	}
-	if err := s.EnqueueAndAdvance(context.Background(), one.Channel, 1, []Message{one}, "thread"); err != nil {
+	if _, err := s.EnqueueAndAdvance(context.Background(), one.Channel, 1, []Message{one}, "thread"); err != nil {
 		t.Fatal(err)
 	}
 	one.ScheduleAllowed = true
-	if err := s.EnqueueAndAdvance(context.Background(), one.Channel, 1, []Message{one}, "thread"); err != nil {
+	if _, err := s.EnqueueAndAdvance(context.Background(), one.Channel, 1, []Message{one}, "thread"); err != nil {
 		t.Fatal(err)
 	}
 	pending, err := s.Pending()

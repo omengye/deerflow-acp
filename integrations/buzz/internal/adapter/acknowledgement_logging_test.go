@@ -19,7 +19,7 @@ func TestAppAcknowledgementLogsOutcomeBeforeACP(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a, agent := offlineApp(t)
 			m := testMessage(t, "a", 1)
-			if err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
+			if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("BUZZ_AUTH_TAG", "test-owner-attestation")

@@ -131,7 +131,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 			}
 			m := testMessage(t, "a", 1)
 			m.Content = "write-permission"
-			_ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
+			_, _ = a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
 			if e := a.processPending(context.Background()); e != nil {
 				t.Fatal(e)
 			}
@@ -187,7 +187,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 		m := testMessage(t, "d", 10)
 		m.Content = "schedule-native-create"
 		m.ScheduleAllowed = true
-		if err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 10, []Message{m}, "thread"); err != nil {
+		if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 10, []Message{m}, "thread"); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.processPending(context.Background()); err != nil {

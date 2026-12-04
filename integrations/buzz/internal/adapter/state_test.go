@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestStateMigrationAndBackendBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	m := testMessage(t, "a", 10)
-	_, e = db.Exec(`INSERT INTO inbox_messages(message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content) VALUES(?,?,?,?,?,?,?,?)`, m.ID, m.conversation("thread"), m.Channel, m.ID, m.Created, m.Author, m.Kind, m.Content)
+	_, e = db.Exec(`INSERT INTO inbox_messages(message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content) VALUES(?,?,?,?,?,?,?,?)`, "legacy-"+m.ID, m.conversation("thread"), m.Channel, m.ID, m.Created, m.Author, m.Kind, m.Content)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -74,8 +75,9 @@ func TestStateMigrationAndBackendBoundary(t *testing.T) {
 func TestStateDedupAndInterruptedBoundaries(t *testing.T) {
 	s := testState(t)
 	m1, m2 := testMessage(t, "a", 10), testMessage(t, "b", 11)
-	if e := s.EnqueueAndAdvance(context.Background(), "channel", 11, []Message{m1, m2, m1}, "thread"); e != nil {
-		t.Fatal(e)
+	admitted, e := s.EnqueueAndAdvance(context.Background(), "channel", 11, []Message{m1, m2, m1}, "thread")
+	if e != nil || !slices.Equal(admitted, []string{m1.ID, m2.ID}) {
+		t.Fatal("expected only the newly inserted event IDs", admitted, e)
 	}
 	pending, e := s.Pending()
 	if e != nil || len(pending) != 2 {
@@ -108,8 +110,8 @@ func TestStateCursorAtomicRollbackAndSeed(t *testing.T) {
 	if e := s.Seed(context.Background(), "channel", 50, []Message{m}); e != nil {
 		t.Fatal(e)
 	}
-	if e := s.EnqueueAndAdvance(context.Background(), "channel", 51, []Message{m}, "thread"); e != nil {
-		t.Fatal(e)
+	if admitted, e := s.EnqueueAndAdvance(context.Background(), "channel", 51, []Message{m}, "thread"); e != nil || len(admitted) != 0 {
+		t.Fatal("seeded event admitted for acknowledgement", admitted, e)
 	}
 	p, _ := s.Pending()
 	if len(p) != 0 {
@@ -120,8 +122,8 @@ func TestStateCursorAtomicRollbackAndSeed(t *testing.T) {
 		t.Fatal(e)
 	}
 	m.ID = strings.Repeat("b", 64)
-	if e = s.EnqueueAndAdvance(context.Background(), "channel", 99, []Message{m}, "thread"); e == nil {
-		t.Fatal("expected rollback")
+	if admitted, err := s.EnqueueAndAdvance(context.Background(), "channel", 99, []Message{m}, "thread"); err == nil || len(admitted) != 0 {
+		t.Fatal("rolled-back event admitted for acknowledgement", admitted, err)
 	}
 	p, _ = s.Pending()
 	cursor, _, _ := s.Cursor("channel")
@@ -132,7 +134,7 @@ func TestStateCursorAtomicRollbackAndSeed(t *testing.T) {
 func TestSavedReplyPreservesRetries(t *testing.T) {
 	s := testState(t)
 	m := testMessage(t, "a", 1)
-	_ = s.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
+	_, _ = s.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread")
 	_ = s.BeginPrompt(m.ID)
 	_ = s.SaveResponse(m.ID, "answer")
 	if e := s.BeginPrompt(m.ID); e == nil {

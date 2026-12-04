@@ -290,8 +290,17 @@ func (a *App) Drain(ctx context.Context) error {
 				eligible = append(eligible, m)
 			}
 		}
-		if e = a.State.EnqueueAndAdvance(ctx, channel.ID, cursor, eligible, a.Config.Adapter.SessionScope); e != nil {
+		admitted, e := a.State.EnqueueAndAdvance(ctx, channel.ID, cursor, eligible, a.Config.Adapter.SessionScope)
+		if e != nil {
 			return e
+		}
+		if a.Config.Buzz.Acknowledgement.Enabled {
+			for _, id := range admitted {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				a.acknowledge(ctx, id)
+			}
 		}
 	}
 	return a.processPending(ctx)
@@ -301,15 +310,14 @@ func (a *App) processPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Acknowledge the admitted batch before a long ACP turn can delay feedback
-	// for the other messages. Saved replies and unauthorized senders are skipped.
+	// Recover receipts interrupted between inbox commit and acknowledgement.
 	if a.Config.Buzz.Acknowledgement.Enabled {
 		for _, message := range messages {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			if message.Response == nil && a.Config.eligible(message.Message) {
-				a.acknowledge(ctx, message)
+				a.acknowledge(ctx, message.ID)
 			}
 		}
 	}
@@ -353,10 +361,10 @@ func (a *App) processPending(ctx context.Context) error {
 	return nil
 }
 
-func (a *App) acknowledge(ctx context.Context, message Pending) {
-	claimed, err := a.State.ClaimAcknowledgement(ctx, message.Key)
+func (a *App) acknowledge(ctx context.Context, eventID string) {
+	claimed, err := a.State.ClaimAcknowledgement(ctx, eventID)
 	if err != nil {
-		slog.Warn("Buzz receipt reaction could not be recorded; continuing task", "event_id", message.ID, "category", category(err), "detail", a.Config.redact(err.Error()))
+		slog.Warn("Buzz receipt reaction could not be recorded; continuing task", "event_id", eventID, "category", category(err), "detail", a.Config.redact(err.Error()))
 		return
 	}
 	if !claimed {
@@ -364,11 +372,12 @@ func (a *App) acknowledge(ctx context.Context, message Pending) {
 	}
 	bounded, cancel := context.WithTimeout(ctx, seconds(a.Config.Buzz.Acknowledgement.Timeout))
 	defer cancel()
-	if err = a.Buzz.React(bounded, message.ID, a.Config.Buzz.Acknowledgement.Emoji); err != nil {
-		slog.Warn("Buzz receipt reaction unavailable; continuing task", "event_id", message.ID, "category", category(err), "detail", a.Config.redact(err.Error()))
+	started := time.Now()
+	if err = a.Buzz.React(bounded, eventID, a.Config.Buzz.Acknowledgement.Emoji); err != nil {
+		slog.Warn("Buzz receipt reaction unavailable; continuing task", "event_id", eventID, "duration", time.Since(started), "category", category(err), "detail", a.Config.redact(err.Error()))
 		return
 	}
-	slog.Info("Buzz receipt reaction sent", "event_id", message.ID, "emoji", a.Config.Buzz.Acknowledgement.Emoji)
+	slog.Info("Buzz receipt reaction sent", "event_id", eventID, "emoji", a.Config.Buzz.Acknowledgement.Emoji, "duration", time.Since(started))
 }
 
 func (a *App) processMessage(ctx context.Context, message Pending) error {
