@@ -147,7 +147,12 @@ func setupFeedbackPlugin(t *testing.T, c *Client, workspace, dir, mode, plugin s
 
 func putFeedbackMessage(t *testing.T, dir string, n int, text string) {
 	t.Helper()
-	msg := channelproto.Message{ID: strconv.Itoa(n), Sender: "alice", Conversation: "alice", Context: "fixture-context", Text: text, CreatedMS: time.Now().UnixMilli()}
+	putFeedbackMessageAt(t, dir, n, text, time.Now().UnixMilli())
+}
+
+func putFeedbackMessageAt(t *testing.T, dir string, n int, text string, createdMS int64) {
+	t.Helper()
+	msg := channelproto.Message{ID: strconv.Itoa(n), Sender: "alice", Conversation: "alice", Context: "fixture-context", Text: text, CreatedMS: createdMS}
 	body, _ := json.Marshal(msg)
 	target := filepath.Join(dir, fmt.Sprintf("in-%d.json", n))
 	if err := os.WriteFile(target+".tmp", body, 0600); err != nil {
@@ -363,7 +368,17 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	}
 	defer c.Close()
 	setupFeedbackPlugin(t, c, workspace, dir, "native", plugin)
-	putFeedbackMessage(t, dir, 1, "fetch")
+	firstCreatedMS := time.Now().UnixMilli()
+	if plugin == "feishu" {
+		// Send at the first valid provider timestamp after binding. The host
+		// clock can still be in the preceding millisecond when login returns.
+		if err := c.store.DB().QueryRowContext(t.Context(),
+			`SELECT json_extract(config, '$.active_since_ms') FROM harness_channels WHERE id='native-test'`,
+		).Scan(&firstCreatedMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFeedbackMessageAt(t, dir, 1, "fetch", firstCreatedMS)
 	first := feedbackReply(t, dir, 1)
 	code := regexp.MustCompile(`/approve ([A-Z2-7]{12})`).FindStringSubmatch(first.Text)
 	if len(code) != 2 || !strings.Contains(first.Text, "直接发送 /approve") || toolCalls.Load() != 0 {
@@ -376,17 +391,21 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	// the host's durable delivery receipt before simulating the human response.
 	ctx, cancel := context.WithTimeout(t.Context(), feedbackWaitTimeout)
 	defer cancel()
+	var confirmationSentMS int64
 	for {
 		var sent bool
-		if err := c.store.DB().QueryRowContext(ctx, `SELECT status='sent' FROM harness_channel_messages WHERE instance='native-test' AND id='1'`).Scan(&sent); err != nil {
+		if err := c.store.DB().QueryRowContext(ctx, `SELECT status='sent',confirmation_sent_ms FROM harness_channel_messages WHERE instance='native-test' AND id='1'`).Scan(&sent, &confirmationSentMS); err != nil {
 			t.Fatal(err)
 		}
 		if sent {
+			if confirmationSentMS == 0 {
+				t.Fatal("permission notice lacks a delivery timestamp")
+			}
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	putFeedbackMessage(t, dir, 2, command)
+	putFeedbackMessageAt(t, dir, 2, command, max(firstCreatedMS, confirmationSentMS)+1)
 	final := feedbackReply(t, dir, 2)
 	if command == "/deny" {
 		if !strings.Contains(final.Text, "已拒绝本次工具调用") || !strings.Contains(final.Text, "resumed answer") || toolCalls.Load() != 0 || modelCalls.Load() != 2 {
