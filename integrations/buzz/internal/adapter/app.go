@@ -110,6 +110,7 @@ func (a *App) activity(ctx context.Context, value string) {
 	_, _ = a.Buzz.write(bounded, []string{"users", "set-status", "--text", value}, "")
 }
 func (a *App) Run(ctx context.Context, once bool) error {
+	started := time.Now().Unix()
 	if err := a.Agent.Open(ctx); err != nil {
 		return fmt.Errorf("initialize Go ACP v2: %w", err)
 	}
@@ -124,7 +125,11 @@ func (a *App) Run(ctx context.Context, once bool) error {
 	}
 	a.Observer = observer
 	a.lifecycle(ctx, true)
-	slog.Info("Buzz adapter ready; starting message polling", "presence_enabled", a.Config.Buzz.Lifecycle.Presence, "status_enabled", a.Config.Buzz.Lifecycle.Status)
+	if once || a.Config.Adapter.ReceiveMode == "poll" {
+		slog.Info("Buzz adapter ready; starting message polling", "presence_enabled", a.Config.Buzz.Lifecycle.Presence, "status_enabled", a.Config.Buzz.Lifecycle.Status)
+	} else {
+		slog.Info("Buzz adapter ready; starting subscription receiver")
+	}
 	defer func() {
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -185,6 +190,9 @@ func (a *App) Run(ctx context.Context, once bool) error {
 		}
 	}()
 	defer func() { cancelDelivery(); <-deliveryDone }()
+	if a.Config.Adapter.ReceiveMode == "auto" {
+		return a.runSubscriptionInbox(ctx, started)
+	}
 	for {
 		if err = a.Drain(ctx); err != nil {
 			if ctx.Err() != nil {
@@ -244,55 +252,9 @@ func (a *App) Drain(ctx context.Context) error {
 		return err
 	}
 	for _, channel := range channels {
-		cursor, exists, e := a.State.Cursor(channel.ID)
-		if e != nil {
-			return e
-		}
-		if !exists && !a.Config.Adapter.Replay {
-			latest, e := a.Buzz.Messages(ctx, channel, 1, nil, nil)
-			if e != nil {
-				return e
-			}
-			if len(latest) == 0 {
-				if e = a.State.Seed(ctx, channel.ID, 0, nil); e != nil {
-					return e
-				}
-				continue
-			}
-			cursor = latest[len(latest)-1].Created
-			since := max(cursor-1, 0)
-			snapshot, e := a.readPages(ctx, channel, &since)
-			if e != nil {
-				return e
-			}
-			for _, m := range snapshot {
-				cursor = max(cursor, m.Created)
-			}
-			if e = a.State.Seed(ctx, channel.ID, cursor, snapshot); e != nil {
-				return e
-			}
-			continue
-		}
-		var since *int64
-		if exists {
-			value := max(cursor-1, 0)
-			since = &value
-		}
-		messages, e := a.readPages(ctx, channel, since)
-		if e != nil {
-			return e
-		}
-		eligible := []Message{}
-		for _, m := range messages {
-			cursor = max(cursor, m.Created)
-			if a.Config.eligible(m) {
-				m.ScheduleAllowed = a.Config.Deerflow.ScheduleFullAccess && !a.Config.Buzz.AllowAnySender
-				eligible = append(eligible, m)
-			}
-		}
-		admitted, e := a.State.EnqueueAndAdvance(ctx, channel.ID, cursor, eligible, a.Config.Adapter.SessionScope)
-		if e != nil {
-			return e
+		admitted, err := a.pollChannel(ctx, channel, nil)
+		if err != nil {
+			return err
 		}
 		if a.Config.Buzz.Acknowledgement.Enabled {
 			for _, id := range admitted {
@@ -305,6 +267,68 @@ func (a *App) Drain(ctx context.Context) error {
 	}
 	return a.processPending(ctx)
 }
+
+func (a *App) pollChannel(ctx context.Context, channel Channel, startup *int64) ([]string, error) {
+	cursor, exists, err := a.State.Cursor(channel.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists && !a.Config.Adapter.Replay && startup == nil {
+		latest, err := a.Buzz.Messages(ctx, channel, 1, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(latest) == 0 {
+			return nil, a.State.Seed(ctx, channel.ID, 0, nil)
+		}
+		cursor = latest[len(latest)-1].Created
+		since := max(cursor-1, 0)
+		snapshot, err := a.readPages(ctx, channel, &since)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range snapshot {
+			cursor = max(cursor, m.Created)
+		}
+		return nil, a.State.Seed(ctx, channel.ID, cursor, snapshot)
+	}
+	seed := !exists && !a.Config.Adapter.Replay
+	if seed {
+		cursor = *startup
+	}
+	var since *int64
+	if exists || seed {
+		value := max(cursor-1, 0)
+		since = &value
+	}
+	messages, err := a.readPages(ctx, channel, since)
+	if err != nil {
+		return nil, err
+	}
+	if seed {
+		// Keep the overlap second from being replayed, but include the first
+		// message of a DM created while discovery or subscription was starting.
+		split := sort.Search(len(messages), func(i int) bool { return messages[i].Created >= cursor })
+		if err = a.State.Seed(ctx, channel.ID, cursor, messages[:split]); err != nil {
+			return nil, err
+		}
+		messages = messages[split:]
+	}
+	eligible := make([]Message, 0, len(messages))
+	for _, m := range messages {
+		cursor = max(cursor, m.Created)
+		if a.Config.eligible(m) {
+			eligible = append(eligible, a.admittedMessage(m))
+		}
+	}
+	return a.State.EnqueueAndAdvance(ctx, channel.ID, cursor, eligible, a.Config.Adapter.SessionScope)
+}
+
+func (a *App) admittedMessage(m Message) Message {
+	m.ScheduleAllowed = a.Config.Deerflow.ScheduleFullAccess && !a.Config.Buzz.AllowAnySender
+	return m
+}
+
 func (a *App) processPending(ctx context.Context) error {
 	messages, err := a.State.Pending()
 	if err != nil {
@@ -321,6 +345,11 @@ func (a *App) processPending(ctx context.Context) error {
 			}
 		}
 	}
+	return a.processMessages(ctx, messages)
+}
+
+func (a *App) processMessages(ctx context.Context, messages []Pending) error {
+	var err error
 	for _, message := range messages {
 		if ctx.Err() != nil {
 			return ctx.Err()

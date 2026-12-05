@@ -70,6 +70,8 @@ progress_max_tools = 12
 path = "./data/adapter.sqlite3"
 
 [adapter]
+# auto uses live WebSocket events and falls back to polling during outages.
+receive_mode = "auto"
 poll_interval_seconds = 4
 max_poll_pages = 20
 replay_existing = false

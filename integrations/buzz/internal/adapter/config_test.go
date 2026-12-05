@@ -62,6 +62,8 @@ func TestConfigPolicies(t *testing.T) {
 		{"bad auth", func(c *Config) {}, testSecret, "secret-value", false},
 		{"bad relay", func(c *Config) { c.Buzz.RelayURL = "file:///tmp" }, testSecret, "", false},
 		{"bad limits", func(c *Config) { c.Adapter.MaxPages = 0 }, testSecret, "", false},
+		{"polling only", func(c *Config) { c.Adapter.ReceiveMode = "poll" }, testSecret, "", true},
+		{"unknown receive mode", func(c *Config) { c.Adapter.ReceiveMode = "other" }, testSecret, "", false},
 		{"custom receipt emoji", func(c *Config) { c.Buzz.Acknowledgement.Emoji = "👍" }, testSecret, "", true},
 		{"empty receipt emoji", func(c *Config) { c.Buzz.Acknowledgement.Emoji = "  " }, testSecret, "", false},
 		{"disabled receipt", func(c *Config) { c.Buzz.Acknowledgement.Enabled = false; c.Buzz.Acknowledgement.Emoji = "" }, testSecret, "", true},

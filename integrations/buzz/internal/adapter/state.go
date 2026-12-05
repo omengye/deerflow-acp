@@ -58,7 +58,7 @@ func OpenState(path string) (*State, error) {
 			return nil, err
 		}
 	}
-	for _, column := range []struct{ table, name, definition string }{{"inbox_messages", "tags_json", "TEXT NOT NULL DEFAULT '[]'"}, {"inbox_messages", "acknowledgement_attempted", "INTEGER NOT NULL DEFAULT 0"}, {"inbox_messages", "schedule_allowed", "INTEGER NOT NULL DEFAULT 0"}, {"sessions", "backend_id", "TEXT NOT NULL DEFAULT ''"}} {
+	for _, column := range []struct{ table, name, definition string }{{"inbox_messages", "tags_json", "TEXT NOT NULL DEFAULT '[]'"}, {"inbox_messages", "acknowledgement_attempted", "INTEGER NOT NULL DEFAULT 0"}, {"inbox_messages", "receipt_finished", "INTEGER NOT NULL DEFAULT 0"}, {"inbox_messages", "schedule_allowed", "INTEGER NOT NULL DEFAULT 0"}, {"sessions", "backend_id", "TEXT NOT NULL DEFAULT ''"}} {
 		rows, e := db.Query("PRAGMA table_info(" + column.table + ")")
 		if e != nil {
 			return nil, e
@@ -125,6 +125,12 @@ func (s *State) SeedCursor(channel string, created int64) error {
 // Return newly admitted event IDs for acknowledgement after the inbox and
 // cursor have committed together.
 func (s *State) EnqueueAndAdvance(ctx context.Context, channel string, created int64, messages []Message, scope string) ([]string, error) {
+	return s.enqueue(ctx, channel, &created, messages, scope)
+}
+
+// Live events can arrive out of order. Only a complete history scan advances
+// the recovery cursor, even when a newer live event is already in the inbox.
+func (s *State) enqueue(ctx context.Context, channel string, cursor *int64, messages []Message, scope string) ([]string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -155,8 +161,10 @@ func (s *State) EnqueueAndAdvance(ctx context.Context, channel string, created i
 			admitted = append(admitted, m.ID)
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO channel_cursors(channel_id,created_at) VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET created_at=MAX(channel_cursors.created_at,excluded.created_at),updated_at=CURRENT_TIMESTAMP`, channel, created); err != nil {
-		return nil, err
+	if cursor != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO channel_cursors(channel_id,created_at) VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET created_at=MAX(channel_cursors.created_at,excluded.created_at),updated_at=CURRENT_TIMESTAMP`, channel, *cursor); err != nil {
+			return nil, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
@@ -180,7 +188,16 @@ func (s *State) Seed(ctx context.Context, channel string, created int64, message
 	return tx.Commit()
 }
 func (s *State) Pending() ([]Pending, error) {
-	rows, err := s.db.Query(`SELECT message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content,is_dm,attempts,response_content,tags_json,schedule_allowed FROM inbox_messages WHERE status='pending' ORDER BY created_at,message_key LIMIT 100`)
+	return s.pending("")
+}
+
+const (
+	awaitingReceipt = " AND receipt_finished=0 AND response_content IS NULL"
+	readyForModel   = " AND (receipt_finished=1 OR response_content IS NOT NULL)"
+)
+
+func (s *State) pending(stage string) ([]Pending, error) {
+	rows, err := s.db.Query(`SELECT message_key,conversation_key,channel_id,event_id,created_at,author_pubkey,kind,content,is_dm,attempts,response_content,tags_json,schedule_allowed FROM inbox_messages WHERE status='pending'` + stage + ` ORDER BY created_at,message_key LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}
@@ -204,6 +221,10 @@ func (s *State) Pending() ([]Pending, error) {
 		result = append(result, p)
 	}
 	return result, rows.Err()
+}
+func (s *State) finishReceipt(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE inbox_messages SET receipt_finished=1 WHERE message_key=? AND status='pending'`, key)
+	return err
 }
 func (s *State) Session(conversation, workspace, backend string) (string, error) {
 	var id, oldWorkspace, oldBackend string

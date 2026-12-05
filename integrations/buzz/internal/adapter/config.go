@@ -74,6 +74,7 @@ type Config struct {
 		ScheduleFullAccess bool              `toml:"schedule_full_access"`
 	} `toml:"deerflow"`
 	Adapter struct {
+		ReceiveMode   string  `toml:"receive_mode"`
 		Replay        bool    `toml:"replay_existing"`
 		PollInterval  float64 `toml:"poll_interval_seconds"`
 		MaxPages      int     `toml:"max_poll_pages"`
@@ -122,6 +123,7 @@ func Defaults() Config {
 	c.Deerflow.Workspace = "."
 	c.Deerflow.Timeout = 120
 	c.Deerflow.PermissionPolicy = "deny"
+	c.Adapter.ReceiveMode = "auto"
 	c.Adapter.PollInterval = 4
 	c.Adapter.MaxPages = 20
 	c.Adapter.RetryAttempts = 3
@@ -376,6 +378,9 @@ func (c *Config) Validate(secret, auth string) error {
 	}
 	if c.Adapter.SessionScope != "thread" && c.Adapter.SessionScope != "channel" {
 		return errors.New("adapter.session_scope must be thread or channel")
+	}
+	if c.Adapter.ReceiveMode != "auto" && c.Adapter.ReceiveMode != "poll" {
+		return errors.New("adapter.receive_mode must be auto or poll")
 	}
 	if c.Buzz.Acknowledgement.Enabled && strings.TrimSpace(c.Buzz.Acknowledgement.Emoji) == "" {
 		return errors.New("buzz.acknowledgement.emoji must not be empty when enabled")

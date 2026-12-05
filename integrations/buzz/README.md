@@ -1,6 +1,6 @@
 # Buzz → DeerFlow Go 适配器
 
-原生 Go sidecar，通过官方 Buzz CLI 收发频道和私信，通过 Rust `deerflow-acp --protocol v2` 驱动 Eino Go daemon。无需 Python 或 `.venv`。适配器独立于桌面发布包，可单独更新。
+原生 Go sidecar，通过 Buzz WebSocket 订阅频道和私信，通过官方 CLI 补读历史、添加表情和发送回复，通过 Rust `deerflow-acp --protocol v2` 驱动 Eino Go daemon。无需 Python 或 `.venv`。适配器独立于桌面发布包，可单独更新。
 
 ## Windows 使用
 
@@ -42,11 +42,13 @@
 
 保留 `.env` 和 `data/adapter.sqlite3`，先停止旧适配器并备份数据库。修改旧 `adapter.toml` 中的 `[deerflow]`，删除旧 Python `command`，添加当前 `desktop_root`。启动时兼容原 SQLite 表，补充 backend 标识；游标、已处理消息和已保存回复继续保留。旧 Python 会话 ID 不会传给 Go daemon，新的对话会建立 Go 会话。数据库独占锁会阻止两个新适配器同时运行；该锁无法约束旧 Python 进程，因此必须先停旧进程。
 
-`replay_existing=false` 对首次发现的频道记录已有消息边界；后续重启沿用已保存游标。保存消息和推进游标使用同一事务，同一秒的消息重叠读取并按 event ID 去重。时间戳分页无法继续或超过 `max_poll_pages` 时保留游标并报告失败。
+默认的 `[adapter] receive_mode = "auto"` 使用 NIP-42 身份验证，按已加入的会话订阅消息，校验事件签名、频道和发送者。成员变更通知会刷新订阅，每分钟也会刷新会话列表。连接中断时按 `poll_interval_seconds` 轮询并自动重连。订阅就绪、重连及每十分钟会按频道游标补读，按 event ID 去重。只有完整分页并持久化消息后才推进补读游标，单条推送可以先入库。
+
+在订阅模式下，`replay_existing=false` 对启动时没有游标的会话从本次启动时刻开始收件。随后新发现的私信从上次成功发现会话的时间补读，覆盖两次发现之间发来的第一条消息。已有会话沿用各自的游标。`receive_mode = "poll"` 可切换回原轮询模式。`--once` 始终执行单轮收件。
 
 ## 收到消息的表情确认
 
-适配器轮询到符合发送者、提及和消息类型规则的新消息后，先将当前会话的消息写入收件箱，再向 Buzz 发送 👀 回执，然后继续读取下一个会话。本轮收件结束后，适配器依次向 ACP 提交任务。首次启动跳过的历史消息不会触发回执。
+符合接收规则的新消息先写入 SQLite 收件箱。独立的回执任务立即给原消息添加 👀，该消息的回执尝试结束后才进入模型队列。上一条消息的模型回复仍在生成时，适配器也能接收并确认下一条消息。
 
 旧配置无需补充字段即可启用。可以在 `adapter.toml` 中自定义或关闭：
 
@@ -59,7 +61,7 @@ timeout_seconds = 3
 
 设置 `enabled = false` 可关闭。启动检查在启用时验证本地 CLI 的 `reactions add --help`。表情使用独立超时，失败只记录日志，继续向 ACP 提交任务。每条消息在发送表情前保存尝试标记，丢失确认、任务重试或适配器重启均不会再次自动发送；明确可重试的连接错误仍可在该次超时范围内重试。若恰好在保存标记后崩溃，该消息可能没有表情，但任务仍可正常处理。
 
-适配器仍按 `poll_interval_seconds` 轮询，任务执行期间的新消息在下一轮读取后才会确认。此表情表示收到任务，最终结果仍以线程回复为准。
+日志中的 `Buzz realtime subscriptions ready` 表示已建立实时订阅。`Buzz message admitted` 记录推送到达时间，`Buzz receipt reaction sent` 的 `duration` 是向 Buzz 发表情的耗时。结合消息的 `created_at` 可以分别测量收件和回执。
 
 启动日志包含 `acknowledgement_enabled=true` 和确认表情；发送成功时记录 `Buzz receipt reaction sent`，失败时记录 event ID、错误分类和脱敏后的具体原因。若源码已有该功能，但启动日志缺少确认表情字段，检查是否仍在运行旧 EXE。`start.ps1` 优先运行同目录的 `buzz-deerflow-adapter.exe`，不存在时才使用 `bin/buzz-deerflow-adapter.exe`；修改源码后必须重新构建并重启，单改配置不会更新旧程序。
 

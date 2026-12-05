@@ -8,7 +8,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
 	"log/slog"
-	"strings"
+
 	"sync"
 	"time"
 )
@@ -30,7 +30,7 @@ type Observer struct {
 	done            chan struct{}
 	mu              sync.Mutex
 	seq             map[string]uint64
-	connection      *websocket.Conn
+	connection      *relayConn
 	conversationKey [32]byte
 }
 
@@ -129,81 +129,13 @@ func (o *Observer) event(frame observerFrame) (nostr.Event, error) {
 	err = event.Sign(o.config.PrivateKey)
 	return event, err
 }
-func (o *Observer) read(ctx context.Context) ([]json.RawMessage, error) {
-	_, raw, err := o.connection.Read(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var frame []json.RawMessage
-	if json.Unmarshal(raw, &frame) != nil || len(frame) == 0 {
-		return nil, errors.New("invalid relay frame")
-	}
-	return frame, nil
-}
-func (o *Observer) waitOK(ctx context.Context, id string) error {
-	for {
-		frame, err := o.read(ctx)
-		if err != nil {
-			return err
-		}
-		var kind string
-		_ = json.Unmarshal(frame[0], &kind)
-		if kind == "OK" && len(frame) >= 4 {
-			var received string
-			var accepted bool
-			_ = json.Unmarshal(frame[1], &received)
-			_ = json.Unmarshal(frame[2], &accepted)
-			if received != id {
-				continue
-			}
-			if !accepted {
-				return errors.New("relay rejected observer event")
-			}
-			return nil
-		}
-		if kind == "NOTICE" {
-			return errors.New("relay observer notice")
-		}
-	}
-}
 func (o *Observer) connect(ctx context.Context) error {
 	if o.connection != nil {
 		return nil
 	}
-	relay := strings.Replace(strings.Replace(o.config.Buzz.RelayURL, "https://", "wss://", 1), "http://", "ws://", 1)
-	connection, _, err := websocket.Dial(ctx, relay, nil)
-	if err != nil {
-		return err
-	}
-	o.connection = connection
-	connection.SetReadLimit(1 << 20)
-	for {
-		frame, e := o.read(ctx)
-		if e != nil {
-			return e
-		}
-		var kind string
-		_ = json.Unmarshal(frame[0], &kind)
-		if kind != "AUTH" || len(frame) < 2 {
-			continue
-		}
-		var challenge string
-		if json.Unmarshal(frame[1], &challenge) != nil {
-			return errors.New("invalid relay auth challenge")
-		}
-		event := nostr.Event{CreatedAt: nostr.Now(), Kind: 22242, Tags: nostr.Tags{{"relay", relay}, {"challenge", challenge}}}
-		if len(o.config.AuthTag) > 0 {
-			event.Tags = append(event.Tags, nostr.Tag(o.config.AuthTag))
-		}
-		if e = event.Sign(o.config.PrivateKey); e != nil {
-			return e
-		}
-		raw, _ := json.Marshal([]any{"AUTH", event})
-		if e = connection.Write(ctx, websocket.MessageText, raw); e != nil {
-			return e
-		}
-		return o.waitOK(ctx, event.ID)
-	}
+	conn, err := dialRelay(ctx, o.config)
+	o.connection = conn
+	return err
 }
 func (o *Observer) disconnect() {
 	if o.connection != nil {
@@ -228,7 +160,7 @@ func (o *Observer) worker(ctx context.Context) {
 				raw, _ := json.Marshal([]any{"EVENT", event})
 				err = o.connection.Write(deadline, websocket.MessageText, raw)
 				if err == nil {
-					err = o.waitOK(deadline, event.ID)
+					err = o.connection.waitOK(deadline, event.ID)
 				}
 			}
 			cancel()
