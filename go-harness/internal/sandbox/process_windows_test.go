@@ -2,9 +2,11 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -129,6 +131,85 @@ func TestWindowsDescendantLifetimeRejectsReusedParents(t *testing.T) {
 		if got := withinParentLifetime(tc.child, tc.parent, tc.exited); got != tc.want {
 			t.Errorf("lifetime %+v: got %v", tc, got)
 		}
+	}
+}
+
+func TestWindowsDescendantDiscoveryRejectsStaleParentBeforeOpen(t *testing.T) {
+	parent := windows.CurrentProcess()
+	created, _, err := processLifetime(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := windowsProcessIdentity{windows.GetCurrentProcessId(), created}
+	tree := windowsTree{owned: []windowsOwnedProcess{{leader, parent}}}
+	stale := windowsProcessIdentity{pid: leader.pid + 1, created: created - 1}
+	children := map[uint32][]windowsProcessIdentity{leader.pid: {stale}}
+	var opened []windowsProcessIdentity
+	deny := func(id windowsProcessIdentity) (windows.Handle, error) {
+		opened = append(opened, id)
+		return 0, windows.ERROR_ACCESS_DENIED
+	}
+	if err := tree.trackDescendants(children, deny); err != nil || len(opened) != 0 {
+		t.Fatalf("stale child of recycled parent PID: opened=%v err=%v", opened, err)
+	}
+	child := windowsProcessIdentity{pid: leader.pid + 2, created: created + 1}
+	children[leader.pid] = append(children[leader.pid], child)
+	if err := tree.trackDescendants(children, deny); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || !slices.Equal(opened, []windowsProcessIdentity{child}) {
+		t.Fatalf("unconfirmed child: opened=%v err=%v", opened, err)
+	}
+}
+
+func TestWindowsProcessSnapshotMatchesHandleIdentity(t *testing.T) {
+	children, err := windowsProcessChildren()
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, _, err := processLifetime(windows.CurrentProcess())
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := windowsProcessIdentity{windows.GetCurrentProcessId(), created}
+	if !slices.Contains(children[uint32(os.Getppid())], self) {
+		t.Fatal("snapshot did not identify the running test process")
+	}
+	self.created-- // The current PID no longer identifies this snapshot entry.
+	handle, err := self.openForCleanup()
+	if handle != 0 {
+		windows.CloseHandle(handle)
+	}
+	if err != nil || handle != 0 {
+		t.Fatalf("reused PID returned handle %v, err=%v", handle, err)
+	}
+}
+
+func TestWindowsObservationHandleRequiresConfirmedExit(t *testing.T) {
+	request := helperRequest(t, "sleep")
+	cmd := exec.Command(request.Executable, request.Args...)
+	cmd.Env = append(os.Environ(), "DEERFLOW_SANDBOX_HELPER=1")
+	hideTestProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	pid := uint32(cmd.Process.Pid)
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	created, _, err := processLifetime(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := windowsTree{owned: []windowsOwnedProcess{{windowsProcessIdentity{pid, created}, handle}}}
+	if err := tree.terminateDescendants(time.Now().Add(50 * time.Millisecond)); err == nil {
+		t.Fatal("confirmed exit of a live process with an observation-only handle")
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.terminateDescendants(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("could not confirm the fixture's exit: %v", err)
 	}
 }
 

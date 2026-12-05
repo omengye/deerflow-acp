@@ -18,8 +18,12 @@ type windowsTree struct {
 }
 
 type windowsOwnedProcess struct {
+	windowsProcessIdentity
+	handle windows.Handle
+}
+
+type windowsProcessIdentity struct {
 	pid     uint32
-	handle  windows.Handle
 	created uint64
 }
 
@@ -70,7 +74,7 @@ func (t *windowsTree) afterStart(cmd *exec.Cmd) error {
 	}
 	// Keep the leader's identity after Cmd.Wait closes its handle. Packaged
 	// execution aliases may activate brokered children outside this Job.
-	t.owned = append(t.owned, windowsOwnedProcess{uint32(cmd.Process.Pid), process, created})
+	t.owned = append(t.owned, windowsOwnedProcess{windowsProcessIdentity{uint32(cmd.Process.Pid), created}, process})
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
 	if err != nil {
 		return err
@@ -156,23 +160,81 @@ func processLifetime(handle windows.Handle) (created, exited uint64, err error) 
 		uint64(end.HighDateTime)<<32 | uint64(end.LowDateTime), nil
 }
 
+// Snapshot creation times together with parent PIDs. An old process can still
+// list the command's recycled PID as its parent and can deny even query access.
+func windowsProcessChildren() (map[uint32][]windowsProcessIdentity, error) {
+	var buffer []byte
+	for size := uint32(512 << 10); ; {
+		buffer = make([]byte, size)
+		var used uint32
+		err := windows.NtQuerySystemInformation(windows.SystemProcessInformation, unsafe.Pointer(&buffer[0]), size, &used)
+		if err == windows.STATUS_INFO_LENGTH_MISMATCH && used > size {
+			size = used
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if used > size {
+			return nil, fmt.Errorf("invalid Windows process snapshot size")
+		}
+		buffer = buffer[:used]
+		break
+	}
+	children := make(map[uint32][]windowsProcessIdentity)
+	entrySize := uint32(unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{}))
+	for len(buffer) >= int(entrySize) {
+		entry := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buffer[0]))
+		parent := uint32(entry.InheritedFromUniqueProcessID)
+		children[parent] = append(children[parent], windowsProcessIdentity{uint32(entry.UniqueProcessID), uint64(entry.CreateTime)})
+		next := entry.NextEntryOffset
+		if next == 0 {
+			return children, nil
+		}
+		if next < entrySize || next > uint32(len(buffer)) {
+			break
+		}
+		buffer = buffer[next:]
+	}
+	return nil, fmt.Errorf("invalid Windows process snapshot entry")
+}
+
+// Recheck the identity on the handle that will actually be used. The PID
+// may have been recycled since the snapshot.
+func (id windowsProcessIdentity) openForCleanup() (windows.Handle, error) {
+	const observe = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE
+	handle, err := windows.OpenProcess(observe|windows.PROCESS_TERMINATE, false, id.pid)
+	if err == windows.ERROR_ACCESS_DENIED {
+		// The Job may still terminate this process. Retain a handle so its
+		// exit must be confirmed even when direct termination is denied.
+		handle, err = windows.OpenProcess(observe, false, id.pid)
+	}
+	if err == windows.ERROR_INVALID_PARAMETER {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	created, _, err := processLifetime(handle)
+	if err != nil || created != id.created {
+		windows.CloseHandle(handle)
+		return 0, err
+	}
+	return handle, nil
+}
+
 func (t *windowsTree) discoverDescendants() error {
 	if len(t.owned) == 0 {
 		return nil
 	}
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	children, err := windowsProcessChildren()
 	if err != nil {
 		return err
 	}
-	defer windows.CloseHandle(snapshot)
-	children := make(map[uint32][]uint32)
-	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
-	}
-	if err != windows.ERROR_NO_MORE_FILES {
-		return err
-	}
+	return t.trackDescendants(children, windowsProcessIdentity.openForCleanup)
+}
+
+func (t *windowsTree) trackDescendants(children map[uint32][]windowsProcessIdentity, open func(windowsProcessIdentity) (windows.Handle, error)) error {
 	known := make(map[uint32]bool, len(t.owned))
 	for _, process := range t.owned {
 		known[process.pid] = true
@@ -183,32 +245,23 @@ func (t *windowsTree) discoverDescendants() error {
 		if err != nil {
 			return err
 		}
-		for _, pid := range children[parent.pid] {
-			if known[pid] {
+		for _, child := range children[parent.pid] {
+			if known[child.pid] || !withinParentLifetime(child.created, parent.created, exited) {
 				continue
 			}
-			handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
-			if err == windows.ERROR_INVALID_PARAMETER {
-				continue // The process exited between the snapshot and OpenProcess.
-			}
+			handle, err := open(child)
 			if err != nil {
-				return fmt.Errorf("open command descendant %d: %w", pid, err)
+				return fmt.Errorf("open command descendant %d: %w", child.pid, err)
 			}
-			created, _, err := processLifetime(handle)
-			if err != nil {
-				windows.CloseHandle(handle)
-				return err
-			}
-			if !withinParentLifetime(created, parent.created, exited) {
-				windows.CloseHandle(handle)
+			if handle == 0 {
 				continue
 			}
 			if len(t.owned) >= 16384 {
 				windows.CloseHandle(handle)
 				return fmt.Errorf("command descendant enumeration exceeds safety bound")
 			}
-			t.owned = append(t.owned, windowsOwnedProcess{pid, handle, created})
-			known[pid] = true
+			t.owned = append(t.owned, windowsOwnedProcess{child, handle})
+			known[child.pid] = true
 		}
 	}
 	return nil
