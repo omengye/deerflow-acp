@@ -259,7 +259,7 @@ func externalTaskTurns(t *testing.T, agent harness.ACPAgentConfig, live, permiss
 				if _, err := c.ApproveBackgroundTask(ctx, foreign.ID, task.ID, valid); err == nil {
 					t.Fatal("approval was accepted from an unrelated session")
 				}
-				if view := queryStatus(task.ID); view.Status != "waiting_input" || view.External == nil || view.External.Workspace != cwd {
+				if view := queryStatus(task.ID); view.Status != "waiting_input" || view.External == nil || view.External.Workspace != session.CWD {
 					t.Fatalf("parent could not inspect external approval: %+v", view)
 				}
 				if preview.ToolName != "external_acp/agy/check" || !strings.Contains(string(preview.Arguments), "marker.txt") {
@@ -318,7 +318,7 @@ func externalTaskTurns(t *testing.T, agent harness.ACPAgentConfig, live, permiss
 				t.Fatal(err)
 			}
 			for _, node := range tree.Nodes {
-				if node.TaskID == queued.ID && node.Status == status && node.OriginToolCallID != "" && node.External != nil && node.External.Agent == "agy" && node.External.Workspace == cwd && node.External.LastActivity == "" {
+				if node.TaskID == queued.ID && node.Status == status && node.OriginToolCallID != "" && node.External != nil && node.External.Agent == "agy" && node.External.Workspace == session.CWD && node.External.LastActivity == "" {
 					return
 				}
 			}
@@ -339,7 +339,7 @@ func externalTaskTurns(t *testing.T, agent harness.ACPAgentConfig, live, permiss
 			t.Fatalf("missing current workspace marker: %s", first.Result)
 		}
 		view := queryStatus(first.ID)
-		if view.External == nil || view.External.Workspace != cwd || view.External.LastActivity == "" || len(view.External.Tests) != 1 || view.External.Tests[0].Status != "completed" || len(view.External.Changes) != 1 || view.External.Changes[0].Path != "fixture-result.txt" || view.External.Changes[0].Diff != "" {
+		if view.External == nil || view.External.Workspace != session.CWD || view.External.LastActivity == "" || len(view.External.Tests) != 1 || view.External.Tests[0].Status != "completed" || len(view.External.Changes) != 1 || view.External.Changes[0].Path != "fixture-result.txt" || view.External.Changes[0].Diff != "" {
 			t.Fatalf("incorrect task_status delivery: %+v", view.External)
 		}
 		if first.External == nil || len(first.External.Changes) != 1 || !strings.Contains(first.External.Changes[0].Diff, "fixture change") {

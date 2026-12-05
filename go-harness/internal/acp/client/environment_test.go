@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestChildProxyEnvironmentPlatforms(t *testing.T) {
@@ -77,7 +78,7 @@ func TestExternalRunAndProbeUseSameProxy(t *testing.T) {
 	if strings.Contains(string(persisted), "fixture-password") {
 		t.Fatal("serialized proxy credentials")
 	}
-	workspace := t.TempDir()
+	workspace := testutil.CanonicalTempDir(t)
 	if _, err = Probe(context.Background(), cfg, workspace); err != nil {
 		t.Fatal(err)
 	}
