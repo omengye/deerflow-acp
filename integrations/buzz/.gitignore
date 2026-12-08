@@ -1,6 +1,7 @@
 !.env.example
 /bin/
 /buzz-deerflow-adapter.exe
+/BuzzTray.exe
 /adapter.toml.bak-*
 /data/
 /.test-tmp*/

@@ -10,7 +10,9 @@
 4. 复制 `.env.example` 为 `.env`，填入已有 `BUZZ_PRIVATE_KEY` 和可选 `BUZZ_AUTH_TAG`。私钥必须与 agent 公钥匹配。
 5. 配置 `allowed_pubkeys`。留空且存在 owner attestation 时，仅接受该 owner。公共频道仍要求提及 agent 的 Nostr p-tag。显式 `allow_any_sender=true` 才允许所有发送者。
 6. 运行 `./start.ps1 -Check`。此模式只验证身份、配置和本地可执行文件，执行本地 `--help`，不连接 relay、不启动 ACP、不打开或迁移数据库。
-7. 运行 `start.bat` 或 `./start.ps1`，保持窗口运行，使用 Ctrl+C 退出。启动后会更新配置的 profile、presence 和 status；`-Once` 也会执行任务并发送回复。
+7. 双击 **BuzzTray.exe**。Windows 通知区域会出现 Buzz 蜜蜂图标，右键 **查看日志** 可以打开本次运行的日志，右键 **退出** 会关闭适配器并释放数据库。若仍有旧版命令行实例，请先在其窗口按 Ctrl+C。同一份配置重复双击只会保留一个托盘实例。
+
+启动时读取配置文件同目录的 `.env`，并按配置更新 profile、presence 和 status。自定义配置可用 `./start.ps1 -Config 'D:\路径\adapter.toml'` 启动。原有 `start.bat` 和 `start.ps1` 默认也会打开托盘。日志保存在配置文件旁的 `data/logs`，目录无写入权限时使用 `%LOCALAPPDATA%\DeerFlow\Buzz\logs`。`-Check` 和 `-Once` 继续在终端运行，后者会处理消息并发送回复。
 
 `permission_policy` 默认 `deny`，普通工具权限请求会被取消，并回复中断原因。仅在明确限制发送者后才可设置 `allow_once`，此时允许一次工具审批；不支持自动选择 allow_always。只读定时任务查询和本地单独授权的定时任务管理使用下述独立策略。
 
@@ -63,13 +65,13 @@ timeout_seconds = 3
 
 日志中的 `Buzz realtime subscriptions ready` 表示已建立实时订阅。`Buzz message admitted` 记录推送到达时间，`Buzz receipt reaction sent` 的 `duration` 是向 Buzz 发表情的耗时。结合消息的 `created_at` 可以分别测量收件和回执。
 
-启动日志包含 `acknowledgement_enabled=true` 和确认表情；发送成功时记录 `Buzz receipt reaction sent`，失败时记录 event ID、错误分类和脱敏后的具体原因。若源码已有该功能，但启动日志缺少确认表情字段，检查是否仍在运行旧 EXE。`start.ps1` 优先运行同目录的 `buzz-deerflow-adapter.exe`，不存在时才使用 `bin/buzz-deerflow-adapter.exe`；修改源码后必须重新构建并重启，单改配置不会更新旧程序。
+启动日志包含 `acknowledgement_enabled=true` 和确认表情。发送成功时记录 `Buzz receipt reaction sent`，失败时记录 event ID、错误分类和脱敏后的具体原因。若日志缺少确认表情字段，检查正在运行的 EXE。源码目录的托盘使用 `build.ps1` 更新的 `bin/buzz-deerflow-adapter.exe`，解压的发行包使用托盘同目录的适配器。修改源码后需要重新构建并重启托盘。
 
 ## 故障恢复
 
 启动日志中的 `Buzz lifecycle update unavailable` 是非致命警告，表示资料、状态或在线心跳更新失败；日志的 `operation` 和脱敏后的 `detail` 会指出具体操作和原因，适配器继续收取消息。`permission_policy=deny` 只限制 DeerFlow 工具审批，与 Buzz 鉴权无关。
 
-若 `operation="users set-presence"` 返回 `Authentication failed: error: internal error recording agent owner`，这是 Relay 在线状态鉴权流程报告的服务端错误。可临时将本地 `adapter.toml` 已有的 `[buzz.lifecycle]` 中 `presence_enabled` 改为 `false`，停止适配器后重新运行 `start.bat`。资料和状态更新仍保留，但 Buzz 不再收到在线心跳；Relay 修复后改回 `true`。不要删除数据库、更换私钥或放宽发送者与工具权限来绕过此错误。
+若 `operation="users set-presence"` 返回 `Authentication failed: error: internal error recording agent owner`，这是 Relay 在线状态鉴权流程报告的服务端错误。可临时将本地 `adapter.toml` 已有的 `[buzz.lifecycle]` 中 `presence_enabled` 改为 `false`，从托盘退出后重新打开 `BuzzTray.exe`。资料和状态更新仍保留，但 Buzz 不再收到在线心跳；Relay 修复后改回 `true`。不要删除数据库、更换私钥或放宽发送者与工具权限来绕过此错误。
 
 提交模型任务前保存 `processing` 状态，模型回复保存后才进入发送流程。Buzz 暂时不可启动、明确可重试的连接错误会重试；已经生成的回复不会再次调用模型。发送前保存 `delivering` 状态。
 

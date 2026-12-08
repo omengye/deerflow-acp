@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -23,6 +24,7 @@ func run(args []string) error {
 	envFile := flags.String("env-file", "", "environment file (default: .env beside adapter TOML)")
 	check := flags.Bool("check", false, "validate identity and local executables; no relay, ACP or database changes")
 	once := flags.Bool("once", false, "poll and process once (may execute tasks and send replies)")
+	stopOnEOF := flags.Bool("exit-on-stdin-close", false, "shut down when the supervising launcher's stdin pipe closes")
 	showVersion := flags.Bool("version", false, "print adapter version")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -49,7 +51,16 @@ func run(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *stopOnEOF {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+	}
 	if err = c.CheckDeployment(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return errors.New(c.Redact(err.Error()))
 	}
 	if *check {
@@ -73,7 +84,7 @@ func run(args []string) error {
 	}
 	defer app.Close()
 	slog.Info("Starting native Buzz adapter", "version", version, "permission_policy", c.Deerflow.PermissionPolicy, "acknowledgement_enabled", c.Buzz.Acknowledgement.Enabled, "acknowledgement_emoji", c.Buzz.Acknowledgement.Emoji)
-	if err = app.Run(ctx, *once); err != nil && !errors.Is(err, context.Canceled) {
+	if err = app.Run(ctx, *once); err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 		return errors.New(c.Redact(err.Error()))
 	}
 	return nil

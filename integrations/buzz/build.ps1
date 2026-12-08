@@ -46,6 +46,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Adapter build failed.' }
     & $exe --version
     if ($LASTEXITCODE -ne 0) { throw 'Native binary smoke check failed.' }
+    $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    $tray = Join-Path $OutputDirectory 'BuzzTray.exe'
+    $icon = Join-Path $PSScriptRoot 'tray\Buzz.ico'
+    & $compiler /nologo /target:winexe /platform:anycpu /optimize+ /warnaserror+ /codepage:65001 "/win32icon:$icon" "/resource:$icon,BuzzTray.ico" "/out:$tray" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll (Join-Path $PSScriptRoot 'tray\BuzzTray.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Windows tray build failed.' }
     foreach ($file in @('README.md', 'adapter.example.toml', '.env.example', 'start.bat', 'start.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $OutputDirectory
     }
@@ -53,7 +58,8 @@ try {
     $buildInfo = @{ version = $Version; source_commit = $sourceCommit; development = [bool]$Development; source_dirty = $dirty; platform = 'windows-amd64'; built_at = [DateTime]::UtcNow.ToString('o'); go_version = (& go version) }
     [IO.File]::WriteAllText((Join-Path $OutputDirectory 'BUILD-INFO.json'), ($buildInfo | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
     $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    [IO.File]::WriteAllText((Join-Path $OutputDirectory 'SHA256SUMS.txt'), "$exeHash  buzz-deerflow-adapter.exe`n", [Text.UTF8Encoding]::new($false))
+    $trayHash = (Get-FileHash -LiteralPath $tray -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $OutputDirectory 'SHA256SUMS.txt'), "$exeHash  buzz-deerflow-adapter.exe`n$trayHash  BuzzTray.exe`n", [Text.UTF8Encoding]::new($false))
     $zip = "$OutputDirectory.zip"
     if (Test-Path -LiteralPath $zip) { throw 'ZIP already exists.' }
     Compress-Archive -Path (Join-Path $OutputDirectory '*') -DestinationPath $zip
@@ -62,6 +68,7 @@ try {
     # Keep a source-tree launcher usable without installing a Go runtime later.
     New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'bin') | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $PSScriptRoot 'bin/buzz-deerflow-adapter.exe') -Force
+    Copy-Item -LiteralPath $tray -Destination (Join-Path $PSScriptRoot 'BuzzTray.exe') -Force
     Write-Output "ZIP: $zip"
     Write-Output "SHA256: $zipHash"
 } finally {
