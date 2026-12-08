@@ -340,7 +340,7 @@ func TestImageBudgetIgnoresBase64LengthAndSettlesUsage(t *testing.T) {
 	var estimates []int64
 	for _, data := range []string{"tiny", strings.Repeat("x", 1024*1024)} {
 		input := []*schema.Message{{Role: schema.User, UserInputMultiContent: []schema.MessageInputPart{{Type: schema.ChatMessagePartTypeImageURL, Image: &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &data, MIMEType: "image/png"}}}}}}
-		b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 10000, MaxOutputTokens: 100}}
+		b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 10000}}
 		r, _, err := b.reserve(input, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -364,7 +364,7 @@ func TestImageBudgetIgnoresBase64LengthAndSettlesUsage(t *testing.T) {
 
 func TestGeneratedImageHasBoundedOutputTokenEstimate(t *testing.T) {
 	for _, data := range []string{"tiny", strings.Repeat("x", 1024*1024)} {
-		b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 10000, MaxOutputTokens: 10000}}
+		b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 10000}}
 		r, _, err := b.reserve([]*schema.Message{{Role: schema.User, Content: "draw"}}, nil)
 		if err != nil {
 			t.Fatal(err)

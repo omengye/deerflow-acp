@@ -94,6 +94,9 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				if call == 1 && (tc == "provider-after-tool" || tc == "role-turn-limit") {
 					return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "known-effect", Type: "function", Function: schema.FunctionCall{Name: "read_workspace", Arguments: `{}`}}}}}), nil
 				}
+				if call == 2 && tc == "role-turn-limit" {
+					return limitedOutput("", "tool_calls", workspaceCall("known-effect-2", `{"value":"second"}`)), nil
+				}
 				if call == 1 || call == 2 && tc == "provider-after-tool" {
 					if tc != "provider-stream" {
 						stopped.Store(true)
@@ -119,6 +122,9 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				for _, m := range input {
 					if m.Role == schema.Tool && strings.Contains(m.Content, "completed tool receipts remain authoritative") {
 						found = true
+						if tc == "role-turn-limit" && !strings.Contains(m.Content, "iteration limit") {
+							t.Errorf("parent lost the iteration limit reason: %s", m.Content)
+						}
 					}
 				}
 				if !found {
@@ -127,10 +133,11 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				return textStream("parent handled child failure"), nil
 			}}
 			role := harness.AgentConfig{Description: "reader", SystemPrompt: "read", Tools: []string{"read_workspace"}}
+			cfg := Config{ChatModel: fake, Tools: []tool.BaseTool{underlying}, Subagents: &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": role}}}
 			if tc == "role-turn-limit" {
-				role.MaxTurns = rolePointer(1)
+				cfg.MaxIterations = 2
 			}
-			e, err := New(context.Background(), Config{ChatModel: fake, Tools: []tool.BaseTool{underlying}, Subagents: &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": role}}})
+			e, err := New(context.Background(), cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -146,8 +153,10 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
 			wantEffects := int32(0)
-			if tc == "provider-after-tool" || tc == "role-turn-limit" {
+			if tc == "provider-after-tool" {
 				wantEffects = 1
+			} else if tc == "role-turn-limit" {
+				wantEffects = 2
 			}
 			if underlying.calls.Load() != wantEffects {
 				t.Fatalf("tool calls=%d want=%d", underlying.calls.Load(), wantEffects)
@@ -157,7 +166,7 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				if event.Kind == "subagent_end" && event.Status == "failed" {
 					failed++
 				}
-				if event.Kind == "tool_end" && event.ToolCallID == "known-effect" && event.Status == "completed" {
+				if event.Kind == "tool_end" && strings.HasPrefix(event.ToolCallID, "known-effect") && event.Status == "completed" {
 					known++
 				}
 			}
@@ -165,6 +174,50 @@ func TestConfiguredRoleFailureReturnsToParentAfterJoining(t *testing.T) {
 				t.Fatalf("failed delegation=%d completed receipts=%d", failed, known)
 			}
 		})
+	}
+}
+
+func TestFreshRolePassesThirtyTurnsAndPinnedRoleKeepsItsPolicy(t *testing.T) {
+	legacy := &harness.SubagentsConfig{MaxTurns: rolePointer(20), CustomAgents: map[string]harness.AgentConfig{
+		"reader": {Description: "reader", SystemPrompt: "read", Tools: []string{"read_workspace"}, MaxTurns: rolePointer(30)},
+	}}
+	catalog, err := agents.Snapshot(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &recordingTool{}
+	fake := &scriptedModel{stream: func(_ context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+		if call == 0 {
+			return delegateReaderMessage(), nil
+		}
+		for _, msg := range input {
+			if msg.Role == schema.Tool && msg.ToolCallID == "delegate" {
+				if !strings.Contains(msg.Content, "child report") {
+					t.Errorf("child did not return its report: %s", msg.Content)
+				}
+				return textStream("parent complete"), nil
+			}
+		}
+		if call <= 30 {
+			return limitedOutput("", "tool_calls", workspaceCall(fmt.Sprintf("read-%d", call), fmt.Sprintf(`{"value":"line %d"}`, call))), nil
+		}
+		return textStream("child report"), nil
+	}}
+	e, err := New(context.Background(), Config{Model: "fixture", ChatModel: fake, Tools: []tool.BaseTool{reader}, Subagents: legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := e.Run(context.Background(), request("legacy-role-cap"), nil, allowTool)
+	if err != nil || result.StopReason != "end_turn" || reader.calls.Load() != 30 || fake.calls != 33 {
+		t.Fatalf("result=%+v err=%v reads=%d model calls=%d", result, err, reader.calls.Load(), fake.calls)
+	}
+	restored, err := e.WithRoleCatalog(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := restored.ResolveRole("reader", "fixture", nil)
+	if err != nil || spec.MaxTurns != 30 {
+		t.Fatalf("pinned role changed on restore: turns=%d err=%v", spec.MaxTurns, err)
 	}
 }
 

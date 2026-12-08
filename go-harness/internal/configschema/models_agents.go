@@ -2,6 +2,7 @@ package configschema
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -40,7 +41,6 @@ func modelAgentFields() []Field {
 		min, max  float64
 	}{
 		{"timeout_seconds", "number", .001, harness.MaxExecutionTimeoutSeconds},
-		{"max_turns", "integer", 0, 10000},
 		{"max_depth", "integer", 1, 3},
 		{"background_workers", "integer", 1, 64},
 		{"max_tasks_per_root", "integer", 1, 10000},
@@ -104,7 +104,6 @@ func roleFields() []Field {
 			min, max  float64
 		}{
 			{"timeout_seconds", "number", .001, harness.MaxExecutionTimeoutSeconds},
-			{"max_turns", "integer", 0, 10000},
 			{"model_settings/temperature", "number", 0, 2},
 			{"model_settings/max_tokens", "integer", 1, 1 << 30},
 		} {
@@ -115,6 +114,29 @@ func roleFields() []Field {
 		}
 	}
 	return fields
+}
+
+// CurrentSubagentSettings omits obsolete turn limits from the host YAML
+// projection. Other keys stay visible to the normal schema validation.
+func CurrentSubagentSettings(settings map[string]any) map[string]any {
+	current := maps.Clone(settings)
+	delete(current, "max_turns")
+	for _, key := range []string{"agents", "custom_agents"} {
+		roles, ok := settings[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		roles = maps.Clone(roles)
+		for name, value := range roles {
+			if role, ok := value.(map[string]any); ok {
+				role = maps.Clone(role)
+				delete(role, "max_turns")
+				roles[name] = role
+			}
+		}
+		current[key] = roles
+	}
+	return current
 }
 
 // Role definitions are sparse overlays: omitted/null scalars remain unset and
@@ -202,7 +224,7 @@ func validateModelReasoning(model map[string]any) error {
 	if err != nil {
 		return err
 	}
-	if err := output.Validate(0); err != nil {
+	if err := output.Validate(); err != nil {
 		return err
 	}
 	provider, _ := model["provider"].(string)

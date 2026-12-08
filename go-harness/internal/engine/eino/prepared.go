@@ -254,7 +254,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		protected[name] = req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly || e.config.PermissionMode != "" && e.config.PermissionMode.RequiresPermission(name)
 	}
 	var err error
-	p.Contract, err = e.executionContract(contracts, extensions.State, trusted)
+	p.Contract, err = e.executionContract(contracts, extensions.State, b.legacyContractOutput, trusted)
 	if err != nil {
 		return p, err
 	}
@@ -269,7 +269,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			}
 			previous := append([]*schema.ToolInfo(nil), contracts...)
 			previous[index] = legacy
-			alias, aliasErr := e.executionContract(previous, extensions.State, trusted)
+			alias, aliasErr := e.executionContract(previous, extensions.State, b.legacyContractOutput, trusted)
 			if aliasErr != nil {
 				return p, aliasErr
 			}
@@ -393,7 +393,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
 		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: e.compactionTuning(selectedModel), contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[selectedModel], outputReserve(e.config.ModelOutputLimits[selectedModel].Effective(b.limits.MaxOutputTokens), harness.AgentModelSettings{})), metered)
+		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[selectedModel], e.config.ModelOutputLimits[selectedModel].Effective()), metered)
 		if err != nil {
 			return p, fmt.Errorf("build context compaction: %w", err)
 		}

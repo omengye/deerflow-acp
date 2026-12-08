@@ -393,12 +393,6 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "runtime timeout 运行 超时"
     ),
     target!(
-        "单次模型输出上限",
-        "/runtime/max_output_tokens",
-        Runtime,
-        "output tokens 输出 推理 预算 上限"
-    ),
-    target!(
         "排队超时",
         "/runtime/queue_timeout_seconds",
         Runtime,

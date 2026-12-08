@@ -17,8 +17,8 @@ import (
 const (
 	// Both budgets include metadata and the frame header. Compression never
 	// authorizes an unbounded decoded checkpoint or a larger native allocation.
-	MaxRawBytes    = 64 << 20
-	MaxStoredBytes = 64 << 20
+	MaxRawBytes    = 500 << 20
+	MaxStoredBytes = MaxRawBytes
 	headerSize     = 64
 	compressAfter  = 64 << 10
 	formatVersion  = 1

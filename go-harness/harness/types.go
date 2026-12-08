@@ -86,8 +86,8 @@ type Usage struct {
 	Estimated    bool  `json:"estimated,omitempty"`
 }
 
-// ContextUsage is the last lead-model request's context occupancy, not the
-// aggregate token cost of the run or its delegated agents.
+// ContextUsage is the context occupancy of one model request in the lead
+// conversation (run event) or in a delegated invocation (task-tree node).
 type ContextUsage struct {
 	Size int64 `json:"size"`
 	Used int64 `json:"used"`

@@ -186,6 +186,8 @@ pub struct Node {
     pub background_execution: Option<BackgroundExecutionReference>,
     pub resources: Option<Resources>,
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<NodeContextUsage>,
     pub budget: Option<Budget>,
     pub result: Option<TaskResult>,
     #[serde(default)]
@@ -217,6 +219,13 @@ pub struct Usage {
     pub total_tokens: u64,
     pub held_tokens: u64,
     pub estimated: bool,
+}
+
+/// Context occupancy of the last reported conversation request for this invocation.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct NodeContextUsage {
+    pub used: u64,
+    pub size: u64,
 }
 
 /// Immutable root quota shared by descendants. None means the host has not

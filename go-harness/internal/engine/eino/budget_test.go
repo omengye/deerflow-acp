@@ -59,12 +59,12 @@ func TestDefaultBudgetAllowsCumulativeTokensBeyondFormerLimit(t *testing.T) {
 
 func TestExplicitBudgetAdvicePreservesUserInputAndOutputCap(t *testing.T) {
 	input := []*schema.Message{schema.SystemMessage("policy"), schema.UserMessage("original task")}
-	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 200000, MaxOutputTokens: 4096}, spent: 160000}
+	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 200000}, spent: 160000}
 	advised := b.inputWithBudgetAdvice(context.Background(), input)
 	if len(advised) != 3 || advised[0] != input[0] || advised[2] != input[1] || !strings.Contains(advised[1].Content, "40000 of 200000") || len(input) != 2 {
 		t.Fatalf("budget advice changed the original task: %+v", advised)
 	}
-	r, opts, err := b.reserve(advised, nil)
+	r, opts, err := b.reserve(advised, []model.Option{model.WithMaxTokens(4096)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,9 +191,9 @@ func TestParentAndSubagentShareModelBudget(t *testing.T) {
 }
 
 func TestTokenReservationsCapOutputAndSettleActualUsage(t *testing.T) {
-	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 1000, MaxOutputTokens: 50}}
+	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 1000}}
 	input := []*schema.Message{{Role: schema.User, Content: "hello"}}
-	r, opts, err := b.reserve(input, []model.Option{model.WithMaxTokens(200)})
+	r, opts, err := b.reserve(input, []model.Option{model.WithMaxTokens(50)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,14 +224,14 @@ func TestTokenReservationsCapOutputAndSettleActualUsage(t *testing.T) {
 }
 
 func TestConcurrentReservationsCannotOverbook(t *testing.T) {
-	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 1000, MaxOutputTokens: 50}}
+	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 1000}}
 	var wg sync.WaitGroup
 	var started atomic.Int32
 	for range 100 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, _, err := b.reserve([]*schema.Message{{Role: schema.User, Content: "x"}}, nil); err == nil {
+			if _, _, err := b.reserve([]*schema.Message{{Role: schema.User, Content: "x"}}, []model.Option{model.WithMaxTokens(50)}); err == nil {
 				started.Add(1)
 			}
 		}()
@@ -279,7 +279,7 @@ func TestEarlyTimeoutKeepsCleanupFailure(t *testing.T) {
 }
 
 func TestActualTokenUsageCanExceedEstimateAndStopsRun(t *testing.T) {
-	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 100, MaxOutputTokens: 10}}
+	b := &runBudget{limits: harness.BudgetLimits{MaxTokens: 100}}
 	r, _, err := b.reserve([]*schema.Message{{Role: schema.User, Content: "hi"}}, nil)
 	if err != nil {
 		t.Fatal(err)

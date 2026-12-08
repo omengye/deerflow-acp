@@ -117,13 +117,13 @@ func TestFrameRejectsDamageAndUnboundedLengths(t *testing.T) {
 }
 
 func TestCompressionDoesNotBypassRawBudget(t *testing.T) {
-	native := make([]byte, MaxRawBytes)
-	_, _, err := Pack([]byte(`{"version":2}`), native)
+	oversized := make([]byte, max(MaxRawBytes, MaxStoredBytes)+1)
+	_, _, err := Pack([]byte(`{"version":2}`), oversized[:MaxRawBytes])
 	var size *harness.CheckpointSizeError
 	if !errors.As(err, &size) || size.Representation != "raw" || size.Bytes <= MaxRawBytes || size.Limit != MaxRawBytes {
 		t.Fatalf("compressible oversized state bypassed the raw budget: %v", err)
 	}
-	if _, _, err := Metadata(append(native, 1)); !errors.As(err, &size) || size.Representation != "stored" {
+	if _, _, err := Metadata(oversized[:MaxStoredBytes+1]); !errors.As(err, &size) || size.Representation != "stored" {
 		t.Fatalf("oversized stored checkpoint: %v", err)
 	}
 }

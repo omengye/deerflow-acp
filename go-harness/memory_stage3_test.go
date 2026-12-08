@@ -514,7 +514,7 @@ func TestMemoryStage3SharedLastAdmission(t *testing.T) {
 	for _, resource := range []string{"model_calls", "tokens"} {
 		t.Run(resource, func(t *testing.T) {
 			c, _, j := stage3Client(t, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
-			limits := harness.BudgetLimits{MaxModelCalls: 2, MaxOutputTokens: 100}
+			limits := harness.BudgetLimits{MaxModelCalls: 2}
 			if resource == "tokens" {
 				limits.MaxModelCalls = 0
 				limits.MaxTokens = 125
@@ -623,7 +623,7 @@ func TestMemoryStage3CloseCancelsAndJoinsWorker(t *testing.T) {
 }
 
 func TestMemoryStage3ExhaustedRootCannotClaimNewCall(t *testing.T) {
-	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 2, MaxOutputTokens: 256}}, func(w http.ResponseWriter, r *http.Request) {
+	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 2}}, func(w http.ResponseWriter, r *http.Request) {
 		memoryStage0Completion(t, w, "done", "", nil)
 	})
 	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)

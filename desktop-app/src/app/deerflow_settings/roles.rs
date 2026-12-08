@@ -12,7 +12,6 @@ const KEYS: &[&str] = &[
     "disallowed_tools",
     "skills",
     "timeout_seconds",
-    "max_turns",
     "model_settings",
     "reasoning_effort",
     "delegate_to",
@@ -226,12 +225,6 @@ impl RoleEditor {
             "可委派角色",
             "每行一个角色名；留空或 [] 禁止继续委派；循环和超深度由后端拒绝",
             Kind::Names,
-        );
-        add(
-            "max_turns",
-            "角色轮次",
-            "留空继承全局设置；1–10000，不能扩大父预算",
-            Kind::OptionalInteger,
         );
         add(
             "timeout_seconds",
@@ -579,7 +572,8 @@ mod tests {
             name: "bash".into(),
         };
         let fields = editor.fields(&doc);
-        assert_eq!(fields.len(), 12);
+        assert_eq!(fields.len(), 11);
+        assert!(fields.iter().all(|field| !field.path.ends_with("/max_turns")));
         assert!(!fields.iter().any(|field| matches!(field.kind, Kind::Json)));
         assert!(
             fields.iter().filter(|field| field.kind.multiline()).count()

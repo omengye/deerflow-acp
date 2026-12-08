@@ -297,7 +297,6 @@ const ROLE_FIELDS: &[&str] = &[
     "/skills",
     "/delegate_to",
     "/timeout_seconds",
-    "/max_turns",
     "/reasoning_effort",
     "/model_settings",
     "/model_settings/temperature",
@@ -337,7 +336,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
                 "/tools" | "/disallowed_tools" => Some("tool_names"),
                 "/skills" | "/delegate_to" => Some("role_names"),
                 "/timeout_seconds" | "/model_settings/temperature" => Some("number"),
-                "/max_turns" | "/model_settings/max_tokens" => Some("integer"),
+                "/model_settings/max_tokens" => Some("integer"),
                 _ => None,
             };
         }
@@ -389,7 +388,6 @@ fn expected_type(path: &str) -> Option<&'static str> {
         "/models/*/context_window"
         | "/models/*/max_output_tokens"
         | "/models/*/max_supported_output_tokens"
-        | "/subagents/max_turns"
         | "/subagents/max_concurrent"
         | "/subagents/max_depth"
         | "/subagents/background_workers"
@@ -414,7 +412,6 @@ fn expected_type(path: &str) -> Option<&'static str> {
         | "/memory/injection_enabled"
         | "/memory/retrieval_enabled" => Some("boolean"),
         "/runtime/max_active_connections"
-        | "/runtime/max_output_tokens"
         | "/runtime/max_active_runs"
         | "/runtime/max_run_tokens"
         | "/runtime/max_model_calls"
@@ -473,7 +470,6 @@ mod tests {
         applied["running"] = json!(true);
         assert!(!Capabilities::read(&doc, &applied).allows("/runtime/max_output_tokens"));
         for (path, kind) in [
-            ("/runtime/max_output_tokens", "integer"),
             ("/models/*/output_token_parameter", "string"),
             ("/models/*/api", "string"),
             ("/models/*/thinking_parameter", "string"),

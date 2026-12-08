@@ -103,7 +103,7 @@ func TestConfiguredRoleCompactionUsesIndependentThinkingWithinRoleCap(t *testing
 	underlying := &recordingTool{}
 	engine, err := New(context.Background(), Config{
 		Model: "parent", Instruction: "HOST_SYSTEM", ChatModel: parent, Tools: []tool.BaseTool{underlying},
-		Budget:                harness.BudgetLimits{MaxModelCalls: 20, MaxOutputTokens: 4096},
+		Budget:                harness.BudgetLimits{MaxModelCalls: 20},
 		ModelRoutes:           map[string]harness.ModelRoute{"research-route": {Provider: "openai", Model: "role-wire-model", BaseURL: provider.URL + "/v1", APIKey: "child-fixture-key"}},
 		ModelThinking:         map[string]harness.ThinkingConfig{"research-route": {Parameter: "enable_thinking"}},
 		ModelOutputLimits:     map[string]harness.ModelOutputLimits{"research-route": {MaxOutputTokens: roleCap / 2}},

@@ -58,7 +58,7 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 				cfg.Skills.ManagedSources = []string{"project"}
 				cfg.Skills.ExportRoot = cfg.Skills.Sources[0].Root
 			}
-			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 6, MaxTokens: 100000, MaxOutputTokens: 2048}
+			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 6, MaxTokens: 100000}
 			if mode == "budget-exhausted" {
 				limits.MaxModelCalls = 1
 			}

@@ -37,7 +37,7 @@ func TestToolModelIsLazyAndChargesParentRun(t *testing.T) {
 		{"shared_limit", 1, true, "max_turn_requests"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: tc.limit, MaxTokens: 100000, MaxOutputTokens: 64}
+			limits := harness.BudgetLimits{MaxModelCalls: tc.limit, MaxTokens: 100000}
 			_, ledger, req, scope := durableFixture(t, "tool-model-budget", limits)
 			fake := &scriptedModel{stream: func(_ context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if !tc.write || call == 2 {

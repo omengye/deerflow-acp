@@ -39,22 +39,22 @@ func TestModelProbesUseUnifiedProxy(t *testing.T) {
 
 func TestExecutionContractPinsUnifiedProxyWithoutCredentials(t *testing.T) {
 	engine := &Engine{}
-	original, err := engine.executionContract(nil, nil)
+	original, err := engine.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	engine.config.Network.Proxy.URL = "http://user:secret@proxy.test:8080"
-	disabled, err := engine.executionContract(nil, nil)
+	disabled, err := engine.executionContract(nil, nil, 0)
 	if err != nil || original != disabled {
 		t.Fatal("disabled retained address changes legacy contract")
 	}
 	engine.config.Network.Proxy.Enabled = true
-	enabled, err := engine.executionContract(nil, nil)
+	enabled, err := engine.executionContract(nil, nil, 0)
 	if err != nil || original == enabled {
 		t.Fatal("enabled network policy not pinned")
 	}
 	engine.config.Network.Proxy.NoProxy = []string{"internal.test"}
-	bypass, err := engine.executionContract(nil, nil)
+	bypass, err := engine.executionContract(nil, nil, 0)
 	if err != nil || enabled == bypass {
 		t.Fatal("bypass changes not pinned")
 	}

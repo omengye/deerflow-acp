@@ -31,6 +31,9 @@ func (e *delegationFailure) Error() string {
 	if errors.As(e.cause, &deadline) {
 		return deadline.Error() + "; completed tool receipts remain authoritative, so do not repeat completed effects"
 	}
+	if remaining, limited := removeErrorLeaves(e.cause, func(leaf error) bool { return leaf == adk.ErrExceedMaxIterations }); limited && remaining == nil {
+		return "subagent reached its model/tool iteration limit; completed tool receipts remain authoritative, so do not repeat completed effects"
+	}
 	return "subagent execution failed; completed tool receipts remain authoritative, so do not repeat completed effects"
 }
 func (e *delegationFailure) Unwrap() error { return e.cause }

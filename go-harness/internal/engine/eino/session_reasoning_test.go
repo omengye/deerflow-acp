@@ -36,7 +36,7 @@ func TestSessionReasoningModelWire(t *testing.T) {
 					t.Errorf("unexpected model route: %s model=%v", r.URL.Path, body["model"])
 				}
 				if body["max_completion_tokens"] != float64(256) || body["max_tokens"] != nil {
-					t.Errorf("budget bypass: %v", body)
+					t.Errorf("model output limit: completion=%v legacy=%v", body["max_completion_tokens"], body["max_tokens"])
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n")
@@ -46,7 +46,7 @@ func TestSessionReasoningModelWire(t *testing.T) {
 				Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1",
 				ModelRoutes:           map[string]harness.ModelRoute{"configured": {Provider: provider, Model: "remote-model", BaseURL: server.URL + "/v1", APIKey: "fixture"}},
 				ModelReasoningEfforts: map[string][]string{"configured": {"high", "xhigh", "max"}, "fixture": {"low", "high"}},
-				Budget:                harness.BudgetLimits{MaxOutputTokens: 256},
+				ModelOutputLimits:     map[string]harness.ModelOutputLimits{"configured": {MaxSupportedOutputTokens: 256}},
 			})
 			for i, effort := range wantEfforts {
 				req := request(fmt.Sprintf("effort-%d", i))

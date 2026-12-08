@@ -128,9 +128,10 @@ func runMixedRoleTree(t *testing.T, modes string, restart bool, options ...bool)
 		t.Logf("mixed tree phase=%q elapsed=%s", phase, time.Since(started))
 	}
 	depth, concurrent, count := 3, 1, 3
-	limits := harness.BudgetLimits{MaxModelCalls: 30, MaxToolCalls: 12, MaxTokens: 100000, MaxOutputTokens: 128}
+	limits := harness.BudgetLimits{MaxModelCalls: 30, MaxToolCalls: 12, MaxTokens: 100000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeOff, Budget: &limits,
-		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrent, MaxTasksPerRoot: &count, CustomAgents: map[string]harness.AgentConfig{}}}
+		ModelOutputLimits: fixtureModelOutputLimits(128, names...),
+		ModelRoutes:       map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrent, MaxTasksPerRoot: &count, CustomAgents: map[string]harness.AgentConfig{}}}
 	if restart {
 		cfg.PermissionMode = harness.PermissionModeDangerous
 	}

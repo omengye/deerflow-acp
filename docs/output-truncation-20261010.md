@@ -137,8 +137,7 @@ incident stream is available there.
 
 ## Implemented recovery and parameter policy
 
-The source now uses one provider-neutral `BudgetLimits.MaxOutputTokens` cap,
-configured with `local_acp.max_output_tokens` or `--max-output-tokens`. Each
+The selected model's advertised output allowance governs each request. Each
 model route's `output_token_parameter` controls only serialization. The `auto`
 policy selects legacy `max_tokens` for the exact Tencent endpoint hostname and
 Claude, and modern `max_completion_tokens` for other OpenAI-compatible chat routes.

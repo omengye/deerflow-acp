@@ -129,7 +129,7 @@ func testResponsesSelectedRoute(t *testing.T, effort string) {
 		ModelRoutes:           map[string]harness.ModelRoute{"alternate": {Provider: "openai-compatible", Model: "responses-model", API: harness.ModelAPIResponses, BaseURL: "http://responses.fixture.invalid/v1", APIKey: "fixture-key", Network: policy}},
 		ModelReasoningEfforts: map[string][]string{"alternate": {"high", "xhigh", "max"}},
 		ModelOutputLimits:     map[string]harness.ModelOutputLimits{"alternate": {MaxOutputTokens: 128}},
-		Budget:                harness.BudgetLimits{MaxOutputTokens: 512, MaxModelCalls: 3}, Tools: []tool.BaseTool{underlying},
+		Budget:                harness.BudgetLimits{MaxModelCalls: 3}, Tools: []tool.BaseTool{underlying},
 	})
 	req := request("responses-proxy-roundtrip")
 	req.Session.Model, req.Session.ReasoningEffort = "alternate", effort
@@ -176,7 +176,7 @@ func TestResponsesRootEngineRetriesProviderServerErrorsWithinBudget(t *testing.T
 	defer server.Close()
 	// A 503 before any stream opens is retried with backoff, but every attempt
 	// is a charged model call: the run budget still bounds the retries.
-	e := newTestEngine(t, Config{Provider: "openai", API: harness.ModelAPIResponses, Model: "responses-model", BaseURL: server.URL + "/v1", APIKey: "fixture-key", Budget: harness.BudgetLimits{MaxOutputTokens: 64, MaxModelCalls: 2}})
+	e := newTestEngine(t, Config{Provider: "openai", API: harness.ModelAPIResponses, Model: "responses-model", BaseURL: server.URL + "/v1", APIKey: "fixture-key", Budget: harness.BudgetLimits{MaxModelCalls: 2}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	result, err := e.Run(ctx, request("responses-server-failure"), nil, nil)

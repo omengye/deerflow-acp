@@ -66,6 +66,7 @@ type TaskTreeNode struct {
 	Execution           *TaskTreeExecution           `json:"execution,omitempty"`
 	BackgroundExecution *TaskTreeBackgroundExecution `json:"backgroundExecution,omitempty"`
 	Usage               *TaskTreeUsage               `json:"usage,omitempty"`
+	ContextUsage        *ContextUsage                `json:"contextUsage,omitempty"` // Last reported conversation request for this invocation.
 	Budget              *TaskTreeBudget              `json:"budget,omitempty"`
 	Result              *TaskTreeResult              `json:"result,omitempty"`
 	Artifacts           []TaskTreeArtifact           `json:"artifacts,omitempty"`

@@ -23,9 +23,9 @@ func TestLongTaskSafetyReplacesOnlyDisabledCallQuotas(t *testing.T) {
 			t.Fatalf("%s: %+v", tc.name, cfg.Budget)
 		}
 	}
-	cfg := deerflow.Config{Budget: &harness.BudgetLimits{MaxTokens: 7, MaxOutputTokens: 512}}
+	cfg := deerflow.Config{Budget: &harness.BudgetLimits{MaxTokens: 7}}
 	ApplyLongTaskSafety(&cfg)
-	if cfg.Budget.MaxTokens != 7 || cfg.Budget.MaxOutputTokens != 512 || cfg.Budget.Timeout != 0 {
+	if cfg.Budget.MaxTokens != 7 || cfg.Budget.Timeout != 0 {
 		t.Fatalf("unrelated limits changed: %+v", cfg.Budget)
 	}
 }

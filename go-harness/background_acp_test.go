@@ -119,8 +119,9 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 	t.Cleanup(provider.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	t.Cleanup(cancel)
-	limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000, MaxOutputTokens: 256}
-	client, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits})
+	limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
+	client, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
+		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")})
 	if err != nil {
 		t.Fatal(err)
 	}

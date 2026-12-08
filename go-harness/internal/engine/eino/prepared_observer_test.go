@@ -57,7 +57,7 @@ func observerExecutor(t *testing.T, e *Engine, p *PreparedAttempt, hooks Executi
 func TestPreparedObserverNativeBackgroundJSONPermissionResume(t *testing.T) {
 	for _, decision := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce} {
 		t.Run(string(decision), func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 50}
+			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 			store, ledger, req, scope := durableFixture(t, "observed-background-"+string(decision), limits)
 			req.Session.ConfigVersion = 7
 			underlying := &recordingTool{}

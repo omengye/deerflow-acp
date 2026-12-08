@@ -25,7 +25,7 @@ func notificationSource() *interaction.ExecutionInputSource {
 }
 
 func TestNotificationSourceNativeHistoryPermissionResumeAndExtensionPin(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 50}
+	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "notification-continuation", limits)
 	store := einosession.NewInMemoryStore[*schema.Message](nil)
 	fake := &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {

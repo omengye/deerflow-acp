@@ -62,11 +62,11 @@ func TestDangerousPolicyRequiresHostIdentityBeforeEffect(t *testing.T) {
 
 func TestPermissionContractBindsToolProvenance(t *testing.T) {
 	e := &Engine{config: Config{PermissionMode: harness.PermissionModeDangerous}}
-	a, err := e.executionContract(nil, nil, map[string]bool{"read_file": true})
+	a, err := e.executionContract(nil, nil, 0, map[string]bool{"read_file": true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := e.executionContract(nil, nil, map[string]bool{"read_file": false})
+	b, err := e.executionContract(nil, nil, 0, map[string]bool{"read_file": false})
 	if err != nil || a == b {
 		t.Fatalf("contract did not bind provenance: %s %s %v", a, b, err)
 	}

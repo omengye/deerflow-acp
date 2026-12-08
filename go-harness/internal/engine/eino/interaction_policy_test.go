@@ -45,7 +45,7 @@ func TestNativePermissionInheritedPolicyKeepsAdmissionAndEventGates(t *testing.T
 		{name: "invalid_decision", decision: harness.PermissionCancelled, handled: true, wantErr: harness.ErrInvalidInput},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 50}
+			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 			_, ledger, req, scope := durableFixture(t, "policy-"+test.name, limits)
 			req.Session.ConfigVersion = 7
 			underlying := &recordingTool{}

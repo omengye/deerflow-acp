@@ -63,7 +63,7 @@ func newExecutionFixture(t *testing.T) *executionFixture {
 	f := &executionFixture{s: service.Store, ledger: ledger, req: req}
 	scope := budget.Scope{RootBudgetID: run, MemberID: run, SessionID: x.ID, AttemptID: NewID(), Fence: 1}
 	mustExecutionTx(t, f, func(tx *sql.Tx) error {
-		if err := ledger.CreateRootTx(ctx, tx, budget.RootSpec{RootBudgetID: run, SessionID: x.ID, RootRunID: run, Limits: harness.BudgetLimits{MaxModelCalls: 20, MaxToolCalls: 20, MaxTokens: 10000, MaxOutputTokens: 1000}}); err != nil {
+		if err := ledger.CreateRootTx(ctx, tx, budget.RootSpec{RootBudgetID: run, SessionID: x.ID, RootRunID: run, Limits: harness.BudgetLimits{MaxModelCalls: 20, MaxToolCalls: 20, MaxTokens: 10000}}); err != nil {
 			return err
 		}
 		if err := ledger.BeginAttemptTx(ctx, tx, scope); err != nil {

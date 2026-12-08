@@ -7,14 +7,13 @@ output caps, tool timeouts, cancellation and concurrency limits remain enforced.
 Task, native child-role and foreground queue deadlines default to `0` (unlimited),
 so multi-day work is not cut off by an implicit lifetime limit. Explicit positive
 deadlines remain supported; existing configured and persisted limits are not
-silently overwritten. Iteration, model-call and tool-call quotas are disabled by default.
-Tasks run until the agent finishes or an explicit resource policy stops them.
-To opt into count quotas, set `local_acp.max_iterations`,
-`local_acp.max_model_calls` and `local_acp.max_tool_calls` in the host YAML and
-restart the daemon. For example, use 250, 300 and 600 respectively. All three
-accept `0` to disable. Child roles also run without a default turn quota;
-explicit `subagents.max_turns` or role-specific `max_turns` still apply, and a
-child cannot exceed an explicit parent bound.
+silently overwritten. The host setting `local_acp.max_iterations` applies to
+each new main and child agent. Its default of `0` allows unlimited iterations.
+New runs ignore legacy `subagents.max_turns` and role-specific `max_turns`
+values. Saving desktop settings removes those fields from the host YAML.
+Model and tool calls across the task still share the host budgets in
+`local_acp.max_model_calls` and `local_acp.max_tool_calls`. Restart the daemon
+to apply changes to these settings.
 Direct Go executables accept `--max-iterations`, `--max-model-calls` and
 `--max-tool-calls`, which take precedence over YAML. When an iteration limit
 is reached, the response explains the limit; a follow-up message starts a new

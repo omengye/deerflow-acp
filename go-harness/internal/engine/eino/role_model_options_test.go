@@ -47,7 +47,7 @@ func TestRoleProviderOptionsReachWireWithinBudget(t *testing.T) {
 				}))
 				defer server.Close()
 				ctx := context.Background()
-				cfg := Config{Provider: "openai", Model: "fixture-model", APIKey: "fixture", BaseURL: server.URL, Budget: harness.BudgetLimits{MaxTokens: 20000, MaxOutputTokens: 1536}}
+				cfg := Config{Provider: "openai", Model: "fixture-model", APIKey: "fixture", BaseURL: server.URL, Budget: harness.BudgetLimits{MaxTokens: 20000}}
 				chat, err := newModel(ctx, cfg, cfg.Model)
 				if err != nil {
 					t.Fatal(err)
@@ -59,7 +59,7 @@ func TestRoleProviderOptionsReachWireWithinBudget(t *testing.T) {
 				}
 				budget := &runBudget{limits: cfg.Budget}
 				lifecycle := newRunIO(ctx)
-				tracked := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: &eventSink{}, settings: spec.ModelSettings, tuning: tuning}
+				tracked := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: &eventSink{}, settings: spec.ModelSettings, tuning: tuning, outputLimits: harness.ModelOutputLimits{MaxSupportedOutputTokens: 1536}}
 				input := []*schema.Message{schema.UserMessage("fixture")}
 				var answer string
 				if stream {

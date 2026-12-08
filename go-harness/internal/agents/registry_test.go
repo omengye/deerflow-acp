@@ -42,7 +42,7 @@ func researcher() harness.AgentConfig {
 	return harness.AgentConfig{Description: "Read evidence", SystemPrompt: "Return evidence and sources.", Model: "research-model"}
 }
 
-func TestOptionalRoleTurnLimitsInheritParentBounds(t *testing.T) {
+func TestPinnedCatalogTurnLimitsInheritParentBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		role, parent, want int

@@ -267,18 +267,19 @@ func (h *evalHarness) startProcess() *hr.Service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	limits := harness.BudgetLimits{MaxModelCalls: 40, MaxToolCalls: 40, MaxTokens: 1_000_000, MaxOutputTokens: 1000}
+	limits := harness.BudgetLimits{MaxModelCalls: 40, MaxToolCalls: 40, MaxTokens: 1_000_000}
+	output := 1000
 	if b := h.scenario.Budget; b != nil {
-		limits = harness.BudgetLimits{MaxModelCalls: b.MaxModelCalls, MaxToolCalls: b.MaxToolCalls, MaxTokens: b.MaxTokens, MaxOutputTokens: b.MaxOutputTokens}
+		limits = harness.BudgetLimits{MaxModelCalls: b.MaxModelCalls, MaxToolCalls: b.MaxToolCalls, MaxTokens: b.MaxTokens}
 		if limits.MaxTokens == 0 {
 			limits.MaxTokens = 1_000_000
 		}
-		if limits.MaxOutputTokens == 0 {
-			limits.MaxOutputTokens = 1000
+		if b.MaxOutputTokens > 0 {
+			output = b.MaxOutputTokens
 		}
 	}
 	store.BudgetLedger, store.BudgetLimits = ledger, limits
-	config := Config{ChatModel: h.model, Tools: h.tools, Budget: limits, BudgetLedger: ledger, SessionStore: native, CheckpointStore: native, DisableSubAgent: true, PermissionMode: h.scenario.PermissionMode, ToolOutputStore: assetStore}
+	config := Config{ChatModel: h.model, Model: "test", ModelOutputLimits: map[string]harness.ModelOutputLimits{"test": {MaxSupportedOutputTokens: output}}, Tools: h.tools, Budget: limits, BudgetLedger: ledger, SessionStore: native, CheckpointStore: native, DisableSubAgent: true, PermissionMode: h.scenario.PermissionMode, ToolOutputStore: assetStore}
 	if h.scenario.Compaction != nil {
 		config.Compaction = *h.scenario.Compaction
 	}

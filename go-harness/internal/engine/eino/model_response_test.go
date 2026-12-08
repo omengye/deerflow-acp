@@ -73,7 +73,7 @@ func TestProviderMalformedStreamStopsWithoutReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 				work := newRunIO(ctx)
-				tracked := &trackedModel{inner: chat, io: work, budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 10000, MaxOutputTokens: 64}}, sink: &eventSink{}}
+				tracked := &trackedModel{inner: chat, io: work, budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 10000}}, sink: &eventSink{}}
 				input := []*schema.Message{schema.UserMessage("fixture")}
 				if mode == "generate" {
 					var answer *schema.Message

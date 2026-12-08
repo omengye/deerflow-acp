@@ -105,6 +105,12 @@ usage includes only calls belonging to that logical role across its attempts,
 not its descendants. Artifact
 entries are metadata only and do not grant content access.
 
+Role nodes can also include `contextUsage` with `used` and `size` in tokens.
+`used` counts the provider-reported input and output of the latest completed
+conversation request for that invocation. `size` is its model window. The field
+is omitted until both are available. After model settlement the existing
+task-tree status notification tells the client to read the updated snapshot.
+
 An optional `execution: {runId,version,status,resumable}` is an authoritative
 foreground resume reference. Use its run ID and execution version with the
 existing execution methods; neither a tree root ID nor a node version may be

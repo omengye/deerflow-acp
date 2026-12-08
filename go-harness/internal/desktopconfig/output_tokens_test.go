@@ -24,7 +24,7 @@ func TestOutputTokenSettingsRoundTrip(t *testing.T) {
 	if _, err := launch.ApplyConfig(options.Config, &cfg, &connections, nil); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.OutputTokenParameter != harness.OutputTokensLegacy || cfg.Budget.MaxOutputTokens != 16384 {
+	if cfg.OutputTokenParameter != harness.OutputTokensLegacy {
 		t.Fatalf("saved policy not loaded: %s %+v", cfg.OutputTokenParameter, cfg.Budget)
 	}
 	// An older desktop can omit the new model capability on an unrelated save.

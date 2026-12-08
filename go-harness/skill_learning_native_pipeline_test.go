@@ -57,7 +57,7 @@ func nativeLearningPipeline(t *testing.T, resolution bool, historicalStatus ...s
 			}
 			cfg.Provider, cfg.Model, cfg.APIKey, cfg.BaseURL = "openai", "foreground", "fixture-only", server.URL+"/v1"
 			cfg.ToolPolicy.Allowlist = []string{"skill", "read_file"}
-			cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 4, MaxTokens: 100000, MaxOutputTokens: 512}
+			cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 4, MaxTokens: 100000}
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			budget := harness.SkillMaintenancePolicy{MaxJobSeconds: 60, Workers: 1}
 			consolidation, matching := model("consolidate"), model("match")

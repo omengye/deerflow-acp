@@ -99,21 +99,26 @@ func (l *Ledger) transaction(ctx context.Context, op string, fn func(*sql.Tx) er
 
 type root struct {
 	Snapshot
-	last int64
+	last      int64
+	rawLimits []byte
 }
 
 func readRoot(ctx context.Context, tx *sql.Tx, id string) (*root, error) {
 	r := &root{}
-	var raw []byte
 	var elapsed int64
-	err := tx.QueryRowContext(ctx, `SELECT id,session_id,root_run_id,policy_hash,limits_json,model_calls,tool_calls,spent_tokens,held_tokens,elapsed_ns,last_ns,revision,blocked_reason FROM budget_roots WHERE id=?`, id).Scan(&r.RootBudgetID, &r.SessionID, &r.RootRunID, &r.PolicyHash, &raw, &r.ModelCalls, &r.ToolCalls, &r.SpentTokens, &r.HeldTokens, &elapsed, &r.last, &r.Revision, &r.BlockedReason)
+	err := tx.QueryRowContext(ctx, `SELECT id,session_id,root_run_id,policy_hash,limits_json,model_calls,tool_calls,spent_tokens,held_tokens,elapsed_ns,last_ns,revision,blocked_reason FROM budget_roots WHERE id=?`, id).Scan(&r.RootBudgetID, &r.SessionID, &r.RootRunID, &r.PolicyHash, &r.rawLimits, &r.ModelCalls, &r.ToolCalls, &r.SpentTokens, &r.HeldTokens, &elapsed, &r.last, &r.Revision, &r.BlockedReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrScope
 	}
 	if err != nil {
 		return nil, err
 	}
-	err = json.Unmarshal(raw, &r.Limits)
+	var stored struct {
+		harness.BudgetLimits
+		LegacyOutput int `json:"maxOutputTokens"`
+	}
+	err = json.Unmarshal(r.rawLimits, &stored)
+	r.Limits, r.LegacyContractOutputTokens = stored.BudgetLimits, stored.LegacyOutput
 	r.Elapsed = time.Duration(elapsed)
 	return r, err
 }
@@ -132,18 +137,14 @@ func (l *Ledger) CreateRootTx(ctx context.Context, tx *sql.Tx, spec RootSpec) (e
 		return ErrScope
 	}
 	b := spec.Limits
-	if b.MaxModelCalls < 0 || b.MaxToolCalls < 0 || b.MaxTokens < 0 || b.MaxOutputTokens < 0 || b.Timeout < 0 {
+	if b.MaxModelCalls < 0 || b.MaxToolCalls < 0 || b.MaxTokens < 0 || b.Timeout < 0 {
 		return ErrScope
-	}
-	raw, err := json.Marshal(b)
-	if err != nil {
-		return err
-	}
-	if spec.PolicyHash == "" {
-		spec.PolicyHash = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
 	old, err := readRoot(ctx, tx, spec.RootBudgetID)
 	if err == nil {
+		if spec.PolicyHash == "" {
+			spec.PolicyHash = fmt.Sprintf("%x", sha256.Sum256(old.rawLimits))
+		}
 		if old.RootRunID != spec.RootRunID || old.SessionID != spec.SessionID || old.PolicyHash != spec.PolicyHash || old.Limits != b {
 			return ErrConflict
 		}
@@ -151,6 +152,13 @@ func (l *Ledger) CreateRootTx(ctx context.Context, tx *sql.Tx, spec RootSpec) (e
 	}
 	if !errors.Is(err, ErrScope) {
 		return err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	if spec.PolicyHash == "" {
+		spec.PolicyHash = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO budget_roots(id,session_id,root_run_id,policy_hash,limits_json,last_ns) VALUES(?,?,?,?,?,?)`, spec.RootBudgetID, spec.SessionID, spec.RootRunID, spec.PolicyHash, raw, l.config.Now().UnixNano())
 	if err != nil {
@@ -620,19 +628,13 @@ func (l *Ledger) reserve(ctx context.Context, s Scope, kind, id, digest string, 
 			if r.Limits.MaxModelCalls > 0 && r.ModelCalls >= r.Limits.MaxModelCalls {
 				return &LimitError{Resource: "model_calls"}
 			}
-			if cap := r.Limits.MaxOutputTokens; cap > 0 && (output == 0 || output > cap) {
-				output = cap
-			}
 			if r.Limits.MaxTokens > 0 {
 				remaining := r.Limits.MaxTokens - r.SpentTokens - r.HeldTokens - input
 				if remaining <= 0 {
 					return &LimitError{Resource: "tokens", Temporary: r.HeldTokens > 0 && r.Limits.MaxTokens-r.SpentTokens-input > 0}
 				}
-				if output == 0 {
-					output = 4096
-				}
-				if int64(output) > remaining {
-					output = int(remaining)
+				if output == 0 || int64(output) > remaining {
+					output = int(min(remaining, int64(math.MaxInt)))
 				}
 			}
 			if input > math.MaxInt64-int64(output) || r.HeldTokens > math.MaxInt64-input-int64(output) {
@@ -650,7 +652,7 @@ func (l *Ledger) reserve(ctx context.Context, s Scope, kind, id, digest string, 
 		if _, e = tx.ExecContext(ctx, `INSERT INTO budget_reservations(id,root_id,member_id,session_id,attempt_id,fence,kind,digest,input_tokens,output_cap,held_tokens,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,'reserved')`, id, s.RootBudgetID, s.MemberID, s.SessionID, s.AttemptID, s.Fence, kind, digest, input, output, grant.HeldTokens); e != nil {
 			return e
 		}
-		if e = l.recordUsageOwnerTx(ctx, tx, grant, ""); e != nil {
+		if e = l.recordUsageOwnerTx(ctx, tx, grant, "", r.Revision+1); e != nil {
 			return e
 		}
 		return saveRoot(ctx, tx, r)
@@ -790,6 +792,9 @@ func (l *Ledger) SettleTx(ctx context.Context, tx *sql.Tx, grant Reservation, s 
 			return e
 		}
 		if _, e = tx.ExecContext(ctx, `UPDATE budget_reservations SET state='settled',settlement_digest=?,usage_json=? WHERE id=?`, digest, stored, old.OperationID); e != nil {
+			return e
+		}
+		if e = recordInvocationContextTx(ctx, tx, old, s); e != nil {
 			return e
 		}
 		return saveRoot(ctx, tx, r)

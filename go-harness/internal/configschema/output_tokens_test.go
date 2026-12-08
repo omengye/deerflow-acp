@@ -9,12 +9,12 @@ func TestOutputTokenFields(t *testing.T) {
 		}
 	}
 	for _, value := range []any{-1, 1.5, "auto", float64(1<<30) + 1} {
-		if err := ValidateValue("/runtime/max_output_tokens", value); err == nil {
+		if err := ValidateValue("/models/*/max_output_tokens", value); err == nil {
 			t.Fatalf("accepted output budget %v", value)
 		}
 	}
 	for _, value := range []any{0, 4096, 16384} {
-		if err := ValidateValue("/runtime/max_output_tokens", value); err != nil {
+		if err := ValidateValue("/models/*/max_output_tokens", value); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -340,7 +340,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		private := media
 		private.importer, private.publish = nil, nil
 		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: e.compactionTuning(spec.Model), role: true, contextWindow: e.config.ContextWindows[spec.Model], outputLimits: e.config.ModelOutputLimits[spec.Model]}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[spec.Model], outputReserve(e.config.ModelOutputLimits[spec.Model].Effective(budget.limits.MaxOutputTokens), spec.ModelSettings)), metered)
+		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[spec.Model], outputReserve(e.config.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), metered)
 		if err != nil {
 			return nil, err
 		}

@@ -96,7 +96,6 @@ type runtimeDocument struct {
 		GoalAutoContinue       bool      `yaml:"goal_auto_continue"`
 		RunTimeoutSeconds      *float64  `yaml:"run_timeout_seconds"`
 		MaxRunTokens           *int64    `yaml:"max_run_tokens"`
-		MaxOutputTokens        *int      `yaml:"max_output_tokens"`
 		MaxIterations          *int      `yaml:"max_iterations"`
 		MaxModelCalls          *int      `yaml:"max_model_calls"`
 		MaxToolCalls           *int      `yaml:"max_tool_calls"`
@@ -456,13 +455,6 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			cfg.Budget.MaxTokens = *source.LocalACP.MaxRunTokens
 		}
 	}
-	if source.LocalACP.MaxOutputTokens != nil && !explicit["max-output-tokens"] {
-		if cfg.Budget == nil {
-			budget := harness.DefaultBudgetLimits()
-			cfg.Budget = &budget
-		}
-		cfg.Budget.MaxOutputTokens = *source.LocalACP.MaxOutputTokens
-	}
 	if source.LocalACP.MaxIterations != nil {
 		if *source.LocalACP.MaxIterations < 0 {
 			return result, fmt.Errorf("local_acp.max_iterations must not be negative; 0 disables the limit")
@@ -615,10 +607,6 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	cfg.ModelReasoningEfforts = make(map[string][]string)
 	cfg.ModelThinking = make(map[string]harness.ThinkingConfig)
 	cfg.ModelOutputLimits = make(map[string]harness.ModelOutputLimits)
-	hostOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
-	if cfg.Budget != nil {
-		hostOutputLimit = cfg.Budget.MaxOutputTokens
-	}
 	if configuredRoutes {
 		cfg.ModelRoutes = make(map[string]harness.ModelRoute)
 		seenNames := make(map[string]bool, len(source.Models))
@@ -676,7 +664,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		}
 		cfg.ModelReasoningEfforts[choice] = append([]string(nil), option.ReasoningEfforts...)
 		output := harness.ModelOutputLimits{MaxOutputTokens: option.MaxOutputTokens, MaxSupportedOutputTokens: option.MaxSupportedOutputTokens}
-		if err := output.Validate(hostOutputLimit); err != nil {
+		if err := output.Validate(); err != nil {
 			return result, fmt.Errorf("model %q: %w", option.Name, err)
 		}
 		cfg.ModelOutputLimits[choice] = output

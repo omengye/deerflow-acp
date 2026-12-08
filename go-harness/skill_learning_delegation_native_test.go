@@ -40,8 +40,9 @@ func TestSkillLearningNativeDelegatedPipelineAutomaticReviewAndPublication(t *te
 			cfg.PermissionMode = harness.PermissionModeOff
 			cfg.ToolPolicy.Allowlist = []string{"task", "background_agent", "skill", "read_file"}
 			cfg.ModelRoutes = map[string]harness.ModelRoute{"worker": route("child")}
+			cfg.ModelOutputLimits = fixtureModelOutputLimits(512, cfg.Model, "worker")
 			cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "Verify complete local input", SystemPrompt: "Read the complete local JSON document", Model: "worker", Tools: []string{"skill", "read_file"}}}}
-			cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 6, MaxTokens: 100000, MaxOutputTokens: 512}
+			cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 6, MaxTokens: 100000}
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			budget := harness.SkillMaintenancePolicy{MaxJobSeconds: 60, Workers: 1}
 			consolidation, matching := model("consolidate"), model("match")

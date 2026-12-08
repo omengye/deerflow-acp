@@ -10,13 +10,12 @@ const MaxExecutionTimeoutSeconds = 10 * 365 * 24 * 60 * 60
 
 // BudgetLimits applies to one foreground run and its delegated agents together.
 // Zero values disable individual limits. Tokens without provider usage are
-// estimated; MaxOutputTokens also caps each provider request's output setting.
+// estimated. Per-request output limits belong to the selected model.
 type BudgetLimits struct {
-	MaxModelCalls   int           `json:"maxModelCalls,omitempty"`
-	MaxToolCalls    int           `json:"maxToolCalls,omitempty"`
-	MaxTokens       int64         `json:"maxTokens,omitempty"`
-	MaxOutputTokens int           `json:"maxOutputTokens,omitempty"`
-	Timeout         time.Duration `json:"timeout,omitempty"`
+	MaxModelCalls int           `json:"maxModelCalls,omitempty"`
+	MaxToolCalls  int           `json:"maxToolCalls,omitempty"`
+	MaxTokens     int64         `json:"maxTokens,omitempty"`
+	Timeout       time.Duration `json:"timeout,omitempty"`
 }
 
 // DefaultBudgetLimits is shared by the SDK and local executables. Model, tool
@@ -24,7 +23,7 @@ type BudgetLimits struct {
 // cancellation. A host can opt into an execution deadline. Explicit quotas cover
 // the main agent and its children together, including failed logical calls.
 func DefaultBudgetLimits() BudgetLimits {
-	return BudgetLimits{MaxOutputTokens: 4096}
+	return BudgetLimits{}
 }
 
 // Long-task safety checkpoint used by the local ACP executables when model or

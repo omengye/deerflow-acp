@@ -886,6 +886,16 @@ impl Waku {
             root_id: key.0.clone(),
             node_id: key.1.clone(),
         };
+        let context = cached.runtime_context.as_ref();
+        let context_label = context.map_or_else(|| "上下文 —".into(), |(label, _)| label.clone());
+        let context_text = task_text(context_label, theme)
+            .id(SharedString::from(format!(
+                "df-runtime-context-{}-{}", key.0, key.1
+            )))
+            .flex_none()
+            .when_some(context, |el, (_, hint)| {
+                el.tooltip(Tooltip::text(hint.clone()))
+            });
         div()
             .min_h(px(132.0))
             .w_full()
@@ -919,7 +929,19 @@ impl Waku {
                             .text_color(theme.text)
                             .line_clamp(2),
                     )
-                    .child(task_text(cached.runtime_metadata.clone(), theme).truncate())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                task_text(cached.runtime_metadata.clone(), theme)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(context_text),
+                    )
                     .child(task_text(cached.progress.clone(), theme).truncate()),
             )
             .into_any_element()

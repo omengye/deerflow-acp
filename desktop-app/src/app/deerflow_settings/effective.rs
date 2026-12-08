@@ -88,12 +88,6 @@ pub(super) fn read(status: &Value) -> Vec<Row> {
             Section::Runtime,
             false,
         ),
-        (
-            "/runtime/max_output_tokens",
-            "单次模型输出上限",
-            Section::Runtime,
-            false,
-        ),
         ("/memory/enabled", "记忆访问", Section::Memory, true),
         (
             "/memory/extraction_enabled",
@@ -228,7 +222,6 @@ fn read_groups(rows: &mut Vec<Row>, value: &Value, roles: bool) {
         ("model", "模型"),
         ("reasoning_effort", "推理强度"),
         ("timeout_seconds", "超时（秒）"),
-        ("max_turns", "轮次上限"),
         ("model_settings/temperature", "温度"),
         ("model_settings/max_tokens", "输出 Token 上限"),
         ("tools", "工具允许列表"),

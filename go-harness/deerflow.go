@@ -64,7 +64,7 @@ type Config struct {
 	GoalAutoContinue bool
 	WeChat           WeChatConfig
 	// OutputTokenParameter controls only the default route's wire field.
-	// Budget.MaxOutputTokens remains the single per-request output budget.
+	// ModelOutputLimits supplies the output allowance for each model route.
 	OutputTokenParameter harness.OutputTokenParameter
 	// MaxIterations is an optional per-agent loop limit; zero disables it.
 	MaxIterations int
@@ -343,13 +343,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	cfg.Media.ImageGenerationModels = slices.Clone(cfg.Media.ImageGenerationModels)
 	cfg.ModelRoutes = maps.Clone(cfg.ModelRoutes)
 	cfg.ModelThinking = maps.Clone(cfg.ModelThinking)
-	hostOutputLimit := harness.DefaultBudgetLimits().MaxOutputTokens
-	if cfg.Budget != nil {
-		hostOutputLimit = cfg.Budget.MaxOutputTokens
-	}
 	cfg.ModelOutputLimits = maps.Clone(cfg.ModelOutputLimits)
 	for name, output := range cfg.ModelOutputLimits {
-		if err := output.Validate(hostOutputLimit); err != nil {
+		if err := output.Validate(); err != nil {
 			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 	}

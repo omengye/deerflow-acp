@@ -1911,13 +1911,13 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
             add(
                 format!("{root}/max_output_tokens"),
                 "本模型单次输出额度",
-                "Token 数；包含服务计入输出的推理 tokens。0 继承宿主限额；不得超过服务支持上限或宿主硬限额。保存并重启后生效，不会自动提高。",
+                "0 使用此模型的服务输出上限。可以指定更小的额度，包含服务计入输出的推理 tokens。保存并重启后生效。",
                 Kind::Integer,
             );
             add(
                 format!("{root}/max_supported_output_tokens"),
                 "服务支持的最大输出",
-                "按当前模型和接口的文档或元数据填写，与上下文窗口不同。0 表示未知，不表示无限制；此字段只约束请求额度。",
+                "来自当前供应商的模型信息，也可按服务文档填写。0 表示未知，此时可填写本模型的输出额度或使用服务默认值。",
                 Kind::Integer,
             );
             add(
@@ -1968,12 +1968,6 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                     "默认角色执行时限（秒）",
                     "留空或 0 默认不限时，支持跨天；正数显式限时，仍受父任务剩余预算限制",
                     Kind::OptionalNumber,
-                ),
-                (
-                    "max_turns",
-                    "默认角色轮次",
-                    "留空使用 50；1–10000，不能扩大父预算",
-                    Kind::OptionalInteger,
                 ),
                 (
                     "max_depth",
@@ -2136,12 +2130,6 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                     Kind::Integer,
                 ),
                 (
-                    "max_output_tokens",
-                    "宿主单次输出硬限额",
-                    "包含推理和正文 tokens；默认 4096，0 不设宿主上限，仍受模型、角色及上下文限制。修改后重启生效。",
-                    Kind::Integer,
-                ),
-                (
                     "run_timeout_seconds",
                     "任务总执行时限（秒）",
                     "0 默认不限时，支持跨天；正数显式限时，最多 315360000 秒。保留手动停止、工具与连接超时。",
@@ -2234,14 +2222,13 @@ impl From<bool> for SettingsButtonStyle {
 
 pub(super) fn df_button<E: 'static>(
     id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
+    label: impl IntoElement,
     disabled: bool,
     style: impl Into<SettingsButtonStyle>,
     theme: Theme,
     cx: &mut Context<E>,
     action: impl Fn(&mut E, &mut Window, &mut Context<E>) + 'static,
 ) -> Stateful<Div> {
-    let label: SharedString = label.into();
     let style = style.into();
     let model_control = !matches!(style, SettingsButtonStyle::Standard { .. });
     let (background, border, text, hover) = match style {

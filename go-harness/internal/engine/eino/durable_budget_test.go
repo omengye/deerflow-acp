@@ -59,7 +59,7 @@ func TestDurableBudgetRejectsMissingOrDifferentScope(t *testing.T) {
 }
 
 func TestDurableBudgetRetainsTaskSnapshotAcrossHostChanges(t *testing.T) {
-	limits := harness.BudgetLimits{MaxTokens: 1000, MaxModelCalls: 2, MaxToolCalls: 3, MaxOutputTokens: 100}
+	limits := harness.BudgetLimits{MaxTokens: 1000, MaxModelCalls: 2, MaxToolCalls: 3}
 	_, ledger, req, scope := durableFixture(t, "session-budget", limits)
 	for _, host := range []harness.BudgetLimits{{MaxTokens: 2000, MaxModelCalls: 10}, {MaxTokens: 100, MaxModelCalls: 1}} {
 		engine := &Engine{config: Config{Budget: host, BudgetLedger: ledger}}
@@ -71,7 +71,7 @@ func TestDurableBudgetRetainsTaskSnapshotAcrossHostChanges(t *testing.T) {
 }
 
 func TestDurableBudgetCountsDeniedToolsAndSettlesAllHolds(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 40}
+	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "denied", limits)
 	underlying := &recordingTool{}
 	e := newTestEngine(t, Config{ChatModel: toolScript(), Tools: []tool.BaseTool{underlying}, Budget: limits, BudgetLedger: ledger})
@@ -93,12 +93,13 @@ func TestDurableBudgetCountsDeniedToolsAndSettlesAllHolds(t *testing.T) {
 }
 
 func TestDurableBudgetFailedResumeChargesWithOriginalCheckpoint(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000, MaxOutputTokens: 40}
+	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "durable-resume", limits)
 	started := make(chan struct{})
 	failure := errors.New("provider failed after reservation")
 	fake := waitingModel(started, func(context.Context) (*schema.StreamReader[*schema.Message], error) { return nil, failure })
-	e := newTestEngine(t, Config{ChatModel: fake, Budget: limits, BudgetLedger: ledger})
+	e := newTestEngine(t, Config{Model: "fixture", ChatModel: fake, Budget: limits, BudgetLedger: ledger,
+		ModelOutputLimits: map[string]harness.ModelOutputLimits{"fixture": {MaxSupportedOutputTokens: 40}}})
 	ctx, cancel := context.WithCancel(durablebudget.WithScope(context.Background(), scope))
 	defer cancel()
 	done := make(chan error, 1)
@@ -170,7 +171,7 @@ func TestDurableBudgetFailedResumeChargesWithOriginalCheckpoint(t *testing.T) {
 }
 
 func TestDurableSettlementFailureSurvivesQuotaTermination(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000, MaxOutputTokens: 50}
+	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000}
 	store, ledger, req, scope := durableFixture(t, "settlement-error", limits)
 	fake := &scriptedModel{stream: func(context.Context, int, []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		_, err := store.DB().Exec(`CREATE TRIGGER fail_settlement BEFORE UPDATE OF spent_tokens ON budget_roots WHEN NEW.spent_tokens>OLD.spent_tokens BEGIN SELECT RAISE(ABORT,'injected settlement failure'); END;`)

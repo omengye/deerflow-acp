@@ -75,7 +75,7 @@ Eino 承担模型运行、Agent 编排、原生中断/恢复和后台执行机�
 - 内置通用角色和自定义角色统一注册。已有内置名称建立迁移映射；未知名称报出具体配置路径。
 - 同一个角色可用于前台 `task` 和后台 `background_agent`，两条路径调用同一 Factory。
 - `task` 保留已有参数契约；`background_agent` 增加可选角色字段，缺省仍是通用角色。模型只能指定已登记的角色和任务描述。
-- 接入 `subagents.agents`、`custom_agents`、`enabled`、`timeout_seconds`、`max_turns`、模型和采样参数，工具/技能白名单及拒绝列表。
+- 接入 `subagents.agents`、`custom_agents`、`enabled`、`timeout_seconds`、模型和采样参数，工具/技能白名单及拒绝列表。轮数遵循宿主的 `local_acp.max_iterations`。
 - `null` 工具/技能列表表示继承可见集合，空列表表示不授予；角色选择与父运行可用集合取交集。角色提示词和技能内容不能扩大权限。
 - 角色模型必须引用 `models` 中有效且允许使用的模型。`inherit` 绑定创建时的父模型。明确设置但 provider 不支持的 thinking/reasoning 参数在验证时拒绝。
 - 新格式使用单一 `subagents.enabled`，显式 `--disable-subagents` 优先于 YAML；工具策略和会话开关仍可进一步收紧。宿主实际关闭后，会话设置不能重新开启。未迁移旧文件继续保留原双开关语义，转换规则见第 5 节。
@@ -257,7 +257,6 @@ subagents:
   enabled: true
   max_concurrent: 2
   timeout_seconds: 900
-  max_turns: 50
   max_depth: 2                 # 新增；兼容缺省值为 1
   background_workers: 4        # 新增 YAML 映射；现有 CLI 已支持
   max_tasks_per_root: 20       # 新增
@@ -274,7 +273,6 @@ subagents:
       model: primary
       tools: [web_search, web_fetch, read_file, glob, grep]
       skills: null
-      max_turns: 20
       timeout_seconds: 300
       delegate_to: []
 

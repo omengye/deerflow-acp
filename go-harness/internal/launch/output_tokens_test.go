@@ -35,16 +35,16 @@ models:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.OutputTokenParameter != harness.OutputTokensLegacy || cfg.ModelRoutes["deerflow-config:second"].OutputTokenParameter != harness.OutputTokensCompletion || cfg.Budget.MaxOutputTokens != 16384 {
+	if cfg.OutputTokenParameter != harness.OutputTokensLegacy || cfg.ModelRoutes["deerflow-config:second"].OutputTokenParameter != harness.OutputTokensCompletion {
 		t.Fatalf("output policy not loaded: default=%s routes=%v budget=%+v", cfg.OutputTokenParameter, cfg.ModelRoutes, cfg.Budget)
 	}
-	if field := source.Settings.Fields["/runtime/max_output_tokens"]; field.Value != 16384 || field.Source != "yaml" {
+	if field, exists := source.Settings.Fields["/runtime/max_output_tokens"]; exists {
 		t.Fatalf("applied=%+v", field)
 	}
-	cfg.OutputTokenParameter, cfg.Budget.MaxOutputTokens = harness.OutputTokensCompletion, 512
-	source, err = ApplyConfig(path, &cfg, &connections, map[string]bool{"output-token-parameter": true, "max-output-tokens": true})
-	if err != nil || cfg.OutputTokenParameter != harness.OutputTokensCompletion || cfg.Budget.MaxOutputTokens != 512 || source.Settings.Fields["/runtime/max_output_tokens"].Source != "cli" {
-		t.Fatalf("CLI overrides lost: parameter=%s budget=%+v applied=%+v err=%v", cfg.OutputTokenParameter, cfg.Budget, source.Settings.Fields["/runtime/max_output_tokens"], err)
+	cfg.OutputTokenParameter = harness.OutputTokensCompletion
+	_, err = ApplyConfig(path, &cfg, &connections, map[string]bool{"output-token-parameter": true})
+	if err != nil || cfg.OutputTokenParameter != harness.OutputTokensCompletion {
+		t.Fatalf("CLI output token parameter override lost: parameter=%s err=%v", cfg.OutputTokenParameter, err)
 	}
 }
 

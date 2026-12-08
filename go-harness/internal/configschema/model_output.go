@@ -35,23 +35,14 @@ func modelOutputLimits(model map[string]any) (harness.ModelOutputLimits, error) 
 	return limits, nil
 }
 
-// ValidateModelOutputLimits validates a complete save candidate, including its
-// host hard limit. Launch also validates after applying explicit CLI overrides.
+// ValidateModelOutputLimits checks every route in the merged save candidate.
 func ValidateModelOutputLimits(document map[string]any) error {
-	host := harness.DefaultBudgetLimits().MaxOutputTokens
-	if local, ok := document["local_acp"].(map[string]any); ok && local["max_output_tokens"] != nil {
-		limits, err := modelOutputLimits(local)
-		if err != nil {
-			return err
-		}
-		host = limits.MaxOutputTokens
-	}
 	models, _ := document["models"].([]any)
 	for index, value := range models {
 		model, _ := value.(map[string]any)
 		limits, err := modelOutputLimits(model)
 		if err == nil {
-			err = limits.Validate(host)
+			err = limits.Validate()
 		}
 		if err != nil {
 			return fmt.Errorf("models.%d: %w", index, err)

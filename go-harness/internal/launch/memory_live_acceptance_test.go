@@ -71,10 +71,19 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 	cfg.PermissionMode = harness.PermissionModeOff
 	cfg.ToolPolicy = harness.ToolPolicy{Allowlist: []string{}}
 	cfg.Instruction = "Answer the user briefly. Use only facts supported by the current user's own statements."
-	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 4, MaxToolCalls: 4, MaxTokens: 40000, MaxOutputTokens: 1024, Timeout: 3 * time.Minute}
+	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 4, MaxToolCalls: 4, MaxTokens: 40000, Timeout: 3 * time.Minute}
+	if cfg.ModelOutputLimits == nil {
+		cfg.ModelOutputLimits = make(map[string]harness.ModelOutputLimits)
+	}
+	policy := cfg.ModelOutputLimits[cfg.Model]
+	policy.MaxOutputTokens = 1024
+	if policy.MaxSupportedOutputTokens > 0 {
+		policy.MaxOutputTokens = min(policy.MaxOutputTokens, policy.MaxSupportedOutputTokens)
+	}
+	cfg.ModelOutputLimits[cfg.Model] = policy
 	daily := 20
 	cfg.MemoryDailyAttempts = &daily
-	report := map[string]any{"model": cfg.Model, "api": cfg.API, "synthetic_only": true, "max_calls_per_run": 4, "max_tokens_per_run": 40000, "max_output_tokens_per_call": 1024}
+	report := map[string]any{"model": cfg.Model, "api": cfg.API, "synthetic_only": true, "max_calls_per_run": 4, "max_tokens_per_run": 40000, "max_output_tokens_per_call": policy.MaxOutputTokens}
 	var cases []map[string]any
 	t.Cleanup(func() {
 		report["passed"], report["cases"] = !t.Failed(), cases

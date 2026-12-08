@@ -65,7 +65,6 @@ func Describe() Schema {
 		{Path: "/runtime/model_name", Type: "string", Nullable: true, Default: nil},
 		numeric("runtime", "max_active_connections", "integer", 16, 1, 128),
 		numeric("runtime", "max_active_runs", "integer", 2, 1, 128),
-		numeric("runtime", "max_output_tokens", "integer", harness.DefaultBudgetLimits().MaxOutputTokens, 0, 1<<30),
 		numeric("runtime", "max_run_tokens", "integer", 0, 0, 1<<53-1),
 		numeric("runtime", "max_model_calls", "integer", 0, 0, 1<<31-1),
 		numeric("runtime", "max_tool_calls", "integer", 0, 0, 1<<31-1),
@@ -299,7 +298,7 @@ func ValidateNative(document map[string]any) error {
 		}
 	}
 	if subagents, ok := document["subagents"].(map[string]any); ok {
-		return validateRoleMaps(subagents)
+		return validateRoleMaps(CurrentSubagentSettings(subagents))
 	}
 	return nil
 }

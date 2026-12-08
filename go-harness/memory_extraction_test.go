@@ -65,7 +65,7 @@ func TestEinoMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
 	}))
 	defer provider.Close()
 	ctx := context.Background()
-	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000, MaxOutputTokens: 512}
+	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryExtraction: true, MemoryScope: harness.MemoryGlobal}
 	c, err := Open(ctx, cfg)
 	if err != nil {
@@ -150,7 +150,7 @@ func TestDesktopSessionMemoryExtractionStaysInSession(t *testing.T) {
 	}))
 	defer provider.Close()
 	ctx := context.Background()
-	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000, MaxOutputTokens: 512}
+	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000}
 	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryScope: harness.MemorySession, MemoryMode: "middleware", MemoryExtraction: true})
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ func TestEinoOptionalMemoryExtractionSkipsWhenModelQuotaUsed(t *testing.T) {
 		fmt.Fprint(w, "data: {\"id\":\"main\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer provider.Close()
-	limits := harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 20000, MaxOutputTokens: 512}
+	limits := harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 20000}
 	c, err := Open(context.Background(), Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryExtraction: true})
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +358,7 @@ func TestEinoMemoryExtractionDoesNotPublishFailedOrCancelledStream(t *testing.T)
 				<-r.Context().Done()
 			}))
 			defer provider.Close()
-			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000, MaxOutputTokens: 512}
+			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000}
 			c, err := Open(context.Background(), Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryExtraction: true})
 			if err != nil {
 				t.Fatal(err)

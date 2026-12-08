@@ -76,11 +76,6 @@ func appliedSettings(document map[string]any, cfg *deerflow.Config, maxConnectio
 	add("/runtime/max_active_connections", maxConnections, "max-connections", "local_acp.max_active_connections")
 	add("/runtime/max_active_runs", cfg.MaxActiveRuns, "max-active-runs", "local_acp.max_active_runs")
 	add("/runtime/max_artifact_size_mib", cfg.MaxArtifactBytes/(1024*1024), "", "local_acp.max_artifact_size_mib")
-	output := harness.DefaultBudgetLimits().MaxOutputTokens
-	if cfg.Budget != nil {
-		output = cfg.Budget.MaxOutputTokens
-	}
-	add("/runtime/max_output_tokens", output, "max-output-tokens", "local_acp.max_output_tokens")
 	limits := harness.DefaultBudgetLimits()
 	if cfg.Budget != nil {
 		limits = *cfg.Budget
@@ -176,9 +171,6 @@ func appliedRoleOverrides(config *harness.SubagentsConfig) []AppliedSettingsGrou
 			}
 			if role.TimeoutSeconds != nil {
 				put("timeout_seconds", *role.TimeoutSeconds)
-			}
-			if role.MaxTurns != nil {
-				put("max_turns", *role.MaxTurns)
 			}
 			if role.ModelSettings.Temperature != nil {
 				put("model_settings/temperature", *role.ModelSettings.Temperature)

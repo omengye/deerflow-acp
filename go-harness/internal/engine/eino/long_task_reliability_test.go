@@ -168,7 +168,7 @@ func TestTransientProviderFailuresAreRetriedBeforeStreaming(t *testing.T) {
 			}
 			return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("recovered", nil)}), nil
 		}}
-		m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 8, MaxOutputTokens: 64})
+		m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 8})
 		answer, err := callRateLimitTracked(context.Background(), m, "stream")
 		m.io.closeAndWait()
 		if err != nil || answer != "recovered" || fake.calls != 3 || time.Since(start) != 6*time.Second {

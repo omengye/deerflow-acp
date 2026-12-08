@@ -32,7 +32,7 @@ func treeIdentity(s string) bool {
 }
 func treeOwner(owner string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(owner))) }
 func treeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('budget_roots','budget_operation_owners','harness_agent_invocations','harness_agent_states','harness_background_bindings','harness_background_specs','harness_background_resources','harness_background_intent_roles','harness_task_tree_stops','harness_artifacts','harness_assets','harness_artifact_owners')`)
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('budget_roots','budget_operation_owners','budget_invocation_context','harness_agent_invocations','harness_agent_states','harness_background_bindings','harness_background_specs','harness_background_resources','harness_background_intent_roles','harness_task_tree_stops','harness_artifacts','harness_assets','harness_artifact_owners')`)
 	if err != nil {
 		return nil, err
 	}
@@ -366,6 +366,15 @@ func (s *Store) taskTreeNodeTx(ctx context.Context, tx *sql.Tx, session, root, i
 	}
 	if tables["budget_operation_owners"] {
 		if err := treeInvocationUsage(ctx, tx, &n); err != nil {
+			return n, err
+		}
+	}
+	if tables["budget_invocation_context"] {
+		var usage harness.ContextUsage
+		err := tx.QueryRowContext(ctx, `SELECT input_tokens+output_tokens,window_tokens FROM budget_invocation_context WHERE root_id=? AND invocation_id=? AND window_tokens>0`, root, id).Scan(&usage.Used, &usage.Size)
+		if err == nil {
+			n.ContextUsage = &usage
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return n, err
 		}
 	}

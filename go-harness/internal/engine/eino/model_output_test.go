@@ -2,8 +2,10 @@ package eino
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,18 +23,18 @@ import (
 
 func TestModelOutputLimitsOnWire(t *testing.T) {
 	for _, tc := range []struct {
-		name                                                           string
-		host, requested, supported, role, request, window, total, want int
+		name                                                     string
+		requested, supported, role, request, window, total, want int
 	}{
-		{name: "model", host: 512, requested: 128, supported: 256, want: 128},
-		{name: "inherited service ceiling", host: 512, supported: 128, want: 128},
-		{name: "unknown ceiling inherits host", host: 128, want: 128},
-		{name: "service ceiling without host", supported: 128, want: 128},
-		{name: "role", host: 512, requested: 128, role: 64, want: 64},
-		{name: "caller", host: 512, requested: 128, request: 32, want: 32},
-		{name: "session hard cap", host: 64, requested: 128, want: 64},
-		{name: "context", host: 512, requested: 128, window: 100, want: -1},
-		{name: "remaining task budget", host: 512, requested: 128, total: 100, want: -2},
+		{name: "model", requested: 128, supported: 256, want: 128},
+		{name: "inherited service ceiling", supported: 128, want: 128},
+		{name: "unknown ceiling uses provider default"},
+		{name: "advertised service ceiling", supported: 64000, window: 960000, want: 64000},
+		{name: "role", requested: 128, role: 64, want: 64},
+		{name: "caller", requested: 128, request: 32, want: 32},
+		{name: "known window with unknown output ceiling", window: 960000},
+		{name: "context", requested: 128, window: 100, want: -1},
+		{name: "remaining task budget", requested: 128, total: 100, want: -2},
 	} {
 		for _, streaming := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/generate", true: "/stream"}[streaming], func(t *testing.T) {
@@ -56,7 +58,11 @@ func TestModelOutputLimitsOnWire(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					if body["max_completion_tokens"] != float64(want) || body["max_tokens"] != nil {
+					var expected any
+					if want > 0 {
+						expected = float64(want)
+					}
+					if body["max_completion_tokens"] != expected || body["max_tokens"] != nil {
 						t.Errorf("wrong wire limit: completion=%v legacy=%v want=%d", body["max_completion_tokens"], body["max_tokens"], want)
 					}
 					_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}`)
@@ -67,7 +73,7 @@ func TestModelOutputLimitsOnWire(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				budget := &runBudget{limits: harness.BudgetLimits{MaxOutputTokens: tc.host, MaxTokens: int64(tc.total)}}
+				budget := &runBudget{limits: harness.BudgetLimits{MaxTokens: int64(tc.total)}}
 				tracked := &trackedModel{inner: chat, io: newRunIO(ctx), budget: budget, sink: &eventSink{}, contextWindow: tc.window, outputLimits: harness.ModelOutputLimits{MaxOutputTokens: tc.requested, MaxSupportedOutputTokens: tc.supported}}
 				if tc.role > 0 {
 					tracked.settings.MaxTokens = &tc.role
@@ -106,9 +112,19 @@ func TestModelOutputLimitsOnWire(t *testing.T) {
 func TestModelOutputLimitsSelectedRouteAndDurableReservation(t *testing.T) {
 	for _, selected := range []string{"root", "alternate"} {
 		t.Run(selected, func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxOutputTokens: 512}
+			limits := harness.BudgetLimits{}
 			store, ledger, req, scope := durableFixture(t, "model-limits", limits)
-			want := 64
+			// A resumed root carries the old policy digest in its checkpoint.
+			// Its past reservations stay valid while new calls use the selected route.
+			legacy := []byte(`{"maxOutputTokens":16384}`)
+			digest := fmt.Sprintf("%x", sha256.Sum256(legacy))
+			if _, err := store.DB().Exec(`UPDATE budget_roots SET limits_json=?,policy_hash=? WHERE id=?`, legacy, digest, scope.RootBudgetID); err != nil {
+				t.Fatal(err)
+			}
+			if err := ledger.CreateRoot(t.Context(), durablebudget.RootSpec{RootBudgetID: scope.RootBudgetID, SessionID: scope.SessionID, RootRunID: scope.MemberID, Limits: limits}); err != nil {
+				t.Fatal(err)
+			}
+			want := 64000
 			if selected == "alternate" {
 				want = 128
 			}
@@ -132,7 +148,7 @@ func TestModelOutputLimitsSelectedRouteAndDurableReservation(t *testing.T) {
 			defer server.Close()
 			cfg := Config{Provider: "openai", Model: "root", BaseURL: server.URL, APIKey: "fixture", Budget: limits, BudgetLedger: ledger,
 				ModelRoutes:       map[string]harness.ModelRoute{"alternate": {Provider: "openai", Model: "alternate", BaseURL: server.URL, APIKey: "fixture"}},
-				ModelOutputLimits: map[string]harness.ModelOutputLimits{"root": {MaxOutputTokens: 64}, "alternate": {MaxOutputTokens: 128, MaxSupportedOutputTokens: 256}}}
+				ModelOutputLimits: map[string]harness.ModelOutputLimits{"root": {MaxSupportedOutputTokens: 64000}, "alternate": {MaxOutputTokens: 128, MaxSupportedOutputTokens: 256}}}
 			cfg.ExtensionFactory = func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
 				return RunExtensions{PostRunFactory: func(_ context.Context, chat model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
 					return func(ctx context.Context, _ string, _ bool) error {
@@ -172,12 +188,12 @@ func TestModelOutputLimitsSelectedRouteAndDurableReservation(t *testing.T) {
 
 func TestModelOutputLimitsBindExecutionContract(t *testing.T) {
 	e := &Engine{config: Config{Model: "fixture"}}
-	before, err := e.executionContract(nil, nil)
+	before, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.config.ModelOutputLimits = map[string]harness.ModelOutputLimits{"fixture": {MaxOutputTokens: 128}}
-	after, err := e.executionContract(nil, nil)
+	after, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +219,7 @@ func TestReasoningOnlyWireStopsAtFixedAllowance(t *testing.T) {
 		_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"PRIVATE_FIXTURE_REASONING"},"finish_reason":"length"}],"usage":{"prompt_tokens":25813,"completion_tokens":4096,"total_tokens":29909,"completion_tokens_details":{"reasoning_tokens":4096}}}`)
 	}))
 	defer server.Close()
-	e := newTestEngine(t, Config{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture", Budget: harness.BudgetLimits{MaxOutputTokens: 4096}, ModelReasoningEfforts: map[string][]string{"fixture": {"high"}}, ModelOutputLimits: map[string]harness.ModelOutputLimits{"fixture": {MaxOutputTokens: 4096, MaxSupportedOutputTokens: 64000}}})
+	e := newTestEngine(t, Config{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture", ModelReasoningEfforts: map[string][]string{"fixture": {"high"}}, ModelOutputLimits: map[string]harness.ModelOutputLimits{"fixture": {MaxOutputTokens: 4096, MaxSupportedOutputTokens: 64000}}})
 	req := request("reasoning-wire")
 	req.Session.ReasoningEffort = "high"
 	var notice string
@@ -245,7 +261,7 @@ func TestChatCompletionsRepairsToolArgumentsAtOutputCap(t *testing.T) {
 	}))
 	defer server.Close()
 	engine := newTestEngine(t, Config{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture",
-		Budget: harness.BudgetLimits{MaxOutputTokens: 16384}, Tools: []tool.BaseTool{target}})
+		ModelOutputLimits: map[string]harness.ModelOutputLimits{"fixture": {MaxSupportedOutputTokens: 16384}}, Tools: []tool.BaseTool{target}})
 	result, err := engine.Run(t.Context(), request("bad-arguments-wire"), nil, allowTool)
 	if err != nil || result.StopReason != "end_turn" || requests.Load() != 3 || target.calls.Load() != 1 {
 		t.Fatalf("result=%+v err=%v model requests=%d tool executions=%d", result, err, requests.Load(), target.calls.Load())

@@ -89,7 +89,7 @@ func TestProgressGuardRealEngineStopsIncomplete(t *testing.T) {
 }
 
 func TestProgressGuardSurvivesPermissionCheckpoint(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000, MaxOutputTokens: 256}
+	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "progress-resume", limits)
 	reader, err := utils.InferTool("read_file", "read", func(context.Context, struct {
 		Path string `json:"path"`

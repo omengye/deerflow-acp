@@ -376,7 +376,12 @@ func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete
 	finishedAt := time.Now()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	u, err := r.settleContext(cleanup, complete)
+	var contextWindow *int
+	if m.role && m.nativeEndpoint {
+		// Private calls (including role history compaction) use a separate tracked model.
+		contextWindow = &m.contextWindow
+	}
+	u, err := r.settleContext(cleanup, complete, contextWindow)
 	if err != nil {
 		m.io.recordError(err)
 		return err

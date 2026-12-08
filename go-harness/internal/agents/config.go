@@ -22,5 +22,18 @@ func DecodeConfig(data []byte, models map[string]bool) (harness.SubagentsConfig,
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return config, fmt.Errorf("subagents: expected one configuration document")
 	}
+	DiscardLegacyTurnLimits(&config)
 	return config, config.Validate(models)
+}
+
+// DiscardLegacyTurnLimits applies the current host policy to an owned config.
+// Persisted catalogs retain the values covered by their digest and checkpoints.
+func DiscardLegacyTurnLimits(config *harness.SubagentsConfig) {
+	config.MaxTurns = nil
+	for _, roles := range []map[string]harness.AgentConfig{config.Agents, config.CustomAgents} {
+		for name, role := range roles {
+			role.MaxTurns = nil
+			roles[name] = role
+		}
+	}
 }

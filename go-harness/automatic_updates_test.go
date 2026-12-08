@@ -91,11 +91,12 @@ func automaticUpdatesFixture(t *testing.T, auto bool, childGate <-chan struct{})
 	t.Cleanup(provider.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000, MaxOutputTokens: 128}
+	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}
 	concurrent := 1
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeDangerous, Budget: &limits,
-		ModelRoutes: map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", APIKey: "fixture", BaseURL: provider.URL + "/v1"}},
-		Subagents:   &harness.SubagentsConfig{MaxConcurrent: &concurrent, AutoContinue: &auto, CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "work", SystemPrompt: "Complete child work", Model: "child"}}}}
+		ModelOutputLimits: fixtureModelOutputLimits(128, "parent", "child"),
+		ModelRoutes:       map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", APIKey: "fixture", BaseURL: provider.URL + "/v1"}},
+		Subagents:         &harness.SubagentsConfig{MaxConcurrent: &concurrent, AutoContinue: &auto, CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "work", SystemPrompt: "Complete child work", Model: "child"}}}}
 	c, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)

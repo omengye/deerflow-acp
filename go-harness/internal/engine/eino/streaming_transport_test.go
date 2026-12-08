@@ -172,7 +172,7 @@ func TestTrackedGenerateKeepsUsageOnStreamFailure(t *testing.T) {
 		}()
 		return reader, nil
 	}}}
-	b := &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 10000, MaxOutputTokens: 64}}
+	b := &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 1, MaxTokens: 10000}}
 	work := newRunIO(context.Background())
 	tracked := &trackedModel{inner: fake, io: work, budget: b, sink: &eventSink{}}
 	answer, err := tracked.Generate(context.Background(), []*schema.Message{schema.UserMessage("fixture")})

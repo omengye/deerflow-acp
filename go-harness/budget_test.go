@@ -13,6 +13,14 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
+func fixtureModelOutputLimits(tokens int, routes ...string) map[string]harness.ModelOutputLimits {
+	limits := make(map[string]harness.ModelOutputLimits, len(routes))
+	for _, route := range routes {
+		limits[route] = harness.ModelOutputLimits{MaxSupportedOutputTokens: tokens}
+	}
+	return limits
+}
+
 func TestSDKDurableBudgetActualToolAndRestart(t *testing.T) {
 	var calls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -25,7 +33,7 @@ func TestSDKDurableBudgetActualToolAndRestart(t *testing.T) {
 		fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":30,\"total_tokens\":80}}\n\ndata: [DONE]\n\n")
 	}))
 	defer provider.Close()
-	limits := harness.BudgetLimits{MaxModelCalls: 1, MaxToolCalls: 3, MaxTokens: 10000, MaxOutputTokens: 256}
+	limits := harness.BudgetLimits{MaxModelCalls: 1, MaxToolCalls: 3, MaxTokens: 10000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Budget: &limits}
 	ctx := context.Background()
 	c, err := Open(ctx, cfg)

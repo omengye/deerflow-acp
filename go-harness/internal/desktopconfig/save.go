@@ -83,6 +83,8 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Older desktop clients can still submit the retired host output field.
+	delete(runtime, "max_output_tokens")
 	if err := validateRuntime(runtime, names); err != nil {
 		return nil, err
 	}
@@ -157,6 +159,7 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	candidate["subagents"] = subagents
 	configschema.RemoveEvolutionConfiguration(candidate)
 	local := object(candidate, "local_acp")
+	delete(local, "max_output_tokens")
 	delete(local, "subagent_enabled")
 	delete(local, "max_concurrent_subagents")
 	for key := range runtimeDefaults {
@@ -430,6 +433,7 @@ func validatedSandbox(document, previous, runtime map[string]any) (map[string]an
 }
 
 func validatedSubagents(document map[string]any, models map[string]bool, providers map[string]string) (map[string]any, error) {
+	document = configschema.CurrentSubagentSettings(document)
 	if err := configschema.ValidateDraft("subagents", document); err != nil {
 		return nil, err
 	}

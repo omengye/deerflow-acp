@@ -12,8 +12,9 @@ import (
 // arguments can select a registered role, but cannot supply a new AgentConfig.
 // Pointer fields preserve explicit false/zero and nil versus empty selections.
 type SubagentsConfig struct {
-	Enabled              *bool                  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	TimeoutSeconds       *float64               `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	Enabled        *bool    `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	TimeoutSeconds *float64 `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	// Deprecated: kept for decoding old configurations and verifying pinned role catalogs.
 	MaxTurns             *int                   `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 	MaxDepth             *int                   `json:"max_depth,omitempty" yaml:"max_depth,omitempty"`
 	MaxConcurrent        *int                   `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty"`
@@ -31,13 +32,14 @@ type AgentModelSettings struct {
 }
 
 type AgentConfig struct {
-	Description     string             `json:"description,omitempty" yaml:"description,omitempty"`
-	SystemPrompt    string             `json:"system_prompt,omitempty" yaml:"system_prompt,omitempty"`
-	Model           string             `json:"model,omitempty" yaml:"model,omitempty"`
-	Tools           []string           `json:"tools" yaml:"tools"`
-	DisallowedTools []string           `json:"disallowed_tools" yaml:"disallowed_tools"`
-	Skills          []string           `json:"skills" yaml:"skills"`
-	TimeoutSeconds  *float64           `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	Description     string   `json:"description,omitempty" yaml:"description,omitempty"`
+	SystemPrompt    string   `json:"system_prompt,omitempty" yaml:"system_prompt,omitempty"`
+	Model           string   `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools           []string `json:"tools" yaml:"tools"`
+	DisallowedTools []string `json:"disallowed_tools" yaml:"disallowed_tools"`
+	Skills          []string `json:"skills" yaml:"skills"`
+	TimeoutSeconds  *float64 `json:"timeout_seconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	// Deprecated: kept for decoding old configurations and verifying pinned role catalogs.
 	MaxTurns        *int               `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 	ModelSettings   AgentModelSettings `json:"model_settings" yaml:"model_settings"`
 	ReasoningEffort string             `json:"reasoning_effort,omitempty" yaml:"reasoning_effort,omitempty"`

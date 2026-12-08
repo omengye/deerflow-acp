@@ -698,7 +698,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 		var settleErr error
 		if externalReservation != nil {
 			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			usage, err := externalReservation.settleContext(settleCtx, toolErr == nil)
+			usage, err := externalReservation.settleContext(settleCtx, toolErr == nil, nil)
 			settleErr = err
 			if settleErr == nil {
 				settleErr = m.sink.emit(settleCtx, harness.RunEvent{Kind: "usage", Usage: &usage})

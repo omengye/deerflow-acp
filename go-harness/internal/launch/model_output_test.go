@@ -17,7 +17,7 @@ func TestModelOutputLimitsLoadAndValidate(t *testing.T) {
 		{"configured", "max_output_tokens: 16384\n    max_supported_output_tokens: 64000", ""},
 		{"unknown", "max_output_tokens: 0\n    max_supported_output_tokens: 0", ""},
 		{"service ceiling", "max_output_tokens: 16384\n    max_supported_output_tokens: 8192", "max_supported_output_tokens"},
-		{"host ceiling", "max_output_tokens: 32768\n    max_supported_output_tokens: 64000", "host"},
+		{"legacy host cap ignored", "max_output_tokens: 32768\n    max_supported_output_tokens: 64000", ""},
 		{"negative", "max_output_tokens: -1", "max_output_tokens"},
 		{"fractional", "max_output_tokens: 1.5", "max_output_tokens"},
 	} {

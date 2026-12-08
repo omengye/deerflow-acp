@@ -134,7 +134,7 @@ impl Waku {
 /// OpenCode) can report a lifetime/cumulative token counter that exceeds the
 /// model's window; the context can never be more than fully used, so anything
 /// past the window reads as full rather than an impossible percentage.
-fn context_percent(usage: ContextUsage) -> Option<f64> {
+pub(super) fn context_percent(usage: ContextUsage) -> Option<f64> {
     usage
         .window
         .filter(|window| *window > 0)

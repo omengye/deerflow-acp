@@ -23,8 +23,6 @@ local_acp:
   max_tool_calls: 0
   # Optional cumulative task spending limit; 0 leaves long tasks unrestricted.
   max_run_tokens: 0
-  # One output budget, including reasoning. Independent of the provider wire field.
-  max_output_tokens: 4096
   model_name: null
   max_active_connections: 16
   max_active_runs: 2
@@ -84,7 +82,6 @@ subagents:
   max_concurrent: 2
   # Native roles inherit parent limits; 0 adds no role time limit.
   timeout_seconds: 0
-  max_turns: null
   agents: {}
   custom_agents: {}
 

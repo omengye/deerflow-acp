@@ -42,7 +42,7 @@ func (b *fixtureInteractionBroker) ResolvePermission(_ context.Context, req harn
 func TestNativePermissionPauseResumeUsesOneToolAdmission(t *testing.T) {
 	for _, decision := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce} {
 		t.Run(string(decision), func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 50}
+			limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 			_, ledger, req, scope := durableFixture(t, "permission-"+string(decision), limits)
 			req.Session.ConfigVersion = 7
 			underlying := &recordingTool{}

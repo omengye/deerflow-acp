@@ -87,12 +87,12 @@ func TestContextWindowContractsAndUnicodeEstimate(t *testing.T) {
 		t.Fatal("Chinese text is underestimated")
 	}
 	e := newTestEngine(t, Config{ChatModel: &scriptedModel{}, ContextWindows: map[string]int{"test-model": 32768}})
-	first, err := e.executionContract(nil, nil)
+	first, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.config.ContextWindows["test-model"] = 8192
-	second, err := e.executionContract(nil, nil)
+	second, err := e.executionContract(nil, nil, 0)
 	if err != nil || first == second {
 		t.Fatal("changed window did not invalidate execution policy", err)
 	}

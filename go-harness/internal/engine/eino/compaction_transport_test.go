@@ -19,11 +19,11 @@ func TestCompactionUsesIndependentThinkingAndBoundedRetryOnWire(t *testing.T) {
 		name, parameter string
 		cap             int
 	}{
-		{"enable-thinking", "enable_thinking", 4096},
-		{"thinking-type", "thinking_type", 4096},
-		{"reasoning-effort", "reasoning_effort", 4096},
-		{"undeclared-switch", "", 4096},
-		{"smaller-shared-cap", "enable_thinking", 512},
+		{"enable-thinking", "enable_thinking", 64000},
+		{"thinking-type", "thinking_type", 64000},
+		{"reasoning-effort", "reasoning_effort", 64000},
+		{"undeclared-switch", "", 64000},
+		{"smaller-model-cap", "enable_thinking", 512},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var summaries, answers atomic.Int32
@@ -100,7 +100,8 @@ func TestCompactionUsesIndependentThinkingAndBoundedRetryOnWire(t *testing.T) {
 			defer server.Close()
 			e := newTestEngine(t, Config{
 				Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture",
-				Budget:                harness.BudgetLimits{MaxModelCalls: 3, MaxOutputTokens: tc.cap},
+				Budget:                harness.BudgetLimits{MaxModelCalls: 3},
+				ModelOutputLimits:     map[string]harness.ModelOutputLimits{"fixture": {MaxSupportedOutputTokens: tc.cap}},
 				ModelThinking:         map[string]harness.ThinkingConfig{"fixture": {Parameter: tc.parameter}},
 				ModelReasoningEfforts: map[string][]string{"fixture": {"high", "max"}},
 				Compaction:            harness.CompactionConfig{Enabled: true, ContextMessages: 4, ContextTokens: 100000, KeepRecentMessages: 1},

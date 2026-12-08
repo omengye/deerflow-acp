@@ -172,7 +172,7 @@ func TestCompactionRecoveryDoesNotReplayCompletedTools(t *testing.T) {
 func TestCompactionRetrySharesDurableBudget(t *testing.T) {
 	for _, maxCalls := range []int{1, 3} {
 		t.Run(string(rune('0'+maxCalls)), func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: maxCalls, MaxTokens: 100000, MaxOutputTokens: 4096}
+			limits := harness.BudgetLimits{MaxModelCalls: maxCalls, MaxTokens: 100000}
 			_, ledger, req, scope := durableFixture(t, "compact-budget", limits)
 			fake := &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if call == 0 {

@@ -64,11 +64,14 @@ const (
 type Snapshot struct {
 	RootBudgetID, SessionID, RootRunID, PolicyHash string
 	Limits                                         harness.BudgetLimits
-	ModelCalls, ToolCalls                          int
-	SpentTokens, HeldTokens                        int64
-	Elapsed                                        time.Duration
-	Revision                                       int64
-	BlockedReason                                  string
+	// Used only to reproduce the identity of checkpoints created before
+	// output limits moved to individual model routes.
+	LegacyContractOutputTokens int `json:"-"`
+	ModelCalls, ToolCalls      int
+	SpentTokens, HeldTokens    int64
+	Elapsed                    time.Duration
+	Revision                   int64
+	BlockedReason              string
 }
 
 // Identity is safe to put in a checkpoint. A newer ledger revision is normal;
@@ -101,6 +104,9 @@ type Settlement struct {
 	Complete bool
 	// Unknown keeps the hold, blocks new effects, and requires reconciliation.
 	Unknown bool
+	// ContextWindow is display metadata for delegated conversation calls. Zero means
+	// unknown. Settlement replays use the original snapshot and accounting digest.
+	ContextWindow *int `json:"-"`
 }
 
 type LimitError struct {

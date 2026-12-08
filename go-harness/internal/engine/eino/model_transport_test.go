@@ -35,7 +35,7 @@ func TestModelTransportResetBeforeFirstChunkRetriesSameRequest(t *testing.T) {
 					}
 					return textStream("recovered"), nil
 				}}
-				m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 4, MaxOutputTokens: 64})
+				m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 4})
 				start := time.Now()
 				answer, err := callRateLimitTracked(context.Background(), m, mode)
 				m.io.closeAndWait()

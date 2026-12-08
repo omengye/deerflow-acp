@@ -155,6 +155,7 @@ struct CachedNode {
     runtime_description: SharedString,
     progress: SharedString,
     runtime_metadata: SharedString,
+    runtime_context: Option<(SharedString, SharedString)>,
     started_at: Option<u64>,
     details: SharedString,
     result: SharedString,
@@ -353,8 +354,18 @@ impl CachedNode {
                 }
             }
         } else {
-            lines.push("用量：宿主未提供可归属的记录".into());
+            lines.push("累计用量：宿主未提供可归属的记录".into());
         }
+        let runtime_context = node.context_usage.and_then(|usage| {
+            let percent = usage_meter::context_percent(ContextUsage {
+                tokens: usage.used,
+                window: Some(usage.size),
+            })?;
+            let label = format!("上下文 {percent:.1}%");
+            let hint = format!("最近一次已上报的对话用量为 {} / {} tokens", usage.used, usage.size);
+            lines.push(format!("{label} · {hint}"));
+            Some((SharedString::from(label), SharedString::from(hint)))
+        });
         for artifact in &node.artifacts {
             anyhow::ensure!(
                 bounded(&artifact.id, 1024)
@@ -464,7 +475,13 @@ impl CachedNode {
             .as_ref()
             .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
             .and_then(|time| u64::try_from(time.timestamp()).ok());
-        let bytes = bytes + runtime_description.len() + progress.len() + runtime_metadata.len();
+        let bytes = bytes
+            + runtime_description.len()
+            + progress.len()
+            + runtime_metadata.len()
+            + runtime_context
+                .as_ref()
+                .map_or(0, |(label, hint)| label.len() + hint.len());
         Ok(Self {
             bytes,
             node,
@@ -473,6 +490,7 @@ impl CachedNode {
             runtime_description,
             progress,
             runtime_metadata,
+            runtime_context,
             started_at,
             details: lines.join("\n\n").into(),
             result: result.into(),

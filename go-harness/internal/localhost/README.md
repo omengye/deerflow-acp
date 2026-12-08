@@ -24,7 +24,7 @@ own default is `%LOCALAPPDATA%/DeerFlow/go-acp` on Windows, or
 
 The daemon also accepts the shared runtime flags for budgets, model selection,
 subagents and MCP allowlists (`--max-model-calls`, `--max-tool-calls`,
-`--max-tokens`, `--max-output-tokens`, `--run-timeout`, `--allow-model`,
+`--max-tokens`, `--run-timeout`, `--allow-model`,
 `--disable-subagents`, `--mcp-allow-command`, `--mcp-allow-http`,
 `--mcp-allow-sse`). To customize flags that the Bridge does not forward, start
 the daemon directly with those flags and connect the Bridge using

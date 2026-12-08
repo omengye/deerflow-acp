@@ -63,7 +63,7 @@ func TestApplyConfigSubagentModelNamesResolveToDistinctRoutes(t *testing.T) {
 		t.Fatalf("subagent runtime settings not mapped: %+v", cfg.Subagents)
 	}
 	role := cfg.Subagents.CustomAgents["researcher"]
-	if role.Model == cfg.Model || role.Model != "deerflow-config:research" || role.Skills == nil || len(role.Skills) != 0 || *role.MaxTurns != 12 || *role.TimeoutSeconds != 45 {
+	if role.Model == cfg.Model || role.Model != "deerflow-config:research" || role.Skills == nil || len(role.Skills) != 0 || role.MaxTurns != nil || *role.TimeoutSeconds != 45 {
 		t.Fatalf("role mapping failed: %+v", role)
 	}
 	if cfg.ModelRoutes[role.Model].BaseURL != "https://two.invalid/v1" {

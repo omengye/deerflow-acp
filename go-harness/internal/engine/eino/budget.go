@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -45,6 +46,7 @@ func (e *budgetError) stopReason() string {
 type runBudget struct {
 	mu                    sync.Mutex
 	limits                harness.BudgetLimits
+	legacyContractOutput  int
 	modelCalls, toolCalls int
 	spent, held           int64
 	exhausted             *budgetError
@@ -109,7 +111,7 @@ func (b *runBudget) remainingTime() time.Duration {
 }
 
 func validateBudget(l harness.BudgetLimits) error {
-	if l.MaxModelCalls < 0 || l.MaxToolCalls < 0 || l.MaxTokens < 0 || l.MaxOutputTokens < 0 || l.Timeout < 0 {
+	if l.MaxModelCalls < 0 || l.MaxToolCalls < 0 || l.MaxTokens < 0 || l.Timeout < 0 {
 		return fmt.Errorf("budget limits must not be negative")
 	}
 	return nil
@@ -220,8 +222,12 @@ func (b *runBudget) reserveContext(ctx context.Context, input []*schema.Message,
 	// A byte estimate, not model-specific tokenization. Provider usage replaces
 	// it at settlement; providers can exceed this estimate on the in-flight call.
 	estimate := estimatedTextTokens(encoded) + estimatedTextTokens(toolBytes) + int64(len(input))*8 + mediaTokens
+	output := 0
+	if common.MaxTokens != nil {
+		output = max(0, *common.MaxTokens)
+	}
 	if b.ledger != nil {
-		return b.reserveDurable(ctx, estimate, encoded, toolBytes, common, opts)
+		return b.reserveDurable(ctx, estimate, encoded, toolBytes, output, opts)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -231,20 +237,13 @@ func (b *runBudget) reserveContext(ctx context.Context, input []*schema.Message,
 	if b.limits.MaxModelCalls > 0 && b.modelCalls >= b.limits.MaxModelCalls {
 		return nil, nil, b.fail("model_calls")
 	}
-	output := b.limits.MaxOutputTokens
-	if common.MaxTokens != nil && *common.MaxTokens > 0 && (output == 0 || *common.MaxTokens < output) {
-		output = *common.MaxTokens
-	}
 	if b.limits.MaxTokens > 0 {
 		remaining := b.limits.MaxTokens - b.spent - b.held - estimate
 		if remaining <= 0 {
 			return nil, nil, b.fail("tokens")
 		}
-		if output == 0 {
-			output = 4096
-		}
-		if int64(output) > remaining {
-			output = int(remaining)
+		if output == 0 || int64(output) > remaining {
+			output = int(min(remaining, int64(math.MaxInt)))
 		}
 	}
 	b.modelCalls++
@@ -418,16 +417,16 @@ func (r *modelReservation) currentUsage() harness.Usage {
 	return u
 }
 func (r *modelReservation) settle() harness.Usage {
-	u, _ := r.settleContext(context.Background(), true)
+	u, _ := r.settleContext(context.Background(), true, nil)
 	return u
 }
 
-func (r *modelReservation) settleContext(ctx context.Context, complete bool) (harness.Usage, error) {
+func (r *modelReservation) settleContext(ctx context.Context, complete bool, contextWindow *int) (harness.Usage, error) {
 	u := r.currentUsage()
 	r.once.Do(func() {
 		b := r.budget
 		if b.ledger != nil {
-			r.settledUsage, r.settlementErr = b.ledger.Settle(ctx, *r.grant, durablebudget.Settlement{Usage: u, Complete: complete})
+			r.settledUsage, r.settlementErr = b.ledger.Settle(ctx, *r.grant, durablebudget.Settlement{Usage: u, Complete: complete, ContextWindow: contextWindow})
 			if r.settlementErr == nil {
 				var state durablebudget.Snapshot
 				state, r.settlementErr = b.ledger.Snapshot(ctx, b.scope.RootBudgetID)

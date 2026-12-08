@@ -82,7 +82,7 @@ func TestSkillLearningSDKNativeExecutionCapturesActualSkillAndTool(t *testing.T)
 	cfg.Provider, cfg.Model, cfg.APIKey, cfg.BaseURL = "openai", "fixture", "fixture-only", provider.URL+"/v1"
 	cfg.SkillLearning = &harness.SkillLearningOptions{Idle: time.Second, Policy: harness.SkillMaintenancePolicy{MaxJobSeconds: 30, Workers: 1}}
 	cfg.SkillExperienceExtractor = e
-	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 4, MaxTokens: 100000, MaxOutputTokens: 128}
+	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 4, MaxTokens: 100000}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	c, err := Open(ctx, cfg)

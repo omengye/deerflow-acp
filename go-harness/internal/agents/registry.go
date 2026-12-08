@@ -82,6 +82,8 @@ func New(config harness.SubagentsConfig, models map[string]bool) (*Registry, err
 }
 
 func (r *Registry) spec(name string, c harness.AgentConfig) Spec {
+	// Only restored catalogs can supply a role turn limit. New roles inherit
+	// the host iteration policy through their parent in Resolve.
 	turns, timeout := 0, 0.0
 	if r.config.MaxTurns != nil {
 		turns = *r.config.MaxTurns

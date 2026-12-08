@@ -64,8 +64,8 @@ func TestOutputTokenParameterWire(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						budget := &runBudget{limits: harness.BudgetLimits{MaxOutputTokens: 64}}
-						tracked := &trackedModel{inner: chat, io: newRunIO(ctx), budget: budget, sink: &eventSink{}, tuning: tuning, settings: harness.AgentModelSettings{MaxTokens: rolePointer(512)}}
+						budget := &runBudget{}
+						tracked := &trackedModel{inner: chat, io: newRunIO(ctx), budget: budget, sink: &eventSink{}, tuning: tuning, outputLimits: harness.ModelOutputLimits{MaxSupportedOutputTokens: 64}, settings: harness.AgentModelSettings{MaxTokens: rolePointer(512)}}
 						input := []*schema.Message{schema.UserMessage("fixture")}
 						opts := []model.Option{model.WithMaxTokens(1000), model.WithTemperature(0.25)}
 						var answer string
@@ -122,7 +122,7 @@ func TestOutputTokenPolicySelectedRouteAndPostRun(t *testing.T) {
 		_ = modelstreamtest.WriteJSON(w, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
 	}))
 	defer server.Close()
-	cfg := Config{Provider: "openai", Model: "default", BaseURL: server.URL, APIKey: "fixture", OutputTokenParameter: harness.OutputTokensCompletion, Budget: harness.BudgetLimits{MaxOutputTokens: 96}, ModelRoutes: map[string]harness.ModelRoute{"alternate": {Provider: "openai", Model: "alternate-id", BaseURL: server.URL, APIKey: "fixture", OutputTokenParameter: harness.OutputTokensLegacy}}}
+	cfg := Config{Provider: "openai", Model: "default", BaseURL: server.URL, APIKey: "fixture", OutputTokenParameter: harness.OutputTokensCompletion, ModelOutputLimits: map[string]harness.ModelOutputLimits{"alternate": {MaxSupportedOutputTokens: 96}}, ModelRoutes: map[string]harness.ModelRoute{"alternate": {Provider: "openai", Model: "alternate-id", BaseURL: server.URL, APIKey: "fixture", OutputTokenParameter: harness.OutputTokensLegacy}}}
 	cfg.ExtensionFactory = func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
 		return RunExtensions{PostRunFactory: func(_ context.Context, chat model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
 			return func(ctx context.Context, _ string, _ bool) error {
@@ -142,12 +142,12 @@ func TestOutputTokenPolicySelectedRouteAndPostRun(t *testing.T) {
 
 func TestOutputTokenPolicyBindsExecutionContract(t *testing.T) {
 	e := &Engine{config: Config{Model: "fixture"}}
-	a, err := e.executionContract(nil, nil)
+	a, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.config.OutputTokenParameter = harness.OutputTokensLegacy
-	b, err := e.executionContract(nil, nil)
+	b, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestOutputTokenPolicyHonorsNarrowerCaps(t *testing.T) {
 		role, call, window int
 		want               int
 	}{
-		{"host", 512, 1000, 0, 64},
+		{"model service", 512, 1000, 0, 64},
 		{"role", 32, 1000, 0, 32},
 		{"caller", 512, 16, 0, 16},
 		{"window", 512, 1000, 70, 0},
@@ -241,7 +241,7 @@ func TestOutputTokenPolicyHonorsNarrowerCaps(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				tracked := &trackedModel{inner: chat, io: newRunIO(context.Background()), budget: &runBudget{limits: harness.BudgetLimits{MaxOutputTokens: 64}}, sink: &eventSink{}, contextWindow: tc.window, settings: harness.AgentModelSettings{MaxTokens: rolePointer(tc.role)}}
+				tracked := &trackedModel{inner: chat, io: newRunIO(context.Background()), budget: &runBudget{}, outputLimits: harness.ModelOutputLimits{MaxSupportedOutputTokens: 64}, sink: &eventSink{}, contextWindow: tc.window, settings: harness.AgentModelSettings{MaxTokens: rolePointer(tc.role)}}
 				_, err = tracked.Generate(context.Background(), []*schema.Message{schema.UserMessage("x")}, model.WithMaxTokens(tc.call))
 				tracked.io.closeAndWait()
 				if err != nil || got <= 0 || got > 64 || tc.want > 0 && got != float64(tc.want) || tc.window > 0 && got >= 64 {

@@ -23,11 +23,7 @@ func (b *runBudget) classify(err error) error {
 	return err
 }
 
-func (b *runBudget) reserveDurable(ctx context.Context, estimate int64, encoded, tools []byte, common *model.Options, opts []model.Option) (*modelReservation, []model.Option, error) {
-	output := b.limits.MaxOutputTokens
-	if common.MaxTokens != nil && *common.MaxTokens > 0 && (output == 0 || *common.MaxTokens < output) {
-		output = *common.MaxTokens
-	}
+func (b *runBudget) reserveDurable(ctx context.Context, estimate int64, encoded, tools []byte, output int, opts []model.Option) (*modelReservation, []model.Option, error) {
 	digest := sha256.New()
 	digest.Write(encoded)
 	digest.Write(tools)
@@ -44,7 +40,7 @@ func (b *runBudget) reserveDurable(ctx context.Context, estimate int64, encoded,
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_, settleErr := r.settleContext(cleanup, true)
+		_, settleErr := r.settleContext(cleanup, true, nil)
 		return nil, nil, errors.Join(b.classify(err), settleErr)
 	}
 	if grant.MaxOutputTokens > 0 {
@@ -84,6 +80,7 @@ func (e *Engine) newBudget(ctx context.Context, req harness.RunRequest) (*runBud
 	// created. Resume keeps that exact policy and spent counters even when
 	// host defaults or session preferences changed in the meantime.
 	b.limits = s.Limits
+	b.legacyContractOutput = s.LegacyContractOutputTokens
 	b.ledger, b.scope, b.elapsed = e.config.BudgetLedger, scope, s.Elapsed
 	return b, nil
 }

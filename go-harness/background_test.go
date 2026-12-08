@@ -106,12 +106,14 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 			defer provider.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000, MaxOutputTokens: 256}
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits}
+			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
+				ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 			if configured {
 				one := 1
 				cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}
 				cfg.ModelRoutes = map[string]harness.ModelRoute{"child-route": {Provider: "openai", Model: "child-wire", BaseURL: provider.URL + "/v1", APIKey: "child-fixture"}}
+				cfg.ModelOutputLimits["child-route"] = cfg.ModelOutputLimits["fixture"]
 			}
 			c, err := Open(ctx, cfg)
 			if err != nil {

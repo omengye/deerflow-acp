@@ -56,7 +56,6 @@ func normalizeCompaction(c harness.CompactionConfig) (harness.CompactionConfig, 
 func newCompactionMiddleware(ctx context.Context, c harness.CompactionConfig, tracked model.BaseModel[*schema.Message]) (adk.ChatModelAgentMiddleware, error) {
 	inner, err := summarization.New(ctx, &summarization.Config{
 		Model:           &compactionModel{inner: tracked},
-		ModelOptions:    []model.Option{model.WithMaxTokens(4096)},
 		UserInstruction: compactionInstruction,
 		Trigger:         &summarization.TriggerCondition{ContextMessages: c.ContextMessages, ContextTokens: c.ContextTokens},
 		TokenCounter: func(ctx context.Context, input *summarization.TokenCounterInput) (int, error) {

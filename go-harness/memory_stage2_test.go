@@ -99,7 +99,7 @@ func TestMemoryStage2AllRejectedIsTerminalWithoutRetry(t *testing.T) {
 }
 
 func TestMemoryStage2QuotaSkipCannotEnqueueOnLaterPostRun(t *testing.T) {
-	c, session, cfg := memoryStage0ConfiguredClient(t, Config{MemoryExtraction: true, MemorySingleUser: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 256}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+	c, session, cfg := memoryStage0ConfiguredClient(t, Config{MemoryExtraction: true, MemorySingleUser: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
 	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func (m memoryStage2ErrorModel) Stream(context.Context, []*schema.Message, ...mo
 }
 
 func TestMemoryStage2PostRunPreservesCoreFailures(t *testing.T) {
-	c, session := memoryStage0Client(t, Config{MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 256}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+	c, session := memoryStage0Client(t, Config{MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
 	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)

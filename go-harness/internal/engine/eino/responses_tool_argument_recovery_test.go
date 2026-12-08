@@ -82,7 +82,7 @@ func TestResponsesCompletedToolGroupRecovery(t *testing.T) {
 			defer server.Close()
 			config := Config{
 				Provider: "openai", Model: "fixture", API: harness.ModelAPIResponses, BaseURL: server.URL + "/v1", APIKey: "fixture",
-				Budget: harness.BudgetLimits{MaxOutputTokens: 64, MaxModelCalls: 3}, Tools: []tool.BaseTool{target},
+				Budget: harness.BudgetLimits{MaxModelCalls: 3}, Tools: []tool.BaseTool{target},
 			}
 			if tc.probe {
 				if err := ProbeModelWithConfig(t.Context(), config); !errors.Is(err, harness.ErrModelResponseInvalid) || requests.Load() != 1 {

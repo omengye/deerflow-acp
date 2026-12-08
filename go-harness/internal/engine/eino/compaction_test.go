@@ -137,7 +137,7 @@ func TestNativeCompactionPersistsReplacementAndUsesSharedBudget(t *testing.T) {
 		}
 		return textStream("answer"), nil
 	}}
-	engine := newTestEngine(t, Config{ChatModel: model, SessionStore: store, Budget: harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000, MaxOutputTokens: 1024}, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 4, ContextTokens: 100000, KeepRecentMessages: 1}})
+	engine := newTestEngine(t, Config{ChatModel: model, SessionStore: store, Budget: harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000}, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 4, ContextTokens: 100000, KeepRecentMessages: 1}})
 	for i, prompt := range []string{"first request", "second request", "third request"} {
 		req := request(string(rune('a' + i)))
 		req.Input[0].Text = prompt
@@ -177,7 +177,7 @@ func TestNativeCompactionPersistsReplacementAndUsesSharedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted := newTestEngine(t, Config{ChatModel: model, SessionStore: reopened, Budget: harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000, MaxOutputTokens: 1024}, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 4, ContextTokens: 100000, KeepRecentMessages: 1}})
+	restarted := newTestEngine(t, Config{ChatModel: model, SessionStore: reopened, Budget: harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000}, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 4, ContextTokens: 100000, KeepRecentMessages: 1}})
 	fourth := request("d")
 	fourth.Input[0].Text = "fourth request"
 	if _, err := restarted.Run(context.Background(), fourth, nil, nil); err != nil {

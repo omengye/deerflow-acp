@@ -92,7 +92,7 @@ New harness turn checkpoints use a versioned `DFCP` binary frame. Small JSON
 metadata and opaque Eino native bytes are stored separately, without base64.
 Native state of at least 64 KiB uses Gzip at the fastest level when it reduces
 size; smaller or incompressible state stays raw. Both the stored frame and its
-uncompressed header/metadata/native total are limited to 64 MiB. Compression
+uncompressed header/metadata/native total are limited to 500 MiB. Compression
 cannot bypass the decoded-state budget. The frame binds its version, codec,
 declared lengths, metadata and stored payload with SHA-256. Decoding rejects
 invalid lengths, unknown codecs, checksum mismatches, truncated streams, extra

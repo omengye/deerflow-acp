@@ -65,7 +65,7 @@
 | `/runtime/subagent_enabled` | 旧文件的 ACP 开关 | 编辑入口已移除，显式迁移后只写 `subagents.enabled`；原双开关按 AND 合并，CLI 优先级变化需确认 |
 | `/runtime/max_concurrent_subagents` | 旧文件的根并发数 | 编辑入口已移除；保存器及启动器共用 `subagents.max_concurrent` 1–64。旧值显式迁移并删除影子键 |
 
-新角色区覆盖名称、description、system_prompt、model、temperature、thinking/reasoning、工具/技能白名单及拒绝列表、max_turns、timeout_seconds、delegate_to；全局区覆盖 enabled、max_depth、max_concurrent、max_tasks_per_root、background_workers、auto_continue、max_auto_continuations。字段定义以 `harness/agents.go` 和 `internal/agents/config.go` 为依据；界面保持 `null` 继承和 `[]` 不授予的区别。同名旧内置角色仅经迁移映射，不能静默丢弃。
+新角色区覆盖名称、description、system_prompt、model、temperature、thinking/reasoning、工具/技能白名单及拒绝列表、timeout_seconds、delegate_to。全局区覆盖 enabled、max_depth、max_concurrent、max_tasks_per_root、background_workers、auto_continue、max_auto_continuations。字段定义以 `harness/agents.go` 和 `internal/agents/config.go` 为依据。界面保持 `null` 继承和 `[]` 不授予的区别。同名旧内置角色仅经迁移映射，不能静默丢弃。
 
 ## 3. 长期记忆
 

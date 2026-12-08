@@ -11,7 +11,7 @@ import (
 
 func TestSessionBudgetSnapshotAndIndependentRevision(t *testing.T) {
 	ctx := context.Background()
-	host := harness.BudgetLimits{MaxTokens: 2000, MaxModelCalls: 10, MaxToolCalls: 20, MaxOutputTokens: 100}
+	host := harness.BudgetLimits{MaxTokens: 2000, MaxModelCalls: 10, MaxToolCalls: 20}
 	s, native, ledger, x := budgetService(t, host, budget.Config{})
 	request := harness.SessionBudgetRequest{SessionID: x.ID, ExpectedVersion: 1, OperationID: "set-budget", Limits: harness.TaskBudget{MaxTokens: 1000, MaxModelCalls: 2, MaxToolCalls: 3}}
 	selected, err := s.SetSessionBudget(ctx, "owner", request)

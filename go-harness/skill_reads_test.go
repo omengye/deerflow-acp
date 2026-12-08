@@ -66,8 +66,9 @@ func TestSDKSkillReadsAttributeForegroundAndBackgroundToOneRoot(t *testing.T) {
 	cfg.Provider, cfg.Model, cfg.APIKey, cfg.BaseURL = "openai", "parent", "fixture", provider.URL+"/v1"
 	cfg.DisableSubagents, cfg.BackgroundWorkers, cfg.PermissionMode = false, 2, harness.PermissionModeOff
 	cfg.ModelRoutes = map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", APIKey: "fixture", BaseURL: provider.URL + "/v1"}}
+	cfg.ModelOutputLimits = fixtureModelOutputLimits(128, cfg.Model, "child")
 	cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": {Description: "Read skills", SystemPrompt: "Read the assigned skill and support file", Model: "child", Tools: []string{"skill", "read_skill_file"}, Skills: []string{"research"}}}}
-	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000, MaxOutputTokens: 128}
+	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	c, err := Open(ctx, cfg)

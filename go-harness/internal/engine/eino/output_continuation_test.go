@@ -40,7 +40,7 @@ func TestOutputContinuationStreamsPersistsAndMeters(t *testing.T) {
 				return limitedOutput("second half.", "stop"), nil
 			}}
 			var postRunAnswer string
-			e := newTestEngine(t, Config{ChatModel: fake, SessionStore: store, Budget: harness.BudgetLimits{MaxModelCalls: 2, MaxOutputTokens: 100}, ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
+			e := newTestEngine(t, Config{ChatModel: fake, SessionStore: store, Budget: harness.BudgetLimits{MaxModelCalls: 2}, ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
 				return RunExtensions{PostRunFactory: func(context.Context, model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
 					return func(_ context.Context, answer string, _ bool) error { postRunAnswer = answer; return nil }, nil
 				}}, nil
@@ -146,7 +146,7 @@ func TestOutputContinuationHonorsSharedBudget(t *testing.T) {
 	fake := &scriptedModel{stream: func(context.Context, int, []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		return limitedOutput("partial", "length"), nil
 	}}
-	e := newTestEngine(t, Config{ChatModel: fake, Budget: harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 100}})
+	e := newTestEngine(t, Config{ChatModel: fake, Budget: harness.BudgetLimits{MaxModelCalls: 1}})
 	result, err := e.Run(context.Background(), request("budget"), nil, nil)
 	if err != nil || result.Limit != "model_calls" || fake.calls != 1 {
 		t.Fatalf("result=%+v err=%v calls=%d", result, err, fake.calls)
@@ -166,7 +166,7 @@ func TestReasoningOnlyOutputStopsWithoutIdenticalRetry(t *testing.T) {
 		}
 		return textStream("next turn completed"), nil
 	}}
-	e := newTestEngine(t, Config{ChatModel: fake, SessionStore: store, Budget: harness.BudgetLimits{MaxOutputTokens: 4096}})
+	e := newTestEngine(t, Config{ChatModel: fake, SessionStore: store, Budget: harness.BudgetLimits{}})
 	var notice string
 	result, err := e.Run(context.Background(), request("reasoning-only"), func(_ context.Context, event harness.RunEvent) error {
 		if event.Kind == "output_limit" {
@@ -239,7 +239,7 @@ func TestOutputContinuationPreservesFinalIncompleteTextForFollowup(t *testing.T)
 }
 
 func TestOutputContinuationDurableAccounting(t *testing.T) {
-	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000, MaxOutputTokens: 100}
+	limits := harness.BudgetLimits{MaxModelCalls: 2, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "continuation-ledger", limits)
 	fake := &scriptedModel{stream: func(ctx context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		if call == 0 {

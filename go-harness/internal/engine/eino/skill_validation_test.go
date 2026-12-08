@@ -141,7 +141,7 @@ func TestSkillModelValidatorFailureAndBounds(t *testing.T) {
 func TestSkillModelValidatorPreservesAdmissionStorageFailure(t *testing.T) {
 	for _, phase := range []string{"reserve", "dispatch"} {
 		t.Run(phase, func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxTokens: 100000, MaxOutputTokens: 512}
+			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxTokens: 100000}
 			store, ledger, _, scope := durableFixture(t, "skill-review", limits)
 			trigger := `CREATE TRIGGER fail_review BEFORE INSERT ON budget_reservations BEGIN SELECT RAISE(ABORT,'review-reservation-storage-failure'); END`
 			if phase == "dispatch" {

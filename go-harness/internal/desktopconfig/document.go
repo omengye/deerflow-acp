@@ -172,7 +172,7 @@ func (s service) snapshot() (map[string]any, error) {
 	}
 	sort.Strings(toolDiagnostics)
 	subagents := configschema.Defaults("subagents")
-	for key, value := range readObject(data, "subagents") {
+	for key, value := range configschema.CurrentSubagentSettings(readObject(data, "subagents")) {
 		if value != nil {
 			subagents[key] = redact(value, key)
 		}

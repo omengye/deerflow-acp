@@ -90,18 +90,16 @@ func outputReserve(limit int, settings harness.AgentModelSettings) int {
 	if settings.MaxTokens != nil && *settings.MaxTokens > 0 && (limit == 0 || *settings.MaxTokens < limit) {
 		limit = *settings.MaxTokens
 	}
-	if limit == 0 {
-		limit = 4096
-	}
 	return limit
 }
 
 func windowCompaction(c harness.CompactionConfig, window, output int) harness.CompactionConfig {
 	threshold := 32_000 // Only a fallback when the host has no model window.
 	if window > 0 {
-		// Leave the full output cap and the same estimate margin as preflight,
-		// then start early enough to also fit a summarization instruction.
-		available := max(1, window-output-max(16, window/50))
+		// Some routes advertise an output ceiling as large as their entire window.
+		// Keep room for input when planning compaction. Dispatch uses the actual
+		// remaining space and can grant more output on shorter prompts.
+		available := max(1, window-min(output, window/2)-max(16, window/50))
 		threshold = max(1, available*3/4)
 	}
 	if c.ContextTokens == 0 || window > 0 && c.ContextTokens > threshold {
@@ -114,7 +112,7 @@ func (m *trackedModel) windowOptions(messages []*schema.Message, opts []model.Op
 	// Apply route limits even for models with no declared context window.
 	// The same options reach both budget admission and the provider wire.
 	common := model.GetCommonOptions(&model.Options{}, opts...)
-	limit := m.outputLimits.Effective(m.budget.limits.MaxOutputTokens)
+	limit := m.outputLimits.Effective()
 	if common.MaxTokens != nil && *common.MaxTokens > 0 && (limit == 0 || *common.MaxTokens < limit) {
 		limit = *common.MaxTokens
 	}
@@ -132,6 +130,11 @@ func (m *trackedModel) windowOptions(messages []*schema.Message, opts []model.Op
 	if remaining < 1 {
 		return nil, fmt.Errorf("%w: estimated input %d exceeds configured window %d; compact history or use a larger-window model", harness.ErrContextLimit, tokens, m.contextWindow)
 	}
-	output := outputReserve(limit, m.settings)
-	return append(append([]model.Option(nil), opts...), model.WithMaxTokens(min(output, int(remaining)))), nil
+	if limit == 0 && m.budget.limits.MaxTokens == 0 {
+		return opts, nil // Unknown output capability: let the provider choose.
+	}
+	if limit == 0 || int64(limit) > remaining {
+		limit = int(remaining)
+	}
+	return append(append([]model.Option(nil), opts...), model.WithMaxTokens(limit)), nil
 }

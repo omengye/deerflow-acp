@@ -35,7 +35,7 @@ func runtimeWithDurableInteractionMode(t *testing.T, fake *scriptedModel, underl
 	if err != nil {
 		t.Fatal(err)
 	}
-	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000, MaxOutputTokens: 100}
+	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000}
 	store.BudgetLedger, store.BudgetLimits = ledger, limits
 	e, err := New(ctx, Config{ChatModel: fake, Tools: []tool.BaseTool{underlying}, Budget: limits, BudgetLedger: ledger, SessionStore: native, CheckpointStore: native, DisableSubAgent: !subagents, PermissionMode: mode})
 	if err != nil {

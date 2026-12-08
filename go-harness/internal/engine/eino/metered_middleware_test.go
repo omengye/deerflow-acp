@@ -32,7 +32,7 @@ func (p *meteredMiddlewareProbe) BeforeModelRewriteState(ctx context.Context, st
 func TestMiddlewareModelCallsUseOriginalDurableBudget(t *testing.T) {
 	for _, limit := range []int{1, 2} {
 		t.Run(string(rune('0'+limit)), func(t *testing.T) {
-			limits := harness.BudgetLimits{MaxModelCalls: limit, MaxTokens: 100000, MaxOutputTokens: 64}
+			limits := harness.BudgetLimits{MaxModelCalls: limit, MaxTokens: 100000}
 			_, ledger, req, scope := durableFixture(t, "middleware-budget", limits)
 			fake := &scriptedModel{stream: func(_ context.Context, _ int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if len(input) == 1 && input[0].Content == "extract memory candidate" {

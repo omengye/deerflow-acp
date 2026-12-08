@@ -275,11 +275,11 @@ func TestHostToolPolicyChangesExecutionContractWithoutConfiguredTools(t *testing
 	}}
 	first := newTestEngine(t, Config{ChatModel: fake, ToolPolicy: harness.ToolPolicy{Denylist: []string{"write_todos"}}})
 	second := newTestEngine(t, Config{ChatModel: fake, ToolPolicy: harness.ToolPolicy{Denylist: []string{"task"}}})
-	a, err := first.executionContract(nil, nil)
+	a, err := first.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := second.executionContract(nil, nil)
+	b, err := second.executionContract(nil, nil, 0)
 	if err != nil || a == b {
 		t.Fatalf("native tool policy drift was not pinned: first=%s second=%s err=%v", a, b, err)
 	}
@@ -291,11 +291,11 @@ func TestPermissionModeChangesExecutionContract(t *testing.T) {
 	}}
 	first := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeDangerous})
 	second := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAll})
-	a, err := first.executionContract(nil, nil)
+	a, err := first.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := second.executionContract(nil, nil)
+	b, err := second.executionContract(nil, nil, 0)
 	if err != nil || a == b {
 		t.Fatalf("deployment permission drift was not pinned: first=%s second=%s err=%v", a, b, err)
 	}

@@ -15,7 +15,7 @@ func TestMemoryReviewB1SkippedPostRun(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			cfg := Config{MemorySingleUser: true, MemoryExtraction: true, ToolPolicy: harness.ToolPolicy{Allowlist: []string{}}}
 			if kind == "max_tokens" {
-				cfg.Budget = &harness.BudgetLimits{MaxTokens: 64, MaxModelCalls: 2, MaxOutputTokens: 16}
+				cfg.Budget = &harness.BudgetLimits{MaxTokens: 64, MaxModelCalls: 2}
 			}
 			c, session, cfg := memoryStage0ConfiguredClient(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 				if kind == "refusal" || kind == "content_filter" {
@@ -95,7 +95,7 @@ func TestMemoryReviewB1SkippedPostRun(t *testing.T) {
 func TestMemoryReviewB6aOptionalSourceError(t *testing.T) {
 	for _, fault := range []string{"missing_scope", "invalid_scope", "missing_provenance"} {
 		t.Run(fault, func(t *testing.T) {
-			c, session := memoryStage0Client(t, Config{MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 256}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+			c, session := memoryStage0Client(t, Config{MemoryExtraction: true, Budget: &harness.BudgetLimits{MaxModelCalls: 1}}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
 			result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
 			if err != nil {
 				t.Fatal(err)

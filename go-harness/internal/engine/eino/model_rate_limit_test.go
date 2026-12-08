@@ -107,7 +107,7 @@ func TestProviderRateLimitHTTPRecoversAndMetersEveryAttempt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := &trackedModel{inner: chat, nativeEndpoint: true, io: newRunIO(ctx), budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 4, MaxOutputTokens: 64}}, sink: &eventSink{}}
+			m := &trackedModel{inner: chat, nativeEndpoint: true, io: newRunIO(ctx), budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 4}}, sink: &eventSink{}}
 			answer, err := callRateLimitTracked(ctx, m, mode)
 			m.io.closeAndWait()
 			snapshot, snapshotErr := m.budget.snapshot()
@@ -130,7 +130,7 @@ func TestModelRateLimitRetriesAreBoundedWithBackoff(t *testing.T) {
 					}
 					return nil, rateLimitFixtureError()
 				}}
-				m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 8, MaxOutputTokens: 64})
+				m := rateLimitTracked(context.Background(), fake, harness.BudgetLimits{MaxModelCalls: 8})
 				_, err := callRateLimitTracked(context.Background(), m, mode)
 				m.io.closeAndWait()
 				snapshot, snapshotErr := m.budget.snapshot()
@@ -172,7 +172,7 @@ func TestProviderRateLimitHTTPRequestsMatchBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := &trackedModel{inner: chat, nativeEndpoint: true, io: newRunIO(ctx), budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 8, MaxOutputTokens: 64}}, sink: &eventSink{}}
+			m := &trackedModel{inner: chat, nativeEndpoint: true, io: newRunIO(ctx), budget: &runBudget{limits: harness.BudgetLimits{MaxModelCalls: 8}}, sink: &eventSink{}}
 			answer, err := callRateLimitTracked(ctx, m, tc.mode)
 			m.io.closeAndWait()
 			snapshot, snapshotErr := m.budget.snapshot()
@@ -261,7 +261,7 @@ func TestModelRateLimitAfterPartialStreamDoesNotReplay(t *testing.T) {
 
 func TestModelRateLimitEngineKeepsCompletedToolAndDurableAccounting(t *testing.T) {
 	t.Parallel()
-	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000, MaxOutputTokens: 64}
+	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 1, MaxTokens: 100000}
 	_, ledger, req, scope := durableFixture(t, "rate-limit-tool", limits)
 	target := &recordingTool{}
 	fake := &scriptedModel{stream: func(ctx context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
@@ -286,7 +286,8 @@ func TestModelRateLimitEngineKeepsCompletedToolAndDurableAccounting(t *testing.T
 		}
 		return limitedOutput("completed", "stop"), nil
 	}}
-	e := newTestEngine(t, Config{ChatModel: fake, Tools: []tool.BaseTool{target}, Budget: limits, BudgetLedger: ledger})
+	e := newTestEngine(t, Config{Model: "fixture", ChatModel: fake, Tools: []tool.BaseTool{target}, Budget: limits, BudgetLedger: ledger,
+		ModelOutputLimits: map[string]harness.ModelOutputLimits{"fixture": {MaxSupportedOutputTokens: 64}}})
 	ctx, cancel := context.WithTimeout(durablebudget.WithScope(context.Background(), scope), 10*time.Second)
 	defer cancel()
 	result, err := e.Run(ctx, req, nil, allowTool)
@@ -298,7 +299,7 @@ func TestModelRateLimitEngineKeepsCompletedToolAndDurableAccounting(t *testing.T
 
 func TestModelRateLimitDurableSettlementFailureBlocksRetry(t *testing.T) {
 	t.Parallel()
-	limits := harness.BudgetLimits{MaxModelCalls: 4, MaxTokens: 100000, MaxOutputTokens: 64}
+	limits := harness.BudgetLimits{MaxModelCalls: 4, MaxTokens: 100000}
 	store, ledger, req, scope := durableFixture(t, "rate-limit-settlement", limits)
 	fake := &scriptedModel{stream: func(context.Context, int, []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		_, err := store.DB().Exec(`CREATE TRIGGER fail_rate_limit_settlement BEFORE UPDATE OF spent_tokens ON budget_roots WHEN NEW.spent_tokens>OLD.spent_tokens BEGIN SELECT RAISE(ABORT,'injected rate-limit settlement failure'); END;`)

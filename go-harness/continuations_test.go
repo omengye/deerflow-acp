@@ -138,11 +138,12 @@ func newContinuationScenarioFixture(t *testing.T, write bool, roles *harness.Sub
 	var cancel context.CancelFunc
 	f.ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
-	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 4, MaxTokens: 100000, MaxOutputTokens: 256}
+	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 4, MaxTokens: 100000}
 	if len(modelLimit) > 0 {
 		limits.MaxModelCalls = modelLimit[0]
 	}
-	f.cfg = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits}
+	f.cfg = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
+		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 	f.cfg.Subagents = roles
 	var err error
 	f.c, err = Open(f.ctx, f.cfg)

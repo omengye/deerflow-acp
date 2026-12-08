@@ -209,7 +209,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 	}
 	config.ModelOutputLimits = maps.Clone(config.ModelOutputLimits)
 	for name, output := range config.ModelOutputLimits {
-		if err := output.Validate(config.Budget.MaxOutputTokens); err != nil {
+		if err := output.Validate(); err != nil {
 			return nil, fmt.Errorf("model %q: %w", name, err)
 		}
 	}
@@ -271,6 +271,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 		if err = json.Unmarshal(data, &pinned); err != nil {
 			return nil, err
 		}
+		agents.DiscardLegacyTurnLimits(&pinned)
 		config.Subagents = &pinned
 		models := map[string]bool{config.Model: true}
 		for _, choice := range config.Models {
@@ -603,7 +604,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 				case errors.Is(event.Err, adk.ErrExceedMaxIterations):
 					result.StopReason = "max_turn_requests"
 					result.Limit = "iterations"
-					if err := sink.emit(context.WithoutCancel(execCtx), harness.RunEvent{Kind: "budget_exhausted", Text: "The agent reached its configured model/tool iteration limit. Send a follow-up message to continue from the existing results. To remove the limit, set local_acp.max_iterations to 0 (or --max-iterations=0); also check subagents.max_turns and role-specific max_turns."}); err != nil {
+					if err := sink.emit(context.WithoutCancel(execCtx), harness.RunEvent{Kind: "budget_exhausted", Text: "The agent reached its configured model/tool iteration limit. Send a follow-up message to continue from the existing results. Set local_acp.max_iterations to 0 (or --max-iterations=0) to remove the limit."}); err != nil {
 						runErr = errors.Join(runErr, err)
 					}
 				case errors.Is(event.Err, adk.ErrSessionBusy):

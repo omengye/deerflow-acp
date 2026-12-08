@@ -106,7 +106,7 @@ func TestConcurrentLedgersRespectSharedCaps(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shared.db")
 	a := openBudget(t, path, Config{Now: clock.now})
 	b := openBudget(t, path, Config{Now: clock.now})
-	if err := a.CreateRoot(ctx, RootSpec{RootBudgetID: "root", RootRunID: "run", SessionID: "parent", Limits: harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 5, MaxTokens: 80, MaxOutputTokens: 10}}); err != nil {
+	if err := a.CreateRoot(ctx, RootSpec{RootBudgetID: "root", RootRunID: "run", SessionID: "parent", Limits: harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 5, MaxTokens: 80}}); err != nil {
 		t.Fatal(err)
 	}
 	s := Scope{RootBudgetID: "root", MemberID: "run", SessionID: "parent", AttemptID: "run/1", Fence: 1}

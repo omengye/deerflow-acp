@@ -23,13 +23,13 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	roles := readObject(doc, "subagents")
 	roles["max_concurrent"] = 3
 	roles["enabled"], roles["auto_continue"] = true, true
-	roles["max_turns"], roles["timeout_seconds"], roles["max_depth"] = 17, 12.5, 3
+	roles["timeout_seconds"], roles["max_depth"] = 12.5, 3
 	roles["background_workers"], roles["max_tasks_per_root"], roles["max_auto_continuations"] = 2, 9, 4
 	roles["agents"] = map[string]any{"general-purpose": map[string]any{"delegate_to": []string{"reviewer"}}}
 	roles["custom_agents"] = map[string]any{"reviewer": map[string]any{
 		"description": "Review source evidence", "system_prompt": "Return evidence and uncertainties.", "model": "first",
 		"tools": []string{}, "skills": []string{}, "disallowed_tools": []string{"bash"}, "delegate_to": []string{},
-		"max_turns": 4, "timeout_seconds": 5.5, "reasoning_effort": "high",
+		"timeout_seconds": 5.5, "reasoning_effort": "high",
 		"model_settings": map[string]any{"temperature": 1, "max_tokens": 4096},
 	}}
 	saved := run(t, options, "save", doc)
@@ -43,7 +43,7 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 		t.Fatal("root routing or role gate changed")
 	}
 	c := cfg.Subagents
-	if *c.MaxConcurrent != 3 || *c.MaxTurns != 17 || *c.TimeoutSeconds != 12.5 || *c.MaxDepth != 3 || cfg.BackgroundWorkers != 2 || *c.MaxTasksPerRoot != 9 || !*c.AutoContinue || *c.MaxAutoContinuations != 4 {
+	if *c.MaxConcurrent != 3 || *c.TimeoutSeconds != 12.5 || *c.MaxDepth != 3 || cfg.BackgroundWorkers != 2 || *c.MaxTasksPerRoot != 9 || !*c.AutoContinue || *c.MaxAutoContinuations != 4 {
 		t.Fatal("global role settings not consumed")
 	}
 	role := c.CustomAgents["reviewer"]
@@ -62,7 +62,7 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.Model != role.Model || spec.MaxTurns != 4 || spec.TimeoutSeconds != 5.5 || spec.Tools.Allowlist == nil || len(spec.Tools.Allowlist) != 0 || spec.Skills == nil || len(spec.Skills) != 0 {
+	if spec.Model != role.Model || spec.MaxTurns != 10 || spec.TimeoutSeconds != 5.5 || spec.Tools.Allowlist == nil || len(spec.Tools.Allowlist) != 0 || spec.Skills == nil || len(spec.Skills) != 0 {
 		t.Fatal("role factory did not preserve explicit empty grants and role limits")
 	}
 	if builtin, err := registry.Resolve("general-purpose", agents.Parent{Model: cfg.Model, Tools: harness.ToolPolicy{Allowlist: []string{"read_file"}}, Skills: []string{"example"}, MaxTurns: 20, TimeoutSeconds: 20}); err != nil || len(builtin.DelegateTo) != 1 || builtin.DelegateTo[0] != "reviewer" || len(builtin.Tools.Allowlist) != 1 || len(builtin.Skills) != 1 {
@@ -70,11 +70,54 @@ func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDesktopRemovesLegacyTurnLimitsOnSave(t *testing.T) {
+	options := setup(t)
+	run(t, options, "init", nil)
+	raw, err := readYAML(options.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := readObject(raw, "subagents")
+	settings["max_turns"] = 50
+	settings["agents"] = map[string]any{"general-purpose": map[string]any{"max_turns": 40}}
+	settings["custom_agents"] = map[string]any{"explore": map[string]any{
+		"description": "Explore", "system_prompt": "Read files", "max_turns": 30, "tools": []string{"read_file"},
+	}}
+	if err := writeYAMLAtomic(options.Config, raw); err != nil {
+		t.Fatal(err)
+	}
+	var cfg deerflow.Config
+	connections := 0
+	if _, err := launch.ApplyConfig(options.Config, &cfg, &connections, nil); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Subagents.MaxTurns != nil || cfg.Subagents.Agents["general-purpose"].MaxTurns != nil || cfg.Subagents.CustomAgents["explore"].MaxTurns != nil {
+		t.Fatal("old YAML imposed a turn cap on a fresh launch")
+	}
+	doc := run(t, options, "snapshot", nil)
+	if bytes.Contains(mustJSON(t, doc["subagents"]), []byte(`"max_turns"`)) {
+		t.Fatal("obsolete turn setting exposed to the desktop")
+	}
+	// A draft opened by an older desktop can still carry the retired fields.
+	draft := readObject(doc, "subagents")
+	draft["max_turns"] = 50
+	readObject(readObject(draft, "custom_agents"), "explore")["max_turns"] = 30
+	run(t, options, "save", doc)
+	updated, err := readYAML(options.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles := mustJSON(t, updated["subagents"])
+	if bytes.Contains(roles, []byte(`"max_turns"`)) || !bytes.Contains(roles, []byte(`"read_file"`)) {
+		t.Fatalf("unexpected saved role settings: %s", roles)
+	}
+}
+
 func TestNativeRoleSaveRejectsSameInvalidConfigAsLaunch(t *testing.T) {
 	role := func() map[string]any {
 		return map[string]any{"description": "Review", "system_prompt": "Use evidence", "model": "inherit"}
 	}
-	for _, name := range []string{"unknown-field", "unknown-model", "unknown-builtin", "cycle", "provider-options", "duplicate-tools", "credential", "depth", "nested-unknown", "fractional-turns", "tiny-timeout", "unicode-bytes", "thinking-type"} {
+	for _, name := range []string{"unknown-field", "unknown-model", "unknown-builtin", "cycle", "provider-options", "duplicate-tools", "credential", "depth", "nested-unknown", "fractional-tokens", "tiny-timeout", "unicode-bytes", "thinking-type"} {
 		t.Run(name, func(t *testing.T) {
 			options := setup(t)
 			doc := run(t, options, "snapshot", nil)
@@ -100,8 +143,8 @@ func TestNativeRoleSaveRejectsSameInvalidConfigAsLaunch(t *testing.T) {
 				subagents["max_depth"] = 4
 			case "nested-unknown":
 				r["model_settings"] = map[string]any{"unknown": true}
-			case "fractional-turns":
-				r["max_turns"] = 2.5
+			case "fractional-tokens":
+				r["model_settings"] = map[string]any{"max_tokens": 2.5}
 			case "tiny-timeout":
 				r["timeout_seconds"] = .0005
 			case "unicode-bytes":

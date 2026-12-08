@@ -69,7 +69,8 @@ func missingSkillFixture(t *testing.T, background bool) (string, Config, *atomic
 	cfg.Provider, cfg.Model, cfg.BaseURL, cfg.APIKey = "openai", "fixture", provider.URL+"/v1", "fixture"
 	cfg.DisableSubagents, cfg.PermissionMode = !background, harness.PermissionModeOff
 	cfg.BackgroundWorkers = 1
-	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 4, MaxTokens: 100000, MaxOutputTokens: 128}
+	cfg.ModelOutputLimits = fixtureModelOutputLimits(128, cfg.Model)
+	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 4, MaxTokens: 100000}
 	cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 	return workspace, cfg, calls
 }

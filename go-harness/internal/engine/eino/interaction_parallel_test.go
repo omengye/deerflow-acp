@@ -30,7 +30,7 @@ type parallelPermissionFixture struct {
 
 func newParallelPermissionFixture(t *testing.T, id string) *parallelPermissionFixture {
 	t.Helper()
-	f := &parallelPermissionFixture{limits: harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 2, MaxTokens: 100000, MaxOutputTokens: 50}, tool: &recordingTool{}, broker: &fixtureInteractionBroker{decisions: make(map[string]harness.PermissionDecision)}}
+	f := &parallelPermissionFixture{limits: harness.BudgetLimits{MaxModelCalls: 3, MaxToolCalls: 2, MaxTokens: 100000}, tool: &recordingTool{}, broker: &fixtureInteractionBroker{decisions: make(map[string]harness.PermissionDecision)}}
 	f.store, f.ledger, f.req, f.scope = durableFixture(t, id, f.limits)
 	f.req.Session.ConfigVersion = 7
 	f.model = &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {

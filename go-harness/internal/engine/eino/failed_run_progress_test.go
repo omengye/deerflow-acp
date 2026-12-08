@@ -127,7 +127,7 @@ func TestCrashedRunKeepsCompletedToolProgressAfterRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000, MaxOutputTokens: 100}
+		limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 10, MaxTokens: 100000}
 		store.BudgetLedger, store.BudgetLimits = ledger, limits
 		e, err := New(ctx, Config{ChatModel: model, Tools: []tool.BaseTool{effect}, Budget: limits, BudgetLedger: ledger, SessionStore: native, CheckpointStore: native, DisableSubAgent: true})
 		if err != nil {

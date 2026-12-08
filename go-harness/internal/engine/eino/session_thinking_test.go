@@ -30,7 +30,7 @@ func TestSessionThinkingModelWire(t *testing.T) {
 			e := newTestEngine(t, Config{Provider: provider, Model: "fixture", APIKey: "fixture", BaseURL: server.URL,
 				ModelReasoningEfforts: map[string][]string{"fixture": efforts},
 				ModelThinking:         map[string]harness.ThinkingConfig{"fixture": {Parameter: parameter}},
-				Budget:                harness.BudgetLimits{MaxOutputTokens: 2048},
+				ModelOutputLimits:     map[string]harness.ModelOutputLimits{"fixture": {MaxSupportedOutputTokens: 2048}},
 			})
 			for i, mode := range []string{"on", "off", "on", "default"} {
 				req := request(fmt.Sprintf("thinking-%d", i))
@@ -101,12 +101,12 @@ func TestSessionThinkingDefaultEffortAndIdentity(t *testing.T) {
 	if before == itemFor(req) {
 		t.Fatal("thinking omitted from resume identity")
 	}
-	contract, err := e.executionContract(nil, nil)
+	contract, err := e.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.config.ModelThinking["m"] = harness.ThinkingConfig{Parameter: "enable_thinking"}
-	changed, err := e.executionContract(nil, nil)
+	changed, err := e.executionContract(nil, nil, 0)
 	if err != nil || contract == changed {
 		t.Fatal("wire contract change did not invalidate checkpoint")
 	}

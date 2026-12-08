@@ -14,7 +14,7 @@ func TestMemoryStage2QuotaSkipDoesNotEnqueue(t *testing.T) {
 	var calls atomic.Int32
 	c, session := memoryStage0Client(t, Config{
 		MemorySingleUser: true, MemoryExtraction: true,
-		Budget: &harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 256},
+		Budget: &harness.BudgetLimits{MaxModelCalls: 1},
 	}, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		memoryStage0Completion(t, w, "done", "", nil)

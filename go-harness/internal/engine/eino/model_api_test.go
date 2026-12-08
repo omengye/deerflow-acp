@@ -13,7 +13,7 @@ func TestModelAPIExecutionContractPinsEffectiveRootAndRouteProtocol(t *testing.T
 			Provider: "openai", Model: "root", API: root, ChatModel: &scriptedModel{},
 			ModelRoutes: map[string]harness.ModelRoute{"alternate": {Provider: "openai", Model: "alternate", API: route}},
 		})
-		value, err := e.executionContract(nil, nil)
+		value, err := e.executionContract(nil, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

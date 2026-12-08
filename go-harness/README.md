@@ -173,7 +173,7 @@ time; healthy multi-day tasks are not stopped by a default run deadline.
 Tool calls, connection setup, worker leases and cleanup retain their separate
 timeouts and fencing. Model calls remain cancellable; per-request transport
 timeouts depend on the provider. The corresponding flags are `--max-model-calls`,
-`--max-tool-calls`, `--max-tokens`, `--max-output-tokens`, and `--run-timeout`;
+`--max-tool-calls`, `--max-tokens`, and `--run-timeout`;
 zero disables an individual limit. Token usage is estimated until reported by
 the provider, so these limits cannot guarantee exact billing. Provider-internal
 transport retries are not counted as separate logical calls.
@@ -184,15 +184,16 @@ with `--max-tokens` or host YAML `local_acp.max_run_tokens` (default `0`, disabl
 an explicit CLI flag takes precedence. Existing durable tasks keep their original
 budget policy; start a new request to use a changed policy.
 
-`local_acp.max_output_tokens` is the single host per-response allowance (default
-4096); `--max-output-tokens` overrides it. It is distinct from the aggregate
-`max_run_tokens` spending limit. Reasoning can consume this allowance too.
+The selected model supplies its per-response allowance through `max_supported_output_tokens`.
+A positive `models[].max_output_tokens` can request a smaller allowance. When both
+are unknown, the provider chooses its default within any explicit task budget.
+Reasoning can consume this allowance too.
 Each model route accepts `output_token_parameter: auto|max_tokens|max_completion_tokens`.
 `auto` uses `max_tokens` for the verified `copilot.tencent.com`
 OpenAI-compatible endpoint, and `max_completion_tokens` for other OpenAI-compatible
 chat routes. An explicit route setting overrides this compatibility rule;
 `--output-token-parameter` configures the default route. Only one wire field
-is sent after the host, role, caller and context-window caps have been applied.
+is sent after the model, role, caller and context-window caps have been applied.
 Thinking settings do not switch that field. `auto` selects a wire parameter,
 not a guessed model output size. Responses uses `max_output_tokens` and requires the automatic output parameter.
 

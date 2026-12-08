@@ -44,7 +44,7 @@ func budgetService(t *testing.T, limits harness.BudgetLimits, config budget.Conf
 
 func TestRuntimeBudgetAdmissionAndTerminalTransactions(t *testing.T) {
 	ctx := context.Background()
-	s, native, ledger, x := budgetService(t, harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 2000, MaxOutputTokens: 100}, budget.Config{})
+	s, native, ledger, x := budgetService(t, harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 2000}, budget.Config{})
 	if _, err := native.DB().Exec(`CREATE TRIGGER fail_input BEFORE INSERT ON harness_inputs BEGIN SELECT RAISE(ABORT,'input failure'); END`); err != nil {
 		t.Fatal(err)
 	}

@@ -374,7 +374,7 @@ func TestTurnLoopResumeRestoresModelAndTokenBudgets(t *testing.T) {
 			started := make(chan struct{})
 			limits := harness.BudgetLimits{MaxModelCalls: 1}
 			if resource == "tokens" {
-				limits = harness.BudgetLimits{MaxTokens: 20000, MaxOutputTokens: 10}
+				limits = harness.BudgetLimits{MaxTokens: 20000}
 			}
 			fake := &scriptedModel{stream: func(ctx context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if call != 0 {

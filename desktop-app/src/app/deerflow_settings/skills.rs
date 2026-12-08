@@ -1319,19 +1319,20 @@ impl Waku {
                 let target = serde_json::to_value(&skill.target).unwrap();
                 let key = format!("{}-{}", skill.target.source_identity, skill.target.name);
                 let status = if !skill.head.exists {
-                    "已删除"
+                    "· 已删除"
                 } else if skill.head.enabled {
-                    "已启用"
+                    "· 已启用"
                 } else {
-                    "已停用"
+                    "· 已停用"
                 };
+                let name = div().flex_1().min_w_0().truncate().child(format!(
+                    "{} / {}",
+                    skill.target.source_id, skill.target.name
+                ));
                 let mut row = div().flex().items_center().gap(px(6.0)).child(
                     df_button(
                         SharedString::from(format!("df-skill-{key}")),
-                        format!(
-                            "{} / {} · {status}",
-                            skill.target.source_id, skill.target.name
-                        ),
+                        name,
                         unavailable,
                         browser
                             .selected
@@ -1349,7 +1350,9 @@ impl Waku {
                         },
                     )
                     .flex_1()
-                    .min_w(px(0.0)),
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .child(div().flex_none().whitespace_nowrap().child(status)),
                 );
                 if skill.head.exists {
                     let observed = skill.clone();

@@ -359,7 +359,7 @@ func TestMemoryStage1RecordsDecisionWithoutJob(t *testing.T) {
 		t.Run(decision, func(t *testing.T) {
 			cfg := Config{MemoryExtraction: decision != "disabled"}
 			if decision == "quota_skip" {
-				cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 1, MaxOutputTokens: 256}
+				cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 1}
 			}
 			c, session := memoryStage0Client(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 				if decision == "promoted" {

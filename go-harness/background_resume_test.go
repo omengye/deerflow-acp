@@ -87,8 +87,9 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 	t.Cleanup(provider.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	t.Cleanup(cancel)
-	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 2, MaxTokens: 100000, MaxOutputTokens: 256}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits}
+	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 2, MaxTokens: 100000}
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
+		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 	client, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
