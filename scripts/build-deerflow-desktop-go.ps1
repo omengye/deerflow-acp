@@ -39,6 +39,8 @@ if ($env:OS -ne "Windows_NT") { throw "This script packages Windows x64 builds."
 $profile = $Configuration.ToLowerInvariant()
 $cargoTargetRoot = Resolve-BuildPath $repoRoot $DesktopTargetDirectory
 $desktopBinaryRoot = Join-Path $cargoTargetRoot $profile
+$desktopBinary = Join-Path $desktopBinaryRoot "waku.exe"
+$daemonBinary = Join-Path $desktopBinaryRoot "waku-daemon.exe"
 $bridgeBinary = Join-Path $repoRoot "bridge\target\$profile\deerflow-acp.exe"
 $goBinaryRoot = Join-Path $repoRoot ".build-cache\go-acp-desktop\$profile"
 $goDaemonBinary = Join-Path $goBinaryRoot "deerflow-acpd.exe"
@@ -54,15 +56,24 @@ if ($Configuration -eq "Release") { $cargoArguments += "--release" }
 $bridgeCargoArguments = $cargoArguments + @("--config", (Join-Path $PSScriptRoot "cargo-windows-static-crt.toml"))
 
 if (-not $SkipBuild) {
+    . (Join-Path $PSScriptRoot 'desktop-cargo.ps1')
+    $cargo = Get-DesktopCargo -RepositoryRoot $repoRoot -DesktopTargetDirectory $cargoTargetRoot
+    $desktopArgs = $cargoArguments + @('--package', 'waku', '--bin', 'waku', '--package', 'waku-daemon', '--bin', 'waku-daemon')
+    $bridgeArgs = $bridgeCargoArguments + @('--manifest-path', (Join-Path $repoRoot 'bridge\Cargo.toml'))
+    if (-not $cargo.Fork) {
+        $desktopArgs += @('--target-dir', $cargoTargetRoot)
+        $bridgeArgs += @('--target-dir', (Join-Path $repoRoot 'bridge\target'))
+    }
     Push-Location $desktopRoot
     try {
-        & cargo @cargoArguments --target-dir $cargoTargetRoot --package waku --bin waku --package waku-daemon --bin waku-daemon
-        if ($LASTEXITCODE -ne 0) { throw "Waku Desktop build failed" }
+        $desktopArtifacts = Invoke-DesktopCargoBuild -Cargo $cargo.Command -Arguments $desktopArgs -Binaries @('waku', 'waku-daemon')
+        $desktopBinary = $desktopArtifacts['waku']
+        $daemonBinary = $desktopArtifacts['waku-daemon']
     } finally { Pop-Location }
     Push-Location $repoRoot
     try {
-        & cargo @bridgeCargoArguments --manifest-path (Join-Path $repoRoot "bridge\Cargo.toml") --target-dir (Join-Path $repoRoot "bridge\target")
-        if ($LASTEXITCODE -ne 0) { throw "ACP Bridge build failed" }
+        $bridgeArtifacts = Invoke-DesktopCargoBuild -Cargo $cargo.Command -Arguments $bridgeArgs -Binaries @('deerflow-acp')
+        $bridgeBinary = $bridgeArtifacts['deerflow-acp']
     } finally { Pop-Location }
     New-Item -ItemType Directory -Path $goBinaryRoot -Force | Out-Null
     Push-Location (Join-Path $repoRoot "go-harness")
@@ -86,8 +97,8 @@ if (-not $SkipBuild) {
 }
 
 $binaries = @{
-    "deerflow-desktop.exe" = Join-Path $desktopBinaryRoot "waku.exe"
-    "waku-daemon.exe" = Join-Path $desktopBinaryRoot "waku-daemon.exe"
+    "deerflow-desktop.exe" = $desktopBinary
+    "waku-daemon.exe" = $daemonBinary
     "deerflow-acp.exe" = $bridgeBinary
     "deerflow-acpd.exe" = $goDaemonBinary
     "deerflow-config-go.exe" = $goConfigBinary

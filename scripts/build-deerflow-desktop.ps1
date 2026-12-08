@@ -3,7 +3,7 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [string]$OutputDirectory = '',
-    [string]$DesktopTargetDirectory = '.build-cache\desktop-build',
+    [string]$DesktopTargetDirectory = $(if ($env:GITHUB_ACTIONS -eq 'true') { '.build-cache\desktop-build' } else { 'desktop-app\target' }),
     [switch]$SkipBuild,
     [switch]$SkipZip
 )

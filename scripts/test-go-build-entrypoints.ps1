@@ -36,6 +36,30 @@ param([string]$Configuration,[string]$OutputDirectory,[string]$DesktopTargetDire
             Assert-Fixture ($skip.SkipBuild -and -not $skip.CreateZip -and $skip.DesktopTargetDirectory -eq 'fixture-target') 'desktop skip delegation failed'
         }
     }
+    . (Join-Path $PSScriptRoot 'desktop-cargo.ps1')
+    $reportedExe = Join-Path $fixture 'reported by cargo.exe'
+    [IO.File]::WriteAllText($reportedExe, 'reported executable')
+    function Invoke-FixtureCargo {
+        if ($args -notcontains '--message-format=json-render-diagnostics' -or $env:CARGO_FORK_AUTO_UPDATE -ne '0') {
+            throw 'Expected a pinned Cargo invocation with JSON artifact messages.'
+        }
+        @{ reason = 'compiler-artifact'; target = @{ kind = @('bin'); name = 'waku' }; executable = $reportedExe; fresh = $true } | ConvertTo-Json -Compress
+        $global:LASTEXITCODE = if ($args -contains '--fail') { 37 } else { 0 }
+    }
+    $updateBefore = $env:CARGO_FORK_AUTO_UPDATE
+    $artifacts = Invoke-DesktopCargoBuild -Cargo 'Invoke-FixtureCargo' -Arguments @('build') -Binaries @('waku')
+    Assert-Fixture ($artifacts['waku'] -ceq $reportedExe) 'fresh executable path from Cargo was lost'
+    foreach ($case in @(
+        @{ Args = @('build'); Names = @('waku', 'waku-daemon'); Error = 'did not report an executable on disk for waku-daemon' },
+        @{ Args = @('build', '--fail'); Names = @('waku'); Error = 'exit 37' }
+    )) {
+        $caught = ''
+        try { Invoke-DesktopCargoBuild -Cargo 'Invoke-FixtureCargo' -Arguments $case.Args -Binaries $case.Names | Out-Null }
+        catch { $caught = $_.Exception.Message }
+        Assert-Fixture ($caught.Contains($case.Error)) "incomplete Cargo build accepted: $($case.Error)"
+    }
+    Assert-Fixture ($env:CARGO_FORK_AUTO_UPDATE -ceq $updateBefore) 'Cargo build changed caller update settings'
+
     . (Join-Path $PSScriptRoot 'go-package-inputs.ps1')
     Assert-GoRepositorySources -RepositoryRoot $repository
     $inputRepo = Join-Path $fixture 'source-inputs'

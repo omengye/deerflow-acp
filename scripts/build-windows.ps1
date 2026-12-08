@@ -5,7 +5,7 @@ param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
     [string]$OutputDirectory = '',
-    [string]$DesktopTargetDirectory = '.build-cache\desktop-build',
+    [string]$DesktopTargetDirectory = $(if ($env:GITHUB_ACTIONS -eq 'true') { '.build-cache\desktop-build' } else { 'desktop-app\target' }),
     [ValidateRange(1, 60)]
     [int]$TestTimeoutMinutes = 30,
     [switch]$Development,
@@ -73,10 +73,21 @@ function Write-ArchiveChecksum([string]$Archive) {
 # Set target values only for this invocation; cross-compilation settings from
 # the caller must not accidentally produce Linux or ARM files with .exe names.
 $previousEnvironment = @{}
-foreach ($name in @('GOOS', 'GOARCH', 'CGO_ENABLED', 'DEERFLOW_TEST_BRIDGE', 'DEERFLOW_TEST_GO_DAEMON', 'DEERFLOW_TEST_GO_STDIO')) {
+foreach ($name in @('GOOS', 'GOARCH', 'CGO_ENABLED', 'DEERFLOW_TEST_BRIDGE', 'DEERFLOW_TEST_GO_DAEMON', 'DEERFLOW_TEST_GO_STDIO', 'PATH', 'CARGO_FORK_AUTO_UPDATE')) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
+    $cargoCommand = 'cargo'
+    if ($packages -contains 'Desktop') {
+        . (Join-Path $PSScriptRoot 'desktop-cargo.ps1')
+        $cargo = Get-DesktopCargo -RepositoryRoot $repoRoot -DesktopTargetDirectory $DesktopTargetDirectory
+        $cargoCommand = $cargo.Command
+        if ($Package -eq 'All' -and $cargoCommand -ne 'cargo') {
+            # The standalone ACP assembler also builds the Bridge in this mode.
+            $env:PATH = [IO.Path]::GetDirectoryName($cargo.Command) + [IO.Path]::PathSeparator + $env:PATH
+        }
+        if ($cargo.Fork) { $env:CARGO_FORK_AUTO_UPDATE = '0' }
+    }
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
     $env:CGO_ENABLED = '0'
@@ -93,12 +104,12 @@ try {
             & (Join-Path $PSScriptRoot 'test-go-harness.ps1') -TestTimeoutMinutes $TestTimeoutMinutes
         }
     } finally { Pop-Location }
-    $cargoVersion = (& cargo --version) -join ' '
+    $cargoVersion = (& $cargoCommand --version) -join ' '
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo version' }
     $rustVersion = (& rustc --version) -join ' '
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read Rust version' }
     if (-not $SkipTests) {
-        Invoke-CheckedNative cargo @('test', '--locked', '--manifest-path', (Join-Path $repoRoot 'bridge\Cargo.toml'), '--config', (Join-Path $PSScriptRoot 'cargo-windows-static-crt.toml'))
+        Invoke-CheckedNative $cargoCommand @('test', '--locked', '--manifest-path', (Join-Path $repoRoot 'bridge\Cargo.toml'), '--config', (Join-Path $PSScriptRoot 'cargo-windows-static-crt.toml'))
         & (Join-Path $PSScriptRoot 'test-desktop-source-identity.ps1')
     }
     if (-not $Development) { Assert-DesktopSourceIdentity -Expected $sourceIdentity }

@@ -4,7 +4,11 @@
 
 ## 本地构建
 
-推荐使用 PowerShell 7。需要 Git、Go 1.26.8、兼容当前 Cargo.lock 的 Rust、MSVC x64 Build Tools。桌面还需要 Windows SDK、CMake 和 shader 编译器 `fxc.exe`。CI 使用 Rust 1.96.0；当前本地已有 Rust 1.95.0 的构建缓存，可沿用通过检查的本机工具链。Go 模块通过 `toolchain go1.26.8` 选择版本，工作区外的 `go version` 可能显示另一个全局版本。
+推荐使用 PowerShell 7。需要 Git、Go 1.26.8、兼容当前 Cargo.lock 的 Rust、MSVC x64 Build Tools。桌面还需要 Windows SDK、CMake 和 shader 编译器 `fxc.exe`。CI 使用 Rust 1.96.0。本地构建沿用当前 `rustc`。Go 模块通过 `toolchain go1.26.8` 选择版本，工作区外的 `go version` 可能显示另一个全局版本。
+
+本地 `-Package Desktop`、`-Package All` 和下层桌面构建脚本默认使用 `huacnlee/cargo v0.103.0-2`。脚本首次下载 Windows x64 发行包，校验 ZIP 和 EXE 的 SHA-256，将工具保存在 `.build-cache/tools/huacnlee-cargo-0.103.0-2/`。后续构建直接使用已验证的副本，构建期间关闭自动更新。构建日志会打印所选 Cargo，统一入口还在 `BUILD_PACKAGE.json` 的 `cargo` 字段记录版本。[上游发行版](https://github.com/huacnlee/cargo/releases/tag/v0.103.0-2)
+
+工作树共用 `$CARGO_HOME/targets` 中的中间产物，默认位置为用户目录下的 `.cargo/targets`。首次构建会填充缓存，后续工作树可复用相同 rustc、目标平台、功能和 profile 的依赖。分支还会回收陈旧缓存，包括原版 Cargo 留在 `target` 中的旧中间文件。桌面脚本按 Cargo 本次报告的可执行文件路径打包。[上游缓存说明](https://github.com/huacnlee/cargo/blob/v0.103.0-2/README.md#what-changes)
 
 从已配置 MSVC 的 PowerShell 执行统一入口：
 
@@ -35,7 +39,7 @@
 .\scripts\build-deerflow-desktop-go.ps1 -Configuration Release -CreateZip
 ```
 
-`-DesktopTargetDirectory` 可选择 Cargo 输出位置。源码身份检查在编译前进行，并在复制和归档时再次核查；`-SkipBuild -CreateZip` 被拒绝。`BUILD_COMMIT.txt` 和 `BUILD_SOURCE.json` 记录来源，详见[归档要求](go-acp-portable.md#desktop-builds-and-corresponding-source)。
+本地默认输出到 `desktop-app/target`。显式将 `-DesktopTargetDirectory` 指向其他位置时，脚本使用支持自定义输出目录的工具链 Cargo。GitHub Actions 沿用固定的工具链和 CI 缓存目录。源码身份检查在编译前进行，并在复制和归档时再次核查。`-CreateZip` 要求本次重新编译，与 `-SkipBuild` 互斥。`BUILD_COMMIT.txt` 和 `BUILD_SOURCE.json` 记录来源。[归档要求](go-acp-portable.md#desktop-builds-and-corresponding-source)
 
 ### EXE 安装程序
 
