@@ -32,6 +32,9 @@ const (
 	ApprovalAllowAlways  = "allow_always"
 	ApprovalRejectAlways = "reject_always"
 	ApprovalReadOnly     = "read_only"
+	// ApprovalTeam asks the attached coordinator for each tool effect. Only
+	// narrowly defined native observation tools can proceed without it.
+	ApprovalTeam = "team_controlled"
 )
 
 // ConfigValue describes an allowlisted choice without exposing provider secrets.

@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 
 use super::*;
 
+// The public lookup only reads an admission. It never queues a prompt.
+pub(super) const LOOKUP_METHOD: &str = "_deerflow/prompts/lookup";
+pub(super) const BACKEND_LOOKUP: &str = "_deerflow/lookup_prompt";
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
 #[serde(rename_all = "camelCase")]
 #[request(method = "session/prompt", response = Value)]
@@ -107,7 +111,7 @@ impl FacadeState {
             // Looking it up doesn't wait for this session's current model turn.
             let found = backend
                 .send_request(UntypedMessage::new(
-                    "_deerflow/lookup_prompt",
+                    BACKEND_LOOKUP,
                     json!({ "sessionId": session_id, "idempotencyKey": key }),
                 )?)
                 .block_task()

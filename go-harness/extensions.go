@@ -23,6 +23,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
@@ -39,6 +40,7 @@ import (
 // No credentials or mutable source text enter the persisted execution state.
 type extensionState struct {
 	Version               int                        `json:"version"`
+	TaskCommandTools      bool                       `json:"taskCommandTools,omitempty"`
 	Skills                []harness.SkillRef         `json:"skills"`
 	MCPGeneration         string                     `json:"mcpGeneration,omitempty"`
 	MCPResources          *harness.MCPResourceRef    `json:"mcpResources,omitempty"`
@@ -294,9 +296,9 @@ func memoryBlock(snapshots []memorySnapshot) string {
 }
 
 func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registry, assetStore *assets.Store, memoryStores ...*memory.Store) func(context.Context, harness.RunRequest, json.RawMessage) (einoengine.RunExtensions, error) {
-	var memoryStore *memory.Store
+	var hostMemory *memory.Store
 	if len(memoryStores) > 0 {
-		memoryStore = memoryStores[0]
+		hostMemory = memoryStores[0]
 	}
 	selectionPolicy := cfg.SkillSelection
 	selectionPolicy.Names = slices.Clone(selectionPolicy.Names)
@@ -326,7 +328,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		toolPolicy = fmt.Sprintf("%x", sha256.Sum256(encoded))
 	}
 	memoryPolicy := ""
-	if memoryStore != nil {
+	if hostMemory != nil {
 		policy, _ := json.Marshal(struct {
 			SingleUser       bool
 			UserID           string
@@ -341,6 +343,10 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		memoryPolicy = fmt.Sprintf("%x", identity)
 	}
 	return func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (out einoengine.RunExtensions, err error) {
+		memoryStore := hostMemory
+		if req.Session.ApprovalMode == harness.ApprovalTeam {
+			memoryStore = nil // isolated reviews neither consume nor populate personal memory
+		}
 		defer func() {
 			if err != nil && out.Cleanup != nil {
 				err = errors.Join(err, out.Cleanup())
@@ -365,7 +371,11 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 		}
 		state := extensionState{Version: 1, SandboxPolicy: policyHash, ExternalACPPolicy: acpPolicy, ToolPolicy: toolPolicy, MemoryPolicy: memoryPolicy, ExtractionEnabled: cfg.MemoryExtraction}
+		if req.Session.ApprovalMode == harness.ApprovalTeam {
+			state.MemoryPolicy, state.ExtractionEnabled = "", false
+		}
 		state.MemoryGuidanceVersion = 1
+		state.TaskCommandTools = commandPolicy.Enabled
 		if cfg.MemorySingleUser && memoryStore != nil {
 			state.MemoryWriteProtocol = personalMemoryWriteProtocol
 			if cfg.memoryInitialWriteProtocol != "" {
@@ -471,6 +481,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 				return out, fmt.Errorf("%w: unknown memory write protocol", harness.ErrInvalidInput)
 			}
 			state.MemoryWriteProtocol = previous.MemoryWriteProtocol
+			state.TaskCommandTools = previous.TaskCommandTools
 			if previous.MemoryGuidanceVersion < 0 || previous.MemoryGuidanceVersion > 1 {
 				return out, fmt.Errorf("%w: unknown memory guidance version", harness.ErrInvalidInput)
 			}
@@ -793,7 +804,12 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		if !commandPolicy.Enabled {
 			return out, nil
 		}
-		commands, err := sandbox.New(ctx, commandPolicy, req.Session.CWD)
+		// Copy the pinned host policy per attempt. The same factory serves
+		// simultaneous foreground and background executions.
+		policy := commandPolicy
+		scope, worker := background.ScopeFromContext(ctx)
+		policy.TaskOwned = worker
+		commands, err := sandbox.New(ctx, policy, req.Session.CWD)
 		if err != nil {
 			if ctx.Err() == nil && errors.Is(err, harness.ErrSandboxUnavailable) {
 				// An optional command runtime must not prevent a greeting, a read
@@ -805,14 +821,28 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			return out, err
 		}
 		workspaceCleanup := out.Cleanup
-		out.Cleanup = func() error { return errors.Join(commands.Close(), workspaceCleanup()) }
-		command, err := tools.CommandTool(commands, commandPolicy.Provider, tools.WithSecretVault(cfg.secretVault))
+		options := []tools.CommandOption{tools.WithSecretVault(cfg.secretVault)}
+		if worker && state.TaskCommandTools {
+			options = append(options, tools.WithTaskCommandLifetime())
+		}
+		var untrack func()
+		if worker && cfg.commandStore != nil {
+			untrack = cfg.commandStore.TrackTaskCommands(scope.Binding.TaskID, scope.Attempt, commands.Progress)
+		}
+		out.Cleanup = func() error {
+			err := commands.Close()
+			if untrack != nil {
+				untrack()
+			}
+			return errors.Join(err, workspaceCleanup())
+		}
+		command, err := tools.CommandTool(commands, policy.Provider, options...)
 		if err != nil {
 			return out, err
 		}
 		out.Tools = append(out.Tools, command)
 		if len(state.Skills) > 0 && cfg.ToolPolicy.Allows("execute") && cfg.ToolPolicy.Allows("skill_run") {
-			runner, runErr := newSkillRunTool(snapshot, commands, commandPolicy, req, cfg.secretVault)
+			runner, runErr := newSkillRunTool(snapshot, commands, policy, req, cfg.secretVault)
 			if runErr != nil {
 				return out, runErr
 			}
@@ -821,7 +851,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		if commandPolicy.AllowShell && cfg.ToolPolicy.Allows("bash") {
 			for _, setting := range cfg.BuiltinTools {
 				if setting.Name == "bash" {
-					bash, bashErr := tools.BashTool(commands, commandPolicy.Provider, tools.WithSecretVault(cfg.secretVault))
+					bash, bashErr := tools.BashTool(commands, policy.Provider, options...)
 					if bashErr != nil {
 						return out, bashErr
 					}

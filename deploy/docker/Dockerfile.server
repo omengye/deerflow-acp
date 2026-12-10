@@ -40,6 +40,7 @@ FROM golang:1.26-bookworm AS go-builder
 
 WORKDIR /src/go-harness
 COPY go-harness ./
+COPY integrations/agent-team /src/agent-team
 
 ARG DEERFLOW_BUILD_ID=deerflow-server-dev
 ARG GOPROXY=https://goproxy.cn,direct
@@ -52,7 +53,10 @@ RUN mkdir -p /out \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
         -o /out/deerflow-control-go ./cmd/deerflow-control-go \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
-        -o /out/deerflow-skill-go ./cmd/deerflow-skill-go
+        -o /out/deerflow-skill-go ./cmd/deerflow-skill-go \
+    && cd /src/agent-team \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+        -o /out/agent-team ./cmd/agent-team
 
 FROM debian:bookworm-slim AS runtime
 
@@ -72,6 +76,8 @@ RUN apt-get update \
 COPY --from=rust-builder /out/ /opt/deerflow/bin/
 COPY --from=go-builder /out/ /opt/deerflow/bin/
 COPY resources/default-config.yaml /opt/deerflow/resources/default-config.yaml
+COPY integrations/agent-team/README.md /opt/deerflow/resources/agent-team.md
+COPY integrations/agent-team/agent-team.example.toml /opt/deerflow/resources/agent-team.example.toml
 COPY deploy/docker/entrypoint.sh /opt/deerflow/bin/deerflow-server-entrypoint
 COPY LICENSE /opt/deerflow/LICENSE
 

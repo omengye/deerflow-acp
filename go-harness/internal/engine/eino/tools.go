@@ -33,6 +33,7 @@ type toolMiddleware struct {
 	preparers        map[string]harness.ToolArgumentPreparer
 	policy           *harness.ToolPolicy
 	permissionMode   harness.PermissionMode
+	teamControlled   bool
 	readOnly         bool
 	durableTaskWait  bool
 	io               *runIO
@@ -342,7 +343,7 @@ func (m *toolMiddleware) requiresPermission(name string) bool {
 	if m.userQuestion(name) {
 		return false
 	}
-	if name == "skill_edit" || m.readOnly {
+	if name == "skill_edit" || m.readOnly || m.teamControlled {
 		return true
 	}
 	if protected, known := m.protected[name]; known {

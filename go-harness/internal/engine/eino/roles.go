@@ -17,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"golang.org/x/sync/errgroup"
 )
@@ -352,7 +353,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	handlers = append(handlers,
 		&outputContinuationHistory{},
 		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: e.config.ContextWindows[spec.Model], outputLimits: e.config.ModelOutputLimits[spec.Model]},
-		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
+		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
 	node := compose.ToolsNodeConfig{Tools: selected, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, spec.Tools)
 	child, err := deep.New(ctx, &deep.Config{
@@ -576,7 +577,11 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 			return
 		}
 		deadline := &roleDeadline{name: r.spec.Name}
-		attempt, err := r.controller.BeginAttempt(tracked, id, r.timeout)
+		limit := r.timeout
+		if _, worker := background.ScopeFromContext(tracked); worker {
+			limit = 0
+		}
+		attempt, err := r.controller.BeginAttempt(tracked, id, limit)
 		if err != nil {
 			if errors.Is(err, agents.ErrStopped) {
 				err = r.stoppedRoleResult(tracked, id)
@@ -598,7 +603,7 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 		observation := &roleTreeObservation{}
 		tracked = context.WithValue(tracked, roleTreeObservationKey{}, observation)
 		bounded := tracked
-		if r.timeout > 0 {
+		if limit > 0 {
 			var cancel context.CancelFunc
 			bounded, cancel = context.WithTimeoutCause(tracked, attempt.Remaining(), deadline)
 			defer cancel()

@@ -14,7 +14,7 @@ const updatedSteeringMethod = "_deerflow/steering/updated"
 const steeringTargetMethod = "_deerflow/steering/target"
 
 func steeringCapabilities() map[string]any {
-	return map[string]any{"version": 1, "submitMethod": submitSteeringMethod, "listMethod": listSteeringMethod, "updatedNotification": updatedSteeringMethod, "targetNotification": steeringTargetMethod, "safePoint": "next_model_request", "scope": "current_root_run"}
+	return map[string]any{"version": 1, "submitMethod": submitSteeringMethod, "listMethod": listSteeringMethod, "updatedNotification": updatedSteeringMethod, "targetNotification": steeringTargetMethod, "safePoint": "next_model_request", "scope": "current_root_run", "progressReplies": true}
 }
 
 func (a *Agent) notifySteeringStates(ctx context.Context, sessionID, runID string) {
@@ -35,7 +35,7 @@ func (a *Agent) steeringRequest(ctx context.Context, method string, raw json.Raw
 	}
 	keys := []string{"sessionId", "runId"}
 	if method == submitSteeringMethod {
-		keys = append(keys, "requestId", "expectedVersion", "text")
+		keys = append(keys, "requestId", "expectedVersion", "text", "progressReplies")
 	}
 	if _, err := strictObject(raw, keys...); err != nil {
 		return nil, invalid

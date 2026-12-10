@@ -2143,6 +2143,7 @@ impl Waku {
                     request_id: Uuid::new_v4().to_string(), run_id: String::new(),
                     status: "rejected".into(), message: submission.prompt,
                     reason: "The current run is no longer available for intervention. Submit explicitly as a new turn to continue.".into(),
+                    reply: None,
                 });
             }
             cx.notify();

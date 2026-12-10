@@ -423,12 +423,15 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 			return harness.RejectOnce, err
 		}
 		decision, cached := s.configuredPermission(x, p)
-		if !cached && !harness.ExplicitApproval(p) {
+		if !cached && x.ApprovalMode != harness.ApprovalTeam && !harness.ExplicitApproval(p) {
 			s.mu.Lock()
 			decision, cached = s.decisions[key]
 			s.mu.Unlock()
 		}
 		decision, err = resolveToolPermission(pctx, p, decision, cached, approve)
+		if x.ApprovalMode == harness.ApprovalTeam && decision == harness.AllowAlways {
+			decision = harness.RejectOnce
+		}
 		if err != nil || pctx.Err() != nil {
 			decision = harness.PermissionCancelled
 		}
@@ -443,7 +446,7 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		if saveErr := s.Store.Decide(persistCtx, p.ID, decision); saveErr != nil {
 			return harness.RejectOnce, saveErr
 		}
-		if !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
+		if x.ApprovalMode != harness.ApprovalTeam && !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
 			s.mu.Lock()
 			s.decisions[key] = decision
 			s.mu.Unlock()

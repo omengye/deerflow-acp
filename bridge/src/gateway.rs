@@ -330,6 +330,7 @@ pub(crate) async fn run(
     workspace: PathBuf,
     token: String,
     path: String,
+    multi_session: bool,
 ) -> Result<()> {
     let workspace = workspace
         .to_str()
@@ -340,19 +341,27 @@ pub(crate) async fn run(
         workspace: Arc::from(workspace),
         supervisor: ConnectionSupervisor::default(),
     };
-    let router = AcpHttpServer::new(move || transport.clone())
-        .with_options(ServerOptions {
-            path,
-            cors: CorsOptions::disabled(),
-            health_endpoint: true,
-        })
-        .into_router()
-        .layer(middleware::from_fn_with_state(
-            AuthState {
-                token: Arc::from(token),
-            },
-            authorize,
-        ));
+    let router = AcpHttpServer::new(move || {
+        let mut client = transport.clone();
+        if multi_session {
+            // One lease per SDK HTTP session. A probe or another member opening
+            // its own SSE stream cannot cancel this client's pending requests.
+            client.supervisor = ConnectionSupervisor::default();
+        }
+        client
+    })
+    .with_options(ServerOptions {
+        path,
+        cors: CorsOptions::disabled(),
+        health_endpoint: true,
+    })
+    .into_router()
+    .layer(middleware::from_fn_with_state(
+        AuthState {
+            token: Arc::from(token),
+        },
+        authorize,
+    ));
     let listener = tokio::net::TcpListener::bind(listen).await?;
     eprintln!("deerflow-acp: gateway listening on http://{listen}");
     axum::serve(listener, router).await?;

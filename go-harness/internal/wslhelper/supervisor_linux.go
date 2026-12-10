@@ -107,8 +107,12 @@ func supervise(request Request, stop <-chan string, output *frameWriter) Receipt
 	drained := make(chan struct{})
 	go func() { drains.Wait(); close(drained) }()
 	result = Receipt{State: "completed", Confirmed: true}
-	deadline := time.NewTimer(time.Duration(request.TimeoutNanos))
-	defer deadline.Stop()
+	var deadline <-chan time.Time
+	if request.TimeoutNanos > 0 {
+		timer := time.NewTimer(time.Duration(request.TimeoutNanos))
+		defer timer.Stop()
+		deadline = timer.C
+	}
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	running := true
@@ -125,7 +129,7 @@ func supervise(request Request, stop <-chan string, output *frameWriter) Receipt
 		case reason := <-stop:
 			result.State = reason
 			running = false
-		case <-deadline.C:
+		case <-deadline:
 			result.State = "timed_out"
 			running = false
 		case <-output.failed:

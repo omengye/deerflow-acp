@@ -625,11 +625,12 @@ async fn run_sdk_connection(
 
             let native_session_id = session_id.to_string();
             if provider == ProviderKind::DeerFlow {
-                let supported = deerflow_steering::supported(&initialize);
+                let steering = deerflow_steering::negotiated(&initialize, &native_session_id);
+                let supported = steering.is_some();
                 {
                     let mut stream = stream_state.lock();
                     stream.steering_availability.lock().supported = supported;
-                    stream.deerflow_steering = supported.then(|| deerflow_steering::State::new(&native_session_id));
+                    stream.deerflow_steering = steering;
                 }
                 let _ = events.send(DriverEvent::SteeringCapability { supported, run_id: None });
                 if supported { deerflow_steering::restore(&connection, &native_session_id, stream_state.clone(), events.clone()); }

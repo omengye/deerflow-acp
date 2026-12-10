@@ -106,8 +106,16 @@ function Replace-CreatorTree([string]$From) {
 }
 
 $processes = Get-InstalledProcesses
+$preservedChannels = @{}
 foreach ($channel in @('WeChat', 'Feishu')) {
     if (($processes | Where-Object {$_.Name -eq "deerflow-channel-$channel.exe"}) -and $refreshChannels -notcontains $channel) {
+        $name = "deerflow-channel-$channel.exe"
+        $installedHash = (Get-FileHash -LiteralPath (Join-Path $target $name) -Algorithm SHA256).Hash
+        if ($installedHash -ceq (Get-FileHash -LiteralPath (Join-Path $source $name) -Algorithm SHA256).Hash) {
+            # A component-only update can keep the installed executable and its registration.
+            $preservedChannels[$name] = $installedHash
+            continue
+        }
         throw "The bundled $channel plugin is running and pins its executable hash. Review its registration, then use -Restart -RefreshBundled$channel to update the pin through the host."
     }
 }
@@ -165,6 +173,10 @@ $oldPrograms = Get-FileManifest $programBackup
 if (@(Get-InstalledProcesses).Count -ne 0) { throw 'An installed process restarted during backup; no files replaced' }
 try {
 foreach ($entry in Get-ChildItem -LiteralPath $source -Force) {
+    if ($preservedChannels.ContainsKey($entry.Name)) {
+        if ((Get-FileHash -LiteralPath (Join-Path $target $entry.Name)).Hash -cne $preservedChannels[$entry.Name]) { throw "Installed channel changed during update: $($entry.Name)" }
+        continue
+    }
     if ($entry.PSIsContainer) {
         $destination = Join-Path $target $entry.Name
         New-Item -ItemType Directory -Path $destination -Force | Out-Null

@@ -93,9 +93,13 @@ func TestWSLArgvHasExplicitDistroAndNoShellInterpolation(t *testing.T) {
 
 func TestPowerShellEncodingPreservesScriptLiteral(t *testing.T) {
 	script := `Write-Output '中文 $() "quotes"'; exit 7`
-	args := powerShellArgs("powershell.exe", script)
+	args := powerShellArgs("powershell.exe", script, false)
 	if len(args) != 6 || args[4] != "-EncodedCommand" {
 		t.Fatalf("PowerShell args: %#v", args)
+	}
+	worker := powerShellArgs("powershell.exe", script, true)
+	if len(worker) != 8 || worker[4] != "-OutputFormat" || worker[5] != "Text" || worker[7] != args[5] {
+		t.Fatalf("worker output format or script changed: %#v", worker)
 	}
 	b, err := base64.StdEncoding.DecodeString(args[5])
 	if err != nil {

@@ -1,0 +1,538 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/config"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/store"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
+)
+
+const noAnswer = "Member completed without a text answer."
+
+// work advances one job until it finishes, blocks, or loses its connection.
+// Every step is persisted first, so a later worker continues from the
+// stored state instead of repeating a submission.
+func (s *Service) work(ctx context.Context, j team.Job) {
+	log := s.log.With("job", j.ID, "team", j.TeamID)
+	members, err := s.store.Members(ctx, j.TeamID)
+	if err != nil {
+		log.Error("cannot read team members", "error", err)
+		return
+	}
+	m, ok := store.FindMember(members, j.MemberID)
+	if !ok {
+		s.finish(ctx, j, team.StatusFailed, "", "The member is no longer part of this team")
+		return
+	}
+	if j.ScopeID != "" && j.Profile != "" {
+		m.Profile = j.Profile
+	}
+	p, ok := s.cfg.Profiles[m.Profile]
+	if !ok {
+		s.hold(ctx, j, fmt.Sprintf("member profile %q is not configured in agent-team.toml", m.Profile))
+		return
+	}
+	if j.ScopeID != "" {
+		owner, err := s.store.Job(ctx, j.ScopeID)
+		if err != nil || owner.MemberID != m.ID || owner.Root != j.Root {
+			s.block(ctx, j, "Cannot identify the original isolated conversation")
+			return
+		}
+		m.SessionID = owner.SessionID
+		if j.Kind == team.KindReceipt && m.SessionID == "" {
+			s.block(ctx, j, "The original requester conversation is unavailable")
+			return
+		}
+	}
+	if j.SessionID != "" && j.SessionID != m.SessionID {
+		s.block(ctx, j, "The original member session is unavailable; inspect the admitted execution")
+		return
+	}
+	c, err := s.connect(ctx, p)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("cannot connect member daemon", "profile", p.Name, "error", err)
+			s.hold(ctx, j, "waiting for member daemon: "+err.Error())
+		}
+		return
+	}
+	sessionID, err := s.session(ctx, c, m, p, j.SessionID == "" && (j.ScopeID == "" || m.SessionID == ""), j.ScopeID)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Warn("cannot open member session", "member", m.Name, "error", err)
+			note := "waiting for member session: " + err.Error()
+			var rpc *acp.RPCError
+			if errors.Is(err, acp.ErrTeamMode) {
+				s.block(ctx, j, "The daemon did not confirm this request's isolated approval mode")
+				return
+			}
+			if errors.As(err, &rpc) && rpc.Code == acp.SessionNotFound && j.SessionID != "" {
+				s.block(ctx, j, "The original member session is unavailable; inspect the admitted execution")
+				return
+			}
+			if errors.As(err, &rpc) && rpc.Kind() == "mcp_launch_denied" {
+				// The daemon trusts the MCP executable it found at startup;
+				// replacing agent-team makes it a different file.
+				note = "the member daemon does not allow the team tool server " + s.cfg.MCPCommand + "; start it with --mcp-allow-command for that path, and restart it after replacing agent-team"
+				if p.DesktopRoot != "" {
+					note = "the desktop daemon does not allow the team tool server; in the desktop config.yaml set local_acp.accept_client_mcp_servers: true and add " + s.cfg.MCPCommand + " to local_acp.client_mcp_allowed_commands, then restart the desktop"
+				}
+			}
+			s.hold(ctx, j, note)
+		}
+		return
+	}
+	turn, err := c.client.Track(sessionID)
+	if err != nil {
+		log.Error("member session is already tracked", "error", err)
+		return
+	}
+	defer func() {
+		c.client.Untrack(sessionID, turn)
+		s.release(c, m, sessionID, j.ScopeID)
+	}()
+	if j.Status == team.StatusQueued {
+		if j, err = s.freeze(ctx, j, members, sessionID); err != nil || j.Status != team.StatusSubmitting {
+			if err != nil {
+				log.Error("cannot prepare job input", "error", err)
+			}
+			return
+		}
+	}
+	if j.MessageID == "" {
+		// Opening the connection can take long enough for a cancel to arrive.
+		j, err = s.store.Job(ctx, j.ID)
+		if err != nil || team.Terminal(j.Status) {
+			return
+		}
+		var messageID string
+		if j.Status == team.StatusCancelling {
+			messageID = s.lookupCancelled(ctx, c, j)
+			if messageID == "" {
+				return
+			}
+		} else {
+			messageID, err = c.client.Prompt(ctx, sessionID, j.Input, j.ID)
+		}
+		if err != nil {
+			var rpc *acp.RPCError
+			switch {
+			case errors.As(err, &rpc) && rpc.Code == acp.SessionNotFound:
+				s.forget(c, sessionID)
+				s.block(ctx, j, "The original member session is unavailable; inspect the submitted request")
+			case errors.As(err, &rpc):
+				s.finish(ctx, j, team.StatusFailed, "", "The member rejected the request: "+rpc.Message)
+			default:
+				// The outcome is unknown; the same idempotency key resolves it later.
+				log.Warn("prompt submission interrupted", "error", err)
+			}
+			return
+		}
+		if j, err = s.store.Admitted(ctx, j.ID, messageID, acp.RunID(messageID)); err != nil {
+			log.Error("cannot record admitted prompt", "error", err)
+			return
+		}
+		log.Info("member run admitted", "member", m.Name, "run", j.RunID)
+	}
+	s.clearDelay(j.TeamID, j.MemberID)
+	s.follow(ctx, c, turn, sessionID, j, p)
+}
+
+// A lost prompt response leaves both admission and tool use unknown. Only a
+// read of the original session's durable key can prove it was never admitted.
+func (s *Service) lookupCancelled(ctx context.Context, c *conn, j team.Job) string {
+	if !c.client.Supports(acp.PromptLookupMethod) {
+		s.block(ctx, j, "Cancellation needs a Bridge with prompt admission lookup; update it and restart serve")
+		return ""
+	}
+	id, err := c.client.LookupPrompt(ctx, j.SessionID, j.ID)
+	if err != nil {
+		s.cancellationReadError(ctx, j, "cannot verify prompt admission", err)
+		return ""
+	}
+	if id == "" {
+		s.finish(ctx, j, team.StatusCancelled, "", "Request cancelled before admission")
+	} else if acp.RunID(id) == "" {
+		s.block(ctx, j, "The admitted message has no usable execution ID; inspect the member conversation")
+		return ""
+	}
+	return id
+}
+
+// A transport interruption can be retried. A rejected read needs attention
+// before the coordinator can safely decide the job's outcome.
+func (s *Service) cancellationReadError(ctx context.Context, j team.Job, reason string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	var rpc *acp.RPCError
+	if errors.As(err, &rpc) {
+		s.block(ctx, j, reason+": "+rpc.Message)
+	} else {
+		s.hold(ctx, j, reason+": "+err.Error())
+	}
+}
+
+func (s *Service) freeze(ctx context.Context, j team.Job, members []team.Member, sessionID string) (team.Job, error) {
+	t, _, entries, messages, err := s.store.Snapshot(ctx, j.TeamID)
+	if err != nil {
+		return j, err
+	}
+	if j.ScopeID != "" {
+		entries = nil
+		messages = nil
+		t.StateRevision = 0
+	}
+	shared, err := team.SharedContext(t, members, entries, messages)
+	if err != nil {
+		return j, err
+	}
+	if j.ScopeID != "" {
+		p, err := s.store.Policy(ctx, j.Root)
+		if err != nil {
+			return j, err
+		}
+		shared.Brief = p.Brief
+	}
+	everyone, err := s.store.AllMembers(ctx, j.TeamID)
+	if err != nil {
+		return j, err
+	}
+	return s.store.Freeze(ctx, j.ID, sessionID, team.Prompt(j, everyone, shared))
+}
+
+// follow watches an admitted run until it ends. A run admitted on this
+// connection reports its end live; any other run is checked through the
+// daemon's durable execution record and resumed from its checkpoint.
+func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID string, j team.Job, p config.Profile) {
+	poll := time.NewTicker(s.Poll)
+	defer poll.Stop()
+	var (
+		pending        *acp.PermissionRequest
+		pendingVersion int64
+		cancelSent     bool
+		lastExec       time.Time
+		resumed        chan resumeResult
+		started        = time.Now()
+	)
+	for {
+		current, err := s.store.Job(ctx, j.ID)
+		if err != nil {
+			return
+		}
+		j = current
+		if team.Terminal(j.Status) || j.Status == team.StatusBlocked {
+			return
+		}
+		observed := turn.Observed(j.MessageID)
+		if j.Status == team.StatusCancelling {
+			for req := turn.Permission(); req != nil; req = turn.Permission() {
+				req.Reject()
+				turn.Resolve(req)
+			}
+			pending = nil
+			if !cancelSent && (observed || resumed != nil) {
+				cancelSent = c.client.Cancel(sessionID) == nil
+			}
+		} else if pending == nil {
+			if req := turn.Permission(); req != nil {
+				pending, pendingVersion = s.permission(ctx, turn, j, req, p)
+			}
+		} else if j.Decision != "" {
+			decision, err := s.store.TakeDecision(ctx, j.ID, pendingVersion)
+			if err != nil {
+				return
+			}
+			if decision == "" {
+				continue
+			}
+			if decision == "reject" || j.ScopeID != "" && !s.canWrite(ctx, j, p, pending) || !pending.Select(decision) {
+				pending.Reject()
+			}
+			turn.Resolve(pending)
+			pending = nil
+		}
+		if idle := turn.Idle(); idle != nil && turn.Observed(j.MessageID) {
+			s.ended(ctx, c, sessionID, j, idle.StopReason, idle.Error, turn.Answer(), turn.ToolsUsed())
+			return
+		}
+		if resumed != nil {
+			select {
+			case r := <-resumed:
+				resumed = nil
+				if j.Status == team.StatusCancelling {
+					lastExec = time.Time{} // cancellation raced with resume; read the daemon's outcome
+					break
+				}
+				var rpc *acp.RPCError
+				if errors.As(r.err, &rpc) && rpc.Code != acp.ExecutionConflict {
+					s.abandon(ctx, c, sessionID, j, rpc)
+					return
+				} else if r.err != nil {
+					s.log.Warn("resuming member run failed", "job", j.ID, "error", r.err)
+				} else {
+					s.ended(ctx, c, sessionID, j, r.stopReason, "", "", turn.ToolsUsed())
+					return
+				}
+			default:
+			}
+		}
+		if !observed && resumed == nil && pending == nil && time.Since(lastExec) >= s.ExecPoll {
+			lastExec = time.Now()
+			if done, ch := s.reconcile(ctx, c, sessionID, j, started); done {
+				return
+			} else if ch != nil {
+				resumed = ch
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.client.Done():
+			return
+		case <-turn.Changed():
+		case <-poll.C:
+		}
+	}
+}
+
+// abandon ends a job whose interrupted run the daemon refused to resume:
+// it does so for a run whose session MCP connection ended. The run is
+// cancelled in the daemon, which replays no tool and frees the member's
+// conversation for its next job; the user decides whether to retry.
+func (s *Service) abandon(ctx context.Context, c *conn, sessionID string, j team.Job, refusal *acp.RPCError) {
+	s.log.Warn("member run cannot resume", "job", j.ID, "error", refusal)
+	if c.client.Supports(acp.ExecutionCancelMethod) {
+		exec, err := c.client.Execution(ctx, sessionID, j.RunID)
+		if err == nil && exec.Status == "waiting_input" {
+			err = c.client.CancelExecution(ctx, sessionID, j.RunID, exec.Version)
+		}
+		if err != nil {
+			s.log.Warn("cannot cancel the interrupted member run", "job", j.ID, "error", err)
+		}
+	}
+	s.ended(ctx, c, sessionID, j, "interrupted", "it cannot resume ("+refusal.Message+"); no tool was replayed. Retry with: agent-team retry "+j.ID[:8], "", false)
+}
+
+type resumeResult struct {
+	stopReason string
+	err        error
+}
+
+// reconcile settles a run this connection did not see start, such as one
+// admitted before a restart. A waiting run is resumed from its checkpoint;
+// its approval requests then follow the profile's permission policy again.
+func (s *Service) reconcile(ctx context.Context, c *conn, sessionID string, j team.Job, started time.Time) (bool, chan resumeResult) {
+	if !c.client.Supports(acp.ExecutionGetMethod) {
+		if time.Since(started) > 3*s.ExecPoll {
+			s.block(ctx, j, "The member daemon does not report durable executions, so this run's outcome is unknown; inspect the member conversation")
+			return true, nil
+		}
+		return false, nil
+	}
+	exec, err := c.client.Execution(ctx, sessionID, j.RunID)
+	if err != nil {
+		var rpc *acp.RPCError
+		if errors.As(err, &rpc) {
+			s.block(ctx, j, "The member run could not be found: "+rpc.Message)
+			return true, nil
+		}
+		return false, nil
+	}
+	if j.Status == team.StatusCancelling {
+		switch exec.Status {
+		case "running":
+			_ = c.client.Cancel(sessionID)
+			return false, nil
+		case "waiting_input", "needs_reconciliation":
+			if !c.client.Supports(acp.ExecutionCancelMethod) {
+				s.block(ctx, j, "The daemon cannot cancel this saved execution; inspect the member conversation")
+				return true, nil
+			}
+			err := c.client.CancelExecution(ctx, sessionID, j.RunID, exec.Version)
+			var rpc *acp.RPCError
+			if errors.As(err, &rpc) && rpc.Code != acp.ExecutionConflict {
+				s.block(ctx, j, "The daemon could not cancel this execution: "+rpc.Message)
+				return true, nil
+			}
+			return false, nil // read the durable outcome, including after a version conflict
+		}
+	}
+	switch exec.Status {
+	case "completed", "cancelled", "failed":
+		s.ended(ctx, c, sessionID, j, map[string]string{"completed": "end_turn", "cancelled": "cancelled", "failed": "error"}[exec.Status], exec.BlockedReason, "", false)
+		return true, nil
+	case "needs_reconciliation":
+		s.block(ctx, j, "The member run needs reconciliation in its conversation: "+exec.BlockedReason)
+		return true, nil
+	case "waiting_input":
+		if !exec.Resumable {
+			s.block(ctx, j, "The member run cannot resume safely; inspect its conversation")
+			return true, nil
+		}
+		if !c.client.Supports(acp.ExecutionResumeMethod) {
+			s.block(ctx, j, "The member run waits for input that this connection cannot resume; inspect its conversation")
+			return true, nil
+		}
+		// A decision asked for before the interruption no longer applies; a
+		// resumed run asks again.
+		if _, err := s.store.Resumed(ctx, j.ID); err != nil {
+			return false, nil
+		}
+		ch := make(chan resumeResult, 1)
+		go func() {
+			reason, err := c.client.ResumeExecution(ctx, sessionID, j.RunID, exec.Version)
+			ch <- resumeResult{reason, err}
+		}()
+		s.log.Info("resuming member run", "job", j.ID, "run", j.RunID)
+		return false, ch
+	}
+	return false, nil
+}
+
+// permission applies the profile's approval policy. "ask" records the request
+// and waits for `agent-team approve`; the live request stays pending meanwhile.
+func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, req *acp.PermissionRequest) bool {
+	if req.Title != "write_file" && req.Title != "edit_file" {
+		return false
+	}
+	var subject struct {
+		Type     string
+		ToolCall struct {
+			Title    string
+			RawInput struct{ Path string }
+		}
+	}
+	if json.Unmarshal(req.Subject, &subject) != nil || subject.Type != "tool_call" || subject.ToolCall.Title != "" && subject.ToolCall.Title != req.Title {
+		return false
+	}
+	path := subject.ToolCall.RawInput.Path
+	key, err := team.ArtifactKey(p.Workspace, path)
+	if err != nil {
+		return false
+	}
+	ok, err := s.store.Writable(ctx, j, path, key)
+	return ok && err == nil
+}
+
+func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, req *acp.PermissionRequest, p config.Profile) (*acp.PermissionRequest, int64) {
+	// The daemon asks before every MCP tool. The team tools are the
+	// coordinator's own, bounded by its rules and bound to this member, so
+	// they never wait for the user; every other tool follows the profile.
+	if teamTools[req.Title] {
+		if id := req.Option("allow_once"); id != "" && req.Select(id) {
+			turn.Resolve(req)
+			return nil, 0
+		}
+	}
+	var revision []int64
+	options := req.Options
+	if j.ScopeID != "" {
+		snapshot, err := s.store.Task(ctx, j.Root)
+		if err != nil || p.Permission == config.PermissionDeny || !s.canWrite(ctx, j, p, req) || req.Option("allow_once") == "" {
+			req.Reject()
+			turn.Resolve(req)
+			return nil, 0
+		}
+		revision = []int64{snapshot.Policy.Revision}
+		p.Permission = config.PermissionAsk
+		options = nil
+		for _, o := range req.Options {
+			if o.Kind == "allow_once" {
+				options = append(options, o)
+			}
+		}
+	}
+	switch p.Permission {
+	case config.PermissionAllowOnce:
+		if id := req.Option("allow_once"); id != "" && req.Select(id) {
+			turn.Resolve(req)
+			return nil, 0
+		}
+	case config.PermissionAsk:
+		summary, _ := json.Marshal(map[string]any{"title": req.Title, "description": req.Description, "subject": req.Subject, "options": options})
+		if waiting, err := s.store.WaitForInput(ctx, j.ID, string(summary), revision...); err == nil && waiting.Status == team.StatusWaitingInput {
+			s.log.Info("member run waits for approval", "job", j.ID, "title", req.Title)
+			return req, waiting.ApprovalVersion
+		}
+	}
+	req.Reject()
+	turn.Resolve(req)
+	return nil, 0
+}
+
+// ended records a finished member run. Only a normal end of turn completes
+// a request; the answer is the run's last assistant message. History fills in an answer the live
+// updates missed and tells whether an unsuccessful run had started tools,
+// which a retry would repeat.
+func (s *Service) ended(ctx context.Context, c *conn, sessionID string, j team.Job, stopReason, errText, answer string, tools bool) {
+	needAnswer := strings.TrimSpace(answer) == "" && stopReason != "cancelled"
+	needHistory := needAnswer || !tools && stopReason != "end_turn"
+	hasHistory := c.client.Supports(acp.HistoryListMethod) && j.RunID != ""
+	if needHistory && !hasHistory && j.Status == team.StatusCancelling {
+		s.block(ctx, j, "Cancellation needs execution history to verify the outcome and tool use")
+		return
+	}
+	if needHistory && hasHistory {
+		if text, used, err := c.client.FinalAnswer(ctx, sessionID, j.RunID); err == nil {
+			if needAnswer {
+				answer = text
+			}
+			tools = tools || used
+		} else if j.Status == team.StatusCancelling {
+			s.cancellationReadError(ctx, j, "cannot verify the cancelled request's history", err)
+			return
+		}
+	}
+	if tools {
+		if err := s.store.ToolsUsed(context.WithoutCancel(ctx), j.ID); err != nil {
+			s.log.Error("cannot record tool use", "job", j.ID, "error", err)
+			return
+		}
+	}
+	switch stopReason {
+	case "end_turn":
+		if strings.TrimSpace(answer) == "" {
+			answer = noAnswer
+		}
+		s.finish(ctx, j, team.StatusCompleted, answer, "")
+	case "cancelled":
+		s.finish(ctx, j, team.StatusCancelled, "", "Request cancelled; the member conversation keeps its checkpoint")
+	default:
+		detail := "The member run ended with " + stopReason
+		if errText != "" {
+			detail += ": " + errText
+		}
+		s.finish(ctx, j, team.StatusFailed, strings.TrimSpace(answer), detail)
+	}
+}
+
+func (s *Service) finish(ctx context.Context, j team.Job, status, answer, errText string) {
+	errText, _ = team.Truncate(errText, 2000)
+	if _, err := s.store.Finish(context.WithoutCancel(ctx), j.ID, status, answer, errText); err != nil {
+		s.log.Error("cannot record job result", "job", j.ID, "error", err)
+		return
+	}
+	s.log.Info("job finished", "job", j.ID, "status", status)
+}
+
+func (s *Service) block(ctx context.Context, j team.Job, reason string) {
+	if _, err := s.store.Block(context.WithoutCancel(ctx), j.ID, reason); err != nil {
+		s.log.Error("cannot block job", "job", j.ID, "error", err)
+	}
+	s.log.Warn("job blocked", "job", j.ID, "reason", reason)
+}
+
+// hold keeps a job in place with a visible reason and retries later.
+func (s *Service) hold(ctx context.Context, j team.Job, reason string) {
+	reason, _ = team.Truncate(reason, 500)
+	_ = s.store.Note(context.WithoutCancel(ctx), j.ID, reason)
+	s.delay(j.TeamID, j.MemberID)
+}

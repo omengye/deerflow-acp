@@ -281,7 +281,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		selectedModel = e.config.Model
 	}
 	media := &mediaProjection{resolver: e.config.AssetResolver, importer: e.config.ModelImageImporter, request: req, policy: e.config.Media, sessionID: req.Session.ID, model: selectedModel,
-		allowImageGeneration: e.config.ToolPolicy.Allows("image_generation") && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly && req.Session.ApprovalMode != harness.ApprovalRejectAlways,
+		allowImageGeneration: e.config.ToolPolicy.Allows("image_generation") && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly && req.Session.ApprovalMode != harness.ApprovalRejectAlways && req.Session.ApprovalMode != harness.ApprovalTeam,
 		publish: func(ctx context.Context, content harness.Content) error {
 			return sink.emit(ctx, harness.RunEvent{Kind: "image_delta", Content: []harness.Content{content}})
 		}}
@@ -356,7 +356,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets}
+	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)

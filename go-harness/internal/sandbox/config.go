@@ -26,7 +26,7 @@ func normalizeConfig(cfg harness.SandboxConfig) (harness.SandboxConfig, error) {
 	if l.Timeout < 0 || l.OutputBytes < 0 || l.MaxConcurrent < 0 || l.MaxRetained < 0 || l.MemoryBytes < 0 || l.MaxProcesses < 0 || l.CPUPercent > 100 {
 		return cfg, fmt.Errorf("invalid command limits")
 	}
-	if l.Timeout == 0 {
+	if !cfg.TaskOwned && l.Timeout == 0 {
 		l.Timeout = 2 * time.Minute
 	}
 	if l.OutputBytes == 0 {

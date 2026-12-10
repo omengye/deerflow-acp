@@ -473,7 +473,7 @@ impl Waku {
             },
             theme,
         ));
-        let mut actions = div().flex().flex_wrap().gap(px(8.0)).child(decision_button(
+        let actions = div().flex().flex_wrap().gap(px(8.0)).child(decision_button(
             self,
             "df-attention-load".into(),
             if browser.controls_busy() {
@@ -494,36 +494,6 @@ impl Waku {
                 this.request_deerflow_task(session, action.clone(), cx);
             },
         ));
-        if node.version > 0
-            && browser.capabilities.cancel
-            && node.allowed_actions.iter().any(|a| a == "cancel_subtree")
-        {
-            let action = Action::Cancel {
-                root_id: node.root_id.clone(),
-                node_id: node.id.clone(),
-                scope: if node.mode == "root" {
-                    CancelScope::Root
-                } else {
-                    CancelScope::Subtree
-                },
-                expected_version: node.version,
-            };
-            actions = actions.child(decision_button(
-                self,
-                "df-attention-stop".into(),
-                "停止任务…",
-                false,
-                unavailable,
-                cx,
-                move |this, _, cx| {
-                    this.deerflow_tasks.get_mut(&session).unwrap().confirmation = Some((
-                        "停止此任务及全部后代；已完成的操作和结果不会撤销。".into(),
-                        action.clone(),
-                    ));
-                    cx.notify();
-                },
-            ));
-        }
         card = card.child(actions);
         if browser.connection.is_empty() || browser.stale {
             card = card.child(task_button(

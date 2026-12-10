@@ -1,0 +1,9 @@
+# Portable desktop profile. The Bridge resolves the existing runtime-data.json binding.
+database = "../user-data/agent-team/team.sqlite3"
+max_active = 4
+
+[profiles.desktop]
+description = "当前桌面的 DeerFlow daemon"
+desktop_root = ".."
+workspace = "../user-data/agent-team/workspace"
+permission = "ask"

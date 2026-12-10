@@ -330,6 +330,9 @@ func (s *Store) taskTreeNodeTx(ctx context.Context, tx *sql.Tx, session, root, i
 				n.OriginToolCallID = binding.OriginToolCallID
 			}
 			n.Status, n.Version, n.Attempt = string(task.Status), task.Version, task.Attempt
+			if live, ok := s.taskCommands.Load(commandAttempt{n.TaskID, n.Attempt}); ok && !terminalBackgroundStatus(n.Status) {
+				n.Command = live.(*liveTaskCommands).progress()
+			}
 			n.BlockedReason = blocked
 			n.Description = task.Spec.Description
 			n.Depth = binding.TaskDepth()

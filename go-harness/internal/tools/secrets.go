@@ -12,7 +12,14 @@ import (
 // CommandOption configures optional command tool capabilities.
 type CommandOption func(*commandOptions)
 
-type commandOptions struct{ vault *secrets.Vault }
+type commandOptions struct {
+	vault     *secrets.Vault
+	taskOwned bool
+}
+
+func WithTaskCommandLifetime() CommandOption {
+	return func(o *commandOptions) { o.taskOwned = true }
+}
 
 // WithSecretVault lets commands reference vault secrets by name.
 func WithSecretVault(v *secrets.Vault) CommandOption {

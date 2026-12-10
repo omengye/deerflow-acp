@@ -44,6 +44,7 @@ $daemonBinary = Join-Path $desktopBinaryRoot "waku-daemon.exe"
 $bridgeBinary = Join-Path $repoRoot "bridge\target\$profile\deerflow-acp.exe"
 $goBinaryRoot = Join-Path $repoRoot ".build-cache\go-acp-desktop\$profile"
 $goDaemonBinary = Join-Path $goBinaryRoot "deerflow-acpd.exe"
+$teamBinary = Join-Path $goBinaryRoot "agent-team.exe"
 $goConfigBinary = Join-Path $goBinaryRoot "deerflow-config-go.exe"
 $goStdioBinary = Join-Path $goBinaryRoot "deerflow-acp-go.exe"
 $goSkillBinary = Join-Path $goBinaryRoot "deerflow-skill-go.exe"
@@ -94,6 +95,11 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { throw "Go Feishu channel plugin build failed" }
         & (Join-Path $PSScriptRoot "build-wsl-helper.ps1") -OutputDirectory $goBinaryRoot
     } finally { Pop-Location }
+    Push-Location (Join-Path $repoRoot "integrations\agent-team")
+    try {
+        & go build -trimpath -p=2 -o $teamBinary ./cmd/agent-team
+        if ($LASTEXITCODE -ne 0) { throw "Agent Team coordinator build failed" }
+    } finally { Pop-Location }
 }
 
 $binaries = @{
@@ -101,6 +107,7 @@ $binaries = @{
     "waku-daemon.exe" = $daemonBinary
     "deerflow-acp.exe" = $bridgeBinary
     "deerflow-acpd.exe" = $goDaemonBinary
+    "agent-team.exe" = $teamBinary
     "deerflow-config-go.exe" = $goConfigBinary
     "deerflow-acp-go.exe" = $goStdioBinary
     "deerflow-skill-go.exe" = $goSkillBinary
@@ -136,6 +143,8 @@ $packageResources = Join-Path $outputRoot "resources"
 New-Item -ItemType Directory -Path $packageResources | Out-Null
 foreach ($name in $binaries.Keys) { Copy-Item -LiteralPath $binaries[$name] -Destination (Join-Path $outputRoot $name) }
 Copy-Item -LiteralPath $desktopDefault -Destination (Join-Path $packageResources "default-config.yaml")
+Copy-Item -LiteralPath (Join-Path $repoRoot "integrations\agent-team\desktop-default.toml") -Destination (Join-Path $packageResources "agent-team-default.toml")
+Copy-Item -LiteralPath (Join-Path $repoRoot "integrations\agent-team\README.md") -Destination (Join-Path $packageResources "agent-team.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\go-native-tools.md") -Destination (Join-Path $packageResources "go-native-tools.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\search-plugins.md") -Destination (Join-Path $packageResources "search-plugins.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\eino-external-acp.md") -Destination (Join-Path $packageResources "eino-external-acp.md")

@@ -458,6 +458,11 @@ async fn serve_frontend(
                             retry: false,
                         });
                     }
+                    let request = if request.method() == prompt::LOOKUP_METHOD {
+                        UntypedMessage::new(prompt::BACKEND_LOOKUP, request.params())?
+                    } else {
+                        request
+                    };
                     backend
                         .send_request(request)
                         .forward_cancellation_from(responder.cancellation())

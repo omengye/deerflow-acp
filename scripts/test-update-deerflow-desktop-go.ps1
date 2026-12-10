@@ -36,7 +36,27 @@ try {
     Assert-Test $rejected 'Unreviewed source was overwritten'
     Assert-Test (-not (Test-Path -LiteralPath $backup)) 'Preflight failure created backup/deployment'
     [IO.File]::WriteAllText((Join-Path $creator 'SKILL.md'), 'reviewed old source')
-    & $updater -PackageDirectory $source -TargetDirectory $target -BackupDirectory $backup -SkillCreatorExpectedManifest $manifestPath
+    function Invoke-FixtureUpdateWithRunningChannel {
+        $state = @{observed=$false}
+        function Get-CimInstance([string]$ClassName) {
+            if ($ClassName -ne 'Win32_Process') { throw 'Unexpected fixture query' }
+            if (!$state.observed) {
+                $state.observed = $true
+                [pscustomobject]@{Name='deerflow-channel-wechat.exe'; ExecutablePath=(Join-Path $target 'deerflow-channel-wechat.exe'); ProcessId=-1}
+            }
+        }
+        & $updater -PackageDirectory $source -TargetDirectory $target -BackupDirectory $backup -SkillCreatorExpectedManifest $manifestPath
+    }
+    $rejected = $false
+    try { Invoke-FixtureUpdateWithRunningChannel } catch { $rejected = $_.Exception.Message -like 'The bundled WeChat plugin is running*' }
+    Assert-Test $rejected 'A different running channel binary would have been replaced without refreshing its pin'
+    $pinned = Join-Path $target 'deerflow-channel-wechat.exe'
+    $candidate = Join-Path $source 'deerflow-channel-wechat.exe'
+    Copy-Item -LiteralPath $pinned -Destination $candidate -Force
+    $originalTime = [IO.File]::GetLastWriteTimeUtc($pinned)
+    [IO.File]::SetLastWriteTimeUtc($candidate, $originalTime.AddHours(-1))
+    Invoke-FixtureUpdateWithRunningChannel
+    Assert-Test ([IO.File]::GetLastWriteTimeUtc($pinned) -eq $originalTime) 'The byte-identical pinned channel executable was replaced'
     Assert-Test (Test-Path -LiteralPath (Join-Path $creator 'references\python-runtime.md')) 'New reference missing'
     Assert-Test (-not (Test-Path -LiteralPath (Join-Path $creator 'old.txt'))) 'Obsolete reference retained'
     Assert-Test ([IO.File]::ReadAllText((Join-Path $backup 'user-data\skills\public\skill-creator\old.txt')) -eq 'old support') 'Full skill backup missing'

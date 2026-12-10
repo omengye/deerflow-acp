@@ -1478,7 +1478,9 @@ impl AgentSession {
             "pending" => "Submitting intervention",
             _ => "Intervention status unknown · reconnect to check",
         };
-        let visible = if update.reason.is_empty() {
+        let visible = if update.status == "answered" {
+            update.message.clone()
+        } else if update.reason.is_empty() {
             format!("{label}\n\n{}", update.message)
         } else {
             format!("{label}: {}\n\n{}", update.reason, update.message)
@@ -1491,6 +1493,21 @@ impl AgentSession {
             message.turn_id = self.active_turn_id();
             message.display_content = Some(visible);
             self.messages.push(message);
+        }
+        if update.status == "answered"
+            && let Some(reply) = &update.reply
+            && !self.messages.iter().any(|message| message.id == reply.id)
+            && let Some(index) = self.messages.iter().position(|message| message.id == id)
+        {
+            let mut answer = Message::new(MessageRole::Assistant, reply.text.clone());
+            answer.id = reply.id;
+            answer.turn_id = self.messages[index].turn_id;
+            self.messages.insert(index + 1, answer);
+            for block in &mut self.transcript_blocks {
+                if block.after_message > index + 1 {
+                    block.after_message += 1;
+                }
+            }
         }
         self.updated_at = unix_time();
     }
@@ -1821,6 +1838,14 @@ pub struct SteeringUpdate {
     pub message: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ProgressReply>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ProgressReply {
+    pub id: Uuid,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3576,6 +3601,27 @@ pub fn compact_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_reply_stays_beside_its_question_on_replay() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+        let mut progress = SteeringUpdate {
+            request_id: Uuid::new_v4().to_string(), run_id: "build".into(),
+            status: "pending".into(), message: "检查下构建完成了吗？".into(), reason: String::new(), reply: None,
+        };
+        session.apply_steering_update(&progress);
+        session.messages.push(Message::new(MessageRole::User, "next"));
+        progress.status = "answered".into();
+        progress.reply = Some(ProgressReply { id: Uuid::new_v4(), text: "compiling".into() });
+        session.apply_steering_update(&progress);
+        session.apply_steering_update(&progress);
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[0].display_content.as_deref(), Some(progress.message.as_str()));
+        assert_eq!(session.messages[1].role, MessageRole::Assistant);
+        assert_eq!(session.messages[1].id, progress.reply.as_ref().unwrap().id);
+        assert_eq!(session.messages[1].content, "compiling");
+        assert_eq!(session.messages[2].content, "next");
+    }
 
     #[test]
     fn deerflow_history_requires_current_runtime_confirmation() {

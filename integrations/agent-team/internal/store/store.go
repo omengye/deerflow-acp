@@ -1,0 +1,245 @@
+// Package store keeps team records in SQLite. The service, the CLI and every
+// member's MCP tool process share one database, so each rule that compares
+// and writes runs inside one immediate transaction.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct {
+	db  *sql.DB
+	now func() time.Time
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS teams (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	goal TEXT NOT NULL,
+	state_revision INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS members (
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	profile TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	removed_at TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (team_id, id),
+	UNIQUE (team_id, name)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	id TEXT NOT NULL UNIQUE,
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	member_id TEXT NOT NULL,
+	source_member_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	root TEXT NOT NULL,
+	parent_id TEXT NOT NULL DEFAULT '',
+	text TEXT NOT NULL,
+	status TEXT NOT NULL,
+	input TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	message_id TEXT NOT NULL DEFAULT '',
+	run_id TEXT NOT NULL DEFAULT '',
+	result TEXT,
+	result_truncated INTEGER NOT NULL DEFAULT 0,
+	error TEXT NOT NULL DEFAULT '',
+	permission TEXT NOT NULL DEFAULT '',
+	decision TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	completed_at TEXT,
+	retry_of TEXT NOT NULL DEFAULT '',
+	tools_used INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(status) WHERE status NOT IN ('completed','failed','cancelled');
+CREATE INDEX IF NOT EXISTS jobs_team ON jobs(team_id, seq);
+CREATE INDEX IF NOT EXISTS jobs_root ON jobs(team_id, root);
+CREATE TABLE IF NOT EXISTS task_policies (
+	root TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+	access TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+	write_key TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,
+	cancel_requested INTEGER NOT NULL DEFAULT 0, evidence TEXT NOT NULL DEFAULT '',
+	submission TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS task_writer ON task_policies(write_key) WHERE write_key<>'';
+CREATE TABLE IF NOT EXISTS task_artifact_leases (
+	artifact TEXT PRIMARY KEY, root TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
+);
+-- Full answers longer than the excerpt kept in jobs.result.
+CREATE TABLE IF NOT EXISTS job_outputs (
+	job_id TEXT PRIMARY KEY,
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	text TEXT NOT NULL
+);
+-- The change feed read by watch and wait, written with each change.
+CREATE TABLE IF NOT EXISTS events (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	root TEXT NOT NULL DEFAULT '',
+	job_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_team ON events(team_id, seq);
+CREATE INDEX IF NOT EXISTS events_root ON events(root, seq);
+-- Requests whose finished chain left through retention. A retried request
+-- key finds its tombstone instead of running again.
+CREATE TABLE IF NOT EXISTS tombstones (
+	id TEXT PRIMARY KEY,
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	member_id TEXT NOT NULL,
+	root TEXT NOT NULL,
+	fingerprint TEXT NOT NULL,
+	status TEXT NOT NULL,
+	task_status TEXT NOT NULL DEFAULT '',
+	purged_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	job_id TEXT NOT NULL,
+	member_id TEXT NOT NULL,
+	source_member_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	text TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_team ON messages(team_id, seq);
+CREATE TABLE IF NOT EXISTS state_entries (
+	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+	id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	title TEXT NOT NULL,
+	content TEXT NOT NULL,
+	status TEXT NOT NULL,
+	revision INTEGER NOT NULL,
+	created_by TEXT NOT NULL,
+	updated_by TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	source_member_id TEXT NOT NULL,
+	source_job_id TEXT NOT NULL DEFAULT '',
+	publish_stamp TEXT NOT NULL,
+	update_stamp TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (team_id, id)
+);`
+
+// Open creates or opens the database. WAL lets the service, CLI and tool
+// processes read while one of them writes.
+func Open(path string) (*Store, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("database path must be absolute: %s", path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(10000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(FULL)")
+	q.Set("_txlock", "immediate")
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p // Windows drive path in a file URI
+	}
+	u := url.URL{Scheme: "file", Path: p, RawQuery: q.Encode()}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("prepare database: %w", err)
+	}
+	if err = migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade database: %w", err)
+	}
+	return &Store{db: db, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+// migrate adds columns introduced after the first release.
+func migrate(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, c := range []struct{ table, column, def string }{
+		{"members", "removed_at", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "retry_of", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "tools_used", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "scope_id", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "profile", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "approval_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"tombstones", "task_status", "TEXT NOT NULL DEFAULT ''"},
+		{"task_policies", "submission", "TEXT NOT NULL DEFAULT ''"},
+		{"task_policies", "artifact_sha256", "TEXT NOT NULL DEFAULT ''"},
+		{"task_policies", "brief", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		var n int
+		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c.table, c.column).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := tx.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.column + ` ` + c.def); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO task_artifact_leases(artifact,root) SELECT write_key,root FROM task_policies WHERE write_key<>''`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// SetClock replaces the time source in tests.
+func (s *Store) SetClock(now func() time.Time) { s.now = now }
+
+func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func parseTime(s string) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, s)
+	return t
+}
+
+type querier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}

@@ -62,7 +62,7 @@ func (b *Backend) run(ctx context.Context, t *task, r harness.CommandRequest) ex
 	default:
 		argv := append([]string{r.Executable}, r.Args...)
 		if b.cfg.Provider == harness.SandboxPowerShell {
-			argv = powerShellArgs(b.cfg.Shell, r.Script)
+			argv = powerShellArgs(b.cfg.Shell, r.Script, b.cfg.TaskOwned)
 		}
 		spec := b.processSpec(t, argv, false)
 		if s := r.Secrets; s != nil {
@@ -85,14 +85,19 @@ func (b *Backend) processSpec(t *task, argv []string, remote bool) processSpec {
 	}}
 }
 
-func powerShellArgs(shell, script string) []string {
+func powerShellArgs(shell, script string, plainOutput bool) []string {
 	preamble := "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; "
 	units := utf16.Encode([]rune(preamble + script))
 	encoded := make([]byte, len(units)*2)
 	for i, u := range units {
 		binary.LittleEndian.PutUint16(encoded[2*i:], u)
 	}
-	return []string{shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.StdEncoding.EncodeToString(encoded)}
+	args := []string{shell, "-NoLogo", "-NoProfile", "-NonInteractive"}
+	if plainOutput {
+		// Windows PowerShell otherwise emits CLIXML for encoded commands.
+		args = append(args, "-OutputFormat", "Text")
+	}
+	return append(args, "-EncodedCommand", base64.StdEncoding.EncodeToString(encoded))
 }
 
 func remoteCommand(cfg harness.SandboxConfig, r harness.CommandRequest) []string {

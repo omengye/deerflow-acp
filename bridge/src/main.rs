@@ -78,6 +78,7 @@ struct Cli {
     gateway_listen: String,
     gateway_workspace: Option<PathBuf>,
     gateway_path: String,
+    gateway_multi_session: bool,
     remote_url: Option<String>,
     token_env: String,
 }
@@ -121,6 +122,7 @@ Options:\n  --config PATH       DeerFlow config.yaml used when starting the daem
 --listen ADDR       Gateway listen address (default 127.0.0.1:8787)\n  \
 --workspace PATH    Fixed local workspace used by remote ACP sessions\n  \
 --gateway-path PATH ACP HTTP endpoint path (default /acp)\n  \
+--gateway-multi-session  Give each authenticated ACP HTTP client an independent daemon connection\n  \
 --remote URL        Bridge stdio to a remote ACP HTTP + SSE endpoint\n  \
 --token-env NAME    Environment variable containing the fixed gateway token\n  \
 -h, --help           Show this help\n  -V, --version        Show bridge version"
@@ -152,6 +154,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
     let mut gateway_listen = "127.0.0.1:8787".to_owned();
     let mut gateway_workspace = None;
     let mut gateway_path = "/acp".to_owned();
+    let mut gateway_multi_session = false;
     let mut remote_url = None;
     let mut token_env = "DEER_FLOW_ACP_GATEWAY_TOKEN".to_owned();
     while let Some(raw) = args.next() {
@@ -212,6 +215,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
             "--stop-daemon" => set_mode(&mut mode, Mode::Stop)?,
             "--manage" => set_mode(&mut mode, Mode::Manage)?,
             "--gateway" => set_mode(&mut mode, Mode::Gateway)?,
+            "--gateway-multi-session" => gateway_multi_session = true,
             "--listen" => {
                 gateway_listen = args
                     .next()
@@ -258,6 +262,9 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
             _ => return Err(format!("unknown argument: {value}").into()),
         }
     }
+    if gateway_multi_session && mode != Mode::Gateway {
+        return Err("--gateway-multi-session requires --gateway".into());
+    }
     Ok(Cli {
         mode,
         protocol,
@@ -271,6 +278,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
         gateway_listen,
         gateway_workspace,
         gateway_path,
+        gateway_multi_session,
         remote_url,
         token_env,
     })
@@ -940,7 +948,7 @@ async fn run() -> Result<()> {
                 .remote_url
                 .as_deref()
                 .ok_or("--remote requires an ACP endpoint URL")?;
-            remote::run(url, &cli.token_env).await
+            remote::run(url, &cli.token_env, cli.protocol).await
         }
         Mode::Proxy | Mode::Status | Mode::Start | Mode::Stop | Mode::Manage | Mode::Gateway => {
             let runtime_dir = runtime_dir(cli.runtime_dir.as_deref())?;
@@ -1014,6 +1022,7 @@ async fn run_local_mode(cli: &Cli, path: &Path) -> Result<()> {
                 workspace,
                 gateway_token(&cli.token_env)?,
                 cli.gateway_path.clone(),
+                cli.gateway_multi_session,
             )
             .await
         }

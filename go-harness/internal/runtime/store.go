@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -16,7 +17,8 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db           *sql.DB
+	taskCommands sync.Map // task/attempt -> *liveTaskCommands
 	// Set during host construction before accepting work. Lifecycle writes use
 	// the same transaction as accepted input and terminal run state.
 	BudgetLedger       *budget.Ledger

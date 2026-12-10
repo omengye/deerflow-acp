@@ -243,6 +243,16 @@ impl CachedNode {
         if !node.description.is_empty() {
             lines.push(node.description.clone());
         }
+        if let Some(cmd) = &node.command {
+            anyhow::ensure!(bounded(&cmd.state, 64) && cmd.tail.len() <= 4096, "命令进度无效");
+            lines.push(format!("命令{} · 开始于 {}", status_label(&cmd.state), cmd.started_at));
+            if let Some(at) = &cmd.last_output_at {
+                lines.push(format!("最近输出（{at}）\n{}", cmd.tail));
+            }
+            if let Some(code) = cmd.exit_code {
+                lines.push(format!("退出码 {code}"));
+            }
+        }
         if let Some(external) = &node.external {
             external::validate(external)?;
             lines.push(format!("外部 Agent：{}\n工作目录：{}", external.agent, external.workspace));
@@ -959,6 +969,24 @@ impl TaskBrowser {
     fn selected(&self) -> Option<&CachedNode> {
         self.nodes.get(self.selected.as_ref()?).map(Rc::as_ref)
     }
+    fn stop_selected_agent(&self, node: &Node) -> Option<Action> {
+        let selected = &self.selected()?.node;
+        (self.capabilities.cancel
+            && selected.id == node.id
+            && selected.root_id == node.root_id
+            && selected.version == node.version
+            && node.mode != "root"
+            && node.version > 0
+            && !is_terminal(&node.status)
+            && node.status != "cancelling"
+            && node.allowed_actions.iter().any(|a| a == "cancel_subtree"))
+        .then(|| Action::Cancel {
+            root_id: node.root_id.clone(),
+            node_id: node.id.clone(),
+            scope: CancelScope::Subtree,
+            expected_version: node.version,
+        })
+    }
     fn artifacts_for<'a>(&'a self, node: &'a Node) -> &'a [Artifact] {
         self.artifact_page
             .as_ref()
@@ -1080,6 +1108,11 @@ impl TaskBrowser {
         }
     }
     fn begin(&mut self, action: Action) -> Option<Command> {
+        if matches!(&action, Action::Cancel { .. })
+            && self.selected().and_then(|selected| self.stop_selected_agent(&selected.node)).as_ref() != Some(&action)
+        {
+            return None;
+        }
         let supported = if matches!(action, Action::BudgetGet | Action::BudgetSet { .. }) {
             self.capabilities.session_budget
         } else if matches!(action, Action::ReceiptList { .. }) {
@@ -2357,73 +2390,20 @@ impl Waku {
                         this.request_deerflow_task(session, action, cx);
                     },
                 ));
-            if node.version > 0
-                && node.allowed_actions.iter().any(|a| a == "cancel_subtree")
-                && browser.capabilities.cancel
-            {
-                let action = Action::Cancel {
-                    root_id: node.root_id.clone(),
-                    node_id: node.id.clone(),
-                    scope: if node.mode == "root" {
-                        CancelScope::Root
-                    } else {
-                        CancelScope::Subtree
-                    },
-                    expected_version: node.version,
-                };
-                let label = if node.mode == "root" {
-                    "取消整棵任务树…"
-                } else {
-                    "取消所选任务及后代…"
-                };
+            if let Some(action) = browser.stop_selected_agent(node) {
                 detail = detail.child(task_button(
                     "df-task-cancel",
-                    label,
+                    "停止此子智能体",
                     unavailable || browser.stale,
                     cx,
                     move |this, _, cx| {
                         this.deerflow_tasks.get_mut(&session).unwrap().confirmation = Some((
-                            "停止所选任务及其全部后代。已产生的结果和用量仍保留。".into(),
+                            "停止此子智能体及它启动的任务？".into(),
                             action.clone(),
                         ));
                         cx.notify();
                     },
                 ));
-            }
-            if node.mode != "root" {
-                if let Some(root) = browser
-                    .nodes
-                    .get(&(node.root_id.clone(), format!("root/{}", node.root_id)))
-                {
-                    if root.node.version > 0
-                        && root
-                            .node
-                            .allowed_actions
-                            .iter()
-                            .any(|a| a == "cancel_subtree")
-                    {
-                        let action = Action::Cancel {
-                            root_id: root.node.root_id.clone(),
-                            node_id: root.node.id.clone(),
-                            scope: CancelScope::Root,
-                            expected_version: root.node.version,
-                        };
-                        detail = detail.child(task_button(
-                            "df-task-cancel-root",
-                            "取消根任务整棵树…",
-                            unavailable || browser.stale || !browser.capabilities.cancel,
-                            cx,
-                            move |this, _, cx| {
-                                this.deerflow_tasks.get_mut(&session).unwrap().confirmation =
-                                    Some((
-                                        "停止根任务及这棵树内所有前台、后台角色。".into(),
-                                        action.clone(),
-                                    ));
-                                cx.notify();
-                            },
-                        ));
-                    }
-                }
             }
             if let Some(waiting) = &node.waiting {
                 for task in waiting.task_ids.iter().take(32) {
@@ -2915,6 +2895,29 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+    #[test]
+    fn stop_targets_only_the_current_child_and_version() {
+        let mut b = browser();
+        let root = node("root/run", "", "root", 0);
+        let child = node("worker", "root/run", "background", 1);
+        let sibling = node("peer", "root/run", "background", 1);
+        for n in [&root, &child, &sibling] {
+            b.insert(n.clone()).unwrap();
+        }
+        b.selected = Some((root.root_id.clone(), root.id.clone()));
+        assert!(b.stop_selected_agent(&root).is_none());
+        b.selected = Some((child.root_id.clone(), child.id.clone()));
+        assert!(b.stop_selected_agent(&sibling).is_none());
+        let action = b.stop_selected_agent(&child).unwrap();
+        assert!(matches!(&action, Action::Cancel { scope: CancelScope::Subtree, node_id, .. } if node_id == "worker"));
+        b.selected = Some((sibling.root_id.clone(), sibling.id.clone()));
+        assert!(b.begin(action.clone()).is_none());
+        b.selected = Some((child.root_id.clone(), child.id.clone()));
+        let mut updated = child.clone();
+        updated.version += 1;
+        b.insert(updated).unwrap();
+        assert!(b.begin(action).is_none());
     }
     #[test]
     fn receipt_history_queries_do_not_schedule_execution_or_resume() {

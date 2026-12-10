@@ -10,6 +10,7 @@ pub(super) struct Availability {
 
 #[derive(Default)]
 pub(super) struct State {
+    progress_replies: bool,
     session: String,
     seen: HashMap<String, String>,
     // A pending foreground prompt masks automatic work until its own target arrives.
@@ -21,13 +22,17 @@ struct ForegroundPrompt {
     run: Option<String>,
 }
 
-pub(super) fn supported(initialize: &InitializeResponse) -> bool {
+pub(super) fn negotiated(initialize: &InitializeResponse, session: &str) -> Option<State> {
     let value = serde_json::to_value(initialize).unwrap_or(Value::Null);
     let caps = &value["_meta"]["deerflow"]["steering"];
-    caps["version"] == 1
+    let supported = caps["version"] == 1
         && caps["submitMethod"] == "_deerflow/steering/submit"
         && caps["listMethod"] == "_deerflow/steering/list"
-        && caps["updatedNotification"] == "_deerflow/steering/updated"
+        && caps["updatedNotification"] == "_deerflow/steering/updated";
+    supported.then(|| State {
+        progress_replies: caps["progressReplies"] == true,
+        ..State::new(session)
+    })
 }
 
 impl State {
@@ -84,15 +89,26 @@ impl State {
             || run.is_empty()
             || run.len() > 256
             || text.len() > 65536
-            || !matches!(status, "accepted" | "applied" | "rejected")
+            || !matches!(status, "accepted" | "applied" | "rejected" | "answered")
         {
             return;
         }
         if self.seen.get(id).is_some_and(|previous| {
-            previous == status || matches!(previous.as_str(), "applied" | "rejected")
+            previous == status || matches!(previous.as_str(), "applied" | "rejected" | "answered")
         }) {
             return;
         }
+        let reply = if status == "answered" {
+            let Ok(reply) = serde_json::from_value::<waku_protocol::model::ProgressReply>(value["reply"].clone()) else {
+                return;
+            };
+            if reply.text.is_empty() || reply.text.len() > 65536 {
+                return;
+            }
+            Some(reply)
+        } else {
+            None
+        };
         self.seen.insert(id.into(), status.into());
         let _ = events.send(DriverEvent::SteeringUpdated(SteeringUpdate {
             request_id: id.into(),
@@ -100,6 +116,7 @@ impl State {
             status: status.into(),
             message: text.into(),
             reason: value["reason"].as_str().unwrap_or_default().into(),
+            reply,
         }));
     }
 }
@@ -182,6 +199,7 @@ pub(super) fn submit(
                 status: "rejected".into(),
                 message: text,
                 reason: "The current run is no longer available for intervention.".into(),
+                reply: None,
             }));
             return;
         }
@@ -192,6 +210,7 @@ pub(super) fn submit(
         status: "pending".into(),
         message: text.clone(),
         reason: String::new(),
+        reply: None,
     };
     let _ = events.send(DriverEvent::SteeringUpdated(pending.clone()));
     // Refresh the same run, never ask for whichever run is newest. Permission
@@ -282,10 +301,11 @@ fn dispatch(
     stream: Arc<Mutex<AcpStreamState>>,
     events: &DriverEventSender,
 ) {
-    let Ok(request) = UntypedMessage::new(
-        "_deerflow/steering/submit",
-        json!({"sessionId":session,"runId":pending.run_id,"expectedVersion":version,"requestId":pending.request_id,"text":pending.message}),
-    ) else {
+    let mut params = json!({"sessionId":session,"runId":pending.run_id,"expectedVersion":version,"requestId":pending.request_id,"text":pending.message});
+    if stream.lock().deerflow_steering.as_ref().is_some_and(|state| state.progress_replies) {
+        params["progressReplies"] = Value::Bool(true);
+    }
+    let Ok(request) = UntypedMessage::new("_deerflow/steering/submit", params) else {
         return;
     };
     let callback_events = events.clone();
@@ -307,7 +327,7 @@ fn dispatch(
                         && value["text"] == pending.message
                         && matches!(
                             value["status"].as_str(),
-                            Some("accepted" | "applied" | "rejected")
+                            Some("accepted" | "applied" | "rejected" | "answered")
                         )
                     {
                         if let Some(state) = &mut state.deerflow_steering {
@@ -346,6 +366,27 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answered_progress_survives_repeated_and_late_notifications() {
+        let mut state = State::new("session");
+        let (events, received) = crossbeam_channel::unbounded();
+        let answer = uuid::Uuid::new_v4();
+        let mut record = json!({
+            "sessionId": "session", "runId": "build", "requestId": uuid::Uuid::new_v4(),
+            "status": "answered", "text": "构建进度？",
+            "reply": { "id": answer.simple().to_string(), "text": "compiling" }
+        });
+        state.receive(&record, &events);
+        state.receive(&record, &events);
+        record["status"] = json!("accepted");
+        state.receive(&record, &events);
+        let DriverEvent::SteeringUpdated(update) = received.try_recv().unwrap() else {
+            panic!("expected progress reply");
+        };
+        assert_eq!(update.reply.unwrap().id, answer);
+        assert!(received.try_recv().is_err());
+    }
 
     fn live_stream() -> Arc<Mutex<AcpStreamState>> {
         let mut stream = AcpStreamState {

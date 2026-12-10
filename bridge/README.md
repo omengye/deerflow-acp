@@ -6,6 +6,9 @@ requesting v2 or newer and serves stable v1 for v1 clients. Use `--protocol v1`
 or `--protocol v2` to pin the wire version. Use a matching Go daemon for v2.
 A successful v2 prompt response identifies the inserted user message.
 Clients can reuse an `idempotencyKey` after reconnecting to recover that ID.
+The advertised `promptSubmission.lookupMethod` reads an admission by
+`sessionId` and `idempotencyKey` on an attached session. It returns the
+original `messageId`, or an empty object if the key has no admission.
 The daemon owns sessions, tools, model execution and persistence.
 
 ## Local Go daemon
@@ -76,6 +79,11 @@ and `--remote URL` (stdio to an ACP HTTP + SSE endpoint) transport adapters
 remain available. The Eino harness migration adds no HTTP application API.
 
 ### Start the local gateway
+
+For team clients that need simultaneous connections, start the gateway with
+`--gateway-multi-session` and connect each Bridge with `--protocol v2 --remote URL`.
+Each authenticated HTTP session then has an independent daemon connection and
+approval callbacks. The default gateway continues to replace its previous external connection.
 
 Set one stable, random token in the gateway process environment. The external
 token is independent from the random token stored in the daemon's local

@@ -18,19 +18,20 @@ import (
 )
 
 type Backend struct {
-	cfg         harness.SandboxConfig
-	cwd         string
-	identity    os.FileInfo
-	workspace   *os.File
-	guestCWD    string
-	guestHelper string
-	helper      *os.File
-	mu          sync.Mutex
-	tasks       map[string]*task
-	active      int
-	closed      bool
-	closeDone   chan struct{}
-	closeErr    error
+	cfg          harness.SandboxConfig
+	cwd          string
+	identity     os.FileInfo
+	workspace    *os.File
+	guestCWD     string
+	guestHelper  string
+	helper       *os.File
+	mu           sync.Mutex
+	tasks        map[string]*task
+	lastProgress *harness.TaskCommandProgress
+	active       int
+	closed       bool
+	closeDone    chan struct{}
+	closeErr     error
 }
 
 type task struct {
@@ -69,9 +70,18 @@ func (b *Backend) Start(ctx context.Context, request harness.CommandRequest) (ha
 	if b.active >= b.cfg.Limits.MaxConcurrent || len(b.tasks) >= b.cfg.Limits.MaxRetained {
 		return harness.CommandSnapshot{}, harness.MarkToolNotExecuted(fmt.Errorf("%w: command capacity exhausted; release completed task records", harness.ErrBusy))
 	}
-	runCtx, cancel := context.WithTimeout(ctx, request.Timeout)
+	var runCtx context.Context
+	var cancel context.CancelFunc
+	if b.cfg.TaskOwned {
+		runCtx, cancel = context.WithCancel(ctx)
+	} else {
+		runCtx, cancel = context.WithTimeout(ctx, request.Timeout)
+	}
 	t := &task{snapshot: harness.CommandSnapshot{ID: id, Provider: b.cfg.Provider, State: harness.CommandStarting, StartedAt: time.Now().UTC(), ProcessLocal: true}, argv0: argv0, cancel: cancel, done: make(chan struct{}), stdout: newCapture(b.cfg.Limits.OutputBytes), stderr: newCapture(b.cfg.Limits.OutputBytes)}
 	t.stdout.credential, t.stderr.credential = secrets.CallCredentialOutput(ctx), secrets.CallCredentialOutput(ctx)
+	if b.cfg.TaskOwned && request.Secrets == nil && t.stdout.credential == nil {
+		t.stdout.progressMask, t.stderr.progressMask = secrets.NewStream(), secrets.NewStream()
+	}
 	b.tasks[id] = t
 	b.active++
 	initial := t.snapshot
@@ -102,10 +112,12 @@ func (b *Backend) ValidateCommand(request harness.CommandRequest) error {
 }
 
 func (b *Backend) validateRequest(r *harness.CommandRequest) error {
-	if r.Timeout < 0 || r.Timeout > b.cfg.Limits.Timeout {
+	if r.Timeout < 0 || !b.cfg.TaskOwned && r.Timeout > b.cfg.Limits.Timeout {
 		return fmt.Errorf("requested timeout exceeds command policy")
 	}
-	if r.Timeout == 0 {
+	if b.cfg.TaskOwned {
+		r.Timeout = 0
+	} else if r.Timeout == 0 {
 		r.Timeout = b.cfg.Limits.Timeout
 	}
 	if len(r.Script) > 1<<20 || len(r.Args) > 1024 {
@@ -192,6 +204,54 @@ func (b *Backend) Poll(ctx context.Context, id string) (harness.CommandSnapshot,
 	}
 	return t.view(), nil
 }
+
+func (t *task) progress() *harness.TaskCommandProgress {
+	t.mu.Lock()
+	p := &harness.TaskCommandProgress{State: t.snapshot.State, StartedAt: t.snapshot.StartedAt, ExitCode: t.snapshot.ExitCode}
+	powerShell := t.snapshot.Provider == harness.SandboxPowerShell
+	if end := t.snapshot.FinishedAt; !end.IsZero() {
+		p.FinishedAt = &end
+	}
+	t.mu.Unlock()
+	at, tail := t.stdout.progress()
+	if when, text := t.stderr.progress(); when.After(at) {
+		at, tail = when, text
+	}
+	if powerShell {
+		// Windows PowerShell can prefix stderr with its serialization marker
+		// even when writing plain text. Preserve the original tool receipt.
+		first, rest, _ := strings.Cut(tail, "\n")
+		if strings.TrimSpace(first) == "#< CLIXML" {
+			tail = strings.TrimSpace(rest)
+		}
+	}
+	if !at.IsZero() {
+		p.LastOutputAt, p.Tail = &at, tail
+	}
+	return p
+}
+
+// Progress reads only process-local evidence; it never waits for completion.
+func (b *Backend) Progress() *harness.TaskCommandProgress {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	latest := b.lastProgress
+	var running *harness.TaskCommandProgress
+	for _, t := range b.tasks {
+		p := t.progress()
+		if (p.State == harness.CommandRunning || p.State == harness.CommandStarting) &&
+			(running == nil || p.StartedAt.After(running.StartedAt)) {
+			running = p
+		}
+		if latest == nil || p.StartedAt.After(latest.StartedAt) {
+			latest = p
+		}
+	}
+	if running != nil {
+		return running
+	}
+	return latest
+}
 func (b *Backend) Wait(ctx context.Context, id string) (harness.CommandSnapshot, error) {
 	t, err := b.lookup(id)
 	if err != nil {
@@ -230,6 +290,9 @@ func (b *Backend) Release(ctx context.Context, id string) error {
 	if !t.view().TerminationConfirmed {
 		return harness.ErrCommandUncertain
 	}
+	if b.cfg.TaskOwned && (b.lastProgress == nil || t.snapshot.StartedAt.After(b.lastProgress.StartedAt)) {
+		b.lastProgress = t.progress()
+	}
 	delete(b.tasks, id)
 	return nil
 }
@@ -266,6 +329,10 @@ func (b *Backend) Close() error {
 func (b *Backend) execute(ctx context.Context, t *task, request harness.CommandRequest) {
 	defer func() { t.cancel(); b.mu.Lock(); b.active--; b.mu.Unlock(); close(t.done) }()
 	result := b.run(ctx, t, request)
+	if b.cfg.TaskOwned {
+		t.stdout.finishProgress()
+		t.stderr.finishProgress()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.snapshot.FinishedAt = time.Now().UTC()

@@ -155,6 +155,8 @@ pub struct Page {
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<TaskCommandProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<ExternalDelivery>,
     pub id: String,
     pub root_id: String,
@@ -195,6 +197,17 @@ pub struct Node {
     pub allowed_actions: Vec<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCommandProgress {
+    pub state: String,
+    pub started_at: String,
+    pub last_output_at: Option<String>,
+    #[serde(default)]
+    pub tail: String,
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

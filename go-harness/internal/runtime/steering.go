@@ -21,7 +21,10 @@ func migrateSteering(ctx context.Context, db *sql.DB) error {
  run_id TEXT NOT NULL,request_id TEXT NOT NULL,expected_version INTEGER NOT NULL,text TEXT NOT NULL,
  status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
  UNIQUE(session_id,request_id));
- CREATE INDEX IF NOT EXISTS harness_steering_run ON harness_steering(session_id,run_id,sequence);`)
+ CREATE INDEX IF NOT EXISTS harness_steering_run ON harness_steering(session_id,run_id,sequence);
+ CREATE TABLE IF NOT EXISTS harness_progress_replies (
+ sequence INTEGER PRIMARY KEY REFERENCES harness_steering(sequence) ON DELETE CASCADE,
+ id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), text TEXT NOT NULL);`)
 	return err
 }
 
@@ -34,7 +37,8 @@ func scanSteering(row scanner) (harness.SteeringRecord, int64, error) {
 	var item harness.SteeringRecord
 	var version int64
 	var created, updated string
-	err := row.Scan(&item.Sequence, &item.RequestID, &item.SessionID, &item.RunID, &version, &item.Text, &item.Status, &item.Reason, &created, &updated)
+	var replyID, replyText sql.NullString
+	err := row.Scan(&item.Sequence, &item.RequestID, &item.SessionID, &item.RunID, &version, &item.Text, &item.Status, &item.Reason, &created, &updated, &replyID, &replyText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return item, version, harness.ErrNotFound
 	}
@@ -42,13 +46,18 @@ func scanSteering(row scanner) (harness.SteeringRecord, int64, error) {
 		return item, version, err
 	}
 	item.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	if replyID.Valid && replyText.Valid {
+		item.Reply = &harness.ProgressReply{ID: replyID.String, Text: replyText.String}
+	}
 	if err == nil {
 		item.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated)
 	}
 	return item, version, err
 }
 
-const steeringColumns = `sequence,request_id,session_id,run_id,expected_version,text,status,reason,created_at,updated_at`
+const steeringColumns = `sequence,request_id,session_id,run_id,expected_version,text,status,reason,created_at,updated_at,
+ (SELECT p.id FROM harness_progress_replies p WHERE p.sequence=harness_steering.sequence),
+ (SELECT p.text FROM harness_progress_replies p WHERE p.sequence=harness_steering.sequence)`
 
 func readSteering(ctx context.Context, q executionQuery, sessionID, requestID string) (harness.SteeringRecord, int64, error) {
 	return scanSteering(q.QueryRowContext(ctx, `SELECT `+steeringColumns+` FROM harness_steering WHERE session_id=? AND request_id=?`, sessionID, requestID))
@@ -88,7 +97,7 @@ func (s *Service) SubmitSteering(ctx context.Context, owner, sessionID string, r
 		if count >= 64 || bytes+len(req.Text) > 65536 {
 			return harness.ErrInvalidInput
 		}
-		status, reason := "accepted", ""
+		status, reason, answer := "accepted", "", ""
 		row, err := readExecution(ctx, tx, sessionID, req.RunID)
 		if errors.Is(err, harness.ErrNotFound) {
 			status, reason = "rejected", "run_not_found"
@@ -100,6 +109,12 @@ func (s *Service) SubmitSteering(ctx context.Context, owner, sessionID string, r
 				status, reason = "rejected", "not_foreground_root"
 			case row.State.Version != req.ExpectedVersion:
 				status, reason = "rejected", "execution_changed"
+			case req.ProgressReplies && row.State.Status == harness.ExecutionWaitingInput && row.Manifest != nil && len(row.Manifest.TaskWaits) > 0 && isProgressQuestion(req.Text):
+				answer, err = s.Store.waitProgress(ctx, tx, row, req.Text)
+				if err != nil {
+					return err
+				}
+				status = "answered"
 			case row.State.Status != harness.ExecutionRunning && row.State.Status != harness.ExecutionResuming && row.State.Status != harness.ExecutionWaitingInput:
 				status, reason = "rejected", "execution_ended"
 			}
@@ -107,6 +122,11 @@ func (s *Service) SubmitSteering(ctx context.Context, owner, sessionID string, r
 		now := timestamp()
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_steering(session_id,run_id,request_id,expected_version,text,status,reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, sessionID, req.RunID, req.RequestID, req.ExpectedVersion, req.Text, status, reason, now, now); err != nil {
 			return err
+		}
+		if status == "answered" {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO harness_progress_replies(sequence,text) SELECT sequence,? FROM harness_steering WHERE session_id=? AND request_id=?`, answer, sessionID, req.RequestID); err != nil {
+				return err
+			}
 		}
 		item, _, err = readSteering(ctx, tx, sessionID, req.RequestID)
 		return err

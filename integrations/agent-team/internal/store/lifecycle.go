@@ -1,0 +1,362 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
+)
+
+// change loads a job inside a transaction and applies fn. fn returns false to
+// leave the row untouched.
+func (s *Store) change(ctx context.Context, id string, fn func(*sql.Tx, *team.Job) (bool, error)) (team.Job, error) {
+	var out team.Job
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		j, err := jobTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		before := j.Status
+		ok, err := fn(tx, &j)
+		if err != nil || !ok {
+			out = j
+			return err
+		}
+		var result any
+		if j.Result != nil {
+			result = *j.Result
+		}
+		var completed any
+		if j.CompletedAt != nil {
+			completed = stamp(*j.CompletedAt)
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE jobs SET status=?,input=?,session_id=?,message_id=?,run_id=?,result=?,result_truncated=?,error=?,permission=?,decision=?,completed_at=?,approval_version=? WHERE id=?`,
+			j.Status, j.Input, j.SessionID, j.MessageID, j.RunID, result, j.ResultTruncated, j.Error, j.Permission, j.Decision, completed, j.ApprovalVersion, j.ID)
+		out = j
+		if err != nil || j.Status == before {
+			return err
+		}
+		return eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, j.Status, s.now())
+	})
+	return out, err
+}
+
+// Freeze persists the exact prompt before it is submitted, so a retry after a
+// crash resubmits the same input under the same idempotency key.
+func (s *Store) Freeze(ctx context.Context, id, sessionID, input string) (team.Job, error) {
+	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+		if j.Status != team.StatusQueued {
+			return false, nil
+		}
+		j.Status, j.SessionID, j.Input, j.Error = team.StatusSubmitting, sessionID, input, ""
+		return true, nil
+	})
+}
+
+// Admitted records the inserted user message of a submitted job.
+func (s *Store) Admitted(ctx context.Context, id, messageID, runID string) (team.Job, error) {
+	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+		if team.Terminal(j.Status) {
+			return false, nil
+		}
+		j.MessageID, j.RunID, j.Error = messageID, runID, ""
+		if j.Status == team.StatusSubmitting || j.Status == team.StatusBlocked {
+			j.Status = team.StatusRunning
+		}
+		return true, nil
+	})
+}
+
+// WaitForInput records a pending tool approval the user must decide.
+func (s *Store) WaitForInput(ctx context.Context, id, permission string, revision ...int64) (team.Job, error) {
+	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
+		if j.Status != team.StatusRunning && j.Status != team.StatusSubmitting {
+			return false, nil
+		}
+		if j.ScopeID != "" {
+			p, err := policyTx(ctx, tx, j.Root)
+			if err != nil {
+				return false, err
+			}
+			if len(revision) != 1 || revision[0] != p.Revision || p.Access != "edit" || j.ScopeID != j.Root || p.Cancelling {
+				return false, team.Invalid("task permissions changed")
+			}
+		}
+		j.ApprovalVersion++
+		j.Status, j.Permission, j.Decision = team.StatusWaitingInput, permission, ""
+		return true, nil
+	})
+}
+
+// Decide stores the user's answer to a pending approval: an option ID or
+// "reject". The service applies it to the live request.
+func (s *Store) Decide(ctx context.Context, id, decision string, version ...int64) (team.Job, error) {
+	if decision == "" || len(decision) > 256 {
+		return team.Job{}, team.Invalid("a decision is required")
+	}
+	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
+		if j.Status != team.StatusWaitingInput || j.Permission == "" {
+			return false, team.Invalid("job %s is not waiting for an approval", j.ID)
+		}
+		if (j.ScopeID != "" || len(version) > 0) && (len(version) != 1 || j.ApprovalVersion != version[0]) {
+			return false, team.Invalid("approval has changed")
+		}
+		if j.Decision != "" && j.Decision != decision {
+			return false, team.Invalid("approval already decided")
+		}
+		if j.Decision == decision {
+			return false, nil
+		}
+		if j.ScopeID != "" && decision != "reject" {
+			var req struct {
+				Options []struct {
+					OptionID string `json:"optionId"`
+					Kind     string `json:"kind"`
+				} `json:"options"`
+			}
+			if err := json.Unmarshal([]byte(j.Permission), &req); err != nil {
+				return false, err
+			}
+			offered := false
+			for _, o := range req.Options {
+				if o.Kind == "allow_once" && o.OptionID == decision {
+					offered = true
+				}
+			}
+			if !offered {
+				return false, team.Invalid("choose an offered one-use decision")
+			}
+		}
+		j.Decision = decision
+		return true, eventTx(ctx, tx, j.TeamID, j.Root, j.ID, "approval", "decided", s.now())
+	})
+}
+
+// TakeDecision commits the decision for the live callback before it is sent.
+// A cancellation or restriction that committed first prevents an allow.
+func (s *Store) TakeDecision(ctx context.Context, id string, version int64) (string, error) {
+	var decision string
+	_, err := s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+		if j.Status != team.StatusWaitingInput || j.Decision == "" {
+			return false, nil
+		}
+		decision = j.Decision
+		if j.ApprovalVersion != version {
+			decision = "reject"
+		}
+		j.Status, j.Permission, j.Decision = team.StatusRunning, "", ""
+		return true, nil
+	})
+	return decision, err
+}
+
+// Resumed clears an answered approval.
+func (s *Store) Resumed(ctx context.Context, id string) (team.Job, error) {
+	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+		if j.Status != team.StatusWaitingInput {
+			return false, nil
+		}
+		j.Status, j.Permission, j.Decision = team.StatusRunning, "", ""
+		return true, nil
+	})
+}
+
+// Block parks a job whose run outcome the service cannot determine. It keeps
+// the head of the member queue until it is rechecked or cancelled.
+func (s *Store) Block(ctx context.Context, id, reason string) (team.Job, error) {
+	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+		if team.Terminal(j.Status) {
+			return false, nil
+		}
+		j.Status, j.Error, j.Permission, j.Decision = team.StatusBlocked, reason, "", ""
+		return true, nil
+	})
+}
+
+// Note records why an unfinished job is waiting without changing its state.
+func (s *Store) Note(ctx context.Context, id, note string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET error=? WHERE id=? AND status NOT IN ('completed','failed','cancelled','blocked') AND error<>?`, note, id, note)
+	return err
+}
+
+// Recheck returns blocked jobs to the service for another reconciliation.
+func (s *Store) Recheck(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		blocked, err := jobsTx(ctx, tx, `status='blocked'`)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		for _, j := range blocked {
+			status := team.StatusRunning
+			if j.MessageID == "" {
+				status = team.StatusSubmitting
+			}
+			// Cancellation is irreversible. A blocked lookup must not turn
+			// into a fresh submission on restart, including for older jobs.
+			if j.SessionID == "" {
+				if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='queued',error='' WHERE id=?`, j.ID); err != nil {
+					return err
+				}
+				if err = eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, team.StatusQueued, now); err != nil {
+					return err
+				}
+				continue
+			}
+			var cancelling bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE root=? AND job_id=? AND status='cancelling')`, j.Root, j.ID).Scan(&cancelling); err != nil {
+				return err
+			}
+			if cancelling {
+				status = team.StatusCancelling
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status=?, error='' WHERE id=?`, status, j.ID); err != nil {
+				return err
+			}
+			if err = eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, status, now); err != nil {
+				return err
+			}
+		}
+		n = int64(len(blocked))
+		return nil
+	})
+	return n, err
+}
+
+// ToolsUsed records that a job's run started tools.
+func (s *Store) ToolsUsed(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET tools_used=1 WHERE id=? AND tools_used=0`, id)
+	return err
+}
+
+// Output returns a job's full answer; jobs.result keeps only its excerpt.
+func (s *Store) Output(ctx context.Context, id string) (string, error) {
+	var text string
+	err := s.db.QueryRowContext(ctx, `SELECT text FROM job_outputs WHERE job_id=?`, id).Scan(&text)
+	if err == nil || !errors.Is(err, sql.ErrNoRows) {
+		return text, err
+	}
+	j, err := jobTx(ctx, s.db, id)
+	if err != nil || j.Result == nil {
+		return "", err
+	}
+	return *j.Result, nil
+}
+
+// Cancel stops a job. A queued job ends at once; a submitted one becomes
+// cancelling until its admission and member execution have been reconciled.
+func (s *Store) Cancel(ctx context.Context, id string) (team.Job, error) {
+	var out team.Job
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		j, err := jobTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		switch j.Status {
+		case team.StatusQueued:
+			out, err = s.finishTx(ctx, tx, j, team.StatusCancelled, "", "Request cancelled before it started")
+		case team.StatusBlocked, team.StatusSubmitting, team.StatusRunning, team.StatusWaitingInput:
+			if j.SessionID == "" && j.Input == "" {
+				out, err = s.finishTx(ctx, tx, j, team.StatusCancelled, "", "Cancelled before submission")
+				break
+			}
+			j.Status = team.StatusCancelling
+			j.Permission, j.Decision = "", ""
+			if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status=?,permission='',decision='' WHERE id=?`, j.Status, j.ID); err == nil {
+				err = eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, j.Status, s.now())
+			}
+			out = j
+		case team.StatusCancelling:
+			out = j
+		default:
+			return team.Invalid("job %s already finished as %s", j.ID, j.Status)
+		}
+		return err
+	})
+	return out, err
+}
+
+// Finish ends a job. Its result and the receipt that returns it to the
+// requesting member commit together, so a crash cannot lose the handoff.
+// The full answer is kept; receipts, messages and listings use its excerpt.
+func (s *Store) Finish(ctx context.Context, id, status, answer, errText string) (team.Job, error) {
+	var out team.Job
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		j, err := jobTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		out, err = s.finishTx(ctx, tx, j, status, answer, errText)
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, j team.Job, status, answer, errText string) (team.Job, error) {
+	if team.Terminal(j.Status) {
+		return j, nil
+	}
+	now := s.now()
+	if cut, over := team.Truncate(answer, team.MaxOutputBytes); over {
+		answer = cut + "\n[The member's answer exceeded the stored maximum and was cut here.]"
+	}
+	result, truncated := team.TruncateResult(answer)
+	var stored any
+	text := errText
+	if status != team.StatusCancelled && (answer != "" || status == team.StatusCompleted) {
+		stored = result
+		text = result
+		j.Result = &result
+		if truncated {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO job_outputs(job_id,team_id,text) VALUES(?,?,?)`, j.ID, j.TeamID, answer); err != nil {
+				return j, err
+			}
+		}
+	} else {
+		truncated = false
+	}
+	if text == "" {
+		text = status
+	}
+	j.Status, j.Error, j.ResultTruncated, j.CompletedAt, j.Permission, j.Decision = status, errText, truncated, &now, "", ""
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET status=?,result=?,result_truncated=?,error=?,permission='',decision='',completed_at=? WHERE id=?`,
+		status, stored, truncated, errText, stamp(now), j.ID); err != nil {
+		return j, err
+	}
+	if err := addMessageTx(ctx, tx, j.TeamID, team.Message{JobID: j.ID, MemberID: j.MemberID, SourceMemberID: j.SourceMemberID, Kind: status, Text: text}, now); err != nil {
+		return j, err
+	}
+	if err := eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, status, now); err != nil {
+		return j, err
+	}
+	p, err := policyTx(ctx, tx, j.Root)
+	if err != nil {
+		return j, err
+	}
+	if !p.Cancelling && (j.Kind != team.KindRequest || j.SourceMemberID != "") {
+		if err = settleHandoffs(ctx, tx, j, now); err != nil {
+			return j, err
+		}
+	}
+	if p.Access != "" {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM task_artifact_leases WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root); err != nil {
+			return j, err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE task_policies SET write_key='' WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root)
+	}
+	return j, err
+}
+
+// Executing returns the member's head job when it is running a team request;
+// tools use it to attribute peer requests and state edits.
+func (s *Store) Executing(ctx context.Context, teamID, memberID string) (team.Job, bool, error) {
+	head, err := jobsTx(ctx, s.db, `team_id=? AND member_id=? AND status NOT IN ('completed','failed','cancelled') ORDER BY seq LIMIT 1`, teamID, memberID)
+	if err != nil || len(head) == 0 {
+		return team.Job{}, false, err
+	}
+	j := head[0]
+	return j, j.Status == team.StatusSubmitting || j.Status == team.StatusRunning, nil
+}

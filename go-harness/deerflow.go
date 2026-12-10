@@ -203,7 +203,8 @@ type Config struct {
 	Engine harness.Engine
 
 	// secretVault is opened by Open; it is never a caller setting.
-	secretVault *secrets.Vault
+	secretVault  *secrets.Vault
+	commandStore *hr.Store
 }
 
 type Client struct {
@@ -452,6 +453,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		}
 	}()
 	cfg.secretVault = vault
+	cfg.commandStore = business
 	cfg.search.UseSecrets(searchSecrets(vault))
 	cfg.search.UseSecretCheck(searchSecretExists(vault))
 	if cfg.SkillLearning == nil && cfg.SkillExperienceExtractor != nil {

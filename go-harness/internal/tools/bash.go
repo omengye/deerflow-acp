@@ -8,7 +8,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
-	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
 type bashInput struct {
@@ -29,6 +28,9 @@ type bashSecretInput struct {
 func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (tool.InvokableTool, error) {
 	o := applyCommandOptions(options)
 	desc := "Run a foreground shell command in the workspace using the configured " + string(provider) + " provider. Put the shell text in command. Optionally supply a short description and a timeout in seconds. On Windows powershell, use PowerShell syntax. Requires host shell opt-in and session permission. Returns bounded stdout/stderr and exit code; background jobs are not supported."
+	if o.taskOwned {
+		desc = "Run a shell command in this worker's workspace using the configured " + string(provider) + " provider. Put the shell text in command. On Windows PowerShell use PowerShell syntax. Returns bounded stdout/stderr and exit code."
+	}
 	if backend == nil {
 		return nil, errors.New("command backend is required")
 	}
@@ -42,5 +44,5 @@ func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, 
 	if err != nil {
 		return nil, err
 	}
-	return &commandTool{Native: toolidentity.Builtin("bash"), info: info, backend: backend, vault: o.vault}, nil
+	return configuredCommandTool(info, backend, o, "timeout")
 }

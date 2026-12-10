@@ -70,7 +70,7 @@ func ValidDigest(value string, size int) bool {
 }
 
 func (r Request) Validate() error {
-	if r.Version != Version || !ValidDigest(r.ID, 16) || !ValidDigest(r.SHA256, 32) || r.TimeoutNanos <= 0 || !path.IsAbs(r.CWD) || strings.ContainsAny(r.CWD, "\x00\r\n") || len(r.Argv) == 0 || len(r.Argv) > 1026 || !path.IsAbs(r.Argv[0]) {
+	if r.Version != Version || !ValidDigest(r.ID, 16) || !ValidDigest(r.SHA256, 32) || r.TimeoutNanos < 0 || !path.IsAbs(r.CWD) || strings.ContainsAny(r.CWD, "\x00\r\n") || len(r.Argv) == 0 || len(r.Argv) > 1026 || !path.IsAbs(r.Argv[0]) {
 		return errors.New("invalid WSL command request")
 	}
 	for _, arg := range r.Argv {

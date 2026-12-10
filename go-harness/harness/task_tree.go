@@ -44,6 +44,7 @@ type TaskTreePage struct {
 }
 
 type TaskTreeNode struct {
+	Command             *TaskCommandProgress         `json:"command,omitempty"`
 	ID                  string                       `json:"id"`
 	RootID              string                       `json:"rootId"`
 	RootSessionID       string                       `json:"rootSessionId"`
@@ -74,6 +75,17 @@ type TaskTreeNode struct {
 	AllowedActions      []string                     `json:"allowedActions"`
 	CreatedAt           *time.Time                   `json:"createdAt,omitempty"`
 	UpdatedAt           *time.Time                   `json:"updatedAt,omitempty"`
+}
+
+// Process evidence for the current background attempt. An empty tail means
+// no shareable command output has been captured.
+type TaskCommandProgress struct {
+	State        CommandState `json:"state"`
+	StartedAt    time.Time    `json:"startedAt"`
+	FinishedAt   *time.Time   `json:"finishedAt,omitempty"`
+	LastOutputAt *time.Time   `json:"lastOutputAt,omitempty"`
+	Tail         string       `json:"tail,omitempty"`
+	ExitCode     *int         `json:"exitCode,omitempty"`
 }
 
 // Execution is an exact foreground resume reference, never inferred from a

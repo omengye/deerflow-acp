@@ -102,22 +102,30 @@ pub(super) async fn initialize(
             initialized.protocol_version
         )));
     }
+    let unsupported = || {
+        Error::internal_error().data(
+            "ACP v2 requires a matching DeerFlow daemon with durable prompt submission support",
+        )
+    };
     let deerflow = initialized
         .meta
         .as_mut()
         .and_then(|meta| meta.get_mut("deerflow"))
-        .and_then(Value::as_object_mut);
-    let submission = deerflow.and_then(|fields| fields.remove("v2Submission"));
+        .and_then(Value::as_object_mut)
+        .ok_or_else(unsupported)?;
+    let submission = deerflow.remove("v2Submission");
     if submission
         .as_ref()
         .and_then(|s| s.get("version"))
         .and_then(Value::as_u64)
         != Some(1)
     {
-        return Err(Error::internal_error().data(
-            "ACP v2 requires a matching DeerFlow daemon with durable prompt submission support",
-        ));
+        return Err(unsupported());
     }
+    deerflow.insert(
+        "promptSubmission".to_owned(),
+        json!({"version":1,"lookupMethod":prompt::LOOKUP_METHOD}),
+    );
     let mut methods = HashSet::new();
     if let Some(public) = initialized
         .meta

@@ -1,0 +1,61 @@
+name: Agent team coordinator
+
+on:
+  pull_request:
+    paths: ['integrations/agent-team/**', 'bridge/**', 'go-harness/**', '.github/workflows/agent-team.yml']
+  push:
+    paths: ['integrations/agent-team/**', 'bridge/**', 'go-harness/**', '.github/workflows/agent-team.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: integrations/agent-team
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.8'
+          cache-dependency-path: |
+            integrations/agent-team/go.sum
+            go-harness/go.sum
+      - run: go mod verify
+      - run: go test -count=1 -timeout=3m ./...
+      - run: go vet ./...
+      - run: go test -race -count=1 -timeout=5m ./...
+      - name: Build Rust Bridge
+        working-directory: bridge
+        run: cargo build --locked
+      - name: Build Go daemon
+        working-directory: go-harness
+        run: go build -o ../bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }} ./cmd/deerflow-acpd-go
+      - name: Build executable
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          out=../../dist/agent-team/${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64
+          mkdir -p "$out"
+          go build -trimpath -ldflags '-s -w' -o "$out/agent-team${{ runner.os == 'Windows' && '.exe' || '' }}" ./cmd/agent-team
+          cp README.md agent-team.example.toml "$out/"
+      - name: Verify the packaged coordinator against native ACP
+        env:
+          DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp${{ runner.os == 'Windows' && '.exe' || '' }}
+          DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }}
+          DEERFLOW_TEST_TEAM_MCP: ${{ github.workspace }}/dist/agent-team/${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64/agent-team${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: go test -count=1 -run TestNativeTeam -v -timeout=8m ./internal/service
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-team-${{ runner.os }}-x64
+          path: dist/agent-team/
+          if-no-files-found: error

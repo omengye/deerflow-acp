@@ -317,8 +317,13 @@ func RunPrepared(ctx context.Context, snapshot *skills.Snapshot, backend harness
 	if in.TimeoutSeconds > 0 && time.Duration(in.TimeoutSeconds)*time.Second < limit {
 		limit = time.Duration(in.TimeoutSeconds) * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
+	if cfg.TaskOwned {
+		limit = 0
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
 	if m.Python.Packages == nil {
 		m.Python.Packages = []string{}
 	}

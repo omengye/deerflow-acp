@@ -29,6 +29,9 @@ const (
 type SandboxConfig struct {
 	Enabled  bool
 	Provider SandboxProvider
+	// TaskOwned is set by the native background worker. Its cancellation scope
+	// owns command lifetime independently of foreground prompts and UI reads.
+	TaskOwned bool `json:"-"`
 	// Absolute program paths allowed for argv requests (host paths for local,
 	// guest paths for Docker/WSL2). Allowlisting an interpreter grants its code.
 	AllowedExecutables []string
@@ -45,7 +48,7 @@ type SandboxConfig struct {
 }
 
 type CommandLimits struct {
-	Timeout       time.Duration // default 2 minutes; request may only lower it
+	Timeout       time.Duration // foreground default 2 minutes; ignored by task-owned workers
 	OutputBytes   int           // retained bytes per stdout/stderr; default 256 KiB
 	MaxConcurrent int           // default 4
 	MaxRetained   int           // running + completed task records; default 64

@@ -35,9 +35,11 @@ files already inside the selected workspace remain part of that workspace.
 
 ## Limits and ownership
 
-Defaults are a 2-minute timeout, 256 KiB retained per stdout/stderr, 4 concurrent
-commands and 64 retained task records. Requests can shorten but cannot enlarge
-the timeout. Output is continuously drained after the capture limit, and
+Foreground commands default to a 2-minute timeout. A foreground request can
+shorten this limit. A command owned by a background worker runs until it exits
+or its owning task is stopped, including when an older tool call supplied a
+timeout. Defaults are 256 KiB retained per stdout/stderr, 4 concurrent commands
+and 64 retained task records. Output is continuously drained after the capture limit, and
 snapshots report total bytes and truncation. Captures and record counts are
 bounded; completed tasks remain until `Release` or the backend is discarded.
 

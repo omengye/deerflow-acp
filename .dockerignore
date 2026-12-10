@@ -28,6 +28,15 @@ desktop-app/website/**
 desktop-app/temp/**
 desktop-app/.github/**
 integrations/**
+!integrations/agent-team/
+!integrations/agent-team/cmd/
+!integrations/agent-team/cmd/**
+!integrations/agent-team/internal/
+!integrations/agent-team/internal/**
+!integrations/agent-team/go.mod
+!integrations/agent-team/go.sum
+!integrations/agent-team/README.md
+!integrations/agent-team/agent-team.example.toml
 tests/**
 admin-ui/**
 docs/**
