@@ -378,6 +378,9 @@ func TestRealPythonPinnedSourceAndExit(t *testing.T) {
 				t.Fatal(err)
 			}
 			backend, err := sandbox.New(context.Background(), cfg, ws)
+			if provider == harness.SandboxPowerShell && errors.Is(err, harness.ErrSandboxUnavailable) {
+				t.Skip("PowerShell is not installed:", err)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

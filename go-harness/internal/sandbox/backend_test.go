@@ -221,8 +221,11 @@ func TestBoundedOutputAndTaskRetention(t *testing.T) {
 	if s.State != harness.CommandCompleted || !s.TerminationConfirmed {
 		t.Fatalf("outcome: %+v", s)
 	}
-	for _, out := range []harness.CommandOutput{s.Stdout, s.Stderr} {
-		if len(out.Text) != 4096 || out.TotalBytes != 1<<20 || !out.Truncated {
+	// The helper is this test binary. Dependencies may write to stderr while
+	// it starts (sonic warns on Go versions it does not support), so only
+	// stdout's total is exact.
+	for i, out := range []harness.CommandOutput{s.Stdout, s.Stderr} {
+		if len(out.Text) != 4096 || out.TotalBytes < 1<<20 || i == 0 && out.TotalBytes != 1<<20 || !out.Truncated {
 			t.Fatalf("capture not bounded: len=%d total=%d", len(out.Text), out.TotalBytes)
 		}
 	}
