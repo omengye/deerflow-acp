@@ -25,8 +25,10 @@ type harness struct {
 	daemon *fakeacp.Daemon
 	store  *store.Store
 	cfg    *config.Config
+	ws     string
 	team   team.Team
 	a, b   team.Member
+	tune   func(*service.Service) // adjusts timings after the test defaults
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -52,7 +54,7 @@ func newHarness(t *testing.T, permission string) *harness {
 		t.Fatal(err)
 	}
 	members, _ := st.Members(context.Background(), tm.ID)
-	h := &harness{t: t, daemon: fakeacp.New(), store: st, cfg: cfg, team: tm, a: members[0], b: members[1]}
+	h := &harness{t: t, daemon: fakeacp.New(), store: st, cfg: cfg, ws: ws, team: tm, a: members[0], b: members[1]}
 	t.Cleanup(h.stop)
 	return h
 }
@@ -67,6 +69,10 @@ func (h *harness) start() {
 	}
 	s := service.New(h.cfg, h.store, dial, nil)
 	s.Tick, s.Poll, s.ExecPoll, s.RetryBackoff = 5*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond
+	s.ExpireEvery = 5 * time.Millisecond
+	if h.tune != nil {
+		h.tune(s)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel, h.done = cancel, make(chan struct{})
 	go func(done chan struct{}) {
@@ -83,9 +89,24 @@ func (h *harness) stop() {
 	}
 }
 
+// send submits a read-only review task, keyed by its text.
 func (h *harness) send(member, text string) team.Job {
 	h.t.Helper()
-	j, _, err := h.store.Enqueue(context.Background(), store.EnqueueRequest{TeamID: h.team.ID, Member: member, Text: text, RequestKey: text})
+	j, _, err := h.store.Enqueue(context.Background(), store.EnqueueRequest{TeamID: h.team.ID, Member: member, Text: text, RequestKey: text, Access: "review"})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return j
+}
+
+// sendEdit submits a task that may write one workspace file.
+func (h *harness) sendEdit(member, text, target string) team.Job {
+	h.t.Helper()
+	key, err := team.ArtifactKey(h.ws, target)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	j, _, err := h.store.Enqueue(context.Background(), store.EnqueueRequest{TeamID: h.team.ID, Member: member, Text: text, RequestKey: text, Access: "edit", Target: target, WriteKey: key})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -121,8 +142,9 @@ func result(j team.Job) string {
 
 func isMember(prompt, name string) bool { return strings.Contains(prompt, `"your_name": "`+name+`"`) }
 
-// A user's request runs in the member's own session with team tools bound to
-// that member, and the member's last message becomes the result.
+// A user's request runs in a new team-controlled session with team tools
+// bound to that member and task, and the member's last message becomes the
+// result.
 func TestUserRequestReturnsTheMembersFinalMessage(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	h.daemon.Behave = func(string) fakeacp.Script {
@@ -133,10 +155,12 @@ func TestUserRequestReturnsTheMembersFinalMessage(t *testing.T) {
 	if result(j) != "Paris is the capital." {
 		t.Fatalf("result = %q", result(j))
 	}
-	members, _ := h.store.Members(context.Background(), h.team.ID)
-	args := strings.Join(h.daemon.SessionMCP(members[0].SessionID), " ")
-	if !strings.Contains(args, "--team "+h.team.ID) || !strings.Contains(args, "--member "+h.a.ID) || !strings.HasPrefix(args, h.cfg.MCPCommand+" mcp --db ") {
-		t.Fatalf("member session tools are not bound to member A: %s", args)
+	args := strings.Join(h.daemon.SessionMCP(j.SessionID), " ")
+	if !strings.Contains(args, "--team "+h.team.ID) || !strings.Contains(args, "--member "+h.a.ID) || !strings.Contains(args, "--scope "+j.ID) || !strings.HasPrefix(args, h.cfg.MCPCommand+" mcp --db ") {
+		t.Fatalf("member session tools are not bound to member A's task: %s", args)
+	}
+	if mode := h.daemon.Approval(j.SessionID); mode != "team_controlled" {
+		t.Fatalf("session approval mode = %q", mode)
 	}
 	jobs, _ := h.store.Jobs(context.Background(), h.team.ID)
 	if len(jobs) != 1 {
@@ -197,6 +221,12 @@ func TestPeerHandoffReturnsAReceiptToTheRequester(t *testing.T) {
 	}
 	if receipt.Kind != team.KindReceipt || receipt.MemberID != h.a.ID || receipt.ParentID != peer.ID || result(receipt) != "Final: Paris, checked by B." {
 		t.Fatalf("receipt = %+v", receipt)
+	}
+	// The peer works in a conversation of its own; the receipt returns to
+	// the requester's.
+	first, _ = h.store.Job(context.Background(), first.ID)
+	if peer.SessionID == "" || peer.SessionID == first.SessionID || receipt.SessionID != first.SessionID {
+		t.Fatalf("sessions: request %q, peer %q, receipt %q", first.SessionID, peer.SessionID, receipt.SessionID)
 	}
 	if p, _ := receiptPrompt.Load().(string); !strings.Contains(p, "Confirmed: Paris.") {
 		t.Fatalf("the requester never saw the peer's result: %q", p)
@@ -299,6 +329,7 @@ func (l *lockedBuffer) String() string {
 // model call ("missing checkpoint manifest") instead of resuming it.
 func TestStopLetsStartedRunsFinish(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
+	h.cfg.MaxActive = 1 // the next task stays queued until the stop
 	release := make(chan struct{})
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
@@ -337,6 +368,54 @@ func TestStopLetsStartedRunsFinish(t *testing.T) {
 	}
 	if j, _ := h.store.Job(context.Background(), queued.ID); j.Status != team.StatusQueued {
 		t.Fatalf("queued job = %s", j.Status)
+	}
+}
+
+// Stopping serve does not wait for a run that waits for the user's
+// approval: the run stops at its tool boundary, and the next start resumes
+// it from the checkpoint and asks again, without submitting it twice.
+func TestStopLeavesApprovalsForTheNextStart(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			if r.Permission("write_file", "out.txt") == "cancelled" {
+				return "interrupted"
+			}
+			return "end_turn"
+		}
+	}
+	h.daemon.Resume = func(r *fakeacp.Run) string {
+		r.Say("written " + r.Permission("write_file", "out.txt"))
+		return "end_turn"
+	}
+	dial := func(ctx context.Context, p config.Profile) (*acp.Client, error) {
+		r, w := h.daemon.Connect()
+		return acp.Connect(ctx, r, w)
+	}
+	s := service.New(h.cfg, h.store, dial, nil)
+	s.Tick, s.Poll, s.ExecPoll = 5*time.Millisecond, time.Hour, 10*time.Millisecond
+	stop, stopNow := context.WithCancel(context.Background())
+	halt, haltNow := context.WithCancel(context.Background())
+	defer haltNow()
+	done := make(chan struct{})
+	go func() { _ = s.Serve(stop, halt); close(done) }()
+	j := h.waitJob(h.sendEdit("A", "Write the file", "out.txt").ID, status(team.StatusWaitingInput))
+	stopNow()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve waited for the user's approval")
+	}
+	h.start()
+	j = h.waitJob(j.ID, func(j team.Job) bool { return j.Status == team.StatusWaitingInput && j.ApprovalVersion == 2 })
+	if _, err := h.store.Decide(context.Background(), j.ID, "allow", j.ApprovalVersion); err != nil {
+		t.Fatal(err)
+	}
+	if j = h.waitJob(j.ID, status(team.StatusCompleted)); result(j) != "written allow" {
+		t.Fatalf("result = %q", result(j))
+	}
+	if n := h.daemon.Submissions(); n != 1 {
+		t.Fatalf("the request was submitted %d times", n)
 	}
 }
 
@@ -383,7 +462,7 @@ func (h *harness) freezeUnconfirmed(j team.Job) (*acp.Client, team.Job) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if err = h.store.SetMemberSession(ctx, h.team.ID, h.a.ID, sid); err != nil {
+	if err = client.SetTeamApproval(ctx, sid); err != nil {
 		h.t.Fatal(err)
 	}
 	if j, err = h.store.Freeze(ctx, j.ID, sid, "frozen input"); err != nil {
@@ -470,43 +549,115 @@ func TestCancelWithoutLookupKeepsIntentAcrossRestart(t *testing.T) {
 	}
 }
 
-// With the ask policy a tool approval waits for the user's decision, which is
-// then sent on the still-open request.
+// A write to the task's granted file waits for the user's one-use decision
+// on the still-open request; any other tool request is rejected at once.
 func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	h.daemon.Behave = func(string) fakeacp.Script {
-		return func(r *fakeacp.Run) string { r.Say("Chose " + r.Permission("Write report.md")); return "end_turn" }
+		return func(r *fakeacp.Run) string {
+			other := r.Permission("write_file", "other.md")
+			shell := r.Permission("bash")
+			r.Say("other " + other + ", shell " + shell + ", report " + r.Permission("write_file", "report.md"))
+			return "end_turn"
+		}
 	}
 	h.start()
-	j := h.waitJob(h.send("A", "Write the report").ID, status(team.StatusWaitingInput))
-	var req struct{ Title string }
-	if err := json.Unmarshal([]byte(j.Permission), &req); err != nil || req.Title != "Write report.md" {
+	j := h.waitJob(h.sendEdit("A", "Write the report", "report.md").ID, status(team.StatusWaitingInput))
+	var req struct {
+		Title   string
+		Options []struct{ Kind string }
+	}
+	if err := json.Unmarshal([]byte(j.Permission), &req); err != nil || req.Title != "write_file" || len(req.Options) != 1 || req.Options[0].Kind != "allow_once" {
 		t.Fatalf("pending approval = %q", j.Permission)
 	}
-	if _, err := h.store.Decide(context.Background(), j.ID, "allow"); err != nil {
+	if _, err := h.store.Decide(context.Background(), j.ID, "always", j.ApprovalVersion); err == nil {
+		t.Fatal("a standing approval was accepted")
+	}
+	if _, err := h.store.Decide(context.Background(), j.ID, "allow", j.ApprovalVersion-1); err == nil {
+		t.Fatal("a stale approval version was accepted")
+	}
+	if _, err := h.store.Decide(context.Background(), j.ID, "allow", j.ApprovalVersion); err != nil {
 		t.Fatal(err)
 	}
 	j = h.waitJob(j.ID, status(team.StatusCompleted))
-	if result(j) != "Chose allow" {
+	if result(j) != "other cancelled, shell cancelled, report allow" {
 		t.Fatalf("result = %q", result(j))
 	}
 }
 
-// The deny policy answers approvals at once without parking the job.
+// A review task never waits: every tool request is rejected at once.
+func TestReviewTasksRejectToolRequests(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	var waited atomic.Bool
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			r.Say("Got " + r.Permission("write_file", "report.md"))
+			return "end_turn"
+		}
+	}
+	h.start()
+	j := h.waitJob(h.send("A", "Review the report").ID, func(j team.Job) bool {
+		waited.Store(waited.Load() || j.Status == team.StatusWaitingInput)
+		return team.Terminal(j.Status)
+	})
+	if waited.Load() || result(j) != "Got cancelled" {
+		t.Fatalf("waited=%v result=%q", waited.Load(), result(j))
+	}
+}
+
+// The daemon's MCP origin, not the exposed tool name, identifies team tools:
+// a renamed team tool is still allowed, and another server's tool that
+// happens to carry a team tool's name is not.
+func TestTeamToolsAreRecognizedByMCPOrigin(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			team := r.MCPPermission("mcp_renamed_send_member", "agent-team", "send_member")
+			other := r.MCPPermission("mcp_agent_team_send_member_c93df681f8d8fd89", "lookalike", "send_member")
+			r.Say(team + " " + other)
+			return "end_turn"
+		}
+	}
+	h.start()
+	j := h.waitJob(h.send("A", "Delegate").ID, func(j team.Job) bool { return team.Terminal(j.Status) })
+	if result(j) != "allow cancelled" {
+		t.Fatalf("result=%q", result(j))
+	}
+}
+
+// The deny policy rejects even the granted write without parking the job.
 func TestDenyPolicyRejectsApprovals(t *testing.T) {
 	h := newHarness(t, config.PermissionDeny)
 	var waited atomic.Bool
 	h.daemon.Behave = func(string) fakeacp.Script {
-		return func(r *fakeacp.Run) string { r.Say("Got " + r.Permission("Delete files")); return "end_turn" }
+		return func(r *fakeacp.Run) string {
+			r.Say("Got " + r.Permission("write_file", "report.md"))
+			return "end_turn"
+		}
 	}
 	h.start()
-	id := h.send("A", "Clean up").ID
+	id := h.sendEdit("A", "Write it", "report.md").ID
 	j := h.waitJob(id, func(j team.Job) bool {
 		waited.Store(waited.Load() || j.Status == team.StatusWaitingInput)
 		return team.Terminal(j.Status)
 	})
 	if waited.Load() || result(j) != "Got cancelled" {
 		t.Fatalf("waited=%v result=%q", waited.Load(), result(j))
+	}
+}
+
+// A daemon that cannot confirm team-controlled approvals never runs a task:
+// its approvals would not be the coordinator's to decide.
+func TestDaemonWithoutTeamModeBlocksTheTask(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	h.daemon.NoTeamMode = true
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string { r.Say("ran"); return "end_turn" }
+	}
+	h.start()
+	j := h.waitJob(h.send("A", "Question").ID, status(team.StatusBlocked))
+	if !strings.Contains(j.Error, "isolated approval mode") || h.daemon.Submissions() != 0 {
+		t.Fatalf("error %q, %d submissions", j.Error, h.daemon.Submissions())
 	}
 }
 
@@ -529,7 +680,7 @@ func TestCancelStopsTheMemberRun(t *testing.T) {
 
 // A member conversation runs one request at a time, in order, and max_active
 // bounds admissions across members.
-func TestQueuesRunOneJobPerMemberWithinTheActiveLimit(t *testing.T) {
+func TestQueuedJobsWaitForTheActiveLimit(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	h.cfg.MaxActive = 1
 	var mu sync.Mutex
@@ -569,9 +720,197 @@ func TestQueuesRunOneJobPerMemberWithinTheActiveLimit(t *testing.T) {
 	}
 }
 
-// After a member moves to another profile, its next job runs in a new
-// conversation on that profile's daemon instead of resuming the old one.
-func TestProfileChangeStartsANewConversation(t *testing.T) {
+// A member's tasks run in conversations of their own and so in parallel.
+// One waiting for the user's approval does not hold up the member's others.
+func TestTasksOfOneMemberRunInParallel(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	var mu sync.Mutex
+	running, peak := 0, 0
+	release, started := make(chan struct{}), make(chan struct{}, 2)
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		if strings.Contains(prompt, "Write the report") {
+			return func(r *fakeacp.Run) string {
+				r.Say("report " + r.Permission("write_file", "report.md"))
+				return "end_turn"
+			}
+		}
+		return func(r *fakeacp.Run) string {
+			mu.Lock()
+			running++
+			peak = max(peak, running)
+			mu.Unlock()
+			started <- struct{}{}
+			<-release
+			mu.Lock()
+			running--
+			mu.Unlock()
+			r.Say("ok")
+			return "end_turn"
+		}
+	}
+	h.start()
+	edit := h.waitJob(h.sendEdit("A", "Write the report", "report.md").ID, status(team.StatusWaitingInput))
+	first, second := h.send("A", "one"), h.send("A", "two")
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the member's second task did not start alongside the first")
+		}
+	}
+	close(release)
+	for _, id := range []string{first.ID, second.ID} {
+		h.waitJob(id, status(team.StatusCompleted))
+	}
+	if peak != 2 {
+		t.Fatalf("peak %d concurrent runs of one member", peak)
+	}
+	if j, _ := h.store.Job(context.Background(), edit.ID); j.Status != team.StatusWaitingInput {
+		t.Fatalf("the waiting task moved on: %s", j.Status)
+	}
+	if _, err := h.store.Decide(context.Background(), edit.ID, "allow", edit.ApprovalVersion); err != nil {
+		t.Fatal(err)
+	}
+	if j := h.waitJob(edit.ID, status(team.StatusCompleted)); result(j) != "report allow" {
+		t.Fatalf("result = %q", result(j))
+	}
+}
+
+// A receipt finishes work already under way, so it takes a free slot before
+// a request that was queued earlier.
+func TestReceiptsGoBeforeNewRequests(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	h.cfg.MaxActive = 1
+	var mu sync.Mutex
+	var order []string
+	release := make(chan struct{})
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		label := "B"
+		switch {
+		case isMember(prompt, "A") && strings.Contains(prompt, "Team result receipt"):
+			label = "receipt"
+		case isMember(prompt, "A") && strings.Contains(prompt, "unrelated"):
+			label = "unrelated"
+		case isMember(prompt, "A"):
+			label = "A"
+		}
+		mu.Lock()
+		order = append(order, label)
+		mu.Unlock()
+		return func(r *fakeacp.Run) string {
+			switch label {
+			case "A":
+				if out, isErr, err := r.Tool("send_member", map[string]any{"member": "B", "text": "Check it", "request_id": "check"}); err != nil || isErr {
+					r.Say("tool failed: " + out)
+				}
+			case "B":
+				<-release
+			}
+			r.Say(label + " done")
+			return "end_turn"
+		}
+	}
+	h.start()
+	root := h.send("A", "Delegate a check")
+	h.waitJob(root.ID, status(team.StatusCompleted))
+	var peer team.Job
+	for deadline := time.Now().Add(10 * time.Second); peer.Status != team.StatusRunning; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer request never ran")
+		}
+		jobs, _ := h.store.Jobs(context.Background(), h.team.ID)
+		if len(jobs) > 1 {
+			peer = jobs[1]
+		}
+	}
+	unrelated := h.send("A", "An unrelated task")
+	close(release)
+	h.waitJob(unrelated.ID, status(team.StatusCompleted))
+	task, _ := h.store.Task(context.Background(), root.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	if task.Status != team.StatusCompleted || strings.Join(order, ",") != "A,B,receipt,unrelated" {
+		t.Fatalf("task %s, run order %v", task.Status, order)
+	}
+}
+
+// Decisions, cancellations and new tasks reach the coordinator through the
+// change feed, without waiting for the periodic passes.
+func TestChangesArriveThroughTheChangeFeed(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	h.tune = func(s *service.Service) { s.Poll, s.PlanEvery = time.Hour, time.Hour }
+	started := make(chan struct{}, 1)
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		if strings.Contains(prompt, "Wait to be cancelled") {
+			return func(r *fakeacp.Run) string { started <- struct{}{}; <-r.Cancelled(); return "cancelled" }
+		}
+		return func(r *fakeacp.Run) string {
+			r.Say("report " + r.Permission("write_file", "report.md"))
+			return "end_turn"
+		}
+	}
+	h.start()
+	time.Sleep(20 * time.Millisecond) // the first pass is over; later work comes from the feed
+	edit := h.waitJob(h.sendEdit("A", "Write the report", "report.md").ID, status(team.StatusWaitingInput))
+	if _, err := h.store.Decide(context.Background(), edit.ID, "allow", edit.ApprovalVersion); err != nil {
+		t.Fatal(err)
+	}
+	if j := h.waitJob(edit.ID, status(team.StatusCompleted)); result(j) != "report allow" {
+		t.Fatalf("result = %q", result(j))
+	}
+	long := h.send("B", "Wait to be cancelled")
+	<-started
+	if err := h.store.CancelTask(context.Background(), long.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.waitJob(long.ID, status(team.StatusCancelled))
+}
+
+// A member stops waiting for an overdue handoff: the stuck run is cancelled
+// and the sender continues with a timeout receipt.
+func TestOverdueHandoffReturnsATimeoutReceipt(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	var skew atomic.Int64
+	h.store.SetClock(func() time.Time { return time.Now().UTC().Add(time.Duration(skew.Load())) })
+	stuck := make(chan struct{}, 1)
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		switch {
+		case isMember(prompt, "A") && strings.Contains(prompt, `"status": "timed_out"`):
+			return func(r *fakeacp.Run) string { r.Say("B timed out; answering alone."); return "end_turn" }
+		case isMember(prompt, "A"):
+			return func(r *fakeacp.Run) string {
+				if out, isErr, err := r.Tool("send_member", map[string]any{"member": "B", "text": "Take your time", "request_id": "slow", "timeout_minutes": 10}); err != nil || isErr {
+					r.Say("tool failed: " + out)
+				}
+				return "end_turn"
+			}
+		default:
+			return func(r *fakeacp.Run) string { stuck <- struct{}{}; <-r.Cancelled(); return "cancelled" }
+		}
+	}
+	h.start()
+	root := h.send("A", "Ask B")
+	<-stuck
+	skew.Store(int64(11 * time.Minute))
+	var task team.Task
+	for deadline := time.Now().Add(10 * time.Second); task.Status != team.StatusCompleted; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("task stuck in %s", task.Status)
+		}
+		task, _ = h.store.Task(context.Background(), root.ID)
+	}
+	if task.Answer == nil || result(*task.Answer) != "B timed out; answering alone." {
+		t.Fatalf("answer %+v", task.Answer)
+	}
+	jobs, _ := h.store.Jobs(context.Background(), h.team.ID)
+	if peer := jobs[1]; peer.Status != team.StatusCancelled || !peer.TimedOut {
+		t.Fatalf("peer request %s timed out %v", peer.Status, peer.TimedOut)
+	}
+}
+
+// After a member moves to another profile, its next task runs on that
+// profile's daemon.
+func TestProfileChangeMovesTheNextTask(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string { r.Say("ok"); return "end_turn" }
@@ -600,7 +939,7 @@ func TestProfileChangeStartsANewConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := run("second")
-	if first.SessionID == "" || second.SessionID == first.SessionID {
+	if first.Profile != "alpha" || second.Profile != "beta" || first.SessionID == "" || second.SessionID == first.SessionID {
 		t.Fatalf("sessions %q then %q", first.SessionID, second.SessionID)
 	}
 	mu.Lock()
@@ -686,9 +1025,9 @@ func TestProfileLimitBoundsItsDaemon(t *testing.T) {
 	}
 }
 
-// When the daemon refuses to resume an interrupted run, as it does once the
-// run's session MCP connection has ended, the job fails with a retry hint
-// and the run is cancelled so the member's conversation takes new work.
+// When the daemon refuses to resume an interrupted run, as an older daemon
+// does once the run's session MCP connection has ended, the job fails with a hint to
+// submit it again and the run is cancelled so the member can take new work.
 // Regression: the coordinator retried the resume every few seconds forever
 // while the stuck run kept the member's session.
 func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
@@ -697,7 +1036,7 @@ func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
 	h.daemon.Behave = func(string) fakeacp.Script {
 		first := prompts.Add(1) == 1
 		return func(r *fakeacp.Run) string {
-			if first && r.Permission("write_file") == "cancelled" {
+			if first && r.Permission("write_file", "out.txt") == "cancelled" {
 				return "interrupted"
 			}
 			r.Say("written")
@@ -705,12 +1044,12 @@ func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
 		}
 	}
 	h.start()
-	j := h.waitJob(h.send("A", "Write the file").ID, status(team.StatusWaitingInput))
+	j := h.waitJob(h.sendEdit("A", "Write the file", "out.txt").ID, status(team.StatusWaitingInput))
 	h.stop()
 	h.daemon.RefuseResume = "MCP resources are unavailable or require explicit authorization"
 	h.start()
 	j = h.waitJob(j.ID, status(team.StatusFailed))
-	if !strings.Contains(j.Error, "agent-team retry") {
+	if !strings.Contains(j.Error, "Submit the task again") {
 		t.Fatalf("error = %q", j.Error)
 	}
 	for _, r := range h.daemon.Runs() {
@@ -718,11 +1057,8 @@ func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
 			t.Fatalf("interrupted run left %s", r.Status)
 		}
 	}
-	retry, _, err := h.store.Retry(context.Background(), j.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if retry = h.waitJob(retry.ID, status(team.StatusCompleted)); result(retry) != "written" {
-		t.Fatalf("retry result = %q", result(retry))
+	again := h.send("A", "Write the file again")
+	if again = h.waitJob(again.ID, status(team.StatusCompleted)); result(again) != "written" {
+		t.Fatalf("second attempt = %q", result(again))
 	}
 }

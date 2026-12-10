@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	harnesstools "github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
@@ -199,6 +200,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	}
 	protected := make(map[string]bool, len(tools))
 	trusted := make(map[string]bool, len(tools))
+	origins := make(map[string]mcp.CatalogTool)
 	preparers := make(map[string]harness.ToolArgumentPreparer)
 	rootContext := e.config.TaskContextStore != nil && len(role) == 0
 	if rootContext {
@@ -242,6 +244,10 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			preparers[info.Name] = prepare
 		}
 		trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
+		if o, ok := t.(interface{ MCPOrigin() (string, string) }); ok && !trusted[info.Name] {
+			server, original := o.MCPOrigin()
+			origins[info.Name] = mcp.CatalogTool{ToolPin: mcp.ToolPin{Server: server, Name: info.Name}, Original: original}
+		}
 		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
 		contracts = append(contracts, info)
 		allowedTools = append(allowedTools, t)
@@ -356,7 +362,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets}
+	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)

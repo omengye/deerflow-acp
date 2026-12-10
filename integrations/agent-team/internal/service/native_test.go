@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,7 @@ import (
 )
 
 // TestMain lets the native test use this binary as the team tool server: the
-// member daemon starts it as "<binary> mcp --db … --team … --member …".
+// member daemon starts it as "<binary> mcp --db … --team … --member … --scope …".
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "mcp" {
 		fs := flag.NewFlagSet("mcp", flag.ExitOnError)
@@ -127,6 +128,10 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 			call, args = "write_file", `{"path":"report.txt","content":"reviewed"}`
 		case strings.Contains(user, `"request": "managed-write"`):
 			reply = "Write request finished."
+		case strings.Contains(user, `"request": "restart-write"`) && !toolResult:
+			call, args = "write_file", `{"path":"restarted.txt","content":"after restart"}`
+		case strings.Contains(user, `"request": "restart-write"`):
+			reply = "Written after restart."
 		case strings.Contains(user, `"request": "version-race"`) && !toolResult:
 			call, args = "write_file", `{"path":"racing.txt","content":"obsolete proposal"}`
 		}
@@ -148,8 +153,9 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 
 // The coordinator works with the real Rust Bridge and Go daemon: team tools
 // run without asking the user, a handoff returns a receipt whose turn is the
-// task's answer, a long answer is kept whole, and other tools wait for the
-// user's approval. Set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_DAEMON.
+// task's answer, a long answer is kept whole, every request runs in its own
+// conversation, and a write to the granted file waits for the user's
+// approval. Set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_DAEMON.
 func TestNativeTeamIntegration(t *testing.T) {
 	testNativeTeam(t, false)
 }
@@ -214,12 +220,27 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		dial = nativeGateway(t, cfg)
 	}
 	lost, messageID := nativeUnconfirmedCancellation(t, cfg, st, tm.ID, dial)
-	s := service.New(cfg, st, dial, nil)
-	s.Tick, s.Poll = 50*time.Millisecond, 50*time.Millisecond
-	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() { _ = s.Run(runCtx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
+	logs := &lockedBuffer{}
+	// serve starts a coordinator; its result stops it the way the first
+	// interrupt does, which lets started runs finish.
+	serve := func() func() {
+		s := service.New(cfg, st, dial, slog.New(slog.NewTextHandler(logs, nil)))
+		s.Tick, s.Poll = 50*time.Millisecond, 50*time.Millisecond
+		stop, stopNow := context.WithCancel(ctx)
+		halt, haltNow := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { _ = s.Serve(stop, halt); close(done) }()
+		t.Cleanup(func() { stopNow(); haltNow(); <-done })
+		return func() {
+			stopNow()
+			select {
+			case <-done:
+			case <-time.After(60 * time.Second):
+				t.Fatal("the coordinator did not stop")
+			}
+		}
+	}
+	stopServe := serve()
 
 	until := func(what string, ok func() bool) {
 		t.Helper()
@@ -246,7 +267,7 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	}
 
 	// A delegates to B through the team tool, which needs no approval.
-	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-handoff", RequestKey: "handoff"})
+	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-handoff", RequestKey: "handoff", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,8 +288,11 @@ func testNativeTeam(t *testing.T, gateway bool) {
 			t.Fatalf("job %s waited for approval of a team tool", e.JobID)
 		}
 	}
+	if strings.Contains(logs.String(), "did not report the team tool's MCP origin") {
+		t.Fatal("the daemon's permission requests carry no MCP origin")
+	}
 
-	nested, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "nested"})
+	nested, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "nested", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,8 +304,12 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		t.Fatalf("nested status=%s jobs=%d answer=%+v", task.Status, task.Jobs, task.Answer)
 	}
 
-	// Other tools follow the profile: ask the user.
-	write, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-write", RequestKey: "write"})
+	// A write to the granted file asks the user.
+	approvedKey, err := team.ArtifactKey(ws, "approved.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-write", RequestKey: "write", Access: "edit", Target: "approved.txt", WriteKey: approvedKey})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +354,8 @@ func testNativeTeam(t *testing.T, gateway bool) {
 			t.Fatalf("second connection displaced pending approval: %+v", current)
 		}
 	}
-	if _, err = st.Decide(ctx, write.ID, "allow_once"); err != nil {
+	pending, _ := st.Job(ctx, write.ID)
+	if _, err = st.Decide(ctx, write.ID, "allow_once", pending.ApprovalVersion); err != nil {
 		t.Fatal(err)
 	}
 	until("the approved write", func() bool {
@@ -339,14 +368,10 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	if data, err := os.ReadFile(filepath.Join(ws, "approved.txt")); err != nil || string(data) != "approved" {
 		t.Fatalf("approved file = %q, %v", data, err)
 	}
-	// Each isolated child uses a fresh conversation. Each returning receipt
-	// continues its original requester's context, even three levels deep.
-	isolated, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "isolated", Access: "review"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	until("isolated nested receipts", func() bool { task, err = st.Task(ctx, isolated.ID); return err == nil && task.Unfinished == 0 })
-	if task.Answer == nil || result(*task.Answer) != "A accepted 42." || len(task.Receipts) != 2 || task.Policy.Evidence != "" {
+	// Each child uses a fresh conversation. Each returning receipt continues
+	// its original requester's context, even three levels deep.
+	isolated := nested
+	if task.Answer == nil || len(task.Receipts) != 2 || task.Policy.Evidence != "" {
 		t.Fatalf("isolated task: %+v", task)
 	}
 	jobs, _ := st.Jobs(ctx, tm.ID)
@@ -363,7 +388,7 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		}
 		sessions[j.ScopeID] = j.SessionID
 	}
-	legacyWrite, err := st.Job(ctx, write.ID)
+	earlierWrite, err := st.Job(ctx, write.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +399,7 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		}
 		seen[sid] = true
 	}
-	if len(sessions) != 3 || sessions[isolated.ID] == legacyWrite.SessionID {
+	if len(sessions) != 3 || sessions[isolated.ID] == earlierWrite.SessionID {
 		t.Fatalf("isolated conversations %+v", sessions)
 	}
 	artifact, err := team.ArtifactKey(ws, "report.txt")
@@ -419,6 +444,39 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	until("version-checked action", func() bool { j, _ := st.Job(ctx, racing.ID); return team.Terminal(j.Status) })
 	if data, err := os.ReadFile(filepath.Join(ws, "racing.txt")); err != nil || string(data) != "newer revision" {
 		t.Fatalf("approval overwrote newer artifact: %q %v", data, err)
+	}
+
+	// Stopping the coordinator while a run waits for approval stops that run
+	// at its tool boundary. The next coordinator attaches a new team tool
+	// server process, and the daemon resumes the run on it.
+	restartKey, err := team.ArtifactKey(ws, "restarted.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restart, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "restart-write", RequestKey: "restart", Access: "edit", Target: "restarted.txt", WriteKey: restartKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until("the approval before the restart", func() bool { restart, _ = st.Job(ctx, restart.ID); return restart.Status == team.StatusWaitingInput })
+	before := restart.ApprovalVersion
+	stopServe()
+	serve()
+	until("the approval after the restart", func() bool {
+		restart, _ = st.Job(ctx, restart.ID)
+		return restart.Status == team.StatusWaitingInput && restart.ApprovalVersion > before || team.Terminal(restart.Status)
+	})
+	if restart.Status != team.StatusWaitingInput {
+		t.Fatalf("restarted run = %s %q", restart.Status, restart.Error)
+	}
+	if _, err = st.Decide(ctx, restart.ID, "allow_once", restart.ApprovalVersion); err != nil {
+		t.Fatal(err)
+	}
+	until("the resumed write", func() bool { restart, _ = st.Job(ctx, restart.ID); return team.Terminal(restart.Status) })
+	if restart.Status != team.StatusCompleted || result(restart) != "Written after restart." {
+		t.Fatalf("resumed run = %s %q %q", restart.Status, result(restart), restart.Error)
+	}
+	if data, err := os.ReadFile(filepath.Join(ws, "restarted.txt")); err != nil || string(data) != "after restart" {
+		t.Fatalf("restarted file = %q, %v", data, err)
 	}
 }
 
@@ -488,16 +546,16 @@ func nativeUnconfirmedCancellation(t *testing.T, cfg *config.Config, st *store.S
 		t.Fatal(err)
 	}
 	defer client.Close()
-	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: teamID, Member: "C", Text: "Read the team context", RequestKey: "lost"})
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: teamID, Member: "C", Text: "Read the team context", RequestKey: "lost", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	servers := []acp.MCPServer{{Name: "agent-team", Command: cfg.MCPCommand, Args: []string{"mcp", "--db", cfg.Database, "--team", teamID, "--member", j.MemberID}}}
+	servers := []acp.MCPServer{{Name: "agent-team", Command: cfg.MCPCommand, Args: []string{"mcp", "--db", cfg.Database, "--team", teamID, "--member", j.MemberID, "--scope", j.ID}}}
 	sid, err := client.NewSession(ctx, profile.Workspace, servers)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = st.SetMemberSession(ctx, teamID, j.MemberID, sid); err != nil {
+	if err = client.SetTeamApproval(ctx, sid); err != nil {
 		t.Fatal(err)
 	}
 	if j, err = st.Freeze(ctx, j.ID, sid, "native-lost-admission"); err != nil {

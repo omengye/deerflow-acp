@@ -23,12 +23,8 @@ const (
 	// deliberate and only queue. Finished chains leave through retention.
 	MaxChainRequests    = 12 // requests sharing one root, so peer loops stay bounded
 	MaxPendingFromPeers = 16 // unfinished requests members sent, per team
-	MaxRetainedMessages = 100
-	ContextMessages     = 8
 	ContextBytes        = 24000
-	StateBytes          = 16000
-	MaxStateEntries     = 20
-	ResultBytes         = 6000  // excerpt in receipts, messages and listings
+	ResultBytes         = 6000  // excerpt in receipts and listings
 	ResponseBytes       = 24000 // one tool response
 	ResultPageBytes     = 12000 // one read_team_result page of a full answer
 	// MaxOutputBytes guards against a malfunctioning member, not a size
@@ -39,7 +35,6 @@ const (
 	GoalChars    = 2000
 	TaskChars    = 4000
 	KeyChars     = 128
-	TitleChars   = 80
 	ContentChars = 1000
 )
 
@@ -68,14 +63,6 @@ const (
 	StatusCompleted    = "completed"
 	StatusFailed       = "failed"
 	StatusCancelled    = "cancelled"
-)
-
-// State entry kinds and statuses.
-var StateKinds = []string{"objective", "plan", "finding", "question", "requirement"}
-
-const (
-	EntryActive   = "active"
-	EntryArchived = "archived"
 )
 
 // ErrInvalid marks input the caller must correct; it is safe to show.

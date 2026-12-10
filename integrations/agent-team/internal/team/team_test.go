@@ -6,28 +6,21 @@ import (
 	"unicode/utf8"
 )
 
-// The shared context drops the oldest messages first so public state always
-// fits, and fails only when goal, roster and state alone exceed the budget.
-func TestSharedContextKeepsStateWithinBudget(t *testing.T) {
+// The shared context carries the goal, roster and brief, and fails when they
+// exceed its budget.
+func TestSharedContextStaysWithinBudget(t *testing.T) {
 	tm := Team{ID: "t", Goal: "goal"}
 	members := []Member{{ID: "a", Name: "A"}, {ID: "b", Name: "B"}}
-	entries := []StateEntry{{ID: "e", Kind: "plan", Title: "Plan", Content: "keep me", Status: EntryActive}, {ID: "old", Status: EntryArchived, Content: "archived"}}
-	var msgs []Message
-	for i := 0; i < 10; i++ {
-		msgs = append(msgs, Message{JobID: string(rune('0' + i)), Text: strings.Repeat("m", 5000)})
-	}
-	c, err := SharedContext(tm, members, entries, msgs)
+	brief := &ReviewBrief{Criteria: "cite sources"}
+	c, err := SharedContext(tm, members, brief)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if JSONSize(c) > ContextBytes || len(c.Messages) == 0 || c.Messages[len(c.Messages)-1].JobID != "9" {
-		t.Fatalf("size %d, %d messages", JSONSize(c), len(c.Messages))
-	}
-	if len(c.PublicState.Entries) != 1 || c.PublicState.Entries[0].ID != "e" {
-		t.Fatalf("context state = %+v", c.PublicState.Entries)
+	if c.Goal != "goal" || len(c.Members) != 2 || c.Brief != brief {
+		t.Fatalf("context = %+v", c)
 	}
 	tm.Goal = strings.Repeat("g", ContextBytes)
-	if _, err = SharedContext(tm, members, entries, msgs); err == nil {
+	if _, err = SharedContext(tm, members, nil); err == nil {
 		t.Fatal("an oversized goal was accepted")
 	}
 }

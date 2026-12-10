@@ -880,6 +880,9 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 	options := []map[string]string{{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow identical calls in this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject identical calls in this session", "kind": "reject_always"}}
 	call := map[string]any{"toolCallId": p.ToolCallID, "title": p.ToolName, "status": "pending", "rawInput": p.Arguments}
 	meta := map[string]any{"approvalId": p.ID, "configVersion": p.ConfigVersion}
+	if p.MCPServer != "" && p.MCPTool != "" {
+		meta["mcpServer"], meta["mcpTool"] = p.MCPServer, p.MCPTool
+	}
 	if p.ExternalACPParentID != "" {
 		meta["externalAcpParentId"] = p.ExternalACPParentID
 	} else if p.ToolName == "invoke_acp_agent" && p.ToolCallID != "" {

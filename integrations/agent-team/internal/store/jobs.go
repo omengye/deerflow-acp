@@ -11,7 +11,7 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
-const jobColumns = `seq,id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,input,session_id,message_id,run_id,result,result_truncated,error,permission,decision,created_at,completed_at,retry_of,tools_used,scope_id,approval_version,profile`
+const jobColumns = `seq,id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,input,session_id,message_id,run_id,result,result_truncated,error,permission,decision,created_at,completed_at,tools_used,scope_id,approval_version,profile,timeout_minutes,timed_out`
 
 type scanner interface{ Scan(...any) error }
 
@@ -19,9 +19,9 @@ func scanJob(row scanner) (team.Job, error) {
 	var j team.Job
 	var result, completed sql.NullString
 	var created string
-	var truncated, tools int
-	err := row.Scan(&j.Seq, &j.ID, &j.TeamID, &j.MemberID, &j.SourceMemberID, &j.Kind, &j.Root, &j.ParentID, &j.Text, &j.Status, &j.Input, &j.SessionID, &j.MessageID, &j.RunID, &result, &truncated, &j.Error, &j.Permission, &j.Decision, &created, &completed, &j.RetryOf, &tools, &j.ScopeID, &j.ApprovalVersion, &j.Profile)
-	j.ToolsUsed = tools != 0
+	var truncated, tools, timedOut int
+	err := row.Scan(&j.Seq, &j.ID, &j.TeamID, &j.MemberID, &j.SourceMemberID, &j.Kind, &j.Root, &j.ParentID, &j.Text, &j.Status, &j.Input, &j.SessionID, &j.MessageID, &j.RunID, &result, &truncated, &j.Error, &j.Permission, &j.Decision, &created, &completed, &tools, &j.ScopeID, &j.ApprovalVersion, &j.Profile, &j.TimeoutMinutes, &timedOut)
+	j.ToolsUsed, j.TimedOut = tools != 0, timedOut != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, ErrNotFound
 	}
@@ -101,16 +101,18 @@ type EnqueueRequest struct {
 	SourceMemberID string // empty when the user sends the request
 	Text           string
 	RequestKey     string
-	SourceScope    string // immutable binding of a managed member tool process
-	Access         string // user root only: review or edit
+	SourceScope    string // immutable binding of a member's team tool process
+	Access         string // user requests only: review or edit
 	Target         string
 	WriteKey       string // canonical identity on the execution host
 	Brief          team.ReviewBrief
+	TimeoutMinutes int // peer requests only: 0 uses the coordinator's default
 }
 
-// Enqueue adds a member request. The same source and key always yield the
-// same job; a peer request made while its sender executes a team job
-// continues that job's handoff chain.
+// Enqueue adds a member request. A user request starts a task with its own
+// access policy; a peer request continues the handoff chain of the task its
+// sender is executing. Each request runs in a new isolated conversation.
+// The same source and key always yield the same job.
 func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, error) {
 	var out team.Job
 	var created bool
@@ -125,8 +127,14 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 		}
 		brief = string(data)
 	}
-	if r.Access != "" && r.Access != "review" && r.Access != "edit" {
-		return out, false, team.Invalid("unknown task access")
+	if r.SourceMemberID == "" && r.Access != "review" && r.Access != "edit" {
+		return out, false, team.Invalid("choose review or edit access for the task")
+	}
+	if r.SourceMemberID != "" && r.SourceScope == "" {
+		return out, false, team.Invalid("peer requests must come from a task conversation")
+	}
+	if r.TimeoutMinutes < 0 || r.TimeoutMinutes > team.MaxHandoffMinutes || r.TimeoutMinutes > 0 && r.SourceMemberID == "" {
+		return out, false, team.Invalid("a peer request timeout is 1 to %d minutes", team.MaxHandoffMinutes)
 	}
 	if (r.Target != "" || r.WriteKey != "") && r.Access != "edit" || r.Access == "edit" && (r.WriteKey == "" || r.Target == "") || r.SourceMemberID != "" && r.Access != "" {
 		return out, false, team.Invalid("only the user can grant edit access to one named artifact")
@@ -159,14 +167,11 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			if target.ID == r.SourceMemberID {
 				return team.Invalid("choose another member; a member cannot send a request to itself")
 			}
-			sourceKey = r.SourceMemberID
-			if r.SourceScope != "" {
-				sourceKey = team.Identity(sourceKey, r.SourceScope)
-			}
+			sourceKey = team.Identity(r.SourceMemberID, r.SourceScope)
 		}
 		id := team.Identity(r.TeamID, sourceKey, key)
 		intent := fingerprint(target.ID, text)
-		if r.Access != "" {
+		if r.SourceMemberID == "" {
 			intent = team.Identity(intent, r.Access, r.Target, r.WriteKey)
 			if brief != "" {
 				intent = team.Identity(intent, brief)
@@ -178,12 +183,11 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			}
 			if r.SourceMemberID == "" {
 				var saved string
-				if existing.ScopeID != "" {
-					if err := tx.QueryRowContext(ctx, `SELECT submission FROM task_policies WHERE root=?`, existing.Root).Scan(&saved); err != nil {
-						return err
-					}
+				err := tx.QueryRowContext(ctx, `SELECT submission FROM task_policies WHERE root=?`, existing.Root).Scan(&saved)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
 				}
-				if existing.ScopeID == "" && r.Access != "" || existing.ScopeID != "" && intent != saved {
+				if intent != saved {
 					return team.Invalid("request id already used with different task permissions")
 				}
 			}
@@ -201,15 +205,12 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			out = team.Job{ID: id, TeamID: r.TeamID, MemberID: gone.memberID, SourceMemberID: r.SourceMemberID, Kind: team.KindRequest, Root: gone.root, Text: text, Status: gone.status}
 			return nil
 		}
-		root, parent := id, ""
-		scope := ""
-		if r.Access != "" {
-			scope = id
-		}
+		// Every request owns a new conversation, named by its own ID.
+		root, parent, scope := id, "", id
 		if r.SourceMemberID != "" {
-			// Only the sender's executing head job is a parent; a later queued
-			// job of the sender never changes attribution.
-			head, err := jobsTx(ctx, tx, `team_id=? AND member_id=? AND status NOT IN ('completed','failed','cancelled') ORDER BY seq LIMIT 1`, r.TeamID, r.SourceMemberID)
+			// Only the job executing in the sender's conversation is a parent;
+			// a later queued job there never changes attribution.
+			head, err := scopeHeadTx(ctx, tx, r.TeamID, r.SourceMemberID, r.SourceScope)
 			if err != nil {
 				return err
 			}
@@ -225,17 +226,11 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 				if policy.Cancelling {
 					return team.Invalid("task cancellation has started")
 				}
-				if head[0].ScopeID != "" {
-					scope = id
-				}
-			} else if r.SourceScope != "" || len(head) != 0 && head[0].Status == team.StatusCancelling {
+			} else {
 				return team.Invalid("the delegating turn is no longer running")
 			}
-		}
-		if r.SourceMemberID != "" {
-			// Retries are the user's decision and do not use the chain.
 			var chain, pending int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE team_id=? AND root=? AND kind='request' AND retry_of=''`, r.TeamID, root).Scan(&chain); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE team_id=? AND root=? AND kind='request'`, r.TeamID, root).Scan(&chain); err != nil {
 				return err
 			}
 			if chain >= team.MaxChainRequests {
@@ -249,20 +244,17 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			}
 		}
 		now := s.now()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,created_at,scope_id,profile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-			id, r.TeamID, target.ID, r.SourceMemberID, team.KindRequest, root, parent, text, team.StatusQueued, stamp(now), scope, target.Profile); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,created_at,scope_id,profile,timeout_minutes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, r.TeamID, target.ID, r.SourceMemberID, team.KindRequest, root, parent, text, team.StatusQueued, stamp(now), scope, target.Profile, r.TimeoutMinutes); err != nil {
 			return err
 		}
-		if r.Access != "" {
+		if r.SourceMemberID == "" {
 			if err := reserveArtifact(ctx, tx, root, r.WriteKey); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO task_policies(root,access,target,write_key,submission,brief) VALUES(?,?,?,?,?,?)`, root, r.Access, r.Target, r.WriteKey, intent, brief); err != nil {
 				return fmt.Errorf("reserve task artifact: %w", err)
 			}
-		}
-		if err := addMessageTx(ctx, tx, r.TeamID, team.Message{JobID: id, MemberID: target.ID, SourceMemberID: r.SourceMemberID, Kind: team.KindRequest, Text: text}, s.now()); err != nil {
-			return err
 		}
 		if err := eventTx(ctx, tx, r.TeamID, root, id, team.EventJob, team.StatusQueued, now); err != nil {
 			return err
@@ -292,33 +284,4 @@ func tombstoneTx(ctx context.Context, q querier, id string) (tombstone, bool, er
 func eventTx(ctx context.Context, tx *sql.Tx, teamID, root, jobID, kind, status string, now time.Time) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO events(team_id,root,job_id,kind,status,created_at) VALUES(?,?,?,?,?,?)`, teamID, root, jobID, kind, status, stamp(now))
 	return err
-}
-
-// addMessageTx appends to the shared record and keeps only the newest
-// messages; each job keeps its own bounded result independently.
-func addMessageTx(ctx context.Context, tx *sql.Tx, teamID string, m team.Message, now time.Time) error {
-	if _, err := tx.ExecContext(ctx, `INSERT INTO messages(team_id,job_id,member_id,source_member_id,kind,text,created_at) VALUES(?,?,?,?,?,?,?)`,
-		teamID, m.JobID, m.MemberID, m.SourceMemberID, m.Kind, m.Text, stamp(now)); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE team_id=? AND seq NOT IN (SELECT seq FROM messages WHERE team_id=? ORDER BY seq DESC LIMIT ?)`, teamID, teamID, team.MaxRetainedMessages)
-	return err
-}
-
-// Messages returns the retained shared record, oldest first.
-func (s *Store) Messages(ctx context.Context, teamID string) ([]team.Message, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT job_id,member_id,source_member_id,kind,text FROM messages WHERE team_id=? ORDER BY seq`, teamID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []team.Message
-	for rows.Next() {
-		var m team.Message
-		if err = rows.Scan(&m.JobID, &m.MemberID, &m.SourceMemberID, &m.Kind, &m.Text); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
 }

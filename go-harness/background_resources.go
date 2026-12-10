@@ -141,10 +141,36 @@ func executionMCPResources(ctx context.Context, manager *mcp.Manager, req harnes
 		generation = hooks.InputSource.ResourceGeneration
 	}
 	lease, err := manager.Acquire(ctx, ref.SessionID, ref.Descriptor, generation)
+	if errors.Is(err, harness.ErrResourcesWaiting) && rebindableClientMCP(req, ref) {
+		lease, err = acquireRebound(ctx, manager, *ref, generation)
+	}
 	if err != nil {
 		return nil, nil, errors.Join(harness.ErrResourcesWaiting, err)
 	}
 	return ref, lease, nil
+}
+
+// A team-controlled session belongs to a coordinator whose client MCP
+// servers keep no state outside their own store, and which reattaches the
+// same servers after it reconnects. Its checkpoint may then continue on the
+// replacement connection, provided the configuration fingerprint, schema,
+// server and tool lists are all identical to the pinned descriptor. Only
+// plain client servers qualify (descriptor version 1): bindings with saved
+// desktop programs, host recipes and every other session keep their exact
+// generation.
+func rebindableClientMCP(req harness.RunRequest, ref *harness.MCPResourceRef) bool {
+	return req.Session.ApprovalMode == harness.ApprovalTeam && ref.HostRecipeID == "" && ref.Descriptor.Version == 1
+}
+
+func acquireRebound(ctx context.Context, manager *mcp.Manager, ref harness.MCPResourceRef, pinned string) (*mcp.Lease, error) {
+	current, err := manager.Generation(ctx, ref.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if current == "" || current == pinned {
+		return nil, harness.ErrResourcesWaiting
+	}
+	return manager.Acquire(ctx, ref.SessionID, ref.Descriptor, current)
 }
 
 func (h *backgroundHost) initResourceStore(ctx context.Context) error {

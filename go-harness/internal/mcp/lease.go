@@ -372,6 +372,11 @@ type leasedTool struct {
 	process *desktopProcess
 }
 
+// MCPOrigin names the configured server and the server's own tool name.
+func (t *leasedTool) MCPOrigin() (server, tool string) {
+	return t.raw.endpoint.name, t.raw.original
+}
+
 func (t *leasedTool) CredentialScope(args string) (secrets.CredentialScope, error) {
 	return t.raw.CredentialScope(args)
 }

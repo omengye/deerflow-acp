@@ -29,7 +29,6 @@ CREATE TABLE IF NOT EXISTS teams (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,
 	goal TEXT NOT NULL,
-	state_revision INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS members (
@@ -39,7 +38,6 @@ CREATE TABLE IF NOT EXISTS members (
 	name TEXT NOT NULL,
 	profile TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
-	session_id TEXT NOT NULL DEFAULT '',
 	removed_at TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (team_id, id),
 	UNIQUE (team_id, name)
@@ -66,7 +64,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 	decision TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	completed_at TEXT,
-	retry_of TEXT NOT NULL DEFAULT '',
 	tools_used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(status) WHERE status NOT IN ('completed','failed','cancelled');
@@ -112,36 +109,6 @@ CREATE TABLE IF NOT EXISTS tombstones (
 	status TEXT NOT NULL,
 	task_status TEXT NOT NULL DEFAULT '',
 	purged_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS messages (
-	seq INTEGER PRIMARY KEY AUTOINCREMENT,
-	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-	job_id TEXT NOT NULL,
-	member_id TEXT NOT NULL,
-	source_member_id TEXT NOT NULL DEFAULT '',
-	kind TEXT NOT NULL,
-	text TEXT NOT NULL,
-	created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS messages_team ON messages(team_id, seq);
-CREATE TABLE IF NOT EXISTS state_entries (
-	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
-	id TEXT NOT NULL,
-	seq INTEGER NOT NULL,
-	kind TEXT NOT NULL,
-	title TEXT NOT NULL,
-	content TEXT NOT NULL,
-	status TEXT NOT NULL,
-	revision INTEGER NOT NULL,
-	created_by TEXT NOT NULL,
-	updated_by TEXT NOT NULL,
-	created_at TEXT NOT NULL,
-	updated_at TEXT NOT NULL,
-	source_member_id TEXT NOT NULL,
-	source_job_id TEXT NOT NULL DEFAULT '',
-	publish_stamp TEXT NOT NULL,
-	update_stamp TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (team_id, id)
 );`
 
 // Open creates or opens the database. WAL lets the service, CLI and tool
@@ -189,11 +156,12 @@ func migrate(db *sql.DB) error {
 	defer tx.Rollback()
 	for _, c := range []struct{ table, column, def string }{
 		{"members", "removed_at", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "retry_of", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "tools_used", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "scope_id", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "profile", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "approval_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "timeout_minutes", "INTEGER NOT NULL DEFAULT 0"},
+		{"jobs", "timed_out", "INTEGER NOT NULL DEFAULT 0"},
 		{"tombstones", "task_status", "TEXT NOT NULL DEFAULT ''"},
 		{"task_policies", "submission", "TEXT NOT NULL DEFAULT ''"},
 		{"task_policies", "artifact_sha256", "TEXT NOT NULL DEFAULT ''"},
@@ -212,8 +180,39 @@ func migrate(db *sql.DB) error {
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO task_artifact_leases(artifact,root) SELECT write_key,root FROM task_policies WHERE write_key<>''`); err != nil {
 		return err
 	}
+	if err := dropLegacyMode(tx); err != nil {
+		return err
+	}
+	// Each task conversation is a queue (see Executing).
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(team_id, member_id, scope_id, seq) WHERE status NOT IN ('completed','failed','cancelled')`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
+
+// dropLegacyMode retires the persistent-conversation mode: every job now runs
+// in an isolated task conversation. Unfinished jobs of that mode cannot be
+// continued, so they fail with a note; their history stays readable. The
+// shared message record and public state only fed that mode.
+func dropLegacyMode(tx *sql.Tx) error {
+	now := stamp(time.Now())
+	if _, err := tx.Exec(`INSERT INTO events(team_id,root,job_id,kind,status,created_at)
+		SELECT team_id,root,id,'job','failed',? FROM jobs WHERE scope_id='' AND status NOT IN ('completed','failed','cancelled') ORDER BY seq`, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status='failed',permission='',decision='',completed_at=?,error=? WHERE scope_id='' AND status NOT IN ('completed','failed','cancelled')`,
+		now, legacyJobNote); err != nil {
+		return err
+	}
+	for _, table := range []string{"messages", "state_entries"} {
+		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const legacyJobNote = "This request used the removed persistent member conversation mode and was not continued; submit it again as a task"
 
 func (s *Store) Close() error { return s.db.Close() }
 

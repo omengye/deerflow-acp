@@ -20,7 +20,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/config"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/service"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/store"
@@ -41,7 +40,7 @@ Usage:
   agent-team member add TEAM NAME=PROFILE[:DESCRIPTION]
   agent-team member remove TEAM MEMBER   (the member must have no unfinished jobs)
   agent-team member update TEAM MEMBER [--profile P] [--description D]
-  agent-team send TEAM MEMBER TEXT... [--request-id K] [--wait [--timeout D]]
+  agent-team send TEAM MEMBER TEXT... [--request-id K] [--edit ARTIFACT] [--wait [--timeout D]]
   agent-team task submit TEAM "@MEMBER task" --request-id K [--edit ARTIFACT]
   agent-team task show ROOT | task events ROOT [--after SEQ] [--limit N]
   agent-team task policy ROOT --revision N [--edit ARTIFACT]
@@ -50,10 +49,10 @@ Usage:
   agent-team wait JOB [--timeout D]      wait for the task JOB belongs to
   agent-team watch [TEAM] [--from SEQ]   follow changes as they happen
   agent-team result JOB [--json]         one job and its full answer
-  agent-team retry JOB [--yes] [--wait]  queue a failed or cancelled job again
-  agent-team cancel JOB
-  agent-team approve JOB [--option ID | --reject]
+  agent-team cancel JOB                  cancel the task JOB belongs to
 
+Every request runs as a task in new, isolated member conversations. A task
+is read-only unless --edit grants its assigned member one workspace file.
 --wait prints the task's answer: the root member's last answer once every
 handoff has finished. Exit codes: 0 completed, 1 error, 3 failed,
 4 cancelled, 5 needs approval, 6 blocked, 7 timed out, 8 expired history with unknown outcome.
@@ -101,8 +100,11 @@ func run(args []string, out io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if args[0] == "mcp" {
+	switch args[0] {
+	case "mcp":
 		return runMCP(ctx, args[1:])
+	case "approve", "retry":
+		return fmt.Errorf("%s was removed with the persistent member conversations; use agent-team task approve, or submit the task again", args[0])
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -172,28 +174,24 @@ func run(args []string, out io.Writer) error {
 		return c.wait(ctx, args[1:])
 	case "watch":
 		return c.watch(ctx, args[1:])
-	case "retry":
-		return c.retry(ctx, args[1:])
 	case "cancel":
 		return c.cancel(ctx, args[1:])
-	case "approve":
-		return c.approve(ctx, args[1:])
 	}
 	return fmt.Errorf("unknown command %q; run agent-team help", args[0])
 }
 
-// runMCP is started by a member daemon for one team member's session.
+// runMCP is started by a member daemon for one task conversation.
 func runMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	db := fs.String("db", "", "team database")
 	teamID := fs.String("team", "", "team ID")
 	memberID := fs.String("member", "", "member ID")
-	scope := fs.String("scope", "", "isolated request conversation")
+	scope := fs.String("scope", "", "isolated task conversation")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *db == "" || *teamID == "" || *memberID == "" {
-		return errors.New("mcp needs --db, --team and --member")
+	if *db == "" || *teamID == "" || *memberID == "" || *scope == "" {
+		return errors.New("mcp needs --db, --team, --member and --scope")
 	}
 	st, err := store.Open(*db)
 	if err != nil {
@@ -378,7 +376,7 @@ func (c *cli) member(ctx context.Context, args []string) error {
 		if asJSON {
 			return json.NewEncoder(c.out).Encode(m)
 		}
-		fmt.Fprintf(c.out, "%s left %s; its conversation remains in its daemon\n", m.Name, t.Name)
+		fmt.Fprintf(c.out, "%s left %s; its task conversations remain in their daemons\n", m.Name, t.Name)
 		return nil
 	case "update":
 		fs := flag.NewFlagSet("member update", flag.ContinueOnError)
@@ -475,10 +473,6 @@ func (c *cli) show(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := c.st.StateEntries(ctx, t.ID)
-	if err != nil {
-		return err
-	}
 	jobs, err := c.st.Jobs(ctx, t.ID)
 	if err != nil {
 		return err
@@ -486,7 +480,7 @@ func (c *cli) show(ctx context.Context, args []string) error {
 	if *asJSON {
 		enc := json.NewEncoder(c.out)
 		enc.SetIndent("", "  ")
-		return enc.Encode(map[string]any{"team": t, "members": members, "publicState": entries, "jobs": jobs})
+		return enc.Encode(map[string]any{"team": t, "members": members, "jobs": jobs})
 	}
 	names := map[string]string{"": "user"}
 	fmt.Fprintf(c.out, "Team %s  %s\nGoal: %s\n\nMembers:\n", t.ID, t.Name, t.Goal)
@@ -498,21 +492,11 @@ func (c *cli) show(ctx context.Context, args []string) error {
 			former = append(former, m.Name)
 			continue
 		}
-		session := m.SessionID
-		if session == "" {
-			session = "(no session yet)"
-		}
-		fmt.Fprintf(w, "  %s\t%s\tsession %s\t%s\n", m.Name, m.Profile, session, m.Description)
+		fmt.Fprintf(w, "  %s\t%s\t%s\n", m.Name, m.Profile, m.Description)
 	}
 	w.Flush()
 	if len(former) > 0 {
 		fmt.Fprintf(c.out, "Former members: %s\n", strings.Join(former, ", "))
-	}
-	if len(entries) > 0 {
-		fmt.Fprintf(c.out, "\nPublic state (revision %d):\n", t.StateRevision)
-		for _, e := range entries {
-			fmt.Fprintf(c.out, "  [%s r%d %s] %s — %s (by %s)\n", e.Kind, e.Revision, e.Status, e.Title, oneLine(e.Content), names[e.UpdatedBy])
-		}
 	}
 	fmt.Fprintln(c.out, "\nActivity:")
 	if hidden := hideOld(&jobs, *all); hidden > 0 {
@@ -526,7 +510,7 @@ func (c *cli) show(ctx context.Context, args []string) error {
 			detail = *j.Result
 		}
 		if j.Status == team.StatusWaitingInput && j.Permission != "" {
-			detail = "needs approval: agent-team approve " + j.ID[:8]
+			detail = fmt.Sprintf("needs approval: agent-team task approve %s --version %d", j.ID[:8], j.ApprovalVersion)
 		}
 		detail, _ = team.Truncate(oneLine(detail), 100)
 		fmt.Fprintf(w, "  %s\t%s\t%s → %s\t%s\t%s\n", j.ID[:8], j.Kind, from, names[j.MemberID], j.Status, detail)
@@ -577,13 +561,16 @@ func (c *cli) delete(ctx context.Context, args []string) error {
 	if err = c.st.DeleteTeam(ctx, t.ID); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "team %s deleted; member conversations remain in their daemons\n", t.ID)
+	fmt.Fprintf(c.out, "team %s deleted; task conversations remain in their daemons\n", t.ID)
 	return nil
 }
 
+// send submits a task, read-only unless --edit grants one workspace file.
+// MEMBER may also be written as an @assignment at the start of the text.
 func (c *cli) send(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	key := fs.String("request-id", "", "idempotency key (default: random)")
+	edit := fs.String("edit", "", "let the member edit this workspace-relative file")
 	wait := fs.Bool("wait", false, "wait for the task, including the member's handoffs, and print its answer")
 	timeout := fs.Duration("timeout", 0, "with --wait, give up after this long")
 	if err := fs.Parse(reorder(args)); err != nil {
@@ -599,19 +586,28 @@ func (c *cli) send(ctx context.Context, args []string) error {
 	if *key == "" {
 		*key = randomKey()
 	}
-	r := store.EnqueueRequest{TeamID: t.ID, Member: fs.Arg(1), Text: strings.Join(fs.Args()[2:], " "), RequestKey: *key}
-	if strings.HasPrefix(fs.Arg(1), "@") {
-		members, err := c.st.Members(ctx, t.ID)
-		if err != nil {
-			return err
-		}
-		m, body, err := assignment(members, strings.Join(fs.Args()[1:], " "))
-		if err != nil {
-			return err
-		}
-		r.Member, r.Text, r.Access = m.ID, body, "review"
+	members, err := c.st.Members(ctx, t.ID)
+	if err != nil {
+		return err
 	}
-	job, _, err := c.st.Enqueue(ctx, r)
+	var m team.Member
+	var body string
+	if strings.HasPrefix(fs.Arg(1), "@") {
+		if m, body, err = assignment(members, strings.Join(fs.Args()[1:], " ")); err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		if m, ok = store.FindMember(members, fs.Arg(1)); !ok {
+			return fmt.Errorf("%s has no member %q", t.Name, fs.Arg(1))
+		}
+		body = strings.Join(fs.Args()[2:], " ")
+	}
+	access, lease, err := c.grant(m, *edit)
+	if err != nil {
+		return err
+	}
+	job, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: t.ID, Member: m.ID, Text: body, RequestKey: *key, Access: access, Target: *edit, WriteKey: lease})
 	if err != nil {
 		return err
 	}
@@ -634,66 +630,26 @@ func (c *cli) job(ctx context.Context, args []string, name string) (team.Job, er
 	return j, err
 }
 
+// cancel stops the whole task a job belongs to, including its handoffs.
 func (c *cli) cancel(ctx context.Context, args []string) error {
-	j, err := c.job(ctx, args, "cancel")
+	if len(args) != 1 {
+		return errors.New("cancel needs JOB")
+	}
+	root, err := c.st.WaitRoot(ctx, args[0])
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("job %q not found", args[0])
+	}
 	if err != nil {
 		return err
 	}
-	if j, err = c.st.Cancel(ctx, j.ID); err != nil {
+	if err = c.st.CancelTask(ctx, root); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.out, "job %s %s\n", j.ID, j.Status)
-	return nil
-}
-
-func (c *cli) approve(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
-	option := fs.String("option", "", "permission option ID to select")
-	reject := fs.Bool("reject", false, "reject the request")
-	if err := fs.Parse(reorder(args)); err != nil {
-		return err
-	}
-	j, err := c.job(ctx, fs.Args(), "approve")
+	t, err := c.st.Task(ctx, root)
 	if err != nil {
 		return err
 	}
-	if j.Status != team.StatusWaitingInput || j.Permission == "" {
-		return fmt.Errorf("job %s is not waiting for an approval (status %s)", j.ID, j.Status)
-	}
-	var req struct {
-		Title       string                 `json:"title"`
-		Description string                 `json:"description"`
-		Options     []acp.PermissionOption `json:"options"`
-	}
-	if err = json.Unmarshal([]byte(j.Permission), &req); err != nil {
-		return err
-	}
-	if !*reject && *option == "" {
-		fmt.Fprintf(c.out, "%s\n%s\nOptions:\n", req.Title, req.Description)
-		for _, o := range req.Options {
-			fmt.Fprintf(c.out, "  --option %s\t%s (%s)\n", o.OptionID, o.Name, o.Kind)
-		}
-		fmt.Fprintln(c.out, "  --reject")
-		return nil
-	}
-	decision := "reject"
-	if !*reject {
-		known := false
-		for _, o := range req.Options {
-			known = known || o.OptionID == *option
-		}
-		if !known {
-			return fmt.Errorf("option %q was not offered", *option)
-		}
-		decision = *option
-	}
-	if j.ScopeID != "" {
-		return errors.New("use task approve with the displayed approval version")
-	}
-	if _, err = c.st.Decide(ctx, j.ID, decision, j.ApprovalVersion); err != nil {
-		return err
-	}
-	fmt.Fprintf(c.out, "job %s decision recorded: %s\n", j.ID, decision)
+	fmt.Fprintf(c.out, "task %s %s\n", short(root), t.Status)
 	return nil
 }
 
@@ -721,7 +677,7 @@ func reorder(args []string) []string {
 
 func takesValue(flagName string) bool {
 	switch strings.TrimLeft(flagName, "-") {
-	case "json", "reject", "wait", "yes", "all":
+	case "json", "reject", "wait", "all":
 		return false
 	}
 	return true

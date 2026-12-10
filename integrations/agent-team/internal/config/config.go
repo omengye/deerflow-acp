@@ -18,9 +18,8 @@ import (
 )
 
 const (
-	PermissionAsk       = "ask"
-	PermissionDeny      = "deny"
-	PermissionAllowOnce = "allow_once"
+	PermissionAsk  = "ask"
+	PermissionDeny = "deny"
 )
 
 type Config struct {
@@ -38,6 +37,11 @@ type Config struct {
 	// HistoryRetentionDays removes handoff chains whose jobs all finished
 	// that many days ago; unset selects 90 and 0 keeps them.
 	HistoryRetentionDays *int `toml:"history_retention_days"`
+	// HandoffTimeoutMinutes is how long a member waits for a peer request's
+	// answer before it receives a timeout receipt and the request is
+	// cancelled; unset selects 120 and 0 waits indefinitely. A send_member
+	// call may set its own timeout.
+	HandoffTimeoutMinutes *int `toml:"handoff_timeout_minutes"`
 	// Log is the service log file; empty logs to stderr.
 	Log      string             `toml:"log"`
 	Profiles map[string]Profile `toml:"profiles"`
@@ -67,8 +71,9 @@ type Profile struct {
 	// Workspace is the session working directory; members of a team that
 	// share files should share a workspace.
 	Workspace string `toml:"workspace"`
-	// Permission decides tool approval requests: ask (default) waits for
-	// `agent-team approve`, deny rejects, allow_once approves once.
+	// Permission decides writes to a task's granted artifact: ask (default)
+	// waits for `agent-team task approve`, deny rejects every tool request.
+	// Other tool requests are always rejected.
 	Permission          string `toml:"permission"`
 	StartTimeoutSeconds int    `toml:"start_timeout_seconds"`
 	// BridgeLog receives the Bridge's stderr; empty discards it.
@@ -134,6 +139,13 @@ func (c *Config) normalize() error {
 	if *c.HistoryRetentionDays < 0 {
 		return errors.New("history_retention_days must not be negative")
 	}
+	if c.HandoffTimeoutMinutes == nil {
+		minutes := 120
+		c.HandoffTimeoutMinutes = &minutes
+	}
+	if *c.HandoffTimeoutMinutes < 0 || *c.HandoffTimeoutMinutes > 24*60 {
+		return errors.New("handoff_timeout_minutes must be 0 to 1440")
+	}
 	if c.MCPCommand == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -185,9 +197,11 @@ func (c *Config) normalize() error {
 		switch p.Permission {
 		case "":
 			p.Permission = PermissionAsk
-		case PermissionAsk, PermissionDeny, PermissionAllowOnce:
+		case PermissionAsk, PermissionDeny:
+		case "allow_once":
+			return fmt.Errorf("profile %q: permission allow_once was removed with the persistent member conversations; use ask (each write needs a one-use approval) or deny", name)
 		default:
-			return fmt.Errorf("profile %q permission must be ask, deny or allow_once", name)
+			return fmt.Errorf("profile %q permission must be ask or deny", name)
 		}
 		if p.StartTimeoutSeconds == 0 {
 			p.StartTimeoutSeconds = 120
@@ -213,6 +227,14 @@ func (c *Config) Retention() time.Duration {
 		return 0
 	}
 	return time.Duration(*c.HistoryRetentionDays) * 24 * time.Hour
+}
+
+// HandoffTimeout is the default wait for a peer request; 0 waits indefinitely.
+func (c *Config) HandoffTimeout() time.Duration {
+	if c.HandoffTimeoutMinutes == nil {
+		return 0
+	}
+	return time.Duration(*c.HandoffTimeoutMinutes) * time.Minute
 }
 
 func (c *Config) DrainTimeout() time.Duration {

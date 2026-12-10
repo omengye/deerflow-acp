@@ -73,9 +73,6 @@ func TestCancelWholeChainRacesWithAdmissionAndLateDelegation(t *testing.T) {
 		}
 		cursor = page[0].Seq
 	}
-	if _, _, err = st.Retry(ctx, sibling.ID); err == nil {
-		t.Fatal("retry entered cancelled task")
-	}
 }
 
 func TestApprovalInstanceRevocationAndWriterLease(t *testing.T) {

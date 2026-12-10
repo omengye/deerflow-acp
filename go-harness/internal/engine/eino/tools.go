@@ -17,6 +17,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"github.com/tidwall/sjson"
@@ -47,6 +48,8 @@ type toolMiddleware struct {
 	outputBytes      int
 	vault            *secrets.Vault
 	disallowSecrets  bool
+	mcp              *mcp.Lease                 // MCP origins of discovered tools
+	origins          map[string]mcp.CatalogTool // MCP origins of bound tools
 }
 
 // Run after tool-providing middleware so a role's allowlist also governs
