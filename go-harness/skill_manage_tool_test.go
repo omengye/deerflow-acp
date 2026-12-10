@@ -63,6 +63,9 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 				limits.MaxModelCalls = 1
 			}
 			cfg.Budget = &limits
+			// A call to a model without a known output limit holds the whole
+			// remaining budget, which would starve the concurrent background role.
+			cfg.ModelOutputLimits = fixtureModelOutputLimits(4096, "parent", "child")
 			var mu sync.Mutex
 			calls := map[string]int{}
 			var toolResult string
