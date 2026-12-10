@@ -119,7 +119,7 @@ func sameRoster(a, b []team.Member) bool {
 func teamTx(ctx context.Context, q querier, id string) (team.Team, error) {
 	var t team.Team
 	var created string
-	err := q.QueryRowContext(ctx, `SELECT id,name,goal,state_revision,created_at FROM teams WHERE id=?`, id).Scan(&t.ID, &t.Name, &t.Goal, &t.StateRevision, &created)
+	err := q.QueryRowContext(ctx, `SELECT id,name,goal,created_at FROM teams WHERE id=?`, id).Scan(&t.ID, &t.Name, &t.Goal, &created)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -134,7 +134,7 @@ func membersTx(ctx context.Context, q querier, teamID string) ([]team.Member, er
 }
 
 func queryMembers(ctx context.Context, q querier, where string, args ...any) ([]team.Member, error) {
-	rows, err := q.QueryContext(ctx, `SELECT team_id,id,name,profile,description,session_id,removed_at FROM members WHERE `+where, args...)
+	rows, err := q.QueryContext(ctx, `SELECT team_id,id,name,profile,description,removed_at FROM members WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +143,7 @@ func queryMembers(ctx context.Context, q querier, where string, args ...any) ([]
 	for rows.Next() {
 		var m team.Member
 		var removed string
-		if err = rows.Scan(&m.TeamID, &m.ID, &m.Name, &m.Profile, &m.Description, &m.SessionID, &removed); err != nil {
+		if err = rows.Scan(&m.TeamID, &m.ID, &m.Name, &m.Profile, &m.Description, &removed); err != nil {
 			return nil, err
 		}
 		m.Removed = removed != ""
@@ -181,7 +181,7 @@ func (s *Store) FindTeam(ctx context.Context, ref string) (team.Team, error) {
 }
 
 func (s *Store) Teams(ctx context.Context) ([]team.Team, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,goal,state_revision,created_at FROM teams ORDER BY created_at, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,goal,created_at FROM teams ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +190,7 @@ func (s *Store) Teams(ctx context.Context) ([]team.Team, error) {
 	for rows.Next() {
 		var t team.Team
 		var created string
-		if err = rows.Scan(&t.ID, &t.Name, &t.Goal, &t.StateRevision, &created); err != nil {
+		if err = rows.Scan(&t.ID, &t.Name, &t.Goal, &created); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = parseTime(created)
@@ -220,30 +220,6 @@ func FindMember(members []team.Member, ref string) (team.Member, bool) {
 	return team.Member{}, false
 }
 
-// MemberProfiles maps team/member IDs to profile names for scheduling.
-func (s *Store) MemberProfiles(ctx context.Context) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT team_id,id,profile FROM members`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var t, id, p string
-		if err = rows.Scan(&t, &id, &p); err != nil {
-			return nil, err
-		}
-		out[t+"/"+id] = p
-	}
-	return out, rows.Err()
-}
-
-// SetMemberSession records the member's DeerFlow session.
-func (s *Store) SetMemberSession(ctx context.Context, teamID, memberID, sessionID string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE members SET session_id=? WHERE team_id=? AND id=?`, sessionID, teamID, memberID)
-	return err
-}
-
 // DeleteTeam removes plugin records only; member conversations stay in their
 // daemons. Unfinished jobs must be cancelled first.
 func (s *Store) DeleteTeam(ctx context.Context, teamID string) error {
@@ -264,8 +240,7 @@ func (s *Store) DeleteTeam(ctx context.Context, teamID string) error {
 }
 
 // AddMember adds a member to a team, or brings back a removed member with
-// the same name in a new conversation. Repeating an identical addition
-// returns the member unchanged.
+// the same name. Repeating an identical addition returns the member unchanged.
 func (s *Store) AddMember(ctx context.Context, teamID string, nm NewMember) (team.Member, bool, error) {
 	m, err := newMember(teamID, nm)
 	if err != nil {
@@ -294,10 +269,8 @@ func (s *Store) AddMember(ctx context.Context, teamID string, nm NewMember) (tea
 		if err = tx.QueryRowContext(ctx, `SELECT coalesce(max(seq),-1)+1 FROM members WHERE team_id=?`, teamID).Scan(&seq); err != nil {
 			return err
 		}
-		// A returning member starts a new conversation: its old session may
-		// belong to another daemon and holds context it was removed from.
 		if _, err = tx.ExecContext(ctx, `INSERT INTO members(team_id,id,seq,name,profile,description) VALUES(?,?,?,?,?,?)
-			ON CONFLICT(team_id,id) DO UPDATE SET seq=excluded.seq,name=excluded.name,profile=excluded.profile,description=excluded.description,session_id='',removed_at=''`,
+			ON CONFLICT(team_id,id) DO UPDATE SET seq=excluded.seq,name=excluded.name,profile=excluded.profile,description=excluded.description,removed_at=''`,
 			teamID, m.ID, seq, m.Name, m.Profile, m.Description); err != nil {
 			return err
 		}
@@ -330,18 +303,18 @@ func (s *Store) RemoveMember(ctx context.Context, teamID, ref string) (team.Memb
 		if err = idleTx(ctx, tx, m); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE members SET removed_at=?,session_id='' WHERE team_id=? AND id=?`, stamp(s.now()), teamID, m.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE members SET removed_at=? WHERE team_id=? AND id=?`, stamp(s.now()), teamID, m.ID); err != nil {
 			return err
 		}
 		return eventTx(ctx, tx, teamID, "", "", team.EventMember, "left", s.now())
 	})
-	m.Removed, m.SessionID = err == nil, ""
+	m.Removed = err == nil
 	return m, err
 }
 
 // UpdateMember changes a member's description, which applies from its next
-// job, or its profile. A new profile is another daemon, so the member must
-// be idle and starts a new conversation there.
+// job, or its profile. Jobs keep the profile they were queued with, so the
+// member must be idle to move to another daemon.
 func (s *Store) UpdateMember(ctx context.Context, teamID, ref string, profile, desc *string) (team.Member, error) {
 	var m team.Member
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -367,10 +340,10 @@ func (s *Store) UpdateMember(ctx context.Context, teamID, ref string, profile, d
 				if err = idleTx(ctx, tx, m); err != nil {
 					return err
 				}
-				m.Profile, m.SessionID = p, ""
+				m.Profile = p
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE members SET profile=?,description=?,session_id=? WHERE team_id=? AND id=?`, m.Profile, m.Description, m.SessionID, teamID, m.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE members SET profile=?,description=? WHERE team_id=? AND id=?`, m.Profile, m.Description, teamID, m.ID); err != nil {
 			return err
 		}
 		if err = checkBudgetTx(ctx, tx, teamID); err != nil {

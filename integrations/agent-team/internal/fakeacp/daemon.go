@@ -34,6 +34,9 @@ type Daemon struct {
 	// RefuseResume makes resume fail as the real daemon does for a run whose
 	// client MCP connection ended: the run stays waiting until cancelled.
 	RefuseResume string
+	// NoTeamMode rejects the team-controlled approval mode, like a daemon
+	// that predates it.
+	NoTeamMode bool
 
 	mu       sync.Mutex
 	next     int
@@ -47,11 +50,16 @@ type Daemon struct {
 }
 
 type session struct {
-	id      string
-	cwd     string
-	mcp     []mcpServer
-	owner   *Conn
-	running *Run
+	id       string
+	cwd      string
+	mcp      []mcpServer
+	owner    *Conn
+	running  *Run
+	approval string
+}
+
+func (s *session) options() map[string]any {
+	return map[string]any{"configOptions": []map[string]any{{"configId": "approval", "type": "id", "currentValue": s.approval}}}
 }
 
 type mcpServer struct {
@@ -110,6 +118,27 @@ func (d *Daemon) SessionMCP(id string) []string {
 		return append([]string{s.mcp[0].Command}, s.mcp[0].Args...)
 	}
 	return nil
+}
+
+// Sessions returns the IDs of every session created so far.
+func (d *Daemon) Sessions() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, 0, len(d.sessions))
+	for id := range d.sessions {
+		out = append(out, id)
+	}
+	return out
+}
+
+// Approval returns a session's approval mode.
+func (d *Daemon) Approval(id string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s := d.sessions[id]; s != nil {
+		return s.approval
+	}
+	return ""
 }
 
 // Runs returns a snapshot of the runs.
@@ -303,10 +332,29 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 		return map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{}, "mcp": map[string]any{"stdio": map[string]any{}}}}, "_meta": meta}, 0, ""
 	case "session/new":
 		d.mu.Lock()
-		s := &session{id: d.id("s"), cwd: p.Cwd, mcp: p.MCP, owner: c}
+		s := &session{id: d.id("s"), cwd: p.Cwd, mcp: p.MCP, owner: c, approval: "ask"}
 		d.sessions[s.id] = s
 		d.mu.Unlock()
-		return map[string]any{"sessionId": s.id}, 0, ""
+		out := s.options()
+		out["sessionId"] = s.id
+		return out, 0, ""
+	case "session/set_config_option":
+		var o struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(raw, &o)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		s := d.sessions[p.SessionID]
+		if s == nil || s.owner != c {
+			return nil, -32002, "Session not found"
+		}
+		if o.ConfigID != "approval" || d.NoTeamMode && o.Value == "team_controlled" {
+			return nil, -32602, "unsupported config option"
+		}
+		s.approval = o.Value
+		return s.options(), 0, ""
 	case "session/resume":
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -318,7 +366,7 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 			return nil, -32603, "session is attached elsewhere"
 		}
 		s.owner, s.mcp = c, p.MCP
-		return map[string]any{}, 0, ""
+		return s.options(), 0, ""
 	case "session/close":
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -541,12 +589,41 @@ func (r *Run) ToolCall(name string) {
 }
 
 // Permission asks the client to approve a tool and returns the selected
-// option ID, or "cancelled".
-func (r *Run) Permission(title string) string {
-	raw, ok := r.conn.request("session/request_permission", map[string]any{
+// option ID, or "cancelled". A path describes a file tool's target, like the
+// daemon's tool call subject.
+func (r *Run) Permission(title string, path ...string) string {
+	params := map[string]any{
+		"sessionId": r.Session, "title": title,
+		"options": []map[string]string{{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, {"optionId": "always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
+	}
+	if len(path) > 0 {
+		params["subject"] = map[string]any{"type": "tool_call", "toolCall": map[string]any{"title": title, "rawInput": map[string]string{"path": path[0]}}}
+	}
+	raw, ok := r.conn.request("session/request_permission", params)
+	if !ok {
+		return "cancelled"
+	}
+	var out struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Outcome.Outcome == "selected" {
+		return out.Outcome.OptionID
+	}
+	return "cancelled"
+}
+
+// MCPPermission asks to run an MCP tool whose origin the daemon reports.
+func (r *Run) MCPPermission(title, server, tool string) string {
+	params := map[string]any{
 		"sessionId": r.Session, "title": title,
 		"options": []map[string]string{{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
-	})
+		"_meta":   map[string]any{"io.github.omengye.deerflow/extensions": map[string]string{"mcpServer": server, "mcpTool": tool}},
+	}
+	raw, ok := r.conn.request("session/request_permission", params)
 	if !ok {
 		return "cancelled"
 	}
@@ -596,7 +673,7 @@ func (r *Run) Tool(name string, args map[string]any) (string, bool, error) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	server := (&tools.Server{Store: st, TeamID: flags["--team"], MemberID: flags["--member"]}).New()
+	server := (&tools.Server{Store: st, TeamID: flags["--team"], MemberID: flags["--member"], ScopeID: flags["--scope"]}).New()
 	st1, ct := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st1, nil)
 	if err != nil {

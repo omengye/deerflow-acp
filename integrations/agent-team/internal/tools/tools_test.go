@@ -41,9 +41,9 @@ func call(t *testing.T, s *tools.Server, name string, args map[string]any) (stri
 	return text.String(), res.IsError
 }
 
-// A member removed from the team loses its tools, even though its daemon
-// conversation, and the tool server bound to it, may still be open.
-func TestRemovedMemberCannotUseTeamTools(t *testing.T) {
+// A task conversation keeps its tools only while its turn executes: the
+// daemon may keep the conversation, and its tool server, open afterwards.
+func TestToolsStopWhenTheTurnEnds(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "team.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
@@ -54,18 +54,31 @@ func TestRemovedMemberCannotUseTeamTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	members, _ := st.Members(ctx, tm.ID)
-	s := &tools.Server{Store: st, TeamID: tm.ID, MemberID: members[2].ID}
-	if text, isErr := call(t, s, "read_team_context", nil); isErr {
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "check", RequestKey: "r", Access: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Freeze(ctx, j.ID, "isolated", "frozen"); err != nil {
+		t.Fatal(err)
+	}
+	s := &tools.Server{Store: st, TeamID: tm.ID, MemberID: j.MemberID, ScopeID: j.ID}
+	if text, isErr := call(t, s, "read_team_context", nil); isErr || !strings.Contains(text, `"goal":"goal"`) {
 		t.Fatalf("member read failed: %s", text)
+	}
+	other := &tools.Server{Store: st, TeamID: tm.ID, MemberID: j.MemberID, ScopeID: "another-task"}
+	if text, isErr := call(t, other, "read_team_context", nil); !isErr || !strings.Contains(text, "no longer executing") {
+		t.Fatalf("a foreign scope was served: %v %q", isErr, text)
+	}
+	if _, err = st.Finish(ctx, j.ID, "completed", "done", ""); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = st.RemoveMember(ctx, tm.ID, "C"); err != nil {
 		t.Fatal(err)
 	}
-	publish := map[string]any{"request_id": "x", "kind": "finding", "title": "t", "content": "c"}
-	for name, args := range map[string]map[string]any{"read_team_context": nil, "publish_team_state": publish} {
-		if text, isErr := call(t, s, name, args); !isErr || !strings.Contains(text, "no longer a member") {
-			t.Fatalf("%s after removal = %v %q", name, isErr, text)
+	send := map[string]any{"member": "A", "text": "late", "request_id": "late"}
+	for name, args := range map[string]map[string]any{"read_team_context": nil, "send_member": send} {
+		if text, isErr := call(t, s, name, args); !isErr || !strings.Contains(text, "no longer executing") {
+			t.Fatalf("%s after the turn = %v %q", name, isErr, text)
 		}
 	}
 }
@@ -81,7 +94,7 @@ func TestScopedToolsKeepUnrelatedEvidenceOutOfReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "private prior verdict", RequestKey: "old"})
+	old, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "private prior verdict", RequestKey: "old", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +136,14 @@ func TestReadTeamResultPagesTheFullAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	members, _ := st.Members(ctx, tm.ID)
-	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", Text: "report", RequestKey: "r"})
+	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "summarise", RequestKey: "root", Access: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Freeze(ctx, root.ID, "isolated", "frozen"); err != nil {
+		t.Fatal(err)
+	}
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: root.MemberID, SourceScope: root.ID, Text: "report", RequestKey: "r"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +153,7 @@ func TestReadTeamResultPagesTheFullAnswer(t *testing.T) {
 	if _, err = st.Finish(ctx, j.ID, "completed", answer, ""); err != nil {
 		t.Fatal(err)
 	}
-	s := &tools.Server{Store: st, TeamID: tm.ID, MemberID: members[0].ID}
+	s := &tools.Server{Store: st, TeamID: tm.ID, MemberID: root.MemberID, ScopeID: root.ID}
 	var got strings.Builder
 	offset := 0
 	for pages := 0; ; pages++ {

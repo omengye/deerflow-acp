@@ -13,7 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
-// Exit codes of send --wait, wait and retry --wait, so scripts can tell the
+// Exit codes of send --wait and wait, so scripts can tell the
 // outcome of a task apart from a usage error (1).
 const (
 	exitFailed         = 3
@@ -105,11 +105,7 @@ func (c *cli) report(ctx context.Context, t team.Task) (bool, error) {
 	switch t.Status {
 	case team.StatusWaitingInput:
 		for _, j := range t.Waiting {
-			if j.ScopeID != "" {
-				fmt.Fprintf(os.Stderr, "job %s needs approval: agent-team task approve %s --version %d --option ID | --reject\n", short(j.ID), short(j.ID), j.ApprovalVersion)
-			} else {
-				fmt.Fprintf(os.Stderr, "job %s needs approval: agent-team approve %s --option ID | --reject\n", short(j.ID), short(j.ID))
-			}
+			fmt.Fprintf(os.Stderr, "job %s needs approval: agent-team task approve %s --version %d --option ID | --reject\n", short(j.ID), short(j.ID), j.ApprovalVersion)
 			if j.Permission != "" {
 				fmt.Fprintf(os.Stderr, "  request: %s\n", oneLine(j.Permission))
 			}
@@ -119,7 +115,7 @@ func (c *cli) report(ctx context.Context, t team.Task) (bool, error) {
 		for _, j := range t.Blocked {
 			fmt.Fprintf(os.Stderr, "job %s is blocked: %s\n", short(j.ID), j.Error)
 		}
-		return true, exitError{exitBlocked, "restart serve after resolving it, or cancel the job"}
+		return true, exitError{exitBlocked, "restart serve after resolving it, or cancel the task"}
 	case team.StatusRunning, team.StatusCancelling:
 		return false, nil
 	}
@@ -149,7 +145,7 @@ func (c *cli) report(ctx context.Context, t team.Task) (bool, error) {
 	if t.Answer.Error != "" {
 		msg += ": " + t.Answer.Error
 	}
-	return true, exitError{exitFailed, msg + "\nretry with: agent-team retry " + short(t.Answer.ID)}
+	return true, exitError{exitFailed, msg + "\nsubmit the task again with a new --request-id to retry it"}
 }
 
 func (c *cli) progress(ctx context.Context, e team.Event, names map[string]string) {
@@ -259,36 +255,6 @@ func (c *cli) progressTo(ctx context.Context, e team.Event, names map[string]str
 	fmt.Fprintf(c.out, "#%d %s  %s\n", e.Seq, e.At.Local().Format("15:04:05"), line)
 }
 
-func (c *cli) retry(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("retry", flag.ContinueOnError)
-	yes := fs.Bool("yes", false, "retry even though the failed attempt started tools")
-	wait := fs.Bool("wait", false, "wait for the task to finish")
-	timeout := fs.Duration("timeout", 0, "with --wait, give up after this long")
-	if err := fs.Parse(reorder(args)); err != nil {
-		return err
-	}
-	orig, err := c.job(ctx, fs.Args(), "retry")
-	if err != nil {
-		return err
-	}
-	if orig.ToolsUsed && !*yes {
-		return fmt.Errorf("the failed attempt of job %s started tools, so retrying may repeat their effects; check them first (agent-team result %s), then rerun with --yes", short(orig.ID), short(orig.ID))
-	}
-	j, created, err := c.st.Retry(ctx, orig.ID)
-	if err != nil {
-		return err
-	}
-	if created {
-		fmt.Fprintf(c.out, "job %s queued (retry of %s)\n", j.ID, short(orig.ID))
-	} else {
-		fmt.Fprintf(c.out, "job %s already retries %s: %s\n", j.ID, short(orig.ID), j.Status)
-	}
-	if *wait {
-		return c.waitTask(ctx, j.Root, *timeout)
-	}
-	return nil
-}
-
 func (c *cli) updateTeam(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("team update", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -355,14 +321,11 @@ func (c *cli) result(ctx context.Context, args []string) error {
 		from = c.memberName(ctx, j.TeamID, j.SourceMemberID, names)
 	}
 	fmt.Fprintf(c.out, "job %s  %s  %s → %s  %s\n", j.ID, j.Kind, from, c.memberName(ctx, j.TeamID, j.MemberID, names), j.Status)
-	if j.RetryOf != "" {
-		fmt.Fprintf(c.out, "retry of %s\n", short(j.RetryOf))
-	}
 	if j.Error != "" {
 		fmt.Fprintf(c.out, "note: %s\n", j.Error)
 	}
 	if j.ToolsUsed && team.Terminal(j.Status) && j.Status != team.StatusCompleted {
-		fmt.Fprintln(c.out, "the run started tools before it ended; check their effects before retrying")
+		fmt.Fprintln(c.out, "the run started tools before it ended; check their effects before submitting it again")
 	}
 	if answer != "" {
 		fmt.Fprintf(c.out, "\n%s\n", answer)

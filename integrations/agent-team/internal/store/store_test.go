@@ -31,9 +31,32 @@ func open(t *testing.T) (*store.Store, team.Team, []team.Member) {
 	return st, tm, members
 }
 
+// fill completes a request the way its sender would: a user request starts
+// a review task unless it names its access, and a peer request comes from
+// the task conversation its sender is executing.
+func fill(t *testing.T, st *store.Store, r store.EnqueueRequest) store.EnqueueRequest {
+	t.Helper()
+	if r.SourceMemberID == "" && r.Access == "" {
+		r.Access = "review"
+	}
+	if r.SourceMemberID != "" && r.SourceScope == "" {
+		jobs, err := st.Jobs(context.Background(), r.TeamID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range jobs {
+			if j.MemberID == r.SourceMemberID && (j.Status == team.StatusSubmitting || j.Status == team.StatusRunning) {
+				r.SourceScope = j.ScopeID
+				break
+			}
+		}
+	}
+	return r
+}
+
 func enqueue(t *testing.T, st *store.Store, r store.EnqueueRequest) team.Job {
 	t.Helper()
-	j, _, err := st.Enqueue(context.Background(), r)
+	j, _, err := st.Enqueue(context.Background(), fill(t, st, r))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,12 +103,73 @@ func TestDatabasePathPreservesReservedURICharacters(t *testing.T) {
 func TestEnqueueIsIdempotentPerSourceAndKey(t *testing.T) {
 	st, tm, _ := open(t)
 	first := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "task", RequestKey: "r1"})
-	again, created, err := st.Enqueue(context.Background(), store.EnqueueRequest{TeamID: tm.ID, Member: "a", Text: "task", RequestKey: "r1"})
+	again, created, err := st.Enqueue(context.Background(), fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "a", Text: "task", RequestKey: "r1"}))
 	if err != nil || created || again.ID != first.ID {
 		t.Fatalf("retry = %v %v %v", again.ID, created, err)
 	}
-	if _, _, err = st.Enqueue(context.Background(), store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "other", RequestKey: "r1"}); !errors.Is(err, team.ErrInvalid) {
+	if _, _, err = st.Enqueue(context.Background(), fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "other", RequestKey: "r1"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("key reuse = %v", err)
+	}
+}
+
+// Every request is a task conversation: the user names the task's access,
+// and a member delegates only from the task conversation it is executing.
+func TestEveryRequestIsAnIsolatedTask(t *testing.T) {
+	st, tm, m := open(t)
+	ctx := context.Background()
+	if _, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "no access", RequestKey: "u0"}); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("user request without access = %v", err)
+	}
+	root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "start", RequestKey: "u"})
+	if root.ScopeID != root.ID || root.Profile != "p" {
+		t.Fatalf("root scope %q profile %q", root.ScopeID, root.Profile)
+	}
+	if _, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, Text: "idle", RequestKey: "p0"}); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("peer request without a task conversation = %v", err)
+	}
+	run(t, st, root.ID)
+	if _, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, SourceScope: "another", Text: "foreign", RequestKey: "p1"}); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("peer request from a foreign conversation = %v", err)
+	}
+	peer := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, Text: "check", RequestKey: "p2"})
+	if peer.ScopeID != peer.ID || peer.Root != root.ID || peer.ParentID != root.ID {
+		t.Fatalf("peer request %+v", peer)
+	}
+	if _, err := st.Finish(ctx, peer.ID, team.StatusCompleted, "checked", ""); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := st.Job(ctx, team.Identity(peer.ID, "receipt"))
+	if err != nil || receipt.ScopeID != root.ID || receipt.MemberID != m[0].ID {
+		t.Fatalf("receipt %+v %v", receipt, err)
+	}
+}
+
+// A member running two tasks at once delegates from each of them: the
+// conversation a team tool belongs to, not the member, names the parent.
+func TestConcurrentTasksOfAMemberDelegateSeparately(t *testing.T) {
+	st, tm, m := open(t)
+	ctx := context.Background()
+	first := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "first", RequestKey: "u1"})
+	second := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "second", RequestKey: "u2"})
+	run(t, st, first.ID)
+	run(t, st, second.ID)
+	for _, task := range []team.Job{first, second} {
+		if head, active, err := st.Executing(ctx, tm.ID, m[0].ID, task.ScopeID); err != nil || !active || head.ID != task.ID {
+			t.Fatalf("executing in %s: %+v %v %v", task.ID, head, active, err)
+		}
+	}
+	peer := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, SourceScope: second.ScopeID, Text: "check", RequestKey: "p"})
+	if peer.Root != second.ID || peer.ParentID != second.ID {
+		t.Fatalf("peer request attributed to %s", peer.ParentID)
+	}
+	if busy, err := st.ScopeBusy(ctx, tm.ID, m[0].ID, first.ScopeID); err != nil || !busy {
+		t.Fatalf("busy %v %v", busy, err)
+	}
+	if _, err := st.Finish(ctx, first.ID, team.StatusCompleted, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := st.ScopeBusy(ctx, tm.ID, m[0].ID, first.ScopeID); err != nil || busy {
+		t.Fatalf("busy after finishing %v %v", busy, err)
 	}
 }
 
@@ -102,7 +186,7 @@ func TestPeerRequestsShareABoundedChain(t *testing.T) {
 	for i := 1; i < team.MaxChainRequests-1; i++ {
 		enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[0].ID, Text: "more", RequestKey: fmt.Sprint("p", i)})
 	}
-	_, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[0].ID, Text: "one too many", RequestKey: "over"})
+	_, _, err := st.Enqueue(context.Background(), fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[0].ID, Text: "one too many", RequestKey: "over"}))
 	if !errors.Is(err, team.ErrInvalid) || !strings.Contains(err.Error(), "chain") {
 		t.Fatalf("13th chain request = %v", err)
 	}
@@ -231,72 +315,6 @@ func TestCancelDependsOnSubmission(t *testing.T) {
 	}
 }
 
-// A stale writer gets a conflict with the current entry instead of
-// overwriting it, and an identical retry does not add a revision.
-func TestStateUpdatesDetectConflicts(t *testing.T) {
-	st, tm, m := open(t)
-	ctx := context.Background()
-	pub, err := st.Publish(ctx, tm.ID, m[0].ID, "plan-1", "plan", "Plan", "Research first.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again, _ := st.Publish(ctx, tm.ID, m[0].ID, "plan-1", "plan", "Plan", "Research first."); again.Entry.ID != pub.Entry.ID || again.Revision != pub.Revision {
-		t.Fatalf("publish retry = %+v", again)
-	}
-	first, err := st.Update(ctx, tm.ID, m[1].ID, pub.Entry.ID, 1, "Plan", "Research, then review.", "active")
-	if err != nil || !*first.Updated || first.Entry.Revision != 2 || first.Entry.UpdatedBy != m[1].ID {
-		t.Fatalf("update = %+v, %v", first, err)
-	}
-	retry, _ := st.Update(ctx, tm.ID, m[1].ID, pub.Entry.ID, 1, "Plan", "Research, then review.", "active")
-	if !*retry.Updated || retry.Entry.Revision != 2 || retry.Revision != first.Revision {
-		t.Fatalf("identical retry = %+v", retry)
-	}
-	stale, _ := st.Update(ctx, tm.ID, m[2].ID, pub.Entry.ID, 1, "Plan", "Skip research.", "active")
-	if *stale.Updated || !*stale.Conflict || stale.Entry.Content != "Research, then review." {
-		t.Fatalf("stale update = %+v", stale)
-	}
-}
-
-// A publication that would exceed the state budget rolls back completely.
-func TestStateBudgetRollsBack(t *testing.T) {
-	st, tm, m := open(t)
-	ctx := context.Background()
-	content := strings.Repeat("长", 1000) // 3,000 UTF-8 bytes; 2,000-byte content cap applies
-	if _, err := st.Publish(ctx, tm.ID, m[0].ID, "x", "finding", "Big", content); !errors.Is(err, team.ErrInvalid) {
-		t.Fatalf("oversized content = %v", err)
-	}
-	filler := strings.Repeat("x", 1000)
-	var err error
-	for i := 0; err == nil && i < team.MaxStateEntries; i++ {
-		_, err = st.Publish(ctx, tm.ID, m[0].ID, fmt.Sprint("f", i), "finding", "Finding", filler)
-	}
-	if !errors.Is(err, team.ErrInvalid) {
-		t.Fatalf("budget was not enforced: %v", err)
-	}
-	tmNow, _ := st.Team(ctx, tm.ID)
-	entries, _ := st.StateEntries(ctx, tm.ID)
-	if int64(len(entries)) != tmNow.StateRevision {
-		t.Fatalf("rejected publication left %d entries at revision %d", len(entries), tmNow.StateRevision)
-	}
-}
-
-// The shared record keeps only the newest messages.
-func TestMessagesAreRetainedUpToTheLimit(t *testing.T) {
-	st, tm, _ := open(t)
-	ctx := context.Background()
-	// Each request and its result add one message: 120 in total.
-	for i := 0; i < 60; i++ {
-		j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: fmt.Sprint("task ", i), RequestKey: fmt.Sprint(i)})
-		if _, err := st.Finish(ctx, j.ID, team.StatusCompleted, fmt.Sprint("answer ", i), ""); err != nil {
-			t.Fatal(err)
-		}
-	}
-	msgs, _ := st.Messages(ctx, tm.ID)
-	if len(msgs) != team.MaxRetainedMessages || msgs[0].Text != "task 10" {
-		t.Fatalf("retained %d, oldest %q", len(msgs), msgs[0].Text)
-	}
-}
-
 // A member can leave only when no work is addressed to it and the team keeps
 // its minimum size; once gone it can neither receive nor send requests.
 func TestRemovedMemberTakesNoWork(t *testing.T) {
@@ -315,22 +333,18 @@ func TestRemovedMemberTakesNoWork(t *testing.T) {
 	if _, err := st.RemoveMember(ctx, tm.ID, "B"); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("removing below the minimum = %v", err)
 	}
-	if _, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "more", RequestKey: "2"}); !errors.Is(err, team.ErrInvalid) {
+	if _, _, err := st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "more", RequestKey: "2"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("request to a removed member = %v", err)
 	}
-	if _, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", SourceMemberID: m[2].ID, Text: "from C", RequestKey: "3"}); !errors.Is(err, team.ErrInvalid) {
+	if _, _, err := st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", SourceMemberID: m[2].ID, Text: "from C", RequestKey: "3"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("request from a removed member = %v", err)
 	}
 }
 
-// A returning member keeps its ID, so its history stays attributed, but
-// starts a new conversation.
-func TestReturningMemberStartsANewConversation(t *testing.T) {
+// A returning member keeps its ID, so its history stays attributed.
+func TestReturningMemberKeepsItsID(t *testing.T) {
 	st, tm, m := open(t)
 	ctx := context.Background()
-	if err := st.SetMemberSession(ctx, tm.ID, m[2].ID, "old-session"); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := st.RemoveMember(ctx, tm.ID, "C"); err != nil {
 		t.Fatal(err)
 	}
@@ -338,11 +352,11 @@ func TestReturningMemberStartsANewConversation(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("add back = %v %v", created, err)
 	}
-	if back.ID != m[2].ID || back.SessionID != "" {
+	if back.ID != m[2].ID {
 		t.Fatalf("returning member = %+v", back)
 	}
 	members, _ := st.Members(ctx, tm.ID)
-	if got := members[len(members)-1]; got.Name != "C" || got.Profile != "q" || got.SessionID != "" {
+	if got := members[len(members)-1]; got.Name != "C" || got.Profile != "q" {
 		t.Fatalf("roster entry = %+v", got)
 	}
 	// Repeating the addition changes nothing; a different one is rejected.
@@ -373,7 +387,12 @@ func TestAddMemberStopsAtTheLimit(t *testing.T) {
 func TestNoReceiptForARemovedRequester(t *testing.T) {
 	st, tm, m := open(t)
 	ctx := context.Background()
+	root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "start", RequestKey: "u"})
+	run(t, st, root.ID)
 	peer := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[2].ID, Text: "check", RequestKey: "p"})
+	if _, err := st.Finish(ctx, root.ID, team.StatusCompleted, "Asked B.", ""); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.RemoveMember(ctx, tm.ID, "C"); err != nil {
 		t.Fatal(err)
 	}
@@ -389,20 +408,26 @@ func TestNoReceiptForARemovedRequester(t *testing.T) {
 	if j, _ := st.Job(ctx, peer.ID); j.Status != team.StatusCompleted || *j.Result != "checked" {
 		t.Fatalf("peer job = %s", j.Status)
 	}
+	events, _ := st.Events(ctx, "", root.ID, 0, 100)
+	skipped := 0
+	for _, e := range events {
+		if e.Kind == "receipt" && e.Status == "skipped" && e.JobID == peer.ID {
+			skipped++
+		}
+	}
+	if skipped != 1 {
+		t.Fatalf("skipped receipt recorded %d times", skipped)
+	}
 }
 
 // A description can change while the member works; moving it to another
-// profile, which is another daemon, waits until it is idle and drops the
-// old conversation.
+// profile, which is another daemon, waits until it is idle.
 func TestProfileChangeNeedsAnIdleMember(t *testing.T) {
-	st, tm, m := open(t)
+	st, tm, _ := open(t)
 	ctx := context.Background()
-	if err := st.SetMemberSession(ctx, tm.ID, m[0].ID, "session-p"); err != nil {
-		t.Fatal(err)
-	}
 	j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "task", RequestKey: "1"})
 	desc, profile := "lead reviewer", "q"
-	if got, err := st.UpdateMember(ctx, tm.ID, "A", nil, &desc); err != nil || got.Description != desc || got.SessionID != "session-p" {
+	if got, err := st.UpdateMember(ctx, tm.ID, "A", nil, &desc); err != nil || got.Description != desc {
 		t.Fatalf("description update = %+v %v", got, err)
 	}
 	if _, err := st.UpdateMember(ctx, tm.ID, "A", &profile, nil); !errors.Is(err, team.ErrInvalid) {
@@ -411,15 +436,17 @@ func TestProfileChangeNeedsAnIdleMember(t *testing.T) {
 	if _, err := st.Finish(ctx, j.ID, team.StatusCompleted, "done", ""); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := st.UpdateMember(ctx, tm.ID, "A", &profile, nil); err != nil || got.Profile != "q" || got.SessionID != "" {
+	if got, err := st.UpdateMember(ctx, tm.ID, "A", &profile, nil); err != nil || got.Profile != "q" {
 		t.Fatalf("profile change = %+v %v", got, err)
 	}
-	if members, _ := st.Members(ctx, tm.ID); members[0].Profile != "q" || members[0].SessionID != "" || members[0].Description != desc {
+	if members, _ := st.Members(ctx, tm.ID); members[0].Profile != "q" || members[0].Description != desc {
 		t.Fatalf("stored member = %+v", members[0])
 	}
 }
 
-// A database created before members could leave is upgraded in place.
+// A database created before members could leave, and before every request
+// ran as an isolated task, is upgraded in place: its history stays readable
+// and its unfinished requests of the removed mode end with a note.
 func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "team.sqlite3")
 	st, err := store.Open(path)
@@ -434,6 +461,7 @@ func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
 	if _, err = st.Finish(context.Background(), old.ID, team.StatusCompleted, "historical answer", ""); err != nil {
 		t.Fatal(err)
 	}
+	stuck := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", Text: "unfinished task", RequestKey: "stuck"})
 	st.Close()
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -442,7 +470,9 @@ func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
 	if _, err = db.Exec(`ALTER TABLE members DROP COLUMN removed_at`); err != nil {
 		t.Fatal(err)
 	}
-	for _, migration := range []string{`DROP TABLE task_artifact_leases`, `DROP TABLE task_policies`, `ALTER TABLE jobs DROP COLUMN scope_id`, `ALTER TABLE jobs DROP COLUMN approval_version`, `ALTER TABLE jobs DROP COLUMN profile`} {
+	for _, migration := range []string{`DROP INDEX jobs_scope`, `DROP TABLE task_artifact_leases`, `DROP TABLE task_policies`, `ALTER TABLE jobs DROP COLUMN scope_id`, `ALTER TABLE jobs DROP COLUMN approval_version`, `ALTER TABLE jobs DROP COLUMN profile`,
+		`ALTER TABLE teams ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0`, `ALTER TABLE members ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+		`CREATE TABLE messages (seq INTEGER PRIMARY KEY, text TEXT)`, `CREATE TABLE state_entries (id TEXT PRIMARY KEY)`} {
 		if _, err = db.Exec(migration); err != nil {
 			t.Fatal(err)
 		}
@@ -452,9 +482,27 @@ func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	db, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables int
+	if err = db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('messages','state_entries')`).Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("legacy tables left: %d %v", tables, err)
+	}
+	db.Close()
 	snapshot, err := st.Task(context.Background(), old.ID)
 	if err != nil || snapshot.Status != team.StatusCompleted || snapshot.Policy.Access != "" || snapshot.Answer == nil || snapshot.Answer.Result == nil || *snapshot.Answer.Result != "historical answer" {
 		t.Fatalf("upgraded history %+v %v", snapshot, err)
+	}
+	if j, err := st.Job(context.Background(), stuck.ID); err != nil || j.Status != team.StatusFailed || !strings.Contains(j.Error, "submit it again") {
+		t.Fatalf("unfinished legacy job %+v %v", j, err)
+	}
+	if unfinished, _ := st.Unfinished(context.Background()); len(unfinished) != 0 {
+		t.Fatalf("legacy jobs left for the scheduler: %+v", unfinished)
+	}
+	if _, err = st.CreateTeam(context.Background(), "k2", "T2", "goal", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}}); err != nil {
+		t.Fatalf("create after upgrade: %v", err)
 	}
 	if _, err = st.RemoveMember(context.Background(), tm.ID, "C"); err != nil {
 		t.Fatal(err)
@@ -464,8 +512,8 @@ func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
 	}
 }
 
-// A long answer is kept whole; listings, messages and the receipt carry an
-// excerpt that says how to read the rest.
+// A long answer is kept whole; listings and the receipt carry an excerpt
+// that says how to read the rest.
 func TestLongAnswersAreKeptWhole(t *testing.T) {
 	st, tm, m := open(t)
 	ctx := context.Background()
@@ -501,16 +549,22 @@ func TestOnlyUnfinishedPeerRequestsAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// B is idle, so each request it sends starts its own chain.
+	// Two chains, each within its own limit, fill the team's backlog.
 	var first team.Job
-	for i := 0; i < team.MaxPendingFromPeers; i++ {
-		j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[1].ID, Text: "help", RequestKey: fmt.Sprint("p", i)})
-		if i == 0 {
-			first = j
+	sent := 0
+	for _, sender := range []team.Member{m[1], m[2]} {
+		root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: sender.Name, Text: "lead", RequestKey: "root-" + sender.Name})
+		run(t, st, root.ID)
+		for i := 0; i < team.MaxChainRequests-1 && sent < team.MaxPendingFromPeers; i++ {
+			j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", SourceMemberID: sender.ID, Text: "help", RequestKey: fmt.Sprint("p", sent)})
+			if sent == 0 {
+				first = j
+			}
+			sent++
 		}
 	}
-	over := store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[1].ID, Text: "help", RequestKey: "over"}
-	if _, _, err := st.Enqueue(ctx, over); !errors.Is(err, team.ErrInvalid) {
+	over := store.EnqueueRequest{TeamID: tm.ID, Member: "A", SourceMemberID: m[2].ID, Text: "help", RequestKey: "over"}
+	if _, _, err := st.Enqueue(ctx, fill(t, st, over)); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("request beyond the backlog = %v", err)
 	}
 	// The user can still queue work, and a finished peer request frees room.
@@ -553,6 +607,77 @@ func TestTaskAnswerWaitsForTheWholeChain(t *testing.T) {
 	}
 }
 
+// A sender stops waiting for an overdue handoff: it gets a timeout receipt
+// with the latest partial answer, and the request with its own handoffs is
+// cancelled. No late receipt follows.
+func TestOverdueHandoffsTimeOut(t *testing.T) {
+	st, tm, m := open(t)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+	root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "start", RequestKey: "u"})
+	run(t, st, root.ID)
+	if _, _, err := st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[0].ID, Text: "x", RequestKey: "bad", TimeoutMinutes: team.MaxHandoffMinutes + 1})); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("oversized timeout = %v", err)
+	}
+	slow := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, Text: "slow", RequestKey: "p1"})
+	quick := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[0].ID, Text: "quick", RequestKey: "p2", TimeoutMinutes: 5})
+	if _, err := st.Finish(ctx, root.ID, team.StatusCompleted, "asked B and C", ""); err != nil {
+		t.Fatal(err)
+	}
+	run(t, st, slow.ID)
+	nested := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: m[1].ID, Text: "nested", RequestKey: "p3"})
+	if _, err := st.Finish(ctx, slow.ID, team.StatusCompleted, "B partial", ""); err != nil {
+		t.Fatal(err)
+	}
+	run(t, st, nested.ID)
+
+	now = now.Add(4 * time.Minute)
+	if n, err := st.ExpireHandoffs(ctx, time.Hour); err != nil || n != 0 {
+		t.Fatalf("early expiry %d %v", n, err)
+	}
+	now = now.Add(2 * time.Minute)
+	if n, err := st.ExpireHandoffs(ctx, time.Hour); err != nil || n != 1 {
+		t.Fatalf("expired %d %v", n, err)
+	}
+	if j, _ := st.Job(ctx, quick.ID); j.Status != team.StatusCancelled || !j.TimedOut {
+		t.Fatalf("quick request %s timed out %v", j.Status, j.TimedOut)
+	}
+	first, err := st.Job(ctx, team.Identity(quick.ID, "timeout"))
+	if err != nil || first.MemberID != m[0].ID || first.ScopeID != root.ID || first.Kind != team.KindReceipt || !strings.Contains(first.Text, `"status":"timed_out"`) || strings.Contains(first.Text, "partial_result") {
+		t.Fatalf("timeout receipt %+v %v", first, err)
+	}
+
+	now = now.Add(time.Hour)
+	if n, err := st.ExpireHandoffs(ctx, time.Hour); err != nil || n != 1 {
+		t.Fatalf("expired %d %v", n, err)
+	}
+	if j, _ := st.Job(ctx, nested.ID); j.Status != team.StatusCancelling || j.TimedOut {
+		t.Fatalf("nested request %s timed out %v", j.Status, j.TimedOut)
+	}
+	second, err := st.Job(ctx, team.Identity(slow.ID, "timeout"))
+	if err != nil || !strings.Contains(second.Text, `"partial_result":"B partial"`) {
+		t.Fatalf("timeout receipt %+v %v", second, err)
+	}
+	if _, err := st.Finish(ctx, nested.ID, team.StatusCompleted, "late answer", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{first.ID, second.ID} {
+		run(t, st, id)
+		if _, err := st.Finish(ctx, id, team.StatusCompleted, "continued without it", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, _ := st.Task(ctx, root.ID)
+	jobs, _ := st.Jobs(ctx, tm.ID)
+	if task.Status != team.StatusCompleted || len(jobs) != 6 {
+		t.Fatalf("task %s with %d jobs", task.Status, len(jobs))
+	}
+	if n, err := st.ExpireHandoffs(ctx, time.Hour); err != nil || n != 0 {
+		t.Fatalf("expired again %d %v", n, err)
+	}
+}
+
 // Retention removes only finished chains. A late retry of a removed
 // request's key returns its old outcome instead of running it again.
 func TestPurgedRequestsAreNotRepeated(t *testing.T) {
@@ -575,46 +700,14 @@ func TestPurgedRequestsAreNotRepeated(t *testing.T) {
 	if _, err := st.Job(ctx, pending.ID); err != nil {
 		t.Fatalf("unfinished job was purged: %v", err)
 	}
-	again, created, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "old task", RequestKey: "old"})
+	again, created, err := st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "old task", RequestKey: "old"}))
 	if err != nil || created || again.ID != old.ID || again.Status != team.StatusCompleted {
 		t.Fatalf("late retry = %+v %v %v", again, created, err)
 	}
 	if _, err := st.Job(ctx, old.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("the late retry ran the request again")
 	}
-	if _, _, err = st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "different", RequestKey: "old"}); !errors.Is(err, team.ErrInvalid) {
+	if _, _, err = st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "different", RequestKey: "old"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("reused key = %v", err)
-	}
-}
-
-// Retrying a failed job queues one new attempt in the same chain, outside
-// the chain's peer limit; retrying it again returns that attempt.
-func TestRetryQueuesOneAttemptInTheChain(t *testing.T) {
-	st, tm, m := open(t)
-	ctx := context.Background()
-	root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "start", RequestKey: "u"})
-	run(t, st, root.ID)
-	var failed team.Job
-	for i := 1; i < team.MaxChainRequests; i++ {
-		j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, Text: "part", RequestKey: fmt.Sprint("p", i)})
-		if i == 1 {
-			failed = j
-		}
-	}
-	if _, err := st.Finish(ctx, failed.ID, team.StatusFailed, "", "model unavailable"); err != nil {
-		t.Fatal(err)
-	}
-	retry, created, err := st.Retry(ctx, failed.ID)
-	if err != nil || !created {
-		t.Fatalf("retry = %v %v", created, err)
-	}
-	if retry.Root != root.ID || retry.RetryOf != failed.ID || retry.SourceMemberID != m[0].ID || retry.Status != team.StatusQueued || retry.Text != failed.Text {
-		t.Fatalf("retry job = %+v", retry)
-	}
-	if again, created, _ := st.Retry(ctx, failed.ID); created || again.ID != retry.ID {
-		t.Fatalf("second retry = %s %v", again.ID, created)
-	}
-	if _, _, err = st.Retry(ctx, root.ID); !errors.Is(err, team.ErrInvalid) {
-		t.Fatalf("retrying a running job = %v", err)
 	}
 }

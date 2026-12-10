@@ -150,3 +150,13 @@ func TestPermissionResumeRequiresOriginalInputAndTrustedTarget(t *testing.T) {
 		t.Fatal("invalid resume reached authorization or effect")
 	}
 }
+
+// The descriptive MCP origin never changes a stored approval's identity.
+func TestPermissionHashIgnoresTheMCPOrigin(t *testing.T) {
+	req := harness.PermissionRequest{ID: "a", ToolName: "mcp_x_y_0011223344556677", Arguments: []byte(`{}`)}
+	described := req
+	described.MCPServer, described.MCPTool = "x", "y"
+	if permissionHash(req) != permissionHash(described) {
+		t.Fatal("MCP origin changed the approval identity")
+	}
+}

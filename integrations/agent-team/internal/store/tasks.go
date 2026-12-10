@@ -27,7 +27,7 @@ func taskTx(ctx context.Context, q querier, root string) (team.Task, error) {
 		if err != nil {
 			return t, err
 		}
-		if t.Policy.Access != "" {
+		if t.Policy.Access != "" { // jobs of the removed legacy mode have no policy
 			t.Policy.Acceptance = "unverified"
 			if t.Policy.Evidence != "" {
 				t.Policy.Acceptance = "accepted"
@@ -199,9 +199,9 @@ func (s *Store) Purge(ctx context.Context, before time.Time) (int, error) {
 			}
 			taskStatus := snapshot.Status
 			for _, j := range jobs {
-				// Receipts and retries have IDs derived from their job, so
-				// they cannot be requested again by key.
-				if j.Kind == team.KindRequest && j.RetryOf == "" {
+				// Receipts have IDs derived from their request, so they
+				// cannot be requested again by key.
+				if j.Kind == team.KindRequest {
 					intent := fingerprint(j.MemberID, j.Text)
 					if j.ID == j.Root && j.ScopeID != "" {
 						if err = tx.QueryRowContext(ctx, `SELECT submission FROM task_policies WHERE root=?`, j.Root).Scan(&intent); err != nil {
@@ -231,59 +231,6 @@ func (s *Store) Purge(ctx context.Context, before time.Time) (int, error) {
 		return nil
 	})
 	return chains, err
-}
-
-// Retry queues a failed or cancelled job again in its chain. Retrying the
-// same job twice returns the first retry; to try once more, retry the retry.
-// The new attempt is built from the current team context when it starts.
-func (s *Store) Retry(ctx context.Context, id string) (team.Job, bool, error) {
-	var out team.Job
-	var created bool
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		orig, err := jobTx(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if orig.Status != team.StatusFailed && orig.Status != team.StatusCancelled {
-			return team.Invalid("only failed or cancelled jobs can be retried; job %s is %s", orig.ID, orig.Status)
-		}
-		p, err := policyTx(ctx, tx, orig.Root)
-		if err != nil {
-			return err
-		}
-		if p.Cancelling || orig.ScopeID != "" {
-			return team.Invalid("submit a fresh task to retry with an isolated context and current permissions")
-		}
-		retryID := team.Identity(orig.ID, "retry")
-		if existing, err := jobTx(ctx, tx, retryID); err == nil {
-			out = existing
-			return nil
-		} else if err != ErrNotFound {
-			return err
-		}
-		members, err := membersTx(ctx, tx, orig.TeamID)
-		if err != nil {
-			return err
-		}
-		if _, ok := FindMember(members, orig.MemberID); !ok {
-			return team.Invalid("the member of job %s has left the team", orig.ID)
-		}
-		now := s.now()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO jobs(id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,created_at,retry_of) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			retryID, orig.TeamID, orig.MemberID, orig.SourceMemberID, orig.Kind, orig.Root, orig.ParentID, orig.Text, team.StatusQueued, stamp(now), orig.ID); err != nil {
-			return err
-		}
-		if err = addMessageTx(ctx, tx, orig.TeamID, team.Message{JobID: retryID, MemberID: orig.MemberID, SourceMemberID: orig.SourceMemberID, Kind: "retry", Text: "Retrying job " + orig.ID}, now); err != nil {
-			return err
-		}
-		if err = eventTx(ctx, tx, orig.TeamID, orig.Root, retryID, team.EventJob, team.StatusQueued, now); err != nil {
-			return err
-		}
-		out, err = jobTx(ctx, tx, retryID)
-		created = true
-		return err
-	})
-	return out, created, err
 }
 
 // UpdateTeam renames a team or changes its goal. The goal reaches members

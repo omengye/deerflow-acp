@@ -151,6 +151,12 @@ type PermissionRequest struct {
 	CredentialTarget string                  `json:"credentialTarget,omitempty"`
 	CredentialScope  *ServiceCredentialScope `json:"credentialScope,omitempty"`
 	Arguments        json.RawMessage         `json:"arguments"`
+	// MCPServer and MCPTool name the MCP origin of ToolName when the tool came
+	// from an MCP server: the configured server name and the server's own tool
+	// name. Clients use them instead of reproducing the exposed-name rules.
+	// They describe the tool and never take part in approval identity.
+	MCPServer string `json:"mcpServer,omitempty"`
+	MCPTool   string `json:"mcpTool,omitempty"`
 }
 
 type PermissionDecision string

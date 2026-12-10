@@ -127,11 +127,11 @@ func start(t *testing.T, st *store.Store, id string) {
 func TestWaitFollowsTheHandoffToTheFinalAnswer(t *testing.T) {
 	c, out, tm, m := testCLI(t)
 	ctx := context.Background()
-	root, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "capital?", RequestKey: "u"})
+	root, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "capital?", RequestKey: "u", Access: "review"})
 	done := make(chan error, 1)
 	go func() { done <- c.waitTask(ctx, root.ID, 0) }()
 	start(t, c.st, root.ID)
-	peer, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, Text: "confirm", RequestKey: "p"})
+	peer, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: m[0].ID, SourceScope: root.ID, Text: "confirm", RequestKey: "p"})
 	if _, err := c.st.Finish(ctx, root.ID, team.StatusCompleted, "Asked B.", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -165,9 +165,13 @@ func TestWaitFollowsTheHandoffToTheFinalAnswer(t *testing.T) {
 func TestWaitStopsForAnApproval(t *testing.T) {
 	c, _, tm, _ := testCLI(t)
 	ctx := context.Background()
-	j, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "write it", RequestKey: "u"})
+	j, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "write it", RequestKey: "u", Access: "edit", Target: "report.md", WriteKey: "canonical/report.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	start(t, c.st, j.ID)
-	if _, err := c.st.WaitForInput(ctx, j.ID, `{"title":"write_file"}`); err != nil {
+	snapshot, _ := c.st.Task(ctx, j.ID)
+	if _, err := c.st.WaitForInput(ctx, j.ID, `{"title":"write_file"}`, snapshot.Policy.Revision); err != nil {
 		t.Fatal(err)
 	}
 	var exit exitError
@@ -187,12 +191,12 @@ func TestSendWaitAfterRetentionReturnsTheChainOutcome(t *testing.T) {
 			c, out, tm, members := testCLI(t)
 			ctx := context.Background()
 			c.st.SetClock(func() time.Time { return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC) })
-			root, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "old"})
+			root, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "old", Access: "review"})
 			if err != nil {
 				t.Fatal(err)
 			}
 			start(t, c.st, root.ID)
-			peer, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: members[0].ID, Text: "verify", RequestKey: "peer"})
+			peer, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: members[0].ID, SourceScope: root.ID, Text: "verify", RequestKey: "peer"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -251,5 +255,45 @@ func TestWaitAfterUpgradingLegacyTombstones(t *testing.T) {
 	var exit exitError
 	if err = c.wait(context.Background(), []string{"123456"}); !errors.As(err, &exit) || exit.code != exitHistoryExpired || !strings.Contains(exit.msg, "final task status unavailable") {
 		t.Fatalf("legacy wait = %v", err)
+	}
+}
+
+// send submits a read-only task unless --edit grants one file, and cancel
+// stops the whole task the named job belongs to.
+func TestSendSubmitsTasksAndCancelStopsTheChain(t *testing.T) {
+	c, out, tm, members := testCLI(t)
+	ctx := context.Background()
+	ws := t.TempDir()
+	c.cfg = &config.Config{Profiles: map[string]config.Profile{"p": {Workspace: ws}}}
+	if err := c.send(ctx, []string{tm.Name, "A", "review", "this", "--request-id", "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.send(ctx, []string{tm.Name, "@B", "fix it", "--request-id", "e", "--edit", "notes.md"}); err != nil {
+		t.Fatal(err)
+	}
+	review, _ := c.st.Task(ctx, team.Identity(tm.ID, "user", "r"))
+	edit, _ := c.st.Task(ctx, team.Identity(tm.ID, "user", "e"))
+	if review.Policy.Access != "review" || review.MemberID != members[0].ID || edit.Policy.Access != "edit" || edit.Policy.Target != "notes.md" || edit.MemberID != members[1].ID {
+		t.Fatalf("review %+v, edit %+v", review.Policy, edit.Policy)
+	}
+	start(t, c.st, review.Root)
+	peer, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: members[0].ID, SourceScope: review.Root, Text: "help", RequestKey: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err = c.cancel(ctx, []string{peer.ID[:8]}); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := c.st.Job(ctx, peer.ID); j.Status != team.StatusCancelled {
+		t.Fatalf("queued handoff %s", j.Status)
+	}
+	if j, _ := c.st.Job(ctx, review.Root); j.Status != team.StatusCancelling {
+		t.Fatalf("running root %s", j.Status)
+	}
+	for _, removed := range []string{"approve", "retry"} {
+		if err = run([]string{"--config", "/nonexistent.toml", removed, "x"}, out); err == nil || !strings.Contains(err.Error(), "was removed") {
+			t.Fatalf("%s still runs", removed)
+		}
 	}
 }

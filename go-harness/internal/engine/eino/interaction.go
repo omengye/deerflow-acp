@@ -16,6 +16,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
 
@@ -90,6 +91,8 @@ func init() {
 }
 
 func permissionHash(req harness.PermissionRequest) string {
+	// The MCP origin is descriptive and was added after approvals were stored.
+	req.MCPServer, req.MCPTool = "", ""
 	data, _ := json.Marshal(req)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
@@ -123,7 +126,31 @@ func (m *toolMiddleware) requestFor(ctx context.Context, tc *adk.ToolContext, ar
 			destination = target.Service
 		}
 	}
-	return harness.PermissionRequest{CredentialScope: scope, CredentialTarget: destination, ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID, RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion, ToolCallID: tc.CallID, ToolName: tc.Name, TrustedBuiltin: m.trusted[tc.Name], Arguments: append(json.RawMessage(nil), arguments...)}
+	origin := m.mcpOrigin(tc.Name)
+	return harness.PermissionRequest{CredentialScope: scope, CredentialTarget: destination, ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID, RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion, ToolCallID: tc.CallID, ToolName: tc.Name, TrustedBuiltin: m.trusted[tc.Name], Arguments: append(json.RawMessage(nil), arguments...), MCPServer: origin.Server, MCPTool: origin.Original}
+}
+
+// mcpOrigin finds the MCP server and original tool name behind an exposed
+// MCP tool name: an eagerly bound tool reports it, a discovered one is in the
+// lease's catalog. Built-in tools have no origin.
+func (m *toolMiddleware) mcpOrigin(name string) mcp.CatalogTool {
+	if m.trusted[name] {
+		return mcp.CatalogTool{}
+	}
+	if origin, ok := m.origins[name]; ok {
+		return origin
+	}
+	if m.mcp == nil {
+		return mcp.CatalogTool{}
+	}
+	for _, server := range m.mcp.Catalog() {
+		for _, t := range server.Tools {
+			if t.Name == name {
+				return t
+			}
+		}
+	}
+	return mcp.CatalogTool{}
 }
 
 // admitTool handles the one-time logical tool admission. A native permission

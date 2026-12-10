@@ -305,3 +305,29 @@ func TestLeaseCloseCancelsOnlyItsInflightCall(t *testing.T) {
 		t.Fatalf("parent connection was closed: %s", got)
 	}
 }
+
+// A bound tool names its MCP origin, so approvals need not reverse the
+// exposed tool name.
+func TestLeasedToolsReportTheirMCPOrigin(t *testing.T) {
+	ctx := context.Background()
+	cfg := processConfig(t, "picture")
+	m := testManager(t, harness.MCPPolicy{AllowedCommands: []string{cfg.Command}})
+	defer m.Close()
+	if err := m.Bind(ctx, "owner", "s", t.TempDir(), []harness.MCPServer{cfg}); err != nil {
+		t.Fatal(err)
+	}
+	d, generation := describeLease(t, m, "s")
+	lease, err := m.Acquire(ctx, "s", d, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	info, err := lease.Tools[0].Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, original := lease.Tools[0].(interface{ MCPOrigin() (string, string) }).MCPOrigin()
+	if server != "fixture" || original == "" || info.Name != toolName(server, original) {
+		t.Fatalf("origin %q/%q for %q", server, original, info.Name)
+	}
+}

@@ -26,6 +26,15 @@ type PermissionRequest struct {
 	Description string             `json:"description,omitempty"`
 	Subject     json.RawMessage    `json:"subject,omitempty"`
 	Options     []PermissionOption `json:"options"`
+	Meta        struct {
+		// The Bridge carries the daemon's metadata under ExtensionsMetaKey.
+		DeerFlow struct {
+			// MCPServer and MCPTool name the MCP origin of the tool, when the
+			// daemon reports it.
+			MCPServer string `json:"mcpServer"`
+			MCPTool   string `json:"mcpTool"`
+		} `json:"io.github.omengye.deerflow/extensions"`
+	} `json:"_meta"`
 
 	respond func(any, *RPCError)
 	once    sync.Once

@@ -69,20 +69,19 @@ func (s *Store) Admitted(ctx context.Context, id, messageID, runID string) (team
 	})
 }
 
-// WaitForInput records a pending tool approval the user must decide.
-func (s *Store) WaitForInput(ctx context.Context, id, permission string, revision ...int64) (team.Job, error) {
+// WaitForInput records a pending tool approval the user must decide. Only
+// the root member of an edit task can ask, under the policy revision it read.
+func (s *Store) WaitForInput(ctx context.Context, id, permission string, revision int64) (team.Job, error) {
 	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
 		if j.Status != team.StatusRunning && j.Status != team.StatusSubmitting {
 			return false, nil
 		}
-		if j.ScopeID != "" {
-			p, err := policyTx(ctx, tx, j.Root)
-			if err != nil {
-				return false, err
-			}
-			if len(revision) != 1 || revision[0] != p.Revision || p.Access != "edit" || j.ScopeID != j.Root || p.Cancelling {
-				return false, team.Invalid("task permissions changed")
-			}
+		p, err := policyTx(ctx, tx, j.Root)
+		if err != nil {
+			return false, err
+		}
+		if revision != p.Revision || p.Access != "edit" || j.ScopeID != j.Root || p.Cancelling {
+			return false, team.Invalid("task permissions changed")
 		}
 		j.ApprovalVersion++
 		j.Status, j.Permission, j.Decision = team.StatusWaitingInput, permission, ""
@@ -90,9 +89,9 @@ func (s *Store) WaitForInput(ctx context.Context, id, permission string, revisio
 	})
 }
 
-// Decide stores the user's answer to a pending approval: an option ID or
-// "reject". The service applies it to the live request.
-func (s *Store) Decide(ctx context.Context, id, decision string, version ...int64) (team.Job, error) {
+// Decide stores the user's answer to the approval instance it names: a
+// one-use option ID or "reject". The service applies it to the live request.
+func (s *Store) Decide(ctx context.Context, id, decision string, version int64) (team.Job, error) {
 	if decision == "" || len(decision) > 256 {
 		return team.Job{}, team.Invalid("a decision is required")
 	}
@@ -100,7 +99,7 @@ func (s *Store) Decide(ctx context.Context, id, decision string, version ...int6
 		if j.Status != team.StatusWaitingInput || j.Permission == "" {
 			return false, team.Invalid("job %s is not waiting for an approval", j.ID)
 		}
-		if (j.ScopeID != "" || len(version) > 0) && (len(version) != 1 || j.ApprovalVersion != version[0]) {
+		if j.ApprovalVersion != version {
 			return false, team.Invalid("approval has changed")
 		}
 		if j.Decision != "" && j.Decision != decision {
@@ -109,7 +108,7 @@ func (s *Store) Decide(ctx context.Context, id, decision string, version ...int6
 		if j.Decision == decision {
 			return false, nil
 		}
-		if j.ScopeID != "" && decision != "reject" {
+		if decision != "reject" {
 			var req struct {
 				Options []struct {
 					OptionID string `json:"optionId"`
@@ -164,7 +163,8 @@ func (s *Store) Resumed(ctx context.Context, id string) (team.Job, error) {
 }
 
 // Block parks a job whose run outcome the service cannot determine. It keeps
-// the head of the member queue until it is rechecked or cancelled.
+// the head of its conversation's queue until it is rechecked or cancelled;
+// other conversations of the member continue.
 func (s *Store) Block(ctx context.Context, id, reason string) (team.Job, error) {
 	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
 		if team.Terminal(j.Status) {
@@ -281,7 +281,7 @@ func (s *Store) Cancel(ctx context.Context, id string) (team.Job, error) {
 
 // Finish ends a job. Its result and the receipt that returns it to the
 // requesting member commit together, so a crash cannot lose the handoff.
-// The full answer is kept; receipts, messages and listings use its excerpt.
+// The full answer is kept; receipts and listings use its excerpt.
 func (s *Store) Finish(ctx context.Context, id, status, answer, errText string) (team.Job, error) {
 	var out team.Job
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -305,10 +305,8 @@ func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, j team.Job, status, an
 	}
 	result, truncated := team.TruncateResult(answer)
 	var stored any
-	text := errText
 	if status != team.StatusCancelled && (answer != "" || status == team.StatusCompleted) {
 		stored = result
-		text = result
 		j.Result = &result
 		if truncated {
 			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO job_outputs(job_id,team_id,text) VALUES(?,?,?)`, j.ID, j.TeamID, answer); err != nil {
@@ -318,15 +316,9 @@ func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, j team.Job, status, an
 	} else {
 		truncated = false
 	}
-	if text == "" {
-		text = status
-	}
 	j.Status, j.Error, j.ResultTruncated, j.CompletedAt, j.Permission, j.Decision = status, errText, truncated, &now, "", ""
 	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET status=?,result=?,result_truncated=?,error=?,permission='',decision='',completed_at=? WHERE id=?`,
 		status, stored, truncated, errText, stamp(now), j.ID); err != nil {
-		return j, err
-	}
-	if err := addMessageTx(ctx, tx, j.TeamID, team.Message{JobID: j.ID, MemberID: j.MemberID, SourceMemberID: j.SourceMemberID, Kind: status, Text: text}, now); err != nil {
 		return j, err
 	}
 	if err := eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, status, now); err != nil {
@@ -341,22 +333,33 @@ func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, j team.Job, status, an
 			return j, err
 		}
 	}
-	if p.Access != "" {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM task_artifact_leases WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root); err != nil {
-			return j, err
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE task_policies SET write_key='' WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root)
+	if _, err = tx.ExecContext(ctx, `DELETE FROM task_artifact_leases WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root); err != nil {
+		return j, err
 	}
+	_, err = tx.ExecContext(ctx, `UPDATE task_policies SET write_key='' WHERE root=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE root=? AND status NOT IN ('completed','failed','cancelled'))`, j.Root, j.Root)
 	return j, err
 }
 
-// Executing returns the member's head job when it is running a team request;
-// tools use it to attribute peer requests and state edits.
-func (s *Store) Executing(ctx context.Context, teamID, memberID string) (team.Job, bool, error) {
-	head, err := jobsTx(ctx, s.db, `team_id=? AND member_id=? AND status NOT IN ('completed','failed','cancelled') ORDER BY seq LIMIT 1`, teamID, memberID)
+// Executing returns the head job of a member's task conversation when it is
+// running; tools use it to check that their conversation is still executing.
+// Each conversation is its own queue: its request and the receipts that
+// return to it run one at a time, while other conversations run in parallel.
+func (s *Store) Executing(ctx context.Context, teamID, memberID, scope string) (team.Job, bool, error) {
+	head, err := scopeHeadTx(ctx, s.db, teamID, memberID, scope)
 	if err != nil || len(head) == 0 {
 		return team.Job{}, false, err
 	}
 	j := head[0]
 	return j, j.Status == team.StatusSubmitting || j.Status == team.StatusRunning, nil
+}
+
+// ScopeBusy tells whether a task conversation still has unfinished jobs.
+func (s *Store) ScopeBusy(ctx context.Context, teamID, memberID, scope string) (bool, error) {
+	var busy bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE team_id=? AND member_id=? AND scope_id=? AND status NOT IN ('completed','failed','cancelled'))`, teamID, memberID, scope).Scan(&busy)
+	return busy, err
+}
+
+func scopeHeadTx(ctx context.Context, q querier, teamID, memberID, scope string) ([]team.Job, error) {
+	return jobsTx(ctx, q, `team_id=? AND member_id=? AND scope_id=? AND status NOT IN ('completed','failed','cancelled') ORDER BY seq LIMIT 1`, teamID, memberID, scope)
 }

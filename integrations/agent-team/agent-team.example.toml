@@ -1,6 +1,6 @@
 # DeerFlow Agent Team 协调器配置。相对路径以本文件所在目录为基准。
 
-# 团队、任务、共享消息和公共状态保存在这个 SQLite 数据库中。
+# 团队、任务、回执和事件保存在这个 SQLite 数据库中。
 database = "data/agent-team.sqlite3"
 
 # 同时提交的新任务上限（1–64），所有 profile 合计。
@@ -9,12 +9,18 @@ max_active = 4
 # 整条委托链都结束多少天后清理历史（默认 90，0 为永久保留）。
 # history_retention_days = 90
 
+# 成员委托同伴后最多等待多少分钟（默认 120，0 为不限时，最大 1440）。
+# 超时后委托方收到 timed_out 回执（附最近的部分回答），该委托随之取消。
+# 成员调用 send_member 时可用 timeout_minutes 单独指定。
+# handoff_timeout_minutes = 120
+
 # 成员会话注入的团队 MCP 服务器命令，默认是当前 agent-team 可执行文件。
 # 必须是绝对路径。由 Bridge 启动的 daemon 会自动获得 --mcp-allow-command；
 # 桌面 daemon 需在桌面 config.yaml 的 local_acp.client_mcp_allowed_commands 中加入它。
 # mcp_command = "/opt/deerflow/agent-team/agent-team"
 
 # 停止 serve 时等待已开始任务结束的最长秒数，超时后中断它们（默认 600）。
+# 等待用户审批的任务不在等待之列：它们停在检查点，下次启动时恢复。
 # drain_timeout_seconds = 600
 
 # 可选：协调器日志文件；留空写到标准错误。
@@ -36,8 +42,9 @@ data_dir = "/srv/deerflow/researcher/data"
 # env = ["DASHSCOPE_API_KEY=..."]
 # 成员会话的工作区，必须已存在。
 workspace = "/srv/deerflow/workspaces/team"
-# 团队工具由协调器自动允许。其他工具的审批：
-# ask（默认，等待 `agent-team approve`）、allow_once 或 deny。
+# 团队工具由协调器自动允许；写入任务授权文件时：
+# ask（默认，等待 `agent-team task approve` 的一次性审批）或 deny（拒绝所有工具）。
+# 其他工具请求一律拒绝。
 permission = "ask"
 # 此 daemon 同时执行的成员任务上限，与其 local_acp.max_active_runs 一致；0 只受全局限制。
 max_active = 2
