@@ -45,9 +45,10 @@ type HostMCPRecipe struct {
 // An empty AllowedCommands list denies all stdio process startup. Each entry
 // must be an absolute path to a trusted executable; this is not an OS sandbox.
 type MCPPolicy struct {
-	ToolExposure    string // auto (default) or full
-	AllowedCommands []string
-	AllowHTTP       bool
+	ToolExposure       string // auto (default) or full
+	AllowedCommands    []string
+	AllowedURLPrefixes []string
+	AllowHTTP          bool
 	AllowSSE        bool
 	ConnectTimeout  time.Duration
 	CallTimeout     time.Duration

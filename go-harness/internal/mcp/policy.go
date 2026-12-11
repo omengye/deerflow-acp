@@ -132,8 +132,8 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 			}
 			if grant, ok := desktopGrants[s.Name]; ok && grant.matches(s) {
 				targets[s.Name] = "" // A saved remote service has no executable target.
-			} else if s.Transport == "http" && !m.policy.AllowHTTP || s.Transport == "sse" && !m.policy.AllowSSE {
-				if m.desktop != nil {
+			} else if s.Transport == "http" && !m.policy.AllowHTTP && !matchURLPrefix(m.allowedURLs, s.URL) || s.Transport == "sse" && !m.policy.AllowSSE {
+				if m.desktop != nil || s.Transport == "http" && len(m.allowedURLs) > 0 {
 					return nil, "", harness.ErrMCPLaunchDenied
 				}
 				return nil, "", fmt.Errorf("%w: MCP network transport is disabled", harness.ErrPermissionDenied)
@@ -145,6 +145,89 @@ func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedSer
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return &preparedServers{Servers: out, DesktopTargets: targets}, realCWD, nil
+}
+
+type urlPrefix struct {
+	scheme string
+	host   string
+	port   string
+	path   string
+}
+
+func parseURLPrefix(raw string) (urlPrefix, error) {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n\x00\\#?") {
+		return urlPrefix{}, fmt.Errorf("MCP URL prefix is invalid")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return urlPrefix{}, fmt.Errorf("MCP URL prefix must be an absolute HTTP(S) URL without credentials, query or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return urlPrefix{}, fmt.Errorf("MCP URL prefix must use http or https")
+	}
+	if hasUnsafePath(u) {
+		return urlPrefix{}, fmt.Errorf("MCP URL prefix contains an unsafe path segment")
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	return urlPrefix{scheme: scheme, host: strings.ToLower(u.Hostname()), port: port, path: path}, nil
+}
+
+func matchURLPrefix(prefixes []urlPrefix, raw string) bool {
+	if len(prefixes) == 0 || strings.ContainsAny(raw, "\\\r\n\x00") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || hasUnsafePath(u) {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	host := strings.ToLower(u.Hostname())
+	targetPath := strings.TrimRight(u.EscapedPath(), "/")
+	for _, p := range prefixes {
+		if scheme != p.scheme || host != p.host || port != p.port {
+			continue
+		}
+		if p.path == "" || targetPath == p.path || strings.HasPrefix(targetPath, p.path+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnsafePath(u *url.URL) bool {
+	if strings.Contains(u.Path, "\\") {
+		return true
+	}
+	escaped := strings.ToLower(u.EscapedPath())
+	if strings.Contains(escaped, "%2e") || strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." || seg == "." {
+			return true
+		}
+	}
+	return false
 }
 
 func validEndpointURL(raw string) bool {

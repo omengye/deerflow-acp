@@ -74,6 +74,13 @@ func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) *string {
 		cfg.MCP.AllowedCommands = append(cfg.MCP.AllowedCommands, value)
 		return nil
 	})
+	flags.Func("mcp-allow-url-prefix", "HTTP(S) URL prefix allowed for client streamable HTTP MCP servers (repeatable)", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("MCP URL prefix is empty")
+		}
+		cfg.MCP.AllowedURLPrefixes = append(cfg.MCP.AllowedURLPrefixes, value)
+		return nil
+	})
 	flags.BoolVar(&cfg.MCP.AllowHTTP, "mcp-allow-http", false, "allow outgoing MCP streamable HTTP connections")
 	flags.BoolVar(&cfg.MCP.AllowSSE, "mcp-allow-sse", false, "allow outgoing MCP SSE connections")
 	flags.Func("acp-agents-config", "JSON allowlist for optional external ACP stdio agents", func(path string) error {

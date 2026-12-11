@@ -211,8 +211,11 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 				}
 				return "", false
 			}
-		} else if x.Mode != "plan" && strings.HasPrefix(p.ToolName, "mcp_agent_team_") {
-			return "", false // scoped coordinator validates its own tools
+		} else if x.Mode != "plan" && p.MCPServer == "agent-team" {
+			switch p.MCPTool {
+			case "send_member", "read_team_context", "read_team_result":
+				return "", false // the scoped coordinator grants one-use access
+			}
 		}
 		return harness.RejectOnce, true
 	}

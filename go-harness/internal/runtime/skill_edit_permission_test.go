@@ -8,6 +8,29 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
+func TestTeamPermissionUsesTheBoundMCPOrigin(t *testing.T) {
+	x := harness.Session{ApprovalMode: harness.ApprovalTeam}
+	for _, name := range []string{"send_member", "read_team_context", "read_team_result"} {
+		req := harness.PermissionRequest{ToolName: "renamed", MCPServer: "agent-team", MCPTool: name}
+		if decision, fixed := configuredPermission(x, req); fixed {
+			t.Fatalf("coordinator did not receive %s: %s", name, decision)
+		}
+	}
+	for _, req := range []harness.PermissionRequest{
+		{ToolName: "mcp_agent_team_send_member_old"},
+		{ToolName: "mcp_agent_team_send_member_old", MCPServer: "other", MCPTool: "send_member"},
+		{MCPServer: "agent-team", MCPTool: "other"},
+	} {
+		if d, fixed := configuredPermission(x, req); !fixed || d != harness.RejectOnce {
+			t.Fatalf("unexpected decision for %+v: %s", req, d)
+		}
+	}
+	x.Mode = "plan"
+	if d, fixed := configuredPermission(x, harness.PermissionRequest{MCPServer: "agent-team", MCPTool: "send_member"}); !fixed || d != harness.RejectOnce {
+		t.Fatal("team delegation in plan mode")
+	}
+}
+
 func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
 	s := &Service{PermissionMode: harness.PermissionModeOff, decisions: map[string]harness.PermissionDecision{}}
 	x := harness.Session{ID: "review", ApprovalMode: harness.ApprovalTeam}

@@ -43,6 +43,7 @@ func (m *Manager) ConfigureHostRecipes(configs []harness.HostMCPRecipe) error {
 	}
 	policy := m.policy
 	policy.AllowHTTP, policy.AllowSSE = false, false
+	policy.AllowedURLPrefixes = nil
 	for _, c := range configs {
 		for _, s := range c.Servers {
 			if !configschema.ValidMCPStartup(s) {

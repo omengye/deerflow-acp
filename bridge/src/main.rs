@@ -72,6 +72,7 @@ struct Cli {
     daemon: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     mcp_allow_commands: Vec<PathBuf>,
+    mcp_allow_url_prefixes: Vec<String>,
     acp_agents_config: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     auto_start: bool,
@@ -114,6 +115,7 @@ Options:\n  --config PATH       DeerFlow config.yaml used when starting the daem
 --daemon PATH       Eino Go deerflow-acpd executable (default: sibling file)\n  --runtime-dir PATH  Override daemon endpoint directory\n  \
 --data-dir PATH     Requested database directory (must match a portable binding)\n  \
 --mcp-allow-command PATH  Host-authorized absolute MCP executable for Go daemon (repeatable)\n  \
+--mcp-allow-url-prefix URL  Host-authorized HTTP(S) URL prefix for client MCP servers (repeatable)\n  \
 --acp-agents-config PATH  Host-owned JSON allowlist of external ACP agents\n  \
 --no-auto-start      Fail instead of starting a missing daemon\n  --status             Check daemon status\n  \
 --start-daemon       Start the daemon without entering ACP proxy mode\n  --stop-daemon        Stop the daemon\n  \
@@ -139,6 +141,31 @@ fn push_mcp_allow_command(commands: &mut Vec<PathBuf>, command: PathBuf) -> Resu
     Ok(())
 }
 
+fn push_mcp_allow_url_prefix(prefixes: &mut Vec<String>, raw: String) -> Result<()> {
+    if prefixes.len() >= 32
+        || raw.is_empty()
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(['@', '?', '#', '\\'])
+        || raw.contains("..")
+    {
+        return Err(
+            "--mcp-allow-url-prefix requires a valid HTTP(S) URL without credentials, query, fragment or '..'; at most 32 are allowed".into(),
+        );
+    }
+    let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return Err("--mcp-allow-url-prefix must start with http:// or https://".into());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("--mcp-allow-url-prefix requires a non-empty host".into());
+    }
+    prefixes.push(raw);
+    Ok(())
+}
+
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
     let mut mode = Mode::Proxy;
     let mut protocol = AcpProtocol::Auto;
@@ -148,6 +175,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let mut mcp_allow_commands = Vec::new();
+    let mut mcp_allow_url_prefixes = Vec::new();
     let mut acp_agents_config = None;
     let mut runtime_dir = None;
     let mut auto_start = true;
@@ -195,6 +223,15 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
                 push_mcp_allow_command(
                     &mut mcp_allow_commands,
                     PathBuf::from(args.next().ok_or("--mcp-allow-command requires a path")?),
+                )?;
+            }
+            "--mcp-allow-url-prefix" => {
+                push_mcp_allow_url_prefix(
+                    &mut mcp_allow_url_prefixes,
+                    args.next()
+                        .ok_or("--mcp-allow-url-prefix requires a URL")?
+                        .to_string_lossy()
+                        .into_owned(),
                 )?;
             }
             "--acp-agents-config" => {
@@ -272,6 +309,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
         daemon,
         data_dir,
         mcp_allow_commands,
+        mcp_allow_url_prefixes,
         acp_agents_config,
         runtime_dir,
         auto_start,
@@ -649,6 +687,15 @@ fn mcp_daemon_arguments(allowed: &[PathBuf]) -> Vec<OsString> {
     arguments
 }
 
+fn mcp_url_prefix_daemon_arguments(prefixes: &[String]) -> Vec<OsString> {
+    let mut arguments = Vec::with_capacity(prefixes.len() * 2);
+    for prefix in prefixes {
+        arguments.push(OsString::from("--mcp-allow-url-prefix"));
+        arguments.push(OsString::from(prefix));
+    }
+    arguments
+}
+
 #[cfg(windows)]
 type DaemonProcess = windows_daemon::Process;
 
@@ -679,6 +726,7 @@ fn spawn_daemon(cli: &Cli, runtime_dir: &Path) -> Result<DaemonProcess> {
         args.push(data_dir.as_os_str().to_owned());
     }
     args.extend(mcp_daemon_arguments(&cli.mcp_allow_commands));
+    args.extend(mcp_url_prefix_daemon_arguments(&cli.mcp_allow_url_prefixes));
     if let Some(path) = &cli.acp_agents_config {
         args.push(OsString::from("--acp-agents-config"));
         args.push(path.as_os_str().to_owned());
@@ -1297,6 +1345,35 @@ mod process_tests {
         assert!(push_mcp_allow_command(&mut commands, temporary.path().join("missing")).is_err());
         push_mcp_allow_command(&mut commands, allowed).unwrap();
         assert_eq!(commands.len(), 1);
+    }
+
+    #[test]
+    fn host_mcp_url_prefix_validates_and_forwards() {
+        let mut prefixes = Vec::new();
+        for invalid in [
+            "",
+            "/mcp",
+            "ftp://127.0.0.1/mcp",
+            "http://user@127.0.0.1/mcp",
+            "http://127.0.0.1/mcp?a=1",
+            "http://127.0.0.1/mcp#frag",
+            "http://127.0.0.1/mcp/../x",
+            "http://:8080/mcp",
+        ] {
+            assert!(push_mcp_allow_url_prefix(&mut prefixes, invalid.to_string()).is_err(), "{invalid}");
+        }
+        let args = vec![
+            OsString::from("--mcp-allow-url-prefix"),
+            OsString::from("http://127.0.0.1:9090/mcp"),
+        ];
+        let cli = parse_args(args.into_iter()).unwrap();
+        assert_eq!(
+            mcp_url_prefix_daemon_arguments(&cli.mcp_allow_url_prefixes),
+            vec![
+                OsString::from("--mcp-allow-url-prefix"),
+                OsString::from("http://127.0.0.1:9090/mcp"),
+            ]
+        );
     }
 
     #[test]

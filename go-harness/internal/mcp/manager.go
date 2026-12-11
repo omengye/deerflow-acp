@@ -22,8 +22,9 @@ var ErrClosed = errors.New("MCP resources are closed")
 type Manager struct {
 	mu        sync.Mutex
 	policy    harness.MCPPolicy
-	allowed   map[string]os.FileInfo
-	desktop   *desktopPolicy
+	allowed     map[string]os.FileInfo
+	allowedURLs []urlPrefix
+	desktop     *desktopPolicy
 	bindings  map[string]*binding
 	pending   map[string]*binding
 	all       map[*binding]struct{}
@@ -90,15 +91,26 @@ func New(policy harness.MCPPolicy) (*Manager, error) {
 		}
 		m.allowed[pathKey(path)] = info
 	}
-	// Keep no caller-owned slices/maps and do not retain redundant command config.
+	if len(policy.AllowedURLPrefixes) > 32 {
+		return nil, fmt.Errorf("%w: MCP URL prefix allowlist exceeds 32 entries", harness.ErrInvalidInput)
+	}
+	for _, rawPrefix := range policy.AllowedURLPrefixes {
+		prefix, err := parseURLPrefix(rawPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+		}
+		m.allowedURLs = append(m.allowedURLs, prefix)
+	}
+	// Keep no caller-owned slices/maps and do not retain redundant allowlist config.
 	m.policy.AllowedCommands = nil
+	m.policy.AllowedURLPrefixes = nil
 	return m, nil
 }
 
 func (m *Manager) MCPCapabilities() (http, sse bool) {
 	// A desktop profile supports both wire formats even before its first
 	// remote service is saved. prepare independently checks each destination.
-	return m.desktop != nil || m.policy.AllowHTTP, m.desktop != nil || m.policy.AllowSSE
+	return m.desktop != nil || m.policy.AllowHTTP || len(m.allowedURLs) > 0, m.desktop != nil || m.policy.AllowSSE
 }
 
 // Publish a replacement under the session's idle lifecycle lease. Strict

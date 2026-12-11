@@ -112,6 +112,7 @@ func appliedSettings(document map[string]any, cfg *deerflow.Config, maxConnectio
 	add("/skills/managed_source_count", len(cfg.Skills.ManagedSources), "skills-config", "skills.managed_sources")
 	add("/skills/model_submission_enabled", len(cfg.SkillProposalSources) > 0, "", "skill_evolution.enabled")
 	add("/mcp/allowed_command_count", len(cfg.MCP.AllowedCommands), "mcp-allow-command")
+	add("/mcp/allowed_url_prefix_count", len(cfg.MCP.AllowedURLPrefixes), "mcp-allow-url-prefix")
 	add("/mcp/allow_http", cfg.MCP.AllowHTTP, "mcp-allow-http")
 	add("/mcp/allow_sse", cfg.MCP.AllowSSE, "mcp-allow-sse")
 	add("/subagents/background_workers", cfg.BackgroundWorkers, "background-workers", "subagents.background_workers")

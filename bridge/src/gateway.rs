@@ -31,6 +31,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::{HANDSHAKE_VERSION, Result, load_endpoint};
 
+mod stream_lease;
+pub(crate) use stream_lease::STREAM_LEASE_HEADER;
+
 #[derive(Clone)]
 struct AuthState {
     token: Arc<str>,
@@ -355,8 +358,13 @@ pub(crate) async fn run(
         cors: CorsOptions::disabled(),
         health_endpoint: true,
     })
-    .into_router()
-    .layer(middleware::from_fn_with_state(
+    .into_router();
+    let router = if multi_session {
+        stream_lease::track(router)
+    } else {
+        router
+    };
+    let router = router.layer(middleware::from_fn_with_state(
         AuthState {
             token: Arc::from(token),
         },

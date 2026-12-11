@@ -23,10 +23,7 @@ struct ClosingHttp {
 }
 
 impl ConnectTo<Client> for ClosingHttp {
-    async fn connect_to(
-        self,
-        client: impl ConnectTo<Agent>,
-    ) -> agent_client_protocol::Result<()> {
+    async fn connect_to(self, client: impl ConnectTo<Agent>) -> agent_client_protocol::Result<()> {
         let (result_tx, result_rx) = oneshot::channel();
         let closed = self.closed;
         let inner = self.inner;
@@ -42,6 +39,12 @@ impl ConnectTo<Client> for ClosingHttp {
 pub(crate) async fn run(endpoint: &str, token_env: &str, protocol: AcpProtocol) -> Result<()> {
     let token = gateway_token(token_env)?;
     let mut headers = HeaderMap::new();
+    if protocol == AcpProtocol::V2 {
+        headers.insert(
+            crate::gateway::STREAM_LEASE_HEADER,
+            HeaderValue::from_static("connection"),
+        );
+    }
     headers.insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))
@@ -55,7 +58,14 @@ pub(crate) async fn run(endpoint: &str, token_env: &str, protocol: AcpProtocol) 
         // The gateway exposes the daemon's stable wire protocol. Reuse the
         // local v2 facade, including admission lookup and permission callbacks.
         let (closed, mut done) = watch::channel(false);
-        let result = v2::run(ClosingHttp { inner: transport, closed }, Vec::new()).await;
+        let result = v2::run(
+            ClosingHttp {
+                inner: transport,
+                closed,
+            },
+            Vec::new(),
+        )
+        .await;
         let _ = tokio::time::timeout(CLOSE_GRACE, done.wait_for(|closed| *closed)).await;
         return result;
     }

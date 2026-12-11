@@ -1015,3 +1015,70 @@ waitReady:
 		t.Fatalf("Release unexpectedly retired owner: %v", err)
 	}
 }
+
+func TestAllowedURLPrefixes(t *testing.T) {
+	for _, invalid := range []string{
+		"",
+		"/relative/path",
+		"ftp://127.0.0.1/mcp",
+		"http://user:pass@127.0.0.1/mcp",
+		"http://127.0.0.1/mcp?query=1",
+		"http://127.0.0.1/mcp#frag",
+		"http://127.0.0.1/mcp/../other",
+		"http://127.0.0.1/mcp/%2e%2e/other",
+	} {
+		if _, err := New(harness.MCPPolicy{AllowedURLPrefixes: []string{invalid}}); !errors.Is(err, harness.ErrInvalidInput) {
+			t.Fatalf("invalid prefix %q unexpectedly accepted: %v", invalid, err)
+		}
+	}
+
+	s := fixtureServer("scoped", "Echo input", func(ctx context.Context, args echoArgs) (string, error) {
+		return "scoped:" + args.Value, nil
+	})
+	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return s }, &sdk.StreamableHTTPOptions{JSONResponse: true})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	m := testManager(t, harness.MCPPolicy{AllowedURLPrefixes: []string{srv.URL + "/mcp/"}})
+	defer m.Close()
+
+	httpCap, sseCap := m.MCPCapabilities()
+	if !httpCap || sseCap {
+		t.Fatalf("unexpected capabilities: http=%v sse=%v", httpCap, sseCap)
+	}
+
+	cwd := t.TempDir()
+	// Exact prefix and subpath under /mcp are permitted.
+	for _, allowedURL := range []string{srv.URL + "/mcp", srv.URL + "/mcp/team1/member1/scope1"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cfg := harness.MCPServer{Name: "team", Transport: "http", URL: allowedURL}
+		if err := m.Bind(ctx, "owner", "s-ok", cwd, []harness.MCPServer{cfg}); err != nil {
+			cancel()
+			t.Fatalf("allowed URL %s rejected: %v", allowedURL, err)
+		}
+		cancel()
+		if !strings.Contains(invoke(t, firstTool(t, m, "s-ok"), "ok"), "scoped:ok") {
+			t.Fatalf("allowed URL %s call failed", allowedURL)
+		}
+	}
+
+	// Sibling prefix, different port/host/scheme, traversal, and SSE must be denied.
+	for _, denied := range []harness.MCPServer{
+		{Name: "sibling", Transport: "http", URL: srv.URL + "/mcp-evil"},
+		{Name: "other-path", Transport: "http", URL: srv.URL + "/other"},
+		{Name: "traversal", Transport: "http", URL: srv.URL + "/mcp/../other"},
+		{Name: "encoded-traversal", Transport: "http", URL: srv.URL + "/mcp/%2e%2e/other"},
+		{Name: "other-port", Transport: "http", URL: "http://127.0.0.1:1/mcp"},
+		{Name: "other-host", Transport: "http", URL: "http://localhost/mcp"},
+		{Name: "other-scheme", Transport: "http", URL: strings.Replace(srv.URL, "http://", "https://", 1) + "/mcp"},
+	} {
+		err := m.Bind(context.Background(), "owner", "s-deny", cwd, []harness.MCPServer{denied})
+		if !errors.Is(err, harness.ErrMCPLaunchDenied) {
+			t.Fatalf("denied URL %s expected ErrMCPLaunchDenied, got %v", denied.URL, err)
+		}
+	}
+	sseErr := m.Bind(context.Background(), "owner", "s-sse", cwd, []harness.MCPServer{{Name: "sse", Transport: "sse", URL: srv.URL + "/mcp"}})
+	if !errors.Is(sseErr, harness.ErrPermissionDenied) {
+		t.Fatalf("SSE expected ErrPermissionDenied, got %v", sseErr)
+	}
+}

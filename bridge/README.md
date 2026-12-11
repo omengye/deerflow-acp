@@ -54,8 +54,10 @@ requests on the connection. Admitted events remain ordered before replies.
 
 `--manage` forwards one JSON request on stdin through authenticated DFACP/1
 MANAGE. Host-approved MCP commands can be passed with repeated absolute
-`--mcp-allow-command` paths. Config validation, endpoint ownership and existing
-ACP/management payloads are preserved.
+`--mcp-allow-command` paths, and host-approved streamable HTTP MCP servers can
+be passed with repeated `--mcp-allow-url-prefix` URLs (useful for `--gateway`
+team setups where a remote coordinator serves its own HTTP MCP endpoint). Config
+validation, endpoint ownership and existing ACP/management payloads are preserved.
 
 ### Repository launch scripts
 
@@ -84,6 +86,14 @@ For team clients that need simultaneous connections, start the gateway with
 `--gateway-multi-session` and connect each Bridge with `--protocol v2 --remote URL`.
 Each authenticated HTTP session then has an independent daemon connection and
 approval callbacks. The default gateway continues to replace its previous external connection.
+
+The v2 remote Bridge requests a connection lease with the
+`deerflow-stream-lease: connection` header. Update both the Bridge and the
+multi-session gateway to recover after a client process exits unexpectedly.
+Once the gateway observes the connection-wide SSE stream closing, it allows
+two seconds for a replacement stream. It then releases that client's daemon
+connection, so a new Bridge can attach to the original session. Normal exit
+still closes the connection with HTTP `DELETE`.
 
 Set one stable, random token in the gateway process environment. The external
 token is independent from the random token stored in the daemon's local
