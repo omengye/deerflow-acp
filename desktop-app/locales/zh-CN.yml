@@ -239,6 +239,8 @@ common.rename: 重命名
 session.new_task: 新任务
 sidebar.today: 今天
 sidebar.search: 搜索
+sidebar.team: 团队
+sidebar.local_sessions: 本地会话
 sidebar.options: 侧边栏选项
 sidebar.grouping: 分组
 sidebar.grouping_project: 项目

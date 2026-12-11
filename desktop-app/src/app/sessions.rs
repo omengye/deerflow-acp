@@ -29,6 +29,7 @@ impl Waku {
     }
 
     pub(super) fn select_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
+        self.team_page_open = false;
         self.state.selected_project = Some(project_id);
         self.create_session_for(project_id, cx);
     }
@@ -177,6 +178,7 @@ impl Waku {
     }
 
     fn activate_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        self.team_page_open = false;
         let session_changed = self.state.selected_session != Some(session_id);
         if session_changed {
             self.credential_editor = None;
@@ -462,6 +464,8 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        self.team_page_open = false;
+        self.set_section_collapsed(sidebar::SidebarSection::Local, false, cx);
         let current_project = self
             .selected_project()
             .map(|project| (project.id, project.is_projectless()));
@@ -740,6 +744,10 @@ impl Waku {
             cx.notify();
             return;
         }
+        if self.team_page_open {
+            self.close_team_page(window, cx);
+            return;
+        }
 
         let Some(current) = self.state.selected_session else {
             return;
@@ -760,7 +768,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        if self.settings_page.is_some() || self.team_page_open {
             return;
         }
 
@@ -803,6 +811,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        self.team_page_open = false;
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -825,6 +834,10 @@ impl Waku {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
             cx.notify();
+            return;
+        }
+        if self.team_page_open {
+            self.close_team_page(window, cx);
             return;
         }
         if self.message_edit.is_some() {
@@ -1038,7 +1051,7 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() {
+        if self.settings_page.is_some() || self.team_page_open {
             return;
         }
         if !self

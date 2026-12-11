@@ -1,0 +1,764 @@
+use std::collections::{BTreeMap, HashMap};
+use std::process::Command;
+
+use anyhow::{Context as _, anyhow, bail};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInfo {
+    pub name: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, alias = "remote_url")]
+    pub remote_url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberInfo {
+    pub team_id: String,
+    pub id: String,
+    pub name: String,
+    pub profile: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub removed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobInfo {
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub source_member_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub result_truncated: bool,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub scope_id: String,
+    #[serde(default)]
+    pub approval_version: i64,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub tools_used: bool,
+    #[serde(default)]
+    pub timeout_minutes: i64,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPrompt {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub subject: serde_json::Value,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub options: Vec<PermissionOption>,
+}
+
+impl JobInfo {
+    pub fn parsed_permission(&self) -> Option<PermissionPrompt> {
+        let raw = self.permission.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<PermissionPrompt>(raw).ok()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamShowResponse {
+    pub team: TeamInfo,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub members: Vec<MemberInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub jobs: Vec<JobInfo>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewBrief {
+    #[serde(default)]
+    pub materials: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub criteria: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPolicy {
+    #[serde(default)]
+    pub review_brief: Option<ReviewBrief>,
+    #[serde(default)]
+    pub access: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub cancel_requested: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptView {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub source_member_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub result_preview: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub tools_used: bool,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStep {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub tools_used: bool,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInfo {
+    pub root: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub answer: Option<JobInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub waiting: Vec<JobInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub blocked: Vec<JobInfo>,
+    #[serde(default)]
+    pub jobs: usize,
+    #[serde(default)]
+    pub unfinished: usize,
+    #[serde(default)]
+    pub history_expired: bool,
+    #[serde(default)]
+    pub policy: TaskPolicy,
+    #[serde(default)]
+    pub cursor: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub receipts: Vec<ReceiptView>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub outcomes: HashMap<String, usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub steps: Vec<TaskStep>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEnvelope {
+    pub schema_version: i32,
+    pub task: TaskInfo,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSubmitEnvelope {
+    pub schema_version: i32,
+    #[serde(default)]
+    pub created: bool,
+    pub root: String,
+    pub job: JobInfo,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobEnvelope {
+    pub schema_version: i32,
+    pub job: JobInfo,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamEvent {
+    pub seq: i64,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsEnvelope {
+    pub schema_version: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub events: Vec<TeamEvent>,
+    #[serde(default)]
+    pub cursor: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberAddEnvelope {
+    pub member: MemberInfo,
+    #[serde(default)]
+    pub created: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct JobResultDetail {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub result_truncated: bool,
+    #[serde(default)]
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadInfo {
+    pub root: String,
+    pub version: String,
+    pub team_id: String,
+    pub title: String,
+    pub member_id: String,
+    pub member_name: String,
+    pub status: String,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+pub struct ThreadIndex {
+    pub threads: Vec<ThreadInfo>,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Turn {
+    pub id: String,
+    pub body: String,
+    pub status: String,
+    #[serde(default)]
+    pub planning: bool,
+    #[serde(default, rename = "planningSince")]
+    pub planning_since: String,
+    #[serde(default, rename = "waitReason")]
+    pub wait_reason: String,
+    #[serde(default)]
+    pub note: String,
+    pub steps: Vec<Stage>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stage {
+    pub member_id: String,
+    pub index: usize,
+    #[serde(default)]
+    pub coordinating: bool,
+    #[serde(default)]
+    pub restart_profile: String,
+    #[serde(default)]
+    pub can_skip: bool,
+    pub status: String,
+    pub attempt: usize,
+    #[serde(default)]
+    pub error: String,
+    pub task: Option<TaskInfo>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collaboration {
+    pub body: String,
+    pub member_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SubmittedPlan {
+    pub root: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TeamCliClient {
+    bin: std::path::PathBuf,
+    config_path: std::path::PathBuf,
+    tokens: BTreeMap<String, String>,
+}
+
+impl TeamCliClient {
+    pub fn new(
+        bin: std::path::PathBuf,
+        config_path: std::path::PathBuf,
+        tokens: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            bin,
+            config_path,
+            tokens,
+        }
+    }
+
+    fn run_raw(&self, args: &[&str]) -> anyhow::Result<String> {
+        self.run_with_input(args, None)
+    }
+
+    fn run_with_input(&self, args: &[&str], input: Option<&[u8]>) -> anyhow::Result<String> {
+        let mut command = Command::new(&self.bin);
+        command.arg("--config").arg(&self.config_path).args(args);
+        for (env_name, secret) in &self.tokens {
+            if !env_name.trim().is_empty() && !secret.is_empty() {
+                command.env(env_name.trim(), secret);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let output = if let Some(data) = input {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let write = child
+                .stdin
+                .take()
+                .context("任务输入通道不可用")?
+                .write_all(data);
+            let output = child.wait_with_output()?;
+            if output.status.success() {
+                write?;
+            }
+            output
+        } else {
+            command
+                .output()
+                .with_context(|| format!("执行 {} 失败", self.bin.display()))?
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !output.status.success() {
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                format!("退出码 {:?}", output.status.code())
+            };
+            bail!("{detail}");
+        }
+        Ok(stdout)
+    }
+
+    fn run_json<T: for<'de> Deserialize<'de>>(&self, args: &[&str]) -> anyhow::Result<T> {
+        let raw = self.run_raw(args)?;
+        if raw.is_empty() {
+            bail!("agent-team 返回空 JSON");
+        }
+        serde_json::from_str(&raw).map_err(|err| anyhow!("解析 agent-team JSON 失败：{err}"))
+    }
+
+    pub fn list_profiles(&self) -> anyhow::Result<Vec<ProfileInfo>> {
+        let parsed: Option<Vec<ProfileInfo>> = self.run_json(&["profiles", "--json"])?;
+        Ok(parsed.unwrap_or_default())
+    }
+
+    pub fn validate_config(&self) -> anyhow::Result<Vec<ProfileInfo>> {
+        self.list_profiles()
+    }
+
+    pub fn list_teams(&self) -> anyhow::Result<Vec<TeamInfo>> {
+        let parsed: Option<Vec<TeamInfo>> = self.run_json(&["team", "list", "--json"])?;
+        Ok(parsed.unwrap_or_default())
+    }
+
+    pub fn show_team(&self, team_id_or_name: &str) -> anyhow::Result<TeamShowResponse> {
+        self.run_json(&["team", "show", team_id_or_name, "--json"])
+    }
+
+    pub fn create_team(
+        &self,
+        name: &str,
+        goal: &str,
+        members: &[String],
+    ) -> anyhow::Result<TeamInfo> {
+        let mut args = vec!["team", "create", "--name", name];
+        if !goal.trim().is_empty() {
+            args.push("--goal");
+            args.push(goal);
+        }
+        for spec in members {
+            args.push("--member");
+            args.push(spec);
+        }
+        args.push("--json");
+        self.run_json(&args)
+    }
+
+    pub fn update_team_goal(&self, team_id: &str, goal: &str) -> anyhow::Result<TeamInfo> {
+        self.run_json(&["team", "update", team_id, "--goal", goal, "--json"])
+    }
+
+    pub fn delete_team(&self, team_id: &str) -> anyhow::Result<()> {
+        self.run_raw(&["team", "delete", team_id])?;
+        Ok(())
+    }
+
+    pub fn add_member(&self, team_id: &str, spec: &str) -> anyhow::Result<MemberAddEnvelope> {
+        self.run_json(&["member", "add", team_id, spec, "--json"])
+    }
+
+    pub fn remove_member(
+        &self,
+        team_id: &str,
+        member_id_or_name: &str,
+    ) -> anyhow::Result<MemberInfo> {
+        self.run_json(&["member", "remove", team_id, member_id_or_name, "--json"])
+    }
+
+    pub fn thread_index(&self) -> anyhow::Result<ThreadIndex> {
+        self.run_json(&["task", "threads", "--with-status"])
+            .context("读取团队会话失败，请确认 agent-team 已与桌面端同步更新")
+    }
+
+    pub fn timeline(&self, root: &str) -> anyhow::Result<Vec<Turn>> {
+        self.run_json(&["task", "timeline", root])
+    }
+
+    pub fn collaborate(
+        &self,
+        team: &str,
+        root: &str,
+        id: &str,
+        request: &Collaboration,
+    ) -> anyhow::Result<SubmittedPlan> {
+        let raw = self.run_with_input(
+            &[
+                "task",
+                "collaborate",
+                "--request-id",
+                id,
+                "--thread",
+                root,
+                team,
+            ],
+            Some(&serde_json::to_vec(request)?),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn change_thread(
+        &self,
+        thread: &ThreadInfo,
+        op: &str,
+        title: &str,
+        run: &str,
+        index: usize,
+        attempt: usize,
+    ) -> anyhow::Result<()> {
+        self.run_raw(&[
+            "task",
+            op,
+            "--team",
+            &thread.team_id,
+            "--expected",
+            &thread.version,
+            "--title",
+            title,
+            "--run",
+            run,
+            "--index",
+            &index.to_string(),
+            "--attempt",
+            &attempt.to_string(),
+            &thread.root,
+        ])?;
+        Ok(())
+    }
+
+    pub fn show_task(&self, root_id: &str) -> anyhow::Result<TaskInfo> {
+        let env: TaskEnvelope = self.run_json(&["task", "show", root_id])?;
+        Ok(env.task)
+    }
+
+    pub fn task_events(&self, root_id: &str, after_seq: i64) -> anyhow::Result<EventsEnvelope> {
+        let after = after_seq.to_string();
+        self.run_json(&[
+            "task", "events", root_id, "--after", &after, "--limit", "100",
+        ])
+    }
+
+    pub fn approve_job(
+        &self,
+        job_id: &str,
+        approval_version: i64,
+        option_id: Option<&str>,
+        reject: bool,
+    ) -> anyhow::Result<JobInfo> {
+        let version = approval_version.to_string();
+        let mut owned_args = vec![
+            "task".to_owned(),
+            "approve".to_owned(),
+            job_id.to_owned(),
+            "--version".to_owned(),
+            version,
+        ];
+        if reject {
+            owned_args.push("--reject".to_owned());
+        } else if let Some(opt) = option_id.map(str::trim).filter(|s| !s.is_empty()) {
+            owned_args.push("--option".to_owned());
+            owned_args.push(opt.to_owned());
+        } else {
+            bail!("需要指定审批选项或拒绝操作");
+        }
+        let refs = owned_args.iter().map(String::as_str).collect::<Vec<_>>();
+        let env: JobEnvelope = self.run_json(&refs)?;
+        Ok(env.job)
+    }
+
+    pub fn cancel_task(&self, root_id: &str) -> anyhow::Result<TaskInfo> {
+        let env: TaskEnvelope = self.run_json(&["task", "cancel", root_id])?;
+        Ok(env.task)
+    }
+
+    pub fn revert_task_to_review(&self, root_id: &str, revision: i64) -> anyhow::Result<TaskInfo> {
+        let rev = revision.to_string();
+        let env: TaskEnvelope = self.run_json(&["task", "policy", root_id, "--revision", &rev])?;
+        Ok(env.task)
+    }
+
+    pub fn job_result(&self, job_id: &str) -> anyhow::Result<JobResultDetail> {
+        self.run_json(&["result", job_id, "--json"])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_team_show_and_task_envelopes() {
+        let team_show_json = r#"{
+            "team": {"id": "team-1", "name": "架构评审组", "goal": "跨主机检索与审校", "createdAt": "2026-12-10T10:00:00Z"},
+            "members": [
+                {"teamId": "team-1", "id": "m-1", "name": "coordinator", "profile": "desktop", "description": "主控", "removed": false},
+                {"teamId": "team-1", "id": "m-2", "name": "gpu-node", "profile": "worker-gpu", "description": "远端节点", "removed": false}
+            ],
+            "jobs": [
+                {"id": "j-1", "teamId": "team-1", "memberId": "m-1", "kind": "send", "root": "j-1", "text": "核查配置", "status": "waiting_approval", "permission": "{\"title\":\"写入文件\",\"options\":[{\"optionId\":\"allow-once\",\"name\":\"本次允许\",\"kind\":\"allow_once\"}]}", "approvalVersion": 2, "profile": "desktop"}
+            ]
+        }"#;
+        let show: TeamShowResponse = serde_json::from_str(team_show_json).unwrap();
+        assert_eq!(show.team.name, "架构评审组");
+        assert_eq!(show.members.len(), 2);
+        let perm = show.jobs[0].parsed_permission().unwrap();
+        assert_eq!(perm.title, "写入文件");
+        assert_eq!(perm.options[0].option_id, "allow-once");
+
+        let task_json = r#"{
+            "schemaVersion": 1,
+            "task": {
+                "root": "j-1",
+                "teamId": "team-1",
+                "memberId": "m-1",
+                "status": "completed",
+                "answer": {"id": "j-1", "status": "completed", "result": "核查完成"},
+                "jobs": 2,
+                "unfinished": 0,
+                "outcomes": {"completed": 2},
+                "policy": {
+                    "access": "edit",
+                    "target": "docs/arch.md",
+                    "revision": 3,
+                    "acceptance": "unverified",
+                    "reviewBrief": {"materials": "PR #12", "version": "v2", "criteria": "一致"}
+                },
+                "steps": [
+                    {"id": "j-1", "kind": "send", "memberId": "m-1", "status": "completed", "profile": "desktop"},
+                    {"id": "j-2", "parentId": "j-1", "kind": "handoff", "memberId": "m-2", "status": "completed", "toolsUsed": true, "profile": "worker-gpu", "reason": "远端构建"}
+                ]
+            }
+        }"#;
+        let task_env: TaskEnvelope = serde_json::from_str(task_json).unwrap();
+        assert_eq!(task_env.task.outcomes["completed"], 2);
+        assert_eq!(task_env.task.answer.as_ref().unwrap().result, "核查完成");
+        assert_eq!(task_env.task.policy.revision, 3);
+        assert_eq!(task_env.task.steps.len(), 2);
+        assert_eq!(
+            task_env
+                .task
+                .policy
+                .review_brief
+                .as_ref()
+                .unwrap()
+                .materials,
+            "PR #12"
+        );
+    }
+
+    #[test]
+    fn reads_waiting_and_paused_turns_without_requiring_legacy_verification() {
+        let waiting: Turn = serde_json::from_str(
+            r#"{"id":"r","body":"go","status":"running","planning":true,"planningSince":"2026-12-11T08:51:04Z","waitReason":"正在重连","steps":[]}"#,
+        ).unwrap();
+        assert_eq!(waiting.wait_reason, "正在重连");
+        assert!(!waiting.planning_since.is_empty());
+        let paused: Turn = serde_json::from_str(
+            r#"{"id":"r","body":"go","status":"paused","steps":[{"memberId":"m","index":0,"attempt":1,"coordinating":true,"restartProfile":"desktop","status":"failed","error":"启动被拒绝"}]}"#,
+        ).unwrap();
+        assert!(!paused.planning);
+        assert_eq!(paused.steps[0].restart_profile, "desktop");
+        assert!(paused.steps[0].task.is_none());
+    }
+
+    #[test]
+    fn parses_null_arrays_as_empty_lists() {
+        let teams: Option<Vec<TeamInfo>> = serde_json::from_str("null").unwrap();
+        assert!(teams.unwrap_or_default().is_empty());
+
+        let profiles: Option<Vec<ProfileInfo>> = serde_json::from_str("null").unwrap();
+        assert!(profiles.unwrap_or_default().is_empty());
+
+        let show: TeamShowResponse = serde_json::from_str(
+            r#"{"team":{"id":"t1","name":"demo"},"members":null,"jobs":null}"#,
+        )
+        .unwrap();
+        assert!(show.members.is_empty());
+        assert!(show.jobs.is_empty());
+
+        let task_env: TaskEnvelope = serde_json::from_str(
+            r#"{"schemaVersion":1,"task":{"root":"j1","waiting":null,"blocked":null,"receipts":null,"outcomes":null,"steps":null}}"#,
+        )
+        .unwrap();
+        assert!(task_env.task.waiting.is_empty());
+        assert!(task_env.task.outcomes.is_empty());
+        assert!(task_env.task.steps.is_empty());
+
+        let events_env: EventsEnvelope =
+            serde_json::from_str(r#"{"schemaVersion":1,"events":null,"cursor":0}"#).unwrap();
+        assert!(events_env.events.is_empty());
+    }
+}

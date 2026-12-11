@@ -156,6 +156,7 @@ impl Waku {
         // Secrets are revealed only for the current visit to the page. This
         // also masks the token again when the Daemon row is reselected.
         self.daemon_token_revealed = false;
+        self.team_page_open = false;
         self.settings_page = Some(page);
         if page == SettingsPage::Channels {
             self.enter_channels(cx);

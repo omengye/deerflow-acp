@@ -118,6 +118,8 @@ impl Waku {
             // see; reopening the workspace finds the panels where they belong.
             self.sidebar_slide = None;
             self.right_panel_slide = None;
+        } else if self.team_page_open {
+            self.right_panel_slide = None;
         }
         let (sidebar_content, right_panel_content) = self.effective_panel_widths(window);
         let sidebar = slide_width(
@@ -268,6 +270,7 @@ impl Render for Waku {
                 .children(image_preview)
                 .children(task_switcher)
                 .children(credential_editor)
+                .children(self.render_thread_dialog(cx))
                 .into_any_element();
             return self.render_window_frame(content, window, cx);
         }
@@ -357,20 +360,35 @@ impl Render for Waku {
                     .when(panels.sidebar > 0.0, |element| {
                         element.border_l_1().border_color(theme.sidebar_border)
                     })
-                    .child(self.render_header(window, cx))
-                    .child(if empty {
-                        self.render_empty_state(cx).into_any_element()
-                    } else {
-                        self.transcript_pane
-                            .clone()
-                            .cached(StyleRefinement::default().flex_1().min_h(px(0.0)).w_full())
-                            .into_any_element()
+                    .when(self.team_page_open, |element| {
+                        element.child(self.render_team_workspace(window, cx))
                     })
-                    .children(permission)
-                    .when(self.selected_project().is_some(), |element| {
+                    .when(!self.team_page_open, |element| {
                         element
-                            .child(self.render_composer(self.chat_viewport_width(window), window, cx))
-                            .child(self.render_workspace_footer(cx))
+                            .child(self.render_header(window, cx))
+                            .child(if empty {
+                                self.render_empty_state(cx).into_any_element()
+                            } else {
+                                self.transcript_pane
+                                    .clone()
+                                    .cached(
+                                        StyleRefinement::default()
+                                            .flex_1()
+                                            .min_h(px(0.0))
+                                            .w_full(),
+                                    )
+                                    .into_any_element()
+                            })
+                            .children(permission)
+                            .when(self.selected_project().is_some(), |element| {
+                                element
+                                    .child(self.render_composer(
+                                        self.chat_viewport_width(window),
+                                        window,
+                                        cx,
+                                    ))
+                                    .child(self.render_workspace_footer(cx))
+                            })
                     })
                     .relative()
                     .children(toast)
@@ -382,7 +400,7 @@ impl Render for Waku {
                         ))
                     }),
             )
-            .when(panels.right_panel > 0.0, |root| {
+            .when(!self.team_page_open && panels.right_panel > 0.0, |root| {
                 root.child(
                     div()
                         .h_full()
@@ -414,6 +432,7 @@ impl Render for Waku {
             .children(image_preview)
             .children(task_switcher)
             .children(credential_editor)
+            .children(self.render_thread_dialog(cx))
             .into_any_element();
 
         self.render_window_frame(content, window, cx)

@@ -332,12 +332,20 @@ pub(super) fn format_time_ago(seconds: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SidebarSection {
+    Team,
+    Local,
+}
+
 /// One row of the virtualized sidebar session history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarRow {
     /// Opens the window-wide command palette and scrolls with history.
     Search,
-    /// Group header; the first row also carries the sidebar actions.
+    Section(SidebarSection),
+    TeamTask(usize),
+    /// Date or project within local chats.
     Header(SidebarGroup),
     /// A started session.
     Session(Uuid),
@@ -354,9 +362,10 @@ fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<us
 
 fn sidebar_row_height(row: SidebarRow) -> Pixels {
     px(match row {
-        SidebarRow::Search => SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP,
+        SidebarRow::Search => SIDEBAR_ACTION_ROW_HEIGHT,
+        SidebarRow::Section(_) => SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP,
         SidebarRow::Header(_) => SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP,
-        SidebarRow::Session(_) => SIDEBAR_SESSION_ROW_HEIGHT,
+        SidebarRow::Session(_) | SidebarRow::TeamTask(_) => SIDEBAR_SESSION_ROW_HEIGHT,
         SidebarRow::ShowMore(_) => SIDEBAR_SHOW_MORE_ROW_HEIGHT,
         SidebarRow::GroupSpacer => SIDEBAR_GROUP_SPACER_HEIGHT,
     })
@@ -478,7 +487,7 @@ impl Waku {
             )
     }
 
-    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         div()
             .id("toggle-sidebar")
@@ -573,7 +582,7 @@ impl Waku {
                     .child(self.render_history_button(
                         "navigate-back",
                         "icons/arrow-left.svg",
-                        !self.session_navigation.back.is_empty(),
+                        !self.session_navigation.back.is_empty() || self.team_page_open,
                         true,
                         cx,
                     ))
@@ -707,7 +716,7 @@ impl Waku {
         &self,
         id: &'static str,
         icon_path: &'static str,
-        label: String,
+        label: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::current(cx);
@@ -782,9 +791,320 @@ impl Waku {
             }));
         div()
             .w_full()
-            .h(px(SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP))
+            .h(px(SIDEBAR_ACTION_ROW_HEIGHT))
             .flex_none()
             .child(search)
+    }
+
+    fn sidebar_group_chevron(
+        collapsed: bool,
+        group_name: SharedString,
+        theme: &Theme,
+    ) -> gpui::Svg {
+        icon("icons/chevron-down.svg", 14.0, theme.text_secondary)
+            .when(collapsed, |icon| {
+                icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.75)))
+            })
+            .invisible()
+            .group_hover(group_name, |icon| icon.visible())
+    }
+
+    pub(super) fn set_section_collapsed(
+        &mut self,
+        section: SidebarSection,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let value = match section {
+            SidebarSection::Team => &mut self.state.sidebar_team_collapsed,
+            SidebarSection::Local => &mut self.state.sidebar_local_collapsed,
+        };
+        if *value != collapsed {
+            *value = collapsed;
+            self.sidebar_rows_fingerprint.set(None);
+            self.save();
+            cx.notify();
+        }
+    }
+
+    fn render_sidebar_section(&self, section: SidebarSection, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::current(cx);
+        let is_team = section == SidebarSection::Team;
+        let (id, icon_path, title, collapsed, new_id, tooltip) = match section {
+            SidebarSection::Team => (
+                "sidebar-team",
+                "icons/users.svg",
+                tr!("sidebar.team"),
+                self.state.sidebar_team_collapsed,
+                "team-new-thread",
+                "新建团队任务",
+            ),
+            SidebarSection::Local => (
+                "sidebar-local",
+                "icons/laptop.svg",
+                tr!("sidebar.local_sessions"),
+                self.state.sidebar_local_collapsed,
+                "local-new-thread",
+                "新建本地会话",
+            ),
+        };
+        let group = SharedString::from(id);
+        let label = div().flex().items_center().gap(px(2.)).child(title).child(
+            div()
+                .id(SharedString::from(format!("{id}-toggle")))
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Self::sidebar_group_chevron(
+                    collapsed,
+                    group.clone(),
+                    &theme,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.set_section_collapsed(section, !collapsed, cx);
+                })),
+        );
+        let active =
+            is_team && self.team_page_open && self.team_workbench.selected_task_root.is_none();
+        let pending = if is_team {
+            self.team_pending_approvals_count()
+        } else {
+            0
+        };
+        let activate = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if is_team && !this.team_page_open {
+                this.set_section_collapsed(section, false, cx);
+                this.open_team_page(window, cx);
+            } else {
+                this.set_section_collapsed(section, !collapsed, cx);
+            }
+        };
+        let new_chat = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if is_team {
+                this.new_team_thread(window, cx);
+            } else {
+                this.new_session_action(&NewSession, window, cx);
+            }
+        };
+        let row = self
+            .render_sidebar_action_row(id, icon_path, label, cx)
+            .flex_1()
+            .min_w_0()
+            .child(div().flex_1())
+            .when(pending > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme.warning)
+                        .text_size(sp(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.on_inverse)
+                        .child(pending.to_string()),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "enter" | "space" => activate(this, window, cx),
+                    "left" => this.set_section_collapsed(section, true, cx),
+                    "right" => this.set_section_collapsed(section, false, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }));
+        let plus = div()
+            .id(new_id)
+            .size(px(21.))
+            .tab_index(0)
+            .rounded(px(5.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|el| el.bg(theme.overlay_strong))
+            .focus_visible(|el| el.border_1().border_color(theme.accent))
+            .tooltip(Tooltip::text(tooltip))
+            .child("＋")
+            .on_click(cx.listener(move |this, _, window, cx| new_chat(this, window, cx)))
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    new_chat(this, window, cx);
+                    cx.stop_propagation();
+                }
+            }));
+        div()
+            .w_full()
+            .h(px(SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP))
+            .flex_none()
+            .when(!is_team, |el| {
+                el.pt(px(SIDEBAR_SEARCH_BOTTOM_GAP))
+                    .border_t_1()
+                    .border_color(theme.border)
+            })
+            .child(
+                div()
+                    .group(group)
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .pr(px(4.))
+                    .when(active, |el| el.bg(theme.sidebar_item_background))
+                    .hover(|el| el.bg(theme.sidebar_item_background))
+                    .child(row)
+                    .when(!is_team, |el| {
+                        el.child(self.render_sidebar_header_actions(cx))
+                    })
+                    .child(plus),
+            )
+    }
+
+    fn render_sidebar_team_task(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let tw = &self.team_workbench;
+        let Some(thread) = tw.work.threads.get(index) else {
+            return div().into_any_element();
+        };
+        let theme = Theme::current(cx);
+        let selected = self.team_page_open && tw.selected_task_root.as_ref() == Some(&thread.root);
+        let team_name = tw
+            .teams
+            .iter()
+            .find(|t| t.id == thread.team_id)
+            .map_or("团队", |t| t.name.as_str());
+        let menu = self.menu_handle(format!("team-thread-{}", thread.root), cx);
+        let keyboard_menu = menu.clone();
+        let more_menu = menu.clone();
+        let time = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
+            .ok()
+            .map(|t| format_time_ago(unix_time().saturating_sub(t.timestamp().max(0) as u64)));
+        let open = thread.clone();
+        let keyboard = thread.clone();
+        let actions = thread.clone();
+        let waku = cx.entity().downgrade();
+        let row = div()
+            .id(SharedString::from(format!("team-row-{}", thread.root)))
+            .h(px(SIDEBAR_SESSION_ROW_HEIGHT))
+            .w_full()
+            .min_w_0()
+            .pl(px(14.))
+            .pr(px(8.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            .rounded(px(7.))
+            .track_focus(menu.trigger_focus_handle())
+            .tab_index(0)
+            .focus_visible(|el| el.border_1().border_color(theme.accent))
+            .when(selected, |el| el.bg(theme.sidebar_item_background))
+            .hover(|el| el.bg(theme.sidebar_item_background))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(13.))
+                            .text_color(theme.text)
+                            .child(thread.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("team-more-{}", thread.root)))
+                            .flex_none()
+                            .text_size(sp(12.))
+                            .text_color(theme.text_tertiary)
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .hover(|el| el.bg(theme.overlay_strong))
+                            .child("…")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                more_menu.open_context_menu(window, cx);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(sp(11.5))
+                    .child(icon("icons/users.svg", 12., theme.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_tertiary)
+                            .child(format!("{team_name} · @{}", thread.member_name)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(super::team::view::job_status_color(&theme, &thread.status))
+                            .child(super::team::view::job_status_label(&thread.status)),
+                    )
+                    .when_some(time, |el, stamp| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.text_tertiary)
+                                .child(stamp),
+                        )
+                    }),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "enter" | "space") {
+                    this.open_team_thread(
+                        keyboard.team_id.clone(),
+                        Some(keyboard.root.clone()),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                } else if key == "f10" && event.keystroke.modifiers.shift {
+                    keyboard_menu.open_context_menu(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_team_thread(open.team_id.clone(), Some(open.root.clone()), window, cx);
+            }));
+        context_menu(
+            div().w_full().child(row),
+            SharedString::from(format!("team-menu-{}", thread.root)),
+            &menu,
+            move |_| {
+                let rename = actions.clone();
+                let delete = actions.clone();
+                let rename_waku = waku.clone();
+                let delete_waku = waku.clone();
+                vec![
+                    MenuItem::new("重命名", move |window, cx| {
+                        let _ = rename_waku.update(cx, |this, cx| {
+                            this.thread_dialog(rename.clone(), false, window, cx)
+                        });
+                    }),
+                    MenuItem::Separator,
+                    MenuItem::new("删除团队任务", move |window, cx| {
+                        let _ = delete_waku.update(cx, |this, cx| {
+                            this.thread_dialog(delete.clone(), true, window, cx)
+                        });
+                    }),
+                ]
+            },
+        )
+        .into_any_element()
     }
 
     fn start_available_update(&mut self, cx: &mut Context<Self>) {
@@ -1159,6 +1479,10 @@ impl Waku {
     /// today's date and the moving project-recency boundary.
     fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<Vec<SidebarRow>> {
         let mut fingerprint = mix(0x51de_ba5e_5eed_c0de, today.num_days_from_ce() as u64);
+        let work = &self.team_workbench.work;
+        fingerprint = mix(fingerprint, work.threads.len() as u64);
+        fingerprint = mix(fingerprint, self.state.sidebar_team_collapsed as u64);
+        fingerprint = mix(fingerprint, self.state.sidebar_local_collapsed as u64);
         fingerprint = mix(
             fingerprint,
             match self.state.sidebar_grouping {
@@ -1227,6 +1551,14 @@ impl Waku {
     /// Snapshot the session history as a flat list of lightweight rows under
     /// the current grouping and ordering preferences.
     fn sidebar_rows(&self, today: NaiveDate, now: u64) -> Vec<SidebarRow> {
+        let mut rows = vec![SidebarRow::Search, SidebarRow::Section(SidebarSection::Team)];
+        if !self.state.sidebar_team_collapsed {
+            rows.extend((0..self.team_workbench.work.threads.len()).map(SidebarRow::TeamTask));
+        }
+        rows.push(SidebarRow::Section(SidebarSection::Local));
+        if self.state.sidebar_local_collapsed {
+            return rows;
+        }
         let mut sorted_sessions = self
             .state
             .sessions
@@ -1234,8 +1566,6 @@ impl Waku {
             .filter(|session| session.has_started())
             .collect::<Vec<_>>();
         sort_sidebar_sessions(&mut sorted_sessions, self.state.sidebar_ordering);
-
-        let mut rows = vec![SidebarRow::Search];
         match self.state.sidebar_grouping {
             SidebarGrouping::Updated => {
                 let mut grouped_sessions: [Vec<Uuid>; 6] = std::array::from_fn(|_| Vec::new());
@@ -1299,34 +1629,6 @@ impl Waku {
                 }
             }
         }
-        if rows.len() == 1 {
-            // Keep the header actions visible while there is no history.
-            let group = match self.state.sidebar_grouping {
-                SidebarGrouping::Updated => SidebarGroup::Updated(SessionDateGroup::Today),
-                SidebarGrouping::Project => {
-                    let projectless_root = crate::projectless::workspace_root();
-                    self.state
-                        .selected_project
-                        .and_then(|project_id| {
-                            self.state
-                                .projects
-                                .iter()
-                                .find(|project| project.id == project_id)
-                        })
-                        .or_else(|| self.state.projects.first())
-                        .map(|project| {
-                            if sidebar_project_is_projectless(project, projectless_root.as_deref())
-                            {
-                                SidebarGroup::Projectless
-                            } else {
-                                SidebarGroup::Project(project.id)
-                            }
-                        })
-                        .unwrap_or(SidebarGroup::Projectless)
-                }
-            };
-            rows.push(SidebarRow::Header(group));
-        }
         rows
     }
 
@@ -1366,11 +1668,15 @@ impl Waku {
         };
         match *row {
             SidebarRow::Search => self.render_sidebar_search(cx).into_any_element(),
+            SidebarRow::Section(section) => {
+                self.render_sidebar_section(section, cx).into_any_element()
+            }
+            SidebarRow::TeamTask(index) => self.render_sidebar_team_task(index, cx),
             SidebarRow::Header(group) => {
                 let has_expanded_children = rows.get(index + 1).is_some_and(|row| {
                     matches!(row, SidebarRow::Session(_) | SidebarRow::ShowMore(_))
                 });
-                self.render_sidebar_group_header(group, index == 1, has_expanded_children, cx)
+                self.render_sidebar_group_header(group, has_expanded_children, cx)
                     .into_any_element()
             }
             SidebarRow::Session(session_id) => self
@@ -1389,7 +1695,6 @@ impl Waku {
     fn render_sidebar_group_header(
         &self,
         group: SidebarGroup,
-        first: bool,
         has_expanded_children: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1421,14 +1726,8 @@ impl Waku {
                 .unwrap_or_else(|| tr!("project.no_project_name")),
             SidebarGroup::Projectless => tr!("project.no_project_name"),
         };
-        let updated_chevron = matches!(group, SidebarGroup::Updated(_)).then(|| {
-            icon("icons/chevron-down.svg", 14.0, theme.text_secondary)
-                .when(collapsed, |icon| {
-                    icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.75)))
-                })
-                .invisible()
-                .group_hover(group_name.clone(), |icon| icon.visible())
-        });
+        let updated_chevron = matches!(group, SidebarGroup::Updated(_))
+            .then(|| Self::sidebar_group_chevron(collapsed, group_name.clone(), &theme));
         let compose = show_folder_icon.then(|| {
             let compose_focus = self
                 .sidebar_group_compose_focuses
@@ -1525,9 +1824,6 @@ impl Waku {
                     .child(div().flex_1()),
             )
             .when_some(compose, |element, compose| element.child(compose))
-            .when(first, |element| {
-                element.child(self.render_sidebar_header_actions(cx))
-            })
             .when(show_folder_icon && has_expanded_children, |element| {
                 element.child(
                     div()
@@ -1573,6 +1869,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
+        self.team_page_open = false;
         match group {
             SidebarGroup::Project(project_id) => self.select_project(project_id, cx),
             SidebarGroup::Projectless => self.create_projectless_session(cx),
@@ -1791,12 +2088,13 @@ impl Waku {
         else {
             return div().into_any_element();
         };
-        let selected = sidebar_session_selected(
-            self.state.selected_session,
-            self.pending_session_activation
-                .map(|pending| pending.session_id),
-            session_id,
-        );
+        let selected = !self.team_page_open
+            && sidebar_session_selected(
+                self.state.selected_session,
+                self.pending_session_activation
+                    .map(|pending| pending.session_id),
+                session_id,
+            );
         let working = matches!(
             session.status,
             SessionStatus::Connecting | SessionStatus::Working

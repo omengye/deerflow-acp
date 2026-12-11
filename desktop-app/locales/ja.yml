@@ -251,6 +251,8 @@ session.new_task: 新規タスク
 
 sidebar.today: 今日
 sidebar.search: 検索
+sidebar.team: チーム
+sidebar.local_sessions: ローカルチャット
 sidebar.options: サイドバーオプション
 sidebar.grouping: グループ化
 sidebar.grouping_project: プロジェクト

@@ -1203,6 +1203,8 @@ pub struct Waku {
     search_plugins: search_plugins::SearchPlugins,
     channel_settings: channels::ChannelSettings,
     schedule_settings: schedules::ScheduleSettings,
+    team_page_open: bool,
+    team_workbench: team::TeamWorkbench,
     deerflow_approval_states: HashMap<Uuid, String>,
     pending_deerflow_approvals: HashMap<Uuid, deerflow_approval::PendingApproval>,
     computer_permissions: ComputerPermissions,
@@ -1659,6 +1661,7 @@ mod sidebar;
 mod skills_page;
 mod streaming;
 mod task_switcher;
+mod team;
 mod transcript;
 mod transcript_search;
 mod transcript_view;
@@ -2090,6 +2093,7 @@ impl Waku {
         let search_plugins = search_plugins::SearchPlugins::new(window, cx);
         let channel_settings = channels::ChannelSettings::new(window, cx);
         let schedule_settings = schedules::ScheduleSettings::new(window, cx);
+        let team_workbench = team::TeamWorkbench::new(window, cx);
         let right_panel_diff_filter =
             cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("diff.filter_files")));
         let navigation_rail = cx.new(|_| ConversationNavigationRail::new());
@@ -2536,6 +2540,7 @@ impl Waku {
             // Window-frame changes are only mirrored in memory; the quit save
             // is what lands the final position and size on disk.
             cx.on_app_quit(|this, _| {
+                this.team_workbench.supervisor.stop();
                 this.save();
                 async {}
             })
@@ -2696,6 +2701,26 @@ impl Waku {
                 })
                 .detach();
             }
+            cx.subscribe(
+                &team_workbench.composer_input,
+                |this: &mut Self, _, event: &InputEvent, cx| {
+                    match event {
+                        InputEvent::Edited => this.team_composer_edited(cx),
+                        InputEvent::Submit(_) => this.team_submit_composer(cx),
+                        _ => {}
+                    }
+                },
+            )
+            .detach();
+            cx.subscribe(
+                &team_workbench.work.title,
+                |this: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Submit(_)) {
+                        this.confirm_thread_dialog(cx);
+                    }
+                },
+            )
+            .detach();
             for (index, input) in deerflow_settings.generation_inputs.iter().enumerate() {
                 cx.subscribe(input, move |this: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
@@ -2878,6 +2903,8 @@ impl Waku {
                 search_plugins,
                 channel_settings,
                 schedule_settings,
+                team_page_open: false,
+                team_workbench,
                 deerflow_approval_states: HashMap::new(),
                 pending_deerflow_approvals: HashMap::new(),
                 computer_permissions: ComputerPermissions::default(),
@@ -3113,6 +3140,7 @@ impl Waku {
         }
         let initial_row_count = entity.read(cx).transcript_row_count();
         entity.read(cx).reset_transcript_rows(initial_row_count);
+        entity.update(cx, |this, cx| this.team_index(cx));
         (entity, startup_live_session_ids)
     }
 }

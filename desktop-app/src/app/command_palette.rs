@@ -161,6 +161,7 @@ enum PaletteAction {
     ToggleRightPanel,
     OpenSettings(SettingsPage),
     SelectTask(Uuid),
+    TeamTask(String, String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -981,6 +982,24 @@ impl Waku {
                     recency: session.updated_at,
                 }
             })
+            .chain(self.team_workbench.work.threads.iter().enumerate().map(|(order, thread)| {
+                let team = self.team_workbench.teams.iter().find(|t| t.id == thread.team_id)
+                    .map_or("团队", |t| t.name.as_str());
+                let detail = format!("{team} · @{}",thread.member_name);
+                CommandPaletteItem {
+                    section: PaletteSection::Tasks,
+                    label: thread.title.clone(),
+                    search_text: format!("{} {detail} 团队 任务 team task",thread.title),
+                    detail: Some(detail),
+                    icon: PaletteIcon::Asset("icons/users.svg"),
+                    shortcut: None,
+                    action: PaletteAction::TeamTask(thread.team_id.clone(),thread.root.clone()),
+                    content_match: None,
+                    order: self.state.sessions.len()+order,
+                    recency: chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
+                        .map_or(0,|date|date.timestamp().max(0) as u64),
+                }
+            }))
             .collect()
     }
 
@@ -1636,8 +1655,10 @@ impl Waku {
                 self.open_settings_action(&OpenSettings, window, cx);
                 self.open_settings_page(page, cx);
             }
+            PaletteAction::TeamTask(team,root) => self.open_team_thread(team,Some(root),window,cx),
             PaletteAction::SelectTask(session_id) => {
                 self.settings_page = None;
+                self.team_page_open = false;
                 self.select_session(session_id, cx);
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
@@ -1647,6 +1668,7 @@ impl Waku {
                 // came from Settings, reveal one normal app frame first so its
                 // persistent menu handle and anchor bounds are current.
                 self.settings_page = None;
+                self.team_page_open = false;
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
                 let weak = cx.entity().downgrade();

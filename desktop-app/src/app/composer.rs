@@ -18,7 +18,76 @@ pub(super) fn composer_menu_chip(id: impl Into<gpui::ElementId>) -> MenuChip {
         .flex_shrink_0()
 }
 
-fn composer_controls(controls: impl IntoIterator<Item = AnyElement>) -> Div {
+// Both composers put the horizontal inset inside the scrolling text field.
+pub(super) fn composer_card(theme: &Theme) -> Div {
+    div()
+        .w_full()
+        .rounded(px(13.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.composer)
+        .py(px(10.0))
+}
+
+fn composer_action(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(26.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+pub(super) fn composer_send_button(
+    id: &'static str,
+    theme: &Theme,
+    can_send: bool,
+) -> Stateful<Div> {
+    composer_action(id)
+        .bg(if can_send {
+            theme.inverse
+        } else {
+            theme.overlay_strong
+        })
+        .when(can_send, |element| {
+            element
+                .cursor_default()
+                .hover(|element| element.opacity(0.9))
+                .active(|element| element.opacity(0.8))
+        })
+        .child(icon(
+            "icons/arrow-up.svg",
+            16.0,
+            if can_send {
+                theme.on_inverse
+            } else {
+                theme.text_ghost
+            },
+        ))
+}
+
+pub(super) fn composer_stop_button(id: &'static str, theme: &Theme, armed: bool) -> Stateful<Div> {
+    composer_action(id)
+        .cursor_default()
+        .bg(theme.overlay_strong)
+        .hover(|element| element.bg(theme.danger_soft))
+        .active(|element| element.opacity(0.8))
+        .when(armed, |element| {
+            element.child(
+                div()
+                    .text_size(sp(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child("Esc"),
+            )
+        })
+        .when(!armed, |element| {
+            element.child(icon("icons/stop.svg", 18.0, theme.text))
+        })
+}
+
+pub(super) fn composer_controls(controls: impl IntoIterator<Item = AnyElement>) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -29,7 +98,7 @@ fn composer_controls(controls: impl IntoIterator<Item = AnyElement>) -> Div {
         .children(controls)
 }
 
-fn composer_toolbar(controls: Div, actions: impl IntoElement) -> Div {
+pub(super) fn composer_toolbar(controls: Div, actions: impl IntoElement) -> Div {
     div()
         .mt(px(8.0))
         .px(px(10.0))
@@ -44,7 +113,12 @@ fn composer_toolbar(controls: Div, actions: impl IntoElement) -> Div {
         .child(div().flex_none().child(actions))
 }
 
-fn composer_stack(width: f32, task: Option<AnyElement>, queued: Option<Div>, composer: Div) -> Div {
+pub(super) fn composer_stack(
+    width: f32,
+    task: Option<AnyElement>,
+    queued: Option<Div>,
+    composer: Div,
+) -> Div {
     div()
         .flex_none()
         .px(px(if width < 540.0 { 16.0 } else { 24.0 }))
@@ -56,7 +130,9 @@ fn composer_stack(width: f32, task: Option<AnyElement>, queued: Option<Div>, com
                 .flex()
                 .flex_col()
                 .when_some(task, |stack, task| {
-                    stack.pt(px(16.0)).child(div().w_full().mb(px(12.0)).child(task))
+                    stack
+                        .pt(px(16.0))
+                        .child(div().w_full().mb(px(12.0)).child(task))
                 })
                 .children(queued)
                 .child(composer),
@@ -2862,16 +2938,7 @@ impl Waku {
             width,
             self.external_running_card(cx),
             self.render_queued_messages(cx),
-            div()
-                .w_full()
-                .rounded(px(13.0))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.composer)
-                // Horizontal insets live on each row (and inside the field's
-                // scroll viewport, via `padding_x`) rather than on the card,
-                // so the field's overlay scrollbar can hug the card's edge.
-                .py(px(10.0))
+            composer_card(&theme)
                 .drag_over::<ExternalPaths>(move |style, _, _, _| {
                     style.bg(drop_wash).border_color(drop_ring)
                 })
@@ -2945,30 +3012,7 @@ impl Waku {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("send-or-stop")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_default()
-                                    .bg(theme.overlay_strong)
-                                    .hover(|element| element.bg(theme.danger_soft))
-                                    .active(|element| element.opacity(0.8))
-                                    .when(escape_stop_armed, |element| {
-                                        element.child(
-                                            div()
-                                                .text_size(sp(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.text)
-                                                .child("Esc"),
-                                        )
-                                    })
-                                    .when(!escape_stop_armed, |element| {
-                                        element.child(icon("icons/stop.svg", 18.0, theme.text))
-                                    })
+                                composer_stop_button("send-or-stop", &theme, escape_stop_armed)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_turn(cx);
                                     })),
@@ -3002,34 +3046,7 @@ impl Waku {
                                         })),
                                 )
                             }),
-                        ComposerSubmitAction::Send => div()
-                            .id("send-or-stop")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(if can_send {
-                                theme.inverse
-                            } else {
-                                theme.overlay_strong
-                            })
-                            .when(can_send, |element| {
-                                element
-                                    .cursor_default()
-                                    .hover(|element| element.opacity(0.9))
-                                    .active(|element| element.opacity(0.8))
-                            })
-                            .child(icon(
-                                "icons/arrow-up.svg",
-                                16.0,
-                                if can_send {
-                                    theme.on_inverse
-                                } else {
-                                    theme.text_ghost
-                                },
-                            ))
+                        ComposerSubmitAction::Send => composer_send_button("send-or-stop", &theme, can_send)
                             // Says why the button is dead, for the case
                             // the draft is ready and the machine is not.
                             .when(no_providers, |element| {
