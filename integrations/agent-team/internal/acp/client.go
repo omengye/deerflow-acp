@@ -29,12 +29,15 @@ const (
 // SessionNotFound is the ACP code for an unknown session.
 const SessionNotFound = -32002
 
-// MCPServer is an ACP v2 stdio MCP server definition.
+// MCPServer is an ACP v2 stdio or HTTP MCP server definition.
 type MCPServer struct {
+	Type    string   `json:"type,omitempty"` // "stdio" (default) or "http"
 	Name    string   `json:"name"`
-	Command string   `json:"command"`
+	Command string   `json:"command,omitempty"`
 	Args    []string `json:"args,omitempty"`
 	Env     []EnvVar `json:"env,omitempty"`
+	URL     string   `json:"url,omitempty"`
+	Headers []EnvVar `json:"headers,omitempty"`
 }
 
 type EnvVar struct {
@@ -43,11 +46,33 @@ type EnvVar struct {
 }
 
 func (s MCPServer) MarshalJSON() ([]byte, error) {
-	type plain MCPServer
+	if s.Type == "http" {
+		headers := s.Headers
+		if headers == nil {
+			headers = []EnvVar{}
+		}
+		return json.Marshal(struct {
+			Type    string   `json:"type"`
+			Name    string   `json:"name"`
+			URL     string   `json:"url"`
+			Headers []EnvVar `json:"headers"`
+		}{"http", s.Name, s.URL, headers})
+	}
+	args := s.Args
+	if args == nil {
+		args = []string{}
+	}
+	env := s.Env
+	if env == nil {
+		env = []EnvVar{}
+	}
 	return json.Marshal(struct {
-		Type string `json:"type"`
-		plain
-	}{"stdio", plain(s)})
+		Type    string   `json:"type"`
+		Name    string   `json:"name"`
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+		Env     []EnvVar `json:"env"`
+	}{"stdio", s.Name, s.Command, args, env})
 }
 
 // Spec starts a Bridge process.
@@ -60,10 +85,12 @@ type Spec struct {
 }
 
 type Client struct {
-	peer    *peer
-	cmd     *exec.Cmd
-	exited  chan struct{}
-	methods map[string]bool
+	peer     *peer
+	cmd      *exec.Cmd
+	exited   chan struct{}
+	methods  map[string]bool
+	mcpStdio bool
+	mcpHTTP  bool
 
 	mu    sync.Mutex
 	turns map[string]*Turn
@@ -76,6 +103,12 @@ func Start(ctx context.Context, spec Spec) (*Client, error) {
 	cmd.Env = append(os.Environ(), spec.Env...)
 	// Daemon diagnostics may contain provider details; callers decide where they go.
 	cmd.Stderr = spec.Stderr
+	return StartCommand(ctx, cmd)
+}
+
+// StartCommand starts a prepared Bridge command and manages its stdio and
+// process lifetime. Close waits for the child to exit.
+func StartCommand(ctx context.Context, cmd *exec.Cmd) (*Client, error) {
 	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -134,6 +167,7 @@ func (c *Client) initialize(ctx context.Context) error {
 			Session *struct {
 				MCP *struct {
 					Stdio json.RawMessage `json:"stdio"`
+					HTTP  json.RawMessage `json:"http"`
 				} `json:"mcp"`
 			} `json:"session"`
 		} `json:"capabilities"`
@@ -146,8 +180,12 @@ func (c *Client) initialize(ctx context.Context) error {
 	if resp.Version != 2 || resp.Capabilities.Session == nil {
 		return errors.New("the Bridge did not negotiate ACP v2 sessions; use a current deerflow-acp with --protocol v2")
 	}
-	if resp.Capabilities.Session.MCP == nil || resp.Capabilities.Session.MCP.Stdio == nil {
-		return errors.New("the Bridge does not accept stdio MCP servers in sessions")
+	if resp.Capabilities.Session.MCP != nil {
+		c.mcpStdio = len(resp.Capabilities.Session.MCP.Stdio) > 0 && string(resp.Capabilities.Session.MCP.Stdio) != "null"
+		c.mcpHTTP = len(resp.Capabilities.Session.MCP.HTTP) > 0 && string(resp.Capabilities.Session.MCP.HTTP) != "null"
+	}
+	if !c.mcpStdio && !c.mcpHTTP {
+		return errors.New("the Bridge does not accept MCP servers in sessions")
 	}
 	collectMethods(resp.Meta[ExtensionsMetaKey], c.methods)
 	return nil
@@ -181,6 +219,12 @@ func collectMethods(raw json.RawMessage, out map[string]bool) {
 
 // Supports reports whether the daemon advertised a DeerFlow extension method.
 func (c *Client) Supports(method string) bool { return c.methods[method] }
+
+// SupportsStdioMCP reports whether the daemon accepts stdio MCP servers.
+func (c *Client) SupportsStdioMCP() bool { return c.mcpStdio }
+
+// SupportsHTTPMCP reports whether the daemon accepts streamable HTTP MCP servers.
+func (c *Client) SupportsHTTPMCP() bool { return c.mcpHTTP }
 
 func (c *Client) Done() <-chan struct{} { return c.peer.done }
 

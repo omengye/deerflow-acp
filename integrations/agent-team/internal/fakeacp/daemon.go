@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,10 @@ type Daemon struct {
 	// NoTeamMode rejects the team-controlled approval mode, like a daemon
 	// that predates it.
 	NoTeamMode bool
+	// NoHTTPMCP omits http from advertised session MCP capabilities.
+	NoHTTPMCP bool
+	// DenyMCP simulates a daemon whose allow-list references an old executable.
+	DenyMCP bool
 
 	mu       sync.Mutex
 	next     int
@@ -62,11 +67,18 @@ func (s *session) options() map[string]any {
 	return map[string]any{"configOptions": []map[string]any{{"configId": "approval", "type": "id", "currentValue": s.approval}}}
 }
 
+type mcpHeader struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 type mcpServer struct {
-	Type    string   `json:"type"`
-	Name    string   `json:"name"`
-	Command string   `json:"command"`
-	Args    []string `json:"args"`
+	Type    string      `json:"type"`
+	Name    string      `json:"name"`
+	Command string      `json:"command"`
+	Args    []string    `json:"args"`
+	URL     string      `json:"url"`
+	Headers []mcpHeader `json:"headers"`
 }
 
 // Run is one member run.
@@ -118,6 +130,22 @@ func (d *Daemon) SessionMCP(id string) []string {
 		return append([]string{s.mcp[0].Command}, s.mcp[0].Args...)
 	}
 	return nil
+}
+
+// SessionHTTPMCP returns the first HTTP MCP server URL and headers a session
+// was attached with.
+func (d *Daemon) SessionHTTPMCP(id string) (string, map[string]string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := d.sessions[id]
+	if s == nil || len(s.mcp) == 0 || s.mcp[0].Type != "http" {
+		return "", nil, false
+	}
+	headers := make(map[string]string, len(s.mcp[0].Headers))
+	for _, h := range s.mcp[0].Headers {
+		headers[h.Name] = h.Value
+	}
+	return s.mcp[0].URL, headers, true
 }
 
 // Sessions returns the IDs of every session created so far.
@@ -274,6 +302,12 @@ func (c *Conn) serve() {
 			continue
 		}
 		go func(f frame) {
+			if f.Method == "session/new" && c.d.DenyMCP {
+				c.send(map[string]any{"id": f.ID, "error": map[string]any{
+					"code": -32602, "message": "MCP launch denied", "data": map[string]string{"kind": "mcp_launch_denied"},
+				}})
+				return
+			}
 			result, code, msg := c.handle(f.Method, f.Params)
 			if code != 0 {
 				c.send(map[string]any{"id": f.ID, "error": map[string]any{"code": code, "message": msg}})
@@ -329,7 +363,11 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 				"history":          map[string]any{"listMethod": "_deerflow/history/list"},
 			}
 		}
-		return map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{}, "mcp": map[string]any{"stdio": map[string]any{}}}}, "_meta": meta}, 0, ""
+		mcpCaps := map[string]any{"stdio": map[string]any{}}
+		if !d.NoHTTPMCP {
+			mcpCaps["http"] = map[string]any{}
+		}
+		return map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{}, "mcp": mcpCaps}}, "_meta": meta}, 0, ""
 	case "session/new":
 		d.mu.Lock()
 		s := &session{id: d.id("s"), cwd: p.Cwd, mcp: p.MCP, owner: c, approval: "ask"}
@@ -660,31 +698,48 @@ func (r *Run) Tool(name string, args map[string]any) (string, bool, error) {
 		srv = s.mcp[0]
 	}
 	r.d.mu.Unlock()
-	flags := map[string]string{}
-	for i := 1; i+1 < len(srv.Args); i += 2 {
-		flags[srv.Args[i]] = srv.Args[i+1]
-	}
-	if srv.Type != "stdio" || len(srv.Args) == 0 || srv.Args[0] != "mcp" || flags["--db"] == "" {
-		return "", false, fmt.Errorf("session has no agent-team MCP server: %+v", srv)
-	}
-	st, err := store.Open(flags["--db"])
-	if err != nil {
-		return "", false, err
-	}
-	defer st.Close()
+	var cs *mcp.ClientSession
 	ctx := context.Background()
-	server := (&tools.Server{Store: st, TeamID: flags["--team"], MemberID: flags["--member"], ScopeID: flags["--scope"]}).New()
-	st1, ct := mcp.NewInMemoryTransports()
-	ss, err := server.Connect(ctx, st1, nil)
-	if err != nil {
-		return "", false, err
+	switch srv.Type {
+	case "http":
+		httpClient := &http.Client{Transport: headerTransport{base: http.DefaultTransport, headers: srv.Headers}}
+		var err error
+		cs, err = mcp.NewClient(&mcp.Implementation{Name: "fake-daemon"}, nil).Connect(ctx, &mcp.StreamableClientTransport{
+			Endpoint:   srv.URL,
+			HTTPClient: httpClient,
+		}, nil)
+		if err != nil {
+			return "", false, err
+		}
+		defer cs.Close()
+	case "stdio":
+		flags := map[string]string{}
+		for i := 1; i+1 < len(srv.Args); i += 2 {
+			flags[srv.Args[i]] = srv.Args[i+1]
+		}
+		if len(srv.Args) == 0 || srv.Args[0] != "mcp" || flags["--db"] == "" {
+			return "", false, fmt.Errorf("session has no agent-team MCP server: %+v", srv)
+		}
+		st, err := store.Open(flags["--db"])
+		if err != nil {
+			return "", false, err
+		}
+		defer st.Close()
+		server := (&tools.Server{Store: st, TeamID: flags["--team"], MemberID: flags["--member"], ScopeID: flags["--scope"]}).New()
+		st1, ct := mcp.NewInMemoryTransports()
+		ss, err := server.Connect(ctx, st1, nil)
+		if err != nil {
+			return "", false, err
+		}
+		defer ss.Close()
+		cs, err = mcp.NewClient(&mcp.Implementation{Name: "fake-daemon"}, nil).Connect(ctx, ct, nil)
+		if err != nil {
+			return "", false, err
+		}
+		defer cs.Close()
+	default:
+		return "", false, fmt.Errorf("session has unsupported agent-team MCP server: %+v", srv)
 	}
-	defer ss.Close()
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "fake-daemon"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		return "", false, err
-	}
-	defer cs.Close()
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		return "", false, err
@@ -696,4 +751,18 @@ func (r *Run) Tool(name string, args map[string]any) (string, bool, error) {
 		}
 	}
 	return text.String(), res.IsError, nil
+}
+
+type headerTransport struct {
+	base    http.RoundTripper
+	headers []mcpHeader
+}
+
+func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	clone.Header = r.Header.Clone()
+	for _, hdr := range h.headers {
+		clone.Header.Set(hdr.Name, hdr.Value)
+	}
+	return h.base.RoundTrip(clone)
 }

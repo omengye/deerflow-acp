@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -36,7 +37,7 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 	}
 	p, ok := s.cfg.Profiles[m.Profile]
 	if !ok {
-		s.hold(ctx, j, fmt.Sprintf("member profile %q is not configured in agent-team.toml", m.Profile))
+		s.openFailed(ctx, j, fmt.Sprintf("找不到成员节点 %q，请检查团队配置", m.Profile), true)
 		return
 	}
 	// A request owns its conversation; a receipt returns to the conversation
@@ -59,7 +60,8 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Warn("cannot connect member daemon", "profile", p.Name, "error", err)
-			s.hold(ctx, j, "waiting for member daemon: "+err.Error())
+			permanent := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
+			s.openFailed(ctx, j, "无法连接成员后台："+err.Error(), permanent)
 		}
 		return
 	}
@@ -67,7 +69,7 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Warn("cannot open member session", "member", m.Name, "error", err)
-			note := "waiting for member session: " + err.Error()
+			note := "无法打开成员会话：" + err.Error()
 			var rpc *acp.RPCError
 			if errors.Is(err, acp.ErrTeamMode) {
 				s.block(ctx, j, "The daemon did not confirm this request's isolated approval mode")
@@ -77,17 +79,33 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 				s.block(ctx, j, "The original member session is unavailable; inspect the admitted execution")
 				return
 			}
-			if errors.As(err, &rpc) && rpc.Kind() == "mcp_launch_denied" {
-				// The daemon trusts the MCP executable it found at startup;
-				// replacing agent-team makes it a different file.
-				note = "the member daemon does not allow the team tool server " + s.cfg.MCPCommand + "; start it with --mcp-allow-command for that path, and restart it after replacing agent-team"
-				if p.DesktopRoot != "" {
-					note = "the desktop daemon does not allow the team tool server; in the desktop config.yaml set local_acp.accept_client_mcp_servers: true and add " + s.cfg.MCPCommand + " to local_acp.client_mcp_allowed_commands, then restart the desktop"
+			denied := errors.Is(err, errHTTPMCPDisabled) || errors.As(err, &rpc) && rpc.Kind() == "mcp_launch_denied"
+			if denied {
+				if p.UsesHTTPMCP(s.cfg) {
+					urlPrefix := s.effectiveMCPURL(p)
+					note = fmt.Sprintf("远程节点拒绝团队工具，请检查网关的 --mcp-allow-url-prefix %s", urlPrefix)
+				} else {
+					// The daemon trusts the MCP executable it found at startup;
+					// replacing agent-team makes it a different file.
+					note = "the member daemon does not allow the team tool server " + s.cfg.MCPCommand + "; start it with --mcp-allow-command for that path, and restart it after replacing agent-team"
+					if p.DesktopRoot != "" {
+						note = team.DesktopMCPDenied
+					}
 				}
 			}
-			s.hold(ctx, j, note)
+			permanent := denied || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+				errors.Is(err, team.ErrInvalid) || rpc != nil && rpc.Code == -32602
+			s.openFailed(ctx, j, note, permanent)
 		}
 		return
+	}
+	if j.Error != "" {
+		if err := s.store.ClearOpenFailures(ctx, j.ID); err != nil {
+			log.Warn("cannot clear previous connection attempts", "error", err)
+		}
+		if j.Status != team.StatusQueued {
+			_ = s.store.Note(ctx, j.ID, "")
+		}
 	}
 	turn, err := c.client.Track(sessionID)
 	if err != nil {
@@ -141,7 +159,7 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 		}
 		log.Info("member run admitted", "member", m.Name, "run", j.RunID)
 	}
-	s.clearDelay(j.TeamID, j.MemberID)
+	s.clearDelay(j)
 	s.follow(ctx, c, turn, sessionID, j, p)
 }
 
@@ -189,6 +207,12 @@ func (s *Service) freeze(ctx context.Context, j team.Job, sessionID string) (tea
 	if err != nil {
 		return j, err
 	}
+	if j.ID == j.Root {
+		err = s.store.FillPlanContext(ctx, j.Root, &shared)
+		if err != nil {
+			return j, err
+		}
+	}
 	return s.store.Freeze(ctx, j.ID, sessionID, team.Prompt(j, everyone, shared))
 }
 
@@ -218,7 +242,13 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 		if team.Terminal(j.Status) || j.Status == team.StatusBlocked {
 			return
 		}
+		if j.Status == team.StatusWaitingInput && s.stopping.Load() {
+			// The next connection resumes at the tool boundary and asks again.
+			s.log.Info("leaving the approval to the next start", "job", j.ID)
+			return
+		}
 		observed := turn.Observed(j.MessageID)
+		var capacity <-chan struct{}
 		if j.Status == team.StatusCancelling {
 			for req := turn.Permission(); req != nil; req = turn.Permission() {
 				req.Reject()
@@ -232,25 +262,23 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 			if req := turn.Permission(); req != nil {
 				pending, pendingVersion = s.permission(ctx, turn, j, req, p)
 			}
-		} else if j.Decision != "" {
-			decision, err := s.store.TakeDecision(ctx, j.ID, pendingVersion)
-			if err != nil {
-				return
-			}
-			if decision == "" {
-				continue
-			}
-			if decision == "reject" || !s.canWrite(ctx, j, p, pending) || !pending.Select(decision) {
-				pending.Reject()
-			}
-			turn.Resolve(pending)
-			pending = nil
 		}
-		if pending != nil && j.Decision == "" && s.stopping.Load() {
-			// Leave the question unanswered: the run stops at this tool
-			// boundary when the connection closes, and resumes after restart.
-			s.log.Info("leaving the approval to the next start", "job", j.ID)
-			return
+		if pending != nil && j.Decision != "" && !s.stopping.Load() {
+			if capacity = s.reserveSlot(j); capacity == nil {
+				decision, err := s.store.TakeDecision(ctx, j.ID, pendingVersion)
+				if err != nil {
+					return
+				}
+				if decision == "" {
+					s.freeSlot(j.ID)
+					continue
+				}
+				if decision == "reject" || s.writePermission(p) == config.PermissionDeny || !s.canWrite(ctx, j, p, pending) || !pending.Select(decision) {
+					pending.Reject()
+				}
+				turn.Resolve(pending)
+				pending = nil
+			}
 		}
 		if idle := turn.Idle(); idle != nil && turn.Observed(j.MessageID) {
 			s.ended(ctx, c, sessionID, j, idle.StopReason, idle.Error, turn.Answer(), turn.ToolsUsed())
@@ -302,6 +330,7 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 			return
 		case <-turn.Changed():
 		case <-changed:
+		case <-capacity:
 		case r := <-resumed:
 			result = &r
 		case <-execDue:
@@ -392,7 +421,11 @@ func (s *Service) reconcile(ctx context.Context, c *conn, sessionID string, j te
 		}
 		// A decision asked for before the interruption no longer applies; a
 		// resumed run asks again.
-		if _, err := s.store.Resumed(ctx, j.ID); err != nil {
+		if s.reserveSlot(j) != nil {
+			return false, nil
+		}
+		if resumed, err := s.store.Resumed(ctx, j.ID); err != nil || resumed.Status != team.StatusRunning {
+			s.freeSlot(j.ID)
 			return false, nil
 		}
 		ch := make(chan resumeResult, 1)
@@ -406,11 +439,40 @@ func (s *Service) reconcile(ctx context.Context, c *conn, sessionID string, j te
 	return false, nil
 }
 
+// The desktop may edit a profile while an independently launched coordinator
+// is running. Only its permission can be reloaded for an existing workspace.
+func (s *Service) writePermission(p config.Profile) string {
+	if p.IsRemote() {
+		return config.PermissionDeny
+	}
+	if s.cfg.Path == "" {
+		return p.Permission
+	}
+	cfg, err := config.Load(s.cfg.Path)
+	if err != nil || cfg.Database != s.cfg.Database {
+		return config.PermissionDeny
+	}
+	current, ok := cfg.Profiles[p.Name]
+	if !ok || current.IsRemote() || current.Workspace != p.Workspace {
+		return config.PermissionDeny
+	}
+	return current.Permission
+}
+
 // canWrite reports whether a tool request writes the one artifact the user
 // granted to this task, from the conversation of its assigned member.
 func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, req *acp.PermissionRequest) bool {
-	if req.Title != "write_file" && req.Title != "edit_file" {
+	path, key := writeTarget(p, req)
+	if key == "" {
 		return false
+	}
+	ok, err := s.store.Writable(ctx, j, path, key)
+	return ok && err == nil
+}
+
+func writeTarget(p config.Profile, req *acp.PermissionRequest) (string, string) {
+	if req.Title != "write_file" && req.Title != "edit_file" {
+		return "", ""
 	}
 	var subject struct {
 		Type     string
@@ -420,15 +482,14 @@ func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, re
 		}
 	}
 	if json.Unmarshal(req.Subject, &subject) != nil || subject.Type != "tool_call" || subject.ToolCall.Title != "" && subject.ToolCall.Title != req.Title {
-		return false
+		return "", ""
 	}
 	path := subject.ToolCall.RawInput.Path
 	key, err := team.ArtifactKey(p.Workspace, path)
 	if err != nil {
-		return false
+		return "", ""
 	}
-	ok, err := s.store.Writable(ctx, j, path, key)
-	return ok && err == nil
+	return path, key
 }
 
 // permission decides a tool approval request. The daemon asks before every
@@ -438,16 +499,24 @@ func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, re
 // decision under the current policy revision, unless the profile denies all
 // tools. Everything else is rejected.
 func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, req *acp.PermissionRequest, p config.Profile) (*acp.PermissionRequest, int64) {
-	if ok, byName := isTeamTool(req); ok {
-		if byName {
-			s.log.Warn("the daemon did not report the team tool's MCP origin; matched it by name", "job", j.ID, "title", req.Title)
-		}
+	if isTeamTool(req) {
 		if id := req.Option("allow_once"); id != "" && req.Select(id) {
 			turn.Resolve(req)
 			return nil, 0
 		}
 	}
-	if p.Permission != config.PermissionDeny && req.Option("allow_once") != "" && s.canWrite(ctx, j, p, req) {
+	permission := s.writePermission(p)
+	if permission != config.PermissionDeny && req.Option("allow_once") != "" && s.canWrite(ctx, j, p, req) {
+		if permission == config.PermissionAlways {
+			target, key := writeTarget(p, req)
+			if err := s.store.AutoApprove(ctx, j, target, key, req.Title); err == nil && req.Select(req.Option("allow_once")) {
+				turn.Resolve(req)
+				return nil, 0
+			}
+			req.Reject()
+			turn.Resolve(req)
+			return nil, 0
+		}
 		if snapshot, err := s.store.Task(ctx, j.Root); err == nil {
 			var options []acp.PermissionOption
 			for _, o := range req.Options {
@@ -457,6 +526,7 @@ func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, re
 			}
 			summary, _ := json.Marshal(map[string]any{"title": req.Title, "description": req.Description, "subject": req.Subject, "options": options})
 			if waiting, err := s.store.WaitForInput(ctx, j.ID, string(summary), snapshot.Policy.Revision); err == nil && waiting.Status == team.StatusWaitingInput {
+				s.freeSlot(j.ID)
 				s.log.Info("member run waits for approval", "job", j.ID, "title", req.Title)
 				return req, waiting.ApprovalVersion
 			}
@@ -519,6 +589,9 @@ func (s *Service) finish(ctx context.Context, j team.Job, status, answer, errTex
 		s.log.Error("cannot record job result", "job", j.ID, "error", err)
 		return
 	}
+	// Detaching an idle session may wait for the network. Only its own
+	// conversation remains occupied during that cleanup.
+	s.freeSlot(j.ID)
 	s.log.Info("job finished", "job", j.ID, "status", status)
 }
 
@@ -529,9 +602,37 @@ func (s *Service) block(ctx context.Context, j team.Job, reason string) {
 	s.log.Warn("job blocked", "job", j.ID, "reason", reason)
 }
 
+// A queued request has no prompt on the member. Once admission is possible,
+// keep its original idempotency key and require reconciliation, never replay.
+func (s *Service) openFailed(ctx context.Context, j team.Job, reason string, permanent bool) {
+	const maxRetries = 3
+	n, err := s.store.RecordOpenFailure(context.WithoutCancel(ctx), j.ID)
+	if err != nil {
+		s.log.Error("cannot record connection attempt", "job", j.ID, "error", err)
+		s.delay(j)
+		return
+	}
+	if n == 0 {
+		s.hold(ctx, j, reason)
+		return
+	}
+	if !permanent && n <= maxRetries {
+		s.hold(ctx, j, fmt.Sprintf("连接暂时失败，准备第 %d/%d 次重试。%s", n, maxRetries, reason))
+		return
+	}
+	if !permanent {
+		reason = fmt.Sprintf("重试 %d 次后仍然无法连接。%s", maxRetries, reason)
+	}
+	if j.Status == team.StatusQueued && j.SessionID == "" && j.MessageID == "" {
+		s.finish(ctx, j, team.StatusFailed, "", reason)
+	} else {
+		s.block(ctx, j, "请先核对已提交的任务，避免重复执行。"+reason)
+	}
+}
+
 // hold keeps a job in place with a visible reason and retries later.
 func (s *Service) hold(ctx context.Context, j team.Job, reason string) {
 	reason, _ = team.Truncate(reason, 500)
 	_ = s.store.Note(context.WithoutCancel(ctx), j.ID, reason)
-	s.delay(j.TeamID, j.MemberID)
+	s.delay(j)
 }

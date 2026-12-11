@@ -1,22 +1,22 @@
 // Package service runs team jobs on member DeerFlow daemons. It holds one ACP
 // v2 Bridge connection per member profile, runs every request in its own
-// isolated, team-controlled conversation, serializes jobs per member and
+// isolated, team-controlled conversation, serializes jobs per conversation and
 // returns each result to its requester as a receipt job.
 package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,17 +46,22 @@ type Service struct {
 	PurgeEvery   time.Duration // how often finished history is checked against retention
 	ExpireEvery  time.Duration // how often overdue handoffs are checked
 
-	mu       sync.Mutex
-	conns    map[string]*conn
-	dialing  map[string]*sync.Mutex
-	inflight map[queueKey]string // a worker owns its conversation until session cleanup finishes
-	backoff  map[string]time.Time
-	retryAt  time.Time                         // the earliest held member to plan again
-	wake     chan struct{}                     // a worker ended: plan at once
-	watchers map[string]map[chan struct{}]bool // job or task ID -> workers to wake
+	mu        sync.Mutex
+	conns     map[string]*conn
+	dialing   map[string]*sync.Mutex
+	inflight  map[queueKey]string // a worker owns its conversation until session cleanup finishes
+	backoff   map[queueKey]time.Time
+	slots     map[string]string                 // job ID -> profile, shared by submissions and approval resumes
+	slotFreed chan struct{}                     // closed when capacity is returned
+	retryAt   time.Time                         // the earliest held conversation to plan again
+	wake      chan struct{}                     // a worker ended: plan at once
+	watchers  map[string]map[chan struct{}]bool // job or task ID -> workers to wake
 
-	workers  sync.WaitGroup
-	stopping atomic.Bool // serve stopped: runs waiting for an approval are left for the next start
+	workers   sync.WaitGroup
+	stopping  atomic.Bool // serve stopped: runs waiting for an approval are left for the next start
+	mcpSecret []byte
+	mcpURL    string
+	mcpServer *http.Server
 }
 
 type conn struct {
@@ -66,61 +71,41 @@ type conn struct {
 }
 
 func New(cfg *config.Config, st *store.Store, dial Dialer, log *slog.Logger) *Service {
-	if dial == nil {
-		dial = BridgeDialer(cfg)
-	}
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Service{cfg: cfg, store: st, dial: dial, log: log,
+	s := &Service{cfg: cfg, store: st, dial: dial, log: log,
 		Tick: time.Second, PlanEvery: 30 * time.Second, Poll: 15 * time.Second, ExecPoll: 5 * time.Second, RetryBackoff: 15 * time.Second, PurgeEvery: time.Hour, ExpireEvery: 30 * time.Second,
-		conns: map[string]*conn{}, dialing: map[string]*sync.Mutex{}, inflight: map[queueKey]string{}, backoff: map[string]time.Time{},
+		conns: map[string]*conn{}, dialing: map[string]*sync.Mutex{}, inflight: map[queueKey]string{}, backoff: map[queueKey]time.Time{},
+		slots: map[string]string{}, slotFreed: make(chan struct{}),
 		wake: make(chan struct{}, 1), watchers: map[string]map[chan struct{}]bool{}}
+	if s.dial == nil {
+		s.dial = s.bridgeDialer()
+	}
+	return s
 }
+
+var errHTTPMCPDisabled = errors.New("member daemon does not support streamable HTTP MCP")
 
 // teamServer names the team tool server in member sessions.
 const teamServer = "agent-team"
 
-// teamTools holds the names the daemon gives the team tools: its MCP naming
-// is "mcp_<server>_<tool>_" plus 8 bytes of SHA-256 over server NUL tool,
-// each name part cut to 18 characters of [A-Za-z0-9_]. It is only used for
-// daemons that do not report a tool's MCP origin; see isTeamTool.
-var teamTools = func() map[string]bool {
-	slug := func(s string) string {
-		var b strings.Builder
-		for _, c := range s {
-			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' {
-				b.WriteRune(c)
-			} else {
-				b.WriteByte('_')
-			}
-			if b.Len() >= 18 {
-				break
-			}
-		}
-		return b.String()
-	}
-	out := map[string]bool{}
-	for _, name := range tools.Names {
-		h := sha256.Sum256([]byte(teamServer + "\x00" + name))
-		out["mcp_"+slug(teamServer)+"_"+slug(name)+"_"+hex.EncodeToString(h[:8])] = true
-	}
-	return out
-}()
-
-// isTeamTool tells whether a permission request is for one of the team
-// tools. The daemon's MCP origin decides when present; older daemons only
-// show the exposed name, which is matched against the daemon's naming rule.
-func isTeamTool(req *acp.PermissionRequest) (team, byName bool) {
+// The origin comes from the daemon's bound MCP tool.
+func isTeamTool(req *acp.PermissionRequest) bool {
 	origin := req.Meta.DeerFlow
-	if origin.MCPServer != "" {
-		return origin.MCPServer == teamServer && slices.Contains(tools.Names, origin.MCPTool), false
-	}
-	return teamTools[req.Title], teamTools[req.Title]
+	return origin.MCPServer == teamServer && slices.Contains(tools.Names, origin.MCPTool)
 }
 
 // BridgeDialer starts `deerflow-acp --protocol v2` for a profile.
 func BridgeDialer(cfg *config.Config) Dialer {
+	return bridgeDial(cfg, nil)
+}
+
+func (s *Service) bridgeDialer() Dialer {
+	return bridgeDial(s.cfg, s.effectiveMCPURL)
+}
+
+func bridgeDial(cfg *config.Config, resolveMCPURL func(config.Profile) string) Dialer {
 	return func(ctx context.Context, p config.Profile) (*acp.Client, error) {
 		var stderr io.Writer = io.Discard
 		if p.BridgeLog != "" {
@@ -137,9 +122,20 @@ func BridgeDialer(cfg *config.Config) Dialer {
 		if p.Config != "" {
 			dir = filepath.Dir(p.Config)
 		}
+		if dir == "" && cfg.Path != "" {
+			dir = filepath.Dir(cfg.Path)
+		}
+		mcpURLPrefix := ""
+		if !p.IsRemote() && p.UsesHTTPMCP(cfg) {
+			if resolveMCPURL != nil {
+				mcpURLPrefix = resolveMCPURL(p)
+			} else {
+				mcpURLPrefix = p.EffectiveMCPURL(cfg)
+			}
+		}
 		ctx, cancel := context.WithTimeout(ctx, p.StartTimeout())
 		defer cancel()
-		return acp.Start(ctx, acp.Spec{Command: p.Bridge, Args: p.BridgeArgs(cfg.MCPCommand), Dir: dir, Env: p.Env, Stderr: stderr})
+		return acp.Start(ctx, acp.Spec{Command: p.Bridge, Args: p.BridgeArgs(cfg.MCPCommand, mcpURLPrefix), Dir: dir, Env: p.Env, Stderr: stderr})
 	}
 }
 
@@ -155,6 +151,10 @@ func (s *Service) Run(ctx context.Context) error { return s.Serve(ctx, ctx) }
 // and asks again. Ending halt interrupts every run; one interrupted during a
 // model call has no checkpoint and fails.
 func (s *Service) Serve(stop, halt context.Context) error {
+	if err := s.startMCP(halt); err != nil {
+		return err
+	}
+	defer s.stopMCP()
 	if n, err := s.store.Recheck(halt); err != nil {
 		return err
 	} else if n > 0 {
@@ -233,7 +233,93 @@ func (s *Service) Serve(stop, halt context.Context) error {
 		}
 	}
 	s.closeAll()
+	s.stopMCP()
 	return nil
+}
+
+// MCPURL returns the HTTP MCP base URL served by this coordinator, if enabled.
+func (s *Service) MCPURL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mcpURL
+}
+
+func (s *Service) effectiveMCPURL(p config.Profile) string {
+	if p.MCPURL != "" {
+		return p.MCPURL
+	}
+	s.mu.Lock()
+	u := s.mcpURL
+	s.mu.Unlock()
+	if u != "" {
+		return u
+	}
+	return p.EffectiveMCPURL(s.cfg)
+}
+
+func (s *Service) startMCP(ctx context.Context) error {
+	needHTTP := s.cfg.MCPListen != ""
+	if !needHTTP {
+		for _, p := range s.cfg.Profiles {
+			if p.UsesHTTPMCP(s.cfg) {
+				needHTTP = true
+				break
+			}
+		}
+	}
+	if !needHTTP {
+		return nil
+	}
+	if s.cfg.MCPListen == "" {
+		return errors.New("mcp_listen is required when a profile uses HTTP MCP")
+	}
+	secret, err := s.store.MCPSecret(ctx)
+	if err != nil {
+		return fmt.Errorf("load MCP secret: %w", err)
+	}
+	basePath := "/mcp"
+	if s.cfg.MCPURL != "" {
+		if u, parseErr := url.Parse(s.cfg.MCPURL); parseErr == nil && u.Path != "" {
+			basePath = u.Path
+		}
+	}
+	ln, err := net.Listen("tcp", s.cfg.MCPListen)
+	if err != nil {
+		return fmt.Errorf("listen for HTTP MCP on %s: %w", s.cfg.MCPListen, err)
+	}
+	baseURL := s.cfg.MCPURL
+	if baseURL == "" {
+		baseURL = "http://" + ln.Addr().String() + basePath
+	}
+	srv := &http.Server{
+		Handler:           tools.HTTPHandler(s.store, secret, basePath),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.mu.Lock()
+	s.mcpSecret = secret
+	s.mcpURL = baseURL
+	s.mcpServer = srv
+	s.mu.Unlock()
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Error("team HTTP MCP server stopped", "error", err)
+		}
+	}()
+	s.log.Info("team HTTP MCP server listening", "addr", ln.Addr().String(), "url", baseURL)
+	return nil
+}
+
+func (s *Service) stopMCP() {
+	s.mu.Lock()
+	srv := s.mcpServer
+	s.mcpServer = nil
+	s.mu.Unlock()
+	if srv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
 }
 
 // Wait blocks until started workers return; tests use it with Plan.
@@ -253,32 +339,73 @@ func (s *Service) closeAll() {
 // that return to it run there one at a time.
 type queueKey struct{ team, member, scope string }
 
+func conversation(j team.Job) queueKey { return queueKey{j.TeamID, j.MemberID, j.ScopeID} }
+
+// reserveSlotLocked returns nil when the worker owns capacity, or a
+// notification it can select alongside cancellation and connection loss.
+func (s *Service) reserveSlotLocked(j team.Job) <-chan struct{} {
+	if _, reserved := s.slots[j.ID]; reserved {
+		return nil
+	}
+	if len(s.slots) >= s.cfg.MaxActive {
+		return s.slotFreed
+	}
+	if limit := s.cfg.Profiles[j.Profile].MaxActive; limit > 0 {
+		used := 0
+		for _, profile := range s.slots {
+			if profile == j.Profile {
+				used++
+			}
+		}
+		if used >= limit {
+			return s.slotFreed
+		}
+	}
+	s.slots[j.ID] = j.Profile
+	return nil
+}
+
+func (s *Service) reserveSlot(j team.Job) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reserveSlotLocked(j)
+}
+
+func (s *Service) freeSlot(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.slots[id]; ok {
+		delete(s.slots, id)
+		close(s.slotFreed)
+		s.slotFreed = make(chan struct{})
+		s.signal()
+	}
+}
+
 // Plan starts a worker for each conversation queue head that is not running
-// yet. A queued job waits for a free slot, while an already submitted one is
-// always resumed. Receipts take free slots before new requests: they finish
-// work that is already under way.
+// yet. Submitted work is reconciled first, then receipts take available
+// capacity before new requests.
 func (s *Service) Plan(ctx context.Context) error {
+	if err := s.store.AdvancePlans(ctx, s.cfg.GrantKey); err != nil {
+		s.log.Error("advancing desktop plans", "error", err)
+	}
 	jobs, err := s.store.Unfinished(ctx)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// A run waiting for the user's approval holds no model capacity.
-	// Each job runs on the profile it was queued with.
-	active, perProfile := 0, map[string]int{}
-	for _, j := range jobs {
-		if s.inflight[queueKey{j.TeamID, j.MemberID, j.ScopeID}] == j.ID && j.Status != team.StatusWaitingInput {
-			active++
-			perProfile[j.Profile]++
-		}
-	}
 	seen := map[queueKey]bool{}
 	var heads []team.Job
 	now := time.Now()
+	for key, until := range s.backoff {
+		if !now.Before(until) {
+			delete(s.backoff, key)
+		}
+	}
 	s.retryAt = time.Time{}
 	for _, j := range jobs {
-		k := queueKey{j.TeamID, j.MemberID, j.ScopeID}
+		k := conversation(j)
 		if seen[k] {
 			continue
 		}
@@ -286,7 +413,7 @@ func (s *Service) Plan(ctx context.Context) error {
 		if s.inflight[k] != "" || j.Status == team.StatusBlocked {
 			continue
 		}
-		if until, ok := s.backoff[j.TeamID+"/"+j.MemberID]; ok && now.Before(until) {
+		if until, ok := s.backoff[k]; ok {
 			if s.retryAt.IsZero() || until.Before(s.retryAt) {
 				s.retryAt = until
 			}
@@ -305,22 +432,16 @@ func (s *Service) Plan(ctx context.Context) error {
 	}
 	sort.SliceStable(heads, func(a, b int) bool { return rank(heads[a]) < rank(heads[b]) })
 	for _, j := range heads {
-		if j.Status == team.StatusQueued {
-			// A submitted job already holds its daemon's capacity; only new
-			// submissions wait for a slot.
-			profile := j.Profile
-			if active >= s.cfg.MaxActive || s.cfg.Profiles[profile].MaxActive > 0 && perProfile[profile] >= s.cfg.Profiles[profile].MaxActive {
-				continue
-			}
-			active++
-			perProfile[profile]++
+		if j.Status != team.StatusWaitingInput && j.Status != team.StatusCancelling && s.reserveSlotLocked(j) != nil {
+			continue
 		}
-		k := queueKey{j.TeamID, j.MemberID, j.ScopeID}
+		k := conversation(j)
 		s.inflight[k] = j.ID
 		s.workers.Add(1)
 		go func(j team.Job) {
 			defer s.workers.Done()
 			defer func() {
+				s.freeSlot(j.ID)
 				s.mu.Lock()
 				delete(s.inflight, k)
 				s.mu.Unlock()
@@ -332,15 +453,15 @@ func (s *Service) Plan(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) delay(teamID, memberID string) {
+func (s *Service) delay(j team.Job) {
 	s.mu.Lock()
-	s.backoff[teamID+"/"+memberID] = time.Now().Add(s.RetryBackoff)
+	s.backoff[conversation(j)] = time.Now().Add(s.RetryBackoff)
 	s.mu.Unlock()
 }
 
-func (s *Service) clearDelay(teamID, memberID string) {
+func (s *Service) clearDelay(j team.Job) {
 	s.mu.Lock()
-	delete(s.backoff, teamID+"/"+memberID)
+	delete(s.backoff, conversation(j))
 	s.mu.Unlock()
 }
 
@@ -377,9 +498,21 @@ func (s *Service) connect(ctx context.Context, p config.Profile) (*conn, error) 
 	return c, nil
 }
 
-func (s *Service) mcpServers(m team.Member, scope string) []acp.MCPServer {
+func (s *Service) mcpServers(m team.Member, p config.Profile, scope string) []acp.MCPServer {
+	if p.UsesHTTPMCP(s.cfg) {
+		s.mu.Lock()
+		secret := s.mcpSecret
+		s.mu.Unlock()
+		base := s.effectiveMCPURL(p)
+		return []acp.MCPServer{{
+			Type:    "http",
+			Name:    teamServer,
+			URL:     tools.ScopeURL(base, m.TeamID, m.ID, scope),
+			Headers: []acp.EnvVar{{Name: "Authorization", Value: "Bearer " + tools.ScopeToken(secret, m.TeamID, m.ID, scope)}},
+		}}
+	}
 	args := []string{"mcp", "--db", s.cfg.Database, "--team", m.TeamID, "--member", m.ID, "--scope", scope}
-	return []acp.MCPServer{{Name: teamServer, Command: s.cfg.MCPCommand, Args: args}}
+	return []acp.MCPServer{{Type: "stdio", Name: teamServer, Command: s.cfg.MCPCommand, Args: args}}
 }
 
 // session attaches the conversation of a task scope on this connection. The
@@ -392,12 +525,26 @@ func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.
 	if sessionID != "" && c.open[sessionID] {
 		return sessionID, nil
 	}
-	if info, err := os.Stat(p.Workspace); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("member workspace %s is not an existing directory", p.Workspace)
+	if timeout := p.StartTimeout(); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	servers := s.mcpServers(m, scope)
+	if !p.IsRemote() {
+		if info, err := os.Stat(p.Workspace); err != nil || !info.IsDir() {
+			return "", team.Invalid("成员工作目录不可用，请检查路径 %s", p.Workspace)
+		}
+	}
+	if p.UsesHTTPMCP(s.cfg) && !c.client.SupportsHTTPMCP() {
+		return "", errHTTPMCPDisabled
+	}
+	cwd := p.Workspace
+	if cwd == "" {
+		cwd = "/remote"
+	}
+	servers := s.mcpServers(m, p, scope)
 	if sessionID != "" {
-		err := c.client.ResumeSession(ctx, sessionID, p.Workspace, servers, true)
+		err := c.client.ResumeSession(ctx, sessionID, cwd, servers, true)
 		if err == nil {
 			c.open[sessionID] = true
 			return sessionID, nil
@@ -407,7 +554,7 @@ func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.
 		}
 		return "", err
 	}
-	id, err := c.client.NewSession(ctx, p.Workspace, servers)
+	id, err := c.client.NewSession(ctx, cwd, servers)
 	if err != nil {
 		return "", err
 	}

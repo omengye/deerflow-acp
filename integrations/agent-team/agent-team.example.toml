@@ -3,7 +3,7 @@
 # 团队、任务、回执和事件保存在这个 SQLite 数据库中。
 database = "data/agent-team.sqlite3"
 
-# 同时提交的新任务上限（1–64），所有 profile 合计。
+# 所有 profile 合计的执行名额（1–64）。等待审批时释放名额，批准后重新取得。
 max_active = 4
 
 # 整条委托链都结束多少天后清理历史（默认 90，0 为永久保留）。
@@ -14,10 +14,15 @@ max_active = 4
 # 成员调用 send_member 时可用 timeout_minutes 单独指定。
 # handoff_timeout_minutes = 120
 
-# 成员会话注入的团队 MCP 服务器命令，默认是当前 agent-team 可执行文件。
+# 成员会话注入的团队 MCP 服务器命令，默认是当前 agent-team 可执行文件（仅本地 stdio 模式使用）。
 # 必须是绝对路径。由 Bridge 启动的 daemon 会自动获得 --mcp-allow-command；
 # 桌面 daemon 需在桌面 config.yaml 的 local_acp.client_mcp_allowed_commands 中加入它。
 # mcp_command = "/opt/deerflow/agent-team/agent-team"
+
+# 使用远程成员（remote_url）或希望本机成员通过 Streamable HTTP MCP 访问团队工具时，
+# 让 `agent-team serve` 监听 HTTP MCP 端点并配置对成员可达的 mcp_url：
+# mcp_listen = "0.0.0.0:9090"
+# mcp_url = "https://coord.example.internal/mcp"
 
 # 停止 serve 时等待已开始任务结束的最长秒数，超时后中断它们（默认 600）。
 # 等待用户审批的任务不在等待之列：它们停在检查点，下次启动时恢复。
@@ -66,3 +71,14 @@ runtime_dir = "/srv/deerflow/reviewer/runtime"
 data_dir = "/srv/deerflow/reviewer/data"
 workspace = "/srv/deerflow/workspaces/team"
 permission = "deny"
+
+# 远程主机上的成员（连接该主机上的 `deerflow-acp --gateway --gateway-multi-session`）。
+# 需同时启用全局 `mcp_listen`（及跨主机时的 `mcp_url`），并在远端 gateway 上传入：
+# `--mcp-allow-url-prefix <mcp_url>`。
+# [profiles.remote_reviewer]
+# description = "另一台主机上的审阅成员"
+# bridge = "/opt/deerflow/current/deerflow-acp"
+# remote_url = "https://host-b.example.internal:8787/acp"
+# token_env = "HOST_B_GATEWAY_TOKEN"
+# # mcp_url = "http://100.64.0.1:9090/mcp" # 可选：仅覆盖此 profile 访问协调器的地址
+# permission = "deny"

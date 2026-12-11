@@ -175,6 +175,24 @@ func (s *Store) Block(ctx context.Context, id, reason string) (team.Job, error) 
 	})
 }
 
+// RecordOpenFailure counts consecutive connection attempts per desktop step.
+// A manual retry has a fresh root. Standalone CLI conversations do not belong
+// to a run and keep their normal reconnect policy.
+func (s *Store) RecordOpenFailure(ctx context.Context, id string) (int, error) {
+	var attempts int
+	err := s.db.QueryRowContext(ctx, `UPDATE run_roots SET open_failures=open_failures+1
+		WHERE root=? RETURNING open_failures`, id).Scan(&attempts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return attempts, err
+}
+
+func (s *Store) ClearOpenFailures(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE run_roots SET open_failures=0 WHERE root=? AND open_failures>0`, id)
+	return err
+}
+
 // Note records why an unfinished job is waiting without changing its state.
 func (s *Store) Note(ctx context.Context, id, note string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET error=? WHERE id=? AND status NOT IN ('completed','failed','cancelled','blocked') AND error<>?`, note, id, note)

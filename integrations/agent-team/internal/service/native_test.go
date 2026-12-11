@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +100,24 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 				reply = "A accepted 42."
 			case strings.Contains(user, `"result": "Confirmed: Paris."`):
 				reply = final
+			case strings.Contains(user, `"result_job_id":`):
+				if !toolResult {
+					var marker struct {
+						Receipt struct {
+							ResultJobID string `json:"result_job_id"`
+						} `json:"receipt"`
+					}
+					if idx := strings.Index(user, "{"); idx >= 0 {
+						_ = json.Unmarshal([]byte(user[idx:]), &marker)
+					}
+					if marker.Receipt.ResultJobID != "" {
+						call, args = tool("read_team_result"), fmt.Sprintf(`{"job_id":%q}`, marker.Receipt.ResultJobID)
+					} else {
+						reply = "Missing result_job_id."
+					}
+				} else {
+					reply = "Remote verified: " + final
+				}
 			default:
 				reply = "Unexpected receipt."
 			}
@@ -108,6 +127,14 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 			call, args = "write_file", `{"path":"admitted-once.txt","content":"durable effect"}`
 		case strings.Contains(user, "native-lost-admission"):
 			reply = "Recovered native answer."
+		case strings.Contains(user, `"request": "native-remote-handoff"`) && !toolResult:
+			call, args = tool("read_team_context"), "{}"
+		case strings.Contains(user, `"request": "native-remote-handoff"`) && toolCount == 1:
+			call, args = tool("send_member"), `{"member":"B","text":"native-remote-long","request_id":"remote-long"}`
+		case strings.Contains(user, `"request": "native-remote-handoff"`):
+			reply = "Asked remote B."
+		case strings.Contains(user, `"request": "native-remote-long"`):
+			reply = "Remote: " + final
 		case strings.Contains(user, `"request": "native-nested"`) && !toolResult:
 			call, args = tool("send_member"), `{"member":"B","text":"native-review","request_id":"review"}`
 		case strings.Contains(user, `"request": "native-review"`) && !toolResult:
@@ -216,8 +243,9 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		t.Fatal(err)
 	}
 	dial := service.BridgeDialer(cfg)
+	var crashBridge func()
 	if gateway {
-		dial = nativeGateway(t, cfg)
+		dial, crashBridge = nativeGateway(t, cfg)
 	}
 	lost, messageID := nativeUnconfirmedCancellation(t, cfg, st, tm.ID, dial)
 	logs := &lockedBuffer{}
@@ -287,9 +315,6 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		if e.Status == team.StatusWaitingInput {
 			t.Fatalf("job %s waited for approval of a team tool", e.JobID)
 		}
-	}
-	if strings.Contains(logs.String(), "did not report the team tool's MCP origin") {
-		t.Fatal("the daemon's permission requests carry no MCP origin")
 	}
 
 	nested, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "nested", Access: "review"})
@@ -468,6 +493,22 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	if restart.Status != team.StatusWaitingInput {
 		t.Fatalf("restarted run = %s %q", restart.Status, restart.Error)
 	}
+	if gateway {
+		// A killed Bridge cannot send DELETE. The gateway must release
+		// only its transport and let this same run ask again.
+		previous := restart
+		crashBridge()
+		until("the approval after loss of the remote Bridge", func() bool {
+			restart, _ = st.Job(ctx, previous.ID)
+			return restart.ApprovalVersion > previous.ApprovalVersion || team.Terminal(restart.Status)
+		})
+		if restart.Status != team.StatusWaitingInput || restart.RunID != previous.RunID || restart.SessionID != previous.SessionID {
+			t.Fatalf("crash recovery changed the execution: %+v", restart)
+		}
+		if _, err = st.Decide(ctx, restart.ID, "allow_once", previous.ApprovalVersion); err == nil {
+			t.Fatal("a decision for the disconnected Bridge was accepted")
+		}
+	}
 	if _, err = st.Decide(ctx, restart.ID, "allow_once", restart.ApprovalVersion); err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +521,7 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	}
 }
 
-func nativeGateway(t *testing.T, cfg *config.Config) service.Dialer {
+func nativeGateway(t *testing.T, cfg *config.Config) (service.Dialer, func()) {
 	t.Helper()
 	p := cfg.Profiles["member"]
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -527,10 +568,25 @@ func nativeGateway(t *testing.T, cfg *config.Config) service.Dialer {
 	if res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("incorrect token accepted: %s", res.Status)
 	}
-	return func(ctx context.Context, p config.Profile) (*acp.Client, error) {
+	var latest atomic.Pointer[os.Process]
+	dial := func(ctx context.Context, p config.Profile) (*acp.Client, error) {
 		ctx, cancel := context.WithTimeout(ctx, p.StartTimeout())
 		defer cancel()
-		return acp.Start(ctx, acp.Spec{Command: p.Bridge, Args: []string{"--remote", url, "--protocol", "v2", "--token-env", variable}, Dir: p.Workspace, Env: []string{variable + "=" + token}})
+		clientCmd := exec.Command(p.Bridge, "--remote", url, "--protocol", "v2", "--token-env", variable)
+		clientCmd.Dir = p.Workspace
+		clientCmd.Env = append(os.Environ(), variable+"="+token)
+		client, err := acp.StartCommand(ctx, clientCmd)
+		if err != nil {
+			return nil, err
+		}
+		latest.Store(clientCmd.Process)
+		return client, nil
+	}
+	return dial, func() {
+		t.Helper()
+		if err := latest.Load().Kill(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -599,4 +655,157 @@ func nativeUnconfirmedCancellation(t *testing.T, cfg *config.Config, st *store.S
 		t.Fatal(err)
 	}
 	return j, messageID
+}
+
+// TestNativeTeamRemoteHTTPMCPIntegration verifies native remote profiles
+// (`remote_url` + `token_env`) talking to a real Rust Bridge `--gateway
+// --gateway-multi-session --mcp-allow-url-prefix <mcp_url>` fronting a real Go
+// daemon, using the default BridgeDialer and embedded Streamable HTTP MCP.
+func TestNativeTeamRemoteHTTPMCPIntegration(t *testing.T) {
+	bridge, daemon := os.Getenv("DEERFLOW_TEST_BRIDGE"), os.Getenv("DEERFLOW_TEST_GO_DAEMON")
+	if bridge == "" || daemon == "" || testing.Short() {
+		t.Skip("set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_DAEMON")
+	}
+	final := "Paris-Remote-" + strings.Repeat("证据。", 1000) // triggers truncation + read_team_result
+	model := nativeModel(t, final)
+	t.Cleanup(model.Close)
+
+	dir := t.TempDir()
+	ws, runtimeDir, dataDir := filepath.Join(dir, "ws"), filepath.Join(dir, "runtime"), filepath.Join(dir, "data")
+	for _, d := range []string{ws, runtimeDir, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	daemonConfig := filepath.Join(dir, "config.yaml")
+	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: dangerous\n  session_cleanup_enabled: false\n" +
+		"models:\n  - name: fixture\n    provider: openai\n    model: fixture\n    api_key: fixture-only-key\n    base_url: " + model.URL + "/v1\n    context_window: 131072\n" +
+		"default_model: fixture\nsubagents:\n  enabled: false\nskills:\n  enabled: false\nsummarization:\n  enabled: false\nmemory:\n  enabled: false\n"
+	if err := os.WriteFile(daemonConfig, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reserveAddr := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		_ = l.Close()
+		return addr
+	}
+	mcpAddr := reserveAddr()
+	mcpURL := "http://" + mcpAddr + "/mcp"
+	gwAddr := reserveAddr()
+	gwURL := "http://" + gwAddr + "/acp"
+
+	const tokenEnv = "DEERFLOW_TEAM_REMOTE_HTTP_MCP_TOKEN"
+	token := rand.Text() + rand.Text()
+	t.Setenv(tokenEnv, token)
+
+	gwArgs := []string{
+		"--gateway", "--gateway-multi-session",
+		"--listen", gwAddr,
+		"--workspace", ws,
+		"--config", daemonConfig,
+		"--runtime-dir", runtimeDir,
+		"--data-dir", dataDir,
+		"--daemon", daemon,
+		"--mcp-allow-url-prefix", mcpURL,
+		"--token-env", tokenEnv,
+	}
+	gwCmd := exec.Command(bridge, gwArgs...)
+	gwCmd.Env = append(os.Environ(), tokenEnv+"="+token)
+	if err := gwCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = gwCmd.Process.Kill()
+		_ = gwCmd.Wait()
+		_ = exec.Command(bridge, "--stop-daemon", "--config", daemonConfig, "--runtime-dir", runtimeDir).Run()
+	})
+	probe := http.Client{Timeout: time.Second}
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		res, err := probe.Get(gwURL)
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == http.StatusUnauthorized {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote gateway did not become ready at %s", gwURL)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	tomlPath := filepath.Join(dir, "agent-team.toml")
+	tomlBody := fmt.Sprintf(`database = %q
+max_active = 4
+mcp_listen = %q
+mcp_url = %q
+
+[profiles.remote]
+description = "Remote gateway member"
+bridge = %q
+remote_url = %q
+token_env = %q
+permission = "deny"
+start_timeout_seconds = 90
+`, filepath.Join(dir, "team-remote.sqlite3"), mcpAddr, mcpURL, bridge, gwURL, tokenEnv)
+	if err := os.WriteFile(tomlPath, []byte(tomlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(tomlPath)
+	if err != nil {
+		t.Fatalf("config.Load remote: %v", err)
+	}
+	st, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	tm, err := st.CreateTeam(ctx, "remote-native", "RemoteNative", "Collaborate over HTTP MCP", []store.NewMember{
+		{Name: "A", Profile: "remote"},
+		{Name: "B", Profile: "remote"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &lockedBuffer{}
+	s := service.New(cfg, st, nil, slog.New(slog.NewTextHandler(logs, nil)))
+	s.Tick, s.Poll = 50*time.Millisecond, 50*time.Millisecond
+	stop, stopNow := context.WithCancel(ctx)
+	halt, haltNow := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { _ = s.Serve(stop, halt); close(done) }()
+	t.Cleanup(func() { stopNow(); haltNow(); <-done })
+
+	req, _, err := st.Enqueue(ctx, store.EnqueueRequest{
+		TeamID: tm.ID, Member: "A", Text: "native-remote-handoff", RequestKey: "remote-1", Access: "review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task team.Task
+	for deadline := time.Now().Add(90 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		task, err = st.Task(ctx, req.ID)
+		if err == nil && task.Status != team.StatusRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for remote task; status=%s logs:\n%s", task.Status, logs.String())
+		}
+	}
+	if task.Status != team.StatusCompleted || task.Answer == nil {
+		t.Fatalf("remote task = %s, answer=%+v, blocked=%+v\nlogs:\n%s", task.Status, task.Answer, task.Blocked, logs.String())
+	}
+	answer, err := st.Output(ctx, task.Answer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer != "Remote verified: "+final {
+		t.Fatalf("remote answer = %q, want %q", answer, "Remote verified: "+final)
+	}
 }

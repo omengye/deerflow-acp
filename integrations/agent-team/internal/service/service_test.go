@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +69,11 @@ func (h *harness) start() {
 		r, w := h.daemon.Connect()
 		return acp.Connect(ctx, r, w)
 	}
+	h.startWith(dial)
+}
+
+func (h *harness) startWith(dial service.Dialer) {
+	h.t.Helper()
 	s := service.New(h.cfg, h.store, dial, nil)
 	s.Tick, s.Poll, s.ExecPoll, s.RetryBackoff = 5*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond
 	s.ExpireEvery = 5 * time.Millisecond
@@ -585,6 +592,228 @@ func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
 	}
 }
 
+func TestAllowAlwaysIsScopedToOneLocalArtifact(t *testing.T) {
+	h := newHarness(t, config.PermissionAlways)
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			r.Say(strings.Join([]string{r.Permission("write_file", "report.md"), r.Permission("edit_file", "report.md"),
+				r.Permission("write_file", "other.md"), r.Permission("bash")}, ","))
+			return "end_turn"
+		}
+	}
+	h.start()
+	j := h.waitJob(h.sendEdit("A", "prepare", "report.md").ID, status(team.StatusCompleted))
+	if result(j) != "allow,allow,cancelled,cancelled" {
+		t.Fatalf("permissions: %s", result(j))
+	}
+	events, err := h.store.Events(context.Background(), j.TeamID, j.Root, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, e := range events {
+		if e.Kind == "allow_always" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("audit events: %d", count)
+	}
+	j = h.waitJob(h.send("A", "review").ID, status(team.StatusCompleted))
+	if result(j) != "cancelled,cancelled,cancelled,cancelled" {
+		t.Fatalf("read-only: %s", result(j))
+	}
+}
+
+func TestPlanHandoffThroughCoordinator(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	ctx := context.Background()
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			switch {
+			case strings.Contains(prompt, `"coordinating": true`):
+				if strings.Contains(prompt, "handoff verified") {
+					r.Say(`{"action":"complete"}`)
+				} else if strings.Contains(prompt, "actual disk result 712") {
+					r.Say(`{"action":"dispatch","assignments":[{"member":"B","task":"create summary"}]}`)
+				} else {
+					r.Say(`{"action":"dispatch","assignments":[{"member":"A","task":"check storage"}]}`)
+				}
+			case isMember(prompt, "A"):
+				r.Say("actual disk result 712")
+			case strings.Contains(prompt, "actual disk result 712") && strings.Contains(prompt, "create summary"):
+				r.Say("handoff verified")
+			default:
+				r.Say("missing result")
+			}
+			return "end_turn"
+		}
+	}
+	req := store.CollaborationRequest{Body: "check and report", MemberIDs: []string{h.a.ID, h.b.ID}}
+	root, err := h.store.Collaborate(ctx, h.team.ID, "", "handoff", req, h.cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		turns, err := h.store.Timeline(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) == 1 && turns[0].Status == "completed" {
+			answer := turns[0].Steps[1].Task.Answer
+			if answer == nil || result(*answer) != "handoff verified" {
+				t.Fatalf("answer: %+v", answer)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("plan did not complete")
+}
+
+func (h *harness) waitTurn(root, status string) store.Turn {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		turns, err := h.store.Timeline(h.t.Context(), root)
+		if err != nil || len(turns) != 1 {
+			h.t.Fatalf("timeline: %+v, %v", turns, err)
+		}
+		if turns[0].Status == status {
+			return turns[0]
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("waiting for %s: %+v", status, turns[0])
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDesktopPlanningDenialAndRetry(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	ctx := t.Context()
+	local := h.cfg.Profiles["alpha"]
+	local.DesktopRoot = t.TempDir()
+	h.cfg.Profiles["alpha"] = local
+	h.daemon.DenyMCP = true
+	req := store.CollaborationRequest{Body: "check and report", MemberIDs: []string{h.a.ID, h.b.ID}}
+	root, err := h.store.Collaborate(ctx, h.team.ID, "", "denied", req, h.cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	turn := h.waitTurn(root, "paused")
+	if turn.Planning || len(turn.Steps) != 1 || h.daemon.Submissions() != 0 {
+		t.Fatalf("expected a single paused coordinator: %+v", turn)
+	}
+	step := turn.Steps[0]
+	if !step.Coordinating || step.Text != "" || step.Task != nil || step.Error != team.DesktopMCPDenied || step.RestartProfile != "alpha" {
+		t.Fatalf("unexpected recovery details: %+v", step)
+	}
+	h.stop()
+	h.daemon = fakeacp.New()
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			r.Say(`{"action":"ask","message":"Which file?"}`)
+			return "end_turn"
+		}
+	}
+	change := store.ThreadChange{Op: "retry", TeamID: h.team.ID, Thread: root, RunID: turn.ID, Index: step.Index, Attempt: step.Attempt}
+	if err := h.store.ChangeThread(ctx, change, h.cfg.GrantKey); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	recovered := h.waitTurn(root, "needs_reply")
+	if recovered.Note != "Which file?" || recovered.Planning || len(recovered.Steps) != 0 || h.daemon.Submissions() != 1 {
+		t.Fatalf("retry did not resume the original chat: %+v", recovered)
+	}
+}
+
+func TestDesktopConnectionRetriesSurviveRestart(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	ctx := t.Context()
+	req := store.CollaborationRequest{Body: "work together", MemberIDs: []string{h.a.ID, h.b.ID}}
+	root, err := h.store.Collaborate(ctx, h.team.ID, "", "offline", req, h.cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	dial := func(context.Context, config.Profile) (*acp.Client, error) {
+		attempts.Add(1)
+		return nil, net.ErrClosed
+	}
+	h.tune = func(s *service.Service) { s.RetryBackoff = time.Minute }
+	h.startWith(dial)
+	h.waitJob(root, func(j team.Job) bool { return strings.Contains(j.Error, "1/3") })
+	h.stop()
+	turns, err := h.store.Timeline(ctx, root)
+	if err != nil || len(turns) != 1 || !turns[0].Planning || turns[0].PlanningSince == "" || !strings.Contains(turns[0].WaitReason, "1/3") {
+		t.Fatalf("missing retry progress: %+v, %v", turns, err)
+	}
+	h.tune = nil
+	h.startWith(dial)
+	paused := h.waitTurn(root, "paused")
+	if attempts.Load() != 4 || len(paused.Steps) != 1 || paused.Steps[0].RestartProfile != "" || !strings.Contains(paused.Steps[0].Error, "重试 3 次") {
+		t.Fatalf("attempts=%d, turn=%+v", attempts.Load(), paused)
+	}
+}
+
+func TestSmartCountingRunsAllMemberTurns(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	ctx := t.Context()
+	var calls atomic.Int32
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			if strings.Contains(prompt, `"coordinating": true`) {
+				r.Say(`{"action":"count","order":["A","B"],"start":1,"end":5,"step":1}`)
+			} else {
+				n := int(calls.Add(1))
+				if n > 5 || isMember(prompt, "A") != (n%2 == 1) || !strings.Contains(prompt, "本轮只回复数字 "+strconv.Itoa(n)) {
+					r.Say("incorrect turn")
+				} else {
+					r.Say(strconv.Itoa(n))
+				}
+			}
+			return "end_turn"
+		}
+	}
+	req := store.CollaborationRequest{Body: "做一个轮流数数的游戏，数到5截止，@A 你先数1，@B 然后轮到你", MemberIDs: []string{h.a.ID, h.b.ID}}
+	root, err := h.store.Collaborate(ctx, h.team.ID, "", "count", req, h.cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		turns, err := h.store.Timeline(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(turns) != 1 {
+			t.Fatalf("unexpected timeline: %+v", turns)
+		}
+		turn := turns[0]
+		if turn.Status == "paused" {
+			t.Fatalf("unexpected pause: %+v", turn.Steps)
+		}
+		if turn.Status == team.StatusCompleted {
+			if len(turn.Steps) != 5 || calls.Load() != 5 || turn.Planning {
+				t.Fatalf("expected five actual replies, got %+v", turn)
+			}
+			for i, s := range turn.Steps {
+				if s.Coordinating || s.Task == nil || s.Task.Answer == nil || result(*s.Task.Answer) != strconv.Itoa(i+1) {
+					t.Fatalf("bad turn %d: %+v", i, s)
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("counting did not finish")
+}
+
 // A review task never waits: every tool request is rejected at once.
 func TestReviewTasksRejectToolRequests(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
@@ -614,13 +843,14 @@ func TestTeamToolsAreRecognizedByMCPOrigin(t *testing.T) {
 		return func(r *fakeacp.Run) string {
 			team := r.MCPPermission("mcp_renamed_send_member", "agent-team", "send_member")
 			other := r.MCPPermission("mcp_agent_team_send_member_c93df681f8d8fd89", "lookalike", "send_member")
-			r.Say(team + " " + other)
+			missing := r.MCPPermission("mcp_agent_team_send_member_c93df681f8d8fd89", "", "")
+			r.Say(team + " " + other + " " + missing)
 			return "end_turn"
 		}
 	}
 	h.start()
 	j := h.waitJob(h.send("A", "Delegate").ID, func(j team.Job) bool { return team.Terminal(j.Status) })
-	if result(j) != "allow cancelled" {
+	if result(j) != "allow cancelled cancelled" {
 		t.Fatalf("result=%q", result(j))
 	}
 }
@@ -773,6 +1003,104 @@ func TestTasksOfOneMemberRunInParallel(t *testing.T) {
 	}
 	if j := h.waitJob(edit.ID, status(team.StatusCompleted)); result(j) != "report allow" {
 		t.Fatalf("result = %q", result(j))
+	}
+}
+
+func TestApprovalResumeWaitsForExecutionCapacity(t *testing.T) {
+	for _, limit := range []string{"global", "profile"} {
+		t.Run(limit, func(t *testing.T) {
+			h := newHarness(t, config.PermissionAsk)
+			otherMember := "A"
+			if limit == "global" {
+				h.cfg.MaxActive = 1
+				otherMember = "B"
+			} else {
+				p := h.cfg.Profiles["alpha"]
+				p.MaxActive = 1
+				h.cfg.Profiles[p.Name] = p
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			finishOther := sync.OnceFunc(func() { close(release) })
+			defer finishOther()
+			answered := make(chan string, 1)
+			h.daemon.Behave = func(prompt string) fakeacp.Script {
+				if strings.Contains(prompt, "Write the report") {
+					return func(r *fakeacp.Run) string {
+						decision := r.Permission("write_file", "report.md")
+						answered <- decision
+						r.Say(decision)
+						return "end_turn"
+					}
+				}
+				return func(r *fakeacp.Run) string {
+					close(started)
+					<-release
+					r.Say("finished")
+					return "end_turn"
+				}
+			}
+			h.start()
+			edit := h.waitJob(h.sendEdit("A", "Write the report", "report.md").ID, status(team.StatusWaitingInput))
+			other := h.send(otherMember, "Check the data")
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the waiting approval held the execution slot")
+			}
+			if _, err := h.store.Decide(context.Background(), edit.ID, "allow", edit.ApprovalVersion); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-answered:
+				t.Fatalf("approval resumed while the %s slot was occupied", limit)
+			case <-time.After(150 * time.Millisecond):
+			}
+			finishOther()
+			h.waitJob(other.ID, status(team.StatusCompleted))
+			if got := h.waitJob(edit.ID, status(team.StatusCompleted)); result(got) != "allow" {
+				t.Fatalf("saved approval was lost: %+v", got)
+			}
+		})
+	}
+}
+
+func TestSessionAttachBackoffOnlyDelaysItsOwnConversation(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	ctx := context.Background()
+	rd, wr := h.daemon.Connect()
+	owner, err := acp.Connect(ctx, rd, wr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	session, err := owner.NewSession(ctx, h.ws, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.SetTeamApproval(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	held := h.send("A", "attached elsewhere")
+	if _, err := h.store.Freeze(ctx, held.ID, session, "input"); err != nil {
+		t.Fatal(err)
+	}
+	h.tune = func(s *service.Service) { s.RetryBackoff = time.Hour }
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string { r.Say("independent"); return "end_turn" }
+	}
+	h.start()
+	h.waitJob(held.ID, func(j team.Job) bool { return strings.Contains(j.Error, "attached elsewhere") })
+	healthy := h.waitJob(h.send("A", "another conversation").ID, status(team.StatusCompleted))
+	if result(healthy) != "independent" {
+		t.Fatalf("healthy result: %+v", healthy)
+	}
+	if err := owner.CloseSession(ctx, session); err != nil {
+		t.Fatal(err)
+	}
+	// The healthy scope's successful admission must not clear the held scope's retry.
+	h.waitJob(h.send("A", "third conversation").ID, status(team.StatusCompleted))
+	if j, err := h.store.Job(ctx, held.ID); err != nil || j.Status != team.StatusSubmitting {
+		t.Fatalf("healthy scope reset the held scope's backoff: %+v %v", j, err)
 	}
 }
 
@@ -1060,5 +1388,223 @@ func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
 	again := h.send("A", "Write the file again")
 	if again = h.waitJob(again.ID, status(team.StatusCompleted)); result(again) != "written" {
 		t.Fatalf("second attempt = %q", result(again))
+	}
+}
+
+func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		Database:  filepath.Join(dir, "team.sqlite3"),
+		MaxActive: 4,
+		MCPListen: "127.0.0.1:0",
+		Profiles: map[string]config.Profile{
+			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RemoteURL: "https://host-a.example/acp", Permission: config.PermissionDeny},
+			"beta":  {Name: "beta", Bridge: "/opt/bridge", RemoteURL: "https://host-b.example/acp", Permission: config.PermissionDeny},
+			"gamma": {Name: "gamma", Bridge: "/opt/bridge", RemoteURL: "https://host-c.example/acp", Permission: config.PermissionDeny},
+		},
+	}
+	st, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	tm, err := st.CreateTeam(context.Background(), "remote", "RemoteTeam", "Collaborate over HTTP MCP", []store.NewMember{
+		{Name: "A", Profile: "alpha"},
+		{Name: "B", Profile: "beta"},
+		{Name: "C", Profile: "gamma"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := fakeacp.New()
+	daemon.Behave = func(prompt string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			if strings.Contains(prompt, "Team result receipt") {
+				r.Say("A finished after receipt")
+				return "end_turn"
+			}
+			if strings.Contains(prompt, "delegate-http") {
+				if out, isErr, err := r.Tool("read_team_context", nil); err != nil || isErr || !strings.Contains(out, "Collaborate over HTTP MCP") {
+					r.Say("context-failed")
+					return "error"
+				}
+				if out, isErr, err := r.Tool("send_member", map[string]any{"member": "B", "text": "subtask-http", "request_id": "req-b"}); err != nil || isErr || !strings.Contains(out, `"status":"queued"`) {
+					r.Say("send-failed")
+					return "error"
+				}
+				r.Say("delegated")
+				return "end_turn"
+			}
+			r.Say("B answered over HTTP MCP")
+			return "end_turn"
+		}
+	}
+	dial := func(ctx context.Context, _ config.Profile) (*acp.Client, error) {
+		r, w := daemon.Connect()
+		return acp.Connect(ctx, r, w)
+	}
+	s := service.New(cfg, st, dial, nil)
+	s.Tick, s.Poll, s.ExecPoll, s.RetryBackoff = 5*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = s.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	root, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{
+		TeamID: tm.ID, Member: "A", Text: "delegate-http", RequestKey: "root-http", Access: "review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, store: st}
+	var task team.Task
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		task, err = st.Task(context.Background(), root.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status == team.StatusCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("remote task stuck in %s (answer=%+v)", task.Status, task.Answer)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	root, err = st.Job(context.Background(), root.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Answer == nil || result(*task.Answer) != "A finished after receipt" {
+		t.Fatalf("unexpected remote answer: %+v", task.Answer)
+	}
+	if urlStr, headers, ok := daemon.SessionHTTPMCP(root.SessionID); !ok || !strings.HasPrefix(urlStr, s.MCPURL()+"/") || !strings.HasPrefix(headers["Authorization"], "Bearer ") {
+		t.Fatalf("expected HTTP MCP config, got ok=%v url=%q headers=%v", ok, urlStr, headers)
+	}
+
+	// Verify actionable hold message when remote daemon lacks HTTP MCP capability.
+	daemon.NoHTTPMCP = true
+	held, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{
+		TeamID: tm.ID, Member: "C", Text: "needs-http", RequestKey: "held-http", Access: "review",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held = h.waitJob(held.ID, func(j team.Job) bool { return strings.Contains(j.Error, "--mcp-allow-url-prefix") })
+	if held.Status != team.StatusQueued {
+		t.Fatalf("expected held queued status, got %s (%q)", held.Status, held.Error)
+	}
+}
+
+func TestHTTPMCPCheckpointResumePreservesDeterministicToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Database:  filepath.Join(dir, "team.sqlite3"),
+		MaxActive: 4,
+		MCPListen: addr,
+		MCPURL:    "http://" + addr + "/mcp",
+		Profiles: map[string]config.Profile{
+			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RuntimeDir: filepath.Join(dir, "rt-a"), Workspace: ws, Permission: config.PermissionAsk},
+			"beta":  {Name: "beta", Bridge: "/opt/bridge", RuntimeDir: filepath.Join(dir, "rt-b"), Workspace: ws, Permission: config.PermissionDeny},
+		},
+	}
+	st, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	tm, err := st.CreateTeam(context.Background(), "http-resume", "ResumeTeam", "Keep token stable", []store.NewMember{
+		{Name: "A", Profile: "alpha"},
+		{Name: "B", Profile: "beta"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := fakeacp.New()
+	var prompts atomic.Int32
+	daemon.Behave = func(string) fakeacp.Script {
+		first := prompts.Add(1) == 1
+		return func(r *fakeacp.Run) string {
+			if first {
+				if r.Permission("write_file", "out.txt") == "cancelled" {
+					return "interrupted"
+				}
+			}
+			r.Say("resumed-over-http")
+			return "end_turn"
+		}
+	}
+	daemon.Resume = func(r *fakeacp.Run) string {
+		if r.Permission("write_file", "out.txt") == "cancelled" {
+			return "interrupted"
+		}
+		if out, isErr, err := r.Tool("read_team_context", nil); err != nil || isErr || !strings.Contains(out, "Keep token stable") {
+			r.Say("resume-tool-failed")
+			return "error"
+		}
+		r.Say("resumed-over-http")
+		return "end_turn"
+	}
+
+	startService := func() context.CancelFunc {
+		dial := func(ctx context.Context, _ config.Profile) (*acp.Client, error) {
+			r, w := daemon.Connect()
+			return acp.Connect(ctx, r, w)
+		}
+		s := service.New(cfg, st, dial, nil)
+		s.Tick, s.Poll, s.ExecPoll, s.RetryBackoff = 5*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { _ = s.Run(ctx); close(done) }()
+		return func() { cancel(); <-done }
+	}
+
+	stop1 := startService()
+	key, err := team.ArtifactKey(ws, "out.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{
+		TeamID: tm.ID, Member: "A", Text: "write out.txt", RequestKey: "resume-http", Access: "edit", Target: "out.txt", WriteKey: key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harness{t: t, store: st}
+	j = h.waitJob(j.ID, status(team.StatusWaitingInput))
+	url1, hdr1, ok1 := daemon.SessionHTTPMCP(j.SessionID)
+	if !ok1 {
+		t.Fatal("missing HTTP MCP on initial attach")
+	}
+	stop1()
+	daemon.Disconnect()
+
+	stop2 := startService()
+	defer stop2()
+	j = h.waitJob(j.ID, func(cur team.Job) bool {
+		return cur.Status == team.StatusWaitingInput && cur.ApprovalVersion > j.ApprovalVersion
+	})
+	url2, hdr2, ok2 := daemon.SessionHTTPMCP(j.SessionID)
+	if !ok2 || url1 != url2 || hdr1["Authorization"] != hdr2["Authorization"] {
+		t.Fatalf("HTTP MCP config changed across restart: (%q, %v) vs (%q, %v)", url1, hdr1, url2, hdr2)
+	}
+	if _, err := st.Decide(context.Background(), j.ID, "allow", j.ApprovalVersion); err != nil {
+		t.Fatal(err)
+	}
+	j = h.waitJob(j.ID, status(team.StatusCompleted))
+	if result(j) != "resumed-over-http" {
+		t.Fatalf("result = %q", result(j))
 	}
 }

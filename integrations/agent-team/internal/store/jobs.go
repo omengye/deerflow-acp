@@ -114,6 +114,17 @@ type EnqueueRequest struct {
 // sender is executing. Each request runs in a new isolated conversation.
 // The same source and key always yield the same job.
 func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, error) {
+	var job team.Job
+	var created bool
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		job, created, err = s.enqueueTx(ctx, tx, r)
+		return err
+	})
+	return job, created, err
+}
+
+func (s *Store) enqueueTx(ctx context.Context, tx *sql.Tx, r EnqueueRequest) (team.Job, bool, error) {
 	var out team.Job
 	var created bool
 	brief := ""
@@ -147,7 +158,7 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 	if err != nil {
 		return out, false, err
 	}
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = func() error {
 		if _, err := teamTx(ctx, tx, r.TeamID); err != nil {
 			return err
 		}
@@ -216,6 +227,13 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			}
 			if len(head) == 1 && (head[0].Status == team.StatusSubmitting || head[0].Status == team.StatusRunning) {
 				root, parent = head[0].Root, head[0].ID
+				run, err := runForRoot(ctx, tx, root)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if len(run.Members) > 0 {
+					return team.Invalid("成员调度由团队协调器统一处理，请直接返回本轮结果")
+				}
 				if head[0].ScopeID != r.SourceScope {
 					return team.Invalid("team tool belongs to another request")
 				}
@@ -244,8 +262,12 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 			}
 		}
 		now := s.now()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,created_at,scope_id,profile,timeout_minutes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			id, r.TeamID, target.ID, r.SourceMemberID, team.KindRequest, root, parent, text, team.StatusQueued, stamp(now), scope, target.Profile, r.TimeoutMinutes); err != nil {
+		var clock any
+		if r.SourceMemberID != "" {
+			clock = handoffClock(now, r.TimeoutMinutes)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,created_at,scope_id,profile,timeout_minutes,handoff_clock_ns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, r.TeamID, target.ID, r.SourceMemberID, team.KindRequest, root, parent, text, team.StatusQueued, stamp(now), scope, target.Profile, r.TimeoutMinutes, clock); err != nil {
 			return err
 		}
 		if r.SourceMemberID == "" {
@@ -262,7 +284,7 @@ func (s *Store) Enqueue(ctx context.Context, r EnqueueRequest) (team.Job, bool, 
 		out, err = jobTx(ctx, tx, id)
 		created = true
 		return err
-	})
+	}()
 	return out, created, err
 }
 

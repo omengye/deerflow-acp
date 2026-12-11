@@ -5,7 +5,9 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -109,6 +111,28 @@ CREATE TABLE IF NOT EXISTS tombstones (
 	status TEXT NOT NULL,
 	task_status TEXT NOT NULL DEFAULT '',
 	purged_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_runs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+    thread TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL,
+    member_id TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_runs_thread ON task_runs(thread,seq);
+CREATE INDEX IF NOT EXISTS task_runs_pending ON task_runs(status)
+    WHERE status NOT IN ('completed','failed','cancelled');
+CREATE TABLE IF NOT EXISTS run_roots (
+    root TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES task_runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS run_roots_run ON run_roots(run_id);
+CREATE TABLE IF NOT EXISTS thread_titles (
+    root TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, title TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );`
 
 // Open creates or opens the database. WAL lets the service, CLI and tool
@@ -162,6 +186,7 @@ func migrate(db *sql.DB) error {
 		{"jobs", "approval_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "timeout_minutes", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "timed_out", "INTEGER NOT NULL DEFAULT 0"},
+		{"run_roots", "open_failures", "INTEGER NOT NULL DEFAULT 0"},
 		{"tombstones", "task_status", "TEXT NOT NULL DEFAULT ''"},
 		{"task_policies", "submission", "TEXT NOT NULL DEFAULT ''"},
 		{"task_policies", "artifact_sha256", "TEXT NOT NULL DEFAULT ''"},
@@ -185,6 +210,9 @@ func migrate(db *sql.DB) error {
 	}
 	// Each task conversation is a queue (see Executing).
 	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(team_id, member_id, scope_id, seq) WHERE status NOT IN ('completed','failed','cancelled')`); err != nil {
+		return err
+	}
+	if err := migrateHandoffClocks(tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -215,6 +243,34 @@ func dropLegacyMode(tx *sql.Tx) error {
 const legacyJobNote = "This request used the removed persistent member conversation mode and was not continued; submit it again as a task"
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// MCPSecret returns a persistent 32-byte HMAC secret stored in the team
+// database so scoped HTTP MCP tokens remain deterministic across restarts.
+func (s *Store) MCPSecret(ctx context.Context) ([]byte, error) {
+	var raw string
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='mcp_secret'`).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			buf := make([]byte, 32)
+			if _, err = rand.Read(buf); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO meta(key,value) VALUES('mcp_secret',?)`, hex.EncodeToString(buf)); err != nil {
+				return err
+			}
+			err = tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key='mcp_secret'`).Scan(&raw)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	secret, err := hex.DecodeString(raw)
+	if err != nil || len(secret) != 32 {
+		return nil, fmt.Errorf("invalid stored mcp_secret")
+	}
+	return secret, nil
+}
 
 // SetClock replaces the time source in tests.
 func (s *Store) SetClock(now func() time.Time) { s.now = now }

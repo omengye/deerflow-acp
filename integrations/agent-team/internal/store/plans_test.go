@@ -1,0 +1,228 @@
+package store_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/store"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
+)
+
+func testGrant(profile, target string) (string, error) { return target, nil }
+
+func reply(t *testing.T, st *store.Store, id, answer string) {
+	t.Helper()
+	run(t, st, id)
+	if _, err := st.Finish(t.Context(), id, team.StatusCompleted, answer, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AdvancePlans(t.Context(), testGrant); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pendingJob(t *testing.T, st *store.Store) team.Job {
+	t.Helper()
+	pending, err := st.Unfinished(t.Context())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending jobs: %d, %v", len(pending), err)
+	}
+	return pending[0]
+}
+
+func planContext(t *testing.T, st *store.Store, id string) team.Context {
+	t.Helper()
+	var shared team.Context
+	if err := st.FillPlanContext(t.Context(), id, &shared); err != nil {
+		t.Fatal(err)
+	}
+	return shared
+}
+
+func TestDynamicAssignmentsShareOnlyActualRepliesAndKeepOneThread(t *testing.T) {
+	ctx := context.Background()
+	st, tm, m := open(t)
+	request := store.CollaborationRequest{Body: "@A check, then @B summarize", MemberIDs: []string{m[0].ID, m[1].ID}}
+	root, err := st.Collaborate(ctx, tm.ID, "", "request", request, testGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := st.Collaborate(ctx, tm.ID, "", "request", request, testGrant)
+	if err != nil || again != root {
+		t.Fatalf("replay: %s %v", again, err)
+	}
+	timeline, err := st.Timeline(ctx, root)
+	if err != nil || len(timeline) != 1 || !timeline[0].Planning || timeline[0].PlanningSince == "" || len(timeline[0].Steps) != 0 {
+		t.Fatalf("planning %#v %v", timeline, err)
+	}
+	shared := planContext(t, st, root)
+	if shared.Collaboration == nil || !shared.Collaboration.Coordinating || shared.Collaboration.Goal != request.Body {
+		t.Fatal("lost full goal")
+	}
+	reply(t, st, root, `{"action":"dispatch","assignments":[{"member":"A","task":"check"}]}`)
+	first := pendingJob(t, st)
+	if first.MemberID != m[0].ID || first.Text != "check" {
+		t.Fatal("first assignment")
+	}
+	answer := strings.Repeat("a", team.ResultBytes+1) + " final data"
+	reply(t, st, first.ID, answer)
+	coord := pendingJob(t, st)
+	shared = planContext(t, st, coord.ID)
+	if !shared.Collaboration.Coordinating || len(shared.Previous) != 1 || shared.Previous[0].Answer != answer {
+		t.Fatal("coordination lacks full result")
+	}
+	reply(t, st, coord.ID, `{"action":"dispatch","assignments":[{"member":"B","task":"summarize"}]}`)
+	next := pendingJob(t, st)
+	history := planContext(t, st, next.ID).Previous
+	if next.MemberID != m[1].ID || len(history) != 1 || history[0].Answer != answer {
+		t.Fatal("handoff did not use actual output")
+	}
+	if count, err := st.Purge(ctx, time.Now().Add(time.Hour)); err != nil || count != 0 {
+		t.Fatalf("active purge %d %v", count, err)
+	}
+	reply(t, st, next.ID, "report")
+	reply(t, st, pendingJob(t, st).ID, `{"action":"complete"}`)
+	one := store.CollaborationRequest{Body: "explain", MemberIDs: []string{m[1].ID}}
+	if got, err := st.Collaborate(ctx, tm.ID, root, "question", one, testGrant); err != nil || got != root {
+		t.Fatalf("follow-up %s %v", got, err)
+	}
+	timeline, err = st.Timeline(ctx, root)
+	if err != nil || len(timeline) != 2 || len(timeline[0].Steps) != 2 {
+		t.Fatalf("timeline %v %v", timeline, err)
+	}
+	for _, step := range timeline[0].Steps {
+		if step.Task == nil || step.Task.Policy.Acceptance != "" || step.Task.Policy.Evidence != "" || step.Task.Policy.ArtifactSHA256 != "" {
+			t.Fatal("chat replies must not carry per-task verification fields")
+		}
+	}
+	follow := timeline[1].Steps[0].Task.Root
+	history = planContext(t, st, follow).Previous
+	if len(history) != 2 || history[1].Answer != "report" || !history[1].Earlier {
+		t.Fatal("follow-up context")
+	}
+	change := store.ThreadChange{TeamID: tm.ID, Thread: root, Op: "delete"}
+	if st.ChangeThread(ctx, change, testGrant) == nil {
+		t.Fatal("allowed live thread deletion")
+	}
+	reply(t, st, follow, "details")
+	change.Op, change.Title = "rename", "New name"
+	if err = st.ChangeThread(ctx, change, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.Threads(ctx)
+	if err != nil || len(rows) != 1 || rows[0].Title != "New name" || rows[0].MemberID != m[1].ID {
+		t.Fatalf("threads %+v %v", rows, err)
+	}
+	if j, _ := st.Job(ctx, first.ID); j.Text != "check" {
+		t.Fatal("rename changed original prompt")
+	}
+	change.Op = "delete"
+	if err = st.ChangeThread(ctx, change, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := st.Jobs(ctx, tm.ID); err != nil || len(jobs) != 0 {
+		t.Fatalf("remaining jobs %d %v", len(jobs), err)
+	}
+	if _, err = st.Collaborate(ctx, tm.ID, "", "request", request, testGrant); err == nil {
+		t.Fatal("deleted plan was replayed")
+	}
+}
+
+func TestSmartRetrySkipCancelAndIndependentAssignments(t *testing.T) {
+	ctx := t.Context()
+	st, tm, m := open(t)
+	req := store.CollaborationRequest{Body: "review both results", MemberIDs: []string{m[0].ID, m[1].ID}}
+	root, err := st.Collaborate(ctx, tm.ID, "", "r1", req, testGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, root, `{"action":"dispatch","assignments":[{"member":"A","task":"first"},{"member":"B","task":"second"}]}`)
+	jobs, err := st.Unfinished(ctx)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("planned jobs %d %v", len(jobs), err)
+	}
+	reply(t, st, jobs[0].ID, "first answer")
+	if len(planContext(t, st, jobs[1].ID).Previous) != 0 {
+		t.Fatal("a sibling leaked into the same batch")
+	}
+	fail := func(id string) store.Turn {
+		t.Helper()
+		run(t, st, id)
+		if _, err := st.Finish(ctx, id, team.StatusFailed, "", "failure"); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AdvancePlans(ctx, testGrant); err != nil {
+			t.Fatal(err)
+		}
+		turns, err := st.Timeline(ctx, root)
+		if err != nil || len(turns) != 1 || turns[0].Status != "paused" || len(turns[0].Steps) != 2 {
+			t.Fatalf("bad pause %+v %v", turns, err)
+		}
+		return turns[0]
+	}
+	turn := fail(jobs[1].ID)
+	op := store.ThreadChange{Op: "retry", TeamID: tm.ID, Thread: root, RunID: turn.ID, Index: turn.Steps[1].Index, Attempt: 1}
+	if err = st.ChangeThread(ctx, op, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	retried := pendingJob(t, st)
+	if retried.ID == jobs[1].ID || retried.MemberID != jobs[1].MemberID {
+		t.Fatal("wrong retry")
+	}
+	turn = fail(retried.ID)
+	if st.ChangeThread(ctx, op, testGrant) == nil {
+		t.Fatal("stale retry accepted")
+	}
+	op.Op, op.Attempt = "skip", turn.Steps[1].Attempt
+	if err = st.ChangeThread(ctx, op, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	coord := pendingJob(t, st)
+	prev := planContext(t, st, coord.ID).Previous
+	if len(prev) != 2 || prev[1].Status != "skipped" || prev[1].Answer != "" {
+		t.Fatalf("skip: %+v", prev)
+	}
+	op.Op = "stop"
+	if err = st.ChangeThread(ctx, op, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err = st.Unfinished(ctx); err != nil || len(jobs) != 0 {
+		t.Fatalf("uncancelled %v %v", jobs, err)
+	}
+	if n, err := st.Purge(ctx, time.Now().Add(time.Hour)); err != nil || n != 5 {
+		t.Fatalf("purge %d %v", n, err)
+	}
+}
+
+func TestCoordinatorValidatesRosterAndRequestsClarification(t *testing.T) {
+	ctx := t.Context()
+	st, tm, m := open(t)
+	req := store.CollaborationRequest{Body: "ask for missing information", MemberIDs: []string{m[0].ID, m[1].ID}}
+	root, err := st.Collaborate(ctx, tm.ID, "", "r1", req, testGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, root, `{"action":"dispatch","assignments":[{"member":"C","task":"uninvited"}]}`)
+	turns, err := st.Timeline(ctx, root)
+	if err != nil || len(turns) != 1 || turns[0].Status != "paused" || !turns[0].Steps[0].Coordinating {
+		t.Fatalf("unapproved member dispatched: %+v", turns)
+	}
+	op := store.ThreadChange{Op: "retry", TeamID: tm.ID, Thread: root, RunID: turns[0].ID, Index: 0, Attempt: 1}
+	if err = st.ChangeThread(ctx, op, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, pendingJob(t, st).ID, `{"action":"ask","message":"Which file?"}`)
+	turns, err = st.Timeline(ctx, root)
+	if err != nil || turns[0].Status != "needs_reply" || turns[0].Note != "Which file?" || len(turns[0].Steps) != 0 {
+		t.Fatal("clarification unavailable")
+	}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "r2", store.CollaborationRequest{Body: "report.md"}, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	info := planContext(t, st, pendingJob(t, st).ID).Collaboration
+	if info.PreviousNote != "Which file?" || len(info.Members) != 2 {
+		t.Fatal("lost original participants or question")
+	}
+}

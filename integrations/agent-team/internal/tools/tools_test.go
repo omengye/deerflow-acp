@@ -3,6 +3,8 @@ package tools_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,5 +188,111 @@ func TestReadTeamResultPagesTheFullAnswer(t *testing.T) {
 	}
 	if got.String() != answer {
 		t.Fatalf("reassembled %d of %d bytes", got.Len(), len(answer))
+	}
+}
+
+type bearerRoundTripper struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (b bearerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	if b.token != "" {
+		clone.Header = r.Header.Clone()
+		clone.Header.Set("Authorization", "Bearer "+b.token)
+	}
+	return b.base.RoundTrip(clone)
+}
+
+func TestHTTPHandlerAuthAndTools(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "team.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	secret, err := st.MCPSecret(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm, err := st.CreateTeam(ctx, "k", "T", "goal", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "r", Access: "review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(tools.HTTPHandler(st, secret, "/mcp"))
+	defer srv.Close()
+
+	endpoint := tools.ScopeURL(srv.URL+"/mcp", tm.ID, j.MemberID, j.ID)
+	validToken := tools.ScopeToken(secret, tm.ID, j.MemberID, j.ID)
+
+	// Missing, wrong, or cross-member/scope tokens must receive 401.
+	for _, badToken := range []string{
+		"",
+		"wrong-token",
+		tools.ScopeToken(secret, tm.ID, j.MemberID, "other-scope"),
+		tools.ScopeToken(secret, tm.ID, "other-member", j.ID),
+		tools.ScopeToken(secret, "other-team", j.MemberID, j.ID),
+	} {
+		req, _ := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{}`))
+		if badToken != "" {
+			req.Header.Set("Authorization", "Bearer "+badToken)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("token %q got status %d, want 401", badToken, resp.StatusCode)
+		}
+	}
+
+	// Connecting before Freeze (while queued) succeeds so session/new can list tools.
+	httpClient := &http.Client{Transport: bearerRoundTripper{token: validToken, base: srv.Client().Transport}}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   endpoint,
+		HTTPClient: httpClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect while queued failed: %v", err)
+	}
+	defer cs.Close()
+
+	// Move job to submitting (executing) and call tools over HTTP MCP.
+	if _, err = st.Freeze(ctx, j.ID, "isolated", "frozen"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_team_context"})
+	if err != nil || res.IsError {
+		t.Fatalf("read_team_context over HTTP failed: isErr=%v err=%v", res != nil && res.IsError, err)
+	}
+	if !strings.Contains(res.Content[0].(*mcp.TextContent).Text, `"goal":"goal"`) {
+		t.Fatalf("unexpected context: %+v", res.Content[0])
+	}
+
+	sendRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "send_member",
+		Arguments: map[string]any{"member": "B", "text": "review this", "request_id": "sub-1"},
+	})
+	if err != nil || sendRes.IsError {
+		t.Fatalf("send_member over HTTP failed: isErr=%v err=%v", sendRes != nil && sendRes.IsError, err)
+	}
+
+	// Finish the job; subsequent tool calls must be rejected as no longer executing.
+	if _, err = st.Finish(ctx, j.ID, "completed", "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	late, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "read_team_context"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !late.IsError || !strings.Contains(late.Content[0].(*mcp.TextContent).Text, "no longer executing") {
+		t.Fatalf("expected not-executing error after finish, got isErr=%v content=%+v", late.IsError, late.Content)
 	}
 }

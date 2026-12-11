@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -659,22 +660,93 @@ func TestOverdueHandoffsTimeOut(t *testing.T) {
 	if err != nil || !strings.Contains(second.Text, `"partial_result":"B partial"`) {
 		t.Fatalf("timeout receipt %+v %v", second, err)
 	}
-	if _, err := st.Finish(ctx, nested.ID, team.StatusCompleted, "late answer", ""); err != nil {
-		t.Fatal(err)
-	}
 	for _, id := range []string{first.ID, second.ID} {
 		run(t, st, id)
 		if _, err := st.Finish(ctx, id, team.StatusCompleted, "continued without it", ""); err != nil {
 			t.Fatal(err)
 		}
+		if id == first.ID {
+			if tsk, err := st.Task(ctx, root.ID); err != nil || tsk.Answer != nil {
+				t.Fatalf("answer escaped before the second receipt was processed: %+v %v", tsk, err)
+			}
+		}
 	}
 	task, _ := st.Task(ctx, root.ID)
 	jobs, _ := st.Jobs(ctx, tm.ID)
-	if task.Status != team.StatusCompleted || len(jobs) != 6 {
+	if task.Status != team.StatusCompleted || task.Answer == nil || task.Answer.ID != second.ID || task.Unfinished != 1 || len(jobs) != 6 {
 		t.Fatalf("task %s with %d jobs", task.Status, len(jobs))
+	}
+	if _, err := st.Finish(ctx, nested.ID, team.StatusCompleted, "late answer", ""); err != nil {
+		t.Fatal(err)
+	}
+	task, _ = st.Task(ctx, root.ID)
+	if task.Unfinished != 0 || task.Answer == nil || task.Answer.ID != second.ID || task.Jobs != 6 {
+		t.Fatalf("late reconciliation changed the answer: %+v", task)
 	}
 	if n, err := st.ExpireHandoffs(ctx, time.Hour); err != nil || n != 0 {
 		t.Fatalf("expired again %d %v", n, err)
+	}
+}
+
+func TestOpenIndexesOnlyUnsettledHandoffDeadlines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "team.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	st.SetClock(func() time.Time { return now })
+	tm, err := st.CreateTeam(ctx, "key", "Team", "Review", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}, {Name: "C", Profile: "p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "root", RequestKey: "root"})
+	run(t, st, parent.ID)
+	peer := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: parent.MemberID, SourceScope: parent.ID, Text: "review", RequestKey: "review", TimeoutMinutes: 1})
+	settled := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: parent.MemberID, SourceScope: parent.ID, Text: "quick", RequestKey: "quick"})
+	if _, err := st.Finish(ctx, settled.ID, team.StatusCompleted, "quick", ""); err != nil {
+		t.Fatal(err)
+	}
+	run(t, st, peer.ID)
+	nested := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", SourceMemberID: peer.MemberID, SourceScope: peer.ID, Text: "still working", RequestKey: "nested"})
+	if _, err := st.Finish(ctx, peer.ID, team.StatusCompleted, "partial", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 30; i++ {
+		enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "independent", RequestKey: fmt.Sprint(i)})
+	}
+	st.Close()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DROP INDEX handoff_deadline; DROP INDEX handoff_default; ALTER TABLE jobs DROP COLUMN handoff_clock_ns`); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var total int
+	if err := db.QueryRow(`SELECT count(*) FROM jobs WHERE handoff_clock_ns IS NOT NULL`).Scan(&total); err != nil || total != 2 {
+		t.Fatalf("indexed %d handoffs after upgrade, want 2: %v", total, err)
+	}
+	now = now.Add(time.Minute)
+	st.SetClock(func() time.Time { return now })
+	if n, err := st.ExpireHandoffs(ctx, 0); err != nil || n != 1 {
+		t.Fatalf("expired %d: %v", n, err)
+	}
+	if j, err := st.Job(ctx, peer.ID); err != nil || !j.TimedOut {
+		t.Fatalf("completed turn with a pending child: %+v %v", j, err)
+	}
+	if j, err := st.Job(ctx, nested.ID); err != nil || j.Status != team.StatusCancelled {
+		t.Fatalf("nested request: %+v %v", j, err)
+	}
+	if err := db.QueryRow(`SELECT count(*) FROM jobs WHERE handoff_clock_ns IS NOT NULL`).Scan(&total); err != nil || total != 0 {
+		t.Fatalf("%d clocks left after the subtree timed out: %v", total, err)
 	}
 }
 
@@ -709,5 +781,33 @@ func TestPurgedRequestsAreNotRepeated(t *testing.T) {
 	}
 	if _, _, err = st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "different", RequestKey: "old"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("reused key = %v", err)
+	}
+}
+
+func TestMCPSecretPersistsAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "team.sqlite3")
+	ctx := context.Background()
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.MCPSecret(ctx)
+	if err != nil || len(first) != 32 {
+		t.Fatalf("MCPSecret = len %d, err %v", len(first), err)
+	}
+	second, err := st.MCPSecret(ctx)
+	if err != nil || !bytes.Equal(first, second) {
+		t.Fatalf("MCPSecret changed in same store: err=%v", err)
+	}
+	_ = st.Close()
+
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	third, err := reopened.MCPSecret(ctx)
+	if err != nil || !bytes.Equal(first, third) {
+		t.Fatalf("MCPSecret changed across reopen: err=%v", err)
 	}
 }

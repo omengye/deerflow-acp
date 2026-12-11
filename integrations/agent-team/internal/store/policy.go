@@ -82,46 +82,51 @@ func (s *Store) SetPolicy(ctx context.Context, root string, rev int64, access, t
 }
 
 func (s *Store) CancelTask(ctx context.Context, root string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		jobs, err := jobsTx(ctx, tx, `root=? ORDER BY seq`, root)
-		if err != nil {
-			return err
-		}
-		if len(jobs) == 0 {
-			return ErrNotFound
-		}
-		if summarize(jobs).Unfinished == 0 {
-			return nil
-		}
-		p, err := policyTx(ctx, tx, root)
-		if err != nil || p.Cancelling {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO task_policies(root,cancel_requested) VALUES(?,1) ON CONFLICT(root) DO UPDATE SET cancel_requested=1,revision=revision+1,evidence=''`, root); err != nil {
-			return err
-		}
-		if err = eventTx(ctx, tx, jobs[0].TeamID, root, root, "task", "cancel_requested", s.now()); err != nil {
-			return err
-		}
-		for _, j := range jobs {
-			if team.Terminal(j.Status) || j.Status == team.StatusCancelling {
-				continue
-			}
-			if j.Status == team.StatusQueued || (j.SessionID == "" && j.Input == "") {
-				if _, err = s.finishTx(ctx, tx, j, team.StatusCancelled, "", "Task cancelled before submission"); err != nil {
-					return err
-				}
-				continue
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='cancelling',permission='',decision='' WHERE id=?`, j.ID); err != nil {
-				return err
-			}
-			if err = eventTx(ctx, tx, j.TeamID, root, j.ID, team.EventJob, team.StatusCancelling, s.now()); err != nil {
-				return err
-			}
-		}
+	return s.tx(ctx, func(tx *sql.Tx) error { return s.cancelTaskTx(ctx, tx, root) })
+}
+
+func (s *Store) cancelTaskTx(ctx context.Context, tx *sql.Tx, root string) error {
+	jobs, err := jobsTx(ctx, tx, `root=? ORDER BY seq`, root)
+	if err != nil {
+		return err
+	}
+	if len(jobs) == 0 {
+		return ErrNotFound
+	}
+	if summarize(jobs).Unfinished == 0 {
 		return nil
-	})
+	}
+	p, err := policyTx(ctx, tx, root)
+	if err != nil || p.Cancelling {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO task_policies(root,cancel_requested) VALUES(?,1) ON CONFLICT(root) DO UPDATE SET cancel_requested=1,revision=revision+1,evidence=''`, root); err != nil {
+		return err
+	}
+	if err = eventTx(ctx, tx, jobs[0].TeamID, root, root, "task", "cancel_requested", s.now()); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE jobs SET handoff_clock_ns=NULL WHERE team_id=? AND root=? AND handoff_clock_ns IS NOT NULL`, jobs[0].TeamID, root); err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if team.Terminal(j.Status) || j.Status == team.StatusCancelling {
+			continue
+		}
+		if j.Status == team.StatusQueued || (j.SessionID == "" && j.Input == "") {
+			if _, err = s.finishTx(ctx, tx, j, team.StatusCancelled, "", "Task cancelled before submission"); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='cancelling',permission='',decision='' WHERE id=?`, j.ID); err != nil {
+			return err
+		}
+		if err = eventTx(ctx, tx, j.TeamID, root, j.ID, team.EventJob, team.StatusCancelling, s.now()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Accept records the user's explicit verification separately from a member's answer.
@@ -137,6 +142,9 @@ func (s *Store) Accept(ctx context.Context, root string, rev int64, evidence, di
 		}
 		if t.Status != team.StatusCompleted || t.Policy.Access == "" || t.Policy.Cancelling {
 			return team.Invalid("acceptance requires a completed task and its current revision")
+		}
+		if t.Unfinished > 0 {
+			return team.Invalid("wait for cancellation reconciliation before accepting this answer")
 		}
 		if t.Policy.Access == "edit" {
 			b, err := hex.DecodeString(digest)
@@ -159,11 +167,29 @@ func (s *Store) Accept(ctx context.Context, root string, rev int64, evidence, di
 
 // Writable checks ownership and the physical workspace of the deciding member.
 func (s *Store) Writable(ctx context.Context, j team.Job, target, key string) (bool, error) {
+	return writableTx(ctx, s.db, j, target, key)
+}
+
+func writableTx(ctx context.Context, q querier, j team.Job, target, key string) (bool, error) {
 	var ok bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_policies p JOIN jobs r ON r.id=p.root JOIN jobs j ON j.root=r.id
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_policies p JOIN jobs r ON r.id=p.root JOIN jobs j ON j.root=r.id
 		WHERE j.id=? AND j.scope_id=r.id AND j.member_id=r.member_id AND j.status IN ('running','submitting','waiting_input')
 		AND p.access='edit' AND p.cancel_requested=0 AND p.target=? AND p.write_key=?)`, j.ID, target, key).Scan(&ok)
 	return ok, err
+}
+
+// AutoApprove rechecks the grant under the same lock as the audit event.
+func (s *Store) AutoApprove(ctx context.Context, j team.Job, target, key, tool string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		ok, err := writableTx(ctx, tx, j, target, key)
+		if err != nil {
+			return err
+		}
+		if !ok || (tool != "write_file" && tool != "edit_file") {
+			return team.Invalid("write grant is unavailable")
+		}
+		return eventTx(ctx, tx, j.TeamID, j.Root, j.ID, "allow_always", tool, s.now())
+	})
 }
 
 func (s *Store) ScopedResult(ctx context.Context, scope, id string) (bool, error) {

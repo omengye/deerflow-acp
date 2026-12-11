@@ -99,6 +99,9 @@ func settleHandoffs(ctx context.Context, tx *sql.Tx, finished team.Job, now time
 		return err
 	}
 	for h := turns[finished.ID]; h != nil && !h.pending && h.requester != ""; h = h.parent {
+		if err := clearHandoffClock(ctx, tx, h.request); err != nil {
+			return err
+		}
 		if h.cancelled || h.answer == "" || h.abandoned() {
 			continue
 		}

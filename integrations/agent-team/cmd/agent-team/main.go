@@ -123,7 +123,11 @@ func run(args []string, out io.Writer) error {
 			profiles := make([]map[string]string, 0, len(cfg.Profiles))
 			for _, name := range cfg.ProfileNames() {
 				p := cfg.Profiles[name]
-				profiles = append(profiles, map[string]string{"name": name, "workspace": p.Workspace, "permission": p.Permission, "description": p.Description})
+				item := map[string]string{"name": name, "workspace": p.Workspace, "permission": p.Permission, "description": p.Description}
+				if p.RemoteURL != "" {
+					item["remote_url"] = p.RemoteURL
+				}
+				profiles = append(profiles, item)
 			}
 			return json.NewEncoder(out).Encode(profiles)
 		}
@@ -252,10 +256,14 @@ func (c *cli) serve(ctx context.Context) error {
 
 func profiles(cfg *config.Config, out io.Writer) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "PROFILE\tPERMISSION\tWORKSPACE\tDESCRIPTION")
+	fmt.Fprintln(w, "PROFILE\tPERMISSION\tTARGET\tDESCRIPTION")
 	for _, name := range cfg.ProfileNames() {
 		p := cfg.Profiles[name]
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, p.Permission, p.Workspace, p.Description)
+		target := p.Workspace
+		if p.RemoteURL != "" {
+			target = p.RemoteURL
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, p.Permission, target, p.Description)
 	}
 	return w.Flush()
 }

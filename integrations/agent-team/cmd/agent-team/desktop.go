@@ -49,10 +49,8 @@ func (c *cli) grant(m team.Member, target string) (access, key string, err error
 	if !ok {
 		return "", "", errors.New("member profile is unavailable")
 	}
-	for _, arg := range p.Args {
-		if arg == "--remote" {
-			return "", "", errors.New("edit grants require a local execution workspace")
-		}
+	if p.IsRemote() {
+		return "", "", errors.New("edit grants require a local execution workspace")
 	}
 	key, err = team.ArtifactKey(p.Workspace, target)
 	return "edit", key, err
@@ -65,6 +63,10 @@ func (c *cli) taskCommand(ctx context.Context, args []string) error {
 		return errors.New("task needs a subcommand")
 	}
 	op := args[0]
+	switch op {
+	case "threads", "timeline", "collaborate", "rename", "delete", "stop", "retry", "skip":
+		return c.threadCommand(ctx, op, args[1:], os.Stdin)
+	}
 	fs := flag.NewFlagSet("task "+op, flag.ContinueOnError)
 	edit := fs.String("edit", "", "relative artifact path")
 	key := fs.String("request-id", "", "stable submission ID")

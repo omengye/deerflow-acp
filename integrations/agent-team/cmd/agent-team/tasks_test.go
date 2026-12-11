@@ -162,6 +162,62 @@ func TestWaitFollowsTheHandoffToTheFinalAnswer(t *testing.T) {
 
 // A task waiting for an approval ends the wait with its own exit code, so a
 // script can ask the user instead of hanging.
+func TestWaitDeliversTimeoutAnswerBeforeReconciliation(t *testing.T) {
+	c, out, tm, members := testCLI(t)
+	ctx := context.Background()
+	now := time.Now()
+	c.st.SetClock(func() time.Time { return now })
+	edit := store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "prepare report", RequestKey: "edit", Access: "edit", Target: "report.md", WriteKey: "canonical/report.md"}
+	root, _, err := c.st.Enqueue(ctx, edit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, c.st, root.ID)
+	child, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "B", SourceMemberID: members[0].ID, SourceScope: root.ID, Text: "verify", RequestKey: "peer", TimeoutMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start(t, c.st, child.ID)
+	if _, err := c.st.Finish(ctx, root.ID, team.StatusCompleted, "delegated", ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if n, err := c.st.ExpireHandoffs(ctx, 0); err != nil || n != 1 {
+		t.Fatalf("expired %d: %v", n, err)
+	}
+	if task, err := c.st.Task(ctx, root.ID); err != nil || task.Answer != nil {
+		t.Fatalf("exposed the delegation before its timeout receipt was processed: %+v %v", task, err)
+	}
+	receipt := team.Identity(child.ID, "timeout")
+	if _, err := c.st.Finish(ctx, receipt, team.StatusCompleted, "available findings", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.waitTask(ctx, root.ID, time.Second); err != nil || strings.TrimSpace(out.String()) != "available findings" {
+		t.Fatalf("wait returned %q, %v", out, err)
+	}
+	task, err := c.st.Task(ctx, root.ID)
+	if err != nil || task.Status != team.StatusCompleted || task.Unfinished != 1 {
+		t.Fatalf("task = %+v %v", task, err)
+	}
+	digest := strings.Repeat("a", 64)
+	if err := c.st.Accept(ctx, root.ID, task.Policy.Revision, "verified", digest); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("accepted before cancellation reconciliation: %v", err)
+	}
+	edit.RequestKey = "second"
+	if _, _, err := c.st.Enqueue(ctx, edit); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("lost the write lease: %v", err)
+	}
+	if _, err := c.st.Finish(ctx, child.ID, team.StatusCancelled, "", "cancelled by daemon"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.st.Accept(ctx, root.ID, task.Policy.Revision, "verified", digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.st.Enqueue(ctx, edit); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWaitStopsForAnApproval(t *testing.T) {
 	c, _, tm, _ := testCLI(t)
 	ctx := context.Background()

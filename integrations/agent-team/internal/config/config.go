@@ -7,19 +7,25 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 	"github.com/pelletier/go-toml/v2"
 )
 
 const (
-	PermissionAsk  = "ask"
-	PermissionDeny = "deny"
+	PermissionAsk    = "ask"
+	PermissionAlways = "allow_always"
+	PermissionDeny   = "deny"
 )
 
 type Config struct {
@@ -31,6 +37,13 @@ type Config struct {
 	// MCPCommand is the absolute path of this program, started by member
 	// daemons as the team tool server. Defaults to the running executable.
 	MCPCommand string `toml:"mcp_command"`
+	// MCPListen is the host:port where `agent-team serve` hosts the
+	// Streamable HTTP team tool MCP server (required for remote profiles).
+	MCPListen string `toml:"mcp_listen"`
+	// MCPURL is the externally reachable base URL for the coordinator's HTTP
+	// MCP endpoint (for example https://coord.example/mcp). When empty and
+	// mcp_listen binds a non-wildcard port, defaults to http://<mcp_listen>/mcp.
+	MCPURL string `toml:"mcp_url"`
 	// DrainTimeoutSeconds bounds how long serve waits for started member
 	// runs after the first stop signal; 0 selects 600.
 	DrainTimeoutSeconds int `toml:"drain_timeout_seconds"`
@@ -61,7 +74,15 @@ type Profile struct {
 	// local_acp.max_active_runs; 0 applies only the global max_active.
 	MaxActive int `toml:"max_active"`
 	// Bridge is the absolute path of the Rust `deerflow-acp` Bridge.
-	Bridge     string   `toml:"bridge"`
+	Bridge string `toml:"bridge"`
+	// RemoteURL connects this profile to a remote `deerflow-acp --gateway`
+	// endpoint via `deerflow-acp --protocol v2 --remote <url>`.
+	RemoteURL string `toml:"remote_url"`
+	// TokenEnv names the environment variable holding the remote gateway Bearer token.
+	TokenEnv string `toml:"token_env"`
+	// MCPURL optionally overrides the coordinator's mcp_url for this profile
+	// (useful when different hosts reach the coordinator over different addresses).
+	MCPURL     string   `toml:"mcp_url"`
 	Config     string   `toml:"config"`
 	RuntimeDir string   `toml:"runtime_dir"`
 	DataDir    string   `toml:"data_dir"`
@@ -71,9 +92,9 @@ type Profile struct {
 	// Workspace is the session working directory; members of a team that
 	// share files should share a workspace.
 	Workspace string `toml:"workspace"`
-	// Permission decides writes to a task's granted artifact: ask (default)
-	// waits for `agent-team task approve`, deny rejects every tool request.
-	// Other tool requests are always rejected.
+	// Permission controls writes to an explicitly granted local artifact.
+	// ask prompts for each call, allow_always approves each matching call,
+	// and deny refuses writes. Other tools receive no additional permissions.
 	Permission          string `toml:"permission"`
 	StartTimeoutSeconds int    `toml:"start_timeout_seconds"`
 	// BridgeLog receives the Bridge's stderr; empty discards it.
@@ -83,6 +104,21 @@ type Profile struct {
 }
 
 var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+// GrantKey binds a planned edit to the original physical workspace.
+func (c *Config) GrantKey(profile, target string) (string, error) {
+	p, ok := c.Profiles[profile]
+	if !ok {
+		return "", team.Invalid("member profile is unavailable")
+	}
+	if target == "" {
+		return "", nil
+	}
+	if p.IsRemote() || p.Permission == PermissionDeny {
+		return "", team.Invalid("only local profiles with write permission can edit files")
+	}
+	return team.ArtifactKey(p.Workspace, target)
+}
 
 // Load reads and validates a configuration file.
 func Load(path string) (*Config, error) {
@@ -146,6 +182,31 @@ func (c *Config) normalize() error {
 	if *c.HandoffTimeoutMinutes < 0 || *c.HandoffTimeoutMinutes > 24*60 {
 		return errors.New("handoff_timeout_minutes must be 0 to 1440")
 	}
+	c.MCPListen = strings.TrimSpace(c.MCPListen)
+	c.MCPURL = strings.TrimSpace(c.MCPURL)
+	if c.MCPListen != "" {
+		host, port, err := net.SplitHostPort(c.MCPListen)
+		if err != nil || port == "" {
+			return fmt.Errorf("mcp_listen %q must be host:port", c.MCPListen)
+		}
+		if c.MCPURL == "" {
+			if host == "" || host == "0.0.0.0" || host == "::" {
+				return errors.New("mcp_url is required when mcp_listen binds a wildcard address")
+			}
+			if port != "0" {
+				c.MCPURL = "http://" + net.JoinHostPort(host, port) + "/mcp"
+			}
+		}
+	} else if c.MCPURL != "" {
+		return errors.New("mcp_listen is required when mcp_url is set")
+	}
+	if c.MCPURL != "" {
+		normalized, err := normalizeMCPURL(c.MCPURL)
+		if err != nil {
+			return fmt.Errorf("mcp_url: %w", err)
+		}
+		c.MCPURL = normalized
+	}
 	if c.MCPCommand == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -191,17 +252,51 @@ func (c *Config) normalize() error {
 		if p.MaxActive < 0 || p.MaxActive > 64 {
 			return fmt.Errorf("profile %q max_active must be between 0 and 64", name)
 		}
-		if p.Bridge == "" || p.RuntimeDir == "" || p.Workspace == "" {
-			return fmt.Errorf("profile %q needs bridge, runtime_dir and workspace", name)
+		p.RemoteURL = strings.TrimSpace(p.RemoteURL)
+		p.TokenEnv = strings.TrimSpace(p.TokenEnv)
+		p.MCPURL = strings.TrimSpace(p.MCPURL)
+		if p.MCPURL != "" {
+			if c.MCPListen == "" {
+				return fmt.Errorf("profile %q mcp_url requires global mcp_listen", name)
+			}
+			normalized, err := normalizeMCPURL(p.MCPURL)
+			if err != nil {
+				return fmt.Errorf("profile %q mcp_url: %w", name, err)
+			}
+			p.MCPURL = normalized
+		}
+		if p.TokenEnv != "" && strings.ContainsAny(p.TokenEnv, "= \t\r\n\x00") {
+			return fmt.Errorf("profile %q token_env must be a valid environment variable name", name)
+		}
+		if p.RemoteURL != "" {
+			if err := validateRemoteURL(p.RemoteURL); err != nil {
+				return fmt.Errorf("profile %q remote_url: %w", name, err)
+			}
+			if p.DesktopRoot != "" || p.Config != "" || p.Daemon != "" || p.RuntimeDir != "" || p.DataDir != "" {
+				return fmt.Errorf("profile %q is remote and cannot set desktop_root, config, daemon, runtime_dir or data_dir", name)
+			}
+			if p.Bridge == "" {
+				return fmt.Errorf("profile %q needs bridge", name)
+			}
+			if c.MCPListen == "" {
+				return fmt.Errorf("profile %q is remote and requires mcp_listen", name)
+			}
+		} else {
+			if p.Bridge == "" || p.RuntimeDir == "" || p.Workspace == "" {
+				return fmt.Errorf("profile %q needs bridge, runtime_dir and workspace", name)
+			}
+			if p.TokenEnv != "" && !slices.Contains(p.Args, "--remote") {
+				return fmt.Errorf("profile %q token_env is only valid for remote profiles", name)
+			}
 		}
 		switch p.Permission {
 		case "":
 			p.Permission = PermissionAsk
-		case PermissionAsk, PermissionDeny:
+		case PermissionAsk, PermissionAlways, PermissionDeny:
 		case "allow_once":
 			return fmt.Errorf("profile %q: permission allow_once was removed with the persistent member conversations; use ask (each write needs a one-use approval) or deny", name)
 		default:
-			return fmt.Errorf("profile %q permission must be ask or deny", name)
+			return fmt.Errorf("profile %q permission must be ask, allow_always or deny", name)
 		}
 		if p.StartTimeoutSeconds == 0 {
 			p.StartTimeoutSeconds = 120
@@ -245,9 +340,76 @@ func (p Profile) StartTimeout() time.Duration {
 	return time.Duration(p.StartTimeoutSeconds) * time.Second
 }
 
-// BridgeArgs starts the Bridge in ACP v2 mode. When the Bridge has to start
-// the member daemon it passes the team tool server as an allowed MCP command.
-func (p Profile) BridgeArgs(mcpCommand string) []string {
+// IsRemote reports whether this profile connects to a remote ACP gateway.
+func (p Profile) IsRemote() bool {
+	return p.RemoteURL != "" || slices.Contains(p.Args, "--remote")
+}
+
+// EffectiveMCPURL returns the HTTP MCP base URL used for this profile.
+func (p Profile) EffectiveMCPURL(cfg *Config) string {
+	if p.MCPURL != "" {
+		return p.MCPURL
+	}
+	if cfg != nil {
+		return cfg.MCPURL
+	}
+	return ""
+}
+
+// UsesHTTPMCP reports whether sessions for this profile receive team tools
+// over Streamable HTTP MCP rather than local stdio MCP.
+func (p Profile) UsesHTTPMCP(cfg *Config) bool {
+	return p.IsRemote() || p.MCPURL != "" || (cfg != nil && cfg.MCPListen != "" && p.DesktopRoot == "")
+}
+
+func validateRemoteURL(raw string) error {
+	if strings.ContainsAny(raw, " \t\r\n\x00#") {
+		return errors.New("must be an absolute HTTP(S) URL without fragment")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return errors.New("must be an absolute HTTP(S) URL without credentials")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("must use http or https")
+	}
+	return nil
+}
+
+func normalizeMCPURL(raw string) (string, error) {
+	if strings.ContainsAny(raw, " \t\r\n\x00#?\\") {
+		return "", errors.New("must be an absolute HTTP(S) URL without query, fragment or backslash")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("must be an absolute HTTP(S) URL without credentials, query or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("must use http or https")
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/mcp"
+		u.RawPath = ""
+	} else {
+		u.Path = strings.TrimRight(u.Path, "/")
+		u.RawPath = ""
+	}
+	return u.String(), nil
+}
+
+// BridgeArgs starts the Bridge in ACP v2 mode. Remote profiles connect via
+// `--remote URL`; local profiles pass either `--mcp-allow-url-prefix` (when
+// using HTTP MCP) or `--mcp-allow-command` (when using stdio MCP).
+func (p Profile) BridgeArgs(mcpCommand, mcpURLPrefix string) []string {
+	if p.RemoteURL != "" {
+		args := []string{"--protocol", "v2", "--remote", p.RemoteURL}
+		if p.TokenEnv != "" {
+			args = append(args, "--token-env", p.TokenEnv)
+		}
+		return append(args, p.Args...)
+	}
 	args := []string{"--protocol", "v2", "--runtime-dir", p.RuntimeDir}
 	if p.Config != "" {
 		args = append(args, "--config", p.Config)
@@ -258,7 +420,11 @@ func (p Profile) BridgeArgs(mcpCommand string) []string {
 	if p.Daemon != "" {
 		args = append(args, "--daemon", p.Daemon)
 	}
-	args = append(args, "--mcp-allow-command", mcpCommand)
+	if mcpURLPrefix != "" {
+		args = append(args, "--mcp-allow-url-prefix", mcpURLPrefix)
+	} else if mcpCommand != "" {
+		args = append(args, "--mcp-allow-command", mcpCommand)
+	}
 	return append(args, p.Args...)
 }
 

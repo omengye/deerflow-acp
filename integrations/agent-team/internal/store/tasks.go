@@ -33,8 +33,12 @@ func taskTx(ctx context.Context, q querier, root string) (team.Task, error) {
 				t.Policy.Acceptance = "accepted"
 			}
 		}
-		if t.Policy.Cancelling && t.Unfinished > 0 && len(t.Blocked) == 0 {
+		if t.Policy.Cancelling && t.Unfinished > 0 {
+			t.Answer = nil
 			t.Status = team.StatusCancelling
+			if len(t.Blocked) > 0 {
+				t.Status = team.StatusBlocked
+			}
 		}
 		if t.Policy.Cancelling && t.Unfinished == 0 && t.Outcomes[team.StatusCancelled] > 0 {
 			t.Status = team.StatusCancelled
@@ -86,9 +90,16 @@ func summarize(jobs []team.Job) team.Task {
 	first := jobs[0]
 	t := team.Task{Root: first.Root, TeamID: first.TeamID, MemberID: first.MemberID, Jobs: len(jobs), Outcomes: map[string]int{}}
 	var answer *team.Job
+	// A request belongs to its delegating turn. A receipt belongs to its
+	// requester's scope, including the receipt that reports a timeout.
+	detached := map[string]bool{}
+	pending, waiting, blocked := 0, false, false
 	for i, j := range jobs {
+		if j.TimedOut || detached[j.ScopeID] || j.Kind == team.KindRequest && detached[j.ParentID] {
+			detached[j.ID] = true
+		}
 		t.Outcomes[j.Status]++
-		t.Steps = append(t.Steps, team.TaskStep{ID: j.ID, ParentID: j.ParentID, Kind: j.Kind, MemberID: j.MemberID, Status: j.Status, ToolsUsed: j.ToolsUsed, Profile: j.Profile, Reason: j.Error})
+		t.Steps = append(t.Steps, team.TaskStep{ID: j.ID, ParentID: j.ParentID, Kind: j.Kind, MemberID: j.MemberID, Status: j.Status, ToolsUsed: j.ToolsUsed, Profile: j.Profile, Reason: j.Error, TimedOut: j.TimedOut})
 		if j.Kind == team.KindReceipt {
 			state := "delivered"
 			switch j.Status {
@@ -102,6 +113,11 @@ func summarize(jobs []team.Job) team.Task {
 		switch {
 		case !team.Terminal(j.Status):
 			t.Unfinished++
+			if !detached[j.ID] {
+				pending++
+				waiting = waiting || j.Status == team.StatusWaitingInput
+				blocked = blocked || j.Status == team.StatusBlocked
+			}
 			if j.Status == team.StatusWaitingInput {
 				t.Waiting = append(t.Waiting, j)
 			}
@@ -113,19 +129,17 @@ func summarize(jobs []team.Job) team.Task {
 		}
 	}
 	switch {
-	case len(t.Waiting) > 0:
+	case waiting:
 		t.Status = team.StatusWaitingInput
-	case len(t.Blocked) > 0:
+	case blocked:
 		t.Status = team.StatusBlocked
-	case t.Unfinished > 0:
+	case pending > 0:
 		t.Status = team.StatusRunning
 	case answer != nil:
 		t.Status = answer.Status
+		t.Answer = answer
 	default:
 		t.Status = team.StatusFailed
-	}
-	if t.Unfinished == 0 {
-		t.Answer = answer
 	}
 	return t
 }
@@ -168,8 +182,15 @@ func (s *Store) LastEvent(ctx context.Context) (int64, error) {
 func (s *Store) Purge(ctx context.Context, before time.Time) (int, error) {
 	var chains int
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT team_id, root FROM jobs GROUP BY team_id, root
-			HAVING sum(status NOT IN ('completed','failed','cancelled'))=0 AND max(completed_at)<?`, stamp(before))
+		rows, err := tx.QueryContext(ctx, `WITH chains AS (
+            SELECT j.team_id,j.root,coalesce(r.thread,j.root) AS thread,j.status,j.completed_at
+            FROM jobs j LEFT JOIN run_roots m ON m.root=j.root LEFT JOIN task_runs r ON r.id=m.run_id
+        ), expired AS (
+            SELECT thread FROM chains GROUP BY thread
+            HAVING sum(status NOT IN ('completed','failed','cancelled'))=0 AND max(completed_at)<?
+        )
+        SELECT DISTINCT team_id,root FROM chains WHERE thread IN (SELECT thread FROM expired)
+        AND thread NOT IN (SELECT thread FROM task_runs WHERE status NOT IN ('completed','failed','cancelled','needs_reply'))`, stamp(before))
 		if err != nil {
 			return err
 		}
@@ -189,41 +210,7 @@ func (s *Store) Purge(ctx context.Context, before time.Time) (int, error) {
 		}
 		now := stamp(s.now())
 		for _, c := range done {
-			jobs, err := jobsTx(ctx, tx, `team_id=? AND root=? ORDER BY seq`, c.team, c.root)
-			if err != nil {
-				return err
-			}
-			snapshot, err := taskTx(ctx, tx, c.root)
-			if err != nil {
-				return err
-			}
-			taskStatus := snapshot.Status
-			for _, j := range jobs {
-				// Receipts have IDs derived from their request, so they
-				// cannot be requested again by key.
-				if j.Kind == team.KindRequest {
-					intent := fingerprint(j.MemberID, j.Text)
-					if j.ID == j.Root && j.ScopeID != "" {
-						if err = tx.QueryRowContext(ctx, `SELECT submission FROM task_policies WHERE root=?`, j.Root).Scan(&intent); err != nil {
-							return err
-						}
-					}
-					if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tombstones(id,team_id,member_id,root,fingerprint,status,task_status,purged_at) VALUES(?,?,?,?,?,?,?,?)`,
-						j.ID, j.TeamID, j.MemberID, j.Root, intent, j.Status, taskStatus, now); err != nil {
-						return err
-					}
-				}
-				if _, err = tx.ExecContext(ctx, `DELETE FROM job_outputs WHERE job_id=?`, j.ID); err != nil {
-					return err
-				}
-			}
-			if _, err = tx.ExecContext(ctx, `DELETE FROM events WHERE team_id=? AND root=?`, c.team, c.root); err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `DELETE FROM jobs WHERE team_id=? AND root=?`, c.team, c.root); err != nil {
-				return err
-			}
-			if err = eventTx(ctx, tx, c.team, c.root, c.root, "task", "history_expired", s.now()); err != nil {
+			if err = s.purgeChainTx(ctx, tx, c.team, c.root, now); err != nil {
 				return err
 			}
 		}
@@ -231,6 +218,47 @@ func (s *Store) Purge(ctx context.Context, before time.Time) (int, error) {
 		return nil
 	})
 	return chains, err
+}
+
+func (s *Store) purgeChainTx(ctx context.Context, tx *sql.Tx, teamID, root, now string) error {
+	jobs, err := jobsTx(ctx, tx, `team_id=? AND root=? ORDER BY seq`, teamID, root)
+	if err != nil {
+		return err
+	}
+	snapshot, err := taskTx(ctx, tx, root)
+	if err != nil {
+		return err
+	}
+	taskStatus := snapshot.Status
+	for _, j := range jobs {
+		// Receipts have IDs derived from their request, so they
+		// cannot be requested again by key.
+		if j.Kind == team.KindRequest {
+			intent := fingerprint(j.MemberID, j.Text)
+			if j.ID == j.Root && j.ScopeID != "" {
+				if err = tx.QueryRowContext(ctx, `SELECT submission FROM task_policies WHERE root=?`, j.Root).Scan(&intent); err != nil {
+					return err
+				}
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO tombstones(id,team_id,member_id,root,fingerprint,status,task_status,purged_at) VALUES(?,?,?,?,?,?,?,?)`,
+				j.ID, j.TeamID, j.MemberID, j.Root, intent, j.Status, taskStatus, now); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM job_outputs WHERE job_id=?`, j.ID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM events WHERE team_id=? AND root=?`, teamID, root); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM jobs WHERE team_id=? AND root=?`, teamID, root); err != nil {
+		return err
+	}
+	if err = eventTx(ctx, tx, teamID, root, root, "task", "history_expired", s.now()); err != nil {
+		return err
+	}
+	return nil
 }
 
 // UpdateTeam renames a team or changes its goal. The goal reaches members
