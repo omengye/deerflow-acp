@@ -191,10 +191,35 @@ enum StreamDeltaKind {
     Acp,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ModelPickerTab {
     Favorites,
     Provider(ProviderKind),
+    Supplier(String),
+}
+
+impl ModelPickerTab {
+    fn provider(&self) -> Option<ProviderKind> {
+        match self {
+            Self::Favorites => None,
+            Self::Provider(kind) => Some(*kind),
+            Self::Supplier(_) => Some(ProviderKind::DeerFlow),
+        }
+    }
+
+    fn contains_model(&self, provider: ProviderKind, model: &ProviderModel) -> bool {
+        match self {
+            Self::Favorites => false,
+            Self::Provider(kind) => *kind == provider && model.supplier.is_none(),
+            Self::Supplier(id) => {
+                provider == ProviderKind::DeerFlow
+                    && model
+                        .supplier
+                        .as_ref()
+                        .is_some_and(|supplier| supplier.id == *id)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1191,11 +1216,13 @@ pub struct Waku {
     /// executor. Render only reads this; empty means not resolved yet (or
     /// nothing to offer) and hides the control.
     open_in_apps: Rc<Vec<crate::platform::ExternalApp>>,
-    model_picker_tab: ModelPickerTab,
+    /// A rail choice overrides the current model's group until the picker reopens.
+    model_picker_tab: Option<ModelPickerTab>,
     /// Keyboard cursor over the model picker's filtered rows. `None` means the
     /// keyboard has not moved yet, so `enter` takes the first row.
     model_picker_highlight: Option<usize>,
     model_picker_scroll: ScrollHandle,
+    model_picker_tab_scroll: ScrollHandle,
     model_picker_scrollbar: Rc<ScrollbarState>,
     /// Focus for the picker's no-providers state. The panel takes focus on
     /// open so `escape` has a focused descendant to dispatch up from, and
@@ -2248,13 +2275,6 @@ impl Waku {
                 })
                 .ok();
         }
-        let model_picker_tab = ModelPickerTab::Provider(
-            state
-                .selected_session
-                .and_then(|id| state.sessions.iter().find(|session| session.id == id))
-                .map(|session| session.provider)
-                .unwrap_or(state.last_provider),
-        );
         let mut session_navigation = SessionNavigation::default();
         if let Some(session_id) = state.selected_session.filter(|session_id| {
             state
@@ -2867,9 +2887,10 @@ impl Waku {
                 computer_use_app_icons: RefCell::new(HashMap::new()),
                 computer_use_app_icon_loads: RefCell::new(HashSet::new()),
                 open_in_apps: Rc::new(Vec::new()),
-                model_picker_tab,
+                model_picker_tab: None,
                 model_picker_highlight: None,
                 model_picker_scroll: ScrollHandle::new(),
+                model_picker_tab_scroll: ScrollHandle::new(),
                 model_picker_scrollbar: ScrollbarState::new(),
                 model_picker_empty_focus,
                 branch_picker_mode: BranchPickerMode::Browse,

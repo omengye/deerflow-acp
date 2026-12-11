@@ -96,8 +96,10 @@ func (s service) snapshot() (map[string]any, error) {
 			models = append(models, doc)
 		}
 	}
-	defaultModel := str(data, "default_model", "")
-	if defaultModel == "" && len(models) > 0 {
+	// Older configs omitted the field and displayed the first model. An explicit
+	// empty string is the saved "不指定默认模型" choice.
+	defaultModel, specified := data["default_model"].(string)
+	if !specified && len(models) > 0 {
 		defaultModel = str(models[0].(map[string]any), "name", "")
 	}
 	runtime := cloneMap(runtimeDefaults)

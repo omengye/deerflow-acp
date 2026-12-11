@@ -19,9 +19,10 @@ type ConfigSettings struct {
 }
 
 func (s *Service) modelOptions() []harness.ConfigValue {
+	models := s.currentModels()
 	var options []harness.ConfigValue
 	seen := make(map[string]bool)
-	for _, option := range s.Settings.Models {
+	for _, option := range models.Models {
 		if option.Value == "" || seen[option.Value] {
 			continue
 		}
@@ -31,13 +32,14 @@ func (s *Service) modelOptions() []harness.ConfigValue {
 		}
 		options = append(options, option)
 	}
-	if s.Model != "" && !seen[s.Model] {
-		options = append(options, harness.ConfigValue{Value: s.Model, Name: s.Model})
+	if models.DefaultModel != "" && !seen[models.DefaultModel] {
+		options = append(options, harness.ConfigValue{Value: models.DefaultModel, Name: models.DefaultModel})
 	}
 	return options
 }
 
 func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
+	state := s.currentModels()
 	options := make([]harness.ConfigOption, 0, 3)
 	if models := s.modelOptions(); len(models) > 0 {
 		option := harness.ConfigOption{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: x.Model, Options: models}
@@ -45,32 +47,38 @@ func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
 		// The live thought_level option remains authoritative for setting values.
 		capabilities := make(map[string][]string, len(models))
 		thinking := make(map[string]bool, len(models))
+		availability := make(map[string]string, len(models))
+		suppliers := make(map[string]*harness.ModelSupplier)
 		for _, model := range models {
-			capabilities[model.Value] = append([]string{}, s.Settings.ModelReasoningEfforts[model.Value]...)
-			thinking[model.Value] = s.Settings.ModelThinking[model.Value].SupportsSwitch()
+			capabilities[model.Value] = append([]string{}, state.ModelReasoningEfforts[model.Value]...)
+			thinking[model.Value] = state.ModelThinking[model.Value].SupportsSwitch()
+			availability[model.Value] = state.ModelThinking[model.Value].Availability()
+			if model.Supplier != nil {
+				suppliers[model.Value] = model.Supplier
+			}
 		}
-		option.Meta = map[string]any{"deerflow": map[string]any{"reasoningEfforts": capabilities, "thinkingModes": thinking}}
-		availability := map[string]string{}
-		for _, model := range option.Options {
-			availability[model.Value] = s.Settings.ModelThinking[model.Value].Availability()
-		}
-		option.Meta["deerflow"].(map[string]any)["thinkingAvailability"] = availability
+		option.Meta = map[string]any{"deerflow": map[string]any{
+			"reasoningEfforts":     capabilities,
+			"thinkingModes":        thinking,
+			"thinkingAvailability": availability,
+			"modelSuppliers":       suppliers,
+		}}
 		options = append(options, option)
 	}
-	if s.Settings.ModelThinking[x.Model].SupportsSwitch() {
+	if state.ModelThinking[x.Model].SupportsSwitch() {
 		current := x.ThinkingMode
 		if current == "" {
 			current = "default"
 		}
 		description := "Enable or disable thinking independently of reasoning effort. Model default removes the override."
-		if s.Settings.ModelThinking[x.Model].Parameter == "reasoning_effort" {
+		if state.ModelThinking[x.Model].Parameter == "reasoning_effort" {
 			description = "This endpoint shares reasoning_effort for mode and effort. Select an explicit effort before turning thinking on; off sends none without discarding the saved effort."
 		}
 		options = append(options, harness.ConfigOption{ID: "thinking_enabled", Name: "Thinking mode", Description: description, Type: "select", CurrentValue: current, Options: []harness.ConfigValue{
 			{Value: "default", Name: "Model default"}, {Value: "on", Name: "On"}, {Value: "off", Name: "Off"},
 		}})
 	}
-	if efforts := s.Settings.ModelReasoningEfforts[x.Model]; len(efforts) > 0 {
+	if efforts := state.ModelReasoningEfforts[x.Model]; len(efforts) > 0 {
 		choices := []harness.ConfigValue{{Value: "default", Name: "Default", Description: "Use the model provider's default reasoning settings."}}
 		for _, effort := range efforts {
 			choices = append(choices, harness.ConfigValue{Value: effort, Name: effort})
@@ -134,16 +142,17 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	if !valid {
 		return nil, fmt.Errorf("%w: unknown configuration option or value", harness.ErrInvalidInput)
 	}
+	state := s.currentModels()
 	switch key {
 	case "model":
 		x.Model = value
-		if !harness.ThinkingModeAllowed(s.Settings.ModelThinking[value], x.ThinkingMode) {
+		if !harness.ThinkingModeAllowed(state.ModelThinking[value], x.ThinkingMode) {
 			x.ThinkingMode = ""
 		}
-		if !harness.ReasoningEffortAllowed(s.Settings.ModelReasoningEfforts[value], x.ReasoningEffort) {
+		if !harness.ReasoningEffortAllowed(state.ModelReasoningEfforts[value], x.ReasoningEffort) {
 			x.ReasoningEffort = ""
 		}
-		if err := s.Settings.ModelThinking[value].ValidateSelection(x.ThinkingMode, x.ReasoningEffort); err != nil {
+		if err := state.ModelThinking[value].ValidateSelection(x.ThinkingMode, x.ReasoningEffort); err != nil {
 			x.ThinkingMode = ""
 		}
 	case "thinking_enabled":
@@ -161,7 +170,7 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	case "subagent":
 		x.Subagents = value == "on"
 	}
-	if err := s.Settings.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort); err != nil {
+	if err := state.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
 	}
 	x.ConfigVersion++

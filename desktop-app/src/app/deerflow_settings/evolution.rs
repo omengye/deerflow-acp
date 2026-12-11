@@ -3,38 +3,68 @@ use super::*;
 use model_metadata_logic::string_field;
 use std::collections::HashMap;
 
-fn model_labels(document: &Value) -> Vec<(&str, String)> {
+pub(super) struct ConfiguredModel<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    pub model_id: &'a str,
+    pub provider_id: &'a str,
+    pub provider_name: &'a str,
+}
+
+impl ConfiguredModel<'_> {
+    pub(super) fn detailed_title(&self) -> String {
+        if !self.model_id.is_empty() && self.model_id != self.title {
+            format!("{} ({})", self.title, self.model_id)
+        } else {
+            self.title.to_owned()
+        }
+    }
+}
+
+pub(super) fn configured_models(document: &Value) -> impl Iterator<Item = ConfiguredModel<'_>> {
     let providers: HashMap<_, _> = document["model_providers"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|row| (string_field(row, "id"), string_field(row, "name")))
         .collect();
+    document["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(move |model| {
+            let key = model["name"].as_str()?;
+            let model_id = string_field(model, "model");
+            let title = match string_field(model, "display_name") {
+                "" if model_id.is_empty() => key,
+                "" => model_id,
+                title => title,
+            };
+            let provider_id = string_field(model, "provider_id");
+            Some(ConfiguredModel {
+                key,
+                title,
+                model_id,
+                provider_id,
+                provider_name: providers
+                    .get(provider_id)
+                    .copied()
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(provider_id),
+            })
+        })
+}
+
+fn model_labels(document: &Value) -> Vec<(&str, String)> {
     let mut labels = Vec::new();
     let mut counts = HashMap::new();
-    for model in document["models"].as_array().into_iter().flatten() {
-        let Some(name) = model["name"].as_str() else {
-            continue;
-        };
-        let remote = string_field(model, "model");
-        let display = string_field(model, "display_name");
-        let mut label = match (display, remote) {
-            ("", "") => name.to_owned(),
-            ("", id) => id.to_owned(),
-            (title, id) if !id.is_empty() && title != id => format!("{title} ({id})"),
-            (title, _) => title.to_owned(),
-        };
-        let provider_id = string_field(model, "provider_id");
-        if !provider_id.is_empty() {
-            let provider = providers
-                .get(provider_id)
-                .copied()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(provider_id);
-            label = format!("{provider} / {label}");
+    for model in configured_models(document) {
+        let mut label = model.detailed_title();
+        if !model.provider_id.is_empty() {
+            label = format!("{} / {label}", model.provider_name);
         }
         *counts.entry(label.clone()).or_insert(0) += 1;
-        labels.push((name, label));
+        labels.push((model.key, label));
     }
     for (name, label) in &mut labels {
         if counts[label.as_str()] > 1 {

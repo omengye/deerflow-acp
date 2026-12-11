@@ -78,14 +78,18 @@ func validateCompactionSummary(summary *schema.Message, attempts int) *harness.C
 // Hidden summaries have their own non-thinking policy. Only send switches
 // declared by the host; normal answers and role recipes remain unchanged.
 func (e *Engine) compactionTuning(selectedModel string) *roleModelTuning {
-	provider := e.config.Provider
-	api := e.config.API
-	if route, ok := e.config.ModelRoutes[selectedModel]; ok {
+	return compactionTuningWith(e.modelSnapshot(), selectedModel)
+}
+
+func compactionTuningWith(snap ModelCatalog, selectedModel string) *roleModelTuning {
+	provider := snap.Provider
+	api := snap.API
+	if route, ok := snap.ModelRoutes[selectedModel]; ok {
 		provider = route.Provider
 		api = route.API
 	}
 	tuning := &roleModelTuning{api: api, provider: strings.ToLower(provider)}
-	switch e.config.ModelThinking[selectedModel].Parameter {
+	switch snap.ModelThinking[selectedModel].Parameter {
 	case "enable_thinking":
 		tuning.extraFields = map[string]any{"enable_thinking": false}
 	case "thinking_type":

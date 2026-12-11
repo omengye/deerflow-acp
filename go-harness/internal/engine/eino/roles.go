@@ -23,12 +23,13 @@ import (
 )
 
 func (e *Engine) prepareRoleAgents(ctx context.Context, req harness.RunRequest, parentChat model.ToolCallingChatModel, available []tool.BaseTool, extensions RunExtensions, budget *runBudget, sink *eventSink, lifecycle *runIO, permissions harness.PermissionHandler, parentMedia *mediaProjection) ([]adk.Agent, error) {
+	snap := e.modelSnapshot()
 	parentModel := req.Session.Model
 	if parentModel == "" {
-		parentModel = e.config.Model
+		parentModel = snap.Model
 	}
 	parent := agents.Parent{Model: parentModel, Tools: e.config.ToolPolicy, Skills: extensions.SkillNames, MaxTurns: e.config.MaxIterations}
-	return e.roleAgents(e.roles.Names(), parent, parentChat, 1, &roleResources{req, available, extensions, budget, sink, lifecycle, permissions, parentMedia})
+	return e.roleAgents(snap.Roles.Names(), parent, parentChat, 1, &roleResources{req, available, extensions, budget, sink, lifecycle, permissions, parentMedia})
 }
 
 type roleResources struct {
@@ -45,9 +46,10 @@ type roleResources struct {
 // Only instantiate a selected role. Building every possible nested graph at
 // startup would expand exponentially with the configured role fanout.
 func (e *Engine) roleAgents(names []string, parent agents.Parent, parentChat model.ToolCallingChatModel, depth int, resources *roleResources) ([]adk.Agent, error) {
+	snap := e.modelSnapshot()
 	var children []adk.Agent
 	for _, name := range names {
-		spec, err := e.roles.Resolve(name, parent)
+		spec, err := snap.Roles.Resolve(name, parent)
 		if err != nil {
 			return nil, err
 		}
@@ -58,12 +60,13 @@ func (e *Engine) roleAgents(names []string, parent agents.Parent, parentChat mod
 
 func (e *Engine) delegationLimits() (int, int) {
 	concurrent, tasks := 2, 20
-	if e.config.Subagents != nil {
-		if e.config.Subagents.MaxConcurrent != nil {
-			concurrent = *e.config.Subagents.MaxConcurrent
+	snap := e.modelSnapshot()
+	if snap.Subagents != nil {
+		if snap.Subagents.MaxConcurrent != nil {
+			concurrent = *snap.Subagents.MaxConcurrent
 		}
-		if e.config.Subagents.MaxTasksPerRoot != nil {
-			tasks = *e.config.Subagents.MaxTasksPerRoot
+		if snap.Subagents.MaxTasksPerRoot != nil {
+			tasks = *snap.Subagents.MaxTasksPerRoot
 		}
 	}
 	return concurrent, tasks
@@ -84,21 +87,25 @@ func (e *Engine) newRole(spec agents.Spec, parent agents.Parent, parentChat mode
 	return role
 }
 
-func (e *Engine) HasRoles() bool { return e.roles != nil && !e.config.DisableSubAgent }
+func (e *Engine) HasRoles() bool {
+	snap := e.modelSnapshot()
+	return snap.Roles != nil && !snap.DisableSubAgent
+}
 
 // ResolveRole is used before durable background creation; both execution paths
 // pin exactly the same recipe and intersect it with the parent's visible skills.
 func (e *Engine) ResolveRole(name, selectedModel string, skills []string) (agents.Spec, error) {
-	if !e.HasRoles() {
+	snap := e.modelSnapshot()
+	if snap.Roles == nil || snap.DisableSubAgent {
 		return agents.Spec{}, harness.ErrBackgroundUnavailable
 	}
 	if name == "" {
 		name = "general-purpose"
 	}
 	if selectedModel == "" {
-		selectedModel = e.config.Model
+		selectedModel = snap.Model
 	}
-	return e.roles.Resolve(name, agents.Parent{Model: selectedModel, Tools: e.config.ToolPolicy, Skills: skills, MaxTurns: e.config.MaxIterations})
+	return snap.Roles.Resolve(name, agents.Parent{Model: selectedModel, Tools: e.config.ToolPolicy, Skills: skills, MaxTurns: e.config.MaxIterations})
 }
 
 func (e *Engine) BindRoleTx(ctx context.Context, tx *sql.Tx, root, id string, spec agents.Spec) error {
@@ -114,8 +121,9 @@ type rolePlacementKey struct{}
 type resumedRoleIdentityKey struct{}
 
 func (e *Engine) MaxRoleDepth() int {
-	if e.config.Subagents != nil && e.config.Subagents.MaxDepth != nil {
-		return *e.config.Subagents.MaxDepth
+	snap := e.modelSnapshot()
+	if snap.Subagents != nil && snap.Subagents.MaxDepth != nil {
+		return *snap.Subagents.MaxDepth
 	}
 	return 1
 }
@@ -126,10 +134,15 @@ func (e *Engine) ResolveDescendant(name string, parent agents.Spec, depth int) (
 	if name == "" {
 		name = "general-purpose"
 	}
-	if !e.HasRoles() || depth < 1 || depth >= e.MaxRoleDepth() || !slices.Contains(parent.DelegateTo, name) {
+	snap := e.modelSnapshot()
+	maxDepth := 1
+	if snap.Subagents != nil && snap.Subagents.MaxDepth != nil {
+		maxDepth = *snap.Subagents.MaxDepth
+	}
+	if snap.Roles == nil || snap.DisableSubAgent || depth < 1 || depth >= maxDepth || !slices.Contains(parent.DelegateTo, name) {
 		return agents.Spec{}, harness.ErrPermissionDenied
 	}
-	return e.roles.Resolve(name, agents.Parent{Model: parent.Model, Tools: parent.Tools, Skills: parent.Skills, MaxTurns: parent.MaxTurns, TimeoutSeconds: parent.TimeoutSeconds})
+	return snap.Roles.Resolve(name, agents.Parent{Model: parent.Model, Tools: parent.Tools, Skills: parent.Skills, MaxTurns: parent.MaxTurns, TimeoutSeconds: parent.TimeoutSeconds})
 }
 
 func (e *Engine) BindPlacedRoleTx(ctx context.Context, tx *sql.Tx, root, id string, spec agents.Spec, placement RolePlacement) error {
@@ -182,6 +195,7 @@ func (e *Engine) PrepareRoleAttempt(ctx context.Context, req harness.RunRequest,
 
 func (e *Engine) PrepareLegacyAttempt(ctx context.Context, req harness.RunRequest, name string, pinned json.RawMessage, events harness.EventHandler, permissions harness.PermissionHandler, cancel func()) (*PreparedAttempt, error) {
 	legacy := *e
+	legacy.roleOverride = true
 	legacy.config.Subagents = nil
 	legacy.roles = nil
 	return legacy.PrepareAttempt(ctx, req, name, pinned, events, permissions, cancel)
@@ -199,11 +213,12 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	ctx = context.WithValue(ctx, roleCatalogKey{}, pinnedRoleCatalog{catalog})
 	req, available, extensions := resources.request, resources.tools, resources.extensions
 	budget, sink, lifecycle, permissions, parentMedia := resources.budget, resources.sink, resources.lifecycle, resources.permissions, resources.media
-	chat, err := e.roleModel(ctx, spec.Model, parent.Model, parentChat)
+	snap := e.modelSnapshot()
+	chat, err := roleModelWith(ctx, e.config, snap, spec.Model, parent.Model, parentChat)
 	if err != nil {
 		return nil, fmt.Errorf("subagent %s: %w", name, err)
 	}
-	tuning, err := e.roleTuning(spec)
+	tuning, err := roleTuningWith(snap, spec)
 	if err != nil {
 		return nil, fmt.Errorf("subagent %s: %w", name, err)
 	}
@@ -236,7 +251,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 				return nil
 			}
 		}
-		if info.Name == "view_image" && !e.config.Media.SupportsVision(spec.Model) {
+		if info.Name == "view_image" && !snap.Media.SupportsVision(spec.Model) {
 			return nil
 		}
 		selected = append(selected, t)
@@ -325,8 +340,8 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	media.model = spec.Model
 	media.allowImageGeneration = media.allowImageGeneration && spec.Tools.Allows("image_generation")
 	maxDepth := 1
-	if e.config.Subagents.MaxDepth != nil {
-		maxDepth = *e.config.Subagents.MaxDepth
+	if snap.Subagents != nil && snap.Subagents.MaxDepth != nil {
+		maxDepth = *snap.Subagents.MaxDepth
 	}
 	var children []adk.Agent
 	if depth < maxDepth && spec.Tools.Allows("task") {
@@ -340,8 +355,8 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	if e.config.Compaction.Enabled {
 		private := media
 		private.importer, private.publish = nil, nil
-		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: e.compactionTuning(spec.Model), role: true, contextWindow: e.config.ContextWindows[spec.Model], outputLimits: e.config.ModelOutputLimits[spec.Model]}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[spec.Model], outputReserve(e.config.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), metered)
+		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: compactionTuningWith(snap, spec.Model), role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model]}
+		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[spec.Model], outputReserve(snap.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), metered)
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +367,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	}
 	handlers = append(handlers,
 		&outputContinuationHistory{},
-		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: e.config.ContextWindows[spec.Model], outputLimits: e.config.ModelOutputLimits[spec.Model]},
+		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model]},
 		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
 	node := compose.ToolsNodeConfig{Tools: selected, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, spec.Tools)
@@ -384,16 +399,25 @@ func roleToolPolicy(spec agents.Spec, canDelegate bool, owned ...map[string]bool
 }
 
 func (e *Engine) roleModel(ctx context.Context, reference, parentReference string, parent model.ToolCallingChatModel) (model.ToolCallingChatModel, error) {
+	return roleModelWith(ctx, e.config, e.modelSnapshot(), reference, parentReference, parent)
+}
+
+func roleModelWith(ctx context.Context, base Config, snap ModelCatalog, reference, parentReference string, parent model.ToolCallingChatModel) (model.ToolCallingChatModel, error) {
 	// Inheritance must retain the selected parent's provider or injected SDK
 	// model, even when its session ID differs from the deployment default.
 	if reference == parentReference && parent != nil {
 		return parent, nil
 	}
-	if reference == "" || reference == e.config.Model {
-		return e.model, nil
+	if reference == "" || reference == snap.Model {
+		return snap.DefaultModel, nil
 	}
-	selected := e.config
-	if route, ok := e.config.ModelRoutes[reference]; ok {
+	selected := base
+	selected.ProviderOwnsKey = snap.ProviderOwnsKey
+	selected.Provider, selected.BaseURL, selected.APIKey = snap.Provider, snap.BaseURL, snap.APIKey
+	selected.OutputTokenParameter = snap.OutputTokenParameter
+	selected.API = snap.API
+	selected.Network = snap.Network
+	if route, ok := snap.ModelRoutes[reference]; ok {
 		selected.ProviderOwnsKey = route.ProviderOwnsKey
 		selected.Provider, selected.BaseURL, selected.APIKey = route.Provider, route.BaseURL, route.APIKey
 		selected.OutputTokenParameter = route.OutputTokenParameter
@@ -402,8 +426,8 @@ func (e *Engine) roleModel(ctx context.Context, reference, parentReference strin
 	}
 	// The SDK also permits an explicit catalog on one shared provider. Only
 	// catalog entries qualify; arbitrary role strings never reach a provider.
-	if e.config.ModelRoutes == nil {
-		for _, choice := range e.config.Models {
+	if snap.ModelRoutes == nil {
+		for _, choice := range snap.Models {
 			if choice.Value == reference {
 				return newModel(ctx, selected, reference)
 			}

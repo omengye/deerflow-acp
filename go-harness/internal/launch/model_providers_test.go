@@ -56,6 +56,11 @@ models:
 	if len(cfg.Models) != 2 || cfg.Models[0].Name != "Relay / Shared" || cfg.Models[1].Name != "Alternate / Shared" {
 		t.Fatal("model picker must identify each supplier")
 	}
+	for i, want := range []harness.ModelSupplier{{ID: "relay", Name: "Relay"}, {ID: "alternate", Name: "Alternate"}} {
+		if got := cfg.Models[i].Supplier; got == nil || *got != want {
+			t.Fatalf("supplier for %q = %+v, want %+v", cfg.Models[i].Value, got, want)
+		}
+	}
 	t.Setenv("OPENAI_API_KEY", "unrelated-key")
 	cfg.APIKey = ""
 	ApplyModelKeyFallback(&cfg)

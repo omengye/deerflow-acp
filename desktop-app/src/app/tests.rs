@@ -2137,7 +2137,7 @@ fn retired_providers_stay_out_of_tabs_search_and_favorites() {
         &favorites,
         &disabled,
         None,
-        ModelPickerTab::Provider(ProviderKind::Claude),
+        &ModelPickerTab::Provider(ProviderKind::Claude),
         "",
     );
     assert!(models.is_empty());
@@ -2146,7 +2146,7 @@ fn retired_providers_stay_out_of_tabs_search_and_favorites() {
         &favorites,
         &disabled,
         None,
-        ModelPickerTab::Favorites,
+        &ModelPickerTab::Favorites,
         "",
     );
     assert!(models.is_empty());
@@ -2155,7 +2155,7 @@ fn retired_providers_stay_out_of_tabs_search_and_favorites() {
         &favorites,
         &disabled,
         None,
-        ModelPickerTab::Provider(ProviderKind::DeerFlow),
+        &ModelPickerTab::Provider(ProviderKind::DeerFlow),
         "",
     );
     assert_eq!(models.len(), 1);
@@ -2166,7 +2166,7 @@ fn retired_providers_stay_out_of_tabs_search_and_favorites() {
         &favorites,
         &disabled,
         None,
-        ModelPickerTab::Provider(ProviderKind::DeerFlow),
+        &ModelPickerTab::Provider(ProviderKind::DeerFlow),
         "claude",
     );
     assert!(models.is_empty());
@@ -2177,10 +2177,103 @@ fn retired_providers_stay_out_of_tabs_search_and_favorites() {
         &favorites,
         &disabled,
         Some(ProviderKind::Claude),
-        ModelPickerTab::Provider(ProviderKind::Claude),
+        &ModelPickerTab::Provider(ProviderKind::Claude),
         "",
     );
     assert!(models.is_empty());
+}
+
+#[test]
+fn model_picker_groups_follow_configured_suppliers_within_a_session() {
+    use super::ModelPickerTab;
+    use super::composer::{active_picker_tab, visible_picker_groups, visible_picker_models};
+    use crate::model::{FavoriteModel, ModelSupplier, ProviderModel, ProviderProbe};
+
+    let provider = ProviderKind::DeerFlow;
+    let supplied = |id: &str, title: &str, key: &str, name: &str| {
+        let mut model = ProviderModel::new(id, title).sub_provider("Workbuddy");
+        model.supplier = Some(ModelSupplier {
+            id: key.into(),
+            name: name.into(),
+        });
+        model
+    };
+    let mut probes = [ProviderProbe {
+        provider,
+        installed: true,
+        path: None,
+        models: vec![
+            supplied("workbuddy/shared", "Shared", "p1", "magpie"),
+            supplied("deerflow-config:other", "Shared", "p2", "cucloud"),
+            supplied("auto/fast", "Fast", "p1", "magpie"),
+            ProviderModel::new("local", "Local / experiment"),
+        ],
+        agent_presets: vec![],
+    }];
+    let magpie = ModelPickerTab::Supplier("p1".into());
+    let cucloud = ModelPickerTab::Supplier("p2".into());
+    let standalone = ModelPickerTab::Provider(provider);
+    let groups = visible_picker_groups(&probes, &[provider], Some(provider));
+    assert_eq!(
+        groups
+            .iter()
+            .filter(|g| g.enabled)
+            .map(|g| &g.tab)
+            .collect::<Vec<_>>(),
+        [&ModelPickerTab::Favorites, &magpie, &cucloud, &standalone]
+    );
+    assert_eq!(
+        (&*groups[1].label, &*groups[2].label),
+        ("magpie", "cucloud")
+    );
+    let current = &probes[0].models[1];
+    assert_eq!(
+        active_picker_tab(&groups, None, provider, Some(current)),
+        cucloud
+    );
+    assert_eq!(
+        active_picker_tab(&groups, Some(&magpie), provider, Some(current)),
+        magpie
+    );
+    let removed = ModelPickerTab::Supplier("removed".into());
+    assert_eq!(
+        active_picker_tab(&groups, Some(&removed), provider, Some(current)),
+        cucloud
+    );
+
+    let favorites = ["deerflow-config:other", "workbuddy/shared"].map(|id| FavoriteModel {
+        provider,
+        model: id.into(),
+    });
+    let rows = |tab, query| {
+        visible_picker_models(&probes, &favorites, &[provider], Some(provider), tab, query)
+            .into_iter()
+            .map(|(_, model)| model.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&magpie, ""), ["workbuddy/shared", "auto/fast"]);
+    assert_eq!(rows(&cucloud, ""), ["deerflow-config:other"]);
+    assert_eq!(rows(&standalone, ""), ["local"]);
+    assert_eq!(
+        rows(&magpie, "shared"),
+        ["workbuddy/shared", "deerflow-config:other"]
+    );
+    assert_eq!(rows(&magpie, "cucloud shared"), ["deerflow-config:other"]);
+    assert_eq!(
+        rows(&ModelPickerTab::Favorites, ""),
+        ["deerflow-config:other", "workbuddy/shared"]
+    );
+
+    probes[0].models[1].supplier.as_mut().unwrap().name = "magpie".into();
+    let renamed = visible_picker_groups(&probes, &[], None);
+    assert_eq!(
+        (&*renamed[1].label, &*renamed[2].label),
+        ("magpie (p1)", "magpie (p2)")
+    );
+    assert_eq!(
+        active_picker_tab(&renamed, Some(&cucloud), provider, None),
+        cucloud
+    );
 }
 
 #[test]
@@ -2200,7 +2293,7 @@ fn model_picker_subtitle_deduplicates_the_provider_name() {
 #[test]
 fn tab_cycle_walks_favorites_then_usable_providers_in_rail_order() {
     use super::ModelPickerTab;
-    use super::composer::visible_picker_tabs;
+    use super::composer::visible_picker_groups;
     use crate::model::{ProviderModel, ProviderProbe};
 
     let probe = |provider: ProviderKind, installed: bool| ProviderProbe {
@@ -2212,10 +2305,17 @@ fn tab_cycle_walks_favorites_then_usable_providers_in_rail_order() {
     };
     let active = ProviderKind::DeerFlow;
     let probes = [probe(active, true), probe(ProviderKind::Codex, true)];
+    let visible_tabs = |disabled: &[ProviderKind], locked| {
+        visible_picker_groups(&probes, disabled, locked)
+            .into_iter()
+            .filter(|group| group.enabled)
+            .map(|group| group.tab)
+            .collect::<Vec<_>>()
+    };
     let enabled = vec![ModelPickerTab::Favorites, ModelPickerTab::Provider(active)];
-    assert_eq!(visible_picker_tabs(&probes, &[], None), enabled);
-    assert_eq!(visible_picker_tabs(&probes, &[active], None), [ModelPickerTab::Favorites]);
-    assert_eq!(visible_picker_tabs(&probes, &[active], Some(active)), enabled);
+    assert_eq!(visible_tabs(&[], None), enabled);
+    assert_eq!(visible_tabs(&[active], None), [ModelPickerTab::Favorites]);
+    assert_eq!(visible_tabs(&[active], Some(active)), enabled);
 }
 
 #[test]
@@ -2267,7 +2367,7 @@ fn the_picker_is_empty_only_once_detection_has_answered() {
 
 #[test]
 fn the_rail_draws_only_installed_providers_the_settings_left_on() {
-    use super::composer::picker_rail_shows_provider;
+    use super::composer::picker_rail_probe;
     use crate::model::{ProviderModel, ProviderProbe};
 
     let probe = |provider: ProviderKind, installed: bool| ProviderProbe {
@@ -2280,8 +2380,8 @@ fn the_rail_draws_only_installed_providers_the_settings_left_on() {
     let active = ProviderKind::DeerFlow;
     let retired = ProviderKind::Claude;
     let probes = [probe(active, true), probe(retired, true)];
-    assert!(picker_rail_shows_provider(&probes, &[], None, active));
-    assert!(!picker_rail_shows_provider(&probes, &[], Some(retired), retired));
-    assert!(!picker_rail_shows_provider(&probes, &[active], None, active));
-    assert!(picker_rail_shows_provider(&probes, &[active], Some(active), active));
+    assert!(picker_rail_probe(&probes, &[], None, active).is_some());
+    assert!(picker_rail_probe(&probes, &[], Some(retired), retired).is_none());
+    assert!(picker_rail_probe(&probes, &[active], None, active).is_none());
+    assert!(picker_rail_probe(&probes, &[active], Some(active), active).is_some());
 }

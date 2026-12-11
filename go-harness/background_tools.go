@@ -96,7 +96,8 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 	if err != nil {
 		return nil, err
 	}
-	policy := h.legacyPolicy
+	policies := h.currentPolicies()
+	policy := policies.legacyPolicy
 	if engine.HasRoles() {
 		var extension extensionState
 		if err := json.Unmarshal(state, &extension); err != nil {
@@ -107,7 +108,7 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 			skills = append(skills, ref.Name)
 		}
 		resolve = func(name string) (agents.Spec, error) { return engine.ResolveRole(name, req.Session.Model, skills) }
-		policy = h.policy
+		policy = policies.policy
 	}
 	tools, err := newBackgroundTools(ctx, req, state, policy, h.service, h.AuthorizeTaskAccess, resolve)
 	if err != nil {
@@ -173,7 +174,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 	resolve := func(name string) (agents.Spec, error) {
 		return engine.ResolveDescendant(name, invocation.Spec, invocation.Depth)
 	}
-	tools, err := newBackgroundTools(ctx, req, state, h.policy, h.service, h.AuthorizeTaskAccess, resolve)
+	tools, err := newBackgroundTools(ctx, req, state, h.currentPolicies().policy, h.service, h.AuthorizeTaskAccess, resolve)
 	if err != nil {
 		return nil, err
 	}

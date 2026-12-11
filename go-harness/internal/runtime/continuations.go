@@ -21,7 +21,12 @@ const backgroundNotificationSource = "background_notification"
 
 func (s *Service) continuationPolicyMatches(spec BackgroundExecutionSpec) bool {
 	policy := s.ContinuationHostPolicy
-	if versioned := s.ContinuationHostPolicies[spec.Version]; versioned != "" {
+	byVersion := s.ContinuationHostPolicies
+	if live := s.continuationPolicies.Load(); live != nil {
+		policy = live.Policy
+		byVersion = live.ByVersion
+	}
+	if versioned := byVersion[spec.Version]; versioned != "" {
 		policy = versioned
 	}
 	return policy != "" && policy == spec.HostPolicy

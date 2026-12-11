@@ -31,10 +31,11 @@ import (
 // ConfigSource identifies the native configuration file loaded by the daemon.
 // Its digest lets the desktop distinguish saved configuration from applied state.
 type ConfigSource struct {
-	Path      string
-	Revision  string
-	Subagents AppliedSubagentSettings
-	Settings  AppliedSettings
+	Path           string
+	Revision       string
+	NonModelDigest string
+	Subagents      AppliedSubagentSettings
+	Settings       AppliedSettings
 }
 
 // ApplyModelKeyFallback retains the legacy CLI environment defaults, while
@@ -680,10 +681,13 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		if name == "" {
 			name = option.Name
 		}
+		model := harness.ConfigValue{Value: choice, Name: name}
 		if option.ProviderID != "" {
-			name = providers[option.ProviderID]["name"].(string) + " / " + name
+			supplier := &harness.ModelSupplier{ID: option.ProviderID, Name: providers[option.ProviderID]["name"].(string)}
+			model.Supplier = supplier
+			model.Name = supplier.Name + " / " + name
 		}
-		cfg.Models = append(cfg.Models, harness.ConfigValue{Value: choice, Name: name})
+		cfg.Models = append(cfg.Models, model)
 		if option.ContextWindow > 0 && !(explicit["context-window"] && choice == cfg.Model) {
 			if cfg.ContextWindows == nil {
 				cfg.ContextWindows = make(map[string]int)
@@ -715,9 +719,65 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	}
 	result.Path = abs
 	result.Revision = fmt.Sprintf("%x", sha256.Sum256(raw))
+	result.NonModelDigest, err = nonModelDigest(native)
+	if err != nil {
+		return result, err
+	}
 	result.Subagents = appliedSubagentSettings(native, controls, cfg, explicit)
 	result.Settings = appliedSettings(native, cfg, *maxConnections, explicit, result.Subagents, appliedEvolution)
 	return result, nil
+}
+
+func nonModelDigest(document map[string]any) (string, error) {
+	cloned, _ := cloneJSONSafe(document).(map[string]any)
+	if cloned == nil {
+		cloned = map[string]any{}
+	}
+	delete(cloned, "models")
+	delete(cloned, "model_providers")
+	delete(cloned, "default_model")
+	if localACP, ok := cloned["local_acp"].(map[string]any); ok {
+		delete(localACP, "model_name")
+		if len(localACP) == 0 {
+			delete(cloned, "local_acp")
+		}
+	}
+	if apiDoc, ok := cloned["api"].(map[string]any); ok {
+		delete(apiDoc, "model_name")
+		if len(apiDoc) == 0 {
+			delete(cloned, "api")
+		}
+	}
+	encoded, err := json.Marshal(cloned)
+	if err != nil {
+		return "", fmt.Errorf("hash non-model config: %w", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
+}
+
+func cloneJSONSafe(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = cloneJSONSafe(item)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[fmt.Sprint(key)] = cloneJSONSafe(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneJSONSafe(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func applySkillEvolution(configPath string, source runtimeDocument, cfg *deerflow.Config, choices map[string]string, applied *evolution.ReviewSettings) error {

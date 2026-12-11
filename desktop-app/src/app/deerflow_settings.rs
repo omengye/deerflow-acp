@@ -8,6 +8,7 @@ mod auto_patch;
 mod behavior;
 mod behavior_inspector;
 mod capability_probe;
+mod default_model;
 mod diagnostics;
 mod discovery;
 mod effective;
@@ -1116,6 +1117,9 @@ impl Waku {
                             } else {
                                 (data, None)
                             };
+                            let hot_reloaded = application
+                                .as_ref()
+                                .is_some_and(|status| status["hot_reloaded"] == true);
                             if this.deerflow_settings.edit_generation == edits {
                                 this.deerflow_settings.model_metadata.reset_draft();
                                 this.deerflow_settings.providers.reset_draft();
@@ -1137,6 +1141,11 @@ impl Waku {
                                 this.deerflow_rebind(cx);
                                 if mcp_applied {
                                     this.deerflow_settings.notice = Some("MCP 配置已保存，将在每个聊天的下一条消息生效。".into());
+                                } else if hot_reloaded {
+                                    this.deerflow_settings.needs_apply = false;
+                                    this.deerflow_settings.observe_saved_revision();
+                                    this.deerflow_settings.notice =
+                                        Some("模型配置已保存并热更新生效，无需重启服务。".into());
                                 } else if matches!(operation.as_str(), "save" | "save-and-apply") {
                                     this.deerflow_settings.needs_apply = true;
                                     this.deerflow_settings.notice =
@@ -1151,8 +1160,21 @@ impl Waku {
                             }
                             if let Some(status) = application {
                                 this.deerflow_settings.set_status(status);
-                                this.deerflow_status(cx);
-                                this.deerflow_poll_status(cx);
+                                if hot_reloaded {
+                                    this.deerflow_settings.needs_apply = false;
+                                    this.deerflow_settings.observe_saved_revision();
+                                    this.deerflow_settings.observed_applied_generation = Some(
+                                        this.deerflow_settings.status["applied_generation"]
+                                            .as_u64()
+                                            .unwrap_or(0),
+                                    );
+                                    this.deerflow_settings.diagnostic_data = Value::Null;
+                                    this.deerflow_settings.model_refresh_queued = true;
+                                    this.deerflow_flush_model_refresh(cx);
+                                } else {
+                                    this.deerflow_status(cx);
+                                    this.deerflow_poll_status(cx);
+                                }
                             }
                         }
                         "manage" => {
@@ -1205,21 +1227,38 @@ impl Waku {
                             }
                         }
                         "apply" | "start" | "stop" | "cancel-apply" => {
+                            let hot_reloaded =
+                                operation == "apply" && data["hot_reloaded"] == true;
                             this.deerflow_settings.set_status(data);
-                            if operation == "start" {
-                                this.deerflow_settings.refresh_after_start = true;
-                            }
-                            this.deerflow_settings.notice = Some(
-                                match operation.as_str() {
-                                    "apply" => "配置已保存，正在等待任务完成并应用…",
-                                    "cancel-apply" => "已请求取消等待；保存的配置会保留。",
-                                    "start" => "已请求启动服务。",
-                                    _ => "已请求停止服务。",
+                            if hot_reloaded {
+                                this.deerflow_settings.needs_apply = false;
+                                this.deerflow_settings.observe_saved_revision();
+                                this.deerflow_settings.observed_applied_generation = Some(
+                                    this.deerflow_settings.status["applied_generation"]
+                                        .as_u64()
+                                        .unwrap_or(0),
+                                );
+                                this.deerflow_settings.diagnostic_data = Value::Null;
+                                this.deerflow_settings.notice =
+                                    Some("模型配置已热更新生效，无需重启服务。".into());
+                                this.deerflow_settings.model_refresh_queued = true;
+                                this.deerflow_flush_model_refresh(cx);
+                            } else {
+                                if operation == "start" {
+                                    this.deerflow_settings.refresh_after_start = true;
                                 }
-                                .into(),
-                            );
-                            this.deerflow_status(cx);
-                            this.deerflow_poll_status(cx);
+                                this.deerflow_settings.notice = Some(
+                                    match operation.as_str() {
+                                        "apply" => "配置已保存，正在等待任务完成并应用…",
+                                        "cancel-apply" => "已请求取消等待；保存的配置会保留。",
+                                        "start" => "已请求启动服务。",
+                                        _ => "已请求停止服务。",
+                                    }
+                                    .into(),
+                                );
+                                this.deerflow_status(cx);
+                                this.deerflow_poll_status(cx);
+                            }
                         }
                         _ => {}
                     },
@@ -3057,10 +3096,14 @@ impl Waku {
                 }
                 row = row.flex_col().gap(px(8.0)).child(label).child(options);
             }
-            Kind::OptionalBool
-            | Kind::ModelReference
-            | Kind::ConfiguredModelReference
-            | Kind::InheritableConfiguredModelReference => {
+            Kind::ConfiguredModelReference => {
+                row = row
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(label)
+                    .child(default_model::DefaultModelPicker(cx.entity()));
+            }
+            Kind::OptionalBool | Kind::ModelReference | Kind::InheritableConfiguredModelReference => {
                 let options: Vec<(Value, String)> = if matches!(field.kind, Kind::OptionalBool) {
                     vec![
                         (Value::Null, "继承".into()),
@@ -3069,7 +3112,6 @@ impl Waku {
                     ]
                 } else {
                     let first = match field.kind {
-                        Kind::ConfiguredModelReference => (json!(""), "未选择"),
                         Kind::InheritableConfiguredModelReference => (Value::Null, "继承默认模型"),
                         _ => (Value::Null, "继承父模型"),
                     };

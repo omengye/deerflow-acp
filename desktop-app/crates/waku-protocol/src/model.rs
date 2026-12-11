@@ -331,11 +331,19 @@ impl ProviderModelOption {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ModelSupplier {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProviderModel {
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier: Option<ModelSupplier>,
     #[serde(default)]
     pub is_default: bool,
     #[serde(default)]
@@ -441,6 +449,7 @@ impl ProviderModel {
             id: id.into(),
             name: name.into(),
             sub_provider: None,
+            supplier: None,
             is_default: false,
             reasoning_efforts: Vec::new(),
             thinking_modes: Vec::new(),

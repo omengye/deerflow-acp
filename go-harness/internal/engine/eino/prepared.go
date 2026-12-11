@@ -123,18 +123,26 @@ func (p *PreparedAttempt) BudgetFailure() error {
 
 func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name string, pinned json.RawMessage, savedContract string, b *runBudget, sink *eventSink, ioLifecycle *runIO, permissions harness.PermissionHandler, role ...*agents.Spec) (*PreparedAttempt, error) {
 	p := &PreparedAttempt{ctx: ctx, budget: b, io: ioLifecycle, sink: sink}
-	catalog, catalogErr := e.RoleCatalog()
+	snap := e.modelSnapshot()
+	catalog, catalogErr := agents.Snapshot(snap.Subagents)
 	if catalogErr != nil {
 		return p, catalogErr
 	}
 	ctx = context.WithValue(ctx, roleCatalogKey{}, pinnedRoleCatalog{catalog})
-	chatModel := e.model
-	if e.config.ChatModel == nil && req.Session.Model != "" && req.Session.Model != e.config.Model {
+	chatModel := snap.DefaultModel
+	if !snap.ChatModelInjected && req.Session.Model != "" && req.Session.Model != snap.Model {
 		var err error
 		selected := e.config
+		selected.ProviderOwnsKey = snap.ProviderOwnsKey
+		selected.API = snap.API
+		selected.Provider = snap.Provider
+		selected.APIKey = snap.APIKey
+		selected.BaseURL = snap.BaseURL
+		selected.OutputTokenParameter = snap.OutputTokenParameter
+		selected.Network = snap.Network
 		modelID := req.Session.Model
-		if e.config.ModelRoutes != nil {
-			route, ok := e.config.ModelRoutes[req.Session.Model]
+		if snap.ModelRoutes != nil {
+			route, ok := snap.ModelRoutes[req.Session.Model]
 			if !ok {
 				return p, fmt.Errorf("%w: session model is not configured", harness.ErrInvalidInput)
 			}
@@ -284,9 +292,9 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	}
 	selectedModel := req.Session.Model
 	if selectedModel == "" {
-		selectedModel = e.config.Model
+		selectedModel = snap.Model
 	}
-	media := &mediaProjection{resolver: e.config.AssetResolver, importer: e.config.ModelImageImporter, request: req, policy: e.config.Media, sessionID: req.Session.ID, model: selectedModel,
+	media := &mediaProjection{resolver: e.config.AssetResolver, importer: e.config.ModelImageImporter, request: req, policy: snap.Media, sessionID: req.Session.ID, model: selectedModel,
 		allowImageGeneration: e.config.ToolPolicy.Allows("image_generation") && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly && req.Session.ApprovalMode != harness.ApprovalRejectAlways && req.Session.ApprovalMode != harness.ApprovalTeam,
 		publish: func(ctx context.Context, content harness.Content) error {
 			return sink.emit(ctx, harness.RunEvent{Kind: "image_delta", Content: []harness.Content{content}})
@@ -296,7 +304,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if err := spec.Validate(); err != nil {
 			return p, err
 		}
-		if spec.Model != selectedModel || e.roles == nil || e.config.DisableSubAgent {
+		if spec.Model != selectedModel || snap.Roles == nil || snap.DisableSubAgent {
 			return p, harness.ErrPermissionDenied
 		}
 		resources := &roleResources{req, tools, extensions, b, sink, ioLifecycle, permissions, media}
@@ -353,7 +361,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	durableWait := false
 	// Root-session effort is intentionally not inherited by role agents. Their
 	// independently validated recipes continue to own their model tuning.
-	tuning, err := e.sessionTuning(selectedModel, req.Session)
+	tuning, err := sessionTuningWith(snap, selectedModel, req.Session)
 	if err != nil {
 		return p, err
 	}
@@ -371,7 +379,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil || extensions.BindToolModel != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
 		if extensions.BindToolModel != nil {
 			extensions.BindToolModel(metered)
 		}
@@ -398,17 +406,17 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if e.config.Compaction.Enabled {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: e.compactionTuning(selectedModel), contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, e.config.ContextWindows[selectedModel], e.config.ModelOutputLimits[selectedModel].Effective()), metered)
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
+		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[selectedModel], snap.ModelOutputLimits[selectedModel].Effective()), metered)
 		if err != nil {
 			return p, fmt.Errorf("build context compaction: %w", err)
 		}
 		handlers = append(handlers, compaction)
 	}
-	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}, mw)
-	delegationEnabled := !e.config.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
+	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
+	delegationEnabled := !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
 	var children []adk.Agent
-	if e.roles != nil && delegationEnabled {
+	if snap.Roles != nil && delegationEnabled {
 		children, err = e.prepareRoleAgents(ctx, req, chatModel, tools, extensions, b, sink, ioLifecycle, permissions, media)
 		if err != nil {
 			return p, err
@@ -418,7 +426,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if goal != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: e.config.ContextWindows[selectedModel], outputLimits: e.config.ModelOutputLimits[selectedModel]}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
 		retryPolicy = goalRetryPolicy(retryPolicy, e.config.GoalStore, req, goal, metered, e.config.GoalAutoContinue, sink)
 	}
 	node := compose.ToolsNodeConfig{Tools: tools, UnknownToolsHandler: unavailableToolHandler}
@@ -430,7 +438,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		ToolsConfig:      adk.ToolsConfig{ToolsNodeConfig: node},
 		Handlers:         handlers, WithoutWriteTodos: !e.config.ToolPolicy.Allows("write_todos"),
 		SubAgents:              children,
-		WithoutGeneralSubAgent: !delegationEnabled || e.roles != nil,
+		WithoutGeneralSubAgent: !delegationEnabled || snap.Roles != nil,
 	})
 	if err != nil {
 		return p, fmt.Errorf("create deep agent: %w", err)

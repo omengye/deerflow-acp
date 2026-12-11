@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -42,6 +43,8 @@ type Service struct {
 	ExternalPromptAcknowledge      func(context.Context, string, string, string, string) error
 	Model                          string
 	Settings                       ConfigSettings
+	modelState                     atomic.Pointer[ModelRuntimeState]
+	continuationPolicies           atomic.Pointer[ContinuationPolicies]
 	Resources                      SessionResources
 	BeforeResourceRelease          func(context.Context, string, string) error
 	CheckContinuationResources     func(context.Context, *sql.Tx, background.Binding, BackgroundExecutionSpec) error
@@ -80,12 +83,74 @@ func NewServiceWithRunQueue(store *Store, engine harness.Engine, model string, c
 	return &Service{Store: store, Engine: engine, Model: model, Coordinator: session.NewCoordinator(), decisions: make(map[string]harness.PermissionDecision), runQueue: queue}, nil
 }
 
+// ModelRuntimeState holds hot-reloadable default model, options, thinking, and media capabilities.
+type ModelRuntimeState struct {
+	DefaultModel          string
+	Models                []harness.ConfigValue
+	ModelReasoningEfforts map[string][]string
+	ModelThinking         map[string]harness.ThinkingConfig
+	Media                 harness.MediaConfig
+}
+
+// ContinuationPolicies holds atomic background continuation hashes updated during live model reloads.
+type ContinuationPolicies struct {
+	Policy    string
+	ByVersion map[int]string
+}
+
+func (s *Service) currentModels() ModelRuntimeState {
+	if state := s.modelState.Load(); state != nil {
+		return *state
+	}
+	return ModelRuntimeState{
+		DefaultModel:          s.Model,
+		Models:                s.Settings.Models,
+		ModelReasoningEfforts: s.Settings.ModelReasoningEfforts,
+		ModelThinking:         s.Settings.ModelThinking,
+		Media:                 s.Media,
+	}
+}
+
+// CurrentMedia returns the active media capabilities snapshot for live tool construction.
+func (s *Service) CurrentMedia() harness.MediaConfig {
+	return s.currentModels().Media
+}
+
+// ReloadModels atomically swaps the runtime model metadata snapshot used for new sessions and options.
+func (s *Service) ReloadModels(next ModelRuntimeState) {
+	efforts := make(map[string][]string, len(next.ModelReasoningEfforts))
+	for key, items := range next.ModelReasoningEfforts {
+		efforts[key] = slices.Clone(items)
+	}
+	cloned := ModelRuntimeState{
+		DefaultModel:          next.DefaultModel,
+		Models:                slices.Clone(next.Models),
+		ModelReasoningEfforts: efforts,
+		ModelThinking:         maps.Clone(next.ModelThinking),
+		Media: harness.MediaConfig{
+			AudioModels:           slices.Clone(next.Media.AudioModels),
+			VisionModels:          slices.Clone(next.Media.VisionModels),
+			ImageGenerationModels: slices.Clone(next.Media.ImageGenerationModels),
+		},
+	}
+	s.modelState.Store(&cloned)
+}
+
+// SetContinuationPolicies atomically updates background continuation policy hashes.
+func (s *Service) SetContinuationPolicies(policy string, byVersion map[int]string) {
+	cloned := ContinuationPolicies{
+		Policy:    policy,
+		ByVersion: maps.Clone(byVersion),
+	}
+	s.continuationPolicies.Store(&cloned)
+}
+
 func (s *Service) NewSession(ctx context.Context, owner, cwd string, servers ...harness.MCPServer) (harness.Session, error) {
 	cwd, err := session.NormalizeWorkspace(cwd)
 	if err != nil {
 		return harness.Session{}, err
 	}
-	x, err := s.Store.CreateSession(ctx, cwd, s.Model)
+	x, err := s.Store.CreateSession(ctx, cwd, s.currentModels().DefaultModel)
 	if err != nil {
 		return x, err
 	}
@@ -140,9 +205,10 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
 		return x, err
 	}
-	invalidEffort := !harness.ReasoningEffortAllowed(s.Settings.ModelReasoningEfforts[x.Model], x.ReasoningEffort)
-	invalidThinking := s.Settings.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort) != nil
-	if invalidEffort && s.Settings.ModelThinking[x.Model].Parameter == "reasoning_effort" && x.ThinkingMode == "on" {
+	models := s.currentModels()
+	invalidEffort := !harness.ReasoningEffortAllowed(models.ModelReasoningEfforts[x.Model], x.ReasoningEffort)
+	invalidThinking := models.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort) != nil
+	if invalidEffort && models.ModelThinking[x.Model].Parameter == "reasoning_effort" && x.ThinkingMode == "on" {
 		invalidThinking = true
 	}
 	if invalidEffort || invalidThinking {
@@ -319,11 +385,12 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 			return harness.RunResult{}, err
 		}
 		req.Input = prepared.Input
+		media := s.CurrentMedia()
 		for _, c := range req.Input {
-			if c.Type == "audio" && !s.Media.SupportsAudio(x.Model) {
+			if c.Type == "audio" && !media.SupportsAudio(x.Model) {
 				return harness.RunResult{}, errors.Join(harness.ErrModelAudioUnavailable, prepared.Finish(false))
 			}
-			if c.Type == "image" && !s.Media.SupportsVision(x.Model) {
+			if c.Type == "image" && !media.SupportsVision(x.Model) {
 				return harness.RunResult{}, errors.Join(harness.ErrModelVisionUnavailable, prepared.Finish(false))
 			}
 		}

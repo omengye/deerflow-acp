@@ -12,13 +12,17 @@ import (
 type roleCatalogKey struct{}
 type pinnedRoleCatalog struct{ catalog *agents.Catalog }
 
-func (e *Engine) RoleCatalog() (*agents.Catalog, error) { return agents.Snapshot(e.config.Subagents) }
+func (e *Engine) RoleCatalog() (*agents.Catalog, error) {
+	return agents.Snapshot(e.modelSnapshot().Subagents)
+}
 
 // WithRoleCatalog reconstructs definitions while retaining current host tool,
 // provider, permission and budget policy. Changing those constraints still
 // invalidates the original native execution contract.
 func (e *Engine) WithRoleCatalog(catalog *agents.Catalog) (*Engine, error) {
+	snap := e.modelSnapshot()
 	pinned := *e
+	pinned.roleOverride = true
 	if catalog == nil {
 		pinned.config.Subagents, pinned.roles = nil, nil
 		return &pinned, nil
@@ -34,14 +38,14 @@ func (e *Engine) WithRoleCatalog(catalog *agents.Catalog) (*Engine, error) {
 	if err = json.Unmarshal(raw, &config); err != nil {
 		return nil, err
 	}
-	providers := map[string]string{e.config.Model: e.config.Provider}
-	for _, choice := range e.config.Models {
-		providers[choice.Value] = e.config.Provider
+	providers := map[string]string{snap.Model: snap.Provider}
+	for _, choice := range snap.Models {
+		providers[choice.Value] = snap.Provider
 	}
-	if e.config.ChatModel != nil {
-		providers[e.config.Model] = "injected"
+	if snap.ChatModelInjected {
+		providers[snap.Model] = "injected"
 	}
-	for name, route := range e.config.ModelRoutes {
+	for name, route := range snap.ModelRoutes {
 		providers[name] = route.Provider
 	}
 	models := make(map[string]bool, len(providers))

@@ -155,6 +155,7 @@ type Config struct {
 	SkillProposalSources []string
 	skillEvolution       *evolution.Service
 	Media                harness.MediaConfig
+	mediaPolicy          func() harness.MediaConfig
 	// SkillSelection is host policy. Workspace is derived from each session;
 	// global skills require IncludeGlobal. Sources are never installed implicitly.
 	SkillSelection harness.SkillSelection
@@ -212,6 +213,8 @@ type Client struct {
 	scheduler         *automation.Scheduler
 	channels          *channels.Manager
 	service           *hr.Service
+	engine            *einoengine.Engine
+	baseCfg           Config
 	store             *sqlite.Store
 	mcp               *mcp.Manager
 	skills            *skills.Registry
@@ -742,6 +745,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		}
 		memoryStore.SetEmbedder(embedder)
 	}
+	var liveService *hr.Service
 	engine := cfg.Engine
 	if engine == nil {
 		modelMemory := memoryStore
@@ -749,7 +753,14 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			modelMemory = nil
 			cfg.MemoryExtraction = false
 		}
-		baseExtensions := extensionFactory(cfg, manager, registry, assetStore, modelMemory)
+		extCfg := cfg
+		extCfg.mediaPolicy = func() harness.MediaConfig {
+			if liveService != nil {
+				return liveService.CurrentMedia()
+			}
+			return cfg.Media
+		}
+		baseExtensions := extensionFactory(extCfg, manager, registry, assetStore, modelMemory)
 		extensions := func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (einoengine.RunExtensions, error) {
 			out, err := baseExtensions(ctx, req, pinned)
 			if err != nil {
@@ -791,6 +802,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if err != nil {
 		return nil, err
 	}
+	liveService = service
 	service.PermissionMode = cfg.PermissionMode
 	service.CredentialVault = cfg.secretVault
 	if len(cfg.ACPAgents) > 0 {
@@ -810,7 +822,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.Resources = manager
 	service.Media, service.Assets = cfg.Media, assetStore
 	service.Settings = hr.ConfigSettings{Models: append([]harness.ConfigValue(nil), cfg.Models...), ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, EnableSubagents: !cfg.DisableSubagents, DefaultSubagents: !cfg.DisableSubagents}
+	var nativeEngine *einoengine.Engine
 	if native, ok := engine.(*einoengine.Engine); ok && cfg.Engine == nil {
+		nativeEngine = native
 		background, err = newBackgroundHost(ctx, cfg, store, service, native, ledger, assetStore, manager, cfg.BackgroundWorkers)
 		if err != nil {
 			return nil, err
@@ -854,7 +868,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if err = learningStore.Start(); err != nil {
 		return nil, err
 	}
-	client = &Client{search: cfg.search, service: service, store: store, mcp: manager, skills: registry, evolution: skillEvolution, learning: learningStore, assets: assetStore, secrets: vault, budgets: ledger, background: background, retention: cfg.Retention, lock: lock, owner: hr.NewID(), agents: make(map[*agent.Agent]struct{}), closeDone: make(chan struct{})}
+	client = &Client{search: cfg.search, service: service, engine: nativeEngine, baseCfg: cfg, store: store, mcp: manager, skills: registry, evolution: skillEvolution, learning: learningStore, assets: assetStore, secrets: vault, budgets: ledger, background: background, retention: cfg.Retention, lock: lock, owner: hr.NewID(), agents: make(map[*agent.Agent]struct{}), closeDone: make(chan struct{})}
 	client.dataDir, client.skillSelection = cfg.DataDir, cfg.SkillSelection
 	if cfg.SkillSelection.Names != nil {
 		client.skillSelection.Names = append([]string{}, cfg.SkillSelection.Names...)
@@ -877,6 +891,146 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 
 // DataDirectory identifies the canonical state directory owned by this client.
 func (c *Client) DataDirectory() string { return c.dataDir }
+
+// ReloadModels validates and atomically applies updated model catalog settings
+// without draining or interrupting active runs.
+func (c *Client) ReloadModels(ctx context.Context, next Config) error {
+	done, err := c.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	c.manageMu.Lock()
+	defer c.manageMu.Unlock()
+
+	if next.ContextWindow < 0 || next.ContextWindow > 1<<30 {
+		return fmt.Errorf("%w: context window must be 0..2^30", harness.ErrInvalidInput)
+	}
+	contextWindows := make(map[string]int, len(next.ContextWindows)+1)
+	for modelID, size := range next.ContextWindows {
+		if modelID == "" || size <= 0 || size > 1<<30 {
+			return fmt.Errorf("%w: invalid context window for model %q", harness.ErrInvalidInput, modelID)
+		}
+		contextWindows[modelID] = size
+	}
+	if next.ContextWindow > 0 {
+		if next.Model == "" {
+			return fmt.Errorf("%w: context window requires a default model", harness.ErrInvalidInput)
+		}
+		contextWindows[next.Model] = next.ContextWindow
+	}
+	disableSubagents := c.baseCfg.DisableSubagents
+	if next.Subagents != nil && next.Subagents.Enabled != nil && !*next.Subagents.Enabled {
+		disableSubagents = true
+	}
+	media := harness.MediaConfig{
+		AudioModels:           slices.Clone(next.Media.AudioModels),
+		VisionModels:          slices.Clone(next.Media.VisionModels),
+		ImageGenerationModels: slices.Clone(next.Media.ImageGenerationModels),
+	}
+	routes := maps.Clone(next.ModelRoutes)
+	thinking := maps.Clone(next.ModelThinking)
+	efforts := make(map[string][]string, len(next.ModelReasoningEfforts))
+	for name, items := range next.ModelReasoningEfforts {
+		efforts[name] = slices.Clone(items)
+	}
+	outputLimits := maps.Clone(next.ModelOutputLimits)
+	models := slices.Clone(next.Models)
+
+	for name, output := range outputLimits {
+		if err := output.Validate(); err != nil {
+			return fmt.Errorf("model %q: %w", name, err)
+		}
+	}
+	for name, tcfg := range thinking {
+		provider := next.Provider
+		if route, ok := routes[name]; ok {
+			provider = route.Provider
+		}
+		if err := tcfg.Validate(provider, efforts[name]); err != nil {
+			return fmt.Errorf("model %q: %w", name, err)
+		}
+	}
+	for name, items := range efforts {
+		provider := next.Provider
+		if route, ok := routes[name]; ok {
+			provider = route.Provider
+		}
+		if err := harness.ValidateReasoningEfforts(provider, items); err != nil {
+			return fmt.Errorf("model %q: %w", name, err)
+		}
+	}
+	if next.Subagents != nil {
+		validModels := map[string]bool{next.Model: true}
+		for _, choice := range models {
+			validModels[choice.Value] = true
+		}
+		for name := range routes {
+			validModels[name] = true
+		}
+		if _, err := agentregistry.New(*next.Subagents, validModels); err != nil {
+			return fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+		}
+	}
+
+	if c.engine != nil {
+		einoCfg := einoengine.Config{
+			ProviderOwnsKey:       next.ProviderOwnsKey,
+			API:                   next.API,
+			Network:               c.baseCfg.Network,
+			Provider:              next.Provider,
+			APIKey:                next.APIKey,
+			BaseURL:               next.BaseURL,
+			Model:                 next.Model,
+			OutputTokenParameter:  next.OutputTokenParameter,
+			ModelRoutes:           routes,
+			ModelReasoningEfforts: efforts,
+			ModelThinking:         thinking,
+			ModelOutputLimits:     outputLimits,
+			Models:                models,
+			DisableSubAgent:       disableSubagents,
+			Subagents:             next.Subagents,
+			Media:                 media,
+			ContextWindows:        contextWindows,
+		}
+		if err := c.engine.ReloadModels(ctx, einoCfg); err != nil {
+			return err
+		}
+	}
+
+	c.baseCfg.ProviderOwnsKey = next.ProviderOwnsKey
+	c.baseCfg.API = next.API
+	c.baseCfg.Provider = next.Provider
+	c.baseCfg.APIKey = next.APIKey
+	c.baseCfg.BaseURL = next.BaseURL
+	c.baseCfg.Model = next.Model
+	c.baseCfg.OutputTokenParameter = next.OutputTokenParameter
+	c.baseCfg.ModelRoutes = routes
+	c.baseCfg.ModelReasoningEfforts = efforts
+	c.baseCfg.ModelThinking = thinking
+	c.baseCfg.ModelOutputLimits = outputLimits
+	c.baseCfg.Models = models
+	c.baseCfg.Media = media
+	c.baseCfg.ContextWindows = contextWindows
+	c.baseCfg.ContextWindow = next.ContextWindow
+	c.baseCfg.Subagents = next.Subagents
+	c.baseCfg.DisableSubagents = disableSubagents
+
+	if c.background != nil {
+		if err := c.background.reloadModels(c.baseCfg); err != nil {
+			return err
+		}
+	}
+
+	c.service.ReloadModels(hr.ModelRuntimeState{
+		DefaultModel:          next.Model,
+		Models:                models,
+		ModelReasoningEfforts: efforts,
+		ModelThinking:         thinking,
+		Media:                 media,
+	})
+	return nil
+}
 
 func (c *Client) operation() (func(), error) {
 	c.mu.Lock()

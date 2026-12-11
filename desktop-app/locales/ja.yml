@@ -516,6 +516,7 @@ models.no_providers_description: エージェント CLI をインストールす
 models.open_provider_settings: プロバイダー設定を開く
 models.choose: モデルを選択
 models.favorites: お気に入り
+models.independent: 個別のモデル
 models.add_favorite: お気に入りに追加
 models.remove_favorite: お気に入りから削除
 models.standard: 標準

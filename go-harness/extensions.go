@@ -671,7 +671,11 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 		}
 		out.ModelToolFactory = func(ctx context.Context, model string) ([]tool.BaseTool, error) {
-			if assetStore == nil || !cfg.Media.SupportsVision(model) {
+			media := cfg.Media
+			if cfg.mediaPolicy != nil {
+				media = cfg.mediaPolicy()
+			}
+			if assetStore == nil || !media.SupportsVision(model) {
 				return nil, nil
 			}
 			view, err := tools.ViewImageTool(func(ctx context.Context, callID, path string) (*schema.ToolResult, error) {

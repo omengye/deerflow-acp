@@ -39,9 +39,16 @@ const (
 
 // ConfigValue describes an allowlisted choice without exposing provider secrets.
 type ConfigValue struct {
-	Value       string `json:"value"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	Value       string         `json:"value"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Supplier    *ModelSupplier `json:"-"`
+}
+
+// ModelSupplier identifies a configured connection in the public model catalog.
+type ModelSupplier struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // ModelRoute is host-only configuration for an allowed session model choice.

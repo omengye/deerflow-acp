@@ -9,11 +9,15 @@ import (
 )
 
 func (e *Engine) sessionTuning(selectedModel string, session harness.Session) (*roleModelTuning, error) {
-	config := e.config.ModelThinking[selectedModel]
+	return sessionTuningWith(e.modelSnapshot(), selectedModel, session)
+}
+
+func sessionTuningWith(snap ModelCatalog, selectedModel string, session harness.Session) (*roleModelTuning, error) {
+	config := snap.ModelThinking[selectedModel]
 	if err := config.ValidateSelection(session.ThinkingMode, session.ReasoningEffort); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
 	}
-	efforts := e.config.ModelReasoningEfforts[selectedModel]
+	efforts := snap.ModelReasoningEfforts[selectedModel]
 	effort := session.ReasoningEffort
 	if !harness.ReasoningEffortAllowed(efforts, effort) {
 		return nil, fmt.Errorf("%w: reasoning effort is not configured for this model", harness.ErrInvalidInput)
@@ -22,12 +26,12 @@ func (e *Engine) sessionTuning(selectedModel string, session harness.Session) (*
 		effort = ""
 	}
 	if session.ThinkingMode == "" || session.ThinkingMode == "default" {
-		return e.roleTuning(agents.Spec{Model: selectedModel, ReasoningEffort: effort})
+		return roleTuningWith(snap, agents.Spec{Model: selectedModel, ReasoningEffort: effort})
 	}
 	enabled := session.ThinkingMode == "on"
-	provider := e.config.Provider
-	api := e.config.API
-	if route, ok := e.config.ModelRoutes[selectedModel]; ok {
+	provider := snap.Provider
+	api := snap.API
+	if route, ok := snap.ModelRoutes[selectedModel]; ok {
 		provider = route.Provider
 		api = route.API
 	}

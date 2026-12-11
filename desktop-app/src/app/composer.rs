@@ -1113,10 +1113,7 @@ impl Waku {
         let search_query = self.model_search.read(cx).content().to_owned();
         let normalized_query = search_query.trim().to_ascii_lowercase();
         let searching = !normalized_query.is_empty();
-        let selected_tab = self.model_picker_tab;
         let selected_model = selected_model.map(str::to_owned);
-        let probes = self.probes.clone();
-        let disabled_providers = self.state.disabled_providers.clone();
         let pending_discoveries = self.provider_model_discoveries_pending.clone();
         let favorites = self.state.favorite_models.clone();
         let weak = cx.entity().downgrade();
@@ -1156,10 +1153,8 @@ impl Waku {
                             } else {
                                 provider
                             };
-                        this.model_picker_tab = ModelPickerTab::Provider(provider);
-                        // Opening re-runs the tab's catalog discovery so models
-                        // authored since launch appear without a restart; the
-                        // other rails refresh when selected, not all at once.
+                        this.model_picker_tab = None;
+                        // All suppliers served by this provider share a discovery.
                         this.refresh_provider_model_discovery(provider);
                         this.model_picker_highlight = None;
                         reset_search.update(cx, |search, cx| search.clear(cx));
@@ -1202,13 +1197,18 @@ impl Waku {
         // Built out here rather than in the body so the key handler and the
         // rendered rows index one ordering and cannot disagree about what
         // `enter` selects.
+        let (rail_tabs, selected_tab) = if handle.is_open() {
+            self.model_picker_groups()
+        } else {
+            (Vec::new(), ModelPickerTab::Favorites)
+        };
         let available_models = Rc::new(if handle.is_open() {
             visible_picker_models(
-                &probes,
+                &self.probes,
                 &favorites,
-                &disabled_providers,
+                &self.state.disabled_providers,
                 locked_provider,
-                selected_tab,
+                &selected_tab,
                 &normalized_query,
             )
         } else {
@@ -1218,6 +1218,7 @@ impl Waku {
             .model_picker_highlight
             .filter(|index| *index < available_models.len());
         let scroll = self.model_picker_scroll.clone();
+        let tab_scroll = self.model_picker_tab_scroll.clone();
         let scrollbar_state = self.model_picker_scrollbar.clone();
 
         // With nothing to pick from, naming a model the app cannot run would
@@ -1251,13 +1252,15 @@ impl Waku {
                 }
 
                 let mut sidebar = div()
-                    .w(px(50.0))
+                    .id("model-picker-tabs")
+                    .w(px(120.0))
                     .h_full()
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .gap(px(4.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&tab_scroll)
+                    .gap(px(3.0))
                     .p(px(5.0))
                     .rounded_tl(px(12.0))
                     .rounded_bl(px(12.0))
@@ -1265,99 +1268,55 @@ impl Waku {
                     .border_r_1()
                     .border_color(theme.border);
 
-                let favorites_selected = selected_tab == ModelPickerTab::Favorites && !searching;
-                let favorite_weak = weak.clone();
-                sidebar = sidebar
-                    .child(
-                        div()
-                            .id("model-tab-favorites")
-                            .w(px(38.0))
-                            .h(px(38.0))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_default()
-                            .when(favorites_selected, |element| {
-                                element.bg(theme.overlay_strong)
-                            })
-                            .hover(|element| element.bg(theme.overlay))
-                            .child(icon(
-                                "icons/star.svg",
-                                17.0,
-                                if favorites_selected {
-                                    theme.text
-                                } else {
-                                    theme.text_tertiary
-                                },
-                            ))
-                            .on_click(move |_, _, cx| {
-                                let _ = favorite_weak.update(cx, |this, cx| {
-                                    this.select_model_picker_tab_from_rail(
-                                        ModelPickerTab::Favorites,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(div().w(px(34.0)).h(px(1.0)).my(px(3.0)).bg(theme.border));
-
-                // One predicate with the `tab` cycle, so clicking and cycling
-                // agree on which tabs are usable.
-                let rail_tabs = visible_picker_tabs(&probes, &disabled_providers, locked_provider);
-                for kind in ProviderKind::ALL {
-                    // A provider with no CLI on the machine, or one switched
-                    // off in the Providers settings, leaves the rail entirely
-                    // rather than sitting there dimmed: a tab that can never
-                    // open only advertises a choice settings already ruled
-                    // out. Being locked out by the current session is a
-                    // different claim — that tab stays, dimmed, because it is
-                    // true only until the next session.
-                    if !picker_rail_shows_provider(
-                        &probes,
-                        &disabled_providers,
-                        locked_provider,
-                        kind,
-                    ) {
-                        continue;
-                    }
-                    let usable = rail_tabs.contains(&ModelPickerTab::Provider(kind));
-                    let selected = selected_tab == ModelPickerTab::Provider(kind) && !searching;
+                for group in &rail_tabs {
+                    let tab = group.tab.clone();
+                    let selected = tab == selected_tab && !searching;
+                    let id = match &tab {
+                        ModelPickerTab::Favorites => "model-tab-favorites".to_owned(),
+                        ModelPickerTab::Provider(kind) => format!("model-tab-{}", kind.id()),
+                        ModelPickerTab::Supplier(id) => format!("model-tab-supplier-{id}"),
+                    };
                     let tab_weak = weak.clone();
                     sidebar = sidebar.child(
                         div()
-                            .id(SharedString::from(format!("model-tab-{}", kind.id())))
-                            .w(px(38.0))
-                            .h(px(38.0))
+                            .id(SharedString::from(id))
+                            .w_full()
+                            .h(px(34.0))
+                            .flex_none()
+                            .px(px(8.0))
                             .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(6.0))
                             .cursor_default()
-                            .when(selected, |element| element.bg(theme.overlay_strong))
-                            .when(!usable, |element| element.opacity(0.35))
-                            .when(usable, |element| {
-                                element.hover(|element| element.bg(theme.overlay)).on_click(
-                                    move |_, _, cx| {
-                                        let _ = tab_weak.update(cx, |this, cx| {
-                                            this.select_model_picker_tab_from_rail(
-                                                ModelPickerTab::Provider(kind),
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                )
+                            .text_size(sp(12.5))
+                            .text_color(if selected {
+                                theme.text
+                            } else {
+                                theme.text_secondary
                             })
-                            .child(provider_mark(
-                                &theme,
-                                kind,
-                                18.0,
-                                provider_color(&theme, kind).opacity(if selected {
-                                    1.0
-                                } else {
-                                    0.82
-                                }),
-                            )),
+                            .tooltip(Tooltip::text(group.label.clone()))
+                            .when(selected, |el| {
+                                el.bg(theme.overlay_strong)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!group.enabled, |el| el.opacity(0.35))
+                            .when(tab == ModelPickerTab::Favorites, |el| {
+                                el.mb(px(4.0)).child(icon(
+                                    "icons/star.svg",
+                                    15.0,
+                                    theme.text_secondary,
+                                ))
+                            })
+                            .child(div().min_w_0().truncate().child(group.label.clone()))
+                            .when(group.enabled, |el| {
+                                el.hover(|el| el.bg(theme.overlay))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = tab_weak.update(cx, |this, cx| {
+                                            this.select_model_picker_tab_from_rail(tab.clone(), cx);
+                                        });
+                                    })
+                            }),
                     );
                 }
 
@@ -1394,13 +1353,12 @@ impl Waku {
                         tr!("models.none_found")
                     } else if selected_tab == ModelPickerTab::Favorites {
                         tr!("models.favorite_hint")
-                    } else if matches!(
-                        selected_tab,
-                        ModelPickerTab::Provider(provider)
-                            if pending_discoveries.contains(&provider)
-                    ) {
+                    } else if selected_tab
+                        .provider()
+                        .is_some_and(|kind| pending_discoveries.contains(&kind))
+                    {
                         tr!("models.loading")
-                    } else if selected_tab == ModelPickerTab::Provider(ProviderKind::DeerFlow) {
+                    } else if selected_tab.provider() == Some(ProviderKind::DeerFlow) {
                         "DeerFlow 尚未提供可切换的模型；请在模型设置中检查并应用配置。".into()
                     } else {
                         tr!("models.none_reported")
@@ -1431,6 +1389,18 @@ impl Waku {
                     let favorite_model_id = model.id.clone();
                     let favorite_weak = weak.clone();
                     let subtitle = model_picker_subtitle(kind, model.sub_provider.as_deref());
+                    let name = if !searching && matches!(selected_tab, ModelPickerTab::Supplier(_))
+                    {
+                        model
+                            .supplier
+                            .as_ref()
+                            .and_then(|supplier| {
+                                model.name.strip_prefix(&supplier.name)?.strip_prefix(" / ")
+                            })
+                            .unwrap_or(&model.name)
+                    } else {
+                        &model.name
+                    };
                     rows = rows.child(
                         div()
                             .id(SharedString::from(format!(
@@ -1468,7 +1438,7 @@ impl Waku {
                                             .text_size(sp(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.text)
-                                            .child(SharedString::from(model.name.clone())),
+                                            .child(SharedString::from(name.to_owned())),
                                     )
                                     .child(
                                         div()
@@ -1609,7 +1579,7 @@ impl Waku {
                                     .child(scrollbar::vertical(&scroll, &scrollbar_state)),
                             )
                             .when(
-                                selected_tab == ModelPickerTab::Provider(ProviderKind::DeerFlow)
+                                selected_tab.provider() == Some(ProviderKind::DeerFlow)
                                     && !searching,
                                 |content| {
                                     let settings_weak = weak.clone();
@@ -1677,20 +1647,28 @@ impl Waku {
         if !self.model_search.read(cx).content().trim().is_empty() {
             return;
         }
-        let locked_provider = self
-            .selected_session()
-            .filter(|session| !session.messages.is_empty())
-            .map(|session| session.provider);
-        let tabs = visible_picker_tabs(
-            &self.probes,
-            &self.state.disabled_providers,
-            locked_provider,
-        );
-        let current = tabs.iter().position(|tab| *tab == self.model_picker_tab);
+        let (groups, selected) = self.model_picker_groups();
+        let tabs: Vec<_> = groups.into_iter().filter(|group| group.enabled).collect();
+        let current = tabs.iter().position(|group| group.tab == selected);
         let Some(next) = next_picker_highlight(current, tabs.len(), key) else {
             return;
         };
-        self.select_model_picker_tab(tabs[next], cx);
+        self.select_model_picker_tab(tabs[next].tab.clone(), cx);
+    }
+
+    fn model_picker_groups(&self) -> (Vec<ModelPickerGroup>, ModelPickerTab) {
+        let session = self.selected_session();
+        let locked = session
+            .filter(|session| !session.messages.is_empty())
+            .map(|session| session.provider);
+        let groups = visible_picker_groups(&self.probes, &self.state.disabled_providers, locked);
+        let selected = active_picker_tab(
+            &groups,
+            self.model_picker_tab.as_ref(),
+            session.map(|session| session.provider).unwrap_or_default(),
+            session.and_then(|session| self.model_metadata_for_session(session)),
+        );
+        (groups, selected)
     }
 
     /// Bring the current model's row into view whenever the picker shows the
@@ -1708,12 +1686,16 @@ impl Waku {
         let locked_provider = session
             .filter(|session| !session.messages.is_empty())
             .map(|session| session.provider);
+        let (groups, tab) = self.model_picker_groups();
+        if let Some(index) = groups.iter().position(|group| group.tab == tab) {
+            self.model_picker_tab_scroll.scroll_to_item(index);
+        }
         let index = visible_picker_models(
             &self.probes,
             &self.state.favorite_models,
             &self.state.disabled_providers,
             locked_provider,
-            self.model_picker_tab,
+            &tab,
             "",
         )
         .iter()
@@ -4030,25 +4012,88 @@ pub(super) fn next_picker_highlight(
     }
 }
 
-/// The sidebar tabs the picker can land on, in rail order: favorites first,
-/// then every installed provider a new session may use.
-///
-/// Shared by the rail's click gating and by `tab`'s cycle handler so the two
-/// agree on which tabs are usable. A locked session keeps its own provider
-/// usable even if it was switched off afterwards — disabling is for new work —
-/// while every other provider drops out for the lock's duration.
-pub(super) fn visible_picker_tabs(
+pub(super) struct ModelPickerGroup {
+    pub(super) tab: ModelPickerTab,
+    pub(super) label: String,
+    pub(super) enabled: bool,
+}
+
+/// Keep supplier order stable across mouse and keyboard navigation. A session
+/// locks to its ACP provider, so every supplier on that provider stays usable.
+pub(super) fn visible_picker_groups(
     probes: &[ProviderProbe],
     disabled_providers: &[ProviderKind],
     locked_provider: Option<ProviderKind>,
-) -> Vec<ModelPickerTab> {
-    let mut tabs = vec![ModelPickerTab::Favorites];
-    tabs.extend(ProviderKind::ALL.into_iter().filter_map(|kind| {
-        let drawn = picker_rail_shows_provider(probes, disabled_providers, locked_provider, kind);
-        let allowed = locked_provider.is_none() || locked_provider == Some(kind);
-        (drawn && allowed).then_some(ModelPickerTab::Provider(kind))
-    }));
-    tabs
+) -> Vec<ModelPickerGroup> {
+    let mut groups = vec![ModelPickerGroup {
+        tab: ModelPickerTab::Favorites,
+        label: tr!("models.favorites"),
+        enabled: true,
+    }];
+    for kind in ProviderKind::ALL {
+        let Some(probe) = picker_rail_probe(probes, disabled_providers, locked_provider, kind)
+        else {
+            continue;
+        };
+        let enabled = locked_provider.is_none_or(|locked| locked == kind);
+        let mut seen_ids = HashSet::new();
+        let suppliers: Vec<_> = probe
+            .models
+            .iter()
+            .filter_map(|model| model.supplier.as_ref())
+            .filter(|supplier| seen_ids.insert(&supplier.id))
+            .collect();
+        let mut name_counts = HashMap::new();
+        for supplier in &suppliers {
+            *name_counts.entry(&supplier.name).or_insert(0) += 1;
+        }
+        for supplier in suppliers {
+            let label = if name_counts[&supplier.name] > 1 {
+                format!("{} ({})", supplier.name, supplier.id)
+            } else {
+                supplier.name.clone()
+            };
+            groups.push(ModelPickerGroup {
+                tab: ModelPickerTab::Supplier(supplier.id.clone()),
+                label,
+                enabled,
+            });
+        }
+        if probe.models.is_empty() || probe.models.iter().any(|model| model.supplier.is_none()) {
+            groups.push(ModelPickerGroup {
+                tab: ModelPickerTab::Provider(kind),
+                label: if kind == ProviderKind::DeerFlow && !probe.models.is_empty() {
+                    tr!("models.independent")
+                } else {
+                    kind.short_name().to_owned()
+                },
+                enabled,
+            });
+        }
+    }
+    groups
+}
+
+pub(super) fn active_picker_tab(
+    groups: &[ModelPickerGroup],
+    requested: Option<&ModelPickerTab>,
+    provider: ProviderKind,
+    current_model: Option<&ProviderModel>,
+) -> ModelPickerTab {
+    let mut tabs = groups
+        .iter()
+        .filter(|group| group.enabled)
+        .map(|group| &group.tab);
+    tabs.clone()
+        .find(|tab| Some(*tab) == requested)
+        .or_else(|| {
+            tabs.clone()
+                .find(|tab| current_model.is_some_and(|model| tab.contains_model(provider, model)))
+        })
+        .or_else(|| tabs.clone().find(|tab| tab.provider() == Some(provider)))
+        .or_else(|| tabs.find(|tab| tab.provider().is_some()))
+        .cloned()
+        .unwrap_or(ModelPickerTab::Favorites)
 }
 
 /// The picker's whole body when nothing can back a session: no agent CLI
@@ -4166,17 +4211,19 @@ fn open_provider_settings_from_picker(
 /// not a catalog of everything Waku can speak to. A session locked to a
 /// provider switched off afterwards keeps its own tab, since the picker is
 /// that session's only route to another model.
-pub(super) fn picker_rail_shows_provider(
-    probes: &[ProviderProbe],
+pub(super) fn picker_rail_probe<'a>(
+    probes: &'a [ProviderProbe],
     disabled_providers: &[ProviderKind],
     locked_provider: Option<ProviderKind>,
     kind: ProviderKind,
-) -> bool {
-    let installed = probes
-        .iter()
-        .any(|probe| probe.provider == kind && probe.installed);
+) -> Option<&'a ProviderProbe> {
     let switched_off = disabled_providers.contains(&kind) && locked_provider != Some(kind);
-    kind.is_available() && installed && !switched_off
+    if !kind.is_available() || switched_off {
+        return None;
+    }
+    probes
+        .iter()
+        .find(|probe| probe.provider == kind && probe.installed)
 }
 
 pub(super) fn model_picker_subtitle(provider: ProviderKind, sub_provider: Option<&str>) -> String {
@@ -4203,7 +4250,7 @@ pub(super) fn picker_has_no_providers(
 ) -> bool {
     detection_settled
         && !ProviderKind::ALL.into_iter().any(|kind| {
-            picker_rail_shows_provider(probes, disabled_providers, locked_provider, kind)
+            picker_rail_probe(probes, disabled_providers, locked_provider, kind).is_some()
         })
 }
 
@@ -4216,7 +4263,7 @@ pub(super) fn visible_picker_models(
     favorites: &[FavoriteModel],
     disabled_providers: &[ProviderKind],
     locked_provider: Option<ProviderKind>,
-    selected_tab: ModelPickerTab,
+    selected_tab: &ModelPickerTab,
     normalized_query: &str,
 ) -> Vec<(ProviderKind, ProviderModel)> {
     let searching = !normalized_query.is_empty();
@@ -4227,7 +4274,6 @@ pub(super) fn visible_picker_models(
             probe
                 .models
                 .iter()
-                .cloned()
                 .map(move |model| (probe.provider, model))
         })
         .filter(|(kind, _)| locked_provider.is_none() || locked_provider == Some(*kind))
@@ -4237,11 +4283,15 @@ pub(super) fn visible_picker_models(
         .filter(|(kind, model)| {
             if searching {
                 let searchable = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     model.name,
                     model.id,
                     kind.short_name(),
-                    model.sub_provider.as_deref().unwrap_or("")
+                    model.sub_provider.as_deref().unwrap_or(""),
+                    model
+                        .supplier
+                        .as_ref()
+                        .map_or("", |supplier| supplier.name.as_str())
                 )
                 .to_ascii_lowercase();
                 return normalized_query
@@ -4252,11 +4302,12 @@ pub(super) fn visible_picker_models(
                 ModelPickerTab::Favorites => favorites
                     .iter()
                     .any(|favorite| favorite.provider == *kind && favorite.model == model.id),
-                ModelPickerTab::Provider(provider) => provider == *kind,
+                tab => tab.contains_model(*kind, model),
             }
         })
+        .map(|(kind, model)| (kind, model.clone()))
         .collect::<Vec<_>>();
-    if !searching && selected_tab == ModelPickerTab::Favorites {
+    if !searching && *selected_tab == ModelPickerTab::Favorites {
         models.sort_by_key(|(kind, model)| {
             favorites
                 .iter()

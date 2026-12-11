@@ -70,6 +70,7 @@ fn draft() -> Value {
     let models =
         ["primary", "secondary", "tertiary"].map(|id| fresh_model(&provider, id, &mut names));
     let mut fields = vec![
+        ("/default_model".to_owned(), "string"),
         ("/models".to_owned(), "model_catalog"),
         ("/models/*/display_name".to_owned(), "string"),
         ("/model_providers".to_owned(), "provider_catalog"),
@@ -273,5 +274,36 @@ fn model_settings_row_and_batch_removal(cx: &mut TestAppContext) {
             state.inputs[display_name.slot.unwrap()].read(cx).content(),
             "Legacy model"
         );
+    });
+
+    // The same standalone model can be chosen as the default from Common settings.
+    app.update(cx, |app, cx| {
+        app.settings_page = Some(SettingsPage::DeerFlow);
+        app.deerflow_select_section(Section::Common, cx);
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let legacy = visual
+        .debug_bounds("df-default-model-legacy-config")
+        .unwrap();
+    visual.simulate_click(legacy.center(), Modifiers::none());
+    visual.update(|window, cx| {
+        let state = &app.read(cx).deerflow_settings;
+        let projected = document_with_model_names(
+            state.draft.as_ref().unwrap(),
+            &state.pending_model_names,
+        )
+        .unwrap();
+        assert_eq!(projected["default_model"], "legacy-config");
+        assert_eq!(
+            state.saved_draft.as_ref().unwrap()["default_model"],
+            "primary"
+        );
+        window.draw(cx).clear(cx);
+    });
+    let clear = visual.debug_bounds("df-default-clear").unwrap();
+    visual.simulate_click(clear.center(), Modifiers::none());
+    visual.update(|_, cx| {
+        let state = &app.read(cx).deerflow_settings;
+        assert_eq!(state.draft.as_ref().unwrap()["default_model"], "");
     });
 }

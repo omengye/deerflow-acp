@@ -13,6 +13,32 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 )
 
+func TestUnspecifiedDefaultModelRoundTrip(t *testing.T) {
+	options := setup(t)
+	doc := run(t, options, "snapshot", nil)
+	for _, choice := range []string{"second", "", "first"} {
+		doc["default_model"] = choice
+		run(t, options, "save", doc)
+		doc = run(t, options, "snapshot", nil)
+		if doc["default_model"] != choice {
+			t.Fatalf("reloaded default = %q, want %q", doc["default_model"], choice)
+		}
+		if choice == "" {
+			var cfg deerflow.Config
+			connections := 0
+			if _, err := launch.ApplyConfig(options.Config, &cfg, &connections, nil); err != nil || cfg.Model != "gpt-a" {
+				t.Fatalf("implicit first model = %q, err = %v", cfg.Model, err)
+			}
+		}
+	}
+	for _, invalid := range []any{"unknown-model", nil} {
+		doc["default_model"] = invalid
+		if _, err := Run(options, "validate", mustJSON(t, doc)); err == nil {
+			t.Fatalf("accepted invalid default model %v", invalid)
+		}
+	}
+}
+
 func TestNativeModelAndRoleSettingsRoundTrip(t *testing.T) {
 	options := setup(t)
 	doc := run(t, options, "snapshot", nil)

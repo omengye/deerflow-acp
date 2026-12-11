@@ -50,12 +50,62 @@ type backgroundHost struct {
 	policy              string
 	legacyPolicy        string
 	roleV2Policy        string
+	policies            atomic.Pointer[backgroundPolicies]
 	resourceMu          sync.Mutex
 	resourceAdmission   sync.RWMutex
 	resourceAttempts    map[string]*backgroundResourceAttempt
 }
 
+type backgroundPolicies struct {
+	policy       string
+	roleV2Policy string
+	legacyPolicy string
+}
+
 type backgroundSpecKey struct{}
+
+func (h *backgroundHost) currentPolicies() backgroundPolicies {
+	if p := h.policies.Load(); p != nil {
+		return *p
+	}
+	return backgroundPolicies{
+		policy:       h.policy,
+		roleV2Policy: h.roleV2Policy,
+		legacyPolicy: h.legacyPolicy,
+	}
+}
+
+func (h *backgroundHost) reloadModels(cfg Config) error {
+	policy, err := backgroundHostPolicyVersion(cfg, 3)
+	if err != nil {
+		return err
+	}
+	roleV2Policy, err := backgroundHostPolicy(cfg)
+	if err != nil {
+		return err
+	}
+	legacy := cfg
+	legacy.Subagents = nil
+	legacyPolicy, err := backgroundHostPolicy(legacy)
+	if err != nil {
+		return err
+	}
+	snapshot := backgroundPolicies{
+		policy:       policy,
+		roleV2Policy: roleV2Policy,
+		legacyPolicy: legacyPolicy,
+	}
+	h.policies.Store(&snapshot)
+	h.runtime.SetContinuationPolicies(policy, map[int]string{
+		1: legacyPolicy,
+		2: roleV2Policy,
+		3: policy,
+		4: policy,
+		5: policy,
+		6: policy,
+	})
+	return nil
+}
 
 func backgroundHostPolicy(cfg Config) (string, error) {
 	return backgroundHostPolicyVersion(cfg, 1)
@@ -119,6 +169,9 @@ func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, run
 	}
 	runtime.ContinuationHostPolicy = h.policy
 	runtime.ContinuationHostPolicies = map[int]string{1: h.legacyPolicy, 2: h.roleV2Policy, 3: h.policy, 4: h.policy, 5: h.policy, 6: h.policy}
+	initialPolicies := backgroundPolicies{policy: h.policy, roleV2Policy: h.roleV2Policy, legacyPolicy: h.legacyPolicy}
+	h.policies.Store(&initialPolicies)
+	runtime.SetContinuationPolicies(h.policy, runtime.ContinuationHostPolicies)
 	if h.specs, err = hr.NewBackgroundExecutionStore(ctx, runtime.Store); err != nil {
 		return nil, err
 	}
@@ -195,17 +248,18 @@ func (h *backgroundHost) Validate(ctx context.Context, binding background.Bindin
 	if err != nil {
 		return err
 	}
-	wantVersion, wantPolicy := backgroundAgentVersion, h.legacyPolicy
+	policies := h.currentPolicies()
+	wantVersion, wantPolicy := backgroundAgentVersion, policies.legacyPolicy
 	if spec.Version == 2 {
-		wantVersion, wantPolicy = backgroundRoleVersion, h.roleV2Policy
+		wantVersion, wantPolicy = backgroundRoleVersion, policies.roleV2Policy
 	} else if spec.Version == 3 {
-		wantVersion, wantPolicy = backgroundCatalogVersion, h.policy
+		wantVersion, wantPolicy = backgroundCatalogVersion, policies.policy
 	} else if spec.Version == 4 {
-		wantVersion, wantPolicy = backgroundTreeVersion, h.policy
+		wantVersion, wantPolicy = backgroundTreeVersion, policies.policy
 	} else if spec.Version == 5 {
-		wantVersion, wantPolicy = backgroundMixedVersion, h.policy
+		wantVersion, wantPolicy = backgroundMixedVersion, policies.policy
 	} else if spec.Version == 6 {
-		wantVersion, wantPolicy = hr.BackgroundContinuationAgentVersion, h.policy
+		wantVersion, wantPolicy = hr.BackgroundContinuationAgentVersion, policies.policy
 	}
 	if spec.HostPolicy != wantPolicy || binding.AgentVersion != wantVersion || spec.AgentVersion != wantVersion || binding.ExecutionContract != contract {
 		return harness.ErrTaskOriginConflict

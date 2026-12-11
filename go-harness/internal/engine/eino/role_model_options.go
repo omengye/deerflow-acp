@@ -20,12 +20,16 @@ type roleModelTuning struct {
 }
 
 func (e *Engine) roleTuning(spec agents.Spec) (*roleModelTuning, error) {
-	provider := strings.ToLower(e.config.Provider)
-	api := e.config.API
-	if spec.Model == e.config.Model && e.config.ChatModel != nil {
+	return roleTuningWith(e.modelSnapshot(), spec)
+}
+
+func roleTuningWith(snap ModelCatalog, spec agents.Spec) (*roleModelTuning, error) {
+	provider := strings.ToLower(snap.Provider)
+	api := snap.API
+	if spec.Model == snap.Model && snap.ChatModelInjected {
 		provider = "injected"
 	}
-	if route, ok := e.config.ModelRoutes[spec.Model]; ok {
+	if route, ok := snap.ModelRoutes[spec.Model]; ok {
 		provider = strings.ToLower(route.Provider)
 		api = route.API
 	}

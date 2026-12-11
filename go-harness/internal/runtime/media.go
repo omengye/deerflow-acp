@@ -60,8 +60,9 @@ func (s *Service) ImageInputEnabled() bool {
 	if s.Assets == nil {
 		return false
 	}
+	media := s.CurrentMedia()
 	for _, model := range s.modelOptions() {
-		if s.Media.SupportsVision(model.Value) {
+		if media.SupportsVision(model.Value) {
 			return true
 		}
 	}
@@ -72,8 +73,9 @@ func (s *Service) AudioInputEnabled() bool {
 	if s.Assets == nil {
 		return false
 	}
+	media := s.CurrentMedia()
 	for _, model := range s.modelOptions() {
-		if s.Media.SupportsAudio(model.Value) {
+		if media.SupportsAudio(model.Value) {
 			return true
 		}
 	}

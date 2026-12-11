@@ -7,7 +7,7 @@ use agent_client_protocol::schema::v1::{SessionConfigKind, SessionConfigOption, 
 use agent_client_protocol::UntypedMessage;
 use serde_json::{Value, json};
 
-use crate::model::{ProviderKind, ProviderModel, ProviderModelOption};
+use crate::model::{ModelSupplier, ProviderKind, ProviderModel, ProviderModelOption};
 
 // An explicitly started portable DeerFlow may still be warming its catalog.
 // Background discovery waits for it, but must never start a stopped service.
@@ -22,6 +22,23 @@ pub(crate) fn parse_deerflow_models(options: &[SessionConfigOption]) -> Vec<Prov
     };
     let mut models = crate::driver::parse_acp_config_models(model_option);
     let metadata = serde_json::to_value(model_option).unwrap_or_default();
+    let suppliers = metadata.pointer("/_meta/deerflow/modelSuppliers");
+    for model in &mut models {
+        model.supplier = match suppliers {
+            Some(suppliers) => suppliers
+                .get(&model.id)
+                .and_then(|value| serde::Deserialize::deserialize(value).ok()),
+            // Older services encoded the supplier only in the display label.
+            None => model
+                .name
+                .split_once(" / ")
+                .filter(|(name, _)| !name.trim().is_empty())
+                .map(|(name, _)| ModelSupplier {
+                    id: name.to_owned(),
+                    name: name.to_owned(),
+                }),
+        };
+    }
     if let Some(capabilities) = metadata.pointer("/_meta/deerflow/reasoningEfforts") {
         for model in &mut models {
             if let Some(efforts) = capabilities.get(&model.id).and_then(Value::as_array)
@@ -203,6 +220,33 @@ pub(crate) fn display_name_from_slug(slug: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deerflow_model_suppliers_follow_the_configured_connection() {
+        let mut catalog = json!({
+            "id":"model","name":"Model","type":"select","currentValue":"workbuddy/a",
+            "options":[
+                {"value":"workbuddy/a","name":"magpie / Alpha"},
+                {"value":"deerflow-config:b","name":"cucloud / Alpha"},
+                {"value":"standalone","name":"Local / experiment"}
+            ],
+            "_meta":{"deerflow":{"modelSuppliers":{
+                "workbuddy/a":{"id":"p1","name":"magpie"},
+                "deerflow-config:b":{"id":"p2","name":"cucloud"}
+            }}}
+        });
+        let parse = |value| parse_deerflow_models(&[serde_json::from_value(value).unwrap()]);
+        let models = parse(catalog.clone());
+        assert_eq!(models[0].supplier.as_ref().unwrap().id, "p1");
+        assert_eq!(models[0].sub_provider.as_deref(), Some("Workbuddy"));
+        assert_eq!(models[1].supplier.as_ref().unwrap().name, "cucloud");
+        assert!(models[2].supplier.is_none());
+
+        catalog.as_object_mut().unwrap().remove("_meta");
+        let legacy = parse(catalog);
+        assert_eq!(legacy[0].supplier.as_ref().unwrap().id, "magpie");
+        assert_eq!(legacy[1].supplier.as_ref().unwrap().id, "cucloud");
+    }
 
     #[test]
     fn session_reasoning_catalog_is_scoped_to_each_model() {

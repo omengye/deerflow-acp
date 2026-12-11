@@ -75,8 +75,8 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	defaultModel := str(document, "default_model", "")
-	if !names[defaultModel] {
+	defaultModel, ok := document["default_model"].(string)
+	if !ok || (defaultModel != "" && !names[defaultModel]) {
 		return nil, errors.New("默认模型必须引用已配置模型")
 	}
 	runtime, err := requireObject(document, "runtime")

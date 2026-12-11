@@ -1018,6 +1018,8 @@ models.choose:
   en: Choose model
 models.favorites:
   en: Favorites
+models.independent:
+  en: Standalone models
 models.add_favorite:
   en: Add to favorites
 models.remove_favorite:

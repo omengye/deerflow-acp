@@ -878,7 +878,12 @@ impl DeerFlowService {
                 if operation == "save-and-apply" {
                     save_and_apply(
                         || paths.save_config_document("save", &input),
-                        || self.begin_apply(&paths, ApplyIntent::Restart),
+                        |document| {
+                            self.apply_or_hot_reload(
+                                &paths,
+                                document["external_agents_effective_revision"].as_str(),
+                            )
+                        },
                     )
                 } else {
                     paths.save_config_document("save", &input)
@@ -889,7 +894,15 @@ impl DeerFlowService {
             "status" => Ok(self.status(&paths)),
             "apply" => {
                 let _guard = self.state.mutation.lock();
-                self.begin_apply(&paths, ApplyIntent::Restart)
+                let expected_acp_revision = paths
+                    .config_snapshot()
+                    .ok()
+                    .and_then(|doc| {
+                        doc["external_agents_effective_revision"]
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                self.apply_or_hot_reload(&paths, expected_acp_revision.as_deref())
             }
             "cancel-apply" => {
                 self.state.cancel.store(true, Ordering::Release);
@@ -1032,17 +1045,71 @@ impl DeerFlowService {
         }
         Ok(())
     }
+
+    fn apply_or_hot_reload(
+        &self,
+        paths: &Paths,
+        expected_acp_revision: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(status) = self.try_reload_models(paths, expected_acp_revision)? {
+            return Ok(status);
+        }
+        self.begin_apply(paths, ApplyIntent::Restart)
+    }
+
+    fn try_reload_models(
+        &self,
+        paths: &Paths,
+        expected_acp_revision: Option<&str>,
+    ) -> Result<Option<Value>> {
+        if self.state.applying.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if paths.bridge_command("--status", None).is_err() {
+            return Ok(None);
+        }
+        paths.verify_running_data_directory(true)?;
+        let mut payload = json!({"operation": "models.reload"});
+        if let Some(revision) = expected_acp_revision.filter(|s| !s.trim().is_empty()) {
+            payload["expected_acp_agents_revision"] = json!(revision);
+        }
+        let envelope = paths.manage_envelope(&payload)?;
+        if !classify_models_reload_envelope(&envelope)? {
+            return Ok(None);
+        }
+        self.state.applied_generation.fetch_add(1, Ordering::AcqRel);
+        *self.state.apply_error.lock() = None;
+        let mut status = self.status(paths);
+        status["hot_reloaded"] = json!(true);
+        Ok(Some(status))
+    }
+}
+
+fn classify_models_reload_envelope(envelope: &Value) -> Result<bool> {
+    if envelope["ok"] == true {
+        return Ok(true);
+    }
+    if matches!(
+        envelope["code"].as_str(),
+        Some("restart_required" | "unsupported_operation")
+    ) {
+        return Ok(false);
+    }
+    bail!(
+        "{}",
+        envelope["error"].as_str().unwrap_or("模型热更新失败")
+    );
 }
 
 fn save_and_apply(
     save: impl FnOnce() -> Result<Value>,
-    apply: impl FnOnce() -> Result<Value>,
+    apply: impl FnOnce(&Value) -> Result<Value>,
 ) -> Result<Value> {
     let document = save()?;
     // A failed restart must never disguise a successful save. Return the new
     // revision so the user can retry application without resaving a stale draft.
-    let status =
-        apply().unwrap_or_else(|error| json!({"applying":false,"apply_error":error.to_string()}));
+    let status = apply(&document)
+        .unwrap_or_else(|error| json!({"applying":false,"apply_error":error.to_string()}));
     Ok(json!({"document":document,"status":status}))
 }
 
@@ -1587,7 +1654,7 @@ mod tests {
     fn invalid_save_never_applies() {
         let result = save_and_apply(
             || bail!("invalid model"),
-            || panic!("must not restart on invalid save"),
+            |_| panic!("must not restart on invalid save"),
         );
         assert_eq!(result.unwrap_err().to_string(), "invalid model");
     }
@@ -1596,7 +1663,7 @@ mod tests {
     fn saved_revision_is_returned_even_when_application_fails() {
         let result = save_and_apply(
             || Ok(json!({"config_revision":"saved","models":[]})),
-            || bail!("restart failed"),
+            |_| bail!("restart failed"),
         )
         .unwrap();
         assert_eq!(result["document"]["config_revision"], "saved");
@@ -1612,7 +1679,7 @@ mod tests {
                 saved.set(true);
                 Ok(json!({"config_revision":"new"}))
             },
-            || {
+            |_| {
                 assert!(saved.get());
                 Ok(json!({"applying":true}))
             },
@@ -1620,6 +1687,49 @@ mod tests {
         .unwrap();
         assert_eq!(result["document"]["config_revision"], "new");
         assert_eq!(result["status"]["applying"], true);
+    }
+
+    #[test]
+    fn models_reload_envelope_classifies_hot_reload_restart_and_errors() {
+        assert!(classify_models_reload_envelope(&json!({"ok":true,"data":{}})).unwrap());
+        assert!(
+            !classify_models_reload_envelope(&json!({
+                "ok":false,
+                "code":"restart_required",
+                "error":"non-model config changed"
+            }))
+            .unwrap()
+        );
+        assert!(
+            !classify_models_reload_envelope(&json!({
+                "ok":false,
+                "code":"unsupported_operation",
+                "error":"unknown manage operation"
+            }))
+            .unwrap()
+        );
+        let err = classify_models_reload_envelope(&json!({
+            "ok":false,
+            "code":"invalid_config",
+            "error":"missing api_key"
+        }))
+        .unwrap_err();
+        assert_eq!(err.to_string(), "missing api_key");
+    }
+
+    #[test]
+    fn save_and_apply_returns_hot_reloaded_status_immediately() {
+        let result = save_and_apply(
+            || Ok(json!({"config_revision":"rev-2","external_agents_effective_revision":"acp-1"})),
+            |document| {
+                assert_eq!(document["external_agents_effective_revision"], "acp-1");
+                Ok(json!({"running":true,"applying":false,"hot_reloaded":true,"config_revision":"rev-2"}))
+            },
+        )
+        .unwrap();
+        assert_eq!(result["document"]["config_revision"], "rev-2");
+        assert_eq!(result["status"]["hot_reloaded"], true);
+        assert_eq!(result["status"]["applying"], false);
     }
 
     #[test]

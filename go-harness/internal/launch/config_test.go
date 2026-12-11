@@ -774,3 +774,91 @@ func TestApplyCurrentExampleSkillsStartGoHarness(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNonModelDigestDistinguishesModelAndHostEdits(t *testing.T) {
+	path := filepath.Join(testutil.CanonicalTempDir(t), "config.yaml")
+	write := func(body string) ConfigSource {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg deerflow.Config
+		connections := 8
+		source, err := ApplyConfig(path, &cfg, &connections, nil)
+		if err != nil {
+			t.Fatalf("ApplyConfig failed: %v", err)
+		}
+		return source
+	}
+
+	base := write(`config_version: eino-harness-v1
+default_model: alpha
+local_acp:
+  model_name: alpha
+  max_active_runs: 2
+model_providers:
+  - id: p1
+    name: ProviderOne
+    provider: openai
+    api: chat_completions
+    base_url: http://127.0.0.1:1/v1
+    api_key: k1
+models:
+  - name: alpha
+    provider_id: p1
+    model: alpha-wire
+`)
+
+	onlyModelChanged := write(`config_version: eino-harness-v1
+default_model: beta
+local_acp:
+  model_name: beta
+  max_active_runs: 2
+model_providers:
+  - id: p1
+    name: ProviderOne
+    provider: openai
+    api: responses
+    base_url: http://127.0.0.1:2/v1
+    api_key: k2
+models:
+  - name: alpha
+    provider_id: p1
+    model: alpha-wire
+  - name: beta
+    provider_id: p1
+    model: beta-wire
+    supports_vision: true
+`)
+	if base.Revision == onlyModelChanged.Revision {
+		t.Fatal("expected Revision to change when models changed")
+	}
+	if base.NonModelDigest != onlyModelChanged.NonModelDigest {
+		t.Fatalf("expected NonModelDigest to match for model-only edit: %s vs %s", base.NonModelDigest, onlyModelChanged.NonModelDigest)
+	}
+
+	nonModelChanged := write(`config_version: eino-harness-v1
+default_model: beta
+local_acp:
+  model_name: beta
+  max_active_runs: 4
+model_providers:
+  - id: p1
+    name: ProviderOne
+    provider: openai
+    api: responses
+    base_url: http://127.0.0.1:2/v1
+    api_key: k2
+models:
+  - name: alpha
+    provider_id: p1
+    model: alpha-wire
+  - name: beta
+    provider_id: p1
+    model: beta-wire
+    supports_vision: true
+`)
+	if nonModelChanged.NonModelDigest == onlyModelChanged.NonModelDigest {
+		t.Fatal("expected NonModelDigest to change when local_acp.max_active_runs changed")
+	}
+}

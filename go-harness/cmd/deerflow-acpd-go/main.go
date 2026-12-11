@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 
 	deerflow "github.com/omengye/deerflow-acp/go-harness"
@@ -104,8 +105,10 @@ func run(args []string) (err error) {
 		diagnostic.Record(phase, err)
 		diagnostic.Close()
 	}()
+	explicit := make(map[string]bool)
+	startupDefaults := cfg
+	startupMaxConnections := hostCfg.MaxConnections
 	if configPath != "" {
-		explicit := make(map[string]bool)
 		flags.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 		imported, err = launch.ApplyConfig(configPath, &cfg, &hostCfg.MaxConnections, explicit)
 		if err != nil {
@@ -129,16 +132,25 @@ func run(args []string) (err error) {
 	defer func() { err = errors.Join(err, client.Close()) }()
 	hostCfg.BuildID, hostCfg.ServeACP, hostCfg.Cleanup = buildID, client.ServeACP, client.Close
 	hostCfg.DataDir = client.DataDirectory()
+	var importedMu sync.RWMutex
 	hostCfg.Manage = func(ctx context.Context, request localhost.ManagementRequest) (any, error) {
+		if request.Operation == "models.reload" {
+			return handleModelsReload(ctx, request, configPath, explicit, startupDefaults, startupMaxConnections, hostCfg.MaxConnections, *acpRevision, &importedMu, &imported, client)
+		}
 		data, err := client.ManageLocal(ctx, request)
 		if err == nil && (request.Operation == "daemon.status" || request.Operation == "daemon.drain" || request.Operation == "daemon.resume") {
 			data.(map[string]any)["diagnostics_log"] = diagnostic.Status()
 			data.(map[string]any)["acp_agents_revision"] = *acpRevision
 		}
-		if err == nil && imported.Revision != "" && (request.Operation == "daemon.status" || request.Operation == "daemon.drain" || request.Operation == "daemon.resume") {
-			data.(map[string]any)["config_revision"] = imported.Revision
-			data.(map[string]any)["subagent_settings"] = imported.Subagents
-			data.(map[string]any)["applied_settings"] = imported.Settings
+		if err == nil && (request.Operation == "daemon.status" || request.Operation == "daemon.drain" || request.Operation == "daemon.resume") {
+			importedMu.RLock()
+			current := imported
+			importedMu.RUnlock()
+			if current.Revision != "" {
+				data.(map[string]any)["config_revision"] = current.Revision
+				data.(map[string]any)["subagent_settings"] = current.Subagents
+				data.(map[string]any)["applied_settings"] = current.Settings
+			}
 		}
 		return data, err
 	}
@@ -169,4 +181,63 @@ func env(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func handleModelsReload(
+	ctx context.Context,
+	request localhost.ManagementRequest,
+	configPath string,
+	explicit map[string]bool,
+	startupDefaults deerflow.Config,
+	startupMaxConnections int,
+	currentMaxConnections int,
+	acpRevision string,
+	importedMu *sync.RWMutex,
+	imported *launch.ConfigSource,
+	client *deerflow.Client,
+) (any, error) {
+	for key := range request.Fields {
+		if key != "operation" && key != "expected_acp_agents_revision" {
+			return nil, &localhost.ManagementError{Code: "invalid_request", Message: "unsupported models.reload parameter: " + key}
+		}
+	}
+	if raw, ok := request.Fields["expected_acp_agents_revision"]; ok {
+		var wantACP string
+		if err := json.Unmarshal(raw, &wantACP); err != nil {
+			return nil, &localhost.ManagementError{Code: "invalid_request", Message: "invalid expected_acp_agents_revision"}
+		}
+		if wantACP != "" && wantACP != acpRevision {
+			return nil, &localhost.ManagementError{Code: "restart_required", Message: "外部 ACP Agent 配置已变化，需要重启服务才能生效"}
+		}
+	}
+	if configPath == "" {
+		return nil, &localhost.ManagementError{Code: "restart_required", Message: "当前服务未使用配置文件，需要重启才能应用修改"}
+	}
+	nextCfg := startupDefaults
+	nextMaxConnections := startupMaxConnections
+	nextImported, err := launch.ApplyConfig(configPath, &nextCfg, &nextMaxConnections, explicit)
+	if err != nil {
+		return nil, &localhost.ManagementError{Code: "invalid_request", Message: err.Error()}
+	}
+	launch.ApplyLongTaskSafety(&nextCfg)
+	launch.ApplyModelKeyFallback(&nextCfg)
+	if nextCfg.Model == "" {
+		return nil, &localhost.ManagementError{Code: "invalid_request", Message: "set DEERFLOW_MODEL or --model"}
+	}
+
+	importedMu.Lock()
+	defer importedMu.Unlock()
+	if nextMaxConnections != currentMaxConnections || imported.NonModelDigest == "" || nextImported.NonModelDigest != imported.NonModelDigest {
+		return nil, &localhost.ManagementError{Code: "restart_required", Message: "检测到非模型配置变更，需要等待任务完成后重启服务"}
+	}
+	if err := client.ReloadModels(ctx, nextCfg); err != nil {
+		return nil, err
+	}
+	*imported = nextImported
+	return map[string]any{
+		"reloaded":        true,
+		"config_revision": nextImported.Revision,
+		"default_model":   nextCfg.Model,
+		"model_count":     len(nextCfg.Models),
+	}, nil
 }

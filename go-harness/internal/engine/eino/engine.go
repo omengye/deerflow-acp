@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/adk"
@@ -79,9 +80,11 @@ type Config struct {
 }
 
 type Engine struct {
-	config Config
-	model  model.ToolCallingChatModel
-	roles  *agents.Registry
+	config       Config
+	model        model.ToolCallingChatModel
+	roles        *agents.Registry
+	models       *atomic.Pointer[ModelCatalog]
+	roleOverride bool
 }
 
 // RunExtensions is constructed exactly once for a run. State must describe the
@@ -307,7 +310,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 			}
 		}
 	}
-	return &Engine{config: config, model: chatModel, roles: roles}, nil
+	return &Engine{config: config, model: chatModel, roles: roles, models: &atomic.Pointer[ModelCatalog]{}}, nil
 }
 
 // CheckpointID identifies a run's native execution checkpoint. Ordinary next
@@ -699,11 +702,12 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 	}
 	ioLifecycle.closeAndWait()
 	runErr = errors.Join(runErr, ioLifecycle.failure())
+	snap := e.modelSnapshot()
 	selectedModel := req.Session.Model
 	if selectedModel == "" {
-		selectedModel = e.config.Model
+		selectedModel = snap.Model
 	}
-	if size := e.config.ContextWindows[selectedModel]; size > 0 && lastRootUsage != nil {
+	if size := snap.ContextWindows[selectedModel]; size > 0 && lastRootUsage != nil {
 		used := lastRootUsage.InputTokens + lastRootUsage.OutputTokens
 		runErr = errors.Join(runErr, sink.emit(context.WithoutCancel(ctx), harness.RunEvent{Kind: "context_usage", ContextUsage: &harness.ContextUsage{Size: int64(size), Used: used}}))
 	}

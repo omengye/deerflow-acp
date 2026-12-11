@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func TestNewSessionAdvertisesModelChoicesAndCurrentValue(t *testing.T) {
 	}))
 	f.service.Model = "default-model"
 	f.service.Settings.Models = []harness.ConfigValue{
-		{Value: "default-model", Name: "Default Model"},
+		{Value: "default-model", Name: "Relay / Default Model", Supplier: &harness.ModelSupplier{ID: "relay", Name: "Relay"}},
 		{Value: "alternate-model", Name: "Alternate Model"},
 	}
 	c := connect(t, f.service)
@@ -72,6 +73,11 @@ func TestNewSessionAdvertisesModelChoicesAndCurrentValue(t *testing.T) {
 		}
 		if len(option.Options) != 2 || option.Options[0].Value != "default-model" || option.Options[1].Value != "alternate-model" {
 			t.Fatalf("model choices missing from session/new: %+v", option.Options)
+		}
+		meta, _ := option.Meta["deerflow"].(map[string]any)
+		want := map[string]any{"default-model": map[string]any{"id": "relay", "name": "Relay"}}
+		if suppliers := meta["modelSuppliers"]; !reflect.DeepEqual(suppliers, want) {
+			t.Fatalf("unexpected public supplier metadata: %+v", suppliers)
 		}
 		return
 	}
