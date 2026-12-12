@@ -230,6 +230,9 @@ pub(super) struct TeamWorkbench {
     pub(super) drawer_selection: TranscriptSelection,
     pub(super) markdown_cache: RefCell<HashMap<String, MarkdownView>>,
     pub(super) config_doc: TeamConfigDoc,
+    /// Why the config file could not be loaded. Saving is blocked while set so
+    /// the editor's blank stand-in never overwrites the user's real config.
+    pub(super) config_load_error: Option<String>,
     pub(super) config_tokens: BTreeMap<String, String>,
     pub(super) selected_profile_name: Option<String>,
     pub(super) profile_mode_remote: bool,
@@ -344,6 +347,7 @@ impl TeamWorkbench {
             drawer_selection: TranscriptSelection::default(),
             markdown_cache: RefCell::new(HashMap::new()),
             config_doc: TeamConfigDoc::default(),
+            config_load_error: None,
             config_tokens: BTreeMap::new(),
             selected_profile_name: None,
             profile_mode_remote: false,
@@ -584,8 +588,22 @@ struct TeamRefreshPayload {
     task_snapshot: Option<TaskInfo>,
     answer_output: Option<JobResultDetail>,
     config_doc: TeamConfigDoc,
+    config_load_error: Option<String>,
     tokens: BTreeMap<String, String>,
     pending_approval_count: usize,
+}
+
+/// Loads the team config for the editor, reporting a load failure instead of
+/// silently substituting an empty config.
+fn load_config_for_editor(path: &std::path::Path) -> (TeamConfigDoc, Option<String>) {
+    match TeamConfigDoc::load_for_editor(path) {
+        Ok(doc) => (doc, None),
+        Err(err) => (TeamConfigDoc::default(), Some(format!("{err:#}"))),
+    }
+}
+
+fn config_load_error_message(err: &str) -> String {
+    format!("无法读取团队配置，已禁止保存以免覆盖原文件。请修正配置文件后重新打开设置：{err}")
 }
 
 impl Waku {
@@ -909,7 +927,8 @@ impl Waku {
                 .spawn(async move {
                     paths.ensure_initialized()?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
-                    let config_doc = TeamConfigDoc::load(&paths.config_path).unwrap_or_default();
+                    let (config_doc, config_load_error) =
+                        load_config_for_editor(&paths.config_path);
                     let (serve_state, serve_logs) = supervisor.snapshot();
 
                     let Some(bin) = paths.agent_team_bin.clone() else {
@@ -936,6 +955,7 @@ impl Waku {
                             task_snapshot: None,
                             answer_output: None,
                             config_doc,
+                            config_load_error,
                             tokens,
                             pending_approval_count: 0,
                         });
@@ -1017,6 +1037,7 @@ impl Waku {
                         task_snapshot,
                         answer_output,
                         config_doc,
+                        config_load_error,
                         tokens,
                         pending_approval_count,
                     })
@@ -1089,6 +1110,7 @@ impl Waku {
                         this.team_workbench.pending_approval_count = payload.pending_approval_count;
                         if this.settings_page != Some(SettingsPage::Team) {
                             this.team_workbench.config_doc = payload.config_doc;
+                            this.team_workbench.config_load_error = payload.config_load_error;
                             this.team_workbench.config_tokens = payload.tokens;
                         }
                         if this.team_page_open || this.team_workbench.has_active_threads() {
@@ -1679,7 +1701,7 @@ impl Waku {
                 .background_executor()
                 .spawn(async move {
                     let _ = paths.ensure_initialized();
-                    let doc = TeamConfigDoc::load(&paths.config_path).unwrap_or_default();
+                    let (doc, load_error) = load_config_for_editor(&paths.config_path);
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     if let Some(bin) = paths.agent_team_bin.as_ref() {
                         if let Ok(index) = TeamCliClient::new(
@@ -1693,7 +1715,7 @@ impl Waku {
                         }
                     }
                     let (serve_state, serve_logs) = supervisor.snapshot();
-                    (doc, tokens, serve_state, serve_logs)
+                    (doc, tokens, serve_state, serve_logs, load_error)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1701,6 +1723,10 @@ impl Waku {
                 this.team_workbench.config_tokens = loaded.1;
                 this.team_workbench.serve_state = loaded.2;
                 this.team_workbench.serve_logs = loaded.3;
+                if let Some(err) = &loaded.4 {
+                    this.team_workbench.error = Some(config_load_error_message(err));
+                }
+                this.team_workbench.config_load_error = loaded.4;
                 this.sync_config_drawer_inputs(cx);
                 cx.notify();
             });
@@ -1882,6 +1908,11 @@ impl Waku {
     }
 
     pub(super) fn team_save_config(&mut self, restart_serve: bool, cx: &mut Context<Self>) {
+        if let Some(err) = &self.team_workbench.config_load_error {
+            self.team_workbench.error = Some(config_load_error_message(err));
+            cx.notify();
+            return;
+        }
         let mut doc = self.team_workbench.config_doc.clone();
         let mut tokens = self.team_workbench.config_tokens.clone();
 
