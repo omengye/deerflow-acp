@@ -22,14 +22,25 @@ const backgroundNotificationSource = "background_notification"
 func (s *Service) continuationPolicyMatches(spec BackgroundExecutionSpec) bool {
 	policy := s.ContinuationHostPolicy
 	byVersion := s.ContinuationHostPolicies
+	var superseded map[string]struct{}
 	if live := s.continuationPolicies.Load(); live != nil {
 		policy = live.Policy
 		byVersion = live.ByVersion
+		superseded = live.Superseded
 	}
+	version := 0
 	if versioned := byVersion[spec.Version]; versioned != "" {
 		policy = versioned
+		version = spec.Version
 	}
-	return policy != "" && policy == spec.HostPolicy
+	if policy != "" && policy == spec.HostPolicy {
+		return true
+	}
+	if spec.HostPolicy == "" {
+		return false
+	}
+	_, ok := superseded[continuationPolicyKey(version, spec.HostPolicy)]
+	return ok
 }
 
 // A source is immutable after admission. Both the notification's historical

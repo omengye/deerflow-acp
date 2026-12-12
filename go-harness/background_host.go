@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,6 +61,34 @@ type backgroundPolicies struct {
 	policy       string
 	roleV2Policy string
 	legacyPolicy string
+	// superseded holds hashes replaced by live model reloads in this process,
+	// keyed by supersededPolicyKey. Reloads change only model settings (other
+	// changes require a restart), so a superseded hash differs from the
+	// current one only in model identity and grants nothing more. Accepting it
+	// lets tasks admitted before a reload run on the reloaded catalog instead
+	// of failing validation and being retried forever.
+	superseded map[string]struct{}
+}
+
+const (
+	policySlotLegacy  = "legacy"
+	policySlotRoleV2  = "role-v2"
+	policySlotCatalog = "catalog"
+)
+
+func supersededPolicyKey(slot, policy string) string { return slot + ":" + policy }
+
+// accepts reports whether hash is the current policy for slot or one that a
+// live model reload replaced.
+func (p backgroundPolicies) accepts(slot, current, hash string) bool {
+	if hash == "" {
+		return false
+	}
+	if hash == current {
+		return true
+	}
+	_, ok := p.superseded[supersededPolicyKey(slot, hash)]
+	return ok
 }
 
 type backgroundSpecKey struct{}
@@ -94,6 +123,20 @@ func (h *backgroundHost) reloadModels(cfg Config) error {
 		policy:       policy,
 		roleV2Policy: roleV2Policy,
 		legacyPolicy: legacyPolicy,
+		superseded:   map[string]struct{}{},
+	}
+	// Reloads are serialized by the client's manage lock, so the previous
+	// snapshot cannot change between this load and the store below.
+	previous := h.currentPolicies()
+	maps.Copy(snapshot.superseded, previous.superseded)
+	for slot, old := range map[string]string{
+		policySlotCatalog: previous.policy,
+		policySlotRoleV2:  previous.roleV2Policy,
+		policySlotLegacy:  previous.legacyPolicy,
+	} {
+		if old != "" {
+			snapshot.superseded[supersededPolicyKey(slot, old)] = struct{}{}
+		}
 	}
 	h.policies.Store(&snapshot)
 	h.runtime.SetContinuationPolicies(policy, map[int]string{
@@ -249,19 +292,19 @@ func (h *backgroundHost) Validate(ctx context.Context, binding background.Bindin
 		return err
 	}
 	policies := h.currentPolicies()
-	wantVersion, wantPolicy := backgroundAgentVersion, policies.legacyPolicy
+	wantVersion, wantPolicy, slot := backgroundAgentVersion, policies.legacyPolicy, policySlotLegacy
 	if spec.Version == 2 {
-		wantVersion, wantPolicy = backgroundRoleVersion, policies.roleV2Policy
+		wantVersion, wantPolicy, slot = backgroundRoleVersion, policies.roleV2Policy, policySlotRoleV2
 	} else if spec.Version == 3 {
-		wantVersion, wantPolicy = backgroundCatalogVersion, policies.policy
+		wantVersion, wantPolicy, slot = backgroundCatalogVersion, policies.policy, policySlotCatalog
 	} else if spec.Version == 4 {
-		wantVersion, wantPolicy = backgroundTreeVersion, policies.policy
+		wantVersion, wantPolicy, slot = backgroundTreeVersion, policies.policy, policySlotCatalog
 	} else if spec.Version == 5 {
-		wantVersion, wantPolicy = backgroundMixedVersion, policies.policy
+		wantVersion, wantPolicy, slot = backgroundMixedVersion, policies.policy, policySlotCatalog
 	} else if spec.Version == 6 {
-		wantVersion, wantPolicy = hr.BackgroundContinuationAgentVersion, policies.policy
+		wantVersion, wantPolicy, slot = hr.BackgroundContinuationAgentVersion, policies.policy, policySlotCatalog
 	}
-	if spec.HostPolicy != wantPolicy || binding.AgentVersion != wantVersion || spec.AgentVersion != wantVersion || binding.ExecutionContract != contract {
+	if !policies.accepts(slot, wantPolicy, spec.HostPolicy) || binding.AgentVersion != wantVersion || spec.AgentVersion != wantVersion || binding.ExecutionContract != contract {
 		return harness.ErrTaskOriginConflict
 	}
 	var extension extensionState
