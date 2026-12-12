@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,6 +97,18 @@ type ModelRuntimeState struct {
 type ContinuationPolicies struct {
 	Policy    string
 	ByVersion map[int]string
+	// Superseded holds hashes replaced by earlier live model reloads in this
+	// process, keyed by continuationPolicyKey. A reload only changes model
+	// settings, so these differ from the current hashes only in model
+	// identity; accepting them keeps work admitted before the reload running
+	// (on the reloaded catalog) instead of stranding it.
+	Superseded map[string]struct{}
+}
+
+// continuationPolicyKey scopes a superseded hash to the spec version it was
+// effective for; version 0 is the default used when ByVersion has no entry.
+func continuationPolicyKey(version int, policy string) string {
+	return strconv.Itoa(version) + ":" + policy
 }
 
 func (s *Service) currentModels() ModelRuntimeState {
@@ -137,10 +150,25 @@ func (s *Service) ReloadModels(next ModelRuntimeState) {
 }
 
 // SetContinuationPolicies atomically updates background continuation policy hashes.
+// Hashes replaced by this call stay accepted for the life of the process.
+// Callers serialize updates (startup, then reloads under the client's manage
+// lock), so the load-then-store below cannot lose a concurrent update.
 func (s *Service) SetContinuationPolicies(policy string, byVersion map[int]string) {
 	cloned := ContinuationPolicies{
-		Policy:    policy,
-		ByVersion: maps.Clone(byVersion),
+		Policy:     policy,
+		ByVersion:  maps.Clone(byVersion),
+		Superseded: map[string]struct{}{},
+	}
+	if previous := s.continuationPolicies.Load(); previous != nil {
+		maps.Copy(cloned.Superseded, previous.Superseded)
+		if previous.Policy != "" && previous.Policy != policy {
+			cloned.Superseded[continuationPolicyKey(0, previous.Policy)] = struct{}{}
+		}
+		for version, old := range previous.ByVersion {
+			if old != "" && old != byVersion[version] {
+				cloned.Superseded[continuationPolicyKey(version, old)] = struct{}{}
+			}
+		}
 	}
 	s.continuationPolicies.Store(&cloned)
 }

@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+
+const MANAGED_HEADER: &str = "# DeerFlow Agent Team configuration (managed by Waku Desktop)\n";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TeamConfigDoc {
@@ -14,9 +17,24 @@ pub struct TeamConfigDoc {
     pub history_retention_days: Option<i64>,
     pub handoff_timeout_minutes: Option<i64>,
     pub log: String,
-    pub extra_top_lines: Vec<String>,
     pub profiles: BTreeMap<String, ProfileDoc>,
+    /// The document this config was parsed from. Saving edits it in place so
+    /// comments, formatting and keys the editor does not model survive.
+    source: SourceDocument,
 }
+
+/// Wrapper that keeps the parsed document out of equality checks: two configs
+/// are equal when their modeled values are equal, regardless of formatting.
+#[derive(Clone, Debug, Default)]
+struct SourceDocument(Option<DocumentMut>);
+
+impl PartialEq for SourceDocument {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SourceDocument {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileDoc {
@@ -33,12 +51,12 @@ pub struct ProfileDoc {
     pub data_dir: String,
     pub daemon: String,
     pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    /// `KEY=VALUE` entries, matching agent-team's `env = ["KEY=VALUE"]`.
+    pub env: Vec<String>,
     pub workspace: String,
     pub permission: String,
     pub start_timeout_seconds: Option<i64>,
     pub bridge_log: String,
-    pub extra_lines: Vec<String>,
 }
 
 impl Default for ProfileDoc {
@@ -57,12 +75,11 @@ impl Default for ProfileDoc {
             data_dir: String::new(),
             daemon: String::new(),
             args: Vec::new(),
-            env: BTreeMap::new(),
+            env: Vec::new(),
             workspace: String::new(),
             permission: "ask".to_owned(),
             start_timeout_seconds: None,
             bridge_log: String::new(),
-            extra_lines: Vec::new(),
         }
     }
 }
@@ -137,7 +154,17 @@ impl TeamConfigDoc {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取配置失败: {}", path.display()))?;
-        Self::parse(&text)
+        Self::parse(&text).with_context(|| format!("解析配置失败: {}", path.display()))
+    }
+
+    /// Loads the config for editing. A missing file is an empty config, but an
+    /// unreadable or unparsable file is an error: editing a blank stand-in and
+    /// saving it would overwrite the user's real configuration.
+    pub fn load_for_editor(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            _ => Self::load(path),
+        }
     }
 
     /// Resolves the database path using the same rules as `agent-team`'s `Config.normalize()`.
@@ -163,203 +190,234 @@ impl TeamConfigDoc {
     }
 
     pub fn parse(input: &str) -> anyhow::Result<Self> {
-        let mut doc = Self::default();
-        let mut current_profile: Option<String> = None;
-
-        for (line_idx, raw_line) in input.lines().enumerate() {
-            let stripped = strip_toml_comment(raw_line).trim();
-            if stripped.is_empty() {
-                continue;
-            }
-            if stripped.starts_with('[') && stripped.ends_with(']') {
-                let section = stripped[1..stripped.len() - 1].trim();
-                if let Some(rest) = section.strip_prefix("profiles.") {
-                    let name = unquote_toml_key(rest.trim())
-                        .ok_or_else(|| anyhow!("第 {} 行节点标题格式无效: {stripped}", line_idx + 1))?;
-                    doc.profiles
-                        .entry(name.clone())
-                        .or_insert_with(|| ProfileDoc {
-                            name: name.clone(),
-                            ..Default::default()
-                        });
-                    current_profile = Some(name);
-                } else {
-                    current_profile = None;
-                    doc.extra_top_lines.push(stripped.to_owned());
-                }
-                continue;
-            }
-
-            let Some((key, value)) = split_key_value(stripped) else {
-                if let Some(name) = current_profile.as_ref() {
-                    if let Some(profile) = doc.profiles.get_mut(name) {
-                        profile.extra_lines.push(stripped.to_owned());
-                    }
-                } else {
-                    doc.extra_top_lines.push(stripped.to_owned());
-                }
-                continue;
-            };
-
-            if let Some(name) = current_profile.as_ref() {
-                let profile = doc
-                    .profiles
-                    .entry(name.clone())
-                    .or_insert_with(|| ProfileDoc {
-                        name: name.clone(),
-                        ..Default::default()
-                    });
-                apply_profile_kv(profile, key, value, stripped)?;
-            } else {
-                apply_top_kv(&mut doc, key, value, stripped)?;
+        let source: DocumentMut = input
+            .parse()
+            .map_err(|err| anyhow!("TOML 格式无效: {err}"))?;
+        let top = source.as_table();
+        let mut doc = Self {
+            database: read_string(top, "database")?,
+            max_active: read_int(top, "max_active")?,
+            mcp_command: read_string(top, "mcp_command")?,
+            mcp_listen: read_string(top, "mcp_listen")?,
+            mcp_url: read_string(top, "mcp_url")?,
+            drain_timeout_seconds: read_int(top, "drain_timeout_seconds")?,
+            history_retention_days: read_int(top, "history_retention_days")?,
+            handoff_timeout_minutes: read_int(top, "handoff_timeout_minutes")?,
+            log: read_string(top, "log")?,
+            profiles: BTreeMap::new(),
+            source: SourceDocument(None),
+        };
+        if let Some(item) = top.get("profiles") {
+            let profiles = item
+                .as_table_like()
+                .ok_or_else(|| anyhow!("profiles 必须是表"))?;
+            for (name, item) in profiles.iter() {
+                let table = item
+                    .as_table_like()
+                    .ok_or_else(|| anyhow!("节点 {name} 必须是表"))?;
+                let profile = parse_profile(name, table)
+                    .with_context(|| format!("节点 {name} 配置无效"))?;
+                doc.profiles.insert(name.to_owned(), profile);
             }
         }
+        doc.source = SourceDocument(Some(source));
         Ok(doc)
     }
 
+    /// Serializes the config. When it was parsed from a file, only the modeled
+    /// keys that changed are rewritten; everything else is kept verbatim.
     pub fn to_toml_string(&self) -> String {
-        let mut out = String::new();
-        out.push_str("# DeerFlow Agent Team configuration (managed by Waku Desktop)\n");
-        if !self.database.trim().is_empty() {
-            out.push_str(&format!("database = {}\n", quote_toml_string(&self.database)));
-        }
-        if let Some(max_active) = self.max_active {
-            out.push_str(&format!("max_active = {max_active}\n"));
-        }
-        if !self.mcp_command.trim().is_empty() {
-            out.push_str(&format!(
-                "mcp_command = {}\n",
-                quote_toml_string(&self.mcp_command)
-            ));
-        }
-        if !self.mcp_listen.trim().is_empty() {
-            out.push_str(&format!(
-                "mcp_listen = {}\n",
-                quote_toml_string(&self.mcp_listen)
-            ));
-        }
-        if !self.mcp_url.trim().is_empty() {
-            out.push_str(&format!("mcp_url = {}\n", quote_toml_string(&self.mcp_url)));
-        }
-        if let Some(drain) = self.drain_timeout_seconds {
-            out.push_str(&format!("drain_timeout_seconds = {drain}\n"));
-        }
-        if let Some(retention) = self.history_retention_days {
-            out.push_str(&format!("history_retention_days = {retention}\n"));
-        }
-        if let Some(handoff) = self.handoff_timeout_minutes {
-            out.push_str(&format!("handoff_timeout_minutes = {handoff}\n"));
-        }
-        if !self.log.trim().is_empty() {
-            out.push_str(&format!("log = {}\n", quote_toml_string(&self.log)));
-        }
-        for line in &self.extra_top_lines {
-            out.push_str(line);
-            out.push('\n');
+        let (mut document, fresh) = match &self.source.0 {
+            Some(source) => (source.clone(), false),
+            None => (DocumentMut::new(), true),
+        };
+        let top = document.as_table_mut();
+        set_string(top, "database", &self.database);
+        set_int(top, "max_active", self.max_active);
+        set_string(top, "mcp_command", &self.mcp_command);
+        set_string(top, "mcp_listen", &self.mcp_listen);
+        set_string(top, "mcp_url", &self.mcp_url);
+        set_int(top, "drain_timeout_seconds", self.drain_timeout_seconds);
+        set_int(top, "history_retention_days", self.history_retention_days);
+        set_int(top, "handoff_timeout_minutes", self.handoff_timeout_minutes);
+        set_string(top, "log", &self.log);
+
+        if self.profiles.is_empty() {
+            top.remove("profiles");
+        } else {
+            let profiles = top
+                .entry("profiles")
+                .or_insert_with(|| {
+                    let mut table = Table::new();
+                    table.set_implicit(true);
+                    Item::Table(table)
+                })
+                .as_table_like_mut()
+                .expect("profiles was validated as a table when parsed");
+            let stale: Vec<String> = profiles
+                .iter()
+                .map(|(name, _)| name.to_owned())
+                .filter(|name| !self.profiles.contains_key(name))
+                .collect();
+            for name in stale {
+                profiles.remove(&name);
+            }
+            for (name, profile) in &self.profiles {
+                if !profiles.get(name).is_some_and(Item::is_table_like) {
+                    profiles.insert(name, Item::Table(Table::new()));
+                }
+                let table = profiles
+                    .get_mut(name)
+                    .and_then(Item::as_table_like_mut)
+                    .expect("profile table was just ensured");
+                write_profile(table, profile);
+            }
         }
 
-        for profile in self.profiles.values() {
-            out.push('\n');
-            out.push_str(&format!("[profiles.{}]\n", format_toml_key(&profile.name)));
-            if !profile.description.trim().is_empty() {
-                out.push_str(&format!(
-                    "description = {}\n",
-                    quote_toml_string(&profile.description)
-                ));
-            }
-            if !profile.desktop_root.trim().is_empty() {
-                out.push_str(&format!(
-                    "desktop_root = {}\n",
-                    quote_toml_string(&profile.desktop_root)
-                ));
-            }
-            if let Some(max_active) = profile.max_active {
-                out.push_str(&format!("max_active = {max_active}\n"));
-            }
-            if !profile.bridge.trim().is_empty() {
-                out.push_str(&format!("bridge = {}\n", quote_toml_string(&profile.bridge)));
-            }
-            if !profile.remote_url.trim().is_empty() {
-                out.push_str(&format!(
-                    "remote_url = {}\n",
-                    quote_toml_string(&profile.remote_url)
-                ));
-            }
-            if !profile.token_env.trim().is_empty() {
-                out.push_str(&format!(
-                    "token_env = {}\n",
-                    quote_toml_string(&profile.token_env)
-                ));
-            }
-            if !profile.mcp_url.trim().is_empty() {
-                out.push_str(&format!(
-                    "mcp_url = {}\n",
-                    quote_toml_string(&profile.mcp_url)
-                ));
-            }
-            if !profile.config.trim().is_empty() {
-                out.push_str(&format!("config = {}\n", quote_toml_string(&profile.config)));
-            }
-            if !profile.runtime_dir.trim().is_empty() {
-                out.push_str(&format!(
-                    "runtime_dir = {}\n",
-                    quote_toml_string(&profile.runtime_dir)
-                ));
-            }
-            if !profile.data_dir.trim().is_empty() {
-                out.push_str(&format!(
-                    "data_dir = {}\n",
-                    quote_toml_string(&profile.data_dir)
-                ));
-            }
-            if !profile.daemon.trim().is_empty() {
-                out.push_str(&format!("daemon = {}\n", quote_toml_string(&profile.daemon)));
-            }
-            if !profile.args.is_empty() {
-                let items = profile
-                    .args
-                    .iter()
-                    .map(|item| quote_toml_string(item))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.push_str(&format!("args = [{items}]\n"));
-            }
-            if !profile.env.is_empty() {
-                let entries = profile
-                    .env
-                    .iter()
-                    .map(|(k, v)| format!("{} = {}", format_toml_key(k), quote_toml_string(v)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                out.push_str(&format!("env = {{ {entries} }}\n"));
-            }
-            if !profile.workspace.trim().is_empty() {
-                out.push_str(&format!(
-                    "workspace = {}\n",
-                    quote_toml_string(&profile.workspace)
-                ));
-            }
-            if !profile.permission.trim().is_empty() {
-                out.push_str(&format!(
-                    "permission = {}\n",
-                    quote_toml_string(&profile.permission)
-                ));
-            }
-            if let Some(timeout) = profile.start_timeout_seconds {
-                out.push_str(&format!("start_timeout_seconds = {timeout}\n"));
-            }
-            if !profile.bridge_log.trim().is_empty() {
-                out.push_str(&format!(
-                    "bridge_log = {}\n",
-                    quote_toml_string(&profile.bridge_log)
-                ));
-            }
-            for line in &profile.extra_lines {
-                out.push_str(line);
-                out.push('\n');
-            }
+        let body = document.to_string();
+        if fresh {
+            format!("{MANAGED_HEADER}{body}")
+        } else {
+            body
         }
-        out
+    }
+}
+
+fn parse_profile(name: &str, table: &dyn TableLike) -> anyhow::Result<ProfileDoc> {
+    Ok(ProfileDoc {
+        name: name.to_owned(),
+        description: read_string(table, "description")?,
+        desktop_root: read_string(table, "desktop_root")?,
+        max_active: read_int(table, "max_active")?,
+        bridge: read_string(table, "bridge")?,
+        remote_url: read_string(table, "remote_url")?,
+        token_env: read_string(table, "token_env")?,
+        mcp_url: read_string(table, "mcp_url")?,
+        config: read_string(table, "config")?,
+        runtime_dir: read_string(table, "runtime_dir")?,
+        data_dir: read_string(table, "data_dir")?,
+        daemon: read_string(table, "daemon")?,
+        args: read_string_array(table, "args")?,
+        env: read_string_array(table, "env")?,
+        workspace: read_string(table, "workspace")?,
+        permission: match table.get("permission") {
+            Some(_) => read_string(table, "permission")?,
+            None => ProfileDoc::default().permission,
+        },
+        start_timeout_seconds: read_int(table, "start_timeout_seconds")?,
+        bridge_log: read_string(table, "bridge_log")?,
+    })
+}
+
+fn write_profile(table: &mut dyn TableLike, profile: &ProfileDoc) {
+    set_string(table, "description", &profile.description);
+    set_string(table, "desktop_root", &profile.desktop_root);
+    set_int(table, "max_active", profile.max_active);
+    set_string(table, "bridge", &profile.bridge);
+    set_string(table, "remote_url", &profile.remote_url);
+    set_string(table, "token_env", &profile.token_env);
+    set_string(table, "mcp_url", &profile.mcp_url);
+    set_string(table, "config", &profile.config);
+    set_string(table, "runtime_dir", &profile.runtime_dir);
+    set_string(table, "data_dir", &profile.data_dir);
+    set_string(table, "daemon", &profile.daemon);
+    set_string_array(table, "args", &profile.args);
+    set_string_array(table, "env", &profile.env);
+    set_string(table, "workspace", &profile.workspace);
+    // agent-team treats an omitted permission as `ask`; don't add the key just
+    // because the editor filled in that default.
+    if profile.permission != "ask" || table.contains_key("permission") {
+        set_string(table, "permission", &profile.permission);
+    }
+    set_int(table, "start_timeout_seconds", profile.start_timeout_seconds);
+    set_string(table, "bridge_log", &profile.bridge_log);
+}
+
+fn read_string(table: &dyn TableLike, key: &str) -> anyhow::Result<String> {
+    match table.get(key) {
+        None => Ok(String::new()),
+        Some(item) => item
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("{key} 必须是字符串")),
+    }
+}
+
+fn read_int(table: &dyn TableLike, key: &str) -> anyhow::Result<Option<i64>> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(item) => item
+            .as_integer()
+            .map(Some)
+            .ok_or_else(|| anyhow!("{key} 必须是整数")),
+    }
+}
+
+fn read_string_array(table: &dyn TableLike, key: &str) -> anyhow::Result<Vec<String>> {
+    let Some(item) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let array = item
+        .as_array()
+        .ok_or_else(|| anyhow!("{key} 必须是字符串数组"))?;
+    array
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("{key} 必须是字符串数组"))
+        })
+        .collect()
+}
+
+/// Replaces a value in place, keeping the key and the comments and whitespace
+/// around both (comments above a key belong to the key's decor).
+fn replace_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        *value.decor_mut() = existing.decor().clone();
+        *existing = value;
+    } else {
+        table.insert(key, Item::Value(value));
+    }
+}
+
+/// Empty strings remove the key, matching how agent-team treats an omitted key.
+fn set_string(table: &mut dyn TableLike, key: &str, value: &str) {
+    if value.trim().is_empty() {
+        table.remove(key);
+    } else if table.get(key).and_then(Item::as_str) != Some(value) {
+        replace_value(table, key, Value::from(value));
+    }
+}
+
+fn set_int(table: &mut dyn TableLike, key: &str, value: Option<i64>) {
+    match value {
+        None => {
+            table.remove(key);
+        }
+        Some(value) if table.get(key).and_then(Item::as_integer) != Some(value) => {
+            replace_value(table, key, Value::from(value));
+        }
+        Some(_) => {}
+    }
+}
+
+fn set_string_array(table: &mut dyn TableLike, key: &str, values: &[String]) {
+    if values.is_empty() {
+        table.remove(key);
+        return;
+    }
+    let unchanged = table.get(key).and_then(Item::as_array).is_some_and(|array| {
+        array.len() == values.len()
+            && array
+                .iter()
+                .zip(values)
+                .all(|(current, wanted)| current.as_str() == Some(wanted.as_str()))
+    });
+    if !unchanged {
+        let array: Array = values.iter().map(String::as_str).collect();
+        replace_value(table, key, Value::Array(array));
     }
 }
 
@@ -452,228 +510,6 @@ fn extract_host_port(url: &str) -> Option<String> {
     }
 }
 
-fn apply_top_kv(
-    doc: &mut TeamConfigDoc,
-    key: &str,
-    value: &str,
-    raw_line: &str,
-) -> anyhow::Result<()> {
-    match key {
-        "database" => doc.database = parse_toml_string(value)?,
-        "max_active" => doc.max_active = Some(value.trim().parse()?),
-        "mcp_command" => doc.mcp_command = parse_toml_string(value)?,
-        "mcp_listen" => doc.mcp_listen = parse_toml_string(value)?,
-        "mcp_url" => doc.mcp_url = parse_toml_string(value)?,
-        "drain_timeout_seconds" => doc.drain_timeout_seconds = Some(value.trim().parse()?),
-        "history_retention_days" => doc.history_retention_days = Some(value.trim().parse()?),
-        "handoff_timeout_minutes" => doc.handoff_timeout_minutes = Some(value.trim().parse()?),
-        "log" => doc.log = parse_toml_string(value)?,
-        _ => doc.extra_top_lines.push(raw_line.to_owned()),
-    }
-    Ok(())
-}
-
-fn apply_profile_kv(
-    profile: &mut ProfileDoc,
-    key: &str,
-    value: &str,
-    raw_line: &str,
-) -> anyhow::Result<()> {
-    match key {
-        "description" => profile.description = parse_toml_string(value)?,
-        "desktop_root" => profile.desktop_root = parse_toml_string(value)?,
-        "max_active" => profile.max_active = Some(value.trim().parse()?),
-        "bridge" => profile.bridge = parse_toml_string(value)?,
-        "remote_url" => profile.remote_url = parse_toml_string(value)?,
-        "token_env" => profile.token_env = parse_toml_string(value)?,
-        "mcp_url" => profile.mcp_url = parse_toml_string(value)?,
-        "config" => profile.config = parse_toml_string(value)?,
-        "runtime_dir" => profile.runtime_dir = parse_toml_string(value)?,
-        "data_dir" => profile.data_dir = parse_toml_string(value)?,
-        "daemon" => profile.daemon = parse_toml_string(value)?,
-        "args" => profile.args = parse_toml_string_array(value)?,
-        "env" => profile.env = parse_toml_inline_table(value)?,
-        "workspace" => profile.workspace = parse_toml_string(value)?,
-        "permission" => profile.permission = parse_toml_string(value)?,
-        "start_timeout_seconds" => profile.start_timeout_seconds = Some(value.trim().parse()?),
-        "bridge_log" => profile.bridge_log = parse_toml_string(value)?,
-        _ => profile.extra_lines.push(raw_line.to_owned()),
-    }
-    Ok(())
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    let eq = line.find('=')?;
-    Some((line[..eq].trim(), line[eq + 1..].trim()))
-}
-
-fn unquote_toml_key(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with('"') || raw.starts_with('\'') {
-        parse_toml_string(raw).ok()
-    } else {
-        Some(raw.to_owned())
-    }
-}
-
-fn format_toml_key(key: &str) -> String {
-    if key
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
-        key.to_owned()
-    } else {
-        quote_toml_string(key)
-    }
-}
-
-fn quote_toml_string(raw: &str) -> String {
-    let escaped = raw
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
-    format!("\"{escaped}\"")
-}
-
-fn parse_toml_string(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Ok(inner.to_owned());
-    }
-    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        bail!("需要 TOML 字符串，收到: {trimmed}");
-    };
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => bail!("未闭合的转义字符"),
-        }
-    }
-    Ok(out)
-}
-
-fn parse_toml_string_array(raw: &str) -> anyhow::Result<Vec<String>> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| anyhow!("需要 TOML 数组: {trimmed}"))?;
-    let mut items = Vec::new();
-    for part in split_top_level_commas(inner) {
-        let part = part.trim();
-        if !part.is_empty() {
-            items.push(parse_toml_string(part)?);
-        }
-    }
-    Ok(items)
-}
-
-fn parse_toml_inline_table(raw: &str) -> anyhow::Result<BTreeMap<String, String>> {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| anyhow!("需要 TOML 内联表: {trimmed}"))?;
-    let mut map = BTreeMap::new();
-    for part in split_top_level_commas(inner) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let (k, v) = split_key_value(part)
-            .ok_or_else(|| anyhow!("TOML 内联表项无效: {part}"))?;
-        let key = unquote_toml_key(k)
-            .ok_or_else(|| anyhow!("TOML 键名无效: {k}"))?;
-        map.insert(key, parse_toml_string(v)?);
-    }
-    Ok(map)
-}
-
-fn split_top_level_commas(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in input.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            ',' => {
-                parts.push(&input[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= input.len() {
-        parts.push(&input[start..]);
-    }
-    parts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,7 +567,7 @@ remote_url = "http://192.168.1.50:8765"
 token_env = "GPU_NODE_TOKEN"
 mcp_url = "http://192.168.1.10:19830/mcp"
 args = ["--mcp-allow-url-prefix", "http://192.168.1.10:19830/mcp"]
-env = { HTTP_PROXY = "http://127.0.0.1:7890" }
+env = ["HTTP_PROXY=http://127.0.0.1:7890"]
 permission = "allow_always"
 "#;
 
@@ -744,11 +580,120 @@ permission = "allow_always"
         assert_eq!(gpu.remote_url, "http://192.168.1.50:8765");
         assert_eq!(gpu.token_env, "GPU_NODE_TOKEN");
         assert_eq!(gpu.args, vec!["--mcp-allow-url-prefix", "http://192.168.1.10:19830/mcp"]);
-        assert_eq!(gpu.env.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(gpu.env, vec!["HTTP_PROXY=http://127.0.0.1:7890"]);
 
         let serialized = parsed.to_toml_string();
+        assert_eq!(serialized, input, "an unchanged config must be written back verbatim");
         let reparsed = TeamConfigDoc::parse(&serialized).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn accepts_valid_toml_the_old_line_parser_rejected() {
+        let input = r#"max_active = 2
+
+[profiles.local]
+args = [
+  "--flag",  # trailing comment
+  "value",
+]
+env = [
+  "A=1",
+]
+description = "caf\u00e9 ☕"
+"#;
+        let parsed = TeamConfigDoc::parse(input).unwrap();
+        let local = &parsed.profiles["local"];
+        assert_eq!(local.args, vec!["--flag", "value"]);
+        assert_eq!(local.env, vec!["A=1"]);
+        assert_eq!(local.description, "café ☕");
+        assert_eq!(parsed.to_toml_string(), input);
+    }
+
+    #[test]
+    fn editing_preserves_comments_unicode_and_unmodeled_content() {
+        let input = r#"# Team config written by hand
+database = "team.sqlite3" # keep this database
+
+# Total execution slots across profiles.
+max_active = 4
+
+[profiles.a]
+# Primary node
+description = "café"
+workspace = "ws" # shared workspace
+permission = "ask"
+
+[profiles.b]
+description = "secondary"
+"#;
+        let mut doc = TeamConfigDoc::parse(input).unwrap();
+        doc.max_active = Some(6);
+        doc.profiles.get_mut("a").unwrap().workspace = "ws2".into();
+        doc.profiles.remove("b");
+        let mut added = ProfileDoc {
+            name: "c".into(),
+            description: "新节点".into(),
+            ..Default::default()
+        };
+        added.workspace = "w".into();
+        doc.profiles.insert("c".into(), added);
+
+        let out = doc.to_toml_string();
+        assert!(out.starts_with("# Team config written by hand\n"), "{out}");
+        assert!(out.contains("database = \"team.sqlite3\" # keep this database"), "{out}");
+        assert!(
+            out.contains("\n\n# Total execution slots across profiles.\nmax_active = 6\n"),
+            "{out}"
+        );
+        assert!(out.contains("# Primary node\ndescription = \"café\""), "{out}");
+        assert!(out.contains("workspace = \"ws2\" # shared workspace"), "{out}");
+        assert!(!out.contains("[profiles.b]"), "{out}");
+        assert!(out.contains("[profiles.c]"), "{out}");
+        assert!(!out.contains("u00e9"), "{out}");
+
+        let reparsed = TeamConfigDoc::parse(&out).unwrap();
+        assert_eq!(reparsed.database, "team.sqlite3");
+        assert_eq!(reparsed.profiles["c"].description, "新节点");
+        assert_eq!(reparsed.profiles["a"].workspace, "ws2");
+        assert_eq!(reparsed.profiles.len(), 2);
+    }
+
+    #[test]
+    fn rejects_invalid_configs_instead_of_returning_an_empty_one() {
+        assert!(TeamConfigDoc::parse("max_active = \"four\"").is_err());
+        assert!(TeamConfigDoc::parse("[profiles.a]\nargs = \"--x\"").is_err());
+        assert!(TeamConfigDoc::parse("[profiles.a\n").is_err());
+    }
+
+    #[test]
+    fn load_for_editor_only_defaults_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-team.toml");
+        assert_eq!(
+            TeamConfigDoc::load_for_editor(&path).unwrap(),
+            TeamConfigDoc::default()
+        );
+        std::fs::write(&path, "max_active = [\n").unwrap();
+        assert!(TeamConfigDoc::load_for_editor(&path).is_err());
+    }
+
+    #[test]
+    fn new_config_gets_the_managed_header() {
+        let mut doc = TeamConfigDoc::default();
+        doc.max_active = Some(4);
+        doc.profiles.insert(
+            "desktop".into(),
+            ProfileDoc {
+                name: "desktop".into(),
+                ..Default::default()
+            },
+        );
+        let out = doc.to_toml_string();
+        assert!(out.starts_with(MANAGED_HEADER), "{out}");
+        let reparsed = TeamConfigDoc::parse(&out).unwrap();
+        assert_eq!(reparsed.max_active, Some(4));
+        assert_eq!(reparsed.profiles["desktop"].permission, "ask");
     }
 
     #[test]

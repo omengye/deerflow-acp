@@ -8649,6 +8649,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "toml_edit 0.22.27",
  "tungstenite",
  "unicode-linebreak",
  "unicode-segmentation",
