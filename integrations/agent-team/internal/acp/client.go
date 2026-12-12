@@ -263,38 +263,55 @@ type sessionOptions struct {
 	} `json:"configOptions"`
 }
 
-func (out sessionOptions) teamMode() error {
+func (out sessionOptions) requireApproval(mode string) error {
 	for _, option := range out.Options {
-		if option.ID == "approval" && string(option.Value) == `"team_controlled"` {
+		var actual string
+		if option.ID == "approval" && json.Unmarshal(option.Value, &actual) == nil && actual == mode {
 			return nil
 		}
 	}
 	return ErrTeamMode
 }
+
 func (c *Client) SetTeamApproval(ctx context.Context, id string) error {
+	return c.setApproval(ctx, id, "team_controlled")
+}
+
+// Older gateways only relay general tool requests in ask mode. Never grant
+// a standing daemon permission: the coordinator answers each request once.
+func (c *Client) SetMemberTools(ctx context.Context, id string) (string, error) {
+	err := c.setApproval(ctx, id, "team_tools")
+	var rpc *RPCError
+	if errors.As(err, &rpc) && rpc.Code == -32602 {
+		return "ask", c.setApproval(ctx, id, "ask")
+	}
+	return "team_tools", err
+}
+
+func (c *Client) setApproval(ctx context.Context, id, mode string) error {
 	var out sessionOptions
-	if err := c.peer.call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": "approval", "type": "id", "value": "team_controlled"}, &out); err != nil {
+	if err := c.peer.call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": "approval", "type": "id", "value": mode}, &out); err != nil {
 		var rpc *RPCError
 		if errors.As(err, &rpc) {
 			return errors.Join(ErrTeamMode, err)
 		}
 		return err
 	}
-	return out.teamMode()
+	return out.requireApproval(mode)
 }
 
 // ResumeSession attaches without replaying history. Managed sessions must
 // still be in their original approval mode after a disconnection.
-func (c *Client) ResumeSession(ctx context.Context, id, cwd string, servers []MCPServer, managed ...bool) error {
+func (c *Client) ResumeSession(ctx context.Context, id, cwd string, servers []MCPServer, mode string) error {
 	params := map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": nonNil(servers)}
 	var out sessionOptions
 	if err := c.peer.call(ctx, "session/resume", params, &out); err != nil {
 		return err
 	}
-	if len(managed) > 0 && managed[0] {
-		return out.teamMode()
+	if mode == "" {
+		mode = "team_controlled"
 	}
-	return nil
+	return out.requireApproval(mode)
 }
 
 // CloseSession detaches the session so other clients, such as the desktop,
@@ -377,11 +394,32 @@ func (c *Client) CancelExecution(ctx context.Context, sessionID, runID string, v
 	return c.peer.call(ctx, ExecutionCancelMethod, params, nil)
 }
 
+type EventContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type EventReceipt struct {
+	State       string     `json:"state"`
+	Error       string     `json:"error"`
+	FailureCode string     `json:"failureCode"`
+	CreatedAt   *time.Time `json:"createdAt"`
+	UpdatedAt   *time.Time `json:"updatedAt"`
+}
+
 type Event struct {
-	Sequence int64  `json:"sequence"`
-	RunID    string `json:"runId"`
-	Kind     string `json:"kind"`
-	Text     string `json:"text"`
+	Sequence             int64           `json:"sequence"`
+	RunID                string          `json:"runId"`
+	Kind                 string          `json:"kind"`
+	Text                 string          `json:"text"`
+	ToolCallID           string          `json:"toolCallId"`
+	ToolName             string          `json:"toolName"`
+	Name                 string          `json:"name"`
+	Status               string          `json:"status"`
+	Arguments            json.RawMessage `json:"arguments"`
+	Content              []EventContent  `json:"content"`
+	Receipt              *EventReceipt   `json:"receipt"`
+	ExternalToolActivity string          `json:"externalToolActivity"`
 }
 
 type HistoryPage struct {
@@ -403,13 +441,34 @@ func (c *Client) History(ctx context.Context, sessionID, cursor string, limit in
 // Tool boundaries separate segments, like live assistant message IDs.
 // It also reports whether the run started tools.
 func (c *Client) FinalAnswer(ctx context.Context, sessionID, runID string) (string, bool, error) {
+	answer, tools, _, err := c.RunSummary(ctx, sessionID, runID)
+	return answer, tools, err
+}
+
+// RunSummary reads a run's final assistant text segment, whether tools were
+// started, and the reconstructed ordered list of tool calls from history.
+func (c *Client) RunSummary(ctx context.Context, sessionID, runID string) (string, bool, []ToolCall, error) {
 	var segment, last strings.Builder
 	tools := false
+	var toolOrder []string
+	toolMap := map[string]*ToolCall{}
+	upsert := func(id string) *ToolCall {
+		if tc, ok := toolMap[id]; ok {
+			return tc
+		}
+		if len(toolOrder) >= maxTrackedToolCalls {
+			return nil
+		}
+		tc := &ToolCall{CallID: id}
+		toolMap[id] = tc
+		toolOrder = append(toolOrder, id)
+		return tc
+	}
 	cursor := ""
 	for {
 		page, err := c.History(ctx, sessionID, cursor, 500)
 		if err != nil {
-			return "", false, err
+			return "", false, nil, err
 		}
 		for _, e := range page.Events {
 			if e.RunID != runID {
@@ -418,13 +477,121 @@ func (c *Client) FinalAnswer(ctx context.Context, sessionID, runID string) (stri
 			switch e.Kind {
 			case "text_delta", "text":
 				segment.WriteString(e.Text)
-			case "tool_start", "tool_end":
+			case "tool_start", "tool_execute", "tool_update", "tool_end", "tool_reconciled":
 				tools = true
-				if strings.TrimSpace(segment.String()) != "" {
-					last.Reset()
-					last.WriteString(segment.String())
+				if e.Kind == "tool_start" || e.Kind == "tool_end" || e.Kind == "tool_reconciled" {
+					if strings.TrimSpace(segment.String()) != "" {
+						last.Reset()
+						last.WriteString(segment.String())
+					}
+					segment.Reset()
 				}
-				segment.Reset()
+				id := strings.TrimSpace(e.ToolCallID)
+				if id == "" {
+					if e.ToolName == "" && e.Name == "" {
+						// Synthetic boundary marker (e.g. fakeacp Say) with no tool metadata.
+						continue
+					}
+					id = fmt.Sprintf("seq-%d", e.Sequence)
+				}
+				tc := upsert(id)
+				if tc == nil {
+					continue
+				}
+				name := strings.TrimSpace(e.ToolName)
+				if name == "" {
+					name = strings.TrimSpace(e.Name)
+				}
+				if name != "" {
+					tc.Name = name
+				}
+				if summary := summarizeRawInput(e.Arguments); summary != "" && tc.Summary == "" {
+					tc.Summary = summary
+				}
+				if act := compactText(e.ExternalToolActivity, 160, 320); act != "" {
+					tc.Summary = act
+				}
+				status := strings.TrimSpace(e.Status)
+				switch e.Kind {
+				case "tool_start":
+					if status == "" {
+						status = "pending"
+					}
+				case "tool_execute", "tool_update":
+					if status == "" {
+						status = "in_progress"
+					}
+				case "tool_reconciled":
+					if status != "completed" {
+						status = "failed"
+					}
+				}
+				if status != "" {
+					tc.Status = status
+				}
+				if e.Receipt != nil {
+					if st := strings.TrimSpace(e.Receipt.State); st != "" {
+						tc.ReceiptState = st
+					}
+					if errText := compactText(e.Receipt.Error, 300, 600); errText != "" {
+						tc.Error = errText
+					}
+					if e.Receipt.CreatedAt != nil && !e.Receipt.CreatedAt.IsZero() && tc.StartedAt == nil {
+						s := e.Receipt.CreatedAt.UTC()
+						tc.StartedAt = &s
+					}
+					if e.Receipt.UpdatedAt != nil && !e.Receipt.UpdatedAt.IsZero() && (tc.Status == "completed" || tc.Status == "failed") {
+						u := e.Receipt.UpdatedAt.UTC()
+						tc.CompletedAt = &u
+					}
+				}
+				if isFailedToolState(tc.Status, tc.ReceiptState) && tc.Error == "" {
+					errText := ""
+					for _, item := range e.Content {
+						if item.Type == "text" && strings.TrimSpace(item.Text) != "" {
+							errText = item.Text
+							break
+						}
+					}
+					if errText == "" {
+						errText = e.Text
+					}
+					if compacted := compactText(errText, 300, 600); compacted != "" {
+						tc.Error = compacted
+					}
+				}
+			case "subagent_start", "subagent_suspended", "subagent_resumed", "subagent_end":
+				if e.ToolCallID == "" {
+					continue
+				}
+				tools = true
+				id := "subagent:" + e.RunID + ":" + e.ToolCallID
+				tc := upsert(id)
+				if tc == nil {
+					continue
+				}
+				name := strings.TrimSpace(e.ToolName)
+				if name == "" && tc.Name == "" {
+					name = "Subagent"
+				}
+				if name != "" {
+					tc.Name = name
+				}
+				if e.Kind == "subagent_end" {
+					if e.Status == "completed" {
+						tc.Status = "completed"
+					} else {
+						tc.Status = "failed"
+						for _, item := range e.Content {
+							if item.Type == "text" && strings.TrimSpace(item.Text) != "" {
+								tc.Error = compactText(item.Text, 300, 600)
+								break
+							}
+						}
+					}
+				} else {
+					tc.Status = "in_progress"
+				}
 			}
 		}
 		if page.NextCursor == "" {
@@ -432,10 +599,15 @@ func (c *Client) FinalAnswer(ctx context.Context, sessionID, runID string) (stri
 		}
 		cursor = page.NextCursor
 	}
-	if strings.TrimSpace(segment.String()) != "" {
-		return strings.TrimSpace(segment.String()), tools, nil
+	calls := make([]ToolCall, 0, len(toolOrder))
+	for _, id := range toolOrder {
+		calls = append(calls, *toolMap[id])
 	}
-	return strings.TrimSpace(last.String()), tools, nil
+	answer := strings.TrimSpace(segment.String())
+	if answer == "" {
+		answer = strings.TrimSpace(last.String())
+	}
+	return answer, tools, calls, nil
 }
 
 // Track starts collecting the live updates of one session. Only one turn per

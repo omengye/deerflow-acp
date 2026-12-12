@@ -65,7 +65,11 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 		}
 		return
 	}
-	sessionID, err := s.session(ctx, c, m, p, conversation, j.ScopeID)
+	if owner.ToolKey != "" && owner.ToolKey != p.ToolKey(conversation) {
+		s.block(ctx, j, "成员连接已变更，请检查原任务的节点配置")
+		return
+	}
+	sessionID, err := s.session(ctx, c, m, p, owner)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Warn("cannot open member session", "member", m.Name, "error", err)
@@ -117,7 +121,7 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 		s.release(c, m, sessionID, j.ScopeID)
 	}()
 	if j.Status == team.StatusQueued {
-		if j, err = s.freeze(ctx, j, sessionID); err != nil || j.Status != team.StatusSubmitting {
+		if j, err = s.freeze(ctx, j, sessionID, p, c.client); err != nil || j.Status != team.StatusSubmitting {
 			if err != nil {
 				log.Error("cannot prepare job input", "error", err)
 			}
@@ -157,6 +161,7 @@ func (s *Service) work(ctx context.Context, j team.Job) {
 			log.Error("cannot record admitted prompt", "error", err)
 			return
 		}
+		s.publishEvent(StreamEvent{Type: "state_changed", TeamID: j.TeamID, Root: j.Root, JobID: j.ID, Status: j.Status})
 		log.Info("member run admitted", "member", m.Name, "run", j.RunID)
 	}
 	s.clearDelay(j)
@@ -198,7 +203,7 @@ func (s *Service) cancellationReadError(ctx context.Context, j team.Job, reason 
 	}
 }
 
-func (s *Service) freeze(ctx context.Context, j team.Job, sessionID string) (team.Job, error) {
+func (s *Service) freeze(ctx context.Context, j team.Job, sessionID string, p config.Profile, client *acp.Client) (team.Job, error) {
 	shared, err := s.store.SharedContext(ctx, j.TeamID, j.Root)
 	if err != nil {
 		return j, err
@@ -213,7 +218,26 @@ func (s *Service) freeze(ctx context.Context, j team.Job, sessionID string) (tea
 			return j, err
 		}
 	}
-	return s.store.Freeze(ctx, j.ID, sessionID, team.Prompt(j, everyone, shared))
+	input := team.Prompt(j, everyone, shared)
+	coordinating := shared.Collaboration != nil && shared.Collaboration.Coordinating
+	if j.ID == j.ScopeID && !coordinating && s.toolPermission(p) == config.PermissionAlways {
+		policy, err := s.store.Policy(ctx, j.Root)
+		if err != nil {
+			return j, err
+		}
+		if policy.AllowsProfileTools() {
+			mode, err := client.SetMemberTools(ctx, sessionID)
+			if err != nil {
+				s.openFailed(ctx, j, "无法启用成员工具权限："+err.Error(), errors.Is(err, acp.ErrTeamMode))
+				return j, err
+			}
+			if p.IsRemote() {
+				input = "For file changes, use paths relative to the gateway workspace.\n" + input
+			}
+			return s.store.FreezeWithTools(ctx, j.ID, sessionID, input, mode, p.ToolKey(sessionID))
+		}
+	}
+	return s.store.Freeze(ctx, j.ID, sessionID, input)
 }
 
 // follow watches an admitted run until it ends. A run admitted on this
@@ -232,6 +256,7 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 		resumed        chan resumeResult
 		result         *resumeResult // received while waiting
 		started        = time.Now()
+		lastToolRev    uint64
 	)
 	for {
 		current, err := s.store.Job(ctx, j.ID)
@@ -248,6 +273,22 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 			return
 		}
 		observed := turn.Observed(j.MessageID)
+		if observed || resumed != nil {
+			if liveCalls, rev := turn.ToolCalls(); rev != lastToolRev {
+				lastToolRev = rev
+				converted := convertToolCalls(liveCalls)
+				s.publishEvent(StreamEvent{
+					Type:      "tool_calls",
+					TeamID:    j.TeamID,
+					Root:      j.Root,
+					JobID:     j.ID,
+					ToolCalls: converted,
+				})
+				if err := s.store.UpsertToolCalls(ctx, j.ID, converted); err != nil {
+					s.log.Warn("cannot persist live tool calls", "job", j.ID, "error", err)
+				}
+			}
+		}
 		var capacity <-chan struct{}
 		if j.Status == team.StatusCancelling {
 			for req := turn.Permission(); req != nil; req = turn.Permission() {
@@ -263,6 +304,12 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 				pending, pendingVersion = s.permission(ctx, turn, j, req, p)
 			}
 		}
+		if pending != nil && j.Decision == "" && !s.stopping.Load() && s.toolPermission(p) == config.PermissionAlways {
+			// The user switched this profile while a file approval was open.
+			if decided, err := s.store.Decide(ctx, j.ID, pending.Option("allow_once"), pendingVersion); err == nil {
+				j = decided
+			}
+		}
 		if pending != nil && j.Decision != "" && !s.stopping.Load() {
 			if capacity = s.reserveSlot(j); capacity == nil {
 				decision, err := s.store.TakeDecision(ctx, j.ID, pendingVersion)
@@ -273,7 +320,7 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 					s.freeSlot(j.ID)
 					continue
 				}
-				if decision == "reject" || s.writePermission(p) == config.PermissionDeny || !s.canWrite(ctx, j, p, pending) || !pending.Select(decision) {
+				if decision == "reject" || s.toolPermission(p) == config.PermissionDeny || !s.canApproveLocalFile(ctx, j, p, pending) || !pending.Select(decision) {
 					pending.Reject()
 				}
 				turn.Resolve(pending)
@@ -281,7 +328,8 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 			}
 		}
 		if idle := turn.Idle(); idle != nil && turn.Observed(j.MessageID) {
-			s.ended(ctx, c, sessionID, j, idle.StopReason, idle.Error, turn.Answer(), turn.ToolsUsed())
+			liveCalls, _ := turn.ToolCalls()
+			s.ended(ctx, c, sessionID, j, idle.StopReason, idle.Error, turn.Answer(), turn.ToolsUsed(), liveCalls, true)
 			return
 		}
 		if resumed != nil && result == nil {
@@ -304,7 +352,8 @@ func (s *Service) follow(ctx context.Context, c *conn, turn *acp.Turn, sessionID
 			case r.err != nil:
 				s.log.Warn("resuming member run failed", "job", j.ID, "error", r.err)
 			default:
-				s.ended(ctx, c, sessionID, j, r.stopReason, "", "", turn.ToolsUsed())
+				liveCalls, _ := turn.ToolCalls()
+				s.ended(ctx, c, sessionID, j, r.stopReason, "", "", turn.ToolsUsed(), liveCalls, false)
 				return
 			}
 		}
@@ -356,7 +405,7 @@ func (s *Service) abandon(ctx context.Context, c *conn, sessionID string, j team
 			s.log.Warn("cannot cancel the interrupted member run", "job", j.ID, "error", err)
 		}
 	}
-	s.ended(ctx, c, sessionID, j, "interrupted", "it cannot resume ("+refusal.Message+"); no tool was replayed. Submit the task again to retry it", "", false)
+	s.ended(ctx, c, sessionID, j, "interrupted", "it cannot resume ("+refusal.Message+"); no tool was replayed. Submit the task again to retry it", "", false, nil, false)
 }
 
 type resumeResult struct {
@@ -405,7 +454,7 @@ func (s *Service) reconcile(ctx context.Context, c *conn, sessionID string, j te
 	}
 	switch exec.Status {
 	case "completed", "cancelled", "failed":
-		s.ended(ctx, c, sessionID, j, map[string]string{"completed": "end_turn", "cancelled": "cancelled", "failed": "error"}[exec.Status], exec.BlockedReason, "", false)
+		s.ended(ctx, c, sessionID, j, map[string]string{"completed": "end_turn", "cancelled": "cancelled", "failed": "error"}[exec.Status], exec.BlockedReason, "", false, nil, false)
 		return true, nil
 	case "needs_reconciliation":
 		s.block(ctx, j, "The member run needs reconciliation in its conversation: "+exec.BlockedReason)
@@ -441,10 +490,7 @@ func (s *Service) reconcile(ctx context.Context, c *conn, sessionID string, j te
 
 // The desktop may edit a profile while an independently launched coordinator
 // is running. Only its permission can be reloaded for an existing workspace.
-func (s *Service) writePermission(p config.Profile) string {
-	if p.IsRemote() {
-		return config.PermissionDeny
-	}
+func (s *Service) toolPermission(p config.Profile) string {
 	if s.cfg.Path == "" {
 		return p.Permission
 	}
@@ -453,15 +499,17 @@ func (s *Service) writePermission(p config.Profile) string {
 		return config.PermissionDeny
 	}
 	current, ok := cfg.Profiles[p.Name]
-	if !ok || current.IsRemote() || current.Workspace != p.Workspace {
+	if !ok || current.ToolKey("") != p.ToolKey("") {
 		return config.PermissionDeny
 	}
 	return current.Permission
 }
 
-// canWrite reports whether a tool request writes the one artifact the user
-// granted to this task, from the conversation of its assigned member.
-func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, req *acp.PermissionRequest) bool {
+// Only local, explicitly granted files can request a manual decision.
+func (s *Service) canApproveLocalFile(ctx context.Context, j team.Job, p config.Profile, req *acp.PermissionRequest) bool {
+	if p.IsRemote() {
+		return false
+	}
 	path, key := writeTarget(p, req)
 	if key == "" {
 		return false
@@ -471,7 +519,8 @@ func (s *Service) canWrite(ctx context.Context, j team.Job, p config.Profile, re
 }
 
 func writeTarget(p config.Profile, req *acp.PermissionRequest) (string, string) {
-	if req.Title != "write_file" && req.Title != "edit_file" {
+	origin := req.Meta.DeerFlow
+	if origin.MCPServer != "" || origin.MCPTool != "" || (req.Title != "write_file" && req.Title != "edit_file") {
 		return "", ""
 	}
 	var subject struct {
@@ -485,6 +534,12 @@ func writeTarget(p config.Profile, req *acp.PermissionRequest) (string, string) 
 		return "", ""
 	}
 	path := subject.ToolCall.RawInput.Path
+	if p.IsRemote() {
+		if req.SessionID == "" || !team.ValidArtifactPath(path) {
+			return "", ""
+		}
+		return path, p.GatewayKey(req.SessionID)
+	}
 	key, err := team.ArtifactKey(p.Workspace, path)
 	if err != nil {
 		return "", ""
@@ -495,9 +550,7 @@ func writeTarget(p config.Profile, req *acp.PermissionRequest) (string, string) 
 // permission decides a tool approval request. The daemon asks before every
 // MCP tool; the team tools are the coordinator's own, bounded by its rules
 // and bound to this conversation, so they are allowed once without the user.
-// A write to the task's granted artifact waits for the user's one-use
-// decision under the current policy revision, unless the profile denies all
-// tools. Everything else is rejected.
+// Recheck the profile and scope for each automated one-use decision.
 func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, req *acp.PermissionRequest, p config.Profile) (*acp.PermissionRequest, int64) {
 	if isTeamTool(req) {
 		if id := req.Option("allow_once"); id != "" && req.Select(id) {
@@ -505,18 +558,21 @@ func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, re
 			return nil, 0
 		}
 	}
-	permission := s.writePermission(p)
-	if permission != config.PermissionDeny && req.Option("allow_once") != "" && s.canWrite(ctx, j, p, req) {
-		if permission == config.PermissionAlways {
-			target, key := writeTarget(p, req)
-			if err := s.store.AutoApprove(ctx, j, target, key, req.Title); err == nil && req.Select(req.Option("allow_once")) {
-				turn.Resolve(req)
-				return nil, 0
-			}
-			req.Reject()
+	permission := s.toolPermission(p)
+	once := req.Option("allow_once")
+	if permission == config.PermissionAlways && once != "" && req.SessionID == j.SessionID {
+		if s.store.AutoApproveTool(ctx, j, p.ToolKey(req.SessionID), req.Title) == nil && req.Select(once) {
 			turn.Resolve(req)
 			return nil, 0
 		}
+		// File-only tasks created before the upgrade can still finish.
+		target, key := writeTarget(p, req)
+		if key != "" && s.store.AutoApprove(ctx, j, target, key, req.Title) == nil && req.Select(once) {
+			turn.Resolve(req)
+			return nil, 0
+		}
+	}
+	if permission == config.PermissionAsk && once != "" && s.canApproveLocalFile(ctx, j, p, req) {
 		if snapshot, err := s.store.Task(ctx, j.Root); err == nil {
 			var options []acp.PermissionOption
 			for _, o := range req.Options {
@@ -527,6 +583,7 @@ func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, re
 			summary, _ := json.Marshal(map[string]any{"title": req.Title, "description": req.Description, "subject": req.Subject, "options": options})
 			if waiting, err := s.store.WaitForInput(ctx, j.ID, string(summary), snapshot.Policy.Revision); err == nil && waiting.Status == team.StatusWaitingInput {
 				s.freeSlot(j.ID)
+				s.publishEvent(StreamEvent{Type: "state_changed", TeamID: j.TeamID, Root: j.Root, JobID: j.ID, Status: waiting.Status})
 				s.log.Info("member run waits for approval", "job", j.ID, "title", req.Title)
 				return req, waiting.ApprovalVersion
 			}
@@ -541,24 +598,41 @@ func (s *Service) permission(ctx context.Context, turn *acp.Turn, j team.Job, re
 // a request; the answer is the run's last assistant message. History fills in an answer the live
 // updates missed and tells whether an unsuccessful run had started tools,
 // which a retry would repeat.
-func (s *Service) ended(ctx context.Context, c *conn, sessionID string, j team.Job, stopReason, errText, answer string, tools bool) {
+func (s *Service) ended(ctx context.Context, c *conn, sessionID string, j team.Job, stopReason, errText, answer string, tools bool, liveCalls []acp.ToolCall, observed bool) {
 	needAnswer := strings.TrimSpace(answer) == "" && stopReason != "cancelled"
+	needCalls := !observed || hasOpenToolCalls(liveCalls) || (tools && len(liveCalls) == 0)
 	needHistory := needAnswer || !tools && stopReason != "end_turn"
 	hasHistory := c.client.Supports(acp.HistoryListMethod) && j.RunID != ""
 	if needHistory && !hasHistory && j.Status == team.StatusCancelling {
 		s.block(ctx, j, "Cancellation needs execution history to verify the outcome and tool use")
 		return
 	}
-	if needHistory && hasHistory {
-		if text, used, err := c.client.FinalAnswer(ctx, sessionID, j.RunID); err == nil {
+	var histCalls []acp.ToolCall
+	if (needHistory || needCalls) && hasHistory {
+		if text, used, calls, err := c.client.RunSummary(ctx, sessionID, j.RunID); err == nil {
 			if needAnswer {
 				answer = text
 			}
-			tools = tools || used
-		} else if j.Status == team.StatusCancelling {
+			tools = tools || used || len(calls) > 0
+			histCalls = calls
+		} else if needHistory && j.Status == team.StatusCancelling {
 			s.cancellationReadError(ctx, j, "cannot verify the cancelled request's history", err)
 			return
 		}
+	}
+	finalCalls := convertToolCalls(mergeToolCalls(liveCalls, histCalls))
+	if len(finalCalls) > 0 {
+		tools = true
+		if err := s.store.UpsertToolCalls(context.WithoutCancel(ctx), j.ID, finalCalls); err != nil {
+			s.log.Error("cannot record tool calls", "job", j.ID, "error", err)
+		}
+		s.publishEvent(StreamEvent{
+			Type:      "tool_calls",
+			TeamID:    j.TeamID,
+			Root:      j.Root,
+			JobID:     j.ID,
+			ToolCalls: finalCalls,
+		})
 	}
 	if tools {
 		if err := s.store.ToolsUsed(context.WithoutCancel(ctx), j.ID); err != nil {
@@ -583,6 +657,102 @@ func (s *Service) ended(ctx context.Context, c *conn, sessionID string, j team.J
 	}
 }
 
+func hasOpenToolCalls(calls []acp.ToolCall) bool {
+	for _, c := range calls {
+		if c.Status != "completed" && c.Status != "failed" {
+			return true
+		}
+	}
+	return false
+}
+
+func convertToolCalls(calls []acp.ToolCall) []team.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	if len(calls) > team.MaxJobToolCalls {
+		calls = calls[:team.MaxJobToolCalls]
+	}
+	out := make([]team.ToolCall, 0, len(calls))
+	for i, c := range calls {
+		out = append(out, team.ToolCall{
+			Seq:          int64(i + 1),
+			CallID:       c.CallID,
+			Name:         c.Name,
+			Status:       c.Status,
+			ReceiptState: c.ReceiptState,
+			Summary:      c.Summary,
+			Error:        c.Error,
+			StartedAt:    c.StartedAt,
+			CompletedAt:  c.CompletedAt,
+		})
+	}
+	return out
+}
+
+func mergeToolCalls(live, history []acp.ToolCall) []acp.ToolCall {
+	if len(live) == 0 {
+		return history
+	}
+	if len(history) == 0 {
+		return live
+	}
+	order := make([]string, 0, len(live)+len(history))
+	byID := make(map[string]*acp.ToolCall, len(live)+len(history))
+	mergeOne := func(src acp.ToolCall, preferTerminal bool) {
+		if src.CallID == "" {
+			return
+		}
+		dst, ok := byID[src.CallID]
+		if !ok {
+			if len(order) >= team.MaxJobToolCalls {
+				return
+			}
+			cp := src
+			byID[src.CallID] = &cp
+			order = append(order, src.CallID)
+			return
+		}
+		if src.Name != "" && (dst.Name == "" || preferTerminal) {
+			dst.Name = src.Name
+		}
+		if src.Summary != "" && dst.Summary == "" {
+			dst.Summary = src.Summary
+		}
+		srcTerminal := src.Status == "completed" || src.Status == "failed"
+		dstTerminal := dst.Status == "completed" || dst.Status == "failed"
+		if src.Status != "" && (!dstTerminal || (preferTerminal && srcTerminal)) {
+			dst.Status = src.Status
+		}
+		if src.ReceiptState != "" && (dst.ReceiptState == "" || preferTerminal) {
+			dst.ReceiptState = src.ReceiptState
+		}
+		if src.Error != "" && (dst.Error == "" || preferTerminal) {
+			dst.Error = src.Error
+		}
+		if src.StartedAt != nil && (dst.StartedAt == nil || src.StartedAt.Before(*dst.StartedAt)) {
+			t := *src.StartedAt
+			dst.StartedAt = &t
+		}
+		if src.CompletedAt != nil && (dst.CompletedAt == nil || preferTerminal) {
+			t := *src.CompletedAt
+			dst.CompletedAt = &t
+		}
+	}
+	// History gives canonical order across reconnects; live fills timestamps & real-time updates.
+	for _, c := range history {
+		mergeOne(c, true)
+	}
+	for _, c := range live {
+		mergeOne(c, false)
+	}
+	out := make([]acp.ToolCall, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out
+}
+
 func (s *Service) finish(ctx context.Context, j team.Job, status, answer, errText string) {
 	errText, _ = team.Truncate(errText, 2000)
 	if _, err := s.store.Finish(context.WithoutCancel(ctx), j.ID, status, answer, errText); err != nil {
@@ -592,12 +762,15 @@ func (s *Service) finish(ctx context.Context, j team.Job, status, answer, errTex
 	// Detaching an idle session may wait for the network. Only its own
 	// conversation remains occupied during that cleanup.
 	s.freeSlot(j.ID)
+	s.publishEvent(StreamEvent{Type: "state_changed", TeamID: j.TeamID, Root: j.Root, JobID: j.ID, Status: status})
 	s.log.Info("job finished", "job", j.ID, "status", status)
 }
 
 func (s *Service) block(ctx context.Context, j team.Job, reason string) {
 	if _, err := s.store.Block(context.WithoutCancel(ctx), j.ID, reason); err != nil {
 		s.log.Error("cannot block job", "job", j.ID, "error", err)
+	} else {
+		s.publishEvent(StreamEvent{Type: "state_changed", TeamID: j.TeamID, Root: j.Root, JobID: j.ID, Status: team.StatusBlocked})
 	}
 	s.log.Warn("job blocked", "job", j.ID, "reason", reason)
 }

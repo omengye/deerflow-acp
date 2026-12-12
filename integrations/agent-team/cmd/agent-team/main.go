@@ -51,8 +51,10 @@ Usage:
   agent-team result JOB [--json]         one job and its full answer
   agent-team cancel JOB                  cancel the task JOB belongs to
 
-Every request runs as a task in new, isolated member conversations. A task
-is read-only unless --edit grants its assigned member one workspace file.
+Every request runs in a new, isolated member conversation. Each member uses
+its own profile, including for peer requests. Permission "allow_always"
+automatically grants all tools available on that member's host. With "ask",
+use --edit to request approval for writes to one local file.
 --wait prints the task's answer: the root member's last answer once every
 handoff has finished. Exit codes: 0 completed, 1 error, 3 failed,
 4 cancelled, 5 needs approval, 6 blocked, 7 timed out, 8 expired history with unknown outcome.
@@ -573,7 +575,7 @@ func (c *cli) delete(ctx context.Context, args []string) error {
 	return nil
 }
 
-// send submits a task, read-only unless --edit grants one workspace file.
+// send submits a task with an optional local file grant.
 // MEMBER may also be written as an @assignment at the start of the text.
 func (c *cli) send(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)

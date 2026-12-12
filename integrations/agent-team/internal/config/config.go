@@ -92,9 +92,7 @@ type Profile struct {
 	// Workspace is the session working directory; members of a team that
 	// share files should share a workspace.
 	Workspace string `toml:"workspace"`
-	// Permission controls writes to an explicitly granted local artifact.
-	// ask prompts for each call, allow_always approves each matching call,
-	// and deny refuses writes. Other tools receive no additional permissions.
+	// Permission selects per-call review, automatic tool approval, or denial.
 	Permission          string `toml:"permission"`
 	StartTimeoutSeconds int    `toml:"start_timeout_seconds"`
 	// BridgeLog receives the Bridge's stderr; empty discards it.
@@ -343,6 +341,23 @@ func (p Profile) StartTimeout() time.Duration {
 // IsRemote reports whether this profile connects to a remote ACP gateway.
 func (p Profile) IsRemote() bool {
 	return p.RemoteURL != "" || slices.Contains(p.Args, "--remote")
+}
+
+// ToolKey pins an automatic grant to the member's original connection.
+// Permission is intentionally reloaded separately before each tool call.
+func (p Profile) ToolKey(sessionID string) string {
+	return team.Identity(p.Name, p.RemoteURL, p.Bridge, p.TokenEnv, p.Workspace,
+		p.DesktopRoot, p.Config, p.Daemon, p.RuntimeDir, p.DataDir, p.MCPURL,
+		strings.Join(p.Args, "\x00"), strings.Join(p.Env, "\x00"), sessionID)
+}
+
+// GatewayKey verifies pre-upgrade, file-only grants on resumed runs.
+func (p Profile) GatewayKey(sessionID string) string {
+	if !p.IsRemote() {
+		return ""
+	}
+	return "gateway:" + team.Identity(p.Name, p.RemoteURL, p.Bridge, p.TokenEnv, p.Workspace,
+		strings.Join(p.Args, "\x00"), strings.Join(p.Env, "\x00"), sessionID)
 }
 
 // EffectiveMCPURL returns the HTTP MCP base URL used for this profile.

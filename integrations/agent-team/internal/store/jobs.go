@@ -11,7 +11,7 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
-const jobColumns = `seq,id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,input,session_id,message_id,run_id,result,result_truncated,error,permission,decision,created_at,completed_at,tools_used,scope_id,approval_version,profile,timeout_minutes,timed_out`
+const jobColumns = `seq,id,team_id,member_id,source_member_id,kind,root,parent_id,text,status,input,session_id,message_id,run_id,result,result_truncated,error,permission,decision,created_at,completed_at,tools_used,scope_id,approval_version,profile,timeout_minutes,timed_out,tool_mode,tool_key`
 
 type scanner interface{ Scan(...any) error }
 
@@ -20,7 +20,7 @@ func scanJob(row scanner) (team.Job, error) {
 	var result, completed sql.NullString
 	var created string
 	var truncated, tools, timedOut int
-	err := row.Scan(&j.Seq, &j.ID, &j.TeamID, &j.MemberID, &j.SourceMemberID, &j.Kind, &j.Root, &j.ParentID, &j.Text, &j.Status, &j.Input, &j.SessionID, &j.MessageID, &j.RunID, &result, &truncated, &j.Error, &j.Permission, &j.Decision, &created, &completed, &tools, &j.ScopeID, &j.ApprovalVersion, &j.Profile, &j.TimeoutMinutes, &timedOut)
+	err := row.Scan(&j.Seq, &j.ID, &j.TeamID, &j.MemberID, &j.SourceMemberID, &j.Kind, &j.Root, &j.ParentID, &j.Text, &j.Status, &j.Input, &j.SessionID, &j.MessageID, &j.RunID, &result, &truncated, &j.Error, &j.Permission, &j.Decision, &created, &completed, &tools, &j.ScopeID, &j.ApprovalVersion, &j.Profile, &j.TimeoutMinutes, &timedOut, &j.ToolMode, &j.ToolKey)
 	j.ToolsUsed, j.TimedOut = tools != 0, timedOut != 0
 	if errors.Is(err, sql.ErrNoRows) {
 		return j, ErrNotFound

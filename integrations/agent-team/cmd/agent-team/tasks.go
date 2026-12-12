@@ -307,13 +307,18 @@ func (c *cli) result(ctx context.Context, args []string) error {
 		return err
 	}
 	if *asJSON {
+		calls, err := c.st.JobToolCalls(ctx, j.ID)
+		if err != nil {
+			return err
+		}
 		enc := json.NewEncoder(c.out)
 		enc.SetIndent("", "  ")
 		enc.SetEscapeHTML(false)
 		return enc.Encode(struct {
 			team.Job
-			Output string `json:"output,omitempty"`
-		}{j, answer})
+			Output    string          `json:"output,omitempty"`
+			ToolCalls []team.ToolCall `json:"toolCalls,omitempty"`
+		}{j, answer, calls})
 	}
 	names := map[string]string{}
 	from := "user"

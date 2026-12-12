@@ -47,9 +47,9 @@ data_dir = "/srv/deerflow/researcher/data"
 # env = ["DASHSCOPE_API_KEY=..."]
 # 成员会话的工作区，必须已存在。
 workspace = "/srv/deerflow/workspaces/team"
-# 团队工具由协调器自动允许；写入任务授权文件时：
-# ask（默认，等待 `agent-team task approve` 的一次性审批）或 deny（拒绝所有工具）。
-# 其他工具请求一律拒绝。
+# ask（默认）逐次审批本地 --edit 指定的文件，deny 仅允许基础读取和团队协作。
+# allow_always 自动批准该成员的所有可用工具，包括命令、文件操作和第三方 MCP 工具。
+# 成员接收委托时使用自己的权限配置。
 permission = "ask"
 # 此 daemon 同时执行的成员任务上限，与其 local_acp.max_active_runs 一致；0 只受全局限制。
 max_active = 2
@@ -81,4 +81,5 @@ permission = "deny"
 # remote_url = "https://host-b.example.internal:8787/acp"
 # token_env = "HOST_B_GATEWAY_TOKEN"
 # # mcp_url = "http://100.64.0.1:9090/mcp" # 可选：仅覆盖此 profile 访问协调器的地址
+# 设为 "allow_always" 后，自动批准该成员在远程网关上可用的全部工具。
 # permission = "deny"

@@ -1,10 +1,12 @@
 package service_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -592,18 +594,19 @@ func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
 	}
 }
 
-func TestAllowAlwaysIsScopedToOneLocalArtifact(t *testing.T) {
+func TestAllowAlwaysApprovesAllMemberToolsWithoutUserInput(t *testing.T) {
 	h := newHarness(t, config.PermissionAlways)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
 			r.Say(strings.Join([]string{r.Permission("write_file", "report.md"), r.Permission("edit_file", "report.md"),
-				r.Permission("write_file", "other.md"), r.Permission("bash")}, ","))
+				r.Permission("write_file", "other.md"), r.Permission("bash"), r.Permission("web_search"),
+				r.MCPPermission("notify", "messages", "notify")}, ","))
 			return "end_turn"
 		}
 	}
 	h.start()
 	j := h.waitJob(h.sendEdit("A", "prepare", "report.md").ID, status(team.StatusCompleted))
-	if result(j) != "allow,allow,cancelled,cancelled" {
+	if result(j) != "allow,allow,allow,allow,allow,allow" || j.ApprovalVersion != 0 || h.daemon.Approval(j.SessionID) != "team_tools" {
 		t.Fatalf("permissions: %s", result(j))
 	}
 	events, err := h.store.Events(context.Background(), j.TeamID, j.Root, 0, 100)
@@ -616,12 +619,62 @@ func TestAllowAlwaysIsScopedToOneLocalArtifact(t *testing.T) {
 			count++
 		}
 	}
-	if count != 2 {
+	if count != 6 {
 		t.Fatalf("audit events: %d", count)
 	}
 	j = h.waitJob(h.send("A", "review").ID, status(team.StatusCompleted))
-	if result(j) != "cancelled,cancelled,cancelled,cancelled" {
-		t.Fatalf("read-only: %s", result(j))
+	if result(j) != "allow,allow,allow,allow,allow,allow" {
+		t.Fatalf("default task: %s", result(j))
+	}
+}
+
+func TestAllGatewayToolsFollowMemberPermissionAndTaskRevocation(t *testing.T) {
+	h := newHarness(t, config.PermissionAlways)
+	h.cfg.MCPListen = "127.0.0.1:0"
+	h.cfg.Profiles["alpha"] = config.Profile{Name: "alpha", RemoteURL: "https://gentoo/acp", Permission: config.PermissionAlways}
+	h.cfg.Profiles["beta"] = config.Profile{Name: "beta", RemoteURL: "https://review/acp", Permission: config.PermissionAsk}
+	resume := make(chan struct{})
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			if strings.Contains(prompt, "revoke") {
+				select {
+				case <-resume:
+				case <-r.Cancelled():
+					return "cancelled"
+				}
+			}
+			r.Say(strings.Join([]string{
+				r.Permission("write_file", "reports/a.txt"), r.Permission("edit_file", "b.txt"),
+				r.Permission("bash"), r.Permission("web_fetch"),
+				r.MCPPermission("write_file", "other", "write_file"),
+			}, ","))
+			return "end_turn"
+		}
+	}
+	ctx := t.Context()
+	pinned := h.send("A", "explicit review")
+	if err := h.store.SetPolicy(ctx, pinned.Root, 1, "review", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	allowed := h.waitJob(h.send("A", "gateway write").ID, status(team.StatusCompleted))
+	if result(allowed) != "allow,allow,allow,allow,allow" {
+		t.Fatalf("gateway permissions = %s", result(allowed))
+	}
+	revoked := h.waitJob(h.send("A", "revoke").ID, status(team.StatusRunning))
+	policy, err := h.store.Policy(ctx, revoked.Root)
+	if err != nil || policy.Access != "tools" {
+		t.Fatalf("gateway policy = %+v, %v", policy, err)
+	}
+	if err := h.store.SetPolicy(ctx, revoked.Root, policy.Revision, "review", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	for _, j := range []team.Job{pinned, revoked, h.send("B", "ask")} {
+		j = h.waitJob(j.ID, status(team.StatusCompleted))
+		if strings.Contains(result(j), "allow") {
+			t.Fatalf("read-only task %q obtained a grant: %s", j.Text, result(j))
+		}
 	}
 }
 
@@ -673,19 +726,68 @@ func TestPlanHandoffThroughCoordinator(t *testing.T) {
 	t.Fatal("plan did not complete")
 }
 
-func (h *harness) waitTurn(root, status string) store.Turn {
+func TestTeamAnswerContinuesOriginalGoalWithMemberToolPermissions(t *testing.T) {
+	h := newHarness(t, config.PermissionAlways)
+	h.daemon.Behave = func(prompt string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			switch {
+			case strings.Contains(prompt, `"coordinating": true`):
+				if h.daemon.Approval(r.Session) != "team_controlled" {
+					t.Error("planner inherited the member's tool grant")
+				}
+				switch {
+				case !strings.Contains(prompt, `"goal": "杭州"`):
+					r.Say(`{"action":"ask","message":"哪个城市？"}`)
+				case !strings.Contains(prompt, `"previousGoal": "查询明天气温并发到手机"`) || !strings.Contains(prompt, `"previousNote": "哪个城市？"`):
+					t.Error("lost the goal or question after answering")
+					r.Say(`{"action":"ask","message":"哪个城市？"}`)
+				case strings.Contains(prompt, "notify:allow"):
+					r.Say(`{"action":"complete"}`)
+				case strings.Contains(prompt, "weather:allow"):
+					r.Say(`{"action":"dispatch","assignments":[{"member":"B","task":"发送天气结果"}]}`)
+				default:
+					r.Say(`{"action":"dispatch","assignments":[{"member":"A","task":"查询杭州天气"}]}`)
+				}
+			case isMember(prompt, "A"):
+				r.Say("weather:" + r.Permission("web_search"))
+			case isMember(prompt, "B"):
+				r.Say("notify:" + r.MCPPermission("notify", "messages", "notify"))
+			}
+			return "end_turn"
+		}
+	}
+	ctx := t.Context()
+	req := store.CollaborationRequest{Body: "查询明天气温并发到手机", MemberIDs: []string{h.a.ID, h.b.ID}}
+	root, err := h.store.Collaborate(ctx, h.team.ID, "", "weather", req, h.cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	question := h.waitTurn(root, 1, "needs_reply")
+	answer := store.CollaborationRequest{Body: "杭州", ReplyTo: question.ID}
+	if _, err = h.store.Collaborate(ctx, h.team.ID, root, "city", answer, h.cfg.GrantKey); err != nil {
+		t.Fatal(err)
+	}
+	done := h.waitTurn(root, 2, "completed")
+	if len(done.Steps) != 2 || result(*done.Steps[0].Task.Answer) != "weather:allow" || result(*done.Steps[1].Task.Answer) != "notify:allow" {
+		t.Fatalf("unexpected member results: %+v", done.Steps)
+	}
+}
+
+func (h *harness) waitTurn(root string, count int, status string) store.Turn {
 	h.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		turns, err := h.store.Timeline(h.t.Context(), root)
-		if err != nil || len(turns) != 1 {
+		if err != nil || len(turns) != count {
 			h.t.Fatalf("timeline: %+v, %v", turns, err)
 		}
-		if turns[0].Status == status {
-			return turns[0]
+		latest := turns[count-1]
+		if latest.Status == status {
+			return latest
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("waiting for %s: %+v", status, turns[0])
+			h.t.Fatalf("waiting for %s: %+v", status, latest)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -704,7 +806,7 @@ func TestDesktopPlanningDenialAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.start()
-	turn := h.waitTurn(root, "paused")
+	turn := h.waitTurn(root, 1, "paused")
 	if turn.Planning || len(turn.Steps) != 1 || h.daemon.Submissions() != 0 {
 		t.Fatalf("expected a single paused coordinator: %+v", turn)
 	}
@@ -725,7 +827,7 @@ func TestDesktopPlanningDenialAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.start()
-	recovered := h.waitTurn(root, "needs_reply")
+	recovered := h.waitTurn(root, 1, "needs_reply")
 	if recovered.Note != "Which file?" || recovered.Planning || len(recovered.Steps) != 0 || h.daemon.Submissions() != 1 {
 		t.Fatalf("retry did not resume the original chat: %+v", recovered)
 	}
@@ -754,7 +856,7 @@ func TestDesktopConnectionRetriesSurviveRestart(t *testing.T) {
 	}
 	h.tune = nil
 	h.startWith(dial)
-	paused := h.waitTurn(root, "paused")
+	paused := h.waitTurn(root, 1, "paused")
 	if attempts.Load() != 4 || len(paused.Steps) != 1 || paused.Steps[0].RestartProfile != "" || !strings.Contains(paused.Steps[0].Error, "重试 3 次") {
 		t.Fatalf("attempts=%d, turn=%+v", attempts.Load(), paused)
 	}
@@ -1398,8 +1500,8 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 		MaxActive: 4,
 		MCPListen: "127.0.0.1:0",
 		Profiles: map[string]config.Profile{
-			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RemoteURL: "https://host-a.example/acp", Permission: config.PermissionDeny},
-			"beta":  {Name: "beta", Bridge: "/opt/bridge", RemoteURL: "https://host-b.example/acp", Permission: config.PermissionDeny},
+			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RemoteURL: "https://host-a.example/acp", Permission: config.PermissionAlways},
+			"beta":  {Name: "beta", Bridge: "/opt/bridge", RemoteURL: "https://host-b.example/acp", Permission: config.PermissionAlways},
 			"gamma": {Name: "gamma", Bridge: "/opt/bridge", RemoteURL: "https://host-c.example/acp", Permission: config.PermissionDeny},
 		},
 	}
@@ -1420,6 +1522,9 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 	daemon.Behave = func(prompt string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
 			if strings.Contains(prompt, "Team result receipt") {
+				if decision := r.Permission("edit_file", "receipt.txt"); decision != "allow" {
+					t.Errorf("original gateway session lost its grant: %s", decision)
+				}
 				r.Say("A finished after receipt")
 				return "end_turn"
 			}
@@ -1434,6 +1539,9 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 				}
 				r.Say("delegated")
 				return "end_turn"
+			}
+			if decision := r.Permission("write_file", "peer.txt"); decision != "allow" {
+				t.Errorf("delegated member did not receive its own profile grant: %s", decision)
 			}
 			r.Say("B answered over HTTP MCP")
 			return "end_turn"
@@ -1606,5 +1714,162 @@ func TestHTTPMCPCheckpointResumePreservesDeterministicToken(t *testing.T) {
 	j = h.waitJob(j.ID, status(team.StatusCompleted))
 	if result(j) != "resumed-over-http" {
 		t.Fatalf("result = %q", result(j))
+	}
+}
+
+func TestLoopbackSSEStreamsToolCallsAndPersistsDetails(t *testing.T) {
+	h := newHarness(t, config.PermissionAsk)
+	gate := make(chan struct{})
+	h.daemon.Behave = func(string) fakeacp.Script {
+		return func(r *fakeacp.Run) string {
+			r.ToolCallLifecycle("call-1", "read_file", "pending", map[string]any{"path": "README.md"}, "", "")
+			r.ToolCallLifecycle("call-1", "read_file", "in_progress", nil, "", "")
+			<-gate
+			r.ToolCallLifecycle("call-1", "read_file", "completed", nil, "", "completed")
+			r.ToolCallLifecycle("call-2", "bash", "pending", map[string]any{"command": "rm -rf /tmp"}, "", "")
+			r.ToolCallLifecycle("call-2", "bash", "failed", nil, "permission denied", "not_executed")
+			r.Say("checked readme and skipped bash")
+			return "end_turn"
+		}
+	}
+	h.start()
+
+	// Wait for discovery file to be written.
+	epPath := h.cfg.Database + ".events.json"
+	var ep struct {
+		Version int    `json:"version"`
+		Addr    string `json:"addr"`
+		Token   string `json:"token"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(epPath)
+		if err == nil && json.Unmarshal(data, &ep) == nil && ep.Addr != "" && ep.Token != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("events endpoint file not created at %s", epPath)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	// Reject invalid token with 401.
+	badReq, _ := http.NewRequest("GET", "http://"+ep.Addr+"/events", nil)
+	badReq.Header.Set("Authorization", "Bearer wrong")
+	resp, err := httpClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad token status = %d, want 401", resp.StatusCode)
+	}
+	// Reject Origin header with 403.
+	originReq, _ := http.NewRequest("GET", "http://"+ep.Addr+"/events", nil)
+	originReq.Header.Set("Authorization", "Bearer "+ep.Token)
+	originReq.Header.Set("Origin", "https://evil.example")
+	resp, err = httpClient.Do(originReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("origin status = %d, want 403", resp.StatusCode)
+	}
+
+	// Open authenticated SSE stream.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	req, _ := http.NewRequestWithContext(sseCtx, "GET", "http://"+ep.Addr+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+ep.Token)
+	sseResp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseResp.StatusCode)
+	}
+
+	eventsCh := make(chan service.StreamEvent, 64)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				var ev service.StreamEvent
+				if json.Unmarshal([]byte(data), &ev) == nil {
+					eventsCh <- ev
+				}
+			}
+		}
+	}()
+
+	// Initial snapshot arrives immediately.
+	select {
+	case ev := <-eventsCh:
+		if ev.Type != "snapshot" {
+			t.Fatalf("first event = %+v, want snapshot", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial snapshot")
+	}
+
+	job := h.send("A", "inspect with tools")
+	sawLiveInProgress := false
+	sawFinalToolCalls := false
+	sawCompletedState := false
+	released := false
+	waitEnd := time.Now().Add(8 * time.Second)
+	for time.Now().Before(waitEnd) && !(sawLiveInProgress && sawFinalToolCalls && sawCompletedState) {
+		select {
+		case ev := <-eventsCh:
+			if ev.JobID != job.ID {
+				continue
+			}
+			if ev.Type == "tool_calls" {
+				for _, tc := range ev.ToolCalls {
+					if tc.CallID == "call-1" && (tc.Status == "in_progress" || tc.Status == "pending") && tc.Name == "read_file" {
+						sawLiveInProgress = true
+						if !released {
+							released = true
+							close(gate)
+						}
+					}
+				}
+				if len(ev.ToolCalls) == 2 && ev.ToolCalls[0].Status == "completed" && ev.ToolCalls[1].Status == "failed" && ev.ToolCalls[1].ReceiptState == "not_executed" {
+					sawFinalToolCalls = true
+				}
+			}
+			if ev.Type == "state_changed" && ev.Status == team.StatusCompleted {
+				sawCompletedState = true
+			}
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	if !released {
+		close(gate)
+	}
+	if !sawLiveInProgress || !sawFinalToolCalls || !sawCompletedState {
+		t.Fatalf("SSE progress flags: liveInProgress=%v finalCalls=%v completedState=%v", sawLiveInProgress, sawFinalToolCalls, sawCompletedState)
+	}
+
+	// Verify persisted in Task().Steps[0].ToolCalls.
+	task, err := h.store.Task(context.Background(), job.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.Steps) != 1 || len(task.Steps[0].ToolCalls) != 2 {
+		t.Fatalf("persisted tool calls = %+v", task.Steps)
+	}
+	if task.Steps[0].ToolCalls[0].Summary != "README.md" || task.Steps[0].ToolCalls[1].Error != "permission denied" {
+		t.Fatalf("unexpected persisted details: %+v", task.Steps[0].ToolCalls)
+	}
+
+	// Stopping service cleans up discovery file promptly even while SSE is open.
+	h.stop()
+	if _, err := os.Stat(epPath); !os.IsNotExist(err) {
+		t.Fatalf("events endpoint file still exists after stop: err=%v", err)
 	}
 }

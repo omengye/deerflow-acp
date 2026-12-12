@@ -17,13 +17,23 @@ func (s *Service) dispatch(ctx context.Context, cursor *int64) (more, changed bo
 	}
 	*cursor = events[len(events)-1].Seq
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, e := range events {
 		for _, id := range []string{e.JobID, e.Root} {
 			for ch := range s.watchers[id] {
 				notify(ch)
 			}
 		}
+	}
+	s.mu.Unlock()
+	for _, e := range events {
+		s.publishEvent(StreamEvent{
+			Type:   "state_changed",
+			TeamID: e.TeamID,
+			Root:   e.Root,
+			JobID:  e.JobID,
+			Status: e.Status,
+			At:     e.At,
+		})
 	}
 	return len(events) == feedPage, true, nil
 }

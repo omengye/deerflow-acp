@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
@@ -46,9 +47,33 @@ func (s *Store) change(ctx context.Context, id string, fn func(*sql.Tx, *team.Jo
 // Freeze persists the exact prompt before it is submitted, so a retry after a
 // crash resubmits the same input under the same idempotency key.
 func (s *Store) Freeze(ctx context.Context, id, sessionID, input string) (team.Job, error) {
-	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+	return s.FreezeWithTools(ctx, id, sessionID, input, "", "")
+}
+
+// FreezeWithTools commits a member's session binding with its first prompt.
+// Receipts reuse their own scope's grant, never the delegating member's.
+func (s *Store) FreezeWithTools(ctx context.Context, id, sessionID, input, mode, key string) (team.Job, error) {
+	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
 		if j.Status != team.StatusQueued {
 			return false, nil
+		}
+		if mode != "" {
+			policy, err := policyTx(ctx, tx, j.Root)
+			if err != nil {
+				return false, err
+			}
+			if !policy.AllowsProfileTools() || j.ID != j.ScopeID || sessionID == "" || key == "" {
+				return false, team.Invalid("member tool approval is no longer available")
+			}
+			j.ToolMode, j.ToolKey = mode, key
+			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET tool_mode=?,tool_key=? WHERE id=?`, mode, key, j.ID); err != nil {
+				return false, err
+			}
+			if j.ID == j.Root && policy.Access == "review" {
+				if _, err := tx.ExecContext(ctx, `UPDATE task_policies SET access='tools',revision=revision+1 WHERE root=?`, j.Root); err != nil {
+					return false, err
+				}
+			}
 		}
 		j.Status, j.SessionID, j.Input, j.Error = team.StatusSubmitting, sessionID, input, ""
 		return true, nil
@@ -248,6 +273,149 @@ func (s *Store) Recheck(ctx context.Context) (int64, error) {
 func (s *Store) ToolsUsed(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET tools_used=1 WHERE id=? AND tools_used=0`, id)
 	return err
+}
+
+// JobToolCallsRecord groups active tool calls for one unfinished job.
+type JobToolCallsRecord struct {
+	TeamID    string          `json:"teamId"`
+	Root      string          `json:"root"`
+	JobID     string          `json:"jobId"`
+	ToolCalls []team.ToolCall `json:"toolCalls"`
+}
+
+// UpsertToolCalls persists a job's observed tool invocations idempotently and
+// marks tools_used without emitting scheduler change-feed rows.
+func (s *Store) UpsertToolCalls(ctx context.Context, jobID string, calls []team.ToolCall) error {
+	if len(calls) == 0 {
+		return nil
+	}
+	if len(calls) > team.MaxJobToolCalls {
+		calls = calls[:team.MaxJobToolCalls]
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET tools_used=1 WHERE id=? AND tools_used=0`, jobID); err != nil {
+			return err
+		}
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO job_tool_calls(job_id,seq,call_id,name,status,receipt_state,summary,error,started_at,completed_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(job_id, call_id) DO UPDATE SET
+				name = CASE WHEN excluded.name<>'' THEN excluded.name ELSE job_tool_calls.name END,
+				status = CASE WHEN excluded.status<>'' THEN excluded.status ELSE job_tool_calls.status END,
+				receipt_state = CASE WHEN excluded.receipt_state<>'' THEN excluded.receipt_state ELSE job_tool_calls.receipt_state END,
+				summary = CASE WHEN excluded.summary<>'' THEN excluded.summary ELSE job_tool_calls.summary END,
+				error = CASE WHEN excluded.error<>'' THEN excluded.error ELSE job_tool_calls.error END,
+				started_at = CASE WHEN job_tool_calls.started_at<>'' THEN job_tool_calls.started_at ELSE excluded.started_at END,
+				completed_at = CASE WHEN excluded.completed_at<>'' THEN excluded.completed_at ELSE job_tool_calls.completed_at END`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for i, c := range calls {
+			callID := strings.TrimSpace(c.CallID)
+			if callID == "" {
+				continue
+			}
+			seq := c.Seq
+			if seq <= 0 {
+				seq = int64(i + 1)
+			}
+			var started, completed string
+			if c.StartedAt != nil && !c.StartedAt.IsZero() {
+				started = stamp(*c.StartedAt)
+			}
+			if c.CompletedAt != nil && !c.CompletedAt.IsZero() {
+				completed = stamp(*c.CompletedAt)
+			}
+			summary, _ := team.Truncate(c.Summary, 320)
+			errText, _ := team.Truncate(c.Error, 600)
+			if _, err := stmt.ExecContext(ctx, jobID, seq, callID, c.Name, c.Status, c.ReceiptState, summary, errText, started, completed); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// JobToolCalls returns all recorded tool calls for one job in sequence order.
+func (s *Store) JobToolCalls(ctx context.Context, jobID string) ([]team.ToolCall, error) {
+	byJob, err := toolCallsForJobsTx(ctx, s.db, []string{jobID})
+	if err != nil {
+		return nil, err
+	}
+	return byJob[jobID], nil
+}
+
+// ActiveJobToolCalls returns recorded tool calls for all currently unfinished jobs.
+func (s *Store) ActiveJobToolCalls(ctx context.Context) ([]JobToolCallsRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT j.team_id,j.root,j.id,t.seq,t.call_id,t.name,t.status,t.receipt_state,t.summary,t.error,t.started_at,t.completed_at
+		FROM job_tool_calls t JOIN jobs j ON j.id=t.job_id
+		WHERE j.status NOT IN ('completed','failed','cancelled')
+		ORDER BY j.seq, t.seq`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var records []JobToolCallsRecord
+	index := map[string]int{}
+	for rows.Next() {
+		var teamID, root, jobID, started, completed string
+		var c team.ToolCall
+		if err := rows.Scan(&teamID, &root, &jobID, &c.Seq, &c.CallID, &c.Name, &c.Status, &c.ReceiptState, &c.Summary, &c.Error, &started, &completed); err != nil {
+			return nil, err
+		}
+		if started != "" {
+			ts := parseTime(started)
+			c.StartedAt = &ts
+		}
+		if completed != "" {
+			ts := parseTime(completed)
+			c.CompletedAt = &ts
+		}
+		pos, ok := index[jobID]
+		if !ok {
+			pos = len(records)
+			index[jobID] = pos
+			records = append(records, JobToolCallsRecord{TeamID: teamID, Root: root, JobID: jobID})
+		}
+		records[pos].ToolCalls = append(records[pos].ToolCalls, c)
+	}
+	return records, rows.Err()
+}
+
+func toolCallsForJobsTx(ctx context.Context, q querier, jobIDs []string) (map[string][]team.ToolCall, error) {
+	out := map[string][]team.ToolCall{}
+	if len(jobIDs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(jobIDs))
+	args := make([]any, len(jobIDs))
+	for i, id := range jobIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := q.QueryContext(ctx, `SELECT job_id,seq,call_id,name,status,receipt_state,summary,error,started_at,completed_at
+		FROM job_tool_calls WHERE job_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY job_id, seq`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var jobID, started, completed string
+		var c team.ToolCall
+		if err := rows.Scan(&jobID, &c.Seq, &c.CallID, &c.Name, &c.Status, &c.ReceiptState, &c.Summary, &c.Error, &started, &completed); err != nil {
+			return nil, err
+		}
+		if started != "" {
+			ts := parseTime(started)
+			c.StartedAt = &ts
+		}
+		if completed != "" {
+			ts := parseTime(completed)
+			c.CompletedAt = &ts
+		}
+		out[jobID] = append(out[jobID], c)
+	}
+	return out, rows.Err()
 }
 
 // Output returns a job's full answer; jobs.result keeps only its excerpt.

@@ -88,6 +88,21 @@ CREATE TABLE IF NOT EXISTS job_outputs (
 	team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
 	text TEXT NOT NULL
 );
+-- Bounded per-job tool invocation records for process inspection.
+CREATE TABLE IF NOT EXISTS job_tool_calls (
+	job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+	seq INTEGER NOT NULL,
+	call_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	status TEXT NOT NULL,
+	receipt_state TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	error TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL DEFAULT '',
+	completed_at TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (job_id, call_id)
+);
+CREATE INDEX IF NOT EXISTS job_tool_calls_order ON job_tool_calls(job_id, seq);
 -- The change feed read by watch and wait, written with each change.
 CREATE TABLE IF NOT EXISTS events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -183,6 +198,8 @@ func migrate(db *sql.DB) error {
 		{"jobs", "tools_used", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "scope_id", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "profile", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "tool_mode", "TEXT NOT NULL DEFAULT ''"},
+		{"jobs", "tool_key", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "approval_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "timeout_minutes", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "timed_out", "INTEGER NOT NULL DEFAULT 0"},

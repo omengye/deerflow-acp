@@ -23,6 +23,19 @@ func taskTx(ctx context.Context, q querier, root string) (team.Task, error) {
 	}
 	if len(jobs) > 0 {
 		t := summarize(jobs)
+		jobIDs := make([]string, len(jobs))
+		for i, j := range jobs {
+			jobIDs[i] = j.ID
+		}
+		toolCalls, err := toolCallsForJobsTx(ctx, q, jobIDs)
+		if err != nil {
+			return t, err
+		}
+		for i := range t.Steps {
+			if calls := toolCalls[t.Steps[i].ID]; len(calls) > 0 {
+				t.Steps[i].ToolCalls = calls
+			}
+		}
 		t.Policy, err = policyTx(ctx, q, root)
 		if err != nil {
 			return t, err
@@ -244,6 +257,9 @@ func (s *Store) purgeChainTx(ctx context.Context, tx *sql.Tx, teamID, root, now 
 				j.ID, j.TeamID, j.MemberID, j.Root, intent, j.Status, taskStatus, now); err != nil {
 				return err
 			}
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM job_tool_calls WHERE job_id=?`, j.ID); err != nil {
+			return err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM job_outputs WHERE job_id=?`, j.ID); err != nil {
 			return err

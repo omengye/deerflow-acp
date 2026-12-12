@@ -218,11 +218,19 @@ func TestCoordinatorValidatesRosterAndRequestsClarification(t *testing.T) {
 	if err != nil || turns[0].Status != "needs_reply" || turns[0].Note != "Which file?" || len(turns[0].Steps) != 0 {
 		t.Fatal("clarification unavailable")
 	}
-	if _, err = st.Collaborate(ctx, tm.ID, root, "r2", store.CollaborationRequest{Body: "report.md"}, testGrant); err != nil {
+	answer := store.CollaborationRequest{Body: "report.md", ReplyTo: turns[0].ID}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "r2", answer, testGrant); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "r2", answer, testGrant); err != nil {
+		t.Fatalf("idempotent reply: %v", err)
 	}
 	info := planContext(t, st, pendingJob(t, st).ID).Collaboration
 	if info.PreviousNote != "Which file?" || len(info.Members) != 2 {
 		t.Fatal("lost original participants or question")
+	}
+	reply(t, st, pendingJob(t, st).ID, `{"action":"ask","message":"Which folder?"}`)
+	if _, err = st.Collaborate(ctx, tm.ID, root, "r3", answer, testGrant); err == nil {
+		t.Fatal("answered a newer question with a stale card")
 	}
 }

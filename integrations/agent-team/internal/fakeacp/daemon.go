@@ -619,11 +619,81 @@ func (r *Run) Say(text string) {
 
 // ToolCall reports that the run started a tool, live and in history.
 func (r *Run) ToolCall(name string) {
+	id := r.ID + "/" + name
 	r.d.mu.Lock()
-	r.Events = append(r.Events, map[string]any{"runId": r.ID, "kind": "tool_start", "name": name})
+	r.Events = append(r.Events, map[string]any{"runId": r.ID, "kind": "tool_start", "toolCallId": id, "toolName": name, "name": name, "status": "pending"})
 	conn := r.conn
 	r.d.mu.Unlock()
-	conn.update(r.Session, map[string]any{"sessionUpdate": "tool_call", "toolCallId": r.ID + "/" + name, "title": name, "status": "pending"})
+	conn.update(r.Session, map[string]any{"sessionUpdate": "tool_call", "toolCallId": id, "title": name, "status": "pending"})
+}
+
+// ToolCallLifecycle emits one stage of a tool invocation both to durable
+// history and as a live ACP v2 session/update notification.
+func (r *Run) ToolCallLifecycle(id, name, status string, args map[string]any, errText, receiptState string) {
+	if id == "" {
+		id = r.ID + "/" + name
+	}
+	histKind := "tool_update"
+	switch status {
+	case "pending":
+		histKind = "tool_start"
+	case "in_progress":
+		histKind = "tool_execute"
+	case "completed", "failed":
+		histKind = "tool_end"
+	}
+	hist := map[string]any{
+		"runId":      r.ID,
+		"kind":       histKind,
+		"toolCallId": id,
+		"toolName":   name,
+		"status":     status,
+	}
+	if len(args) > 0 {
+		hist["arguments"] = args
+	}
+	if errText != "" {
+		hist["content"] = []map[string]string{{"type": "text", "text": errText}}
+	}
+	if receiptState != "" || errText != "" {
+		receipt := map[string]any{}
+		if receiptState != "" {
+			receipt["state"] = receiptState
+		}
+		if errText != "" {
+			receipt["error"] = errText
+		}
+		hist["receipt"] = receipt
+	}
+	r.d.mu.Lock()
+	r.Events = append(r.Events, hist)
+	conn := r.conn
+	r.d.mu.Unlock()
+
+	update := map[string]any{
+		"toolCallId": id,
+		"status":     status,
+	}
+	if status == "pending" {
+		update["sessionUpdate"] = "tool_call"
+		update["title"] = name
+		if len(args) > 0 {
+			update["rawInput"] = args
+		}
+	} else {
+		update["sessionUpdate"] = "tool_call_update"
+	}
+	if errText != "" {
+		update["content"] = []map[string]any{{"type": "content", "content": map[string]string{"type": "text", "text": errText}}}
+	}
+	if receiptState != "" {
+		update["_meta"] = map[string]any{
+			"io.github.omengye.deerflow/extensions": map[string]any{
+				"receipt": map[string]any{"state": receiptState},
+			},
+		}
+	}
+	conn.update(r.Session, update)
 }
 
 // Permission asks the client to approve a tool and returns the selected

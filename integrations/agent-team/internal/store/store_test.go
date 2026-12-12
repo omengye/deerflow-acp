@@ -811,3 +811,59 @@ func TestMCPSecretPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("MCPSecret changed across reopen: err=%v", err)
 	}
 }
+
+func TestJobToolCallsUpsertTaskQueryAndPurge(t *testing.T) {
+	st, tm, _ := open(t)
+	ctx := context.Background()
+	j := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "inspect repo", RequestKey: "tools-1"})
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	t1 := t0.Add(2 * time.Second)
+
+	if err := st.UpsertToolCalls(ctx, j.ID, []team.ToolCall{
+		{Seq: 1, CallID: "c1", Name: "read_file", Status: "in_progress", Summary: "README.md", StartedAt: &t0},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := st.ActiveJobToolCalls(ctx)
+	if err != nil || len(active) != 1 || len(active[0].ToolCalls) != 1 || active[0].ToolCalls[0].Status != "in_progress" {
+		t.Fatalf("ActiveJobToolCalls = %+v, err=%v", active, err)
+	}
+
+	// Idempotent update preserves started_at and updates status/completed_at; adds second failed tool.
+	if err := st.UpsertToolCalls(ctx, j.ID, []team.ToolCall{
+		{Seq: 1, CallID: "c1", Name: "read_file", Status: "completed", CompletedAt: &t1},
+		{Seq: 2, CallID: "c2", Name: "bash", Status: "failed", ReceiptState: "not_executed", Summary: "rm -rf", Error: "permission denied", StartedAt: &t1, CompletedAt: &t1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.Task(ctx, j.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.Steps) != 1 || !task.Steps[0].ToolsUsed || len(task.Steps[0].ToolCalls) != 2 {
+		t.Fatalf("task steps = %+v", task.Steps)
+	}
+	c1, c2 := task.Steps[0].ToolCalls[0], task.Steps[0].ToolCalls[1]
+	if c1.Status != "completed" || c1.Summary != "README.md" || c1.StartedAt == nil || !c1.StartedAt.Equal(t0) || c1.CompletedAt == nil || !c1.CompletedAt.Equal(t1) {
+		t.Fatalf("c1 = %+v", c1)
+	}
+	if c2.Name != "bash" || c2.Status != "failed" || c2.ReceiptState != "not_executed" || c2.Error != "permission denied" {
+		t.Fatalf("c2 = %+v", c2)
+	}
+
+	// Finishing clears from ActiveJobToolCalls; purging deletes job_tool_calls rows.
+	if _, err := st.Finish(ctx, j.ID, team.StatusCompleted, "done", ""); err != nil {
+		t.Fatal(err)
+	}
+	active, err = st.ActiveJobToolCalls(ctx)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("finished job still in ActiveJobToolCalls: %+v %v", active, err)
+	}
+	if _, err := st.Purge(ctx, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := st.JobToolCalls(ctx, j.ID)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("tool calls survived purge: %+v %v", remaining, err)
+	}
+}

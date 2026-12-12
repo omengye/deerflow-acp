@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -135,6 +136,12 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 			reply = "Asked remote B."
 		case strings.Contains(user, `"request": "native-remote-long"`):
 			reply = "Remote: " + final
+		case strings.Contains(user, `"request": "gateway-files"`) && !toolResult:
+			call, args = "write_file", `{"path":"reports/result.txt","content":"first"}`
+		case strings.Contains(user, `"request": "gateway-files"`) && toolCount == 1:
+			call, args = "edit_file", fmt.Sprintf(`{"path":"reports/result.txt","old_text":"first","new_text":"edited","expected_version":"%x"}`, sha256.Sum256([]byte("first")))
+		case strings.Contains(user, `"request": "gateway-files"`) && toolCount == 2:
+			call, args = tool("task_note"), `{"action":"list"}`
 		case strings.Contains(user, `"request": "native-nested"`) && !toolResult:
 			call, args = tool("send_member"), `{"member":"B","text":"native-review","request_id":"review"}`
 		case strings.Contains(user, `"request": "native-review"`) && !toolResult:
@@ -808,4 +815,52 @@ start_timeout_seconds = 90
 	if answer != "Remote verified: "+final {
 		t.Fatalf("remote answer = %q, want %q", answer, "Remote verified: "+final)
 	}
+
+	// The desktop changes only the profile permission while serve is running.
+	// Use the composer entry point without a file grant or a local workspace.
+	updated := strings.Replace(tomlBody, `permission = "deny"`, `permission = "allow_always"`, 1)
+	if err := os.WriteFile(tomlPath, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.Collaborate(ctx, tm.ID, "", "remote-files", store.CollaborationRequest{
+		Body: "gateway-files", MemberIDs: []string{req.MemberID},
+	}, cfg.GrantKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		task, err = st.Task(ctx, root)
+		if err != nil || task.Status != team.StatusRunning || time.Now().After(deadline) {
+			break
+		}
+	}
+	if err != nil || task.Status != team.StatusCompleted || task.Policy.Access != "tools" {
+		t.Fatalf("gateway file task = %+v, %v\n%s", task, err, logs.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(ws, "reports", "result.txt")); err != nil || string(data) != "edited" {
+		t.Fatalf("gateway workspace result = %q, %v\n%s", data, err, logs.String())
+	}
+	events, err := st.Events(ctx, tm.ID, root, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approved []string
+	for _, event := range events {
+		if event.Kind == "allow_always" {
+			approved = append(approved, event.Status)
+		}
+	}
+	owner, err := st.Job(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The older gateway's dangerous policy handles task notes locally.
+	want := "write_file,edit_file,task_note"
+	if owner.ToolMode == "ask" {
+		want = "write_file,edit_file"
+	}
+	if strings.Join(approved, ",") != want {
+		t.Fatalf("gateway approvals = %v", approved)
+	}
+	t.Logf("gateway approval mode %s, audited calls %v", owner.ToolMode, approved)
 }

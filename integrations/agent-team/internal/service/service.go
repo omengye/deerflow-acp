@@ -57,11 +57,15 @@ type Service struct {
 	wake      chan struct{}                     // a worker ended: plan at once
 	watchers  map[string]map[chan struct{}]bool // job or task ID -> workers to wake
 
-	workers   sync.WaitGroup
-	stopping  atomic.Bool // serve stopped: runs waiting for an approval are left for the next start
-	mcpSecret []byte
-	mcpURL    string
-	mcpServer *http.Server
+	workers      sync.WaitGroup
+	stopping     atomic.Bool // serve stopped: runs waiting for an approval are left for the next start
+	mcpSecret    []byte
+	mcpURL       string
+	mcpServer    *http.Server
+	broker       *eventBroker
+	eventsAddr   string
+	eventsToken  string
+	eventsServer *http.Server
 }
 
 type conn struct {
@@ -78,7 +82,8 @@ func New(cfg *config.Config, st *store.Store, dial Dialer, log *slog.Logger) *Se
 		Tick: time.Second, PlanEvery: 30 * time.Second, Poll: 15 * time.Second, ExecPoll: 5 * time.Second, RetryBackoff: 15 * time.Second, PurgeEvery: time.Hour, ExpireEvery: 30 * time.Second,
 		conns: map[string]*conn{}, dialing: map[string]*sync.Mutex{}, inflight: map[queueKey]string{}, backoff: map[queueKey]time.Time{},
 		slots: map[string]string{}, slotFreed: make(chan struct{}),
-		wake: make(chan struct{}, 1), watchers: map[string]map[chan struct{}]bool{}}
+		wake: make(chan struct{}, 1), watchers: map[string]map[chan struct{}]bool{},
+		broker: newEventBroker()}
 	if s.dial == nil {
 		s.dial = s.bridgeDialer()
 	}
@@ -155,6 +160,10 @@ func (s *Service) Serve(stop, halt context.Context) error {
 		return err
 	}
 	defer s.stopMCP()
+	if err := s.startEventServer(halt); err != nil {
+		return err
+	}
+	defer s.stopEventServer()
 	if n, err := s.store.Recheck(halt); err != nil {
 		return err
 	} else if n > 0 {
@@ -516,10 +525,11 @@ func (s *Service) mcpServers(m team.Member, p config.Profile, scope string) []ac
 }
 
 // session attaches the conversation of a task scope on this connection. The
-// scope's first job creates it in team-controlled approval mode; later jobs
-// resume it and must find it still in that mode. A conversation that is gone
+// scope's first job starts in team-controlled mode. Later jobs must find
+// the mode frozen for that specific scope. A conversation that is gone
 // is never replaced, since its earlier turns cannot be recovered.
-func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.Profile, sessionID, scope string) (string, error) {
+func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.Profile, owner team.Job) (string, error) {
+	sessionID, scope := owner.SessionID, owner.ID
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if sessionID != "" && c.open[sessionID] {
@@ -544,7 +554,7 @@ func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.
 	}
 	servers := s.mcpServers(m, p, scope)
 	if sessionID != "" {
-		err := c.client.ResumeSession(ctx, sessionID, cwd, servers, true)
+		err := c.client.ResumeSession(ctx, sessionID, cwd, servers, owner.ToolMode)
 		if err == nil {
 			c.open[sessionID] = true
 			return sessionID, nil

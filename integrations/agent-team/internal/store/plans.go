@@ -26,6 +26,7 @@ type StepSpec struct {
 type CollaborationRequest struct {
 	Body      string   `json:"body"`
 	MemberIDs []string `json:"memberIds"`
+	ReplyTo   string   `json:"replyTo,omitempty"`
 }
 
 type participant struct {
@@ -114,6 +115,20 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		// Check after idempotent replay and in the same transaction as insertion.
+		// A second window may have answered while the card was still visible.
+		if request.ReplyTo != "" {
+			if thread == "" || len(request.MemberIDs) != 0 {
+				return team.Invalid("回答需要沿用原会话和参与成员")
+			}
+			last, err := latestRun(ctx, tx, thread)
+			if err != nil {
+				return err
+			}
+			if last.ID != request.ReplyTo || last.Status != "needs_reply" || last.TeamID != teamID {
+				return team.Invalid("该问题已处理，请刷新会话")
+			}
 		}
 		if thread != "" {
 			if _, err = threadJob(ctx, tx, thread, teamID); err != nil {

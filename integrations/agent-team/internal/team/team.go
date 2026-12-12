@@ -23,6 +23,7 @@ const (
 	// deliberate and only queue. Finished chains leave through retention.
 	MaxChainRequests    = 12 // requests sharing one root, so peer loops stay bounded
 	MaxPendingFromPeers = 16 // unfinished requests members sent, per team
+	MaxJobToolCalls     = 200 // recorded tool invocations per job
 	ContextBytes        = 24000
 	ResultBytes         = 6000  // excerpt in receipts and listings
 	ResponseBytes       = 24000 // one tool response

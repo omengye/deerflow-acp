@@ -2,14 +2,14 @@
 
 参考 [bytedance/deer-flow](https://github.com/bytedance/deer-flow) 的 agent-teams 设计，把多个本地 DeerFlow Agent 组成一个团队。成员之间可以通过团队工具互相委托，结果以回执形式返回给发起者。每个请求都在新的、相互隔离的成员会话中执行。
 
-协调器 `agent-team` 通过 Rust Bridge `deerflow-acp --protocol v2` 连接 Go daemon，成员会话使用 daemon 的 `team_controlled` 审批模式。成员配置既支持本机 daemon 实例，也支持通过 `remote_url` + 内嵌 Streamable HTTP MCP（`mcp_listen` / `mcp_url`）连接不同主机上的 `--gateway --gateway-multi-session` 实例；原生回归测试同时验证本机直连、网关 stdio 和带鉴权的跨节点 HTTP MCP 传输。
+协调器 `agent-team` 通过 Rust Bridge `deerflow-acp --protocol v2` 连接 Go daemon，按每个成员的配置处理工具审批。成员配置既支持本机 daemon 实例，也支持通过 `remote_url` + 内嵌 Streamable HTTP MCP（`mcp_listen` / `mcp_url`）连接不同主机上的 `--gateway --gateway-multi-session` 实例。原生回归测试同时验证本机直连、网关 stdio 和带鉴权的跨节点 HTTP MCP 传输。
 
 ## 工作方式
 
 - **成员与 profile**：每个 profile 是一个本地 `deerflow-acp`，有独立的 config、runtime_dir、data_dir 和工作区，可以作为不同模型或人设的成员。一个 profile 可以被多个成员共用。
 - **任务**包含一次 `send` 或 `task submit` 引发的委托和回执。`wait` 在发起成员处理完回执、仍有效的分支都结束后，返回该成员最后一轮的回答。超时分支可以继续核对取消结果，期间快照的 `unfinished` 仍大于零，文件写入租约保留，核对结束后即可验收。
-- **隔离会话**：每个请求（用户请求和成员之间的委托）都在新会话中执行，并使用 `team_controlled` 审批模式；daemon 无法确认该模式时，任务进入 `blocked`。回执回到发出委托的那个会话，让请求方接着自己的上下文继续。成员只能看到团队目标、成员名单、用户提供的复核材料、本次请求和投递给自己的回执，看不到其他任务的内容。
-- **访问权限**：任务默认只读。`--edit` 把工作区中的一个文件授权给原接单人，每次写入都需要用户针对当前 `approvalVersion` 的一次性审批。子委托始终只读。
+- **隔离会话**。每个请求（用户请求和成员之间的委托）都在新会话中执行，建立时先确认 `team_controlled` 审批模式。daemon 无法确认时，任务进入 `blocked`。回执回到发出委托的那个会话，让请求方接着自己的上下文继续。
+- **访问权限**由节点和任务共同决定。本地或远程成员设置 `permission = "allow_always"` 后，可自动使用该节点提供的全部工具。转交任务时，接单成员按自己的配置执行。
 - **任务队列**按会话串行。等待审批、会话附加失败后的退避只影响当前会话。新提交和恢复执行共用全局及 profile 的 `max_active` 额度。等待人工审批时让出名额，批准后在有空位时继续。有空位时回执优先于普通新请求。作业使用入队时的 profile。
 - **调度**每秒增量读取 `events`，唤醒相关 worker。有变更或名额释放时重新调度，空闲时定期兜底。委托超时检查按截止时间查索引，只为有到期委托的任务读取委托树。
 - **幂等**：作业 ID 由团队、发送者（成员委托还包括其所在会话）和请求 ID 派生，并作为 ACP v2 `idempotencyKey` 提交。重试同一请求只会得到原作业；协调器在提交后崩溃，也不会让成员重复执行。
@@ -52,30 +52,31 @@ go build -o agent-team ./cmd/agent-team
        client_mcp_allowed_commands: ["/绝对路径/agent-team"]
      ```
      然后重启桌面。**替换 `agent-team` 可执行文件后必须重启本地 stdio 成员 daemon**，否则会出现 `mcp_launch_denied`。
-   - **HTTP MCP 与远程成员模式**：在协调器设置 `mcp_listen`（及跨主机可达的 `mcp_url`），在远程成员 profile 中设置 `remote_url` 和 `token_env`（无需 `runtime_dir` 和 `workspace`）。远端主机启动网关时须传入 `--mcp-allow-url-prefix <mcp_url>`：
+   - **HTTP MCP 与远程成员模式**需要在协调器设置 `mcp_listen` 和跨主机可达的 `mcp_url`。远程 profile 使用本机 `bridge`、`remote_url` 和 `token_env`。桌面端保存时可自动查找本机 Bridge。远端主机启动网关时须传入 `--mcp-allow-url-prefix <mcp_url>`。
      ```sh
      deerflow-acp --gateway --gateway-multi-session --listen 0.0.0.0:8787 \
        --workspace /srv/deerflow/workspace --config /srv/deerflow/config.yaml \
        --mcp-allow-url-prefix https://coord.example.internal/mcp
      ```
      由本机 Bridge 启动并启用 `mcp_listen` 的非桌面本地 profile 会自动追加 `--mcp-allow-url-prefix`。
-3. `workspace` 必须已存在，成员会话在其中工作。
+3. 本地 `workspace` 必须已存在。远程成员使用网关指定的工作区，同一网关的会话共享其中的文件。
 4. 成员人设可写在各 profile 的 daemon 配置中（`local_acp.prompt_overlay` / `prompt_overlay_file`）。创建团队时填写的描述也会出现在成员名单里。
 5. **并发**：profile 的 `max_active` 应与该 daemon 的 `local_acp.max_active_runs`（默认 2）保持一致，这样多余的任务会在协调器排队，而不是在 daemon 内部等待。
 6. **使用桌面**：设置 `desktop_root` 后，Bridge、daemon、配置和数据目录都取自桌面安装目录，成员对话会出现在桌面中。成员执行任务期间，不要在桌面打开它的会话（见下文）。
 
 ### 工具审批
 
-daemon 在调用写文件、执行命令和**所有 MCP 工具**之前都会请求审批：
-
-- **团队工具**绑定到当前会话。daemon 和协调器都按受信的 MCP 来源识别 `agent-team` 的三个工具，通过校验后自动允许一次。成员 daemon 需要提供 `mcpServer` 和 `mcpTool`。缺少来源时，即便暴露名称相同也会拒绝。
-- **写入任务授权的文件**：任务进入 `waiting_input`，等待 `agent-team task approve`，只提供一次性允许选项。profile 的 `permission = "deny"` 会直接拒绝。
-- **其他工具请求**一律拒绝，成员根据拒绝结果继续或结束。
+团队会话默认允许内置的工作区读取和查询。协调器根据 MCP 来源识别绑定到当前会话的团队工具，并自动允许其单次调用。其余权限由成员的 `permission` 决定。
 
 | `permission` | 行为 |
 |---|---|
-| `ask`（默认） | 写入授权文件时等待用户的一次性审批 |
-| `deny` | 拒绝所有工具请求，包括授权文件 |
+| `ask`（默认） | 本地使用 `--edit` 指定文件，每次写入等待用户审批。远程成员只读 |
+| `allow_always` | 自动批准该成员所有可用工具，包括命令、文件操作、网络查询和第三方 MCP 工具 |
+| `deny` | 仅允许基础读取和团队协作工具 |
+
+选择 `allow_always` 的执行成员使用 `team_tools` 模式。协调器逐次核对成员、会话和任务授权，记录自动审批事件。用户可随时将任务回退为只读。旧版网关不支持该模式时，协调器使用 `ask` 模式自动应答网关发来的审批请求。工具可用范围仍由主机配置决定。
+
+协作过程中缺少必要信息时，桌面端在输入框上方显示问题卡片。提交回答后，原会话中的成员结合上轮目标继续执行。
 
 旧版的 `allow_once` 已移除。配置中仍使用它时，协调器启动会报错。
 
@@ -91,7 +92,7 @@ agent-team serve
 agent-team team create --name Research --goal "整理并核实资料" \
   --member Researcher=researcher:检索资料 --member Reviewer=reviewer:审阅结论
 
-# 发送只读任务并等待答案（包括委托和回执）
+# 按成员配置发送任务并等待答案（包括委托和回执）
 agent-team send Research Researcher "调研 X，并请 Reviewer 核对结论" --request-id task-1 --wait
 # 允许接单人修改工作区中的一个文件
 agent-team send Research "@Researcher 更新调研报告" --edit reports/x.md --request-id task-2 --wait
@@ -152,7 +153,7 @@ agent-team member remove Research Writer
 
 - 取消已提交的作业时，协调器会核对原执行。若提交确认丢失，先通过 Bridge 的 `_deerflow/prompts/lookup` 按原会话和幂等键查询：已完成的执行会保留实际结果和工具记录，尚未受理的请求直接取消。旧版 Bridge 缺少查询能力时，作业进入 `blocked`；更新 Bridge 并重启 `serve` 后会继续核对。
 - 第一次 Ctrl+C（或 SIGTERM）后，`serve` 不再启动新作业，等待已开始的成员作业结束，最多等待 `drain_timeout_seconds`（默认 600 秒）。排队的作业保留到下次启动。**正在等待用户审批的作业不会拖住退出**：它停在工具调用之前，daemon 保留检查点，下次启动时从检查点恢复并重新请求审批，不会重复提交。
-- 重新启动后，协调器为团队会话重新挂上团队工具服务器。只要工具服务器的配置（`agent-team` 路径、数据库、团队、成员和会话）与原来相同，daemon 就允许被中断的执行在新连接上继续；只有 `team_controlled` 会话享有这一点，其他会话仍需用户明确授权。
+- 重新启动后，协调器为团队会话重新挂上团队工具服务器。工具服务器的配置（`agent-team` 路径、数据库、团队、成员和会话）与原来相同时，daemon 允许 `team_controlled` 和 `team_tools` 会话中断的执行在新连接上继续。
 - 第二次 Ctrl+C 或等待超时，会断开成员连接，正在执行的作业被中断。停在工具调用边界的执行可以按上一条恢复；在模型调用中途被中断的执行没有可恢复的检查点，下次启动时作业标记为失败并提示重新提交。daemon 拒绝恢复时（旧版 daemon，或团队工具服务器的配置变了），协调器会在 daemon 中取消该执行（不重放任何工具），同样标记为失败。
 - 通过多会话 gateway 远程连接时，请同时更新网关和远程 v2 Bridge。正常退出会关闭 HTTP 连接。Bridge 异常退出时，网关检测到连接级 SSE 流结束后等待 2 秒重连，再释放该客户端的连接。协调器随后可接回停在工具检查点的原执行，并要求重新审批。
 - 需要人工处理的执行（例如 `needs_reconciliation`）会标记为 `blocked`，原因写在作业中。处理后重启 `serve` 会再次检查。

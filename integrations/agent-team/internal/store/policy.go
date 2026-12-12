@@ -165,20 +165,53 @@ func (s *Store) Accept(ctx context.Context, root string, rev int64, evidence, di
 	})
 }
 
-// Writable checks ownership and the physical workspace of the deciding member.
+// Writable checks the original member's local artifact or gateway session.
 func (s *Store) Writable(ctx context.Context, j team.Job, target, key string) (bool, error) {
 	return writableTx(ctx, s.db, j, target, key)
 }
 
 func writableTx(ctx context.Context, q querier, j team.Job, target, key string) (bool, error) {
+	if key == "" || !team.ValidArtifactPath(target) {
+		return false, nil
+	}
 	var ok bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_policies p JOIN jobs r ON r.id=p.root JOIN jobs j ON j.root=r.id
 		WHERE j.id=? AND j.scope_id=r.id AND j.member_id=r.member_id AND j.status IN ('running','submitting','waiting_input')
-		AND p.access='edit' AND p.cancel_requested=0 AND p.target=? AND p.write_key=?)`, j.ID, target, key).Scan(&ok)
+		AND p.cancel_requested=0 AND p.write_key=? AND (
+			(p.access='edit' AND p.target=?) OR
+			(p.access='gateway' AND j.session_id=r.session_id AND j.session_id=? AND j.session_id<>'')
+		))`, j.ID, key, target, j.SessionID).Scan(&ok)
 	return ok, err
 }
 
-// AutoApprove rechecks the grant under the same lock as the audit event.
+// AutoApproveTool commits the one-use grant and its audit event together. Only
+// the running job or a receipt in that same member conversation can use it.
+func (s *Store) AutoApproveTool(ctx context.Context, j team.Job, key, tool string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		policy, err := policyTx(ctx, tx, j.Root)
+		if err != nil {
+			return err
+		}
+		if !policy.AllowsProfileTools() || key == "" || j.SessionID == "" {
+			return team.Invalid("member tool approval unavailable")
+		}
+		var active bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j JOIN jobs owner ON owner.id=j.scope_id
+			WHERE j.id=? AND j.team_id=? AND j.root=? AND j.member_id=? AND j.session_id=?
+			AND j.status IN ('running','submitting') AND owner.root=j.root AND owner.member_id=j.member_id
+			AND owner.session_id=j.session_id AND owner.tool_key=?)`,
+			j.ID, j.TeamID, j.Root, j.MemberID, j.SessionID, key).Scan(&active)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return team.Invalid("member conversation has changed")
+		}
+		return eventTx(ctx, tx, j.TeamID, j.Root, j.ID, "allow_always", tool, s.now())
+	})
+}
+
+// AutoApprove rechecks a file-only grant under the same lock as the audit event.
 func (s *Store) AutoApprove(ctx context.Context, j team.Job, target, key, tool string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		ok, err := writableTx(ctx, tx, j, target, key)
