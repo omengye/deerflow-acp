@@ -237,9 +237,10 @@ common.copy: 复制
 common.remove: 移除
 common.rename: 重命名
 session.new_task: 新任务
+sidebar.new_session: 新会话
 sidebar.today: 今天
 sidebar.search: 搜索
-sidebar.team: 团队
+sidebar.team: 团队任务
 sidebar.local_sessions: 本地会话
 sidebar.options: 侧边栏选项
 sidebar.grouping: 分组
@@ -956,6 +957,8 @@ settings.deerflow_models: 模型设置
 settings.channels: 渠道
 settings.schedules: 定时任务
 settings.schedules_keywords: 定时 任务 时间 schedule cron timer tasks
+settings.team: 团队
+settings.team_keywords: 团队 节点 远程 主机 协调器 mcp gateway profile token
 settings.channels_keywords: 渠道 微信 登录 扫码 插件 channel wechat plugin login
 settings.deerflow_tools: 工具与权限
 settings.deerflow_memory: 记忆

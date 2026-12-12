@@ -405,6 +405,32 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.team_page_open {
+            let selected = self
+                .toast_selection
+                .selection
+                .borrow()
+                .selected_text()
+                .or_else(|| {
+                    self.team_workbench
+                        .drawer_selection
+                        .selection
+                        .borrow()
+                        .selected_text()
+                })
+                .or_else(|| {
+                    self.team_workbench
+                        .selection
+                        .selection
+                        .borrow()
+                        .selected_text()
+                });
+            match selected {
+                Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                None => cx.propagate(),
+            }
+            return;
+        }
         let reviewing_diff = self.right_panel_visible
             && self
                 .right_panel_active_surface

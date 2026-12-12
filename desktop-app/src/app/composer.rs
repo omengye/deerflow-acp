@@ -67,6 +67,17 @@ pub(super) fn composer_send_button(
         ))
 }
 
+pub(super) fn composer_spinner_button(id: &'static str, theme: &Theme) -> Stateful<Div> {
+    composer_action(id)
+        .cursor_default()
+        .bg(theme.overlay_strong)
+        .child(motion::spin(icon(
+            "icons/loader-circle.svg",
+            15.0,
+            theme.text_secondary,
+        )))
+}
+
 pub(super) fn composer_stop_button(id: &'static str, theme: &Theme, armed: bool) -> Stateful<Div> {
     composer_action(id)
         .cursor_default()
@@ -342,8 +353,13 @@ impl Waku {
 
     pub(super) fn render_permission(&self, cx: &mut Context<Self>) -> Option<Div> {
         let runtime = self.selected_runtime();
-        if let Some(input) = runtime.and_then(|runtime| runtime.pending_user_input.clone()) {
-            return Some(self.render_user_input(input, cx));
+        if let Some(input) = runtime.and_then(|runtime| runtime.pending_user_input.as_ref()) {
+            return Some(self.render_user_input(
+                input,
+                &self.user_input_answer,
+                Self::advance_user_input,
+                cx,
+            ));
         }
         if let Some(permission) =
             runtime.and_then(|runtime| runtime.pending_computer_approval.as_ref())
@@ -456,7 +472,13 @@ impl Waku {
         )
     }
 
-    fn render_user_input(&self, pending: PendingUserInput, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_user_input(
+        &self,
+        pending: &PendingUserInput,
+        answer_input: &Entity<TextInput>,
+        advance: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = Theme::current(cx);
         let Some(question) = pending.current_question().cloned() else {
             return div();
@@ -466,11 +488,9 @@ impl Waku {
             .get(&question.id)
             .cloned()
             .unwrap_or_default();
-        let has_custom = pending
-            .custom_answers
-            .get(&question.id)
-            .is_some_and(|answer| !answer.trim().is_empty());
-        let can_continue = has_custom || !selected.is_empty();
+        let has_custom = !answer_input.read(cx).content().trim().is_empty();
+        let can_continue = pending.delivery != AnswerDelivery::Sending
+            && (has_custom || !selected.is_empty());
         let is_last = pending.question_index + 1 == pending.questions.len();
         let request_id = pending.request_id.clone();
         let question_index = pending.question_index;
@@ -618,10 +638,10 @@ impl Waku {
                     .focus_visible(|style| style.border_1().border_color(theme.accent))
                     .hover(|style| style.opacity(0.9))
                     .active(|style| style.opacity(0.8))
-                    .on_click(cx.listener(|this, _, _, cx| this.advance_user_input(cx)))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| advance(this, cx)))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.advance_user_input(cx);
+                            advance(this, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -726,7 +746,7 @@ impl Waku {
                                 theme.text_ghost
                             },
                         ))
-                        .child(self.user_input_answer.clone()),
+                        .child(answer_input.clone()),
                 )
                 .child(
                     div()
@@ -2990,21 +3010,7 @@ impl Waku {
                         .children(self.render_model_traits_control(cx))
                         .child(self.render_access_control(cx)),
                     match submit_action {
-                        ComposerSubmitAction::Preparing => div()
-                            .id("send-or-stop")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_default()
-                            .bg(theme.overlay_strong)
-                            .child(motion::spin(icon(
-                                "icons/loader-circle.svg",
-                                15.0,
-                                theme.text_secondary,
-                            )))
+                        ComposerSubmitAction::Preparing => composer_spinner_button("send-or-stop", &theme)
                             .tooltip(Tooltip::text(tr!("composer.preparing_task"))),
                         ComposerSubmitAction::Stop => div()
                             .id("working-actions")

@@ -199,6 +199,29 @@ pub struct ReceiptView {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ToolCallInfo {
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub receipt_state: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskStep {
     pub id: String,
     #[serde(default)]
@@ -211,6 +234,8 @@ pub struct TaskStep {
     pub status: String,
     #[serde(default)]
     pub tools_used: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tool_calls: Vec<ToolCallInfo>,
     #[serde(default)]
     pub profile: String,
     #[serde(default)]
@@ -275,6 +300,7 @@ pub struct JobEnvelope {
     pub job: JobInfo,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamEvent {
@@ -293,6 +319,7 @@ pub struct TeamEvent {
     pub at: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EventsEnvelope {
@@ -331,6 +358,8 @@ pub struct JobResultDetail {
     pub result_truncated: bool,
     #[serde(default)]
     pub completed_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tool_calls: Vec<ToolCallInfo>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -368,6 +397,36 @@ pub struct Turn {
     pub steps: Vec<Stage>,
 }
 
+impl Turn {
+    pub fn question(&self) -> Option<&str> {
+        let note = self.note.trim();
+        (self.status == "needs_reply" && !self.id.is_empty() && !note.is_empty()).then_some(note)
+    }
+
+    // The coordinator sometimes repeats the member's opening question verbatim.
+    // Keep any additional context and the original answer in the task details.
+    pub fn member_text<'a>(&self, output: &'a str) -> &'a str {
+        let Some(question) = self.question() else {
+            return output;
+        };
+        let text = output.trim();
+        if text == question {
+            return "";
+        }
+        if let Some(rest) = text.strip_prefix(question)
+            && (question.ends_with(['?', '？', '。', '!', '！']) || rest.starts_with(char::is_whitespace))
+        {
+            return rest.trim_start();
+        }
+        if let Some(rest) = text.strip_suffix(question)
+            && (rest.ends_with(char::is_whitespace) || rest.ends_with(['。', '.', '!', '！']))
+        {
+            return rest.trim_end();
+        }
+        output
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stage {
@@ -391,6 +450,8 @@ pub struct Stage {
 pub struct Collaboration {
     pub body: String,
     pub member_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -604,6 +665,7 @@ impl TeamCliClient {
         Ok(env.task)
     }
 
+    #[allow(dead_code)]
     pub fn task_events(&self, root_id: &str, after_seq: i64) -> anyhow::Result<EventsEnvelope> {
         let after = after_seq.to_string();
         self.run_json(&[
@@ -644,12 +706,6 @@ impl TeamCliClient {
         Ok(env.task)
     }
 
-    pub fn revert_task_to_review(&self, root_id: &str, revision: i64) -> anyhow::Result<TaskInfo> {
-        let rev = revision.to_string();
-        let env: TaskEnvelope = self.run_json(&["task", "policy", root_id, "--revision", &rev])?;
-        Ok(env.task)
-    }
-
     pub fn job_result(&self, job_id: &str) -> anyhow::Result<JobResultDetail> {
         self.run_json(&["result", job_id, "--json"])
     }
@@ -658,6 +714,30 @@ impl TeamCliClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_card_keeps_member_context_and_sends_the_original_turn_id() {
+        let mut turn: Turn = serde_json::from_str(
+            r#"{"id":"r1","body":"查明天气温","status":"needs_reply","note":"哪个城市？","steps":[]}"#,
+        ).unwrap();
+        assert_eq!(turn.question(), Some("哪个城市？"));
+        assert_eq!(turn.member_text("哪个城市？ 提供城市名称即可。"), "提供城市名称即可。");
+        assert_eq!(turn.member_text("需要定位。哪个城市？"), "需要定位。");
+        assert_eq!(turn.member_text("哪个城市？"), "");
+        assert_eq!(turn.member_text("还有几天？"), "还有几天？");
+        let reply = Collaboration {
+            body: "杭州 @home".into(),
+            member_ids: vec![],
+            reply_to: Some(turn.id.clone()),
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({"body":"杭州 @home","memberIds":[],"replyTo":"r1"})
+        );
+        turn.status = "completed".into();
+        assert_eq!(turn.question(), None);
+        assert_eq!(turn.member_text("哪个城市？"), "哪个城市？");
+    }
 
     #[test]
     fn parses_team_show_and_task_envelopes() {
@@ -717,6 +797,50 @@ mod tests {
                 .materials,
             "PR #12"
         );
+        assert!(task_env.task.steps[1].tool_calls.is_empty());
+
+        let rich_json = r#"{
+            "schemaVersion": 1,
+            "task": {
+                "root": "j-1",
+                "status": "running",
+                "steps": [
+                    {
+                        "id": "j-1",
+                        "kind": "request",
+                        "memberId": "m-1",
+                        "status": "running",
+                        "toolsUsed": true,
+                        "toolCalls": [
+                            {
+                                "seq": 1,
+                                "callId": "c-1",
+                                "name": "read_file",
+                                "status": "completed",
+                                "summary": "README.md",
+                                "startedAt": "2026-12-12T00:00:00Z",
+                                "completedAt": "2026-12-12T00:00:01Z"
+                            },
+                            {
+                                "seq": 2,
+                                "callId": "c-2",
+                                "name": "bash",
+                                "status": "failed",
+                                "receiptState": "not_executed",
+                                "summary": "rm -rf /",
+                                "error": "permission denied"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let rich: TaskEnvelope = serde_json::from_str(rich_json).unwrap();
+        assert_eq!(rich.task.steps[0].tool_calls.len(), 2);
+        assert_eq!(rich.task.steps[0].tool_calls[0].name, "read_file");
+        assert_eq!(rich.task.steps[0].tool_calls[0].summary, "README.md");
+        assert_eq!(rich.task.steps[0].tool_calls[1].receipt_state, "not_executed");
+        assert_eq!(rich.task.steps[0].tool_calls[1].error, "permission denied");
     }
 
     #[test]

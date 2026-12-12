@@ -2077,6 +2077,7 @@ fn settings_search_filters_pages_for_arrow_cycling() {
             SettingsPage::DeerFlow,
             SettingsPage::Channels,
             SettingsPage::Schedules,
+            SettingsPage::Team,
             SettingsPage::DeerFlowModels,
             SettingsPage::DeerFlowTools,
             SettingsPage::DeerFlowMemory,
@@ -2093,10 +2094,13 @@ fn settings_search_filters_pages_for_arrow_cycling() {
     assert!(!SettingsPage::Providers.is_visible_in_navigation());
     assert!(!SettingsPage::Skills.is_visible_in_navigation());
     assert!(SettingsPage::Daemon.is_visible_in_navigation());
+    assert!(SettingsPage::Team.is_visible_in_navigation());
     assert!(SettingsPage::DeerFlowSkillCenter.is_visible_in_navigation());
     assert_eq!(pages("wechat"), vec![SettingsPage::Channels]);
     assert_eq!(pages("schedule"), vec![SettingsPage::Schedules]);
     assert_eq!(pages("定时"), vec![SettingsPage::Schedules]);
+    assert_eq!(pages("团队"), vec![SettingsPage::Team]);
+    assert_eq!(pages("gateway"), vec![SettingsPage::Team]);
     assert_eq!(pages("global memory"), vec![SettingsPage::DeerFlowMemory]);
     assert_eq!(pages("全局记忆"), vec![SettingsPage::DeerFlowMemory]);
 }

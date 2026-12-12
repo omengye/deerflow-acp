@@ -491,12 +491,14 @@ common.rename:
 session.new_task:
   en: New task
 
+sidebar.new_session:
+  en: New Chat
 sidebar.today:
   en: Today
 sidebar.search:
   en: Search
 sidebar.team:
-  en: Teams
+  en: Team tasks
 sidebar.local_sessions:
   en: Local chats
 sidebar.options:
@@ -1982,6 +1984,10 @@ settings.schedules:
   en: Scheduled tasks
 settings.schedules_keywords:
   en: schedule cron timer tasks 定时 任务 时间
+settings.team:
+  en: Team
+settings.team_keywords:
+  en: team nodes remote host coordinator mcp gateway profile token 团队 节点 远程
 settings.deerflow_tools:
   en: Tools and permissions
 settings.deerflow_memory:

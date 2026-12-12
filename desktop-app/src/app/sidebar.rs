@@ -333,6 +333,63 @@ pub(super) fn format_time_ago(seconds: u64) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TeamSidebarStatusKind {
+    Working,
+    Waiting,
+    Failed,
+    Cancelled,
+    Idle,
+}
+
+fn team_sidebar_status_kind(status: &str) -> TeamSidebarStatusKind {
+    match status {
+        "running" | "in_progress" | "queued" | "submitting" | "pending" | "cancelling" => {
+            TeamSidebarStatusKind::Working
+        }
+        "waiting_input" | "waiting_approval" | "needs_reply" | "paused" | "blocked" => {
+            TeamSidebarStatusKind::Waiting
+        }
+        "failed" => TeamSidebarStatusKind::Failed,
+        "cancelled" => TeamSidebarStatusKind::Cancelled,
+        _ => TeamSidebarStatusKind::Idle,
+    }
+}
+
+fn render_team_sidebar_status_icon(
+    root: &str,
+    status: &str,
+    theme: &Theme,
+) -> Option<AnyElement> {
+    let icon_el: AnyElement = match team_sidebar_status_kind(status) {
+        TeamSidebarStatusKind::Working => {
+            motion::spin_slow(icon("icons/loader-circle.svg", 12.0, theme.accent))
+        }
+        TeamSidebarStatusKind::Waiting => {
+            icon("icons/alert.svg", 12.0, theme.warning).into_any_element()
+        }
+        TeamSidebarStatusKind::Failed => {
+            icon("icons/x.svg", 12.0, theme.danger).into_any_element()
+        }
+        TeamSidebarStatusKind::Cancelled => {
+            icon("icons/x.svg", 12.0, theme.text_tertiary).into_any_element()
+        }
+        TeamSidebarStatusKind::Idle => return None,
+    };
+    let label = super::team::view::job_status_label(status);
+    Some(
+        div()
+            .id(SharedString::from(format!("team-status-{root}")))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(Tooltip::text(label))
+            .child(icon_el)
+            .into_any_element(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SidebarSection {
     Team,
     Local,
@@ -758,7 +815,7 @@ impl Waku {
         self.render_sidebar_action_row(
             "sidebar-new-session",
             "icons/compose.svg",
-            tr!("menu.new_task"),
+            tr!("sidebar.new_session"),
             cx,
         )
         .on_click(cx.listener(|this, _, window, cx| {
@@ -980,6 +1037,8 @@ impl Waku {
         let time = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
             .ok()
             .map(|t| format_time_ago(unix_time().saturating_sub(t.timestamp().max(0) as u64)));
+        let working = team_sidebar_status_kind(&thread.status) == TeamSidebarStatusKind::Working;
+        let status_icon = render_team_sidebar_status_icon(&thread.root, &thread.status, &theme);
         let open = thread.clone();
         let keyboard = thread.clone();
         let actions = thread.clone();
@@ -1005,16 +1064,19 @@ impl Waku {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .line_height(sp(18.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(sp(13.))
+                            .text_size(sp(13.5))
                             .text_color(theme.text)
                             .child(thread.title.clone()),
                     )
+                    .when_some(status_icon, |el, indicator| el.child(indicator))
                     .child(
                         div()
                             .id(SharedString::from(format!("team-more-{}", thread.root)))
@@ -1037,8 +1099,9 @@ impl Waku {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(sp(11.5))
-                    .child(icon("icons/users.svg", 12., theme.text_tertiary))
+                    .text_size(sp(12.5))
+                    .line_height(sp(15.0))
+                    .child(icon("icons/users.svg", 12.5, theme.text_tertiary))
                     .child(
                         div()
                             .flex_1()
@@ -1047,17 +1110,16 @@ impl Waku {
                             .text_color(theme.text_tertiary)
                             .child(format!("{team_name} · @{}", thread.member_name)),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(super::team::view::job_status_color(&theme, &thread.status))
-                            .child(super::team::view::job_status_label(&thread.status)),
-                    )
                     .when_some(time, |el, stamp| {
                         el.child(
                             div()
                                 .flex_none()
-                                .text_color(theme.text_tertiary)
+                                .text_size(sp(12.5))
+                                .text_color(if working {
+                                    theme.text_tertiary
+                                } else {
+                                    theme.text_ghost
+                                })
                                 .child(stamp),
                         )
                     }),
@@ -1769,7 +1831,7 @@ impl Waku {
                         })
                         .hover(|style| style.bg(theme.overlay))
                         .active(|style| style.bg(theme.overlay_strong))
-                        .tooltip(Tooltip::text(tr!("menu.new_task")))
+                        .tooltip(Tooltip::text(tr!("sidebar.new_session")))
                         .child(icon("icons/compose.svg", 14.0, theme.text_secondary))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3085,5 +3147,48 @@ mod tests {
             - offset.offset_in_item;
         assert_eq!(visible_height, px(400.0));
         assert_eq!(sidebar_session_row_index(&rows, Uuid::from_u128(41)), None);
+    }
+
+    #[test]
+    fn team_sidebar_status_maps_to_local_icon_kinds() {
+        for status in [
+            "running",
+            "in_progress",
+            "queued",
+            "submitting",
+            "pending",
+            "cancelling",
+        ] {
+            assert_eq!(
+                team_sidebar_status_kind(status),
+                TeamSidebarStatusKind::Working,
+                "status={status}"
+            );
+        }
+        for status in [
+            "waiting_input",
+            "waiting_approval",
+            "needs_reply",
+            "paused",
+            "blocked",
+        ] {
+            assert_eq!(
+                team_sidebar_status_kind(status),
+                TeamSidebarStatusKind::Waiting,
+                "status={status}"
+            );
+        }
+        assert_eq!(
+            team_sidebar_status_kind("failed"),
+            TeamSidebarStatusKind::Failed
+        );
+        assert_eq!(
+            team_sidebar_status_kind("cancelled"),
+            TeamSidebarStatusKind::Cancelled
+        );
+        assert_eq!(
+            team_sidebar_status_kind("completed"),
+            TeamSidebarStatusKind::Idle
+        );
     }
 }

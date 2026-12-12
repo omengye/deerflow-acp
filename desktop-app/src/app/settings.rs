@@ -19,7 +19,7 @@ gpui::actions!(waku_settings, [FocusNextControl, FocusPreviousControl]);
 
 /// The sidebar's rows in display order, each with the keyword haystack the
 /// search field filters against.
-const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 14] = [
+const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 15] = [
     (
         SettingsPage::DeerFlow,
         "settings.deerflow",
@@ -37,6 +37,12 @@ const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 14] = [
         "settings.schedules",
         "icons/hourglass.svg",
         "settings.schedules_keywords",
+    ),
+    (
+        SettingsPage::Team,
+        "settings.team",
+        "icons/users.svg",
+        "settings.team_keywords",
     ),
     (
         SettingsPage::DeerFlowModels,
@@ -163,6 +169,9 @@ impl Waku {
         }
         if page == SettingsPage::Schedules {
             self.enter_schedules(cx);
+        }
+        if page == SettingsPage::Team {
+            self.team_load_config_editor(cx);
         }
         if page == SettingsPage::DeerFlowMemory {
             self.deerflow_settings.chat_memory = None;
@@ -478,6 +487,7 @@ impl Waku {
                     .child(match page {
                         SettingsPage::Channels => tr!("settings.channels"),
                         SettingsPage::Schedules => tr!("settings.schedules"),
+                        SettingsPage::Team => tr!("settings.team"),
                         SettingsPage::DeerFlow => tr!("settings.deerflow"),
                         SettingsPage::DeerFlowModels => tr!("settings.deerflow_models"),
                         SettingsPage::DeerFlowTools => tr!("settings.deerflow_tools"),
@@ -495,6 +505,7 @@ impl Waku {
             .child(match page {
                 SettingsPage::Channels => self.render_channels(cx),
                 SettingsPage::Schedules => self.render_schedules(cx),
+                SettingsPage::Team => self.render_team_settings(cx),
                 SettingsPage::DeerFlowMemory if self.deerflow_settings.chat_memory.is_some() => {
                     self.render_chat_memory(theme, cx)
                 }

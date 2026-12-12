@@ -239,6 +239,7 @@ enum BranchPickerAction {
 enum SettingsPage {
     Channels,
     Schedules,
+    Team,
     DeerFlow,
     DeerFlowModels,
     DeerFlowTools,
@@ -263,6 +264,7 @@ impl SettingsPage {
             Self::DeerFlow
                 | Self::Channels
                 | Self::Schedules
+                | Self::Team
                 | Self::DeerFlowModels
                 | Self::DeerFlowTools
                 | Self::DeerFlowMemory
@@ -2709,6 +2711,15 @@ impl Waku {
                         InputEvent::Submit(_) => this.team_submit_composer(cx),
                         _ => {}
                     }
+                },
+            )
+            .detach();
+            cx.subscribe(
+                &team_workbench.work.reply_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Edited => cx.notify(),
+                    InputEvent::Submit(_) => this.team_submit_reply(cx),
+                    _ => {}
                 },
             )
             .detach();

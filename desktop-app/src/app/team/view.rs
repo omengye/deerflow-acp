@@ -1,10 +1,10 @@
 use super::super::composer::{
-    composer_card, composer_controls, composer_send_button, composer_stack, composer_stop_button,
-    composer_toolbar,
+    composer_card, composer_controls, composer_send_button, composer_spinner_button,
+    composer_stack, composer_stop_button, composer_toolbar,
 };
 use super::super::deerflow_settings::df_button;
 use super::super::*;
-use super::TeamDetailTab;
+use super::{ProcessDrawerMode, TeamComposerAction, team_process_drawer_mode};
 use super::config_file::{CommandShell, gateway_command_preview};
 use super::supervisor::ServeState;
 
@@ -25,9 +25,6 @@ impl Waku {
         let dropdown = tw
             .team_dropdown_open
             .then(|| self.render_team_dropdown(&theme, cx));
-        let drawer = tw
-            .config_drawer_open
-            .then(|| self.render_config_drawer(&theme, cx));
         let create_modal = tw
             .create_team_open
             .then(|| self.render_create_team_modal(&theme, cx));
@@ -35,9 +32,25 @@ impl Waku {
             .add_member_open
             .then(|| self.render_add_member_modal(&theme, cx));
 
-        let chat_width = f32::from(window.viewport_size().width)
+        let roster_collapsed = self.state.team_roster_collapsed;
+        let available_main_width = (f32::from(window.viewport_size().width)
             - self.sidebar_rendered_width
-            - MEMBER_COLUMN_WIDTH;
+            - if roster_collapsed {
+                0.0
+            } else {
+                MEMBER_COLUMN_WIDTH
+            })
+        .max(0.0);
+        let detail_open = tw
+            .active_detail_stage()
+            .and_then(|stage| stage.task.as_ref())
+            .is_some();
+        let drawer_mode = team_process_drawer_mode(detail_open, available_main_width);
+        let chat_width = match drawer_mode {
+            ProcessDrawerMode::Docked(w) => (available_main_width - w).max(0.0),
+            _ => available_main_width,
+        };
+        let overlay_open = matches!(drawer_mode, ProcessDrawerMode::Overlay(_));
         let mut body = div()
             .relative()
             .flex_1()
@@ -60,11 +73,48 @@ impl Waku {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(self.render_team_left_column(&theme, cx))
-                    .child(self.render_team_detail_column(chat_width, &theme, busy, cx)),
+                    .when(!roster_collapsed, |row| {
+                        row.child(self.render_team_left_column(&theme, cx))
+                    })
+                    .child(self.render_team_detail_column(
+                        chat_width,
+                        overlay_open,
+                        &theme,
+                        busy,
+                        cx,
+                    ))
+                    .when_some(
+                        match drawer_mode {
+                            ProcessDrawerMode::Docked(w) => Some(w),
+                            _ => None,
+                        },
+                        |row, w| {
+                            row.child(self.render_team_process_drawer(w, false, &theme, busy, cx))
+                        },
+                    ),
+            )
+            .when_some(
+                match drawer_mode {
+                    ProcessDrawerMode::Overlay(w) => Some(w),
+                    _ => None,
+                },
+                |body, w| {
+                    body.child(
+                        div()
+                            .id("team-process-drawer-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(hsla(0.0, 0.0, 0.0, 0.24))
+                            .flex()
+                            .justify_end()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.team_close_detail_drawer(cx);
+                            }))
+                            .child(self.render_team_process_drawer(w, true, &theme, busy, cx)),
+                    )
+                },
             )
             .children(dropdown)
-            .children(drawer)
             .children(create_modal)
             .children(add_member_modal);
 
@@ -277,16 +327,7 @@ impl Waku {
                                     .text_color(theme.text_secondary)
                                     .child(serve_label),
                             ),
-                    )
-                    .child(df_button(
-                        "team-open-config-drawer",
-                        "节点与远程配置",
-                        false,
-                        tw.config_drawer_open,
-                        *theme,
-                        cx,
-                        |this, _, cx| this.team_open_config_drawer(cx),
-                    )),
+                    ),
             )
             .children(right_window_controls)
             .into_any_element()
@@ -609,23 +650,46 @@ impl Waku {
                             .text_color(theme.text_tertiary)
                             .child(format!("成员名册 ({})", members.len())),
                     )
-                    .when(has_team, |el| {
-                        el.child(
-                            div()
-                                .id("team-open-add-member")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .text_size(sp(11.5))
-                                .text_color(theme.accent)
-                                .cursor_default()
-                                .hover(|h| h.bg(theme.overlay))
-                                .child("+ 添加")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.team_open_add_member_modal(window, cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(has_team, |el| {
+                                el.child(
+                                    div()
+                                        .id("team-open-add-member")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.accent)
+                                        .cursor_default()
+                                        .hover(|h| h.bg(theme.overlay))
+                                        .child("+ 添加")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.team_open_add_member_modal(window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("team-roster-collapse")
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_default()
+                                    .hover(|el| el.bg(theme.overlay))
+                                    .active(|el| el.bg(theme.overlay_strong))
+                                    .tooltip(Tooltip::text("收起成员名册"))
+                                    .child(icon("icons/panel-left.svg", 14.0, theme.text_tertiary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_team_roster_collapsed(true, cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -642,6 +706,7 @@ impl Waku {
     fn render_team_detail_column(
         &self,
         width: f32,
+        overlay_open: bool,
         theme: &Theme,
         busy: bool,
         cx: &mut Context<Self>,
@@ -660,6 +725,29 @@ impl Waku {
             .py(px(10.))
             .border_b_1()
             .border_color(theme.border)
+            .when(self.state.team_roster_collapsed, |row| {
+                row.child(
+                    div()
+                        .id("team-roster-expand")
+                        .size(px(26.0))
+                        .flex_none()
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_default()
+                        .hover(|el| el.bg(theme.overlay))
+                        .active(|el| el.bg(theme.overlay_strong))
+                        .tooltip(Tooltip::text(format!(
+                            "展开成员名册 ({})",
+                            tw.active_members().len()
+                        )))
+                        .child(icon("icons/panel-left.svg", 14.0, theme.text_secondary))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_team_roster_collapsed(false, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -721,20 +809,86 @@ impl Waku {
             );
         } else {
             let entity = cx.entity().downgrade();
+            let selection = tw.selection.clone();
             col = col.child(
-                div().min_h_0().flex_1().child(
-                    list(tw.work.rows.clone(), move |index, _, cx| {
-                        entity
-                            .upgrade()
-                            .map(|e| e.update(cx, |this, cx| this.render_team_turn(index, cx)))
-                            .unwrap_or_else(|| div().into_any_element())
-                    })
-                    .size_full(),
-                ),
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .child(md::render::frame_reset(selection.clone()))
+                    .child(
+                        list(tw.work.rows.clone(), move |index, _, cx| {
+                            entity
+                                .upgrade()
+                                .map(|e| e.update(cx, |this, cx| this.render_team_turn(index, cx)))
+                                .unwrap_or_else(|| div().into_any_element())
+                        })
+                        .size_full(),
+                    )
+                    .child(scrollbar::vertical(&tw.work.rows, &tw.timeline_scrollbar))
+                    .when(!overlay_open, |el| el.child(team_selection_input(selection))),
             );
+        }
+        if let Some(reply) = &tw.work.pending_reply {
+            col = col.child(self.render_user_input(
+                reply,
+                &tw.work.reply_input,
+                Self::team_submit_reply,
+                cx,
+            ));
         }
         col.child(self.render_team_composer(width, theme, busy, cx))
             .into_any_element()
+    }
+
+    fn team_menu_handle(&self, id: impl Into<SharedString>, cx: &mut App) -> ContextMenuHandle {
+        let composer = self.team_workbench.composer_input.clone();
+        self.menu_handle_with(id, cx, move |open, window, cx| {
+            composer.update(cx, |composer, cx| {
+                if open {
+                    composer.preserve_visual_focus_for_context_menu(window, cx);
+                } else {
+                    composer.release_visual_focus_for_context_menu(window, cx);
+                }
+            });
+        })
+    }
+
+    fn team_markdown_ctx<'a>(
+        &self,
+        row: String,
+        palette: &'a MarkdownPalette,
+        metrics: MarkdownMetrics,
+        selection: TranscriptSelection,
+    ) -> MarkdownCtx<'a> {
+        MarkdownCtx::new(row, palette, metrics, selection)
+            .with_math_enabled(self.state.render_math)
+            .with_link_handler(self.markdown_link_handler.clone())
+    }
+
+    fn render_team_markdown(
+        &self,
+        cache_key: &str,
+        text: &str,
+        streaming: bool,
+        theme: &Theme,
+        ctx: &MarkdownCtx<'_>,
+    ) -> AnyElement {
+        let rendered = {
+            let mut cache = self.team_workbench.markdown_cache.borrow_mut();
+            let view = cache.entry(cache_key.to_owned()).or_default();
+            view.set_text(text, streaming);
+            md::render::markdown(view, ctx)
+        };
+        rendered.unwrap_or_else(|| {
+            md::render::plain_text(
+                text.to_owned(),
+                md::render::SANS_FAMILY,
+                FontWeight::NORMAL,
+                theme.text,
+                ctx,
+            )
+        })
     }
 
     fn render_team_turn(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -743,28 +897,64 @@ impl Waku {
         let Some(turn) = tw.work.timeline.get(index) else {
             return div().into_any_element();
         };
-        let latest = index + 1 == tw.work.timeline.len();
+        let row_count = tw.work.timeline.len();
+        let latest = index + 1 == row_count;
         let busy = tw.busy();
-        let mut row = div()
+        let palette = MarkdownPalette::from_theme(&theme);
+        let user_metrics = self.scaled_markdown_metrics(MarkdownMetrics::USER_MESSAGE);
+        let body_metrics = self.scaled_markdown_metrics(MarkdownMetrics::BODY);
+        let row_id = format!(
+            "team-turn-{}-{index}",
+            if turn.id.is_empty() {
+                tw.selected_task_root.as_deref().unwrap_or("")
+            } else {
+                turn.id.as_str()
+            }
+        );
+        let selection = tw.selection.clone();
+        let composer_input = tw.composer_input.clone();
+        let user_menu = self.team_menu_handle(format!("{row_id}-user-menu"), cx);
+        let user_body = turn.body.clone();
+        let user_ctx = self.team_markdown_ctx(
+            format!("{row_id}-user"),
+            &palette,
+            user_metrics,
+            tw.selection.clone(),
+        );
+        let user_bubble = context_menu(
+            div()
+                .id(SharedString::from(format!("{row_id}-user-bubble")))
+                .max_w(px(540.0))
+                .min_w_0()
+                .rounded(px(12.0))
+                .bg(theme.raised)
+                .px(px(11.0))
+                .py(px(7.0))
+                .text_size(sp(14.0))
+                .line_height(sp(20.0))
+                .child(self.render_team_markdown(
+                    &format!("{row_id}-user"),
+                    &user_body,
+                    false,
+                    &theme,
+                    &user_ctx,
+                )),
+            SharedString::from(format!("{row_id}-user-ctx")),
+            &user_menu,
+            move |_| {
+                team_copy_menu_items(&user_body, &selection, Some(composer_input.clone()))
+            },
+        );
+        let mut inner = div()
             .w_full()
-            .px(px(20.))
-            .py(px(14.))
+            .max_w(px(CONTENT_MAX_WIDTH))
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .text_size(sp(13.))
+            .gap(px(16.0))
             .text_color(theme.text)
-            .child(
-                div().flex().justify_end().child(
-                    div()
-                        .max_w(gpui::relative(0.88))
-                        .rounded(px(12.))
-                        .bg(theme.raised)
-                        .px(px(14.))
-                        .py(px(10.))
-                        .child(turn.body.clone()),
-                ),
-            );
+            // Match local chat so a horizontal flex pass can't measure the Markdown at zero width.
+            .child(div().w_full().flex().flex_col().items_end().child(user_bubble));
         for step in &turn.steps {
             let step_index = step.index;
             let author = if step.coordinating {
@@ -778,7 +968,12 @@ impl Waku {
                 .items_center()
                 .gap(px(8.))
                 .flex_wrap()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
+                .child(
+                    div()
+                        .text_size(sp(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(author),
+                )
                 .when(step.status != "completed", |heading| {
                     heading.child(
                         div()
@@ -800,19 +995,12 @@ impl Waku {
                         } else {
                             "查看过程"
                         },
-                        busy,
+                        false,
                         expanded,
                         theme,
                         cx,
                         move |this, _, cx| {
-                            let tw = &mut this.team_workbench;
-                            tw.work.detail = (!expanded).then(|| root.clone());
-                            tw.task_events.clear();
-                            tw.event_cursor = 0;
-                            tw.active_tab = TeamDetailTab::Tree;
-                            tw.expanded_steps.clear();
-                            tw.work.rows.remeasure();
-                            this.team_refresh_all(false, cx);
+                            this.team_toggle_detail_drawer(root.clone(), cx);
                         },
                     )
                     .when(step.status == "completed" && !expanded, |button| {
@@ -825,23 +1013,6 @@ impl Waku {
                             .hover(|el| el.bg(theme.overlay).text_color(theme.text))
                     }),
                 );
-                if expanded {
-                    details = Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(self.render_task_policy_bar(task, &theme, busy, cx))
-                            .child(self.render_task_tabs_bar(&theme, cx))
-                            .child(div().p(px(12.)).child(match tw.active_tab {
-                                TeamDetailTab::Tree => self.render_steps_tree(task, &theme, cx),
-                                TeamDetailTab::Answer => self.render_answer_pane(task, &theme, cx),
-                                TeamDetailTab::Events => self.render_events_pane(&theme),
-                            })),
-                    );
-                }
             }
             if step.coordinating && !step.error.is_empty() {
                 let detail = (turn.id.clone(), step_index);
@@ -914,7 +1085,15 @@ impl Waku {
                     ));
                 }
             }
-            let mut block = div().flex().flex_col().gap(px(7.)).child(heading);
+            let mut block = div().w_full().min_w_0().flex().flex_col().gap(px(7.)).child(heading);
+            let mut copy_parts = Vec::new();
+            let mut body_area = div()
+                .id(SharedString::from(format!("{key}-body")))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.));
             if let Some(task) = step.task.as_ref() {
                 block = block.children(self.render_approval_banners(task, &theme, busy, cx));
                 if let Some(answer) = &task.answer {
@@ -924,15 +1103,63 @@ impl Waku {
                         .map(|r| r.output.as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(&answer.result);
+                    let output = turn.member_text(output);
                     if !output.is_empty() {
-                        block = block.child(div().line_height(sp(21.)).child(output.to_owned()));
+                        copy_parts.push(output.to_owned());
+                        let body_ctx = self.team_markdown_ctx(
+                            format!("{row_id}-{key}-answer"),
+                            &palette,
+                            body_metrics,
+                            tw.selection.clone(),
+                        );
+                        let streaming = matches!(step.status.as_str(), "running" | "in_progress");
+                        body_area = body_area.child(
+                            div().w_full().min_w_0().child(self.render_team_markdown(
+                                &format!("{row_id}-{key}-answer"),
+                                output,
+                                streaming,
+                                &theme,
+                                &body_ctx,
+                            )),
+                        );
                     }
                 }
             }
             if !step.error.is_empty() {
-                block = block.child(div().text_color(theme.danger).child(step.error.clone()));
+                copy_parts.push(step.error.clone());
+                let error_ctx = self.team_markdown_ctx(
+                    format!("{row_id}-{key}-error"),
+                    &palette,
+                    body_metrics,
+                    tw.selection.clone(),
+                );
+                body_area = body_area.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(sp(13.5))
+                        .line_height(sp(20.0))
+                        .child(md::render::plain_text(
+                            step.error.clone(),
+                            md::render::SANS_FAMILY,
+                            FontWeight::NORMAL,
+                            theme.danger,
+                            &error_ctx,
+                        )),
+                );
             }
-            row = row.child(block.children(details));
+            if !copy_parts.is_empty() {
+                let step_copy = copy_parts.join("\n");
+                let step_selection = tw.selection.clone();
+                let step_menu = self.team_menu_handle(format!("{row_id}-{key}-menu"), cx);
+                block = block.child(context_menu(
+                    body_area,
+                    SharedString::from(format!("{row_id}-{key}-ctx")),
+                    &step_menu,
+                    move |_| team_copy_menu_items(&step_copy, &step_selection, None),
+                ));
+            }
+            inner = inner.child(block.children(details));
         }
         if turn.planning {
             let waiting = !turn.wait_reason.is_empty();
@@ -951,9 +1178,9 @@ impl Waku {
                     status.push_str(&format!(" · 已等待 {seconds} 秒"));
                 }
             }
-            row = row.child(
+            inner = inner.child(
                 div()
-                    .text_size(sp(12.))
+                    .text_size(sp(12.5))
                     .text_color(if waiting {
                         theme.warning
                     } else {
@@ -962,103 +1189,211 @@ impl Waku {
                     .child(status),
             );
         }
-        if !turn.note.is_empty() {
-            row = row.child(
-                div()
-                    .text_color(if turn.status == "needs_reply" {
-                        theme.warning
-                    } else {
-                        theme.text
-                    })
-                    .child(turn.note.clone()),
+        if !turn.note.is_empty() && !(latest && turn.question().is_some()) {
+            let note_text = turn.note.clone();
+            let note_selection = tw.selection.clone();
+            let note_menu = self.team_menu_handle(format!("{row_id}-note-menu"), cx);
+            let note_ctx = self.team_markdown_ctx(
+                format!("{row_id}-note"),
+                &palette,
+                body_metrics,
+                tw.selection.clone(),
             );
+            inner = inner.child(context_menu(
+                div()
+                    .id(SharedString::from(format!("{row_id}-note")))
+                    .w_full()
+                    .min_w_0()
+                    .child(self.render_team_markdown(
+                        &format!("{row_id}-note"),
+                        &note_text,
+                        false,
+                        &theme,
+                        &note_ctx,
+                    )),
+                SharedString::from(format!("{row_id}-note-ctx")),
+                &note_menu,
+                move |_| team_copy_menu_items(&note_text, &note_selection, None),
+            ));
         }
-        row.into_any_element()
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(20.0))
+            .py(px(12.0))
+            .when(index == 0, |element| element.pt(px(22.0)))
+            .when(index + 1 == row_count, |element| element.pb(px(22.0)))
+            .child(inner)
+            .into_any_element()
     }
 
-    fn render_task_policy_bar(
+    fn render_team_process_drawer(
         &self,
-        task: &super::client::TaskInfo,
+        width: f32,
+        is_overlay: bool,
         theme: &Theme,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_edit = task.policy.access == "edit";
-        let access_label = if is_edit {
-            "授权写入 (edit)"
-        } else {
-            "只读审查 (review)"
+        let tw = &self.team_workbench;
+        let Some(stage) = tw.active_detail_stage() else {
+            return div().into_any_element();
         };
-        let root_id_revert = task.root.clone();
+        let Some(task) = stage.task.as_ref() else {
+            return div().into_any_element();
+        };
+        let author = if stage.coordinating {
+            format!("协调器 · @{}", tw.member_name(&stage.member_id))
+        } else {
+            format!("@{}", tw.member_name(&stage.member_id))
+        };
+        let (access_label, writable) = match task.policy.access.as_str() {
+            "tools" => ("全部工具自动允许", true),
+            "gateway" => ("网关工作区可写", true),
+            "edit" => ("授权写入 (edit)", true),
+            _ => ("只读审查 (review)", false),
+        };
+        let step_count = task.steps.len().max(task.jobs);
+        let target = task.policy.target.trim();
         let root_id_cancel = task.root.clone();
-        let revision = task.policy.revision;
 
-        div()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_b_1()
-            .border_color(theme.border)
+        let palette = MarkdownPalette::from_theme(theme);
+        let drawer_metrics = self.scaled_markdown_metrics(MarkdownMetrics::COMPACT);
+        let drawer_ctx = self.team_markdown_ctx(
+            format!("drawer-{}", task.root),
+            &palette,
+            drawer_metrics,
+            tw.drawer_selection.clone(),
+        );
+
+        let mut panel = div()
+            .id("team-process-drawer")
+            .w(px(width))
+            .flex_none()
+            .h_full()
+            .min_h_0()
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
+            .flex_col()
+            .bg(theme.surface)
+            .border_l_1()
+            .border_color(if is_overlay {
+                theme.border_strong
+            } else {
+                theme.border
+            });
+        if is_overlay {
+            panel = panel
+                .occlude()
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation());
+        }
+
+        panel
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(theme.overlay)
-                            .text_size(sp(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_edit {
-                                theme.warning
-                            } else {
-                                theme.success
-                            })
-                            .child(access_label),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(sp(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child("协作链路"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(sp(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(author),
+                            ),
                     )
-                    .when(!task.policy.target.trim().is_empty(), |row| {
-                        row.child(
-                            div()
-                                .truncate()
-                                .text_size(sp(12.5))
-                                .text_color(theme.text_secondary)
-                                .child(format!("目标: {}", task.policy.target.trim())),
-                        )
-                    })
                     .child(
                         div()
-                            .text_size(sp(11.5))
-                            .text_color(theme.text_tertiary)
-                            .child(format!("rev {revision} · {} 步", task.jobs)),
+                            .id("team-process-drawer-close")
+                            .size(px(24.0))
+                            .flex_none()
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_default()
+                            .hover(|el| el.bg(theme.overlay))
+                            .active(|el| el.bg(theme.overlay_strong))
+                            .tooltip(Tooltip::text("关闭"))
+                            .child(icon("icons/x.svg", 13.0, theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.team_close_detail_drawer(cx);
+                            })),
                     ),
             )
             .child(
                 div()
-                    .flex_none()
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(theme.border)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .when(is_edit, |row| {
-                        row.child(df_button(
-                            "team-policy-revert-review",
-                            "回退只读",
-                            busy,
-                            false,
-                            *theme,
-                            cx,
-                            move |this, _, cx| {
-                                this.team_revert_to_review(root_id_revert.clone(), revision, cx);
-                            },
-                        ))
-                    })
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(theme.overlay)
+                                    .text_size(sp(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if writable {
+                                        theme.warning
+                                    } else {
+                                        theme.success
+                                    })
+                                    .child(access_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(sp(11.5))
+                                    .text_color(theme.text_tertiary)
+                                    .child(format!("{step_count} 步")),
+                            )
+                            .when(!target.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(target.to_owned()),
+                                )
+                            }),
+                    )
                     .when(task.unfinished > 0, |row| {
                         row.child(df_button(
                             "team-task-cancel",
@@ -1071,16 +1406,27 @@ impl Waku {
                                 this.team_cancel_task(root_id_cancel.clone(), cx);
                             },
                         ))
-                    })
-                    .child(df_button(
-                        "team-task-refresh",
-                        "刷新",
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        |this, _, cx| this.team_refresh_all(false, cx),
-                    )),
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(md::render::frame_reset(tw.drawer_selection.clone()))
+                    .child(
+                        div()
+                            .id("team-process-drawer-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&tw.drawer_scroll)
+                            .px(px(14.0))
+                            .py(px(12.0))
+                            .child(self.render_steps_tree(task, theme, &drawer_ctx, cx)),
+                    )
+                    .child(scrollbar::vertical(&tw.drawer_scroll, &tw.drawer_scrollbar))
+                    .child(team_selection_input(tw.drawer_selection.clone())),
             )
             .into_any_element()
     }
@@ -1179,8 +1525,7 @@ impl Waku {
 
             cards.push(
                 div()
-                    .mx(px(16.0))
-                    .mt(px(10.0))
+                    .mt(px(4.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
                     .bg(theme.raised)
@@ -1230,62 +1575,11 @@ impl Waku {
         cards
     }
 
-    fn render_task_tabs_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.team_workbench.active_tab;
-        let tabs = [
-            (TeamDetailTab::Tree, "协作链路"),
-            (TeamDetailTab::Answer, "最终回答"),
-            (TeamDetailTab::Events, "事件流"),
-        ];
-        let mut bar = div()
-            .px(px(16.0))
-            .pt(px(8.0))
-            .border_b_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .gap(px(4.0));
-
-        for (idx, (tab, label)) in tabs.into_iter().enumerate() {
-            let selected = active == tab;
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("team-tab-{idx}")))
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .border_b_2()
-                    .border_color(if selected {
-                        theme.accent
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_size(sp(12.5))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        theme.text
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_default()
-                    .hover(|el| el.text_color(theme.text))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.team_workbench.active_tab = tab;
-                        cx.notify();
-                    })),
-            );
-        }
-        bar.into_any_element()
-    }
-
     fn render_steps_tree(
         &self,
         task: &super::client::TaskInfo,
         theme: &Theme,
+        ctx: &MarkdownCtx<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tw = &self.team_workbench;
@@ -1329,6 +1623,8 @@ impl Waku {
             visit(root, 0, &children_map, &mut ordered);
         }
 
+        let palette = MarkdownPalette::from_theme(theme);
+        let output_metrics = self.scaled_markdown_metrics(MarkdownMetrics::COMPACT);
         let mut list = div().flex().flex_col().gap(px(8.0));
         for (idx, (depth, step)) in ordered.into_iter().enumerate() {
             let member = tw.member_name(&step.member_id);
@@ -1337,14 +1633,27 @@ impl Waku {
             let loading = tw.loading_job_outputs.contains(&step.id);
             let detail = tw.job_outputs.get(&step.id);
             let step_id_toggle = step.id.clone();
+            let tool_calls: &[super::client::ToolCallInfo] =
+                if !super::is_terminal_job_status(&step.status)
+                    && let Some(live) = tw.live_tool_calls.get(&step.id)
+                    && !live.is_empty()
+                {
+                    live.as_slice()
+                } else {
+                    step.tool_calls.as_slice()
+                };
+            let tool_summary = tool_calls_summary_badge(tool_calls, theme);
 
             let mut card = div()
-                .ml(px((depth.min(4) * 18) as f32))
-                .p(px(12.0))
+                .ml(px((depth.min(4) * 14) as f32))
+                .p(px(10.0))
                 .rounded(px(9.0))
                 .bg(theme.raised)
                 .border_1()
                 .border_color(theme.border)
+                .when(depth > 0, |el| {
+                    el.border_l_2().border_color(theme.border_strong)
+                })
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1352,21 +1661,40 @@ impl Waku {
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(7.0))
+                        .child(div().size(px(7.0)).flex_none().rounded_full().bg(status_color))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(sp(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text)
+                                .child(format!("@{member}")),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(sp(11.5))
+                                .text_color(status_color)
+                                .child(job_status_label(&step.status)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(div().size(px(7.0)).rounded_full().bg(status_color))
-                                .child(
-                                    div()
-                                        .text_size(sp(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child(format!("@{member}")),
-                                )
+                                .flex_wrap()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .px(px(6.0))
@@ -1377,7 +1705,15 @@ impl Waku {
                                         .text_color(theme.text_secondary)
                                         .child(format!("{} · {}", step.kind, step.profile)),
                                 )
-                                .when(step.tools_used, |row| {
+                                .when_some(tool_summary, |row, (label, color)| {
+                                    row.child(
+                                        div()
+                                            .text_size(sp(11.0))
+                                            .text_color(color)
+                                            .child(label),
+                                    )
+                                })
+                                .when(tool_calls.is_empty() && step.tools_used, |row| {
                                     row.child(
                                         div()
                                             .text_size(sp(11.0))
@@ -1386,214 +1722,135 @@ impl Waku {
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(sp(11.5))
-                                        .text_color(status_color)
-                                        .child(job_status_label(&step.status)),
-                                )
-                                .child(df_button(
-                                    SharedString::from(format!("team-step-output-btn-{idx}")),
-                                    if expanded {
-                                        "收起输出"
-                                    } else {
-                                        "查看输出"
-                                    },
-                                    false,
-                                    expanded,
-                                    *theme,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.team_toggle_step_output(step_id_toggle.clone(), cx);
-                                    },
-                                )),
-                        ),
+                        .child(df_button(
+                            SharedString::from(format!("team-step-output-btn-{idx}")),
+                            if expanded {
+                                "收起输出"
+                            } else {
+                                "查看输出"
+                            },
+                            false,
+                            expanded,
+                            *theme,
+                            cx,
+                            move |this, _, cx| {
+                                this.team_toggle_step_output(step_id_toggle.clone(), cx);
+                            },
+                        )),
                 );
 
             if !step.reason.trim().is_empty() {
-                card = card.child(
+                let reason_text = format!("说明：{}", step.reason.trim());
+                let reason_copy = reason_text.clone();
+                let reason_selection = tw.drawer_selection.clone();
+                let reason_menu = self.team_menu_handle(format!("team-step-reason-menu-{}", step.id), cx);
+                card = card.child(context_menu(
                     div()
+                        .id(SharedString::from(format!("team-step-reason-{}", step.id)))
                         .text_size(sp(12.0))
-                        .text_color(theme.text_secondary)
-                        .child(format!("说明：{}", step.reason.trim())),
-                );
+                        .line_height(sp(18.0))
+                        .child(md::render::plain_text(
+                            reason_text,
+                            md::render::SANS_FAMILY,
+                            FontWeight::NORMAL,
+                            theme.text_secondary,
+                            ctx,
+                        )),
+                    SharedString::from(format!("team-step-reason-ctx-{}", step.id)),
+                    &reason_menu,
+                    move |_| team_copy_menu_items(&reason_copy, &reason_selection, None),
+                ));
+            }
+
+            if !tool_calls.is_empty() {
+                card = card.child(render_step_tool_calls(&step.id, tool_calls, theme));
             }
 
             if expanded {
-                let output_body = if loading {
-                    "正在加载输出…".to_owned()
+                let output_ctx = self.team_markdown_ctx(
+                    format!("drawer-step-output-{}", step.id),
+                    &palette,
+                    output_metrics,
+                    tw.drawer_selection.clone(),
+                );
+                let (output_copy, output_content) = if loading {
+                    let msg = "正在加载输出…".to_owned();
+                    let el = md::render::plain_text(
+                        msg.clone(),
+                        md::render::SANS_FAMILY,
+                        FontWeight::NORMAL,
+                        theme.text_tertiary,
+                        &output_ctx,
+                    );
+                    (msg, el)
                 } else if let Some(d) = detail {
                     if !d.error.trim().is_empty() {
-                        format!("错误：{}\n{}", d.error, d.output)
+                        let body = if d.output.trim().is_empty() {
+                            format!("错误：{}", d.error)
+                        } else {
+                            format!("错误：{}\n\n{}", d.error, d.output)
+                        };
+                        let el = self.render_team_markdown(
+                            &format!("team-step-output-{}", step.id),
+                            &body,
+                            false,
+                            theme,
+                            &output_ctx,
+                        );
+                        (body, el)
                     } else if d.output.trim().is_empty() {
-                        "(该步骤无文本输出)".to_owned()
+                        let msg = "(该步骤无文本输出)".to_owned();
+                        let el = md::render::plain_text(
+                            msg.clone(),
+                            md::render::SANS_FAMILY,
+                            FontWeight::NORMAL,
+                            theme.text_tertiary,
+                            &output_ctx,
+                        );
+                        (msg, el)
                     } else {
-                        d.output.clone()
+                        let el = self.render_team_markdown(
+                            &format!("team-step-output-{}", step.id),
+                            &d.output,
+                            false,
+                            theme,
+                            &output_ctx,
+                        );
+                        (d.output.clone(), el)
                     }
                 } else {
-                    "点击重新加载".to_owned()
+                    let msg = "点击重新加载".to_owned();
+                    let el = md::render::plain_text(
+                        msg.clone(),
+                        md::render::SANS_FAMILY,
+                        FontWeight::NORMAL,
+                        theme.text_tertiary,
+                        &output_ctx,
+                    );
+                    (msg, el)
                 };
-                card = card.child(
+                let output_selection = tw.drawer_selection.clone();
+                let output_menu =
+                    self.team_menu_handle(format!("team-step-output-menu-{}", step.id), cx);
+                card = card.child(context_menu(
                     div()
+                        .id(SharedString::from(format!("team-step-output-{}", step.id)))
+                        .w_full()
+                        .min_w_0()
                         .p(px(10.0))
                         .rounded(px(7.0))
                         .bg(theme.inset)
                         .border_1()
                         .border_color(theme.border)
-                        .text_size(sp(12.0))
-                        .line_height(sp(18.0))
-                        .text_color(theme.text)
-                        .child(output_body),
-                );
+                        .child(output_content),
+                    SharedString::from(format!("team-step-output-ctx-{}", step.id)),
+                    &output_menu,
+                    move |_| team_copy_menu_items(&output_copy, &output_selection, None),
+                ));
             }
             list = list.child(card);
         }
         list.into_any_element()
-    }
-
-    fn render_answer_pane(
-        &self,
-        task: &super::client::TaskInfo,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tw = &self.team_workbench;
-        let Some(answer) = task.answer.as_ref() else {
-            return div()
-                .p(px(14.0))
-                .rounded(px(10.0))
-                .bg(theme.raised)
-                .border_1()
-                .border_color(theme.border)
-                .text_size(sp(12.5))
-                .text_color(theme.text_secondary)
-                .child(if task.unfinished > 0 {
-                    "任务仍在执行中，完成后最终回答将显示在此处。"
-                } else {
-                    "尚无最终回答文本，请查看协作链路或事件流。"
-                })
-                .into_any_element();
-        };
-
-        let full_text = tw
-            .job_outputs
-            .get(&answer.id)
-            .map(|d| d.output.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| answer.result.clone());
-        let copy_payload = full_text.clone();
-        let respondent = tw.member_name(&answer.member_id);
-
-        div()
-            .p(px(16.0))
-            .rounded(px(10.0))
-            .bg(theme.raised)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(sp(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary)
-                            .child(format!("回答节点：@{respondent} ({})", answer.profile)),
-                    )
-                    .child(df_button(
-                        "team-copy-answer",
-                        "复制全文",
-                        copy_payload.is_empty(),
-                        false,
-                        *theme,
-                        cx,
-                        move |this, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                            this.show_toast("已复制最终回答".to_owned());
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(sp(13.0))
-                    .line_height(sp(20.0))
-                    .text_color(theme.text)
-                    .child(if full_text.trim().is_empty() {
-                        "(空输出)".to_owned()
-                    } else {
-                        full_text
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_events_pane(&self, theme: &Theme) -> AnyElement {
-        let events = &self.team_workbench.task_events;
-        if events.is_empty() {
-            return div()
-                .text_size(sp(12.5))
-                .text_color(theme.text_tertiary)
-                .child("暂无事件")
-                .into_any_element();
-        }
-        let mut col = div().flex().flex_col().gap(px(6.0));
-        for ev in events.iter().rev() {
-            col = col.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
-                    .bg(theme.raised)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .text_color(theme.text_tertiary)
-                                    .child(format!("#{}", ev.seq)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(sp(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(format!("{} · {}", ev.kind, ev.status)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(ev.job_id.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(sp(11.5))
-                            .text_color(theme.text_tertiary)
-                            .child(ev.at.clone()),
-                    ),
-            );
-        }
-        col.into_any_element()
     }
 
     fn render_team_composer(
@@ -1607,16 +1864,15 @@ impl Waku {
         let input = tw.composer_input.read(cx);
         let body = input.content();
         let parsed = tw.participants(cx);
-        let running = tw.running();
-        let disabled = busy
-            || if running {
-                tw.work
-                    .timeline
-                    .last()
-                    .is_some_and(|turn| turn.status == "cancelling")
-            } else {
-                tw.selected_team_id.is_none() || body.trim().is_empty() || parsed.is_err()
-            };
+        let action_state = tw.composer_action_state();
+        let can_send = !busy
+            && tw.selected_team_id.is_some()
+            && !body.trim().is_empty()
+            && parsed.is_ok();
+        let can_stop = tw.can_trigger_stop();
+        let escape_stop_armed = tw
+            .escape_stop_target()
+            .is_some_and(|target| tw.escape_stop.is_armed_for(&target, Instant::now()));
         let team_name = tw.selected_team().map_or("团队", |team| team.name.as_str());
         let picking = !tw.work.picker.is_empty();
         let hint = match &parsed {
@@ -1659,25 +1915,54 @@ impl Waku {
                 .child(div().min_w_0().truncate().child(hint))
                 .into_any_element(),
         ]);
-        let action = if running {
-            composer_stop_button("team-composer-stop", theme, false)
-                .tooltip(Tooltip::text("停止任务"))
-        } else {
-            composer_send_button("team-composer-send", theme, !disabled)
+        let action = match action_state {
+            TeamComposerAction::Preparing => {
+                composer_spinner_button("team-composer-preparing", theme)
+                    .tooltip(Tooltip::text("正在发送任务…"))
+                    .into_any_element()
+            }
+            TeamComposerAction::Stopping => {
+                composer_spinner_button("team-composer-stopping", theme)
+                    .tooltip(Tooltip::text("正在停止任务…"))
+                    .into_any_element()
+            }
+            TeamComposerAction::Stop => {
+                composer_stop_button("team-composer-stop", theme, escape_stop_armed)
+                    .tooltip(Tooltip::text(if escape_stop_armed {
+                        "再按一次 Esc 停止任务"
+                    } else {
+                        "停止任务"
+                    }))
+                    .when(can_stop, |button| {
+                        button
+                            .tab_index(0)
+                            .focus_visible(|el| el.border_1().border_color(theme.accent))
+                            .on_click(cx.listener(|this, _, _, cx| this.team_stop_active_turn(cx)))
+                            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                    this.team_stop_active_turn(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                    })
+                    .into_any_element()
+            }
+            TeamComposerAction::Send => composer_send_button("team-composer-send", theme, can_send)
                 .tooltip(Tooltip::text("发送"))
+                .when(can_send, |button| {
+                    button
+                        .tab_index(0)
+                        .focus_visible(|el| el.border_1().border_color(theme.accent))
+                        .on_click(cx.listener(|this, _, _, cx| this.team_submit_composer(cx)))
+                        .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                this.team_submit_composer(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                })
+                .into_any_element(),
         };
-        let action = action.when(!disabled, |button| {
-            button
-                .tab_index(0)
-                .focus_visible(|el| el.border_1().border_color(theme.accent))
-                .on_click(cx.listener(move |this, _, _, cx| this.team_composer_action(running, cx)))
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        this.team_composer_action(running, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-        });
         let mut panel = composer_card(theme).relative();
         if picking {
             let mut menu = div()
@@ -1770,21 +2055,27 @@ impl Waku {
         .into_any_element()
     }
 
-    fn team_composer_action(&mut self, stop: bool, cx: &mut Context<Self>) {
-        let tw = &self.team_workbench;
-        if tw.busy() || stop != tw.running() {
+    pub(super) fn team_stop_active_turn(&mut self, cx: &mut Context<Self>) {
+        if !self.team_workbench.can_trigger_stop() {
             return;
         }
-        if !stop {
-            self.team_submit_composer(cx);
-        } else if let Some(turn) = tw.work.timeline.last() {
+        self.team_workbench.escape_stop.clear();
+        let action = self.team_workbench.work.timeline.last().and_then(|turn| {
             if turn.id.is_empty() {
-                if let Some(root) = tw.selected_task_root.clone() {
-                    self.team_cancel_task(root, cx);
-                }
+                self.team_workbench
+                    .selected_task_root
+                    .clone()
+                    .map(Err)
             } else if turn.status != "cancelling" {
-                self.control_team_turn("stop", turn.id.clone(), 0, 0, cx);
+                Some(Ok(turn.id.clone()))
+            } else {
+                None
             }
+        });
+        match action {
+            Some(Err(root)) => self.team_cancel_task(root, cx),
+            Some(Ok(turn_id)) => self.control_team_turn("stop", turn_id, 0, 0, cx),
+            None => {}
         }
     }
 
@@ -1985,9 +2276,25 @@ impl Waku {
             .into_any_element()
     }
 
-    fn render_config_drawer(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(in super::super) fn render_team_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::current(cx);
         let tw = &self.team_workbench;
         let busy = tw.busy();
+
+        let (dot_color, serve_label) = match &tw.serve_state {
+            ServeState::RunningManaged { .. } => {
+                let listen = if tw.config_doc.mcp_listen.trim().is_empty() {
+                    "协调器运行中".to_owned()
+                } else {
+                    format!("协调器运行中 · {}", tw.config_doc.mcp_listen.trim())
+                };
+                (theme.success, listen)
+            }
+            ServeState::RunningExternal => (theme.success, "外部协调器运行中".to_owned()),
+            ServeState::Starting => (theme.warning, "协调器启动中…".to_owned()),
+            ServeState::Failed(_) => (theme.danger, "协调器异常 (点击重试)".to_owned()),
+            ServeState::Stopped => (theme.text_tertiary, "协调器未启动 (点击启动)".to_owned()),
+        };
 
         let mut profile_tabs = div().flex().flex_wrap().gap(px(6.0));
         for (idx, name) in tw.config_doc.profiles.keys().enumerate() {
@@ -2007,7 +2314,7 @@ impl Waku {
                 },
                 false,
                 selected,
-                *theme,
+                theme,
                 cx,
                 move |this, _, cx| {
                     this.load_profile_into_editor(&name_owned, cx);
@@ -2033,340 +2340,345 @@ impl Waku {
         );
         let copy_cmd = cmd_preview.clone();
 
-        let drawer = div()
-            .id("team-config-drawer-panel")
-            .w(px(520.0))
-            .h_full()
-            .bg(theme.surface)
-            .border_l_1()
-            .border_color(theme.border_strong)
+        div()
+            .id("team-settings-page")
+            .mt(px(8.0))
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .gap(px(14.0))
             .child(
                 div()
-                    .px(px(18.0))
-                    .py(px(14.0))
-                    .border_b_1()
-                    .border_color(theme.border)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(sp(12.0))
+                            .text_color(theme.text_tertiary)
+                            .child(format!(
+                                "节点与远程主机配置 · {} · Token 存于 {}",
+                                tw.paths.config_path.display(),
+                                tw.paths.tokens_path.display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("team-settings-serve-status-pill")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .bg(theme.raised)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_default()
+                            .hover(|el| el.bg(theme.overlay))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.team_toggle_serve(cx);
+                            }))
+                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .text_size(sp(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(serve_label),
+                            ),
+                    ),
+            )
+            .when_some(self.render_team_status_banners(&theme, cx), |col, banner| {
+                col.child(
+                    div()
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(banner),
+                )
+            })
+            .when(tw.paths.agent_team_bin.is_none(), |col| {
+                col.child(
+                    div()
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(self.render_missing_binary_banner(&theme, cx)),
+                )
+            })
+            .child(
+                section_card(&theme, "全局协调器与 MCP 回调监听")
+                    .child(labeled_field("HTTP MCP 监听地址 (mcp_listen)", tw.cfg_mcp_listen.clone(), &theme))
+                    .child(labeled_field("跨主机回调地址 (mcp_url，远程主机可访问)", tw.cfg_mcp_url.clone(), &theme))
+                    .child(labeled_field("最大并行成员作业数 (max_active)", tw.cfg_max_active.clone(), &theme)),
+            )
+            .child(
+                section_card(&theme, "节点列表 (Profiles)")
+                    .child(profile_tabs)
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(sp(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child("节点与远程主机配置"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .text_color(theme.text_tertiary)
-                                    .child(format!(
-                                        "{} · Token 存于 {}",
-                                        tw.paths.config_path.display(),
-                                        tw.paths.tokens_path.display()
-                                    )),
-                            ),
-                    )
-                    .child(df_button(
-                        "team-cfg-close",
-                        "关闭",
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        |this, _, cx| {
-                            this.team_workbench.config_drawer_open = false;
-                            cx.notify();
-                        },
-                    )),
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(df_button(
+                                "team-cfg-new-local",
+                                "+ 新增本地节点",
+                                false,
+                                false,
+                                theme,
+                                cx,
+                                |this, _, cx| this.team_start_new_profile(false, cx),
+                            ))
+                            .child(df_button(
+                                "team-cfg-new-remote",
+                                "+ 新增远程节点",
+                                false,
+                                false,
+                                theme,
+                                cx,
+                                |this, _, cx| this.team_start_new_profile(true, cx),
+                            ))
+                            .when_some(tw.selected_profile_name.clone(), |row, sel| {
+                                row.child(df_button(
+                                    "team-cfg-delete-profile",
+                                    "删除所选节点",
+                                    tw.config_doc.profiles.len() <= 1,
+                                    false,
+                                    theme,
+                                    cx,
+                                    move |this, _, cx| this.team_delete_profile(&sel, cx),
+                                ))
+                            }),
+                    ),
             )
             .child(
-                div()
-                    .id("team-config-drawer-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&tw.drawer_scroll)
-                    .p(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
+                section_card(&theme, "当前节点详情")
                     .child(
-                        section_card(theme, "全局协调器与 MCP 回调监听")
-                            .child(labeled_field("HTTP MCP 监听地址 (mcp_listen)", tw.cfg_mcp_listen.clone(), theme))
-                            .child(labeled_field("跨主机回调地址 (mcp_url，远程主机可访问)", tw.cfg_mcp_url.clone(), theme))
-                            .child(labeled_field("最大并行成员作业数 (max_active)", tw.cfg_max_active.clone(), theme)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(df_button(
+                                "team-cfg-mode-local",
+                                "本地 Daemon",
+                                false,
+                                !tw.profile_mode_remote,
+                                theme,
+                                cx,
+                                |this, _, cx| {
+                                    this.team_workbench.profile_mode_remote = false;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(df_button(
+                                "team-cfg-mode-remote",
+                                "远程 Gateway",
+                                false,
+                                tw.profile_mode_remote,
+                                theme,
+                                cx,
+                                |this, _, cx| {
+                                    this.team_workbench.profile_mode_remote = true;
+                                    cx.notify();
+                                },
+                            )),
                     )
-                    .child(
-                        section_card(theme, "节点列表 (Profiles)")
-                            .child(profile_tabs)
+                    .child(labeled_field("节点名称 (profile key)", tw.prof_name.clone(), &theme))
+                    .child(labeled_field("节点描述", tw.prof_desc.clone(), &theme))
+                    .when(!tw.profile_mode_remote, |card| {
+                        card.child(labeled_field("工作目录 (workspace)", tw.prof_workspace.clone(), &theme))
+                            .child(labeled_field("desktop_root (可选)", tw.prof_desktop_root.clone(), &theme))
+                            .child(labeled_field("bridge 路径 (可选)", tw.prof_bridge.clone(), &theme))
+                    })
+                    .when(tw.profile_mode_remote, |card| {
+                        card.child(labeled_field("远程 Gateway URL (remote_url)", tw.prof_remote_url.clone(), &theme))
+                            .child(labeled_field("本机 Bridge 路径（留空自动查找）", tw.prof_bridge.clone(), &theme))
+                            .child(labeled_field("Token 环境变量名 (token_env)", tw.prof_token_env.clone(), &theme))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(df_button(
-                                        "team-cfg-new-local",
-                                        "+ 新增本地节点",
-                                        false,
-                                        false,
-                                        *theme,
-                                        cx,
-                                        |this, _, cx| this.team_start_new_profile(false, cx),
-                                    ))
-                                    .child(df_button(
-                                        "team-cfg-new-remote",
-                                        "+ 新增远程节点",
-                                        false,
-                                        false,
-                                        *theme,
-                                        cx,
-                                        |this, _, cx| this.team_start_new_profile(true, cx),
-                                    ))
-                                    .when_some(tw.selected_profile_name.clone(), |row, sel| {
-                                        row.child(df_button(
-                                            "team-cfg-delete-profile",
-                                            "删除所选节点",
-                                            tw.config_doc.profiles.len() <= 1,
-                                            false,
-                                            *theme,
-                                            cx,
-                                            move |this, _, cx| this.team_delete_profile(&sel, cx),
-                                        ))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        section_card(theme, "当前节点详情")
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(df_button(
-                                        "team-cfg-mode-local",
-                                        "本地 Daemon",
-                                        false,
-                                        !tw.profile_mode_remote,
-                                        *theme,
-                                        cx,
-                                        |this, _, cx| {
-                                            this.team_workbench.profile_mode_remote = false;
-                                            cx.notify();
-                                        },
-                                    ))
-                                    .child(df_button(
-                                        "team-cfg-mode-remote",
-                                        "远程 Gateway",
-                                        false,
-                                        tw.profile_mode_remote,
-                                        *theme,
-                                        cx,
-                                        |this, _, cx| {
-                                            this.team_workbench.profile_mode_remote = true;
-                                            cx.notify();
-                                        },
-                                    )),
-                            )
-                            .child(labeled_field("节点名称 (profile key)", tw.prof_name.clone(), theme))
-                            .child(labeled_field("节点描述", tw.prof_desc.clone(), theme))
-                            .when(!tw.profile_mode_remote, |card| {
-                                card.child(labeled_field("工作目录 (workspace)", tw.prof_workspace.clone(), theme))
-                                    .child(labeled_field("desktop_root (可选)", tw.prof_desktop_root.clone(), theme))
-                                    .child(labeled_field("bridge 路径 (可选)", tw.prof_bridge.clone(), theme))
-                            })
-                            .when(tw.profile_mode_remote, |card| {
-                                card.child(labeled_field("远程 Gateway URL (remote_url)", tw.prof_remote_url.clone(), theme))
-                                    .child(labeled_field("Token 环境变量名 (token_env)", tw.prof_token_env.clone(), theme))
+                                    .flex_col()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
+                                            .items_center()
+                                            .justify_between()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(sp(12.0))
-                                                            .text_color(theme.text_secondary)
-                                                            .child("Bearer Token 值（加密/分离保存于 tokens.json）"),
-                                                    )
-                                                    .child(df_button(
-                                                        "team-cfg-toggle-token",
-                                                        if tw.token_revealed { "隐藏" } else { "显示" },
-                                                        false,
-                                                        false,
-                                                        *theme,
-                                                        cx,
-                                                        |this, _, cx| {
-                                                            let next = !this.team_workbench.token_revealed;
-                                                            this.team_workbench.token_revealed = next;
-                                                            this.team_workbench
-                                                                .prof_token_value
-                                                                .update(cx, |i, cx| i.set_masked(!next, cx));
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                    .text_size(sp(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Bearer Token 值（加密/分离保存于 tokens.json）"),
                                             )
-                                            .child(render_input_frame(tw.prof_token_value.clone(), theme)),
-                                    )
-                                    .child(labeled_field("覆盖节点回调 mcp_url (可选)", tw.prof_mcp_url.clone(), theme))
-                                    .child(
-                                        div()
-                                            .p(px(10.0))
-                                            .rounded(px(8.0))
-                                            .bg(theme.inset)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(sp(12.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(theme.text)
-                                                            .child("远端主机启动命令（含 MCP 白名单前缀）"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .child(df_button(
-                                                                "team-cfg-shell-ps",
-                                                                "PowerShell",
-                                                                false,
-                                                                tw.command_shell == CommandShell::PowerShell,
-                                                                *theme,
-                                                                cx,
-                                                                |this, _, cx| {
-                                                                    this.team_workbench.command_shell =
-                                                                        CommandShell::PowerShell;
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(df_button(
-                                                                "team-cfg-shell-bash",
-                                                                "Bash",
-                                                                false,
-                                                                tw.command_shell == CommandShell::Bash,
-                                                                *theme,
-                                                                cx,
-                                                                |this, _, cx| {
-                                                                    this.team_workbench.command_shell =
-                                                                        CommandShell::Bash;
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(df_button(
-                                                                "team-cfg-copy-cmd",
-                                                                "复制",
-                                                                false,
-                                                                false,
-                                                                *theme,
-                                                                cx,
-                                                                move |this, _, cx| {
-                                                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
-                                                                    this.show_toast("已复制远程启动命令".to_owned());
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(sp(11.5))
-                                                    .line_height(sp(17.0))
-                                                    .text_color(theme.code_text)
-                                                    .child(cmd_preview),
-                                            ),
-                                    )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(sp(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child("默认权限："),
-                                    )
-                                     .flex_wrap().children(["ask", "allow_always", "deny"].into_iter().map(
-                                        |perm| {
-                                            let selected = tw.prof_permission == perm;
-                                            df_button(
-                                                SharedString::from(format!("team-cfg-perm-{perm}")),
-                                                match perm {
-                                                    "ask"=>"每次询问 · ask",
-                                                    "allow_always"=>"始终允许 · allow_always",
-                                                    _=>"禁止 · deny",
-                                                },
+                                            .child(df_button(
+                                                "team-cfg-toggle-token",
+                                                if tw.token_revealed { "隐藏" } else { "显示" },
                                                 false,
-                                                selected,
-                                                *theme,
+                                                false,
+                                                theme,
                                                 cx,
-                                                move |this, _, cx| {
-                                                    this.team_workbench.prof_permission =
-                                                        perm.to_owned();
+                                                |this, _, cx| {
+                                                    let next = !this.team_workbench.token_revealed;
+                                                    this.team_workbench.token_revealed = next;
+                                                    this.team_workbench
+                                                        .prof_token_value
+                                                        .update(cx, |i, cx| i.set_masked(!next, cx));
                                                     cx.notify();
                                                 },
-                                            )
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child(div().text_size(sp(11.5)).text_color(theme.text_tertiary)
-                        .child("始终允许仅对当前步骤明确授权的本地文件生效。远程成员和转交的子任务只读。"))
-                    .when(!tw.serve_logs.is_empty(), |scroll| {
-                        let recent_logs = tw
-                            .serve_logs
-                            .iter()
-                            .rev()
-                            .take(12)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        scroll.child(
-                            section_card(theme, "最近协调器日志").child(
+                                            )),
+                                    )
+                                    .child(render_input_frame(tw.prof_token_value.clone(), &theme)),
+                            )
+                            .child(labeled_field("覆盖节点回调 mcp_url (可选)", tw.prof_mcp_url.clone(), &theme))
+                            .child(
                                 div()
-                                    .p(px(8.0))
-                                    .rounded(px(6.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
                                     .bg(theme.inset)
-                                    .text_size(sp(11.5))
-                                    .line_height(sp(16.0))
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(sp(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.text)
+                                                    .child("远端主机启动命令（含 MCP 白名单前缀）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(df_button(
+                                                        "team-cfg-shell-ps",
+                                                        "PowerShell",
+                                                        false,
+                                                        tw.command_shell == CommandShell::PowerShell,
+                                                        theme,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.team_workbench.command_shell =
+                                                                CommandShell::PowerShell;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(df_button(
+                                                        "team-cfg-shell-bash",
+                                                        "Bash",
+                                                        false,
+                                                        tw.command_shell == CommandShell::Bash,
+                                                        theme,
+                                                        cx,
+                                                        |this, _, cx| {
+                                                            this.team_workbench.command_shell =
+                                                                CommandShell::Bash;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(df_button(
+                                                        "team-cfg-copy-cmd",
+                                                        "复制",
+                                                        false,
+                                                        false,
+                                                        theme,
+                                                        cx,
+                                                        move |this, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
+                                                            this.show_toast("已复制远程启动命令".to_owned());
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(sp(11.5))
+                                            .line_height(sp(17.0))
+                                            .text_color(theme.code_text)
+                                            .child(cmd_preview),
+                                    ),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(sp(12.0))
                                     .text_color(theme.text_secondary)
-                                    .child(recent_logs),
-                            ),
-                        )
-                    }),
+                                    .child("默认权限："),
+                            )
+                            .flex_wrap()
+                            .children(["ask", "allow_always", "deny"].into_iter().map(
+                                |perm| {
+                                    let selected = tw.prof_permission == perm;
+                                    df_button(
+                                        SharedString::from(format!("team-cfg-perm-{perm}")),
+                                        match perm {
+                                            "ask" => "每次询问 · ask",
+                                            "allow_always" => "始终允许 · allow_always",
+                                            _ => "禁止 · deny",
+                                        },
+                                        false,
+                                        selected,
+                                        theme,
+                                        cx,
+                                        move |this, _, cx| {
+                                            this.team_workbench.prof_permission = perm.to_owned();
+                                            cx.notify();
+                                        },
+                                    )
+                                },
+                            )),
+                    ),
             )
             .child(
                 div()
-                    .px(px(18.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(theme.border)
+                    .text_size(sp(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child("“始终允许”会自动批准该节点的所有可用工具调用，包括执行命令、文件操作和 MCP 工具。"),
+            )
+            .when(!tw.serve_logs.is_empty(), |col| {
+                let recent_logs = tw
+                    .serve_logs
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                col.child(
+                    section_card(&theme, "最近协调器日志").child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(theme.inset)
+                            .text_size(sp(11.5))
+                            .line_height(sp(16.0))
+                            .text_color(theme.text_secondary)
+                            .child(recent_logs),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .pt(px(4.0))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -2376,7 +2688,7 @@ impl Waku {
                         "仅保存并校验",
                         busy,
                         false,
-                        *theme,
+                        theme,
                         cx,
                         |this, _, cx| this.team_save_config(false, cx),
                     ))
@@ -2385,24 +2697,11 @@ impl Waku {
                         "保存并重启协调器",
                         busy,
                         true,
-                        *theme,
+                        theme,
                         cx,
                         |this, _, cx| this.team_save_config(true, cx),
                     )),
-            );
-
-        div()
-            .id("team-config-drawer-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0.0, 0.0, 0.0, 0.35))
-            .flex()
-            .justify_end()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.team_workbench.config_drawer_open = false;
-                cx.notify();
-            }))
-            .child(drawer)
+            )
             .into_any_element()
     }
 
@@ -2701,4 +3000,260 @@ pub(in super::super) fn job_status_color(theme: &Theme, status: &str) -> Hsla {
         "failed" | "cancelled" => theme.danger,
         _ => theme.text_secondary,
     }
+}
+
+pub(super) fn tool_call_status_label(status: &str, receipt_state: &str) -> &'static str {
+    match status {
+        "completed" => "成功",
+        "in_progress" => "执行中",
+        "pending" => "等待中",
+        "failed" => match receipt_state {
+            "not_executed" => "未执行",
+            "uncertain" => "待核对",
+            _ => "失败",
+        },
+        _ => "进行中",
+    }
+}
+
+fn tool_call_status_color(theme: &Theme, status: &str, receipt_state: &str) -> Hsla {
+    match status {
+        "completed" => theme.success,
+        "in_progress" => theme.accent,
+        "pending" => theme.warning,
+        "failed" => match receipt_state {
+            "not_executed" | "uncertain" => theme.warning,
+            _ => theme.danger,
+        },
+        _ => theme.text_secondary,
+    }
+}
+
+pub(super) fn format_tool_duration(started_at: &str, completed_at: &str) -> Option<String> {
+    let start = chrono::DateTime::parse_from_rfc3339(started_at).ok()?;
+    let end = chrono::DateTime::parse_from_rfc3339(completed_at).ok()?;
+    let ms = end.signed_duration_since(start).num_milliseconds();
+    if ms < 0 {
+        return None;
+    }
+    if ms < 1_000 {
+        Some(format!("{ms}ms"))
+    } else if ms < 60_000 {
+        Some(format!("{:.1}s", (ms as f64) / 1_000.0))
+    } else {
+        let secs = ms / 1_000;
+        let mins = secs / 60;
+        let rem = secs % 60;
+        Some(format!("{mins}m {rem}s"))
+    }
+}
+
+pub(super) fn tool_calls_summary_label(calls: &[super::client::ToolCallInfo]) -> Option<String> {
+    if calls.is_empty() {
+        return None;
+    }
+    let total = calls.len();
+    let failed = calls.iter().filter(|c| c.status == "failed").count();
+    let active = calls
+        .iter()
+        .filter(|c| matches!(c.status.as_str(), "in_progress" | "pending"))
+        .count();
+    if active > 0 {
+        Some(format!("工具 {total} · 执行中"))
+    } else if failed > 0 {
+        Some(format!("工具 {total} · {failed} 失败"))
+    } else {
+        Some(format!("工具 {total}"))
+    }
+}
+
+fn tool_calls_summary_badge(
+    calls: &[super::client::ToolCallInfo],
+    theme: &Theme,
+) -> Option<(String, Hsla)> {
+    let label = tool_calls_summary_label(calls)?;
+    let color = if calls
+        .iter()
+        .any(|c| matches!(c.status.as_str(), "in_progress" | "pending"))
+    {
+        theme.accent
+    } else if calls.iter().any(|c| c.status == "failed") {
+        theme.danger
+    } else {
+        theme.text_secondary
+    };
+    Some((label, color))
+}
+
+fn render_step_tool_calls(
+    step_id: &str,
+    calls: &[super::client::ToolCallInfo],
+    theme: &Theme,
+) -> AnyElement {
+    let mut container = div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(7.0))
+        .bg(theme.inset)
+        .border_1()
+        .border_color(theme.border)
+        .px(px(8.0))
+        .py(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(5.0));
+
+    for (idx, call) in calls.iter().enumerate() {
+        let status_color = tool_call_status_color(theme, &call.status, &call.receipt_state);
+        let status_label = tool_call_status_label(&call.status, &call.receipt_state);
+        let status_icon: AnyElement = match call.status.as_str() {
+            "in_progress" => motion::spin_slow(icon("icons/loader-circle.svg", 11.5, theme.accent)),
+            "pending" => icon("icons/hourglass.svg", 11.5, theme.warning).into_any_element(),
+            "completed" => icon("icons/check.svg", 11.5, theme.success).into_any_element(),
+            "failed" if call.receipt_state == "uncertain" => {
+                icon("icons/alert.svg", 11.5, theme.warning).into_any_element()
+            }
+            "failed" => icon("icons/x.svg", 11.5, theme.danger).into_any_element(),
+            _ => icon("icons/wrench.svg", 11.5, theme.text_secondary).into_any_element(),
+        };
+        let duration = format_tool_duration(&call.started_at, &call.completed_at);
+        let name = if call.name.trim().is_empty() {
+            "tool".to_owned()
+        } else {
+            call.name.clone()
+        };
+
+        let mut top = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .size(px(12.0))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(status_icon),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(md::render::MONO_FAMILY)
+                    .text_size(sp(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(name),
+            );
+
+        if !call.summary.trim().is_empty() {
+            let summary = call.summary.clone();
+            top = top.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "team-tool-summary-{step_id}-{idx}"
+                    )))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(11.0))
+                    .text_color(theme.text_secondary)
+                    .tooltip(Tooltip::text(summary.clone()))
+                    .child(summary),
+            );
+        } else {
+            top = top.child(div().flex_1());
+        }
+
+        if let Some(dur) = duration {
+            top = top.child(
+                div()
+                    .flex_none()
+                    .text_size(sp(10.5))
+                    .text_color(theme.text_tertiary)
+                    .child(dur),
+            );
+        }
+
+        top = top.child(
+            div()
+                .flex_none()
+                .text_size(sp(11.0))
+                .text_color(status_color)
+                .child(status_label),
+        );
+
+        let mut row = div().w_full().min_w_0().flex().flex_col().gap(px(2.0)).child(top);
+        if !call.error.trim().is_empty() {
+            let err_text = call.error.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "team-tool-error-{step_id}-{idx}"
+                    )))
+                    .pl(px(18.0))
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(11.0))
+                    .line_height(sp(15.0))
+                    .text_color(theme.danger)
+                    .tooltip(Tooltip::text(err_text.clone()))
+                    .child(err_text),
+            );
+        }
+        container = container.child(row);
+    }
+
+    container.into_any_element()
+}
+
+fn team_selection_input(selection: TranscriptSelection) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| md::render::install_selection_input(window, &selection),
+    )
+    .absolute()
+    .w(px(0.0))
+    .h(px(0.0))
+}
+
+fn team_copy_menu_items(
+    full_text: &str,
+    selection: &TranscriptSelection,
+    composer_input: Option<Entity<TextInput>>,
+) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    if let Some(selected) = selection.selection.borrow().selected_text() {
+        items.push(MenuItem::new(tr!("common.copy_selection"), move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+        }));
+    }
+    if !full_text.is_empty() {
+        let copy_content = full_text.to_owned();
+        items.push(MenuItem::new(
+            tr!("common.copy_message_title"),
+            move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_content.clone()));
+            },
+        ));
+    }
+    if let Some(input) = composer_input
+        && !full_text.is_empty()
+    {
+        let edit_content = full_text.to_owned();
+        items.push(MenuItem::new(
+            tr!("common.copy_to_composer"),
+            move |window, cx| {
+                input.update(cx, |input, cx| {
+                    input.set_content(edit_content.clone(), cx);
+                });
+                let focus_handle = input.read(cx).focus();
+                window.focus(&focus_handle, cx);
+            },
+        ));
+    }
+    items
 }

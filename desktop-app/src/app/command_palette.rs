@@ -832,6 +832,12 @@ impl Waku {
                 "channels wechat plugins login 渠道 微信 插件 登录",
             ),
             (
+                SettingsPage::Team,
+                "settings.team",
+                "icons/users.svg",
+                "team nodes remote host coordinator gateway 团队 节点 远程 协调器 配置",
+            ),
+            (
                 SettingsPage::DeerFlow,
                 "settings.deerflow",
                 "icons/bot.svg",

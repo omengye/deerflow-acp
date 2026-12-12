@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) mod client;
 pub(super) mod config_file;
+pub(super) mod events;
 pub(super) mod paths;
 mod planner;
 pub(super) mod supervisor;
@@ -12,45 +13,180 @@ pub(super) mod view;
 mod workflows;
 
 use client::{
-    EventsEnvelope, JobInfo, JobResultDetail, ProfileInfo, TaskInfo, TeamCliClient, TeamEvent,
-    TeamInfo, TeamShowResponse,
+    JobInfo, JobResultDetail, ProfileInfo, Stage, TaskInfo, TeamCliClient, TeamInfo,
+    TeamShowResponse, ToolCallInfo,
 };
 use config_file::{CommandShell, TeamConfigDoc, load_tokens, save_tokens};
+use events::{TeamEventStream, TeamStreamSignal};
+use futures::StreamExt as _;
 use paths::TeamPaths;
 use supervisor::{ServeState, TeamSupervisor};
 
-const TEAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const LEGACY_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const STATE_REFRESH_COALESCE: Duration = Duration::from_millis(80);
+pub(super) const PROCESS_DRAWER_WIDTH: f32 = 380.0;
+pub(super) const PROCESS_DRAWER_DOCK_MIN_CHAT_WIDTH: f32 = 520.0;
+pub(super) const PROCESS_DRAWER_OVERLAY_MIN_WIDTH: f32 = 280.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ProcessDrawerMode {
+    Closed,
+    Docked(f32),
+    Overlay(f32),
+}
+
+pub(super) fn team_process_drawer_mode(open: bool, available_main_width: f32) -> ProcessDrawerMode {
+    if !open {
+        return ProcessDrawerMode::Closed;
+    }
+    if available_main_width >= PROCESS_DRAWER_DOCK_MIN_CHAT_WIDTH + PROCESS_DRAWER_WIDTH {
+        ProcessDrawerMode::Docked(PROCESS_DRAWER_WIDTH)
+    } else {
+        ProcessDrawerMode::Overlay(
+            PROCESS_DRAWER_WIDTH
+                .min((available_main_width - 24.0).max(PROCESS_DRAWER_OVERLAY_MIN_WIDTH)),
+        )
+    }
+}
+
+pub(super) fn single_step_auto_expand_id(task: &TaskInfo) -> Option<String> {
+    (task.steps.len() == 1).then(|| task.steps[0].id.clone())
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum TeamDetailTab {
+pub(super) enum TeamPendingOp {
     #[default]
-    Tree,
-    Answer,
-    Events,
+    None,
+    Refresh,
+    Submitting,
+    Stopping,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TeamComposerAction {
+    Send,
+    Preparing,
+    Stop,
+    Stopping,
+}
+
+pub(super) fn team_composer_action_state(
+    pending_op: TeamPendingOp,
+    running: bool,
+    cancelling: bool,
+) -> TeamComposerAction {
+    if pending_op == TeamPendingOp::Stopping || cancelling {
+        TeamComposerAction::Stopping
+    } else if pending_op == TeamPendingOp::Submitting {
+        TeamComposerAction::Preparing
+    } else if running {
+        TeamComposerAction::Stop
+    } else {
+        TeamComposerAction::Send
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TeamEscapeStopTarget {
+    pub root: String,
+    pub turn_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TeamEscapeStopArm {
+    target: TeamEscapeStopTarget,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TeamEscapeStopPress {
+    Arm(TeamEscapeStopArm),
+    Stop,
+}
+
+#[derive(Default)]
+pub(super) struct TeamEscapeStopConfirmation {
+    arm: Option<TeamEscapeStopArm>,
+}
+
+impl TeamEscapeStopConfirmation {
+    pub(super) fn press(
+        &mut self,
+        target: TeamEscapeStopTarget,
+        now: Instant,
+    ) -> TeamEscapeStopPress {
+        if self
+            .arm
+            .as_ref()
+            .is_some_and(|arm| arm.target == target && now < arm.expires_at)
+        {
+            self.arm = None;
+            TeamEscapeStopPress::Stop
+        } else {
+            let arm = TeamEscapeStopArm {
+                target,
+                expires_at: now + ESCAPE_STOP_CONFIRMATION_TIMEOUT,
+            };
+            self.arm = Some(arm.clone());
+            TeamEscapeStopPress::Arm(arm)
+        }
+    }
+
+    pub(super) fn is_armed_for(&self, target: &TeamEscapeStopTarget, now: Instant) -> bool {
+        self.arm
+            .as_ref()
+            .is_some_and(|arm| &arm.target == target && now < arm.expires_at)
+    }
+
+    pub(super) fn expire(&mut self, arm: TeamEscapeStopArm) -> bool {
+        if self.arm.as_ref() != Some(&arm) {
+            return false;
+        }
+        self.arm = None;
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.arm = None;
+    }
 }
 
 #[derive(Default)]
 struct TeamRequests {
     generation: u64,
     action: Option<u64>,
+    action_op: TeamPendingOp,
     poll: Option<u64>,
 }
 
 impl TeamRequests {
     fn begin(&mut self, poll: bool) -> Option<u64> {
-        if self.action.is_some() || (poll && self.poll.is_some()) {
-            return None;
+        self.begin_op(poll, TeamPendingOp::Other)
+    }
+
+    fn begin_op(&mut self, poll: bool, op: TeamPendingOp) -> Option<u64> {
+        if poll {
+            if self.action.is_some() || self.poll.is_some() {
+                return None;
+            }
+        } else if self.action.is_some() {
+            if op == TeamPendingOp::Stopping && self.action_op == TeamPendingOp::Refresh {
+                // Allow urgent stop requests to preempt a background refresh.
+            } else {
+                return None;
+            }
         }
         if !poll {
             self.poll = None;
         }
         self.generation = self.generation.wrapping_add(1);
-        let slot = if poll {
-            &mut self.poll
+        if poll {
+            self.poll = Some(self.generation);
         } else {
-            &mut self.action
-        };
-        *slot = Some(self.generation);
+            self.action = Some(self.generation);
+            self.action_op = op;
+        }
         Some(self.generation)
     }
 
@@ -64,6 +200,9 @@ impl TeamRequests {
             return false;
         }
         *slot = None;
+        if !poll {
+            self.action_op = TeamPendingOp::None;
+        }
         generation == self.generation
     }
 }
@@ -79,17 +218,17 @@ pub(super) struct TeamWorkbench {
     pub(super) team_detail: Option<TeamShowResponse>,
     pub(super) selected_task_root: Option<String>,
     pub(super) task_snapshot: Option<TaskInfo>,
-    pub(super) task_events: Vec<TeamEvent>,
-    pub(super) event_cursor: i64,
     pub(super) job_outputs: HashMap<String, JobResultDetail>,
     pub(super) loading_job_outputs: HashSet<String>,
-    pub(super) active_tab: TeamDetailTab,
     pub(super) composer_input: Entity<TextInput>,
     pub(super) work: workflows::Workflows,
     pub(super) team_dropdown_open: bool,
     pub(super) expanded_steps: HashSet<String>,
     pub(super) pending_approval_count: usize,
-    pub(super) config_drawer_open: bool,
+    pub(super) escape_stop: TeamEscapeStopConfirmation,
+    pub(super) selection: TranscriptSelection,
+    pub(super) drawer_selection: TranscriptSelection,
+    pub(super) markdown_cache: RefCell<HashMap<String, MarkdownView>>,
     pub(super) config_doc: TeamConfigDoc,
     pub(super) config_tokens: BTreeMap<String, String>,
     pub(super) selected_profile_name: Option<String>,
@@ -118,11 +257,17 @@ pub(super) struct TeamWorkbench {
     pub(super) modal_member_profile: Option<String>,
     pub(super) modal_member_desc: Entity<TextInput>,
     requests: TeamRequests,
-    pub(super) polling: bool,
+    event_stream: Option<TeamEventStream>,
+    pub(super) event_stream_connected: bool,
+    pub(super) live_tool_calls: HashMap<String, Vec<ToolCallInfo>>,
+    pub(super) pending_state_refresh: bool,
+    pub(super) legacy_fallback_polling: bool,
     pub(super) error: Option<String>,
     pub(super) notice: Option<String>,
     pub(super) roster_scroll: ScrollHandle,
     pub(super) drawer_scroll: ScrollHandle,
+    pub(super) drawer_scrollbar: Rc<ScrollbarState>,
+    pub(super) timeline_scrollbar: Rc<ScrollbarState>,
 }
 
 impl TeamWorkbench {
@@ -187,17 +332,17 @@ impl TeamWorkbench {
             team_detail: None,
             selected_task_root: None,
             task_snapshot: None,
-            task_events: Vec::new(),
-            event_cursor: 0,
             job_outputs: HashMap::new(),
             loading_job_outputs: HashSet::new(),
-            active_tab: TeamDetailTab::Tree,
             composer_input,
             work: workflows::Workflows::new(window, cx),
             team_dropdown_open: false,
             expanded_steps: HashSet::new(),
             pending_approval_count: 0,
-            config_drawer_open: false,
+            escape_stop: TeamEscapeStopConfirmation::default(),
+            selection: TranscriptSelection::default(),
+            drawer_selection: TranscriptSelection::default(),
+            markdown_cache: RefCell::new(HashMap::new()),
             config_doc: TeamConfigDoc::default(),
             config_tokens: BTreeMap::new(),
             selected_profile_name: None,
@@ -230,16 +375,68 @@ impl TeamWorkbench {
             modal_member_profile: None,
             modal_member_desc,
             requests: TeamRequests::default(),
-            polling: false,
+            event_stream: None,
+            event_stream_connected: false,
+            live_tool_calls: HashMap::new(),
+            pending_state_refresh: false,
+            legacy_fallback_polling: false,
             error: None,
             notice: None,
             roster_scroll: ScrollHandle::new(),
             drawer_scroll: ScrollHandle::new(),
+            drawer_scrollbar: ScrollbarState::new(),
+            timeline_scrollbar: ScrollbarState::new(),
         }
     }
 
     pub(super) fn busy(&self) -> bool {
         self.requests.action.is_some()
+    }
+
+    pub(super) fn composer_action_state(&self) -> TeamComposerAction {
+        let cancelling = self
+            .work
+            .timeline
+            .last()
+            .is_some_and(|turn| turn.status == "cancelling");
+        team_composer_action_state(self.requests.action_op, self.running(), cancelling)
+    }
+
+    pub(super) fn can_trigger_stop(&self) -> bool {
+        self.composer_action_state() == TeamComposerAction::Stop
+            && self.requests.action_op != TeamPendingOp::Other
+    }
+
+    pub(super) fn escape_stop_target(&self) -> Option<TeamEscapeStopTarget> {
+        if !self.can_trigger_stop() {
+            return None;
+        }
+        let turn = self.work.timeline.last()?;
+        Some(TeamEscapeStopTarget {
+            root: self.selected_task_root.clone().unwrap_or_default(),
+            turn_id: turn.id.clone(),
+        })
+    }
+
+    pub(super) fn clear_selection(&self) {
+        self.selection.selection.borrow_mut().clear();
+        self.selection.registry.borrow_mut().clear();
+        self.clear_drawer_selection();
+    }
+
+    pub(super) fn clear_drawer_selection(&self) {
+        self.drawer_selection.selection.borrow_mut().clear();
+        self.drawer_selection.registry.borrow_mut().clear();
+    }
+
+    pub(super) fn active_detail_stage(&self) -> Option<&Stage> {
+        let root = self.work.detail.as_deref()?;
+        self.work
+            .timeline
+            .iter()
+            .rev()
+            .flat_map(|turn| turn.steps.iter().rev())
+            .find(|stage| stage.task.as_ref().is_some_and(|task| task.root == root))
     }
 
     pub(super) fn selected_team(&self) -> Option<&TeamInfo> {
@@ -268,6 +465,110 @@ impl TeamWorkbench {
             .find(|p| p.name == profile_name)
             .is_some_and(|p| !p.remote_url.trim().is_empty())
     }
+
+    pub(super) fn resolved_database_path(&self) -> std::path::PathBuf {
+        let doc = if self.config_doc.database.trim().is_empty() && self.paths.config_path.is_file()
+        {
+            TeamConfigDoc::load(&self.paths.config_path).unwrap_or_else(|_| self.config_doc.clone())
+        } else {
+            self.config_doc.clone()
+        };
+        doc.resolved_database_path(&self.paths.config_path, &self.paths.database_path)
+    }
+
+    pub(super) fn has_active_threads(&self) -> bool {
+        self.work.threads.iter().any(|r| {
+            matches!(
+                r.status.as_str(),
+                "running" | "queued" | "submitting" | "waiting_input" | "cancelling" | "blocked"
+            )
+        })
+    }
+
+    pub(super) fn patch_timeline_tool_calls(
+        &mut self,
+        job_id: &str,
+        tool_calls: &[ToolCallInfo],
+    ) -> bool {
+        let mut patched = false;
+        let used = !tool_calls.is_empty();
+        for turn in &mut self.work.timeline {
+            for stage in &mut turn.steps {
+                if let Some(task) = stage.task.as_mut() {
+                    for step in &mut task.steps {
+                        if step.id == job_id {
+                            step.tool_calls = tool_calls.to_vec();
+                            if used {
+                                step.tools_used = true;
+                            }
+                            patched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(task) = self.task_snapshot.as_mut() {
+            for step in &mut task.steps {
+                if step.id == job_id {
+                    step.tool_calls = tool_calls.to_vec();
+                    if used {
+                        step.tools_used = true;
+                    }
+                    patched = true;
+                }
+            }
+        }
+        patched
+    }
+
+    pub(super) fn merge_live_tool_calls_into_timeline(&mut self) {
+        merge_live_tool_calls(&mut self.work.timeline, &mut self.task_snapshot, &mut self.live_tool_calls);
+    }
+}
+
+pub(super) fn is_terminal_job_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+pub(super) fn merge_live_tool_calls(
+    timeline: &mut [client::Turn],
+    task_snapshot: &mut Option<TaskInfo>,
+    live_tool_calls: &mut HashMap<String, Vec<ToolCallInfo>>,
+) {
+    let mut terminal_ids = Vec::new();
+    for turn in timeline.iter_mut() {
+        for stage in &mut turn.steps {
+            if let Some(task) = stage.task.as_mut() {
+                for step in &mut task.steps {
+                    if is_terminal_job_status(&step.status) {
+                        terminal_ids.push(step.id.clone());
+                    } else if let Some(live) = live_tool_calls.get(&step.id)
+                        && !live.is_empty()
+                        && live.len() >= step.tool_calls.len()
+                    {
+                        step.tool_calls = live.clone();
+                        step.tools_used = true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(task) = task_snapshot.as_mut() {
+        for step in &mut task.steps {
+            if is_terminal_job_status(&step.status) {
+                terminal_ids.push(step.id.clone());
+            } else if let Some(live) = live_tool_calls.get(&step.id)
+                && !live.is_empty()
+                && live.len() >= step.tool_calls.len()
+            {
+                step.tool_calls = live.clone();
+                step.tools_used = true;
+            }
+        }
+    }
+    for id in terminal_ids {
+        live_tool_calls.remove(&id);
+    }
 }
 
 struct TeamRefreshPayload {
@@ -281,7 +582,6 @@ struct TeamRefreshPayload {
     team_detail: Option<TeamShowResponse>,
     selected_task_root: Option<String>,
     task_snapshot: Option<TaskInfo>,
-    events_env: Option<EventsEnvelope>,
     answer_output: Option<JobResultDetail>,
     config_doc: TeamConfigDoc,
     tokens: BTreeMap<String, String>,
@@ -299,7 +599,7 @@ impl Waku {
         self.team_workbench.team_dropdown_open = false;
         let focus = self.team_workbench.composer_input.read(cx).focus();
         window.focus(&focus, cx);
-        self.start_team_polling(cx);
+        self.ensure_team_event_stream(cx);
         self.team_refresh_all(false, cx);
         cx.notify();
     }
@@ -310,35 +610,245 @@ impl Waku {
         }
         self.team_page_open = false;
         self.team_workbench.team_dropdown_open = false;
-        self.team_workbench.config_drawer_open = false;
         self.team_workbench.create_team_open = false;
         self.team_workbench.add_member_open = false;
+        self.team_workbench.escape_stop.clear();
+        self.team_workbench.clear_selection();
+        self.team_workbench.markdown_cache.borrow_mut().clear();
+        self.stop_team_event_stream_if_idle();
         let focus = self.composer_focus(cx);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    pub(super) fn start_team_polling(&mut self, cx: &mut Context<Self>) {
-        if self.team_workbench.polling {
+    pub(super) fn set_team_roster_collapsed(
+        &mut self,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.team_roster_collapsed != collapsed {
+            self.state.team_roster_collapsed = collapsed;
+            self.save();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_team_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tw = &mut self.team_workbench;
+        if tw.work.dialog.take().is_some() {
+            tw.escape_stop.clear();
+            cx.notify();
             return;
         }
-        self.team_workbench.polling = true;
+        if !tw.work.picker.is_empty() {
+            tw.work.picker.clear();
+            tw.escape_stop.clear();
+            cx.notify();
+            return;
+        }
+        if tw.create_team_open {
+            tw.create_team_open = false;
+            tw.escape_stop.clear();
+            cx.notify();
+            return;
+        }
+        if tw.add_member_open {
+            tw.add_member_open = false;
+            tw.escape_stop.clear();
+            cx.notify();
+            return;
+        }
+        if tw.team_dropdown_open {
+            tw.team_dropdown_open = false;
+            tw.escape_stop.clear();
+            cx.notify();
+            return;
+        }
+        if tw.work.detail.is_some() {
+            tw.escape_stop.clear();
+            self.team_close_detail_drawer(cx);
+            return;
+        }
+        if let Some(target) = tw.escape_stop_target() {
+            match tw.escape_stop.press(target, Instant::now()) {
+                TeamEscapeStopPress::Stop => {
+                    self.team_stop_active_turn(cx);
+                }
+                TeamEscapeStopPress::Arm(arm) => {
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(ESCAPE_STOP_CONFIRMATION_TIMEOUT)
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.team_workbench.escape_stop.expire(arm) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
+        if matches!(
+            tw.composer_action_state(),
+            TeamComposerAction::Preparing | TeamComposerAction::Stopping
+        ) {
+            return;
+        }
+        self.close_team_page(window, cx);
+    }
+
+    pub(super) fn ensure_team_event_stream(&mut self, cx: &mut Context<Self>) {
+        let db_path = self.team_workbench.resolved_database_path();
+        if self
+            .team_workbench
+            .event_stream
+            .as_ref()
+            .is_some_and(|stream| stream.db_path() == db_path.as_path())
+        {
+            return;
+        }
+        if let Some(mut old) = self.team_workbench.event_stream.take() {
+            old.stop();
+        }
+        self.team_workbench.event_stream_connected = false;
+        let (stream, mut rx) = TeamEventStream::start(db_path);
+        self.team_workbench.event_stream = Some(stream);
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(TEAM_POLL_INTERVAL).await;
+            while let Some(signal) = rx.next().await {
                 let keep = this
                     .update(cx, |this, cx| {
+                        this.handle_team_stream_signal(signal, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn kick_team_event_stream(&mut self, cx: &mut Context<Self>) {
+        self.ensure_team_event_stream(cx);
+        if let Some(stream) = &self.team_workbench.event_stream {
+            stream.kick();
+        }
+    }
+
+    pub(super) fn stop_team_event_stream_if_idle(&mut self) {
+        if !self.team_page_open && !self.team_workbench.has_active_threads() {
+            if let Some(mut stream) = self.team_workbench.event_stream.take() {
+                stream.stop();
+            }
+            self.team_workbench.event_stream_connected = false;
+            self.team_workbench.legacy_fallback_polling = false;
+        }
+    }
+
+    fn handle_team_stream_signal(&mut self, signal: TeamStreamSignal, cx: &mut Context<Self>) {
+        match signal {
+            TeamStreamSignal::Connected => {
+                self.team_workbench.event_stream_connected = true;
+                self.team_workbench.legacy_fallback_polling = false;
+                if self.team_page_open {
+                    self.team_refresh_all(true, cx);
+                } else {
+                    self.team_index(cx);
+                }
+            }
+            TeamStreamSignal::Snapshot(jobs) => {
+                self.team_workbench.event_stream_connected = true;
+                self.team_workbench.live_tool_calls.clear();
+                for job in jobs {
+                    self.team_workbench
+                        .patch_timeline_tool_calls(&job.job_id, &job.tool_calls);
+                    self.team_workbench
+                        .live_tool_calls
+                        .insert(job.job_id, job.tool_calls);
+                }
+                cx.notify();
+            }
+            TeamStreamSignal::ToolCalls {
+                job_id, tool_calls, ..
+            } => {
+                self.team_workbench
+                    .patch_timeline_tool_calls(&job_id, &tool_calls);
+                self.team_workbench
+                    .live_tool_calls
+                    .insert(job_id, tool_calls);
+                cx.notify();
+            }
+            TeamStreamSignal::StateChanged { job_id, .. } => {
+                if !job_id.is_empty() {
+                    self.team_workbench.job_outputs.remove(&job_id);
+                    if self.team_page_open && self.team_workbench.expanded_steps.contains(&job_id) {
+                        self.team_ensure_step_output_loaded(job_id, cx);
+                    }
+                }
+                self.schedule_team_state_refresh(cx);
+            }
+            TeamStreamSignal::Disconnected { endpoint_missing } => {
+                self.team_workbench.event_stream_connected = false;
+                if endpoint_missing
+                    && matches!(self.team_workbench.serve_state, ServeState::RunningExternal)
+                    && (self.team_page_open || self.team_workbench.has_active_threads())
+                {
+                    self.start_legacy_fallback_polling(cx);
+                }
+            }
+        }
+    }
+
+    fn schedule_team_state_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.team_workbench.pending_state_refresh {
+            return;
+        }
+        self.team_workbench.pending_state_refresh = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STATE_REFRESH_COALESCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.team_workbench.pending_state_refresh = false;
+                if this.team_page_open {
+                    this.team_refresh_all(true, cx);
+                } else {
+                    this.team_index(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fallback polling ONLY for legacy external `agent-team serve` binaries that
+    /// predate the local SSE endpoint. Stops immediately once SSE connects or idle.
+    fn start_legacy_fallback_polling(&mut self, cx: &mut Context<Self>) {
+        if self.team_workbench.legacy_fallback_polling {
+            return;
+        }
+        self.team_workbench.legacy_fallback_polling = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(LEGACY_FALLBACK_POLL_INTERVAL)
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let tw = &mut this.team_workbench;
+                        if tw.event_stream_connected
+                            || !matches!(tw.serve_state, ServeState::RunningExternal)
+                        {
+                            tw.legacy_fallback_polling = false;
+                            return false;
+                        }
                         if !this.team_page_open {
-                            if this.team_workbench.work.threads.iter().any(|r| {
-                                matches!(
-                                    r.status.as_str(),
-                                    "running" | "waiting_input" | "cancelling" | "blocked"
-                                )
-                            }) {
+                            if tw.has_active_threads() {
                                 this.team_index(cx);
                                 return true;
                             }
-                            this.team_workbench.polling = false;
+                            tw.legacy_fallback_polling = false;
                             return false;
                         }
                         this.team_refresh_all(true, cx);
@@ -354,7 +864,24 @@ impl Waku {
     }
 
     pub(super) fn team_refresh_all(&mut self, poll: bool, cx: &mut Context<Self>) {
-        let Some(generation) = self.team_workbench.requests.begin(poll) else {
+        self.team_refresh_all_with_op(
+            poll,
+            if poll {
+                TeamPendingOp::None
+            } else {
+                TeamPendingOp::Refresh
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn team_refresh_all_with_op(
+        &mut self,
+        poll: bool,
+        op: TeamPendingOp,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = self.team_workbench.requests.begin_op(poll, op) else {
             return;
         };
         if !poll {
@@ -367,11 +894,6 @@ impl Waku {
         let selected_task_hint = self.team_workbench.selected_task_root.clone();
         let draft = self.team_workbench.work.fresh;
         let detail_hint = self.team_workbench.work.detail.clone();
-        let event_cursor = if selected_task_hint.is_some() {
-            self.team_workbench.event_cursor
-        } else {
-            0
-        };
         let cached_answer_id = self
             .team_workbench
             .task_snapshot
@@ -412,7 +934,6 @@ impl Waku {
                             team_detail: None,
                             selected_task_root: None,
                             task_snapshot: None,
-                            events_env: None,
                             answer_output: None,
                             config_doc,
                             tokens,
@@ -468,12 +989,7 @@ impl Waku {
                         .flat_map(|turn| turn.steps.iter().rev())
                         .filter_map(|s| s.task.as_ref())
                         .find(|task| detail_hint.as_ref().is_none_or(|r| r == &task.root));
-                    let (task_snapshot, events_env, answer_output) = if let Some(task) = selected {
-                        let events = if detail_hint.is_some() {
-                            cli.task_events(&task.root, event_cursor).ok()
-                        } else {
-                            None
-                        };
+                    let (task_snapshot, answer_output) = if let Some(task) = selected {
                         let answer_output = if let Some(ans) = task.answer.as_ref() {
                             if Some(&ans.id) != cached_answer_id.as_ref() || !have_cached_answer {
                                 cli.job_result(&ans.id).ok()
@@ -483,9 +999,9 @@ impl Waku {
                         } else {
                             None
                         };
-                        (Some(task.clone()), events, answer_output)
+                        (Some(task.clone()), answer_output)
                     } else {
-                        (None, None, None)
+                        (None, None)
                     };
 
                     Ok(TeamRefreshPayload {
@@ -499,7 +1015,6 @@ impl Waku {
                         team_detail,
                         selected_task_root,
                         task_snapshot,
-                        events_env,
                         answer_output,
                         config_doc,
                         tokens,
@@ -540,7 +1055,6 @@ impl Waku {
                                             != new.steps.last().map(|s| &s.status)
                                 });
                             let following = new_activity
-                                && work.detail.is_none()
                                 && work.rows.is_scrolled_to_end().unwrap_or(true);
                             work.rows.remeasure_items(count - 1..count);
                             if following {
@@ -548,6 +1062,21 @@ impl Waku {
                             }
                         }
                         work.timeline = payload.timeline;
+                        if let Some(detail_root) = work.detail.as_deref() {
+                            let still_present = work.timeline.iter().any(|turn| {
+                                turn.steps.iter().any(|step| {
+                                    step.task
+                                        .as_ref()
+                                        .is_some_and(|task| task.root == detail_root)
+                                })
+                            });
+                            if !still_present {
+                                work.detail = None;
+                                this.team_workbench.expanded_steps.clear();
+                                this.team_workbench.clear_drawer_selection();
+                            }
+                        }
+                        this.team_workbench.work.sync_reply(cx);
                         this.team_workbench.serve_state = payload.serve_state;
                         this.team_workbench.serve_logs = payload.serve_logs;
                         this.team_workbench.profiles = payload.profiles;
@@ -556,29 +1085,14 @@ impl Waku {
                         this.team_workbench.team_detail = payload.team_detail;
                         this.team_workbench.selected_task_root = payload.selected_task_root;
                         this.team_workbench.task_snapshot = payload.task_snapshot;
+                        this.team_workbench.merge_live_tool_calls_into_timeline();
                         this.team_workbench.pending_approval_count = payload.pending_approval_count;
-                        if !this.team_workbench.config_drawer_open {
+                        if this.settings_page != Some(SettingsPage::Team) {
                             this.team_workbench.config_doc = payload.config_doc;
                             this.team_workbench.config_tokens = payload.tokens;
                         }
-                        if task_changed {
-                            this.team_workbench.task_events.clear();
-                            this.team_workbench.event_cursor = 0;
-                        }
-                        if let Some(env) = payload.events_env {
-                            if env.cursor >= this.team_workbench.event_cursor {
-                                this.team_workbench.event_cursor = env.cursor;
-                            }
-                            for ev in env.events {
-                                if !this
-                                    .team_workbench
-                                    .task_events
-                                    .iter()
-                                    .any(|e| e.seq == ev.seq)
-                                {
-                                    this.team_workbench.task_events.push(ev);
-                                }
-                            }
+                        if this.team_page_open || this.team_workbench.has_active_threads() {
+                            this.ensure_team_event_stream(cx);
                         }
                         if let Some(ans) = payload.answer_output {
                             this.team_workbench.job_outputs.insert(ans.id.clone(), ans);
@@ -662,6 +1176,12 @@ impl Waku {
                         if let Some(msg) = notice {
                             this.team_workbench.notice = Some(msg);
                         }
+                        if matches!(
+                            this.team_workbench.serve_state,
+                            ServeState::RunningManaged { .. } | ServeState::RunningExternal
+                        ) {
+                            this.kick_team_event_stream(cx);
+                        }
                     }
                     Err(err) => {
                         this.team_workbench.error = Some(err.to_string());
@@ -725,7 +1245,12 @@ impl Waku {
     }
 
     pub(super) fn team_cancel_task(&mut self, root_id: String, cx: &mut Context<Self>) {
-        let Some(generation) = self.team_workbench.requests.begin(false) else {
+        self.team_workbench.escape_stop.clear();
+        let Some(generation) = self
+            .team_workbench
+            .requests
+            .begin_op(false, TeamPendingOp::Stopping)
+        else {
             return;
         };
         let paths = self.team_workbench.paths.clone();
@@ -753,7 +1278,7 @@ impl Waku {
                     Ok(task) => {
                         this.team_workbench.task_snapshot = Some(task);
                         this.team_workbench.notice = Some("已发送取消请求".to_owned());
-                        this.team_refresh_all(false, cx);
+                        this.team_refresh_all_with_op(false, TeamPendingOp::Stopping, cx);
                     }
                     Err(err) => {
                         this.team_workbench.error = Some(format!("取消任务失败: {err}"));
@@ -765,59 +1290,38 @@ impl Waku {
         .detach();
     }
 
-    pub(super) fn team_revert_to_review(
-        &mut self,
-        root_id: String,
-        revision: i64,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(generation) = self.team_workbench.requests.begin(false) else {
-            return;
-        };
-        let paths = self.team_workbench.paths.clone();
-        self.team_workbench.error = None;
+    pub(super) fn team_close_detail_drawer(&mut self, cx: &mut Context<Self>) {
+        self.team_workbench.work.detail = None;
+        self.team_workbench.expanded_steps.clear();
+        self.team_workbench.clear_drawer_selection();
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
-                    let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
-                    let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    cli.revert_task_to_review(&root_id, revision)
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if !this.team_workbench.requests.finish(false, generation) {
-                    return;
-                }
-                match res {
-                    Ok(task) => {
-                        this.team_workbench.task_snapshot = Some(task);
-                        this.team_workbench.notice =
-                            Some("已回退为只读审查 (review) 模式".to_owned());
-                        this.team_refresh_all(false, cx);
-                    }
-                    Err(err) => {
-                        this.team_workbench.error = Some(format!("策略切换失败: {err}"));
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
-    pub(super) fn team_toggle_step_output(&mut self, job_id: String, cx: &mut Context<Self>) {
-        if !self.team_workbench.expanded_steps.insert(job_id.clone()) {
-            self.team_workbench.expanded_steps.remove(&job_id);
-            cx.notify();
+    pub(super) fn team_toggle_detail_drawer(&mut self, root: String, cx: &mut Context<Self>) {
+        if self.team_workbench.work.detail.as_deref() == Some(root.as_str()) {
+            self.team_close_detail_drawer(cx);
             return;
         }
+        self.team_workbench.work.detail = Some(root);
+        self.team_workbench.expanded_steps.clear();
+        self.team_workbench.clear_drawer_selection();
+        self.team_workbench
+            .drawer_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        let auto_expand = self
+            .team_workbench
+            .active_detail_stage()
+            .and_then(|stage| stage.task.as_ref())
+            .and_then(single_step_auto_expand_id);
+        if let Some(step_id) = auto_expand {
+            self.team_workbench.expanded_steps.insert(step_id.clone());
+            self.team_ensure_step_output_loaded(step_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn team_ensure_step_output_loaded(&mut self, job_id: String, cx: &mut Context<Self>) {
         if self.team_workbench.job_outputs.contains_key(&job_id)
             || self.team_workbench.loading_job_outputs.contains(&job_id)
         {
@@ -831,6 +1335,7 @@ impl Waku {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let job_id_req = job_id.clone();
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -840,23 +1345,31 @@ impl Waku {
                         .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    cli.job_result(&job_id)
+                    cli.job_result(&job_id_req)
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                this.team_workbench.loading_job_outputs.remove(&job_id);
                 if let Ok(detail) = res {
                     this.team_workbench.loading_job_outputs.remove(&detail.id);
                     this.team_workbench
                         .job_outputs
                         .insert(detail.id.clone(), detail);
-                } else {
-                    this.team_workbench.loading_job_outputs.clear();
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn team_toggle_step_output(&mut self, job_id: String, cx: &mut Context<Self>) {
+        if !self.team_workbench.expanded_steps.insert(job_id.clone()) {
+            self.team_workbench.expanded_steps.remove(&job_id);
+            cx.notify();
+            return;
+        }
+        self.team_ensure_step_output_loaded(job_id, cx);
     }
 
     pub(super) fn team_open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1154,9 +1667,13 @@ impl Waku {
         .detach();
     }
 
-    pub(super) fn team_open_config_drawer(&mut self, cx: &mut Context<Self>) {
-        self.team_workbench.config_drawer_open = true;
+    pub(super) fn team_load_config_editor(&mut self, cx: &mut Context<Self>) {
+        self.team_workbench.token_revealed = false;
+        self.team_workbench
+            .prof_token_value
+            .update(cx, |i, cx| i.set_masked(true, cx));
         let paths = self.team_workbench.paths.clone();
+        let supervisor = self.team_workbench.supervisor.clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
@@ -1164,12 +1681,26 @@ impl Waku {
                     let _ = paths.ensure_initialized();
                     let doc = TeamConfigDoc::load(&paths.config_path).unwrap_or_default();
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
-                    (doc, tokens)
+                    if let Some(bin) = paths.agent_team_bin.as_ref() {
+                        if let Ok(index) = TeamCliClient::new(
+                            bin.clone(),
+                            paths.config_path.clone(),
+                            tokens.clone(),
+                        )
+                        .thread_index()
+                        {
+                            supervisor.observe_service(index.running);
+                        }
+                    }
+                    let (serve_state, serve_logs) = supervisor.snapshot();
+                    (doc, tokens, serve_state, serve_logs)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.team_workbench.config_doc = loaded.0;
                 this.team_workbench.config_tokens = loaded.1;
+                this.team_workbench.serve_state = loaded.2;
+                this.team_workbench.serve_logs = loaded.3;
                 this.sync_config_drawer_inputs(cx);
                 cx.notify();
             });
@@ -1429,14 +1960,22 @@ impl Waku {
                 .content()
                 .trim()
                 .to_owned();
+            profile.bridge = self
+                .team_workbench
+                .prof_bridge
+                .read(cx)
+                .content()
+                .trim()
+                .to_owned();
             if self.team_workbench.profile_mode_remote {
-                profile.remote_url = self
-                    .team_workbench
-                    .prof_remote_url
-                    .read(cx)
-                    .content()
-                    .trim()
-                    .to_owned();
+                if let Err(err) = profile.configure_remote(
+                    self.team_workbench.prof_remote_url.read(cx).content(),
+                    self.team_workbench.paths.deerflow_acp_bin.as_deref(),
+                ) {
+                    self.team_workbench.error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
                 profile.token_env = self
                     .team_workbench
                     .prof_token_env
@@ -1444,8 +1983,6 @@ impl Waku {
                     .content()
                     .trim()
                     .to_owned();
-                profile.desktop_root.clear();
-                profile.bridge.clear();
                 let secret = self
                     .team_workbench
                     .prof_token_value
@@ -1459,13 +1996,6 @@ impl Waku {
                 profile.desktop_root = self
                     .team_workbench
                     .prof_desktop_root
-                    .read(cx)
-                    .content()
-                    .trim()
-                    .to_owned();
-                profile.bridge = self
-                    .team_workbench
-                    .prof_bridge
                     .read(cx)
                     .content()
                     .trim()
@@ -1552,6 +2082,11 @@ impl Waku {
                         } else {
                             "配置已保存并通过校验".to_owned()
                         });
+                        if let Some(mut old) = this.team_workbench.event_stream.take() {
+                            old.stop();
+                        }
+                        this.team_workbench.event_stream_connected = false;
+                        this.kick_team_event_stream(cx);
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
@@ -1562,5 +2097,273 @@ impl Waku {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn team_composer_action_state_covers_send_preparing_stop_stopping() {
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::None, false, false),
+            TeamComposerAction::Send
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::Refresh, false, false),
+            TeamComposerAction::Send
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::Submitting, false, false),
+            TeamComposerAction::Preparing
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::None, true, false),
+            TeamComposerAction::Stop
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::Refresh, true, false),
+            TeamComposerAction::Stop
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::Stopping, true, false),
+            TeamComposerAction::Stopping
+        );
+        assert_eq!(
+            team_composer_action_state(TeamPendingOp::None, true, true),
+            TeamComposerAction::Stopping
+        );
+    }
+
+    #[test]
+    fn stopping_preempts_refresh_but_not_submitting_or_other() {
+        let mut req = TeamRequests::default();
+        let refresh_gen = req.begin_op(false, TeamPendingOp::Refresh).unwrap();
+        assert_eq!(req.action_op, TeamPendingOp::Refresh);
+        assert!(req.begin_op(false, TeamPendingOp::Refresh).is_none());
+
+        let stop_gen = req.begin_op(false, TeamPendingOp::Stopping).unwrap();
+        assert_ne!(stop_gen, refresh_gen);
+        assert_eq!(req.action_op, TeamPendingOp::Stopping);
+        assert!(!req.finish(false, refresh_gen));
+        assert_eq!(req.action_op, TeamPendingOp::Stopping);
+        assert!(req.finish(false, stop_gen));
+        assert_eq!(req.action_op, TeamPendingOp::None);
+
+        let submit_gen = req.begin_op(false, TeamPendingOp::Submitting).unwrap();
+        assert!(req.begin_op(false, TeamPendingOp::Stopping).is_none());
+        assert!(req.finish(false, submit_gen));
+
+        let other_gen = req.begin_op(false, TeamPendingOp::Other).unwrap();
+        assert!(req.begin_op(false, TeamPendingOp::Stopping).is_none());
+        assert!(req.finish(false, other_gen));
+    }
+
+    #[test]
+    fn team_escape_stop_requires_matching_second_press_before_expiry() {
+        let mut conf = TeamEscapeStopConfirmation::default();
+        let target = TeamEscapeStopTarget {
+            root: "root-1".into(),
+            turn_id: "turn-1".into(),
+        };
+        let other = TeamEscapeStopTarget {
+            root: "root-1".into(),
+            turn_id: "turn-2".into(),
+        };
+        let t0 = Instant::now();
+        let arm = match conf.press(target.clone(), t0) {
+            TeamEscapeStopPress::Arm(arm) => arm,
+            TeamEscapeStopPress::Stop => panic!("first press should arm"),
+        };
+        assert!(conf.is_armed_for(&target, t0 + Duration::from_millis(500)));
+        assert!(!conf.is_armed_for(&other, t0 + Duration::from_millis(500)));
+
+        // Different turn re-arms rather than stopping.
+        assert!(matches!(
+            conf.press(other.clone(), t0 + Duration::from_millis(600)),
+            TeamEscapeStopPress::Arm(_)
+        ));
+        assert!(matches!(
+            conf.press(other, t0 + Duration::from_millis(700)),
+            TeamEscapeStopPress::Stop
+        ));
+
+        // Expiry clears matching arm.
+        let arm2 = match conf.press(target.clone(), t0 + Duration::from_secs(1)) {
+            TeamEscapeStopPress::Arm(a) => a,
+            TeamEscapeStopPress::Stop => panic!("should arm again"),
+        };
+        assert!(!conf.expire(arm));
+        assert!(conf.expire(arm2));
+        assert!(!conf.is_armed_for(&target, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn process_drawer_mode_docks_when_wide_and_overlays_when_narrow() {
+        assert_eq!(
+            team_process_drawer_mode(false, 1200.0),
+            ProcessDrawerMode::Closed
+        );
+        assert_eq!(
+            team_process_drawer_mode(true, 900.0),
+            ProcessDrawerMode::Docked(PROCESS_DRAWER_WIDTH)
+        );
+        assert_eq!(
+            team_process_drawer_mode(true, 1200.0),
+            ProcessDrawerMode::Docked(PROCESS_DRAWER_WIDTH)
+        );
+        assert_eq!(
+            team_process_drawer_mode(true, 899.0),
+            ProcessDrawerMode::Overlay(PROCESS_DRAWER_WIDTH)
+        );
+        assert_eq!(
+            team_process_drawer_mode(true, 600.0),
+            ProcessDrawerMode::Overlay(PROCESS_DRAWER_WIDTH)
+        );
+        assert_eq!(
+            team_process_drawer_mode(true, 300.0),
+            ProcessDrawerMode::Overlay(PROCESS_DRAWER_OVERLAY_MIN_WIDTH)
+        );
+    }
+
+    #[test]
+    fn single_step_auto_expand_only_triggers_for_one_step() {
+        let mut task = TaskInfo::default();
+        assert_eq!(single_step_auto_expand_id(&task), None);
+
+        task.steps.push(client::TaskStep {
+            id: "step-1".into(),
+            ..Default::default()
+        });
+        assert_eq!(single_step_auto_expand_id(&task).as_deref(), Some("step-1"));
+
+        task.steps.push(client::TaskStep {
+            id: "step-2".into(),
+            ..Default::default()
+        });
+        assert_eq!(single_step_auto_expand_id(&task), None);
+    }
+
+    #[test]
+    fn tool_call_view_helpers_format_status_duration_and_summary() {
+        assert_eq!(view::tool_call_status_label("completed", ""), "成功");
+        assert_eq!(view::tool_call_status_label("in_progress", ""), "执行中");
+        assert_eq!(view::tool_call_status_label("pending", ""), "等待中");
+        assert_eq!(view::tool_call_status_label("failed", ""), "失败");
+        assert_eq!(view::tool_call_status_label("failed", "not_executed"), "未执行");
+        assert_eq!(view::tool_call_status_label("failed", "uncertain"), "待核对");
+
+        assert_eq!(
+            view::format_tool_duration("2026-12-12T00:00:00.000Z", "2026-12-12T00:00:00.250Z")
+                .as_deref(),
+            Some("250ms")
+        );
+        assert_eq!(
+            view::format_tool_duration("2026-12-12T00:00:00Z", "2026-12-12T00:00:02.400Z")
+                .as_deref(),
+            Some("2.4s")
+        );
+        assert_eq!(
+            view::format_tool_duration("2026-12-12T00:00:00Z", "2026-12-12T00:01:05Z").as_deref(),
+            Some("1m 5s")
+        );
+
+        let calls = vec![
+            ToolCallInfo {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                status: "completed".into(),
+                ..Default::default()
+            },
+            ToolCallInfo {
+                call_id: "c2".into(),
+                name: "bash".into(),
+                status: "failed".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            view::tool_calls_summary_label(&calls).as_deref(),
+            Some("工具 2 · 1 失败")
+        );
+        let running = vec![ToolCallInfo {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            status: "in_progress".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            view::tool_calls_summary_label(&running).as_deref(),
+            Some("工具 1 · 执行中")
+        );
+    }
+
+    #[test]
+    fn merge_live_tool_calls_preserves_fresher_running_calls_and_prunes_terminal() {
+        let mut timeline = vec![client::Turn {
+            id: "r1".into(),
+            body: "go".into(),
+            status: "running".into(),
+            planning: false,
+            planning_since: String::new(),
+            wait_reason: String::new(),
+            note: String::new(),
+            steps: vec![Stage {
+                member_id: "m1".into(),
+                index: 0,
+                coordinating: false,
+                restart_profile: String::new(),
+                can_skip: true,
+                status: "running".into(),
+                attempt: 1,
+                error: String::new(),
+                task: Some(TaskInfo {
+                    root: "j1".into(),
+                    status: "running".into(),
+                    steps: vec![
+                        client::TaskStep {
+                            id: "j1".into(),
+                            status: "running".into(),
+                            ..Default::default()
+                        },
+                        client::TaskStep {
+                            id: "j2".into(),
+                            status: "completed".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            }],
+        }];
+        let mut live = HashMap::new();
+        live.insert(
+            "j1".to_owned(),
+            vec![ToolCallInfo {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                status: "in_progress".into(),
+                ..Default::default()
+            }],
+        );
+        live.insert(
+            "j2".to_owned(),
+            vec![ToolCallInfo {
+                call_id: "c2".into(),
+                name: "bash".into(),
+                status: "in_progress".into(),
+                ..Default::default()
+            }],
+        );
+        let mut snapshot = None;
+        merge_live_tool_calls(&mut timeline, &mut snapshot, &mut live);
+
+        let steps = &timeline[0].steps[0].task.as_ref().unwrap().steps;
+        assert_eq!(steps[0].tool_calls.len(), 1);
+        assert!(steps[0].tools_used);
+        assert!(steps[1].tool_calls.is_empty());
+        assert!(live.contains_key("j1"));
+        assert!(!live.contains_key("j2"));
     }
 }

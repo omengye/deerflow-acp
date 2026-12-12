@@ -231,4 +231,26 @@ mod tests {
             "Disabled for new tasks"
         );
     }
+
+    #[test]
+    fn sidebar_and_settings_team_translations() {
+        assert_eq!(
+            &*rust_i18n::t!("sidebar.new_session", locale = "zh-CN"),
+            "新会话"
+        );
+        assert_eq!(
+            &*rust_i18n::t!("sidebar.team", locale = "zh-CN"),
+            "团队任务"
+        );
+        assert_eq!(&*rust_i18n::t!("settings.team", locale = "zh-CN"), "团队");
+        assert_eq!(
+            &*rust_i18n::t!("sidebar.new_session", locale = "en"),
+            "New Chat"
+        );
+        assert_eq!(
+            &*rust_i18n::t!("sidebar.team", locale = "en"),
+            "Team tasks"
+        );
+        assert_eq!(&*rust_i18n::t!("settings.team", locale = "en"), "Team");
+    }
 }

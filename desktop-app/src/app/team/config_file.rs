@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
 
@@ -72,6 +72,30 @@ impl ProfileDoc {
         !self.remote_url.trim().is_empty()
     }
 
+    pub fn configure_remote(
+        &mut self,
+        url: &str,
+        default_bridge: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        if url.trim().is_empty() {
+            bail!("请填写远程 Gateway URL");
+        }
+        if self.bridge.trim().is_empty() {
+            let bridge = default_bridge.context("未找到本机 deerflow-acp，请填写 Bridge 路径")?;
+            self.bridge = bridge.to_string_lossy().replace('\\', "/");
+        }
+        if !self.is_remote() {
+            self.workspace.clear();
+        }
+        self.remote_url = url.trim().to_owned();
+        self.desktop_root.clear();
+        self.config.clear();
+        self.daemon.clear();
+        self.runtime_dir.clear();
+        self.data_dir.clear();
+        Ok(())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         let name = self.name.trim();
         if name.is_empty() {
@@ -114,6 +138,28 @@ impl TeamConfigDoc {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取配置失败: {}", path.display()))?;
         Self::parse(&text)
+    }
+
+    /// Resolves the database path using the same rules as `agent-team`'s `Config.normalize()`.
+    pub fn resolved_database_path(&self, config_path: &Path, fallback: &Path) -> PathBuf {
+        let raw = self.database.trim();
+        let base_dir = config_path.parent();
+        if raw.is_empty() {
+            if config_path.is_file()
+                && let Some(dir) = base_dir
+            {
+                return dir.join("data").join("agent-team.sqlite3");
+            }
+            return fallback.to_path_buf();
+        }
+        let candidate = PathBuf::from(raw);
+        if candidate.is_absolute() {
+            candidate
+        } else if let Some(dir) = base_dir {
+            dir.join(candidate)
+        } else {
+            candidate
+        }
     }
 
     pub fn parse(input: &str) -> anyhow::Result<Self> {
@@ -633,6 +679,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saving_remote_permissions_preserves_or_discovers_the_local_bridge() {
+        let mut doc = TeamConfigDoc::parse(
+            r#"[profiles.gentoo]
+bridge = "D:/Custom Bridge/deerflow-acp.exe"
+remote_url = "https://gentoo/acp"
+permission = "ask"
+"#,
+        )
+        .unwrap();
+        let default = Path::new("D:/Desktop/deerflow-acp.exe");
+        let profile = doc.profiles.get_mut("gentoo").unwrap();
+        profile.permission = "allow_always".into();
+        profile
+            .configure_remote("https://gentoo/acp", Some(default))
+            .unwrap();
+        profile.validate().unwrap();
+        let saved = TeamConfigDoc::parse(&doc.to_toml_string()).unwrap();
+        assert_eq!(
+            saved.profiles["gentoo"].bridge,
+            "D:/Custom Bridge/deerflow-acp.exe"
+        );
+        assert_eq!(saved.profiles["gentoo"].permission, "allow_always");
+
+        let mut new = ProfileDoc::default();
+        assert!(new.configure_remote("https://gentoo/acp", None).is_err());
+        new.configure_remote("https://gentoo/acp", Some(default))
+            .unwrap();
+        assert_eq!(new.bridge, "D:/Desktop/deerflow-acp.exe");
+        assert!(new.configure_remote("", Some(default)).is_err());
+    }
+
+    #[test]
     fn roundtrip_toml_with_local_and_remote_profiles() {
         let input = r#"
 # Header comment
@@ -693,5 +771,41 @@ permission = "allow_always"
         );
         assert!(sh.contains("export TEAM_NODE_TOKEN="));
         assert!(sh.contains("--gateway-listen 0.0.0.0:9443"));
+    }
+
+    #[test]
+    fn resolves_database_path_matching_agent_team_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("agent-team.toml");
+        let fallback = dir.path().join("team.sqlite3");
+
+        // Absolute database path stays unchanged.
+        let abs = dir.path().join("custom.sqlite3");
+        let doc = TeamConfigDoc {
+            database: abs.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(doc.resolved_database_path(&cfg, &fallback), abs);
+
+        // Relative database path resolves against config directory.
+        let rel_doc = TeamConfigDoc {
+            database: "nested/team.db".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            rel_doc.resolved_database_path(&cfg, &fallback),
+            dir.path().join("nested/team.db")
+        );
+
+        // Empty database without config file falls back to TeamPaths default.
+        let empty = TeamConfigDoc::default();
+        assert_eq!(empty.resolved_database_path(&cfg, &fallback), fallback);
+
+        // Empty database when config file exists matches Go Config.normalize default.
+        std::fs::write(&cfg, "max_active = 4\n").unwrap();
+        assert_eq!(
+            empty.resolved_database_path(&cfg, &fallback),
+            dir.path().join("data").join("agent-team.sqlite3")
+        );
     }
 }

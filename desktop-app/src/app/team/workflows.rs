@@ -20,6 +20,9 @@ pub(in super::super) struct Workflows {
     pub dialog: Option<(ThreadInfo, bool)>,
     pub title: Entity<TextInput>,
     pub cancel_focus: FocusHandle,
+    pub reply_input: Entity<TextInput>,
+    pub pending_reply: Option<PendingUserInput>,
+    reply_drafts: HashMap<String, String>,
     drafts: HashMap<(String, String), Draft>,
     last: HashMap<String, String>,
     submission: Option<(String, String)>,
@@ -40,10 +43,38 @@ impl Workflows {
             dialog: None,
             cancel_focus: cx.focus_handle(),
             title: cx.new(|cx| TextInput::new(window, cx).placeholder("任务名称")),
+            reply_input: cx.new(|cx| TextInput::new(window, cx).placeholder("输入你的回答")),
+            pending_reply: None,
+            reply_drafts: HashMap::new(),
             drafts: HashMap::new(),
             last: HashMap::new(),
             submission: None,
         }
+    }
+
+    pub(super) fn sync_reply(&mut self, cx: &mut App) {
+        let question = self.timeline.last().and_then(|turn| {
+            turn.question().map(|text| (&turn.id, text))
+        });
+        if self.pending_reply.as_ref().map(|p| &p.request_id) == question.map(|(id, _)| id) {
+            return;
+        }
+        self.pending_reply = question.map(|(id, text)| {
+            PendingUserInput::new(
+                id.clone(),
+                vec![UserInputQuestion {
+                    id: id.clone(),
+                    header: "需要补充信息".into(),
+                    question: text.to_owned(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+            )
+        });
+        let draft = question
+            .and_then(|(id, _)| self.reply_drafts.remove(id))
+            .unwrap_or_default();
+        self.reply_input.update(cx, |i, cx| i.set_content(draft, cx));
     }
 }
 
@@ -71,6 +102,12 @@ impl TeamWorkbench {
     }
 
     fn save_draft(&mut self, cx: &mut App) {
+        if let Some(reply) = self.work.pending_reply.take() {
+            let answer = self.work.reply_input.read(cx).content();
+            if !answer.is_empty() {
+                self.work.reply_drafts.insert(reply.request_id, answer.to_owned());
+            }
+        }
         if let Some(team) = self.selected_team_id.clone() {
             let root = self.selected_task_root.clone().unwrap_or_default();
             self.work.last.insert(team.clone(), root.clone());
@@ -102,12 +139,12 @@ impl TeamWorkbench {
         self.work.submission = None;
         self.work.timeline.clear();
         self.work.picker.clear();
+        self.escape_stop.clear();
+        self.clear_selection();
+        self.markdown_cache.borrow_mut().clear();
         self.team_dropdown_open = false;
         self.task_snapshot = None;
-        self.event_cursor = 0;
-        self.task_events.clear();
         self.expanded_steps.clear();
-        self.active_tab = TeamDetailTab::Tree;
         self.work.rows.reset(0);
         self.work.restore = draft.scroll;
         self.composer_input
@@ -218,25 +255,48 @@ impl Waku {
     }
 
     pub(in super::super) fn team_submit_composer(&mut self, cx: &mut Context<Self>) {
+        self.submit_team_message(None, cx);
+    }
+
+    pub(in super::super) fn team_submit_reply(&mut self, cx: &mut Context<Self>) {
+        let Some(reply) = &self.team_workbench.work.pending_reply else {
+            return;
+        };
+        self.submit_team_message(Some(reply.request_id.clone()), cx);
+    }
+
+    fn submit_team_message(&mut self, reply_to: Option<String>, cx: &mut Context<Self>) {
         let tw = &mut self.team_workbench;
         let Some(team_id) = tw.selected_team_id.clone() else {
             return;
         };
-        let body = tw.composer_input.read(cx).content().trim().to_owned();
+        let replying = reply_to.is_some();
+        let input = if replying {
+            &tw.work.reply_input
+        } else {
+            &tw.composer_input
+        };
+        let body = input.read(cx).content().trim().to_owned();
         if body.is_empty() || tw.busy() || tw.running() {
             return;
         }
-        let member_ids = match tw.participants(cx) {
-            Ok(ids) => ids,
-            Err(e) => {
-                tw.error = Some(e);
-                cx.notify();
-                return;
+        // Answers are literal text. Even an @name must not change the original roster.
+        let member_ids = if replying {
+            Vec::new()
+        } else {
+            match tw.participants(cx) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tw.error = Some(e);
+                    cx.notify();
+                    return;
+                }
             }
         };
         let request = Collaboration {
             body: body.clone(),
             member_ids,
+            reply_to,
         };
         let root = tw.selected_task_root.clone().unwrap_or_default();
         let fingerprint = serde_json::to_string(&request).expect("serializable task");
@@ -245,9 +305,16 @@ impl Waku {
             _ => format!("waku-{}", Uuid::new_v4()),
         };
         tw.work.submission = Some((fingerprint, request_id.clone()));
-        let Some(generation) = tw.requests.begin(false) else {
+        tw.escape_stop.clear();
+        let Some(generation) = tw.requests.begin_op(false, TeamPendingOp::Submitting) else {
             return;
         };
+        if replying {
+            if let Some(reply) = &mut tw.work.pending_reply {
+                reply.delivery = AnswerDelivery::Sending;
+            }
+            tw.work.reply_input.update(cx, |i, _| i.set_read_only(true));
+        }
         tw.work.picker.clear();
         let paths = tw.paths.clone();
         let supervisor = tw.supervisor.clone();
@@ -281,6 +348,9 @@ impl Waku {
                 if !tw.requests.finish(false, generation) {
                     return;
                 }
+                if replying {
+                    tw.work.reply_input.update(cx, |i, _| i.set_read_only(false));
+                }
                 match result {
                     Ok(res) => {
                         tw.work.submission = None;
@@ -288,15 +358,22 @@ impl Waku {
                         tw.work.restore = None;
                         tw.selected_task_root = Some(res.root);
                         tw.work.detail = None;
-                        tw.event_cursor = 0;
-                        tw.task_events.clear();
-                        if tw.composer_input.read(cx).content().trim() == body {
+                        tw.expanded_steps.clear();
+                        tw.clear_drawer_selection();
+                        if replying {
+                            tw.work.pending_reply = None;
+                            tw.work.reply_input.update(cx, |i, cx| i.clear(cx));
+                        } else if tw.composer_input.read(cx).content().trim() == body {
                             tw.composer_input.update(cx, |i, cx| i.clear(cx));
                         }
                         this.set_section_collapsed(sidebar::SidebarSection::Team, false, cx);
-                        this.team_refresh_all(false, cx);
+                        this.kick_team_event_stream(cx);
+                        this.team_refresh_all_with_op(false, TeamPendingOp::Submitting, cx);
                     }
                     Err(e) => {
+                        if let Some(reply) = &mut tw.work.pending_reply {
+                            reply.delivery = AnswerDelivery::Editing;
+                        }
                         tw.error = Some(format!("发送失败：{e}"));
                         cx.notify();
                     }
@@ -338,13 +415,20 @@ impl Waku {
                         let active = index.threads.iter().any(|t| {
                             matches!(
                                 t.status.as_str(),
-                                "running" | "waiting_input" | "cancelling" | "blocked"
+                                "running"
+                                    | "queued"
+                                    | "submitting"
+                                    | "waiting_input"
+                                    | "cancelling"
+                                    | "blocked"
                             )
                         });
                         tw.work.threads = index.threads;
                         tw.teams = teams;
                         if active {
-                            this.start_team_polling(cx);
+                            this.ensure_team_event_stream(cx);
+                        } else {
+                            this.stop_team_event_stream_if_idle();
                         }
                         cx.notify();
                     }
@@ -543,13 +627,26 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         let tw = &self.team_workbench;
-        if let Some(thread) = tw
+        let thread = tw
             .work
             .threads
             .iter()
             .find(|r| Some(&r.root) == tw.selected_task_root.as_ref())
             .cloned()
-        {
+            .or_else(|| {
+                if op == "stop" {
+                    let root = tw.selected_task_root.clone()?;
+                    let team_id = tw.selected_team_id.clone()?;
+                    Some(ThreadInfo {
+                        root,
+                        team_id,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some(thread) = thread {
             self.change_team_thread(thread, op, String::new(), run, index, attempt, cx);
         }
     }
@@ -565,7 +662,13 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         let tw = &mut self.team_workbench;
-        let Some(generation) = tw.requests.begin(false) else {
+        let op_kind = if op == "stop" {
+            tw.escape_stop.clear();
+            TeamPendingOp::Stopping
+        } else {
+            TeamPendingOp::Other
+        };
+        let Some(generation) = tw.requests.begin_op(false, op_kind) else {
             return;
         };
         let paths = tw.paths.clone();
@@ -580,7 +683,7 @@ impl Waku {
                             .agent_team_bin
                             .ok_or_else(|| anyhow::anyhow!("未找到 agent-team"))?,
                         paths.config_path,
-                        load_tokens(&paths.tokens_path)?,
+                        load_tokens(&paths.tokens_path).unwrap_or_default(),
                     );
                     cli.change_thread(&expected, op, &title, &run, index, attempt)
                 })
@@ -623,8 +726,18 @@ impl Waku {
                 if op == "retry" || op == "skip" {
                     tw.work.coordination_detail = None;
                     tw.work.detail = None;
+                    tw.expanded_steps.clear();
+                    tw.clear_drawer_selection();
                 }
-                this.team_refresh_all(false, cx);
+                this.team_refresh_all_with_op(
+                    false,
+                    if op == "stop" {
+                        TeamPendingOp::Stopping
+                    } else {
+                        TeamPendingOp::Refresh
+                    },
+                    cx,
+                );
             });
         })
         .detach();

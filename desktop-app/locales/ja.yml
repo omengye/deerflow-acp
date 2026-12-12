@@ -249,9 +249,10 @@ common.rename: 名前を変更
 
 session.new_task: 新規タスク
 
+sidebar.new_session: 新規チャット
 sidebar.today: 今日
 sidebar.search: 検索
-sidebar.team: チーム
+sidebar.team: チームタスク
 sidebar.local_sessions: ローカルチャット
 sidebar.options: サイドバーオプション
 sidebar.grouping: グループ化
@@ -1026,6 +1027,8 @@ settings.deerflow_tools: ツールと権限
 settings.deerflow_tools_keywords: ツール 権限 承認 シェル powershell bash opencli mcp ウェブ プロキシ
 settings.schedules: 定期タスク
 settings.schedules_keywords: スケジュール cron タイマー タスク 定期 時間
+settings.team: チーム
+settings.team_keywords: チーム ノード リモート ホスト コーディネーター mcp gateway profile token
 server.title: DeerFlow サーバー
 server.description: このコンピューターで実行するか、WebSocket でリモートサーバーに直接接続します。保存するとデスクトップアプリが再起動します。リモートサービスは動作を続けます。
 server.local: このコンピューター

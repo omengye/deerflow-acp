@@ -837,7 +837,7 @@ impl Waku {
             return;
         }
         if self.team_page_open {
-            self.close_team_page(window, cx);
+            self.handle_team_escape(window, cx);
             return;
         }
         if self.message_edit.is_some() {

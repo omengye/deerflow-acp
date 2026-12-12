@@ -356,6 +356,8 @@ struct AppState {
     sidebar_team_collapsed: bool,
     #[serde(default)]
     sidebar_local_collapsed: bool,
+    #[serde(default)]
+    team_roster_collapsed: bool,
     #[serde(default = "default_right_panel_width")]
     right_panel_width: f32,
     /// Whether markdown files in the right panel open as a rendered preview
@@ -420,6 +422,8 @@ pub struct PersistedState {
     pub sidebar_team_collapsed: bool,
     #[serde(default)]
     pub sidebar_local_collapsed: bool,
+    #[serde(default)]
+    pub team_roster_collapsed: bool,
     #[serde(default = "default_right_panel_width")]
     pub right_panel_width: f32,
     /// Whether markdown files in the right panel open as a rendered preview
@@ -489,6 +493,7 @@ impl PersistedState {
             sidebar_ordering: SidebarOrdering::Newest,
             sidebar_team_collapsed: false,
             sidebar_local_collapsed: false,
+            team_roster_collapsed: false,
             right_panel_width: DEFAULT_RIGHT_PANEL_WIDTH,
             markdown_preview: false,
             window_state: None,
@@ -635,6 +640,7 @@ impl PersistedState {
             sidebar_ordering: self.sidebar_ordering,
             sidebar_team_collapsed: self.sidebar_team_collapsed,
             sidebar_local_collapsed: self.sidebar_local_collapsed,
+            team_roster_collapsed: self.team_roster_collapsed,
             right_panel_width: self.right_panel_width,
             markdown_preview: self.markdown_preview,
             window_state: self.window_state,
@@ -681,6 +687,7 @@ impl PersistedState {
         self.sidebar_ordering = app_state.sidebar_ordering;
         self.sidebar_team_collapsed = app_state.sidebar_team_collapsed;
         self.sidebar_local_collapsed = app_state.sidebar_local_collapsed;
+        self.team_roster_collapsed = app_state.team_roster_collapsed;
         self.right_panel_width = app_state.right_panel_width;
         self.markdown_preview = app_state.markdown_preview;
         self.window_state = app_state.window_state;
@@ -1284,6 +1291,24 @@ mod tests {
         restore_task_state_skeletons(&mut sessions);
         assert!(!sessions[0].detail_loaded);
         assert!(sessions[0].has_started());
+    }
+
+    #[test]
+    fn team_roster_collapsed_defaults_false_and_round_trips() {
+        let legacy: AppState = serde_json::from_str(r#"{"app_state_version":1}"#).unwrap();
+        assert!(!legacy.team_roster_collapsed);
+
+        let mut state = PersistedState::empty();
+        assert!(!state.team_roster_collapsed);
+        state.team_roster_collapsed = true;
+
+        let encoded = serde_json::to_string(&state.app_state()).unwrap();
+        let decoded: AppState = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.team_roster_collapsed);
+
+        let mut restored = PersistedState::empty();
+        restored.apply_app_state(decoded);
+        assert!(restored.team_roster_collapsed);
     }
 }
 
