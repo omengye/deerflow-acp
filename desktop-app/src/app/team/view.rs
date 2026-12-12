@@ -4,10 +4,11 @@ use super::super::composer::{
 };
 use super::super::deerflow_settings::df_button;
 use super::super::*;
-use super::{ConfigEditor, ProcessDrawerMode, TeamComposerAction, team_process_drawer_mode};
+use super::{ConfigEditor, ProcessDrawerMode, TeamComposerAction, TeamConfirm, team_process_drawer_mode};
 use super::config_file::{CommandShell, gateway_command_preview};
 use super::supervisor::ServeState;
 
+use crate::ui::ActivationExt;
 use gpui::{ClipboardItem, hsla};
 
 const MEMBER_COLUMN_WIDTH: f32 = 264.0;
@@ -21,16 +22,6 @@ impl Waku {
         let theme = Theme::current(cx);
         let tw = &self.team_workbench;
         let busy = tw.busy();
-
-        let dropdown = tw
-            .team_dropdown_open
-            .then(|| self.render_team_dropdown(&theme, cx));
-        let create_modal = tw
-            .create_team_open
-            .then(|| self.render_create_team_modal(&theme, cx));
-        let add_member_modal = tw
-            .add_member_open
-            .then(|| self.render_add_member_modal(&theme, cx));
 
         let roster_collapsed = self.state.team_roster_collapsed;
         let available_main_width = (f32::from(window.viewport_size().width)
@@ -59,12 +50,12 @@ impl Waku {
             .flex()
             .flex_col();
 
-        if let Some(banner) = self.render_team_status_banners(&theme, cx) {
+        if let Some(banner) = self.render_team_status_banners(&theme, false, cx) {
             body = body.child(banner);
         }
 
         if tw.paths.agent_team_bin.is_none() {
-            body = body.child(self.render_missing_binary_banner(&theme, cx));
+            body = body.child(self.render_missing_binary_banner(&theme, false, cx));
         }
 
         body = body
@@ -104,7 +95,8 @@ impl Waku {
                             .id("team-process-drawer-backdrop")
                             .absolute()
                             .inset_0()
-                            .bg(hsla(0.0, 0.0, 0.0, 0.24))
+                            .occlude()
+                            .bg(team_scrim(&theme))
                             .flex()
                             .justify_end()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -113,10 +105,7 @@ impl Waku {
                             .child(self.render_team_process_drawer(w, true, &theme, busy, cx)),
                     )
                 },
-            )
-            .children(dropdown)
-            .children(create_modal)
-            .children(add_member_modal);
+            );
 
         div()
             .id("team-workspace-root")
@@ -237,36 +226,7 @@ impl Waku {
                             ),
                     )
             })
-            .child(
-                div()
-                    .id("team-selector-button")
-                    .px(px(10.0))
-                    .h(px(30.0))
-                    .flex_none()
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.raised)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_default()
-                    .hover(|el| el.bg(theme.overlay))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.team_workbench.team_dropdown_open =
-                            !this.team_workbench.team_dropdown_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(sp(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(team_title),
-                    )
-                    .child(icon("icons/chevron-down.svg", 12.0, theme.text_secondary)),
-            )
+            .child(self.render_team_selector(team_title, theme, busy, cx))
             .child(df_button(
                 "team-header-create",
                 "+ 新建团队",
@@ -316,10 +276,10 @@ impl Waku {
                             .gap(px(7.0))
                             .cursor_default()
                             .hover(|el| el.bg(theme.overlay))
+                            .tab_index(0)
+                            .focus_visible(|el| el.border_color(theme.accent))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.team_toggle_serve(cx);
-                            }))
+                            .on_activation(cx, |this, _, cx| this.team_toggle_serve(cx))
                             .child(div().size(px(7.0)).rounded_full().bg(dot_color))
                             .child(
                                 div()
@@ -336,17 +296,16 @@ impl Waku {
     fn render_team_status_banners(
         &self,
         theme: &Theme,
+        rounded: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let tw = &self.team_workbench;
         if let Some(err) = &tw.error {
             return Some(
-                div()
+                banner_frame(div(), rounded, theme.danger)
                     .px(px(16.0))
                     .py(px(8.0))
                     .bg(theme.danger_soft)
-                    .border_b_1()
-                    .border_color(theme.danger)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -376,12 +335,10 @@ impl Waku {
         }
         if let Some(notice) = &tw.notice {
             return Some(
-                div()
+                banner_frame(div(), rounded, theme.border)
                     .px(px(16.0))
                     .py(px(6.0))
                     .bg(theme.raised)
-                    .border_b_1()
-                    .border_color(theme.border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -412,13 +369,16 @@ impl Waku {
         None
     }
 
-    fn render_missing_binary_banner(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div()
+    fn render_missing_binary_banner(
+        &self,
+        theme: &Theme,
+        rounded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        banner_frame(div(), rounded, theme.border)
             .px(px(16.0))
             .py(px(10.0))
             .bg(theme.raised)
-            .border_b_1()
-            .border_color(theme.border)
             .flex()
             .items_center()
             .justify_between()
@@ -475,7 +435,7 @@ impl Waku {
                     }),
             );
         } else {
-            for (idx, member) in members.iter().enumerate() {
+            for member in &members {
                 let selected = participants.contains(&member.id);
                 let active_step = tw.work.timeline.last().and_then(|turn| {
                     turn.steps.iter().find(|s| {
@@ -494,11 +454,11 @@ impl Waku {
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "A".to_owned());
                 let name = member.name.clone();
-                let keyboard_name = name.clone();
                 let member_id_remove = member.id.clone();
+                let member_name_remove = member.name.clone();
                 member_list = member_list.child(
                     div()
-                        .id(SharedString::from(format!("team-member-row-{idx}")))
+                        .id(SharedString::from(format!("team-member-row-{}", member.id)))
                         .group("member-row")
                         .px(px(8.0))
                         .py(px(7.0))
@@ -521,15 +481,9 @@ impl Waku {
                         .hover(|el| el.bg(theme.sidebar_item_background))
                         .tab_index(0)
                         .focus_visible(|el| el.border_color(theme.accent))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_activation(cx, move |this, window, cx| {
                             this.insert_team_member(&name, window, cx)
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.insert_team_member(&keyboard_name, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
+                        })
                         .child(
                             div()
                                 .size(px(26.0))
@@ -606,21 +560,30 @@ impl Waku {
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("team-member-del-{idx}")))
-                                .size(px(20.0))
+                                .id(SharedString::from(format!("team-member-del-{}", member.id)))
+                                .size(px(24.0))
                                 .flex_none()
-                                .rounded(px(5.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .opacity(0.65)
-                                .hover(|el| el.bg(theme.overlay_strong).opacity(1.0))
-                                .child(icon("icons/x.svg", 11.0, theme.text_tertiary))
+                                .cursor_default()
+                                .hover(|el| el.bg(theme.overlay_strong))
+                                .tab_index(0)
+                                .focus_visible(|el| el.border_color(theme.accent))
+                                .tooltip(Tooltip::text("移除成员"))
+                                .child(icon("icons/x.svg", 12.0, theme.text_secondary))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.team_remove_member(member_id_remove.clone(), cx);
-                                })),
+                                .on_activation(cx, move |this, window, cx| {
+                                    this.team_request_remove_member(
+                                        member_id_remove.clone(),
+                                        member_name_remove.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
                         ),
                 );
             }
@@ -664,12 +627,16 @@ impl Waku {
                                         .rounded(px(5.0))
                                         .text_size(sp(11.5))
                                         .text_color(theme.accent)
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
                                         .cursor_default()
                                         .hover(|h| h.bg(theme.overlay))
+                                        .tab_index(0)
+                                        .focus_visible(|el| el.border_color(theme.accent))
                                         .child("+ 添加")
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                        .on_activation(cx, |this, window, cx| {
                                             this.team_open_add_member_modal(window, cx);
-                                        })),
+                                        }),
                                 )
                             })
                             .child(
@@ -677,17 +644,21 @@ impl Waku {
                                     .id("team-roster-collapse")
                                     .size(px(24.0))
                                     .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_default()
                                     .hover(|el| el.bg(theme.overlay))
                                     .active(|el| el.bg(theme.overlay_strong))
+                                    .tab_index(0)
+                                    .focus_visible(|el| el.border_color(theme.accent))
                                     .tooltip(Tooltip::text("收起成员名册"))
                                     .child(icon("icons/panel-left.svg", 14.0, theme.text_tertiary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_activation(cx, |this, _, cx| {
                                         this.set_team_roster_collapsed(true, cx);
-                                    })),
+                                    }),
                             ),
                     ),
             )
@@ -732,20 +703,24 @@ impl Waku {
                         .size(px(26.0))
                         .flex_none()
                         .rounded(px(6.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_default()
                         .hover(|el| el.bg(theme.overlay))
                         .active(|el| el.bg(theme.overlay_strong))
+                        .tab_index(0)
+                        .focus_visible(|el| el.border_color(theme.accent))
                         .tooltip(Tooltip::text(format!(
                             "展开成员名册 ({})",
                             tw.active_members().len()
                         )))
                         .child(icon("icons/panel-left.svg", 14.0, theme.text_secondary))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_activation(cx, |this, _, cx| {
                             this.set_team_roster_collapsed(false, cx);
-                        })),
+                        }),
                 )
             })
             .child(
@@ -1331,17 +1306,21 @@ impl Waku {
                             .size(px(24.0))
                             .flex_none()
                             .rounded(px(6.0))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_default()
                             .hover(|el| el.bg(theme.overlay))
                             .active(|el| el.bg(theme.overlay_strong))
+                            .tab_index(0)
+                            .focus_visible(|el| el.border_color(theme.accent))
                             .tooltip(Tooltip::text("关闭"))
                             .child(icon("icons/x.svg", 13.0, theme.text_secondary))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_activation(cx, |this, _, cx| {
                                 this.team_close_detail_drawer(cx);
-                            })),
+                            }),
                     ),
             )
             .child(
@@ -2079,7 +2058,7 @@ impl Waku {
         }
     }
 
-    pub(in super::super) fn render_thread_dialog(
+    fn render_thread_dialog(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -2129,151 +2108,233 @@ impl Waku {
                         false,
                         theme,
                         cx,
-                        |this, _, cx| {
-                            this.team_workbench.work.dialog = None;
-                            cx.notify();
-                        },
+                        |this, _, cx| this.dismiss_team_modal(cx),
                     )
-                    .track_focus(&tw.work.cancel_focus),
+                    .track_focus(&tw.modal_focus.cancel),
                 )
-                .child(df_button(
-                    "team-dialog-confirm",
-                    if *delete { "确认删除" } else { "保存" },
-                    tw.busy(),
-                    true,
-                    theme,
-                    cx,
-                    |this, _, cx| this.confirm_thread_dialog(cx),
-                )),
+                .child(
+                    df_button(
+                        "team-dialog-confirm",
+                        if *delete { "确认删除" } else { "保存" },
+                        tw.busy(),
+                        true,
+                        theme,
+                        cx,
+                        |this, _, cx| this.confirm_thread_dialog(cx),
+                    )
+                    .track_focus(&tw.modal_focus.accept),
+                ),
         );
         Some(
-            div()
-                .id("team-thread-dialog")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(hsla(0., 0., 0., 0.48))
-                .flex()
-                .items_center()
-                .justify_center()
-                .capture_action(cx.listener(|this, _: &crate::input::Clear, _, cx| {
-                    this.team_workbench.work.dialog = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.team_workbench.work.dialog = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
+            tw.modal_focus
+                .surface(
+                    "team-thread-dialog",
+                    (!*delete).then(|| tw.work.title.read(cx).focus()),
+                    Self::dismiss_team_modal,
+                    cx,
+                )
+                .bg(team_scrim(&theme))
                 .child(card)
                 .into_any_element(),
         )
     }
 
-    fn render_team_dropdown(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Team switcher in the header. Uses the shared dropdown menu so it is
+    /// keyboard operable, anchored to its trigger and dismissed like every
+    /// other Waku menu.
+    fn render_team_selector(
+        &self,
+        team_title: String,
+        theme: &Theme,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tw = &self.team_workbench;
-        let mut menu = div()
-            .id("team-dropdown-popover")
-            .w(px(260.0))
-            .p(px(6.0))
-            .rounded(px(10.0))
-            .bg(theme.raised)
+        let handle = self.team_menu_handle("team-selector", cx).with_tab_trigger();
+        let weak = cx.entity().downgrade();
+        let teams: Vec<(String, String)> = tw
+            .teams
+            .iter()
+            .map(|team| (team.id.clone(), team.name.clone()))
+            .collect();
+        let selected_id = tw.selected_team_id.clone();
+        let trigger = div()
+            .id("team-selector-button")
+            .px(px(10.0))
+            .h(px(30.0))
+            .flex_none()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(theme.border_strong)
+            .bg(if handle.is_open() { theme.overlay } else { theme.raised })
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_default()
+            .hover(|el| el.bg(theme.overlay))
+            .focus_visible(|el| el.border_color(theme.accent))
+            .child(
+                div()
+                    .text_size(sp(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(team_title),
+            )
+            .child(icon("icons/chevron-down.svg", 12.0, theme.text_secondary));
+        dropdown_menu(
+            trigger,
+            "team-selector-menu",
+            &handle,
+            MenuAlign::BelowLeft,
+            move |_| {
+                let mut items = Vec::with_capacity(teams.len() + 3);
+                if teams.is_empty() {
+                    items.push(MenuItem::new("暂无团队", |_, _| {}).disabled(true));
+                }
+                for (id, name) in &teams {
+                    let weak = weak.clone();
+                    let team_id = id.clone();
+                    items.push(
+                        MenuItem::new(name.clone(), move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.team_select_team(team_id.clone(), cx)
+                            });
+                        })
+                        .selected(selected_id.as_deref() == Some(id.as_str())),
+                    );
+                }
+                items.push(MenuItem::Separator);
+                let create = weak.clone();
+                items.push(
+                    MenuItem::new("新建团队", move |window, cx| {
+                        let _ = create.update(cx, |this, cx| this.team_open_create_modal(window, cx));
+                    })
+                    .disabled(busy),
+                );
+                if selected_id.is_some() {
+                    let delete = weak.clone();
+                    items.push(
+                        MenuItem::new("删除当前团队…", move |window, cx| {
+                            let _ = delete
+                                .update(cx, |this, cx| this.team_request_delete_team(window, cx));
+                        })
+                        .disabled(busy),
+                    );
+                }
+                items
+            },
+        )
+    }
+
+    /// Thread actions are also available from the sidebar outside the team page.
+    pub(in super::super) fn render_team_modals(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.team_workbench.work.dialog.is_some() {
+            return self.render_thread_dialog(cx);
+        }
+        if !self.team_page_open {
+            return None;
+        }
+        let theme = Theme::current(cx);
+        let tw = &self.team_workbench;
+        if tw.confirm.is_some() {
+            return self.render_team_confirm_dialog(&theme, cx);
+        }
+        if tw.create_team_open {
+            return Some(self.render_create_team_modal(&theme, cx));
+        }
+        if tw.add_member_team_id.is_some() {
+            return Some(self.render_add_member_modal(&theme, cx));
+        }
+        None
+    }
+
+    fn render_team_confirm_dialog(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tw = &self.team_workbench;
+        let confirm = tw.confirm.as_ref()?;
+        let (title, detail, action) = match confirm {
+            TeamConfirm::DeleteTeam { name, .. } => (
+                "删除团队？",
+                format!(
+                    "将永久删除团队「{name}」及其成员配置、历史任务、执行步骤、工具调用和输出记录。此操作无法撤销。"
+                ),
+                "确认删除",
+            ),
+            TeamConfirm::RemoveMember { name, .. } => (
+                "移除成员？",
+                format!("将从当前团队中移除成员「{name}」。"),
+                "确认移除",
+            ),
+        };
+        let card = div()
+            .w(px(430.))
+            .p(px(18.))
+            .rounded(px(12.))
+            .bg(theme.surface)
             .border_1()
             .border_color(theme.border_strong)
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        if tw.teams.is_empty() {
-            menu = menu.child(
+            .gap(px(14.))
+            .text_color(theme.text)
+            .text_size(sp(14.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(title)
+            .child(
                 div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(sp(12.0))
-                    .text_color(theme.text_tertiary)
-                    .child("暂无团队"),
-            );
-        } else {
-            for (idx, team) in tw.teams.iter().enumerate() {
-                let selected = tw.selected_team_id.as_deref() == Some(team.id.as_str());
-                let tid = team.id.clone();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("team-dropdown-item-{idx}")))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if selected {
-                            theme.sidebar_item_background
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|el| el.bg(theme.overlay))
-                        .cursor_default()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(sp(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .child(team.name.clone()),
-                        )
-                        .when(selected, |row| {
-                            row.child(icon("icons/check.svg", 13.0, theme.accent))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.team_select_team(tid.clone(), cx);
-                        })),
-                );
-            }
-        }
-
-        if tw.selected_team_id.is_some() {
-            menu = menu.child(
+                    .text_color(theme.text_secondary)
+                    .text_size(sp(13.))
+                    .child(detail),
+            )
+            .child(
                 div()
-                    .pt(px(4.0))
-                    .border_t_1()
-                    .border_color(theme.border)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(df_button(
-                        "team-dropdown-create",
-                        "+ 新建团队",
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        |this, window, cx| this.team_open_create_modal(window, cx),
-                    ))
-                    .child(df_button(
-                        "team-dropdown-delete",
-                        "删除当前团队",
-                        tw.busy(),
-                        false,
-                        *theme,
-                        cx,
-                        |this, _, cx| this.team_delete_selected_team(cx),
-                    )),
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        df_button(
+                            "team-confirm-cancel",
+                            "取消",
+                            false,
+                            false,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.dismiss_team_modal(cx),
+                        )
+                        .track_focus(&tw.modal_focus.cancel),
+                    )
+                    .child(
+                        df_button(
+                            "team-confirm-accept",
+                            action,
+                            tw.busy(),
+                            true,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.team_confirm_pending_action(cx),
+                        )
+                        .track_focus(&tw.modal_focus.accept),
+                    ),
             );
-        }
-
-        div()
-            .id("team-dropdown-backdrop")
-            .absolute()
-            .inset_0()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.team_workbench.team_dropdown_open = false;
-                cx.notify();
-            }))
-            .child(div().pt(px(4.0)).pl(px(14.0)).child(menu))
-            .into_any_element()
+        Some(
+            tw.modal_focus
+                .surface(
+                    "team-confirm-dialog",
+                    None,
+                    Self::dismiss_team_modal,
+                    cx,
+                )
+                .bg(team_scrim(theme))
+                .on_click(cx.listener(|this, _, _, cx| this.dismiss_team_modal(cx)))
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     pub(in super::super) fn render_team_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2409,9 +2470,9 @@ impl Waku {
                             .gap(px(7.0))
                             .cursor_default()
                             .hover(|el| el.bg(theme.overlay))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.team_toggle_serve(cx);
-                            }))
+                            .tab_index(0)
+                            .focus_visible(|el| el.border_color(theme.accent))
+                            .on_activation(cx, |this, _, cx| this.team_toggle_serve(cx))
                             .child(div().size(px(7.0)).rounded_full().bg(dot_color))
                             .child(
                                 div()
@@ -2421,25 +2482,11 @@ impl Waku {
                             ),
                     ),
             )
-            .when_some(self.render_team_status_banners(&theme, cx), |col, banner| {
-                col.child(
-                    div()
-                        .rounded(px(8.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(banner),
-                )
+            .when_some(self.render_team_status_banners(&theme, true, cx), |col, banner| {
+                col.child(banner)
             })
             .when(tw.paths.agent_team_bin.is_none(), |col| {
-                col.child(
-                    div()
-                        .rounded(px(8.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(self.render_missing_binary_banner(&theme, cx)),
-                )
+                col.child(self.render_missing_binary_banner(&theme, true, cx))
             })
             .child(
                 section_card(&theme, "全局协调器与 MCP 回调监听")
@@ -2817,41 +2864,41 @@ impl Waku {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(df_button(
-                        "team-create-cancel",
-                        "取消",
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        |this, _, cx| {
-                            this.team_workbench.create_team_open = false;
-                            cx.notify();
-                        },
-                    ))
-                    .child(df_button(
-                        "team-create-submit",
-                        "创建团队",
-                        busy,
-                        true,
-                        *theme,
-                        cx,
-                        |this, _, cx| this.team_create_team(cx),
-                    )),
+                    .child(
+                        df_button(
+                            "team-create-cancel",
+                            "取消",
+                            false,
+                            false,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.dismiss_team_modal(cx),
+                        )
+                        .track_focus(&tw.modal_focus.cancel),
+                    )
+                    .child(
+                        df_button(
+                            "team-create-submit",
+                            "创建团队",
+                            busy,
+                            true,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.team_create_team(cx),
+                        )
+                        .track_focus(&tw.modal_focus.accept),
+                    ),
             );
 
-        div()
-            .id("team-create-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0.0, 0.0, 0.0, 0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.team_workbench.create_team_open = false;
-                cx.notify();
-            }))
+        tw.modal_focus
+            .surface(
+                "team-create-modal-backdrop",
+                Some(tw.modal_team_name.read(cx).focus()),
+                Self::dismiss_team_modal,
+                cx,
+            )
+            .bg(team_scrim(theme))
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_team_modal(cx)))
             .child(modal)
             .into_any_element()
     }
@@ -2930,43 +2977,65 @@ impl Waku {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
-                    .child(df_button(
-                        "team-add-member-cancel",
-                        "取消",
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        |this, _, cx| {
-                            this.team_workbench.add_member_open = false;
-                            cx.notify();
-                        },
-                    ))
-                    .child(df_button(
-                        "team-add-member-submit",
-                        "确认添加",
-                        busy,
-                        true,
-                        *theme,
-                        cx,
-                        |this, _, cx| this.team_add_member(cx),
-                    )),
+                    .child(
+                        df_button(
+                            "team-add-member-cancel",
+                            "取消",
+                            false,
+                            false,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.dismiss_team_modal(cx),
+                        )
+                        .track_focus(&tw.modal_focus.cancel),
+                    )
+                    .child(
+                        df_button(
+                            "team-add-member-submit",
+                            "确认添加",
+                            busy,
+                            true,
+                            *theme,
+                            cx,
+                            |this, _, cx| this.team_add_member(cx),
+                        )
+                        .track_focus(&tw.modal_focus.accept),
+                    ),
             );
 
-        div()
-            .id("team-add-member-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0.0, 0.0, 0.0, 0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.team_workbench.add_member_open = false;
-                cx.notify();
-            }))
+        tw.modal_focus
+            .surface(
+                "team-add-member-modal-backdrop",
+                Some(tw.modal_member_name.read(cx).focus()),
+                Self::dismiss_team_modal,
+                cx,
+            )
+            .bg(team_scrim(theme))
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_team_modal(cx)))
             .child(modal)
             .into_any_element()
+    }
+}
+
+/// Dimming behind team dialogs and the overlay drawer, matched to the commit
+/// dialog so every Waku modal dims the window the same way in both themes.
+fn team_scrim(theme: &Theme) -> gpui::Hsla {
+    if theme.is_dark {
+        hsla(0.0, 0.0, 0.0, 0.34)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.16)
+    }
+}
+
+/// A banner is either a full-width strip under the header (bottom border) or a
+/// standalone rounded card on the settings page. The card variant rounds its
+/// own background: `overflow_hidden` on a rounded parent does not clip a
+/// child's square corners.
+fn banner_frame(el: Div, rounded: bool, border: gpui::Hsla) -> Div {
+    if rounded {
+        el.rounded(px(8.0)).border_1().border_color(border)
+    } else {
+        el.border_b_1().border_color(border)
     }
 }
 

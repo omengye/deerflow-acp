@@ -355,6 +355,26 @@ fn team_sidebar_status_kind(status: &str) -> TeamSidebarStatusKind {
     }
 }
 
+/// Localized team-task status for the sidebar. The team page keeps its own
+/// labels; the sidebar is a fully localized surface.
+fn team_status_tooltip(status: &str) -> String {
+    match status {
+        "completed" => tr!("team.status.completed"),
+        "running" | "in_progress" => tr!("team.status.running"),
+        "pending" => tr!("team.status.pending"),
+        "queued" => tr!("team.status.queued"),
+        "skipped" => tr!("team.status.skipped"),
+        "paused" => tr!("team.status.paused"),
+        "cancelling" => tr!("team.status.cancelling"),
+        "needs_reply" => tr!("team.status.needs_reply"),
+        "waiting_input" | "waiting_approval" => tr!("team.status.waiting_approval"),
+        "blocked" => tr!("team.status.blocked"),
+        "failed" => tr!("team.status.failed"),
+        "cancelled" => tr!("team.status.cancelled"),
+        _ => tr!("team.status.active"),
+    }
+}
+
 fn render_team_sidebar_status_icon(
     root: &str,
     status: &str,
@@ -370,12 +390,13 @@ fn render_team_sidebar_status_icon(
         TeamSidebarStatusKind::Failed => {
             icon("icons/x.svg", 12.0, theme.danger).into_any_element()
         }
+        // Distinct glyph, not just a different color from Failed.
         TeamSidebarStatusKind::Cancelled => {
-            icon("icons/x.svg", 12.0, theme.text_tertiary).into_any_element()
+            icon("icons/stop.svg", 12.0, theme.text_tertiary).into_any_element()
         }
         TeamSidebarStatusKind::Idle => return None,
     };
-    let label = super::team::view::job_status_label(status);
+    let label = team_status_tooltip(status);
     Some(
         div()
             .id(SharedString::from(format!("team-status-{root}")))
@@ -862,8 +883,12 @@ impl Waku {
             .when(collapsed, |icon| {
                 icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.75)))
             })
-            .invisible()
-            .group_hover(group_name, |icon| icon.visible())
+            // A collapsed group must show that it is collapsed without a
+            // hover, or it reads as an empty one; expanded groups keep the
+            // quieter hover-only chevron.
+            .when(!collapsed, |icon| {
+                icon.invisible().group_hover(group_name, |icon| icon.visible())
+            })
     }
 
     pub(super) fn set_section_collapsed(
@@ -894,7 +919,7 @@ impl Waku {
                 tr!("sidebar.team"),
                 self.state.sidebar_team_collapsed,
                 "team-new-thread",
-                "新建团队任务",
+                tr!("sidebar.new_team_task"),
             ),
             SidebarSection::Local => (
                 "sidebar-local",
@@ -902,7 +927,7 @@ impl Waku {
                 tr!("sidebar.local_sessions"),
                 self.state.sidebar_local_collapsed,
                 "local-new-thread",
-                "新建本地会话",
+                tr!("sidebar.new_local_session"),
             ),
         };
         let group = SharedString::from(id);
@@ -1030,8 +1055,10 @@ impl Waku {
             .teams
             .iter()
             .find(|t| t.id == thread.team_id)
-            .map_or("团队", |t| t.name.as_str());
-        let menu = self.menu_handle(format!("team-thread-{}", thread.root), cx);
+            .map_or_else(|| tr!("sidebar.team_fallback"), |t| t.name.clone());
+        let menu = self
+            .menu_handle(format!("team-thread-{}", thread.root), cx)
+            .with_tab_trigger();
         let keyboard_menu = menu.clone();
         let more_menu = menu.clone();
         let time = chrono::DateTime::parse_from_rfc3339(&thread.updated_at)
@@ -1152,13 +1179,13 @@ impl Waku {
                 let rename_waku = waku.clone();
                 let delete_waku = waku.clone();
                 vec![
-                    MenuItem::new("重命名", move |window, cx| {
+                    MenuItem::new(tr!("common.rename"), move |window, cx| {
                         let _ = rename_waku.update(cx, |this, cx| {
                             this.thread_dialog(rename.clone(), false, window, cx)
                         });
                     }),
                     MenuItem::Separator,
-                    MenuItem::new("删除团队任务", move |window, cx| {
+                    MenuItem::new(tr!("sidebar.delete_team_task"), move |window, cx| {
                         let _ = delete_waku.update(cx, |this, cx| {
                             this.thread_dialog(delete.clone(), true, window, cx)
                         });

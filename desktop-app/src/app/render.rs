@@ -240,6 +240,7 @@ impl Render for Waku {
         // whether each native browser webview belongs on screen this frame —
         // it floats above everything GPUI paints.
         self.sync_browser_webviews(cx);
+        self.sync_team_modal_focus(window, cx);
         if self.fps_counter_visible {
             self.tick_fps(window);
         }
@@ -270,7 +271,6 @@ impl Render for Waku {
                 .children(image_preview)
                 .children(task_switcher)
                 .children(credential_editor)
-                .children(self.render_thread_dialog(cx))
                 .into_any_element();
             return self.render_window_frame(content, window, cx);
         }
@@ -287,6 +287,7 @@ impl Render for Waku {
         let toast = self.render_active_toast(cx);
         let content = div()
             .key_context("Waku")
+            .when(self.team_page_open, |root| root.on_key_down(Self::team_tab))
             .on_action(cx.listener(Self::close_window_or_right_panel_tab_action))
             .on_action(cx.listener(Self::new_session_action))
             .on_action(cx.listener(Self::new_project_action))
@@ -432,7 +433,6 @@ impl Render for Waku {
             .children(image_preview)
             .children(task_switcher)
             .children(credential_editor)
-            .children(self.render_thread_dialog(cx))
             .into_any_element();
 
         self.render_window_frame(content, window, cx)

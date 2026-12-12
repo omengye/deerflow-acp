@@ -53,6 +53,9 @@ impl Waku {
                 },
             ))
             .child(content)
+            // Keep the focused dialog outside the page's key context and
+            // action listeners, including navigation and new-session actions.
+            .children(self.render_team_modals(cx))
             .children(
                 self.mermaid_preview
                     .as_ref()

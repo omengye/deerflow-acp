@@ -298,6 +298,15 @@ impl ContextMenuHandle {
         &self.trigger_focus
     }
 
+    /// A tracked handle, unlike an implicit div handle, owns its tab-stop
+    /// metadata. Return focus to the trigger before a menu item opens a dialog.
+    pub fn with_tab_trigger(mut self) -> Self {
+        if !self.trigger_focus.tab_stop {
+            self.trigger_focus = self.trigger_focus.tab_stop(true);
+        }
+        self
+    }
+
     /// Opens a context menu from its trigger instead of a pointer event. The
     /// card begins just under the row, avoiding an overlap with its focus ring.
     pub fn open_context_menu(&self, window: &mut Window, cx: &mut App) {
@@ -325,6 +334,9 @@ impl ContextMenuHandle {
         };
         if was_open {
             self.notify_toggle(false, window, cx);
+            if self.trigger_focus.tab_stop && self.focus.contains_focused(window, cx) {
+                window.focus(&self.trigger_focus, cx);
+            }
         }
     }
 
@@ -401,9 +413,14 @@ fn open_menu(
     // request it when the card is what should end up focused.
     handle.open_at(position, trigger_click_toggles, window, cx);
     if focus_target == SurfaceFocus::Card {
-        let focus = handle.focus.clone();
+        let handle = handle.clone();
         window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| window.focus(&focus, cx));
+            window.on_next_frame(move |window, cx| {
+                // A fast selection can already have opened a dialog.
+                if handle.is_open() {
+                    window.focus(&handle.focus, cx);
+                }
+            });
         });
     }
     window.refresh();
@@ -1632,6 +1649,29 @@ mod tests {
     #[gpui::test]
     fn popover_trigger_toggles(cx: &mut TestAppContext) {
         assert_trigger_toggles(Surface::Popover, cx);
+    }
+
+    #[gpui::test]
+    fn tabbable_dropdown_returns_focus_after_dismissal(cx: &mut TestAppContext) {
+        let handle = cx.update(ContextMenuHandle::new).with_tab_trigger();
+        let (_view, cx) = cx.add_window_view(|_, _| Harness {
+            handle: handle.clone(),
+            surface: Surface::Dropdown,
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.update(|window, _| assert!(handle.trigger_focus.is_focused(window)));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| window.focus(&handle.focus, cx));
+        cx.update(|window, cx| {
+            assert!(window.is_action_available(&DismissMenu, cx));
+            window.focus(&handle.trigger_focus, cx);
+            assert!(handle.is_open());
+            assert!(!window.is_action_available(&DismissMenu, cx));
+            window.focus(&handle.focus, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(!handle.is_open());
+        cx.update(|window, _| assert!(handle.trigger_focus.is_focused(window)));
     }
 
     #[gpui::test]

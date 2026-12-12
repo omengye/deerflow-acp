@@ -19,7 +19,6 @@ pub(in super::super) struct Workflows {
     pub detail: Option<String>,
     pub dialog: Option<(ThreadInfo, bool)>,
     pub title: Entity<TextInput>,
-    pub cancel_focus: FocusHandle,
     pub reply_input: Entity<TextInput>,
     pub pending_reply: Option<PendingUserInput>,
     reply_drafts: HashMap<String, String>,
@@ -41,8 +40,7 @@ impl Workflows {
             cursor: 0,
             detail: None,
             dialog: None,
-            cancel_focus: cx.focus_handle(),
-            title: cx.new(|cx| TextInput::new(window, cx).placeholder("任务名称")),
+            title: cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("任务名称")),
             reply_input: cx.new(|cx| TextInput::new(window, cx).placeholder("输入你的回答")),
             pending_reply: None,
             reply_drafts: HashMap::new(),
@@ -130,6 +128,8 @@ impl TeamWorkbench {
             .unwrap_or_default();
         if self.selected_team_id.as_ref() != Some(&team) {
             self.team_detail = None;
+            self.confirm = None;
+            self.add_member_team_id = None;
         }
         self.selected_team_id = Some(team);
         self.selected_task_root = root;
@@ -142,7 +142,6 @@ impl TeamWorkbench {
         self.escape_stop.clear();
         self.clear_selection();
         self.markdown_cache.borrow_mut().clear();
-        self.team_dropdown_open = false;
         self.task_snapshot = None;
         self.expanded_steps.clear();
         self.work.rows.reset(0);
@@ -425,6 +424,7 @@ impl Waku {
                         });
                         tw.work.threads = index.threads;
                         tw.teams = teams;
+                        tw.discard_stale_team_modals();
                         if active {
                             this.ensure_team_event_stream(cx);
                         } else {
@@ -483,11 +483,8 @@ impl Waku {
             i.select_all_text(cx);
         });
         tw.work.dialog = Some((thread, delete));
-        if delete {
-            window.focus(&tw.work.cancel_focus, cx);
-        } else {
-            window.focus(&tw.work.title.read(cx).focus(), cx);
-        }
+        let title = (!delete).then(|| tw.work.title.read(cx).focus());
+        tw.modal_focus.enter(title, window, cx);
         cx.notify();
     }
 
@@ -702,6 +699,12 @@ impl Waku {
                 }
                 tw.work.dialog = None;
                 if op == "delete" {
+                    let focus = if this.team_page_open {
+                        tw.composer_input.read(cx).focus()
+                    } else {
+                        this.composer.read(cx).focus()
+                    };
+                    tw.modal_focus.return_to(focus);
                     let pos = tw
                         .work
                         .threads

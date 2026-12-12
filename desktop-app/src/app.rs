@@ -2430,7 +2430,13 @@ impl Waku {
             // dies with its element, send it home to the composer, the way
             // Zed's workspace refocuses itself.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| {
-                let focus = this.composer_focus(cx);
+                let focus = if let Some(focus) = this.team_workbench.modal_fallback_focus() {
+                    focus
+                } else if this.team_page_open {
+                    this.team_workbench.composer_input.read(cx).focus()
+                } else {
+                    this.composer_focus(cx)
+                };
                 window.focus(&focus, cx);
             })
             .detach();

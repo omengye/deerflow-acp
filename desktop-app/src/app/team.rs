@@ -7,6 +7,7 @@ pub(super) mod client;
 pub(super) mod config_file;
 mod config_save;
 pub(super) mod events;
+mod modal;
 pub(super) mod paths;
 mod planner;
 pub(super) mod supervisor;
@@ -52,6 +53,48 @@ pub(super) fn team_process_drawer_mode(open: bool, available_main_width: f32) ->
 
 pub(super) fn single_step_auto_expand_id(task: &TaskInfo) -> Option<String> {
     (task.steps.len() == 1).then(|| task.steps[0].id.clone())
+}
+
+/// A destructive team action awaiting explicit confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TeamConfirm {
+    DeleteTeam {
+        team_id: String,
+        name: String,
+    },
+    RemoveMember {
+        team_id: String,
+        member_id: String,
+        name: String,
+    },
+}
+
+impl TeamConfirm {
+    fn is_current(&self, tw: &TeamWorkbench) -> bool {
+        let Some(team) = tw.selected_team() else {
+            return false;
+        };
+        match self {
+            Self::DeleteTeam { team_id, name } => team.id == *team_id && team.name == *name,
+            Self::RemoveMember {
+                team_id,
+                member_id,
+                name,
+            } => {
+                let Some(detail) = &tw.team_detail else {
+                    return false;
+                };
+                team.id == *team_id
+                    && detail.team.id == *team_id
+                    && detail.members.iter().any(|member| {
+                        !member.removed
+                            && member.team_id == *team_id
+                            && member.id == *member_id
+                            && member.name == *name
+                    })
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -254,7 +297,8 @@ pub(super) struct TeamWorkbench {
     pub(super) loading_job_outputs: HashSet<String>,
     pub(super) composer_input: Entity<TextInput>,
     pub(super) work: workflows::Workflows,
-    pub(super) team_dropdown_open: bool,
+    modal_focus: modal::ModalFocus,
+    pub(super) confirm: Option<TeamConfirm>,
     pub(super) expanded_steps: HashSet<String>,
     pub(super) pending_approval_count: usize,
     pub(super) escape_stop: TeamEscapeStopConfirmation,
@@ -285,7 +329,7 @@ pub(super) struct TeamWorkbench {
     pub(super) modal_team_name: Entity<TextInput>,
     pub(super) modal_team_goal: Entity<TextInput>,
     pub(super) modal_team_members: Entity<TextInput>,
-    pub(super) add_member_open: bool,
+    pub(super) add_member_team_id: Option<String>,
     pub(super) modal_member_name: Entity<TextInput>,
     pub(super) modal_member_profile: Option<String>,
     pub(super) modal_member_desc: Entity<TextInput>,
@@ -308,6 +352,7 @@ impl TeamWorkbench {
         let paths = TeamPaths::discover();
         let composer_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
+                .tab_stop(0)
                 .placeholder("给团队发消息，输入 @ 选择成员…")
                 .multi_line()
                 .submit_on_enter()
@@ -342,17 +387,18 @@ impl TeamWorkbench {
         let prof_mcp_url =
             cx.new(|cx| TextInput::new(window, cx).placeholder("可选：覆盖此节点的 mcp_url"));
         let modal_team_name =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("例如 架构评审组"));
+            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("例如 架构评审组"));
         let modal_team_goal =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("描述该团队的协作目标"));
+            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("描述该团队的协作目标"));
         let modal_team_members = cx.new(|cx| {
             TextInput::new(window, cx)
+                .tab_stop(0)
                 .placeholder("成员定义，例如 coordinator=desktop:主控, worker=worker-gpu:GPU")
         });
         let modal_member_name =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("成员名称，例如 docs-editor"));
+            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员名称，例如 docs-editor"));
         let modal_member_desc =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("成员职责描述（可选）"));
+            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员职责描述（可选）"));
 
         Self {
             paths,
@@ -369,7 +415,8 @@ impl TeamWorkbench {
             loading_job_outputs: HashSet::new(),
             composer_input,
             work: workflows::Workflows::new(window, cx),
-            team_dropdown_open: false,
+            modal_focus: modal::ModalFocus::new(cx),
+            confirm: None,
             expanded_steps: HashSet::new(),
             pending_approval_count: 0,
             escape_stop: TeamEscapeStopConfirmation::default(),
@@ -404,7 +451,7 @@ impl TeamWorkbench {
             modal_team_name,
             modal_team_goal,
             modal_team_members,
-            add_member_open: false,
+            add_member_team_id: None,
             modal_member_name,
             modal_member_profile: None,
             modal_member_desc,
@@ -476,6 +523,22 @@ impl TeamWorkbench {
     pub(super) fn selected_team(&self) -> Option<&TeamInfo> {
         let id = self.selected_team_id.as_deref()?;
         self.teams.iter().find(|team| team.id == id)
+    }
+
+    // A refresh may select a fallback team or remove a member while a dialog is open.
+    fn discard_stale_team_modals(&mut self) {
+        if self
+            .confirm
+            .as_ref()
+            .is_some_and(|action| !action.is_current(self))
+        {
+            self.confirm = None;
+        }
+        if self.add_member_team_id.is_some()
+            && self.add_member_team_id.as_ref() != self.selected_team().map(|team| &team.id)
+        {
+            self.add_member_team_id = None;
+        }
     }
 
     pub(super) fn active_members(&self) -> Vec<&client::MemberInfo> {
@@ -629,7 +692,6 @@ impl Waku {
     pub(super) fn open_team_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_page = None;
         self.team_page_open = true;
-        self.team_workbench.team_dropdown_open = false;
         let focus = self.team_workbench.composer_input.read(cx).focus();
         window.focus(&focus, cx);
         self.ensure_team_event_stream(cx);
@@ -642,9 +704,7 @@ impl Waku {
             return;
         }
         self.team_page_open = false;
-        self.team_workbench.team_dropdown_open = false;
-        self.team_workbench.create_team_open = false;
-        self.team_workbench.add_member_open = false;
+        self.team_workbench.clear_page_modals();
         self.team_workbench.escape_stop.clear();
         self.team_workbench.clear_selection();
         self.team_workbench.markdown_cache.borrow_mut().clear();
@@ -668,31 +728,12 @@ impl Waku {
 
     pub(super) fn handle_team_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tw = &mut self.team_workbench;
-        if tw.work.dialog.take().is_some() {
-            tw.escape_stop.clear();
-            cx.notify();
+        if tw.modal_open() {
+            self.dismiss_team_modal(cx);
             return;
         }
         if !tw.work.picker.is_empty() {
             tw.work.picker.clear();
-            tw.escape_stop.clear();
-            cx.notify();
-            return;
-        }
-        if tw.create_team_open {
-            tw.create_team_open = false;
-            tw.escape_stop.clear();
-            cx.notify();
-            return;
-        }
-        if tw.add_member_open {
-            tw.add_member_open = false;
-            tw.escape_stop.clear();
-            cx.notify();
-            return;
-        }
-        if tw.team_dropdown_open {
-            tw.team_dropdown_open = false;
             tw.escape_stop.clear();
             cx.notify();
             return;
@@ -1114,6 +1155,7 @@ impl Waku {
                         this.team_workbench.teams = payload.teams;
                         this.team_workbench.selected_team_id = payload.selected_team_id;
                         this.team_workbench.team_detail = payload.team_detail;
+                        this.team_workbench.discard_stale_team_modals();
                         this.team_workbench.selected_task_root = payload.selected_task_root;
                         this.team_workbench.task_snapshot = payload.task_snapshot;
                         this.team_workbench.merge_live_tool_calls_into_timeline();
@@ -1403,7 +1445,6 @@ impl Waku {
     }
 
     pub(super) fn team_open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.team_workbench.team_dropdown_open = false;
         self.team_workbench.create_team_open = true;
         self.team_workbench
             .modal_team_name
@@ -1421,7 +1462,7 @@ impl Waku {
             .modal_team_members
             .update(cx, |i, cx| i.set_content(default_spec, cx));
         let focus = self.team_workbench.modal_team_name.read(cx).focus();
-        window.focus(&focus, cx);
+        self.team_workbench.modal_focus.enter(Some(focus), window, cx);
         cx.notify();
     }
 
@@ -1506,15 +1547,71 @@ impl Waku {
         .detach();
     }
 
-    pub(super) fn team_delete_selected_team(&mut self, cx: &mut Context<Self>) {
-        let Some(team_id) = self.team_workbench.selected_team_id.clone() else {
+    /// Ask before deleting the selected team; deletion is permanent.
+    pub(super) fn team_request_delete_team(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tw = &mut self.team_workbench;
+        let Some((team_id, name)) = tw
+            .selected_team()
+            .map(|team| (team.id.clone(), team.name.clone()))
+        else {
             return;
         };
+        tw.confirm = Some(TeamConfirm::DeleteTeam { team_id, name });
+        tw.modal_focus.enter(None, window, cx);
+        cx.notify();
+    }
+
+    /// Ask before removing a member from the selected team.
+    pub(super) fn team_request_remove_member(
+        &mut self,
+        member_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tw = &mut self.team_workbench;
+        let Some(team_id) = tw.selected_team_id.clone() else {
+            return;
+        };
+        let action = TeamConfirm::RemoveMember {
+            team_id,
+            member_id,
+            name,
+        };
+        if !action.is_current(tw) {
+            return;
+        }
+        tw.confirm = Some(action);
+        tw.modal_focus.enter(None, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn team_confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.team_workbench.confirm.take() else {
+            return;
+        };
+        if !self.team_page_open || !confirm.is_current(&self.team_workbench) {
+            cx.notify();
+            return;
+        }
+        match confirm {
+            TeamConfirm::DeleteTeam { team_id, .. } => self.team_delete_team(team_id, cx),
+            TeamConfirm::RemoveMember {
+                team_id, member_id, ..
+            } => {
+                let tw = &mut self.team_workbench;
+                tw.modal_focus.return_to(tw.composer_input.read(cx).focus());
+                self.team_remove_member(team_id, member_id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn team_delete_team(&mut self, team_id: String, cx: &mut Context<Self>) {
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
         let paths = self.team_workbench.paths.clone();
-        self.team_workbench.team_dropdown_open = false;
         self.team_workbench.error = None;
         cx.notify();
 
@@ -1561,7 +1658,10 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.team_workbench.add_member_open = true;
+        let Some(team) = self.team_workbench.selected_team() else {
+            return;
+        };
+        self.team_workbench.add_member_team_id = Some(team.id.clone());
         self.team_workbench
             .modal_member_name
             .update(cx, |i, cx| i.clear(cx));
@@ -1573,14 +1673,19 @@ impl Waku {
                 self.team_workbench.profiles.first().map(|p| p.name.clone());
         }
         let focus = self.team_workbench.modal_member_name.read(cx).focus();
-        window.focus(&focus, cx);
+        self.team_workbench.modal_focus.enter(Some(focus), window, cx);
         cx.notify();
     }
 
     pub(super) fn team_add_member(&mut self, cx: &mut Context<Self>) {
-        let Some(team_id) = self.team_workbench.selected_team_id.clone() else {
+        self.team_workbench.discard_stale_team_modals();
+        let Some(team_id) = self.team_workbench.add_member_team_id.clone() else {
+            cx.notify();
             return;
         };
+        if !self.team_page_open {
+            return;
+        }
         let name = self
             .team_workbench
             .modal_member_name
@@ -1637,7 +1742,7 @@ impl Waku {
                 }
                 match res {
                     Ok(added) => {
-                        this.team_workbench.add_member_open = false;
+                        this.team_workbench.add_member_team_id = None;
 
                         this.team_workbench.notice =
                             Some(format!("已添加成员 {}", added.member.name));
@@ -1653,10 +1758,7 @@ impl Waku {
         .detach();
     }
 
-    pub(super) fn team_remove_member(&mut self, member_id: String, cx: &mut Context<Self>) {
-        let Some(team_id) = self.team_workbench.selected_team_id.clone() else {
-            return;
-        };
+    fn team_remove_member(&mut self, team_id: String, member_id: String, cx: &mut Context<Self>) {
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
@@ -2169,6 +2271,85 @@ impl Waku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn member_confirmation_requires_the_original_active_member(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let team = TeamInfo {
+                id: "alpha".into(),
+                ..Default::default()
+            };
+            tw.selected_team_id = Some(team.id.clone());
+            tw.teams.push(team.clone());
+            let member = client::MemberInfo {
+                team_id: team.id.clone(),
+                id: "m1".into(),
+                name: "worker".into(),
+                ..Default::default()
+            };
+            tw.team_detail = Some(TeamShowResponse {
+                team,
+                members: vec![member.clone()],
+                ..Default::default()
+            });
+            let remove = TeamConfirm::RemoveMember {
+                team_id: member.team_id,
+                member_id: member.id,
+                name: member.name,
+            };
+            tw.confirm = Some(remove.clone());
+            tw.discard_stale_team_modals();
+            assert_eq!(tw.confirm.as_ref(), Some(&remove));
+
+            tw.team_detail.as_mut().unwrap().members[0].removed = true;
+            tw.discard_stale_team_modals();
+            assert!(tw.confirm.is_none());
+            let row = &mut tw.team_detail.as_mut().unwrap().members[0];
+            row.removed = false;
+            row.id = "m2".into();
+            assert!(!remove.is_current(&tw));
+            tw.teams.push(TeamInfo {
+                id: "beta".into(),
+                ..Default::default()
+            });
+            tw.selected_team_id = Some("beta".into());
+            tw.team_detail.as_mut().unwrap().members[0].id = "m1".into();
+            assert!(!remove.is_current(&tw));
+        });
+    }
+
+    #[gpui::test]
+    fn team_modals_expire_on_switch_or_refresh_fallback(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            for id in ["alpha", "beta"] {
+                tw.teams.push(TeamInfo {
+                    id: id.into(),
+                    name: id.into(),
+                    ..Default::default()
+                });
+            }
+            tw.selected_team_id = Some("alpha".into());
+            tw.confirm = Some(TeamConfirm::DeleteTeam {
+                team_id: "alpha".into(),
+                name: "alpha".into(),
+            });
+            tw.discard_stale_team_modals();
+            assert!(tw.confirm.is_some());
+            tw.select_thread("beta".into(), None, cx);
+            assert!(tw.confirm.is_none());
+
+            tw.add_member_team_id = Some("beta".into());
+            tw.discard_stale_team_modals();
+            assert!(tw.add_member_team_id.is_some());
+            assert_eq!(tw.modal_fallback_focus().as_ref(), Some(&tw.modal_focus.cancel));
+            tw.selected_team_id = Some("alpha".into());
+            tw.discard_stale_team_modals();
+            assert!(tw.add_member_team_id.is_none());
+            assert!(tw.modal_fallback_focus().is_none());
+        });
+    }
 
     #[test]
     fn only_the_latest_successful_config_load_enables_saving() {

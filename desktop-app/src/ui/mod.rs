@@ -90,8 +90,12 @@ impl ActivationExt for Stateful<Div> {
         let activate = std::rc::Rc::new(activate);
         let click_activate = activate.clone();
         let key_activate = activate;
-        self.on_click(cx.listener(move |this, _, window, cx| {
-            click_activate(this, window, cx);
+        self.on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            // GPUI also synthesizes a click on key-up if focus hasn't moved.
+            // Enter and Space already activated the control on key-down.
+            if !matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                click_activate(this, window, cx);
+            }
             cx.stop_propagation();
         }))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -434,6 +438,40 @@ impl RenderOnce for ProjectNameSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn activation_fires_once_per_key_press_and_release(cx: &mut gpui::TestAppContext) {
+        struct Button {
+            focus: gpui::FocusHandle,
+            activations: usize,
+        }
+
+        impl gpui::Render for Button {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("activation-test")
+                    .size_full()
+                    .track_focus(&self.focus)
+                    .on_activation(cx, |this, _, _| this.activations += 1)
+            }
+        }
+
+        let (button, cx) = cx.add_window_view(|_, cx| Button {
+            focus: cx.focus_handle(),
+            activations: 0,
+        });
+        let focus = cx.read_entity(&button, |button, _| button.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        for (key, expected) in [("enter", 1), ("space", 2), ("ctrl-enter", 2)] {
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            cx.read_entity(&button, |button, _| assert_eq!(button.activations, expected));
+        }
+        cx.simulate_click(point(px(10.), px(10.)), gpui::Modifiers::none());
+        cx.read_entity(&button, |button, _| assert_eq!(button.activations, 3));
+    }
 
     #[gpui::test]
     fn menu_chip_preserves_text_style_overrides(cx: &mut gpui::TestAppContext) {

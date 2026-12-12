@@ -501,6 +501,40 @@ sidebar.team:
   en: Team tasks
 sidebar.local_sessions:
   en: Local chats
+sidebar.new_team_task:
+  en: New team task
+sidebar.new_local_session:
+  en: New local chat
+sidebar.team_fallback:
+  en: Team
+sidebar.delete_team_task:
+  en: Delete team task
+team.status.completed:
+  en: Completed
+team.status.running:
+  en: Running
+team.status.pending:
+  en: Waiting for the previous step
+team.status.queued:
+  en: Queued
+team.status.skipped:
+  en: Skipped
+team.status.paused:
+  en: Paused
+team.status.cancelling:
+  en: Cancelling
+team.status.needs_reply:
+  en: Waiting for your reply
+team.status.waiting_approval:
+  en: Waiting for approval
+team.status.blocked:
+  en: Blocked
+team.status.failed:
+  en: Failed
+team.status.cancelled:
+  en: Cancelled
+team.status.active:
+  en: In progress
 sidebar.options:
   en: Sidebar options
 sidebar.grouping:
