@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{Array, DocumentMut, Item, Key, Table, TableLike, Value};
 
 const MANAGED_HEADER: &str = "# DeerFlow Agent Team configuration (managed by Waku Desktop)\n";
 
@@ -26,7 +27,12 @@ pub struct TeamConfigDoc {
 /// Wrapper that keeps the parsed document out of equality checks: two configs
 /// are equal when their modeled values are equal, regardless of formatting.
 #[derive(Clone, Debug, Default)]
-struct SourceDocument(Option<DocumentMut>);
+struct SourceDocument {
+    // Keep the actual bytes for conflict detection. Formatting a DocumentMut
+    // normalizes line endings, so its rendering is not a file revision.
+    original: Option<Arc<str>>,
+    document: Arc<DocumentMut>,
+}
 
 impl PartialEq for SourceDocument {
     fn eq(&self, _: &Self) -> bool {
@@ -205,7 +211,7 @@ impl TeamConfigDoc {
             handoff_timeout_minutes: read_int(top, "handoff_timeout_minutes")?,
             log: read_string(top, "log")?,
             profiles: BTreeMap::new(),
-            source: SourceDocument(None),
+            source: SourceDocument::default(),
         };
         if let Some(item) = top.get("profiles") {
             let profiles = item
@@ -220,17 +226,53 @@ impl TeamConfigDoc {
                 doc.profiles.insert(name.to_owned(), profile);
             }
         }
-        doc.source = SourceDocument(Some(source));
+        doc.source = SourceDocument {
+            original: Some(Arc::from(input)),
+            document: Arc::new(source),
+        };
         Ok(doc)
+    }
+
+    pub(super) fn original_text(&self) -> Option<&str> {
+        self.source.original.as_deref()
+    }
+
+    /// Move the existing TOML table on rename, including its position, comments
+    /// and fields that have no controls in the settings page.
+    pub(super) fn put_profile(
+        &mut self,
+        previous: Option<&str>,
+        profile: ProfileDoc,
+    ) -> anyhow::Result<()> {
+        profile.validate()?;
+        let name = profile.name.as_str();
+        if previous != Some(name) && self.profiles.contains_key(name) {
+            bail!("节点名称 {name} 已存在，请使用其他名称");
+        }
+        if let Some(old) = previous.filter(|old| *old != name) {
+            self.profiles.remove(old);
+            let top = Arc::make_mut(&mut self.source.document).as_table_mut();
+            if let Some(profiles) = top.get_mut("profiles").and_then(Item::as_table_like_mut)
+                && let Some(key) = profiles.key(old)
+            {
+                let renamed = Key::new(name)
+                    .with_leaf_decor(key.leaf_decor().clone())
+                    .with_dotted_decor(key.dotted_decor().clone());
+                if let Some(item) = profiles.remove(old) {
+                    // A deleted profile may still be in the source document.
+                    profiles.remove(name);
+                    profiles.entry_format(&renamed).or_insert(item);
+                }
+            }
+        }
+        self.profiles.insert(profile.name.clone(), profile);
+        Ok(())
     }
 
     /// Serializes the config. When it was parsed from a file, only the modeled
     /// keys that changed are rewritten; everything else is kept verbatim.
     pub fn to_toml_string(&self) -> String {
-        let (mut document, fresh) = match &self.source.0 {
-            Some(source) => (source.clone(), false),
-            None => (DocumentMut::new(), true),
-        };
+        let mut document = (*self.source.document).clone();
         let top = document.as_table_mut();
         set_string(top, "database", &self.database);
         set_int(top, "max_active", self.max_active);
@@ -242,9 +284,7 @@ impl TeamConfigDoc {
         set_int(top, "handoff_timeout_minutes", self.handoff_timeout_minutes);
         set_string(top, "log", &self.log);
 
-        if self.profiles.is_empty() {
-            top.remove("profiles");
-        } else {
+        if !self.profiles.is_empty() || top.contains_key("profiles") {
             let profiles = top
                 .entry("profiles")
                 .or_insert_with(|| {
@@ -274,12 +314,23 @@ impl TeamConfigDoc {
             }
         }
 
-        let body = document.to_string();
-        if fresh {
-            format!("{MANAGED_HEADER}{body}")
-        } else {
-            body
+        let mut body = document.to_string();
+        let Some(original) = self.original_text() else {
+            return format!("{MANAGED_HEADER}{body}");
+        };
+        if !original.ends_with('\n') && body.ends_with('\n') {
+            body.pop();
         }
+        if original.starts_with('\u{feff}') && !body.starts_with('\u{feff}') {
+            body.insert(0, '\u{feff}');
+        }
+        if original
+            .split_once('\n')
+            .is_some_and(|(line, _)| line.ends_with('\r'))
+        {
+            body = body.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        body
     }
 }
 
@@ -326,7 +377,12 @@ fn write_profile(table: &mut dyn TableLike, profile: &ProfileDoc) {
     set_string(table, "workspace", &profile.workspace);
     // agent-team treats an omitted permission as `ask`; don't add the key just
     // because the editor filled in that default.
-    if profile.permission != "ask" || table.contains_key("permission") {
+    if profile.permission != "ask"
+        || table
+            .get("permission")
+            .and_then(Item::as_str)
+            .is_some_and(|p| !p.is_empty())
+    {
         set_string(table, "permission", &profile.permission);
     }
     set_int(table, "start_timeout_seconds", profile.start_timeout_seconds);
@@ -382,11 +438,14 @@ fn replace_value(table: &mut dyn TableLike, key: &str, mut value: Value) {
     }
 }
 
-/// Empty strings remove the key, matching how agent-team treats an omitted key.
+/// An explicit empty value can carry a comment. Only remove a key on an edit.
 fn set_string(table: &mut dyn TableLike, key: &str, value: &str) {
-    if value.trim().is_empty() {
+    if table.get(key).and_then(Item::as_str) == Some(value) {
+        return;
+    }
+    if value.is_empty() {
         table.remove(key);
-    } else if table.get(key).and_then(Item::as_str) != Some(value) {
+    } else {
         replace_value(table, key, Value::from(value));
     }
 }
@@ -404,10 +463,6 @@ fn set_int(table: &mut dyn TableLike, key: &str, value: Option<i64>) {
 }
 
 fn set_string_array(table: &mut dyn TableLike, key: &str, values: &[String]) {
-    if values.is_empty() {
-        table.remove(key);
-        return;
-    }
     let unchanged = table.get(key).and_then(Item::as_array).is_some_and(|array| {
         array.len() == values.len()
             && array
@@ -415,32 +470,38 @@ fn set_string_array(table: &mut dyn TableLike, key: &str, values: &[String]) {
                 .zip(values)
                 .all(|(current, wanted)| current.as_str() == Some(wanted.as_str()))
     });
-    if !unchanged {
+    if unchanged {
+        return;
+    }
+    if values.is_empty() {
+        table.remove(key);
+    } else {
         let array: Array = values.iter().map(String::as_str).collect();
         replace_value(table, key, Value::Array(array));
     }
 }
 
 pub fn load_tokens(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
-    if !path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("读取节点 Token 存储失败: {}", path.display()))?;
-    if raw.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    serde_json::from_str(&raw)
-        .with_context(|| format!("解析节点 Token 存储失败: {}", path.display()))
+    Ok(load_token_file(path)?.1)
 }
 
-pub fn save_tokens(path: &Path, tokens: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(tokens)?;
-    std::fs::write(path, body)?;
-    Ok(())
+pub(super) fn load_token_file(
+    path: &Path,
+) -> anyhow::Result<(Option<String>, BTreeMap<String, String>)> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, BTreeMap::new())),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取节点 Token 存储失败: {}", path.display()));
+        }
+    };
+    let tokens = if raw.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_str(&raw)
+            .with_context(|| format!("解析节点 Token 存储失败: {}", path.display()))?
+    };
+    Ok((Some(raw), tokens))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,6 +718,54 @@ description = "secondary"
         assert_eq!(reparsed.profiles["c"].description, "新节点");
         assert_eq!(reparsed.profiles["a"].workspace, "ws2");
         assert_eq!(reparsed.profiles.len(), 2);
+    }
+
+    #[test]
+    fn preserve_empty_values_comments_and_windows_line_endings() {
+        let input = concat!(
+            "max_active = 4 # limit\r\n",
+            "\r\n[profiles.a]\r\n",
+            "description = '' # intentionally empty\r\n",
+            "permission = \"\" # defaults to ask\r\n",
+            "args = [\r\n  # no extra flags\r\n]\r\n",
+            "env = [] # no overrides"
+        );
+        let mut doc = TeamConfigDoc::parse(input).unwrap();
+        assert_eq!(doc.to_toml_string(), input);
+        doc.profiles.get_mut("a").unwrap().permission = "ask".into();
+        doc.max_active = Some(6);
+        assert_eq!(doc.to_toml_string(), input.replace("4 #", "6 #"));
+    }
+
+    #[test]
+    fn profile_rename_moves_the_original_table_without_rebuilding_it() {
+        let input = concat!(
+            "# first profile\n[profiles.a] # primary\n",
+            "# preserve escapes\ndescription = \"caf\\u00e9\"\n",
+            "args = [\n  '--debug', # flag\n]\n",
+            "env = [] # keep me\n",
+            "future_setting = true\n",
+            "\n[profiles.b]\npermission = 'deny'\n",
+        );
+        let mut doc = TeamConfigDoc::parse(input).unwrap();
+        let mut profile = doc.profiles["a"].clone();
+        profile.name = "a.b".into();
+        doc.put_profile(Some("a"), profile).unwrap();
+        let out = doc.to_toml_string();
+        assert_eq!(out, input.replace("[profiles.a]", "[profiles.\"a.b\"]"));
+        assert_eq!(TeamConfigDoc::parse(&out).unwrap(), doc);
+        assert_eq!(doc.original_text(), Some(input));
+    }
+
+    #[test]
+    fn duplicate_profile_never_replaces_a_different_node() {
+        let input = "[profiles.a]\npermission = 'ask'\n[profiles.b]\npermission = 'deny'\n";
+        let mut doc = TeamConfigDoc::parse(input).unwrap();
+        let mut collision = doc.profiles["a"].clone();
+        collision.name = "b".into();
+        assert!(doc.put_profile(Some("a"), collision.clone()).is_err());
+        assert!(doc.put_profile(None, collision).is_err());
+        assert_eq!(doc.to_toml_string(), input);
     }
 
     #[test]

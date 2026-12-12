@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) mod client;
 pub(super) mod config_file;
+mod config_save;
 pub(super) mod events;
 pub(super) mod paths;
 mod planner;
@@ -16,7 +17,7 @@ use client::{
     JobInfo, JobResultDetail, ProfileInfo, Stage, TaskInfo, TeamCliClient, TeamInfo,
     TeamShowResponse, ToolCallInfo,
 };
-use config_file::{CommandShell, TeamConfigDoc, load_tokens, save_tokens};
+use config_file::{CommandShell, TeamConfigDoc, load_tokens};
 use events::{TeamEventStream, TeamStreamSignal};
 use futures::StreamExt as _;
 use paths::TeamPaths;
@@ -207,6 +208,37 @@ impl TeamRequests {
     }
 }
 
+// Only a successful load for this visit may enable Save. Polling the team
+// timeline is independent and never grants permission to write the editor.
+#[derive(Default, PartialEq, Eq)]
+enum ConfigEditor {
+    #[default]
+    Closed,
+    Loading(Uuid),
+    Failed(String),
+    Ready,
+    Saving,
+}
+
+impl ConfigEditor {
+    fn begin_load(&mut self) -> Option<Uuid> {
+        if *self == Self::Saving {
+            return None;
+        }
+        let request = Uuid::new_v4();
+        *self = Self::Loading(request);
+        Some(request)
+    }
+
+    fn finish_load(&mut self, request: Uuid, error: Option<String>) -> bool {
+        if *self != Self::Loading(request) {
+            return false;
+        }
+        *self = error.map_or(Self::Ready, Self::Failed);
+        true
+    }
+}
+
 pub(super) struct TeamWorkbench {
     pub(super) paths: TeamPaths,
     pub(super) supervisor: TeamSupervisor,
@@ -230,9 +262,7 @@ pub(super) struct TeamWorkbench {
     pub(super) drawer_selection: TranscriptSelection,
     pub(super) markdown_cache: RefCell<HashMap<String, MarkdownView>>,
     pub(super) config_doc: TeamConfigDoc,
-    /// Why the config file could not be loaded. Saving is blocked while set so
-    /// the editor's blank stand-in never overwrites the user's real config.
-    pub(super) config_load_error: Option<String>,
+    config_editor: ConfigEditor,
     pub(super) config_tokens: BTreeMap<String, String>,
     pub(super) selected_profile_name: Option<String>,
     pub(super) profile_mode_remote: bool,
@@ -347,7 +377,7 @@ impl TeamWorkbench {
             drawer_selection: TranscriptSelection::default(),
             markdown_cache: RefCell::new(HashMap::new()),
             config_doc: TeamConfigDoc::default(),
-            config_load_error: None,
+            config_editor: ConfigEditor::default(),
             config_tokens: BTreeMap::new(),
             selected_profile_name: None,
             profile_mode_remote: false,
@@ -588,22 +618,7 @@ struct TeamRefreshPayload {
     task_snapshot: Option<TaskInfo>,
     answer_output: Option<JobResultDetail>,
     config_doc: TeamConfigDoc,
-    config_load_error: Option<String>,
-    tokens: BTreeMap<String, String>,
     pending_approval_count: usize,
-}
-
-/// Loads the team config for the editor, reporting a load failure instead of
-/// silently substituting an empty config.
-fn load_config_for_editor(path: &std::path::Path) -> (TeamConfigDoc, Option<String>) {
-    match TeamConfigDoc::load_for_editor(path) {
-        Ok(doc) => (doc, None),
-        Err(err) => (TeamConfigDoc::default(), Some(format!("{err:#}"))),
-    }
-}
-
-fn config_load_error_message(err: &str) -> String {
-    format!("无法读取团队配置，已禁止保存以免覆盖原文件。请修正配置文件后重新打开设置：{err}")
 }
 
 impl Waku {
@@ -927,8 +942,7 @@ impl Waku {
                 .spawn(async move {
                     paths.ensure_initialized()?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
-                    let (config_doc, config_load_error) =
-                        load_config_for_editor(&paths.config_path);
+                    let config_doc = TeamConfigDoc::load_for_editor(&paths.config_path)?;
                     let (serve_state, serve_logs) = supervisor.snapshot();
 
                     let Some(bin) = paths.agent_team_bin.clone() else {
@@ -955,13 +969,11 @@ impl Waku {
                             task_snapshot: None,
                             answer_output: None,
                             config_doc,
-                            config_load_error,
-                            tokens,
                             pending_approval_count: 0,
                         });
                     };
 
-                    let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens.clone());
+                    let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     let profiles = cli.list_profiles().unwrap_or_else(|_| Vec::new());
                     let teams = cli.list_teams()?;
 
@@ -1037,8 +1049,6 @@ impl Waku {
                         task_snapshot,
                         answer_output,
                         config_doc,
-                        config_load_error,
-                        tokens,
                         pending_approval_count,
                     })
                 })
@@ -1110,8 +1120,6 @@ impl Waku {
                         this.team_workbench.pending_approval_count = payload.pending_approval_count;
                         if this.settings_page != Some(SettingsPage::Team) {
                             this.team_workbench.config_doc = payload.config_doc;
-                            this.team_workbench.config_load_error = payload.config_load_error;
-                            this.team_workbench.config_tokens = payload.tokens;
                         }
                         if this.team_page_open || this.team_workbench.has_active_threads() {
                             this.ensure_team_event_stream(cx);
@@ -1694,15 +1702,21 @@ impl Waku {
         self.team_workbench
             .prof_token_value
             .update(cx, |i, cx| i.set_masked(true, cx));
+        let Some(request) = self.team_workbench.config_editor.begin_load() else {
+            return;
+        };
+        self.team_workbench.error = None;
+        self.team_workbench.notice = None;
         let paths = self.team_workbench.paths.clone();
         let supervisor = self.team_workbench.supervisor.clone();
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let loaded = cx
+            let loaded: anyhow::Result<_> = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = paths.ensure_initialized();
-                    let (doc, load_error) = load_config_for_editor(&paths.config_path);
-                    let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
+                    paths.ensure_initialized()?;
+                    let doc = TeamConfigDoc::load(&paths.config_path)?;
+                    let tokens = load_tokens(&paths.tokens_path)?;
                     if let Some(bin) = paths.agent_team_bin.as_ref() {
                         if let Ok(index) = TeamCliClient::new(
                             bin.clone(),
@@ -1715,19 +1729,24 @@ impl Waku {
                         }
                     }
                     let (serve_state, serve_logs) = supervisor.snapshot();
-                    (doc, tokens, serve_state, serve_logs, load_error)
+                    Ok((doc, tokens, serve_state, serve_logs))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.team_workbench.config_doc = loaded.0;
-                this.team_workbench.config_tokens = loaded.1;
-                this.team_workbench.serve_state = loaded.2;
-                this.team_workbench.serve_logs = loaded.3;
-                if let Some(err) = &loaded.4 {
-                    this.team_workbench.error = Some(config_load_error_message(err));
+                if this.settings_page != Some(SettingsPage::Team) {
+                    return;
                 }
-                this.team_workbench.config_load_error = loaded.4;
-                this.sync_config_drawer_inputs(cx);
+                let error = loaded.as_ref().err().map(|err| format!("{err:#}"));
+                if !this.team_workbench.config_editor.finish_load(request, error) {
+                    return;
+                }
+                if let Ok((doc, tokens, state, logs)) = loaded {
+                    this.team_workbench.config_doc = doc;
+                    this.team_workbench.config_tokens = tokens;
+                    this.team_workbench.serve_state = state;
+                    this.team_workbench.serve_logs = logs;
+                    this.sync_config_drawer_inputs(cx);
+                }
                 cx.notify();
             });
         })
@@ -1738,7 +1757,7 @@ impl Waku {
         let doc = &self.team_workbench.config_doc;
         let listen = doc.mcp_listen.clone();
         let mcp_url = doc.mcp_url.clone();
-        let max_active = doc.max_active.unwrap_or(4).to_string();
+        let max_active = doc.max_active.filter(|v| *v != 0).unwrap_or(4).to_string();
         self.team_workbench
             .cfg_mcp_listen
             .update(cx, |i, cx| i.set_content(listen, cx));
@@ -1908,13 +1927,15 @@ impl Waku {
     }
 
     pub(super) fn team_save_config(&mut self, restart_serve: bool, cx: &mut Context<Self>) {
-        if let Some(err) = &self.team_workbench.config_load_error {
-            self.team_workbench.error = Some(config_load_error_message(err));
-            cx.notify();
+        if self.settings_page != Some(SettingsPage::Team)
+            || self.team_workbench.config_editor != ConfigEditor::Ready
+            || self.team_workbench.busy()
+        {
             return;
         }
         let mut doc = self.team_workbench.config_doc.clone();
-        let mut tokens = self.team_workbench.config_tokens.clone();
+        let original_tokens = self.team_workbench.config_tokens.clone();
+        let mut tokens = original_tokens.clone();
 
         doc.mcp_listen = self
             .team_workbench
@@ -1939,6 +1960,7 @@ impl Waku {
             .to_owned();
         if !max_raw.is_empty() {
             match max_raw.parse::<i64>() {
+                Ok(4) if matches!(doc.max_active, None | Some(0)) => {}
                 Ok(v) if v > 0 => doc.max_active = Some(v),
                 _ => {
                     self.team_workbench.error = Some("最大并发数必须是正整数".to_owned());
@@ -1963,11 +1985,6 @@ impl Waku {
                 .and_then(|old| doc.profiles.get(old))
                 .cloned()
                 .unwrap_or_default();
-            if let Some(old) = &self.team_workbench.selected_profile_name
-                && old != &prof_name
-            {
-                doc.profiles.remove(old);
-            }
             profile.name = prof_name.clone();
             profile.description = self
                 .team_workbench
@@ -2032,15 +2049,18 @@ impl Waku {
                     .trim()
                     .to_owned();
                 profile.remote_url.clear();
-                profile.token_env.clear();
+                if !profile.args.iter().any(|arg| arg == "--remote") {
+                    profile.token_env.clear();
+                }
             }
-            if let Err(err) = profile.validate() {
+            if let Err(err) = doc.put_profile(
+                self.team_workbench.selected_profile_name.as_deref(),
+                profile,
+            ) {
                 self.team_workbench.error = Some(err.to_string());
                 cx.notify();
                 return;
             }
-            doc.profiles.insert(prof_name.clone(), profile);
-            self.team_workbench.selected_profile_name = Some(prof_name);
         }
 
         let Some(generation) = self.team_workbench.requests.begin(false) else {
@@ -2048,48 +2068,59 @@ impl Waku {
         };
         let paths = self.team_workbench.paths.clone();
         let supervisor = self.team_workbench.supervisor.clone();
-        let toml_text = doc.to_toml_string();
-        let saved_tokens = tokens.clone();
+        self.team_workbench.config_editor = ConfigEditor::Saving;
         self.team_workbench.error = None;
         self.team_workbench.notice = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res: anyhow::Result<(ServeState, Vec<String>, Vec<ProfileInfo>)> = cx
+            let res: anyhow::Result<_> = cx
                 .background_executor()
                 .spawn(async move {
-                    paths.ensure_initialized()?;
-                    let bin=paths.agent_team_bin.clone().ok_or_else(||anyhow::anyhow!("找不到 agent-team，无法校验配置"))?;
-                    // Keep relative paths anchored at the real configuration directory.
-                    let candidate=paths.config_path.with_extension(format!("{}.toml",Uuid::new_v4()));
-                    std::fs::write(&candidate,&toml_text)?;
-                    let validated=TeamCliClient::new(bin.clone(),candidate.clone(),tokens.clone()).validate_config();
-                    let _=std::fs::remove_file(&candidate);
-                    let validated=validated.map_err(|err|anyhow::anyhow!("配置校验失败：{err}"))?;
-                    let old_tokens=load_tokens(&paths.tokens_path).unwrap_or_default();
-                    let old_toml=std::fs::read(&paths.config_path)?;
-                    save_tokens(&paths.tokens_path,&tokens)?;
-                    let apply=(||->anyhow::Result<()>{
-                        std::fs::write(&paths.config_path,&toml_text)?;
-                        let cli=TeamCliClient::new(bin.clone(),paths.config_path.clone(),tokens.clone());
-                        if cli.validate_config()?!=validated {anyhow::bail!("配置回读结果不一致");}
-                        if restart_serve && !matches!(supervisor.snapshot().0,ServeState::RunningExternal) {
-                            supervisor.restart(&bin,&paths.config_path,&tokens)?;
+                    let bin = paths
+                        .agent_team_bin
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("找不到 agent-team，无法校验配置"))?;
+                    let mut restore_service = false;
+                    let saved = config_save::save_checked(
+                        &paths,
+                        &doc,
+                        &original_tokens,
+                        &tokens,
+                        |path| {
+                            TeamCliClient::new(bin.clone(), path.to_owned(), tokens.clone())
+                                .validate_config()
+                        },
+                        || {
+                            if !restart_serve {
+                                return Ok(());
+                            }
+                            let state = supervisor.snapshot().0;
+                            if matches!(state, ServeState::RunningExternal) {
+                                return Ok(());
+                            }
+                            restore_service = matches!(state, ServeState::RunningManaged { .. });
+                            supervisor.restart(bin, &paths.config_path, &tokens)?;
                             std::thread::sleep(Duration::from_millis(350));
-                            if let ServeState::Failed(reason)=supervisor.snapshot().0 {anyhow::bail!("{reason}");}
-                        }
-                        Ok(())
-                    })();
-                    if let Err(err)=apply{
-                        std::fs::write(&paths.config_path,old_toml)?;
-                        save_tokens(&paths.tokens_path,&old_tokens)?;
-                        if matches!(supervisor.snapshot().0,ServeState::Failed(_)) && restart_serve {
-                            supervisor.start(&bin,&paths.config_path,&old_tokens)?;
-                        }
-                        return Err(err);
+                            if let ServeState::Failed(reason) = supervisor.snapshot().0 {
+                                anyhow::bail!("{reason}");
+                            }
+                            Ok(())
+                        },
+                    );
+                    // Only restore a service we stopped, and only when both
+                    // on-disk inputs still match the previous configuration.
+                    if let Err(save_error) = &saved
+                        && restore_service
+                        && std::fs::read_to_string(&paths.config_path).ok().as_deref()
+                            == doc.original_text()
+                        && load_tokens(&paths.tokens_path).is_ok_and(|t| t == original_tokens)
+                        && let Err(err) = supervisor.start(bin, &paths.config_path, &original_tokens)
+                    {
+                        anyhow::bail!("保存失败（{save_error:#}），恢复协调器失败（{err:#}）");
                     }
-                    let (serve_state, serve_logs) = supervisor.snapshot();
-                    Ok((serve_state, serve_logs, validated))
+                    let (saved_doc, profiles) = saved?;
+                    Ok((saved_doc, tokens, supervisor.snapshot(), profiles))
                 })
                 .await;
 
@@ -2097,10 +2128,14 @@ impl Waku {
                 if !this.team_workbench.requests.finish(false, generation) {
                     return;
                 }
+                this.team_workbench.config_editor = ConfigEditor::Ready;
                 match res {
-                    Ok((serve_state, serve_logs, profiles)) => {
-                        this.team_workbench.config_doc = doc;
+                    Ok((saved_doc, saved_tokens, (serve_state, serve_logs), profiles)) => {
+                        this.team_workbench.config_doc = saved_doc;
                         this.team_workbench.config_tokens = saved_tokens;
+                        if !prof_name.is_empty() {
+                            this.team_workbench.selected_profile_name = Some(prof_name);
+                        }
                         this.team_workbench.serve_state = serve_state;
                         this.team_workbench.serve_logs = serve_logs;
                         if !profiles.is_empty() {
@@ -2121,7 +2156,7 @@ impl Waku {
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(err.to_string());
+                        this.team_workbench.error = Some(format!("{err:#}"));
                         cx.notify();
                     }
                 }
@@ -2134,6 +2169,28 @@ impl Waku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_successful_config_load_enables_saving() {
+        let mut editor = ConfigEditor::default();
+        let first = editor.begin_load().unwrap();
+        let second = editor.begin_load().unwrap();
+        assert!(!editor.finish_load(first, None));
+        assert!(editor == ConfigEditor::Loading(second));
+        assert!(editor.finish_load(second, Some("bad TOML".into())));
+        assert!(!editor.finish_load(first, None));
+        assert!(matches!(editor, ConfigEditor::Failed(_)));
+
+        let retry = editor.begin_load().unwrap();
+        assert!(editor.finish_load(retry, None));
+        assert!(editor == ConfigEditor::Ready);
+        let reopen = editor.begin_load().unwrap();
+        assert!(editor != ConfigEditor::Ready);
+        assert!(!editor.finish_load(retry, None));
+        assert!(editor.finish_load(reopen, None));
+        editor = ConfigEditor::Saving;
+        assert!(editor.begin_load().is_none());
+    }
 
     #[test]
     fn team_composer_action_state_covers_send_preparing_stop_stopping() {

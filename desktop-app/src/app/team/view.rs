@@ -4,7 +4,7 @@ use super::super::composer::{
 };
 use super::super::deerflow_settings::df_button;
 use super::super::*;
-use super::{ProcessDrawerMode, TeamComposerAction, team_process_drawer_mode};
+use super::{ConfigEditor, ProcessDrawerMode, TeamComposerAction, team_process_drawer_mode};
 use super::config_file::{CommandShell, gateway_command_preview};
 use super::supervisor::ServeState;
 
@@ -2281,6 +2281,37 @@ impl Waku {
         let tw = &self.team_workbench;
         let busy = tw.busy();
 
+        // Do not expose a previous visit's inputs while loading or a blank
+        // form on error. Both save commands also check readiness on dispatch.
+        if tw.config_editor != ConfigEditor::Ready {
+            let status = div()
+                .mt(px(12.0))
+                .text_size(sp(13.0))
+                .text_color(theme.text_secondary);
+            return match &tw.config_editor {
+                ConfigEditor::Failed(err) => status
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(div().text_color(theme.danger).child(format!(
+                        "无法读取团队配置，已禁止保存。请修正文件后重新加载。{err}"
+                    )))
+                    .child(df_button(
+                        "team-cfg-retry",
+                        "重新加载",
+                        false,
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.team_load_config_editor(cx),
+                    )),
+                ConfigEditor::Saving => status.child("正在校验并保存团队配置…"),
+                _ => status.child("正在加载团队配置…"),
+            }
+            .into_any_element();
+        }
+
         let (dot_color, serve_label) = match &tw.serve_state {
             ServeState::RunningManaged { .. } => {
                 let listen = if tw.config_doc.mcp_listen.trim().is_empty() {
@@ -2683,6 +2714,17 @@ impl Waku {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
+                    .when(tw.error.is_some(), |row| {
+                        row.child(df_button(
+                            "team-cfg-reload",
+                            "放弃修改并重新加载",
+                            busy,
+                            false,
+                            theme,
+                            cx,
+                            |this, _, cx| this.team_load_config_editor(cx),
+                        ))
+                    })
                     .child(df_button(
                         "team-cfg-save",
                         "仅保存并校验",

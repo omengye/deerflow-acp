@@ -79,12 +79,19 @@ impl TeamPaths {
     pub fn ensure_initialized(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.default_workspace)?;
-        if !self.config_path.exists() {
+        if !self.config_path.try_exists()? {
             if let Some(parent) = self.config_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let content = self.initial_config_toml();
-            std::fs::write(&self.config_path, content)?;
+            // Another window may have initialized (or edited) the file since
+            // try_exists. Publish a complete default without replacing it.
+            let file =
+                super::config_save::stage_file(&self.config_path, &self.initial_config_toml())?;
+            if let Err(err) = file.persist_noclobber(&self.config_path)
+                && err.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(err.error.into());
+            }
         }
         Ok(())
     }
