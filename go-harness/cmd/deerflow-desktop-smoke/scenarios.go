@@ -475,14 +475,27 @@ func (s *smoke) run() {
 	object(array(changed["models"])[0])["display_name"] = "Applied smoke model"
 	applied := w.deerflow("save-and-apply", changed)
 	saved = object(applied["document"])
-	need(object(array(saved["models"])[0])["display_name"] == "Applied smoke model" && str(object(applied["status"])["apply_error"]) == "", "save-and-apply failed")
+	status := object(applied["status"])
+	need(object(array(saved["models"])[0])["display_name"] == "Applied smoke model" && str(status["apply_error"]) == "" && status["hot_reloaded"] == true, "model-only edit did not hot reload")
+	state = s.settled()
+	need(state["config_revision"] == saved["config_revision"] && state["applied_generation"].(float64) > generation.(float64), "hot reload did not apply the new revision")
+	need(containsID(a.rpc("session/list", obj{})["sessions"], "sessionId", original), "hot reload lost the original ACP session")
+	s.log("Model hot reload keeps the existing ACP connection usable", obj{})
+
+	// A non-model change still needs a restart. Exercise both paths so a
+	// dropped connection on reload cannot masquerade as a successful apply.
+	generation = state["applied_generation"]
+	changed = clone(saved)
+	object(changed["runtime"])["run_timeout_seconds"] = 600
+	applied = w.deerflow("save-and-apply", changed)
+	saved = object(applied["document"])
+	status = object(applied["status"])
+	need(object(saved["runtime"])["run_timeout_seconds"] == float64(600) && str(status["apply_error"]) == "" && status["hot_reloaded"] != true, "runtime change did not request a restart")
 	state = s.settled()
 	checkDeletedSkill()
 	checkGlobalMemory()
 	need(state["config_revision"] == saved["config_revision"], "runtime did not apply saved revision")
-	if generation != nil {
-		need(state["applied_generation"].(float64) > generation.(float64), "apply generation did not advance")
-	}
+	need(state["applied_generation"].(float64) > generation.(float64), "restart generation did not advance")
 	select {
 	case <-a.process.done:
 	case <-time.After(15 * time.Second):

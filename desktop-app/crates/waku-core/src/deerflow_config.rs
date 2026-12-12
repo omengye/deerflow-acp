@@ -48,22 +48,29 @@ struct DataDirectoryBinding {
 
 fn runtime_data_directory(user_data: &Path) -> Result<PathBuf> {
     let binding_path = user_data.join("config/runtime-data.json");
-    let file = match std::fs::File::open(&binding_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if user_data
-                .join("config/go-harness-state/harness.db")
-                .is_file()
-                || user_data.join("data/go-harness/harness.db").is_file()
-            {
-                bail!(
-                    "DeerFlow 数据目录绑定缺失，但历史数据库仍存在；为保护历史会话，已停止启动，请恢复 runtime-data.json"
-                );
-            }
-            return Ok(user_data.join("config/go-harness-state"));
+    let mut binding = std::fs::File::open(&binding_path);
+    let missing = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
+    if binding.as_ref().is_err_and(missing) {
+        let canonical = user_data.join("config/go-harness-state");
+        let legacy = user_data.join("data/go-harness/harness.db").is_file();
+        if !legacy && !canonical.join("harness.db").is_file() {
+            return Ok(canonical);
         }
-        Err(error) => return Err(error).context("无法读取 DeerFlow 数据目录绑定"),
-    };
+        // First launch creates the canonical DB before publishing its binding
+        // atomically. A concurrent status poll can see the DB in that gap.
+        // Once a DB exists, only a fully validated binding may select it.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !legacy && binding.as_ref().is_err_and(missing) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            binding = std::fs::File::open(&binding_path);
+        }
+        if binding.as_ref().is_err_and(missing) {
+            bail!(
+                "DeerFlow 数据目录绑定缺失，但历史数据库仍存在；为保护历史会话，已停止启动，请恢复 runtime-data.json"
+            );
+        }
+    }
+    let file = binding.context("无法读取 DeerFlow 数据目录绑定")?;
     let mut bytes = Vec::new();
     file.take(8193).read_to_end(&mut bytes)?;
     if bytes.len() > 8192 {
@@ -1563,6 +1570,30 @@ mod tests {
         )
         .unwrap();
         assert!(runtime_data_directory(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_start_waits_for_the_binding_without_adopting_an_unbound_database() {
+        let root = std::env::temp_dir().join(format!("deerflow-bind-{}", uuid::Uuid::new_v4()));
+        let store = root.join("config/go-harness-state");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("harness.db"), b"history").unwrap();
+        let binding = root.join("config/runtime-data.json");
+        let staged = root.join("config/new-binding");
+        std::fs::write(&staged, br#"{"data_dir":"config/go-harness-state"}"#).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(40));
+                std::fs::rename(&staged, &binding).unwrap();
+            });
+            assert_eq!(runtime_data_directory(&root).unwrap(), store);
+        });
+        std::fs::remove_file(&binding).unwrap();
+        let err = runtime_data_directory(&root).unwrap_err();
+        assert!(err.to_string().contains("runtime-data.json"));
+        assert!(!binding.exists());
+        assert_eq!(std::fs::read(store.join("harness.db")).unwrap(), b"history");
         std::fs::remove_dir_all(root).unwrap();
     }
 
