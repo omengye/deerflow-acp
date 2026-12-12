@@ -31,6 +31,43 @@ func TestTeamPermissionUsesTheBoundMCPOrigin(t *testing.T) {
 	}
 }
 
+func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
+	s := &Service{PermissionMode: harness.PermissionModeOff, decisions: map[string]harness.PermissionDecision{}}
+	x := harness.Session{ID: "member", ApprovalMode: harness.ApprovalTeamTools}
+	calls := 0
+	for _, req := range []harness.PermissionRequest{
+		{ToolName: "bash", TrustedBuiltin: true},
+		{ToolName: "web_search", TrustedBuiltin: true},
+		{ToolName: "notify", MCPServer: "messages", MCPTool: "notify"},
+	} {
+		for i := 0; i < 2; i++ {
+			d, err := s.executionPermission(t.Context(), "owner", x, req, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+				calls++
+				if i == 1 {
+					return harness.RejectOnce, nil
+				}
+				return harness.AllowOnce, nil
+			})
+			if err != nil || (i == 0 && d != harness.AllowOnce) || (i == 1 && d != harness.RejectOnce) {
+				t.Fatalf("%s call %d: %v, %v", req.ToolName, i, d, err)
+			}
+		}
+	}
+	if calls != 6 || len(s.decisions) != 0 {
+		t.Fatal("team decision was cached or skipped")
+	}
+	if d, fixed := s.configuredPermission(x, harness.PermissionRequest{ToolName: "read_file", TrustedBuiltin: true}); !fixed || d != harness.AllowOnce {
+		t.Fatal("baseline workspace read required a profile grant")
+	}
+	if _, fixed := s.configuredPermission(x, harness.PermissionRequest{ToolName: "read_file", MCPServer: "other"}); fixed {
+		t.Fatal("MCP tool bypassed the coordinator using a built-in name")
+	}
+	x.Mode = "plan"
+	if d, fixed := s.configuredPermission(x, harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true}); !fixed || d != harness.RejectOnce {
+		t.Fatal("plan mode allowed command execution")
+	}
+}
+
 func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
 	s := &Service{PermissionMode: harness.PermissionModeOff, decisions: map[string]harness.PermissionDecision{}}
 	x := harness.Session{ID: "review", ApprovalMode: harness.ApprovalTeam}

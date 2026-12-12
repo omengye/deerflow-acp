@@ -344,7 +344,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 	}
 	return func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (out einoengine.RunExtensions, err error) {
 		memoryStore := hostMemory
-		if req.Session.ApprovalMode == harness.ApprovalTeam {
+		if req.Session.TeamControlled() {
 			memoryStore = nil // isolated reviews neither consume nor populate personal memory
 		}
 		defer func() {
@@ -371,7 +371,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 		}
 		state := extensionState{Version: 1, SandboxPolicy: policyHash, ExternalACPPolicy: acpPolicy, ToolPolicy: toolPolicy, MemoryPolicy: memoryPolicy, ExtractionEnabled: cfg.MemoryExtraction}
-		if req.Session.ApprovalMode == harness.ApprovalTeam {
+		if req.Session.TeamControlled() {
 			state.MemoryPolicy, state.ExtractionEnabled = "", false
 		}
 		state.MemoryGuidanceVersion = 1

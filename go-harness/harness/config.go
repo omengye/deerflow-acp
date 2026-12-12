@@ -35,7 +35,14 @@ const (
 	// ApprovalTeam asks the attached coordinator for each tool effect. Only
 	// narrowly defined native observation tools can proceed without it.
 	ApprovalTeam = "team_controlled"
+	// ApprovalTeamTools forwards all tool decisions to the member's coordinator.
+	// Like ApprovalTeam, it never caches a grant or attaches personal memory.
+	ApprovalTeamTools = "team_tools"
 )
+
+func (x Session) TeamControlled() bool {
+	return x.ApprovalMode == ApprovalTeam || x.ApprovalMode == ApprovalTeamTools
+}
 
 // ConfigValue describes an allowlisted choice without exposing provider secrets.
 type ConfigValue struct {

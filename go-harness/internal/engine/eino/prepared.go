@@ -370,7 +370,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.ApprovalMode == harness.ApprovalTeam, readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
+	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)

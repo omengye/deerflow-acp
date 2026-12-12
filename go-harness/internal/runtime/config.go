@@ -100,6 +100,7 @@ func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
 		{Value: harness.ApprovalRejectAlways, Name: "Reject restricted tools"},
 		{Value: harness.ApprovalReadOnly, Name: "Local read-only tools", Description: "Trusted built-in workspace and memory inspection tools are permitted."},
 		{Value: harness.ApprovalTeam, Name: "Team task approvals", Description: "The attached coordinator authorizes individual tool calls."},
+		{Value: harness.ApprovalTeamTools, Name: "Team member tools", Description: "Route tool approvals to the attached team coordinator."},
 	}})
 	if s.Settings.EnableSubagents {
 		value := "off"
@@ -198,7 +199,7 @@ func (s *Service) clearDecisions(owner, id string) {
 // Permission policy is applied before cached user choices. MCP annotations and
 // namespaced tool names cannot impersonate these reserved built-in local tools.
 func configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
-	if x.ApprovalMode != harness.ApprovalTeam && (x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly) {
+	if !x.TeamControlled() && (x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly) {
 		if !p.TrustedBuiltin {
 			return harness.RejectOnce, true
 		}
@@ -209,7 +210,7 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 			return harness.RejectOnce, true
 		}
 	}
-	if x.ApprovalMode == harness.ApprovalTeam {
+	if x.TeamControlled() {
 		if p.TrustedBuiltin {
 			switch p.ToolName {
 			case "read_file", "list_directory", "search_files", "ls", "glob", "grep":
@@ -225,6 +226,10 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 			case "send_member", "read_team_context", "read_team_result":
 				return "", false // the scoped coordinator grants one-use access
 			}
+		}
+		// Built-in workspace reads stay available after a task returns to review.
+		if x.ApprovalMode == harness.ApprovalTeamTools && x.Mode != "plan" {
+			return "", false
 		}
 		return harness.RejectOnce, true
 	}
@@ -245,7 +250,7 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 }
 
 func (s *Service) configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
-	if x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly || x.ApprovalMode == harness.ApprovalTeam {
+	if x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly || x.TeamControlled() {
 		return configuredPermission(x, p)
 	}
 	if harness.ExplicitApproval(p) {

@@ -550,13 +550,13 @@ func (s *Service) executionPermission(ctx context.Context, owner string, config 
 	}
 	key := owner + "/" + config.ID + "/" + fmt.Sprintf("%x", sha256.Sum256(data))
 	decision, cached := s.configuredPermission(config, p)
-	if !cached && config.ApprovalMode != harness.ApprovalTeam && !harness.ExplicitApproval(p) {
+	if !cached && !config.TeamControlled() && !harness.ExplicitApproval(p) {
 		s.mu.Lock()
 		decision, cached = s.decisions[key]
 		s.mu.Unlock()
 	}
 	decision, err = resolveToolPermission(ctx, p, decision, cached, approve)
-	if config.ApprovalMode == harness.ApprovalTeam && decision == harness.AllowAlways {
+	if config.TeamControlled() && decision == harness.AllowAlways {
 		decision = harness.RejectOnce
 	}
 	if err != nil {
@@ -570,7 +570,7 @@ func (s *Service) executionPermission(ctx context.Context, owner string, config 
 	default:
 		return "", executionInvalid("invalid execution permission decision")
 	}
-	if config.ApprovalMode != harness.ApprovalTeam && !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
+	if !config.TeamControlled() && !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
 		s.mu.Lock()
 		s.decisions[key] = decision
 		s.mu.Unlock()

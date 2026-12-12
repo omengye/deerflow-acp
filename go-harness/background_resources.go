@@ -159,7 +159,7 @@ func executionMCPResources(ctx context.Context, manager *mcp.Manager, req harnes
 // desktop programs, host recipes and every other session keep their exact
 // generation.
 func rebindableClientMCP(req harness.RunRequest, ref *harness.MCPResourceRef) bool {
-	return req.Session.ApprovalMode == harness.ApprovalTeam && ref.HostRecipeID == "" && ref.Descriptor.Version == 1
+	return req.Session.TeamControlled() && ref.HostRecipeID == "" && ref.Descriptor.Version == 1
 }
 
 func acquireRebound(ctx context.Context, manager *mcp.Manager, ref harness.MCPResourceRef, pinned string) (*mcp.Lease, error) {
