@@ -53,6 +53,13 @@ pub(super) fn single_step_auto_expand_id(task: &TaskInfo) -> Option<String> {
     (task.steps.len() == 1).then(|| task.steps[0].id.clone())
 }
 
+/// A destructive team action awaiting explicit confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TeamConfirm {
+    DeleteTeam { team_id: String, name: String },
+    RemoveMember { member_id: String, name: String },
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum TeamPendingOp {
     #[default]
@@ -223,6 +230,7 @@ pub(super) struct TeamWorkbench {
     pub(super) composer_input: Entity<TextInput>,
     pub(super) work: workflows::Workflows,
     pub(super) team_dropdown_open: bool,
+    pub(super) confirm: Option<TeamConfirm>,
     pub(super) expanded_steps: HashSet<String>,
     pub(super) pending_approval_count: usize,
     pub(super) escape_stop: TeamEscapeStopConfirmation,
@@ -337,6 +345,7 @@ impl TeamWorkbench {
             composer_input,
             work: workflows::Workflows::new(window, cx),
             team_dropdown_open: false,
+            confirm: None,
             expanded_steps: HashSet::new(),
             pending_approval_count: 0,
             escape_stop: TeamEscapeStopConfirmation::default(),
@@ -642,6 +651,12 @@ impl Waku {
         }
         if !tw.work.picker.is_empty() {
             tw.work.picker.clear();
+            tw.escape_stop.clear();
+            cx.notify();
+            return;
+        }
+        if tw.confirm.is_some() {
+            tw.confirm = None;
             tw.escape_stop.clear();
             cx.notify();
             return;
@@ -1474,6 +1489,53 @@ impl Waku {
             });
         })
         .detach();
+    }
+
+    /// Ask before deleting the selected team; deletion is permanent.
+    pub(super) fn team_request_delete_team(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tw = &mut self.team_workbench;
+        let Some((team_id, name)) = tw
+            .selected_team()
+            .map(|team| (team.id.clone(), team.name.clone()))
+        else {
+            return;
+        };
+        tw.confirm = Some(TeamConfirm::DeleteTeam { team_id, name });
+        window.focus(&tw.work.cancel_focus, cx);
+        cx.notify();
+    }
+
+    /// Ask before removing a member from the selected team.
+    pub(super) fn team_request_remove_member(
+        &mut self,
+        member_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tw = &mut self.team_workbench;
+        tw.confirm = Some(TeamConfirm::RemoveMember { member_id, name });
+        window.focus(&tw.work.cancel_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn team_confirm_pending_action(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.team_workbench.confirm.take() else {
+            return;
+        };
+        match confirm {
+            TeamConfirm::DeleteTeam { team_id, .. } => {
+                // Only delete the team the user confirmed, even if the
+                // selection changed while the dialog was open.
+                if self.team_workbench.selected_team_id.as_deref() == Some(team_id.as_str()) {
+                    self.team_delete_selected_team(cx);
+                }
+            }
+            TeamConfirm::RemoveMember { member_id, .. } => {
+                self.team_remove_member(member_id, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn team_delete_selected_team(&mut self, cx: &mut Context<Self>) {

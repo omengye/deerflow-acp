@@ -432,6 +432,7 @@ impl Render for Waku {
             .children(image_preview)
             .children(task_switcher)
             .children(credential_editor)
+            .children(self.render_team_modals(cx))
             .children(self.render_thread_dialog(cx))
             .into_any_element();
 

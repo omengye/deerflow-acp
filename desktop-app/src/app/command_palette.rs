@@ -990,7 +990,7 @@ impl Waku {
             })
             .chain(self.team_workbench.work.threads.iter().enumerate().map(|(order, thread)| {
                 let team = self.team_workbench.teams.iter().find(|t| t.id == thread.team_id)
-                    .map_or("团队", |t| t.name.as_str());
+                    .map_or_else(|| tr!("sidebar.team_fallback"), |t| t.name.clone());
                 let detail = format!("{team} · @{}",thread.member_name);
                 CommandPaletteItem {
                     section: PaletteSection::Tasks,
