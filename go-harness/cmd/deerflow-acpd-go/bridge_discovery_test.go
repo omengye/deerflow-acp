@@ -133,34 +133,10 @@ func TestExistingRustBridgeGoDaemonDiscovery(t *testing.T) {
 			if out := invoke("--manage", `{"operation":"daemon.status"}`); !bytes.Contains(out, []byte(`"config_revision"`)) || bytes.Contains(out, []byte(ep.Token)) {
 				t.Fatal("missing config identity or credential-bearing management response")
 			}
-			proxy := command(ctx, "--no-auto-start")
-			in, err := proxy.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			out, err := proxy.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var diagnostics bytes.Buffer
-			proxy.Stderr = &diagnostics
-			if err := proxy.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				_ = in.Close()
-				if proxy.ProcessState == nil {
-					_ = proxy.Process.Kill()
-					_ = proxy.Wait()
-				}
-			}()
-			acp := &rpcClient{in: in, out: json.NewDecoder(out)}
+			acp, finish := startV1Proxy(t, ctx, command(ctx, "--no-auto-start"))
 			acp.success(t, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
 			acp.success(t, "session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}})
-			_ = in.Close()
-			if err := proxy.Wait(); err != nil {
-				t.Fatalf("ACP proxy: %v %s", err, diagnostics.String())
-			}
+			finish()
 			if out := invoke("--stop-daemon", ""); !bytes.Contains(out, []byte("stopped")) {
 				t.Fatalf("stop: %s", out)
 			}

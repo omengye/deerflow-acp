@@ -719,27 +719,7 @@ func TestExistingRustBridge(t *testing.T) {
 		t.Fatalf("Bridge daemon status: %s", out)
 	}
 	proxy := exec.CommandContext(ctx, bridge, "--no-auto-start", "--runtime-dir", runtimeDir, "--data-dir", ep.DataDir)
-	in, err := proxy.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := proxy.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var diagnostics bytes.Buffer
-	proxy.Stderr = &diagnostics
-	if err = proxy.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = in.Close()
-		if proxy.ProcessState == nil {
-			_ = proxy.Process.Kill()
-			_ = proxy.Wait()
-		}
-	}()
-	acp := &rpcClient{in: in, out: json.NewDecoder(out)}
+	acp, finish := startV1Proxy(t, ctx, proxy)
 	initialized := acp.success(t, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
 	var capabilities struct {
 		Meta struct {
@@ -797,10 +777,7 @@ func TestExistingRustBridge(t *testing.T) {
 	if repeat := acp.request(t, "_deerflow/history/fork", forkRequest); len(repeat.Error) == 0 {
 		t.Fatal("Bridge fork retry resurrected the deleted target")
 	}
-	_ = in.Close()
-	if err = proxy.Wait(); err != nil {
-		t.Fatalf("Bridge proxy: %v %s", err, diagnostics.String())
-	}
+	finish()
 	invoke("--stop-daemon", "")
 	p.wait(t, true)
 }

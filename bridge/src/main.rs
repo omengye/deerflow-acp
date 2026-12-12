@@ -4,7 +4,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -15,6 +15,7 @@ mod data_directory;
 mod gateway;
 mod remote;
 mod stdio;
+mod v1;
 mod v2;
 #[cfg(windows)]
 mod windows_daemon;
@@ -852,31 +853,6 @@ fn connect_proxy(cli: &Cli, path: &Path) -> Result<TcpStream> {
     }
 }
 
-fn proxy(mut stream: TcpStream, first_frame: &[u8]) -> Result<()> {
-    stream.write_all(first_frame)?;
-    let mut upload = stream.try_clone()?;
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        let _ = io::copy(&mut input, &mut upload);
-        let _ = upload.shutdown(Shutdown::Write);
-    });
-
-    let mut output = io::stdout().lock();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(size) => {
-                output.write_all(&buffer[..size])?;
-                output.flush()?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
 fn management_request(endpoint: &Endpoint, request: &[u8]) -> Result<String> {
     if request.is_empty() {
         return Err("management request is empty".into());
@@ -1014,7 +990,7 @@ async fn run_local_mode(cli: &Cli, path: &Path) -> Result<()> {
                 return Ok(());
             };
             match version {
-                stdio::Version::One => proxy(stream, &first_frame),
+                stdio::Version::One => v1::run(stream, &first_frame).await,
                 stdio::Version::Two => {
                     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
                     stream.set_nonblocking(true)?;

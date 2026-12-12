@@ -52,6 +52,15 @@ waits for the client to catch up, while a client stalled for 30 seconds is
 disconnected. Prompt cancellation interrupts admission without closing other
 requests on the connection. Admitted events remain ordered before replies.
 
+For the local ACP v1 relay, closing stdin signals the end of client input.
+The Bridge half-closes the connection to the daemon and allows up to three
+seconds for the remaining output to reach stdout. Keep reading stdout until EOF
+before waiting for the Bridge process. A stalled shutdown returns a nonzero
+exit code and leaves the shared daemon running. This deadline only applies
+after stdin EOF, so idle connections can remain open. Set
+`DEER_FLOW_ACP_PROXY_TRACE=1` to log shutdown milestones and byte counts to
+stderr without logging message contents.
+
 `--manage` forwards one JSON request on stdin through authenticated DFACP/1
 MANAGE. Host-approved MCP commands can be passed with repeated absolute
 `--mcp-allow-command` paths, and host-approved streamable HTTP MCP servers can
