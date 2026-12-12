@@ -42,7 +42,8 @@ func TestRoleAttemptTransactionFenceAndDescendantIsolation(t *testing.T) {
 			t.Fatalf("%s=%v want %v: %v", tc.id, got, tc.want, err)
 		}
 	}
-	a, err := c.BeginAttempt(ctx, "parent", time.Minute)
+	limit := 2 * timeLease
+	a, err := c.BeginAttempt(ctx, "parent", limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,11 +58,11 @@ func TestRoleAttemptTransactionFenceAndDescendantIsolation(t *testing.T) {
 	if err = check(); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(7 * time.Second)
+	now = now.Add(timeLease + time.Second)
 	if err = check(); !errors.Is(err, ErrAttemptConflict) {
 		t.Fatalf("expired role accepted: %v", err)
 	}
-	newAttempt, err := c.BeginAttempt(ctx, "parent", time.Minute)
+	newAttempt, err := c.BeginAttempt(ctx, "parent", limit)
 	if err != nil {
 		t.Fatal(err)
 	}

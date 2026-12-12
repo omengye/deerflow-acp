@@ -192,43 +192,58 @@ func (s *Service) onTransition(ctx context.Context, tx *sql.Tx, before, after *b
 			if !state.joined {
 				return errors.New("background: terminal transition before attempt cleanup")
 			}
-			if s.config.Budgets == nil {
-				return harness.ErrBackgroundUnavailable
-			}
-			if after.Status == bt.StatusCompleted || after.Status == bt.StatusFailed || after.Status == bt.StatusCanceled {
-				if err = persistExecutionFailureTx(ctx, tx, scope, state.executionErr); err != nil {
-					return err
-				}
-			}
-			if err = s.config.Budgets.CommitAttemptTx(ctx, tx, scope, string(after.Status)); err != nil {
+			expired, err := s.tasks.LeaseExpiredTx(ctx, tx, b.TaskID, before.Attempt)
+			if err != nil {
 				return err
 			}
-			if !state.failed && (after.Status == bt.StatusWaitingInput || after.Status == bt.StatusSuspended || after.Status == bt.StatusCompleted) {
-				if b.ExecutorKey == ds.ExecutorKey && after.Status != bt.StatusCompleted {
-					key := b.TaskID + "/checkpoint"
-					write, staged := state.writes[key]
-					if staged && (write.Delete || len(write.Data) == 0) {
-						return errors.New("background: native pause has no runner checkpoint")
-					}
-					if !staged {
-						var size int
-						if err = tx.QueryRowContext(ctx, "SELECT length(payload) FROM eino_checkpoints WHERE id=?", key).Scan(&size); err != nil || size == 0 {
-							return errors.New("background: native pause has no runner checkpoint")
-						}
+			if expired {
+				if after.Status != bt.StatusPending && after.Status != bt.StatusFailed && after.Status != bt.StatusCanceled {
+					return bt.ErrLeaseLost
+				}
+				if state.executionErr != nil {
+					if err = persistExecutionFailureTx(ctx, tx, scope, state.executionErr); err != nil {
+						return err
 					}
 				}
-				for key, write := range state.writes {
-					// Pausing keeps the native runner checkpoint; completion can
-					// consume it. Failure/cancellation preserve prior bytes.
-					if write.Delete {
-						if after.Status == bt.StatusCompleted {
-							err = s.store.DeleteCheckpointTx(ctx, tx, key)
-						}
-					} else if after.Status != bt.StatusCompleted {
-						err = s.store.SetCheckpointTx(ctx, tx, key, write.Data)
-					}
-					if err != nil {
+			} else {
+				if s.config.Budgets == nil {
+					return harness.ErrBackgroundUnavailable
+				}
+				if after.Status == bt.StatusCompleted || after.Status == bt.StatusFailed || after.Status == bt.StatusCanceled {
+					if err = persistExecutionFailureTx(ctx, tx, scope, state.executionErr); err != nil {
 						return err
+					}
+				}
+				if err = s.config.Budgets.CommitAttemptTx(ctx, tx, scope, string(after.Status)); err != nil {
+					return err
+				}
+				if !state.failed && (after.Status == bt.StatusWaitingInput || after.Status == bt.StatusSuspended || after.Status == bt.StatusCompleted) {
+					if b.ExecutorKey == ds.ExecutorKey && after.Status != bt.StatusCompleted {
+						key := b.TaskID + "/checkpoint"
+						write, staged := state.writes[key]
+						if staged && (write.Delete || len(write.Data) == 0) {
+							return errors.New("background: native pause has no runner checkpoint")
+						}
+						if !staged {
+							var size int
+							if err = tx.QueryRowContext(ctx, "SELECT length(payload) FROM eino_checkpoints WHERE id=?", key).Scan(&size); err != nil || size == 0 {
+								return errors.New("background: native pause has no runner checkpoint")
+							}
+						}
+					}
+					for key, write := range state.writes {
+						// Pausing keeps the native runner checkpoint; completion can
+						// consume it. Failure/cancellation preserve prior bytes.
+						if write.Delete {
+							if after.Status == bt.StatusCompleted {
+								err = s.store.DeleteCheckpointTx(ctx, tx, key)
+							}
+						} else if after.Status != bt.StatusCompleted {
+							err = s.store.SetCheckpointTx(ctx, tx, key, write.Data)
+						}
+						if err != nil {
+							return err
+						}
 					}
 				}
 			}

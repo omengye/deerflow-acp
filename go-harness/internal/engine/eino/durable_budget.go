@@ -38,7 +38,7 @@ func (b *runBudget) reserveDurable(ctx context.Context, estimate int64, encoded,
 		if err == nil {
 			err = durablebudget.ErrConflict
 		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 		defer cancel()
 		_, settleErr := r.settleContext(cleanup, true, nil)
 		return nil, nil, errors.Join(b.classify(err), settleErr)

@@ -296,7 +296,7 @@ func (m *toolMiddleware) finish(ctx context.Context, tc *adk.ToolContext, conten
 	}
 	var settleErr error
 	if value, ok := m.grants.LoadAndDelete(tc); ok {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 		_, settleErr = m.budget.ledger.Settle(cleanup, value.(durablebudget.Reservation), durablebudget.Settlement{Complete: true})
 		cancel()
 		if settleErr != nil {
@@ -701,7 +701,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 		}
 		var settleErr error
 		if externalReservation != nil {
-			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 			usage, err := externalReservation.settleContext(settleCtx, toolErr == nil, nil)
 			settleErr = err
 			if settleErr == nil {
@@ -736,7 +736,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			return "", errors.Join(err, emitErr)
 		}
 		if err == nil && externalCommit != nil {
-			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 			commitErr := externalCommit(commitCtx)
 			cancel()
 			if commitErr != nil {

@@ -19,7 +19,7 @@ var ErrTimeLimit = errors.New("subagent cumulative time limit reached")
 var ErrAttemptBusy = errors.New("subagent already has an active time lease")
 var ErrAttemptConflict = harness.ErrSubagentLeaseLost
 
-const timeLease = 6 * time.Second
+const timeLease = 30 * time.Second
 
 // Attempt reserves time before work begins. The invocation's elapsed total
 // includes this reservation. Clean teardown settles actual elapsed time;
@@ -175,7 +175,7 @@ func (a *Attempt) Remaining() time.Duration {
 	}
 	return max(0, a.remaining-max(0, a.controller.now().Sub(a.started)))
 }
-func (a *Attempt) HeartbeatInterval() time.Duration { return timeLease / 3 }
+func (a *Attempt) HeartbeatInterval() time.Duration { return timeLease / 6 }
 
 // Activity counts the union of parallel work of one kind, rather than summing
 // all concurrent tool durations and presenting them as wall time.

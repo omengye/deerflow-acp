@@ -14,7 +14,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 )
 
-func realLedgerFixture(t *testing.T, limits harness.BudgetLimits, clock func() time.Time, executor *fixtureExecutor) (*Service, *budget.Ledger, *LedgerAdapter) {
+func realLedgerFixture(t *testing.T, limits harness.BudgetLimits, clock func() time.Time, executor bt.Executor) (*Service, *budget.Ledger, *LedgerAdapter) {
 	t.Helper()
 	var service *Service
 	var ledger *budget.Ledger
@@ -309,5 +309,92 @@ func TestBudgetMonitorPreservesPersistenceFailureWhenExecutorSwallowsCancel(t *t
 	}
 	if got.Status != "failed" || !strings.Contains(got.Error, "budget monitor fixture persistence") || !strings.Contains(got.Error, "unavailable accounting storage") {
 		t.Fatalf("monitor persistence fault became successful cancellation: %+v", got)
+	}
+}
+
+type policyFixtureExecutor struct {
+	*fixtureExecutor
+	policy bt.LeaseExpiryPolicy
+}
+
+func (e *policyFixtureExecutor) LeaseExpiryPolicy() bt.LeaseExpiryPolicy { return e.policy }
+
+func TestJoinedUncommittedAttemptLeaseExpiryDoesNotLivelock(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     bt.LeaseExpiryPolicy
+		wantStatus string
+	}{
+		{name: "retry", policy: bt.LeaseExpiryRetry, wantStatus: "pending"},
+		{name: "fail", policy: bt.LeaseExpiryFail, wantStatus: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s *Service
+			var ledger *budget.Ledger
+			var runs atomic.Int32
+			base := &fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+				runs.Add(1)
+				scope, ok := ScopeFromContext(ctx)
+				if !ok {
+					return nil, budget.ErrScope
+				}
+				grant, err := ledger.ReserveModel(ctx, BudgetScope(scope), budget.ModelRequest{OperationID: task.Spec.ID + "/model", Digest: "fixture", InputTokens: 10, MaxOutputTokens: 20})
+				if err != nil {
+					return nil, err
+				}
+				if _, err = ledger.MarkDispatched(ctx, grant); err != nil {
+					return nil, err
+				}
+				if err = s.CheckpointsForAttempt().Set(ctx, task.Spec.ID+"/checkpoint", []byte("unsafe-new")); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("fixture joined failure")
+			}}
+			s, ledger, _ = realLedgerFixture(t, harness.BudgetLimits{MaxTokens: 100}, nil, &policyFixtureExecutor{fixtureExecutor: base, policy: tc.policy})
+			task := submitFixture(t, s, submission("parent", "expired-joined-"+tc.name))
+			ctx := context.Background()
+			if err := s.store.Set(ctx, task.ID+"/checkpoint", []byte("prior-safe")); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.manager.Execute(ctx, task.ID); !errors.Is(err, budget.ErrUnknown) {
+				t.Fatalf("expected unsettled commit failure, got %v", err)
+			}
+			if _, err := s.store.DB().Exec("UPDATE eino_background_tasks SET lease_expires_at=1 WHERE id=?", task.ID); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.Get(ctx, actor("parent"), task.ID)
+			if err != nil {
+				t.Fatalf("expired joined attempt livelocked Get: %v", err)
+			}
+			if got.Status != tc.wantStatus || !strings.Contains(got.Error, "fixture joined failure") {
+				t.Fatalf("expired joined task=%+v want status=%s", got, tc.wantStatus)
+			}
+			listed, err := s.List(ctx, actor("parent"), "", 10)
+			if err != nil || len(listed) != 1 || listed[0].Status != tc.wantStatus {
+				t.Fatalf("expired joined attempt List=%+v err=%v", listed, err)
+			}
+			data, ok, err := s.store.Get(ctx, task.ID+"/checkpoint")
+			if err != nil || !ok || string(data) != "prior-safe" {
+				t.Fatalf("staged checkpoint promoted on lease expiry: %q ok=%v err=%v", data, ok, err)
+			}
+			if countRows(t, s.store, "harness_background_child_leases") != 0 {
+				t.Fatal("expired attempt retained child lease")
+			}
+			if tc.policy == bt.LeaseExpiryRetry {
+				if err := s.manager.Execute(ctx, task.ID); err != nil {
+					t.Fatalf("retry execute commit failed: %v", err)
+				}
+				if runs.Load() != 1 {
+					t.Fatalf("unsettled expired attempt re-entered executor: runs=%d", runs.Load())
+				}
+				retried, err := s.Get(ctx, actor("parent"), task.ID)
+				if err != nil {
+					t.Fatalf("get after blocked retry: %v", err)
+				}
+				if retried.Status != "failed" || (!strings.Contains(retried.Error, budget.ErrScope.Error()) && !strings.Contains(retried.Error, budget.ErrUnknown.Error())) {
+					t.Fatalf("unsettled expired attempt bypassed budget gate on retry: %+v", retried)
+				}
+			}
+		})
 	}
 }

@@ -77,3 +77,14 @@ func (s *TaskStore) CheckAttemptTx(ctx context.Context, tx *sql.Tx, id string, a
 	}
 	return nil
 }
+
+// LeaseExpiredTx reports whether the persisted task row's active attempt lease
+// has already expired according to the store's clock. Call inside a transition
+// hook before the updated task snapshot is written.
+func (s *TaskStore) LeaseExpiredTx(ctx context.Context, tx *sql.Tx, id string, attempt int64) (bool, error) {
+	r, err := loadTask(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	return attempt >= 1 && r.task.Attempt == attempt && r.task.Status == bt.StatusRunning && r.lease <= s.now().UnixNano(), nil
+}

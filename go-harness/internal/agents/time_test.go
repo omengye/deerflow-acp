@@ -128,7 +128,8 @@ func TestConcurrentRoleAdmissionsPreserveHeartbeatAtThirteenCalls(t *testing.T) 
 		}
 		time.Sleep(time.Millisecond)
 	}
-	clock.Add(int64(2 * time.Second))
+	step := attempts[0].HeartbeatInterval()
+	clock.Add(int64(step))
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ func TestConcurrentRoleAdmissionsPreserveHeartbeatAtThirteenCalls(t *testing.T) 
 			t.Fatalf("lease failed under bounded writer contention: %v", err)
 		}
 	}
-	clock.Add(int64(4 * time.Second))
+	clock.Add(int64(timeLease - step))
 	for _, a := range attempts {
 		if err := a.Check(ctx); err != nil {
 			t.Fatalf("queued heartbeat did not extend beyond the original cutoff: %v", err)
@@ -167,11 +168,12 @@ func TestControllerTimeSettlementExcludesSuspensionAndUnionsActivity(t *testing.
 			if err = c.Register(ctx, invocation("a"), 1, 1); err != nil {
 				t.Fatal(err)
 			}
-			a, err := c.BeginAttempt(ctx, "a", 30*time.Second)
+			limit := 5 * timeLease
+			a, err := c.BeginAttempt(ctx, "a", limit)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = c.BeginAttempt(ctx, "a", 30*time.Second); !errors.Is(err, ErrAttemptBusy) {
+			if _, err = c.BeginAttempt(ctx, "a", limit); !errors.Is(err, ErrAttemptBusy) {
 				t.Fatalf("duplicate start=%v", err)
 			}
 			first, second := a.Activity("queue"), a.Activity("queue")
@@ -184,10 +186,10 @@ func TestControllerTimeSettlementExcludesSuspensionAndUnionsActivity(t *testing.
 			if err = a.Heartbeat(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if a.Remaining() != 28*time.Second {
+			if a.Remaining() != limit-2*time.Second {
 				t.Fatalf("elapsed attempt time was not subtracted: %v", a.Remaining())
 			}
-			if elapsed, _ := c.Elapsed(ctx, "a"); elapsed != 8*time.Second {
+			if elapsed, _ := c.Elapsed(ctx, "a"); elapsed != 2*time.Second+timeLease {
 				t.Fatalf("no ahead reservation: %v", elapsed)
 			}
 			now = now.Add(time.Second)
@@ -213,11 +215,11 @@ func TestControllerTimeSettlementExcludesSuspensionAndUnionsActivity(t *testing.
 				}
 				c.now = func() time.Time { return now }
 			}
-			a, err = c.BeginAttempt(ctx, "a", 30*time.Second)
+			a, err = c.BeginAttempt(ctx, "a", limit)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if a.Remaining() != 27*time.Second {
+			if a.Remaining() != limit-3*time.Second {
 				t.Fatalf("charged approval pause or reset role time: %v", a.Remaining())
 			}
 			now = now.Add(time.Second)
@@ -314,7 +316,8 @@ func TestControllerCrashRetainsReservedTimeAndFencesOldAttempt(t *testing.T) {
 	if err = c.Register(ctx, invocation("a"), 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	old, err := c.BeginAttempt(ctx, "a", 30*time.Second)
+	limit := 5 * timeLease
+	old, err := c.BeginAttempt(ctx, "a", limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,15 +327,15 @@ func TestControllerCrashRetainsReservedTimeAndFencesOldAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	c = newController()
-	if _, err = c.BeginAttempt(ctx, "a", 30*time.Second); !errors.Is(err, ErrAttemptBusy) {
+	if _, err = c.BeginAttempt(ctx, "a", limit); !errors.Is(err, ErrAttemptBusy) {
 		t.Fatalf("unexpired lease reused: %v", err)
 	}
-	now = now.Add(7 * time.Second)
-	a, err := c.BeginAttempt(ctx, "a", 30*time.Second)
+	now = now.Add(timeLease + time.Second)
+	a, err := c.BeginAttempt(ctx, "a", limit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Remaining() != 22*time.Second {
+	if a.Remaining() != limit-(2*time.Second+timeLease) {
 		t.Fatalf("crash reset time: %v", a.Remaining())
 	}
 	endModel()
@@ -349,7 +352,7 @@ func TestControllerCrashRetainsReservedTimeAndFencesOldAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if clock.Elapsed != 9*time.Second || clock.Unconfirmed != 6*time.Second || clock.Activities["model"] != 2*time.Second {
+	if clock.Elapsed != 3*time.Second+timeLease || clock.Unconfirmed != timeLease || clock.Activities["model"] != 2*time.Second {
 		t.Fatalf("crash timing=%+v", clock)
 	}
 }
@@ -370,22 +373,23 @@ func TestControllerRepeatedCrashCannotResetTimeLimit(t *testing.T) {
 	if err = c.Register(ctx, invocation("a"), 1, 1); err != nil {
 		t.Fatal(err)
 	}
+	limit := timeLease + timeLease/2
 	for attempt := 0; attempt < 3; attempt++ {
-		_, err = c.BeginAttempt(ctx, "a", 10*time.Second)
+		_, err = c.BeginAttempt(ctx, "a", limit)
 		if attempt < 2 && err != nil {
 			t.Fatal(err)
 		}
 		if attempt == 2 && !errors.Is(err, ErrTimeLimit) {
 			t.Fatalf("crashes restored time budget: %v", err)
 		}
-		now = now.Add(7 * time.Second)
+		now = now.Add(timeLease + time.Second)
 		c, err = NewController(store.DB())
 		if err != nil {
 			t.Fatal(err)
 		}
 		c.now = func() time.Time { return now }
 	}
-	if elapsed, err := c.Elapsed(ctx, "a"); err != nil || elapsed != 10*time.Second {
+	if elapsed, err := c.Elapsed(ctx, "a"); err != nil || elapsed != limit {
 		t.Fatalf("elapsed=%v error=%v", elapsed, err)
 	}
 }

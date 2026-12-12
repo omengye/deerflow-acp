@@ -372,9 +372,11 @@ func (m *trackedModel) providerOptions(opts []model.Option) []model.Option {
 	return result
 }
 
+const persistenceCleanupTimeout = 15 * time.Second
+
 func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete bool) error {
 	finishedAt := time.Now()
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 	defer cancel()
 	var contextWindow *int
 	if m.role && m.nativeEndpoint {

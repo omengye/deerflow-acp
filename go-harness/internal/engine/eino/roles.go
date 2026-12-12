@@ -617,7 +617,7 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 			return
 		}
 		if err := attempt.RecordState(tracked, "running", nil); err != nil {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(tracked), 5*time.Second)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(tracked), persistenceCleanupTimeout)
 			err = errors.Join(err, attempt.Finish(cleanup))
 			cancel()
 			generator.Send(&adk.AgentEvent{AgentName: r.spec.Name, Err: err})
@@ -663,7 +663,7 @@ func (r *timedRole) forward(ctx context.Context, run func(context.Context, adk.R
 		// joined and every late storage/receipt error has been observed.
 		private.closeAndWait()
 		leaseErr := stopMonitor()
-		cleanup, stopCleanup := context.WithTimeout(context.WithoutCancel(tracked), 5*time.Second)
+		cleanup, stopCleanup := context.WithTimeout(context.WithoutCancel(tracked), persistenceCleanupTimeout)
 		settleErr := attempt.Finish(cleanup)
 		terminal = errors.Join(terminal, private.failure(), leaseErr, settleErr)
 		// An admission fence can observe the durable stop before the polling
