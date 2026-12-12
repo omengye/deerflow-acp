@@ -20,6 +20,7 @@ function Get-DeerFlowInstallerFiles {
     $required = @(
         'deerflow-desktop.exe', 'waku-daemon.exe', 'deerflow-acp.exe',
         'deerflow-acpd.exe', 'deerflow-config-go.exe', 'deerflow-acp-go.exe',
+        'agent-team.exe', 'resources\agent-team-default.toml', 'resources\agent-team.md',
         'deerflow-skill-go.exe', 'deerflow-control-go.exe', 'deerflow-channel-wechat.exe', 'deerflow-channel-feishu.exe',
         'deerflow-wsl-helper-linux-amd64', 'deerflow-wsl-helper-linux-amd64.sha256',
         'deerflow-wsl-helper-linux-amd64.json', 'README.txt', 'FORK.md',

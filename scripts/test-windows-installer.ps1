@@ -31,6 +31,7 @@ function Write-FixtureManifest {
 try {
     foreach ($relative in @(
         'deerflow-desktop.exe', 'waku-daemon.exe', 'deerflow-acp.exe', 'deerflow-acpd.exe',
+        'agent-team.exe', 'resources\agent-team-default.toml', 'resources\agent-team.md',
         'deerflow-config-go.exe', 'deerflow-acp-go.exe', 'deerflow-skill-go.exe',
         'deerflow-control-go.exe', 'deerflow-channel-wechat.exe', 'deerflow-channel-feishu.exe',
         'deerflow-wsl-helper-linux-amd64', 'deerflow-wsl-helper-linux-amd64.sha256',
@@ -59,7 +60,7 @@ try {
     ((Get-FileHash -LiteralPath "$package-source.zip").Hash.ToLowerInvariant() + '  package with spaces-source.zip') |
         Set-Content -LiteralPath "$package-source.zip.sha256" -Encoding ascii
     $files = @(Get-DeerFlowInstallerFiles $package)
-    Assert-Installer ($files.Count -eq 23) 'complete input manifest including both channel plugins, resources and licenses'
+    Assert-Installer ($files.Count -eq 26 -and $files -contains 'agent-team.exe') 'complete input manifest including the team coordinator, channel plugins, resources and licenses'
     Set-Content -LiteralPath "$package-source.zip.sha256" -Value 'wrong'
     Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'source ZIP checksum mismatch'
     ((Get-FileHash -LiteralPath "$package-source.zip").Hash.ToLowerInvariant() + '  package with spaces-source.zip') |
@@ -78,14 +79,15 @@ try {
             Remove-Item -LiteralPath (Join-Path $package 'user-data')
         }
     }
-    $binary = Join-Path $package 'deerflow-acpd.exe'
-    $original = [IO.File]::ReadAllBytes($binary)
-    Add-Content -LiteralPath $binary -Value 'tampered'
-    Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'checksum mismatch'
-    [IO.File]::WriteAllBytes($binary, $original)
-    Remove-Item -LiteralPath $binary
-    Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'missing or empty: deerflow-acpd.exe'
-    [IO.File]::WriteAllBytes($binary, $original)
+    foreach ($name in @('deerflow-acpd.exe', 'agent-team.exe')) {
+        $binary = Join-Path $package $name
+        $original = [IO.File]::ReadAllBytes($binary)
+        Add-Content -LiteralPath $binary -Value 'tampered'
+        Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'checksum mismatch'
+        Remove-Item -LiteralPath $binary
+        Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } "missing or empty: $name"
+        [IO.File]::WriteAllBytes($binary, $original)
+    }
     $manifestPath = Join-Path $package 'PACKAGE_FILES.sha256'
     Add-Content -LiteralPath $manifestPath -Value (('b' * 64) + '  ../outside.txt')
     Assert-InstallerFailure { Get-DeerFlowInstallerFiles $package } 'Unsafe or duplicate'
@@ -136,7 +138,7 @@ try {
         $baseName = ($args | Where-Object { $_ -like '/DOutputBaseName=*' }).Substring(17)
         $include = ($args | Where-Object { $_ -like '/DFileList=*' }).Substring(11)
         $contents = Get-Content -LiteralPath $include -Raw
-        Assert-Installer ($contents -match 'deerflow-acpd.exe' -and $contents -notmatch 'user-data' -and $contents -notmatch 'recursesubdirs') 'compiler consumes explicit frozen files'
+        Assert-Installer ($contents -match 'deerflow-acpd.exe' -and $contents -match 'agent-team\.exe' -and $contents -notmatch 'user-data' -and $contents -notmatch 'recursesubdirs') 'compiler consumes explicit frozen files'
         Set-Content -LiteralPath (Join-Path $outputDir "$baseName.exe") -Value 'fixture installer, not executable'
         'Compiler fixture diagnostic output must not leak into the returned filename.'
         $global:LASTEXITCODE = 0
@@ -206,36 +208,39 @@ try {
             Set-Content -LiteralPath $sentinel -Value 'Preserve this isolated test profile, not a real credential.'
             $sentinelHash = (Get-FileHash -LiteralPath $sentinel).Hash
             $storage = @{}
-            foreach ($relative in @('config\runtime-data.json', 'config\go-harness-state\harness.db', 'data\go-harness\harness.db')) {
+            foreach ($relative in @('config\runtime-data.json', 'config\go-harness-state\harness.db', 'data\go-harness\harness.db', 'agent-team\team.sqlite3')) {
                 $file = Join-Path (Join-Path $installRoot 'user-data') $relative
                 New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($file)) -Force | Out-Null
                 $value = if ($relative.EndsWith('.json')) { '{"data_dir":"config/go-harness-state"}' } else { "Historical database fixture: $relative" }
                 Set-Content -LiteralPath $file -Value $value -Encoding utf8
                 $storage[$file] = (Get-FileHash -LiteralPath $file).Hash
             }
-            $busyHelper = Join-Path $installRoot 'deerflow-installer-fixture.exe'
-            Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $busyHelper
-            $busyProcess = Start-Process -FilePath $busyHelper -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
-            try {
-                Assert-Installer (-not $busyProcess.HasExited) 'isolated busy-process helper started'
-                $process = Start-Process -FilePath $result -ArgumentList $installArguments -WindowStyle Hidden -PassThru -Wait
-                Assert-Installer ($process.ExitCode -ne 0 -and -not $busyProcess.HasExited) 'upgrade refuses a busy installation without killing its processes'
-                Assert-Installer ((Get-Content -LiteralPath $installLog -Raw) -match 'DeerFlow is still running') 'busy-process failure reports the actual reason'
-                $process = Start-Process -FilePath $installedUninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
-                Assert-Installer ($process.ExitCode -ne 0 -and -not $busyProcess.HasExited) 'uninstall refuses a busy installation without killing its processes'
-            } finally {
-                if (-not $busyProcess.HasExited) { Stop-Process -Id $busyProcess.Id -ErrorAction Stop; $busyProcess.WaitForExit() }
-                Remove-Item -LiteralPath $busyHelper -Force
+            foreach ($helperName in @('deerflow-installer-fixture.exe', 'agent-team.exe')) {
+                $busyHelper = Join-Path $installRoot $helperName
+                Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $busyHelper -Force
+                $busyProcess = Start-Process -FilePath $busyHelper -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
+                try {
+                    Assert-Installer (-not $busyProcess.HasExited) 'isolated busy-process helper started'
+                    $process = Start-Process -FilePath $result -ArgumentList $installArguments -WindowStyle Hidden -PassThru -Wait
+                    Assert-Installer ($process.ExitCode -ne 0 -and -not $busyProcess.HasExited) "upgrade refuses a running $helperName without killing it"
+                    Assert-Installer ((Get-Content -LiteralPath $installLog -Raw) -match 'DeerFlow is still running') 'busy-process failure reports the actual reason'
+                    $process = Start-Process -FilePath $installedUninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
+                    Assert-Installer ($process.ExitCode -ne 0 -and -not $busyProcess.HasExited) "uninstall refuses a running $helperName without killing it"
+                } finally {
+                    if (-not $busyProcess.HasExited) { Stop-Process -Id $busyProcess.Id -ErrorAction Stop; $busyProcess.WaitForExit() }
+                    Remove-Item -LiteralPath $busyHelper -Force
+                }
             }
             $process = Start-Process -FilePath $result -ArgumentList $installArguments -WindowStyle Hidden -PassThru -Wait
             Assert-Installer ($process.ExitCode -eq 0) 'same-directory upgrade completed'
+            Assert-Installer ((Get-FileHash -LiteralPath (Join-Path $installRoot 'agent-team.exe')).Hash -ceq (Get-FileHash -LiteralPath (Join-Path $package 'agent-team.exe')).Hash) 'upgrade restored the bundled coordinator'
             Assert-Installer ((Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash) 'upgrade preserved profile bytes'
-            foreach ($file in $storage.Keys) { Assert-Installer ((Get-FileHash -LiteralPath $file).Hash -ceq $storage[$file]) 'upgrade preserved binding and both databases' }
+            foreach ($file in $storage.Keys) { Assert-Installer ((Get-FileHash -LiteralPath $file).Hash -ceq $storage[$file]) 'upgrade preserved binding and databases' }
             $process = Start-Process -FilePath $installedUninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -WindowStyle Hidden -PassThru -Wait
             Assert-Installer ($process.ExitCode -eq 0) 'uninstall completed'
             $installedUninstaller = $null
             Assert-Installer ((Get-FileHash -LiteralPath $sentinel).Hash -ceq $sentinelHash) 'uninstall preserved profile bytes'
-            foreach ($file in $storage.Keys) { Assert-Installer ((Get-FileHash -LiteralPath $file).Hash -ceq $storage[$file]) 'uninstall preserved binding and both databases' }
+            foreach ($file in $storage.Keys) { Assert-Installer ((Get-FileHash -LiteralPath $file).Hash -ceq $storage[$file]) 'uninstall preserved binding and databases' }
             Assert-Installer (-not (Test-Path -LiteralPath (Join-Path $installRoot 'deerflow-desktop.exe'))) 'uninstall removed the installed desktop'
         }
     }

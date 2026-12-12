@@ -67,7 +67,7 @@ begin
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Services := Locator.ConnectServer('', 'root\CIMV2');
     { Restrict WMI enumeration: ItemIndex over all system processes is slow. }
-    Processes := Services.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''waku-daemon.exe'' OR Name LIKE ''deerflow-%.exe''');
+    Processes := Services.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''waku-daemon.exe'' OR Name = ''agent-team.exe'' OR Name LIKE ''deerflow-%.exe''');
     for Index := 0 to Processes.Count - 1 do
     begin
       Process := Processes.ItemIndex(Index);
