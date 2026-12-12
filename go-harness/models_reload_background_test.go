@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 // before the reload must stay valid (and run on the reloaded catalog) instead
 // of failing validation with ErrTaskOriginConflict and being retried forever.
 func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
-	releaseChild := make(chan struct{})
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Messages []struct {
@@ -39,13 +39,6 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 				hasTool = true
 			}
 		}
-		if isChild {
-			select {
-			case <-releaseChild:
-			case <-r.Context().Done():
-				return
-			}
-		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if !isChild && !hasTool {
 			args, _ := json.Marshal(`{"instruction":"CHILD_INSTRUCTION: report done","description":"child work"}`)
@@ -56,12 +49,6 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 		fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":30,\"total_tokens\":80}}\n\ndata: [DONE]\n\n")
 	}))
 	defer provider.Close()
-	childReleased := false
-	defer func() {
-		if !childReleased {
-			close(releaseChild)
-		}
-	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -85,6 +72,11 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Hold the worker before its first validation. Blocking at the provider
+	// would allow the task to have passed validation before the reload.
+	c.background.resourceAdmission.Lock()
+	releaseWorker := sync.OnceFunc(c.background.resourceAdmission.Unlock)
+	defer releaseWorker()
 	result, err := c.Run(ctx, sess.ID, []harness.Content{{Type: "text", Text: "Delegate the child work"}}, nil,
 		func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 			return harness.AllowOnce, nil
@@ -97,6 +89,9 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 		t.Fatalf("tasks=%+v err=%v", tasks, err)
 	}
 	task := tasks[0]
+	if task.Status != "pending" || task.Attempt != 0 {
+		t.Fatalf("expected a queued task before reload: %+v", task)
+	}
 	var bindingData []byte
 	if err = c.store.DB().QueryRowContext(ctx, `SELECT payload FROM harness_background_bindings WHERE task_id=?`, task.ID).Scan(&bindingData); err != nil {
 		t.Fatal(err)
@@ -110,15 +105,7 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 	}
 	before := c.background.currentPolicies()
 
-	// Typical desktop edit: add a model with its own route.
-	if err = c.ReloadModels(ctx, Config{
-		Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1",
-		Models: []harness.ConfigValue{{Value: "fixture", Name: "Fixture"}, {Value: "extra", Name: "Extra"}},
-		ModelRoutes: map[string]harness.ModelRoute{
-			"extra": {Provider: "openai", Model: "extra-wire", BaseURL: provider.URL + "/v1", APIKey: "extra"},
-		},
-		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture", "extra"),
-	}); err != nil {
+	if err = c.ReloadModels(ctx, withExtraFixtureRoute(cfg)); err != nil {
 		t.Fatal(err)
 	}
 	after := c.background.currentPolicies()
@@ -129,16 +116,36 @@ func TestReloadModelsKeepsBackgroundTasksAdmittedBeforeReload(t *testing.T) {
 		t.Fatalf("task admitted before a model reload became invalid: %v", err)
 	}
 
-	childReleased = true
-	close(releaseChild)
+	releaseWorker()
 	for task.Status == "pending" || task.Status == "running" {
 		task, err = c.WaitBackgroundTask(ctx, sess.ID, task.ID, task.Version)
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if task.Status != "completed" {
+	if task.Status != "completed" || task.Attempt != 1 {
 		t.Fatalf("task did not complete after reload: %+v", task)
+	}
+}
+
+// Typical desktop edit: add a model with its own route.
+func withExtraFixtureRoute(next Config) Config {
+	next.Models = []harness.ConfigValue{{Value: "fixture", Name: "Fixture"}, {Value: "extra", Name: "Extra"}}
+	next.ModelRoutes = map[string]harness.ModelRoute{
+		"extra": {Provider: "openai", Model: "extra-wire", BaseURL: next.BaseURL, APIKey: "extra"},
+	}
+	next.ModelOutputLimits = fixtureModelOutputLimits(256, "fixture", "extra")
+	return next
+}
+
+func TestReloadModelsKeepsCompletedTaskNotificationResumable(t *testing.T) {
+	f := newContinuationFixture(t, false)
+	if err := f.c.ReloadModels(f.ctx, withExtraFixtureRoute(f.cfg)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.c.ProcessBackgroundNotification(f.ctx, f.sess.ID, f.note.ID, nil, nil)
+	if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted {
+		t.Fatalf("continuation after reload=%+v err=%v", result, err)
 	}
 }
 
