@@ -466,6 +466,44 @@ func (s *Store) Finish(ctx context.Context, c Claim, code string, retry bool) er
 		return err
 	}
 	defer tx.Rollback()
+	// A handler may already have completed this claim atomically with its
+	// published result (CompleteTx). The worker's later Finish is then a no-op,
+	// whatever code it carries: the committed completion is authoritative.
+	if done, err := completedByClaim(ctx, tx, c); err != nil || done {
+		return err
+	}
+	if err = s.finishTx(ctx, tx, c, code, retry); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CompleteTx completes the claimed job inside the handler's own publication
+// transaction, so a published result never becomes visible while its job is
+// still running. It applies the same lease, deadline and settled-charge checks
+// as Finish, and runs the terminal hook in the same transaction. The claim is
+// taken from the worker context, exactly like GuardTx.
+func CompleteTx(ctx context.Context, tx *sql.Tx, jobID string) error {
+	b, ok := ctx.Value(brokerKey{}).(*claimBroker)
+	if !ok || b.claim.Job.ID != jobID {
+		return ErrConflict
+	}
+	return b.store.finishTx(ctx, tx, b.claim, "", false)
+}
+
+// completedByClaim reports whether this claim's own completion is committed.
+// Only finishTx sets completed, and every state transition advances
+// state_version, so completed at claim version+1 with unchanged attempts
+// identifies exactly this claim.
+func completedByClaim(ctx context.Context, tx *sql.Tx, c Claim) (bool, error) {
+	j, token, _, err := readJob(ctx, tx, c.Job.ID)
+	if err != nil {
+		return false, err
+	}
+	return j.State == "completed" && token == "" && j.StateVersion == c.Job.StateVersion+1 && j.Attempts == c.Job.Attempts, nil
+}
+
+func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, c Claim, code string, retry bool) error {
 	now, err := s.clock(ctx, tx)
 	if err != nil {
 		return err
@@ -542,7 +580,7 @@ func (s *Store) Finish(ctx context.Context, c Claim, code string, retry bool) er
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) Cancel(ctx context.Context, id string, version int64) error {

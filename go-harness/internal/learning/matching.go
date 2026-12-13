@@ -230,6 +230,11 @@ func (s *Store) HandleMatch(ctx context.Context, job skillmaintenance.Job) (stri
 			return learningFailure(err)
 		}
 	}
+	// Complete the job in the publication transaction: the result must never
+	// be visible while its job still reads as running.
+	if err = skillmaintenance.CompleteTx(ctx, tx, job.ID); err != nil {
+		return learningFailure(err)
+	}
 	if err = tx.Commit(); err != nil {
 		return learningFailure(err)
 	}

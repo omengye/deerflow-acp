@@ -242,6 +242,11 @@ func (s *Store) Handle(ctx context.Context, job skillmaintenance.Job) (string, b
 	if _, err = tx.ExecContext(ctx, `UPDATE harness_learning_outbox SET state='processed',reason='' WHERE job_id=? AND state='queued'`, job.ID); err != nil {
 		return learningFailure(err)
 	}
+	// Complete the job in the publication transaction: the result must never
+	// be visible while its job still reads as running.
+	if err = skillmaintenance.CompleteTx(ctx, tx, job.ID); err != nil {
+		return learningFailure(err)
+	}
 	if err = tx.Commit(); err != nil {
 		return learningFailure(err)
 	}

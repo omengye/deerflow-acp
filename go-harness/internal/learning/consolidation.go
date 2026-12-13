@@ -387,6 +387,11 @@ func (s *Store) HandleConsolidation(ctx context.Context, job skillmaintenance.Jo
 	if err = matchWriteApplied(result); err != nil {
 		return learningFailure(err)
 	}
+	// Complete the job in the publication transaction: the result must never
+	// be visible while its job still reads as running.
+	if err = skillmaintenance.CompleteTx(ctx, tx, job.ID); err != nil {
+		return learningFailure(err)
+	}
 	if err = tx.Commit(); err != nil {
 		return learningFailure(err)
 	}
