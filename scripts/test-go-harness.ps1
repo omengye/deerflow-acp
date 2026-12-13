@@ -4,7 +4,8 @@ param(
     [string[]]$Packages = @('./...'),
     [ValidateRange(1, 256)][int]$BatchSize = 32,
     [ValidateRange(1, 60)][int]$TestTimeoutMinutes = 30,
-    [switch]$Race
+    [switch]$Race,
+    [string]$TestNamePattern = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,7 @@ $null = New-Item -ItemType Directory -Path $logRoot -Force
 $manifest = [ordered]@{
     schema_version = 1; mode = $mode; status = 'running'
     started_at = [DateTimeOffset]::UtcNow.ToString('o')
-    batch_size = $BatchSize; timeout_minutes = $TestTimeoutMinutes
+    batch_size = $BatchSize; timeout_minutes = $TestTimeoutMinutes; test_name_pattern = $TestNamePattern
     packages = [Collections.Generic.List[object]]::new()
 }
 function Save-TestManifest {
@@ -41,6 +42,10 @@ try {
         $inventory | Set-Content -LiteralPath (Join-Path $logRoot "$index-inventory.txt") -Encoding utf8
         if ($LASTEXITCODE -ne 0) { throw "Go test inventory failed: $packageName" }
         $names = @(Get-GoTestInventory -Lines $inventory)
+        if ($TestNamePattern) {
+            $names = @($names -match $TestNamePattern)
+            if (-not $names.Count) { throw "No tests matched '$TestNamePattern' in $packageName" }
+        }
         $packageRecord = [ordered]@{ package = $packageName; tests = $names; batches = [Collections.Generic.List[object]]::new() }
         $manifest.packages.Add($packageRecord)
         foreach ($batch in @(Get-GoTestBatches -Names $names -BatchSize $BatchSize)) {

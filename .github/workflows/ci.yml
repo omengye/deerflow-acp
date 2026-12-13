@@ -1,17 +1,11 @@
 name: Desktop contracts
 
 on:
-  pull_request:
-  push:
-    branches: [main, master]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-contracts-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   test:

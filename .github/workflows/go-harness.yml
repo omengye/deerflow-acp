@@ -1,45 +1,28 @@
 name: Go harness
 
 on:
-  pull_request:
-    paths:
-      - "go-harness/**"
-      - "bridge/**"
-      - "scripts/build-go-acp-portable.*"
-      - "scripts/build-wsl-helper.ps1"
-      - "scripts/build-windows.ps1"
-      - "scripts/test-windows-package.ps1"
-      - "scripts/*go*test*.ps1"
-      - "scripts/test-go-harness.ps1"
-      - "acp-*.ps1"
-      - "start.*"
-      - "stop.*"
-      - "daemon.sh"
-      - "docs/go-acp-portable.md"
-      - ".github/workflows/go-harness.yml"
-  push:
-    paths:
-      - "go-harness/**"
-      - "bridge/**"
-      - "scripts/build-go-acp-portable.*"
-      - "scripts/build-wsl-helper.ps1"
-      - "scripts/build-windows.ps1"
-      - "scripts/test-windows-package.ps1"
-      - "scripts/*go*test*.ps1"
-      - "scripts/test-go-harness.ps1"
-      - "acp-*.ps1"
-      - "start.*"
-      - "stop.*"
-      - "daemon.sh"
-      - "docs/go-acp-portable.md"
-      - ".github/workflows/go-harness.yml"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      scope:
+        type: string
+        default: full
+      portable:
+        type: boolean
+        default: true
+      buzz:
+        type: boolean
+        default: false
+      team:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: inputs.scope != 'none'
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +34,7 @@ jobs:
         working-directory: go-harness
     env:
       GOMAXPROCS: "2"
+      SCOPE: ${{ inputs.scope || 'full' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -59,16 +43,22 @@ jobs:
           cache-dependency-path: go-harness/go.sum
       - run: go mod verify
       - name: Verify Eino checkpoint compatibility patch
+        if: env.SCOPE == 'full' || env.SCOPE == 'regression'
         working-directory: go-harness/third_party/eino
         run: go test -mod=readonly ./adk -run '^TestCheckpointPatch' -count=1 -timeout=2m
-      - name: Harness behavior evals (gate)
-        run: go test -mod=readonly ./internal/engine/eino -run '^TestBehaviorEval$' -count=1 -timeout=10m
       - name: Test regression runner
+        if: env.SCOPE == 'full' || env.SCOPE == 'regression'
         shell: pwsh
         run: ../scripts/test-go-test-batches.ps1
       - name: Go regression (serial bounded batches)
         shell: pwsh
-        run: ../scripts/test-go-harness.ps1
+        run: |
+          if ($env:SCOPE -in 'full', 'regression') {
+            # Includes TestBehaviorEval in the Eino test inventory.
+            ../scripts/test-go-harness.ps1
+          } else {
+            ../scripts/ci/test-focused.ps1 -Scope $env:SCOPE
+          }
       - name: Upload Go regression diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -78,26 +68,104 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
+
+  race:
+    if: inputs.scope != 'none' && inputs.scope != 'regression'
+    name: Race (${{ matrix.os }}, ${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        suite: ${{ fromJSON((!inputs.scope || inputs.scope == 'full') && '["runtime","sdk","internal"]' || '["focused"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: go-harness
+        shell: pwsh
+    env:
+      GOMAXPROCS: "2"
+      RACE_SUITE: ${{ matrix.suite }}
+      SCOPE: ${{ inputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.8"
+          cache-dependency-path: go-harness/go.sum
+      - run: go mod verify
+      - name: Go race regression (serial bounded batches)
+        run: |
+          if ($env:RACE_SUITE -eq 'focused') {
+            ../scripts/ci/test-focused.ps1 -Scope $env:SCOPE -Race
+            return
+          }
+          switch ($env:RACE_SUITE) {
+            runtime { $packages = @('./internal/runtime') }
+            sdk { $packages = @('./') }
+            internal {
+              $packages = @(go list -mod=readonly ./internal/... | Where-Object { $_ -notmatch '/internal/runtime$' })
+              if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw 'Race package discovery failed' }
+            }
+            default { throw 'Unknown race suite' }
+          }
+          ../scripts/test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -Packages $packages
+      - name: Upload Go race diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Go-race-${{ runner.os }}-${{ matrix.suite }}
+          path: .build-cache/go-tests/**
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+
+  native:
+    name: Native ACP (${{ matrix.os }})
+    if: inputs.portable || inputs.buzz || inputs.team || !inputs.scope
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: go-harness
+    env:
+      GOMAXPROCS: "2"
+      PORTABLE: ${{ inputs.portable || !inputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.8"
+          cache-dependency-path: |
+            go-harness/go.sum
+            integrations/agent-team/go.sum
+            integrations/buzz/go.sum
       - name: Build Rust Bridge
         working-directory: bridge
         run: cargo build --locked
       - name: Test Rust Bridge
+        if: env.PORTABLE == 'true'
         working-directory: bridge
         run: cargo test --locked
       - name: Build Go daemon for Bridge startup verification
         run: go build -o ../bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }} ./cmd/deerflow-acpd-go
       - name: Verify Go daemon through Rust Bridge
+        if: env.PORTABLE == 'true'
         env:
           DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp${{ runner.os == 'Windows' && '.exe' || '' }}
           DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }}
         run: go test -count=1 -run TestExistingRustBridge -timeout=5m ./cmd/deerflow-acpd-go
       - name: Assemble Windows Go ACP package
-        if: runner.os == 'Windows'
+        if: env.PORTABLE == 'true' && runner.os == 'Windows'
         working-directory: ${{ github.workspace }}
         shell: pwsh
         run: ./scripts/build-go-acp-portable.ps1 -Configuration Debug -OutputDirectory dist/go-acp/windows-x64-ci
       - name: Smoke Windows Go ACP package
-        if: runner.os == 'Windows'
+        if: env.PORTABLE == 'true' && runner.os == 'Windows'
         working-directory: ${{ github.workspace }}
         shell: pwsh
         run: |
@@ -119,12 +187,12 @@ jobs:
             }
           }
       - name: Assemble Linux Go ACP package
-        if: runner.os == 'Linux'
+        if: env.PORTABLE == 'true' && runner.os == 'Linux'
         working-directory: ${{ github.workspace }}
         shell: bash
         run: bash ./scripts/build-go-acp-portable.sh Debug dist/go-acp/linux-x64-ci
       - name: Smoke Linux Go ACP package
-        if: runner.os == 'Linux'
+        if: env.PORTABLE == 'true' && runner.os == 'Linux'
         working-directory: ${{ github.workspace }}
         shell: bash
         run: |
@@ -139,48 +207,7 @@ jobs:
           "$bridge" --runtime-dir "$runtime" --status
           "$bridge" --runtime-dir "$runtime" --stop-daemon
           trap - EXIT
-
-  race:
-    name: Race (${{ matrix.os }}, ${{ matrix.suite }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        suite: [runtime, sdk, internal]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    defaults:
-      run:
-        working-directory: go-harness
-        shell: pwsh
-    env:
-      GOMAXPROCS: "2"
-      RACE_SUITE: ${{ matrix.suite }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.8"
-          cache-dependency-path: go-harness/go.sum
-      - run: go mod verify
-      - name: Go race regression (serial bounded batches)
-        run: |
-          switch ($env:RACE_SUITE) {
-            runtime { $packages = @('./internal/runtime') }
-            sdk { $packages = @('./') }
-            internal {
-              $packages = @(go list -mod=readonly ./internal/... | Where-Object { $_ -notmatch '/internal/runtime$' })
-              if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw 'Race package discovery failed' }
-            }
-            default { throw 'Unknown race suite' }
-          }
-          ../scripts/test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -Packages $packages
-      - name: Upload Go race diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Go-race-${{ runner.os }}-${{ matrix.suite }}
-          path: .build-cache/go-tests/**
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 14
+      - uses: ./.github/actions/agent-team
+        if: inputs.team
+      - uses: ./.github/actions/buzz
+        if: inputs.buzz

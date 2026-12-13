@@ -93,6 +93,21 @@ try {
     } | Where-Object status -eq 'failed')
     Assert-Batch ($failed.Count -eq 4) 'Failed runs did not retain manifests'
     Assert-Batch (@($failed | Where-Object { $_.packages[0].batches[0].status -ne 'failed' }).Count -eq 0) 'Failed batch retained running status'
+    $batchFixtureState.mode = 'pass'
+    $batchFixtureState.invocations.Clear()
+    & $entry -TestNamePattern 'One'
+    Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestOne)$') 'Focused selection changed'
+    Assert-BatchFailure { & $entry -TestNamePattern 'Absent' } 'No tests matched'
+
+    # A test declared in a relevant file need not have the area in its name.
+    $null = New-Item -ItemType Directory -Path "$scripts/ci", "$fixture/go-harness/internal/runtime" -Force
+    Copy-Item -LiteralPath "$PSScriptRoot/ci/test-focused.ps1" -Destination "$scripts/ci"
+    foreach ($case in @(@('skills', 'skill'), @('memory', 'memory'), @('schedules', 'channel'))) {
+        'func TestOne(t *testing.T) {}' | Set-Content "$fixture/go-harness/$($case[1])_sample_test.go"
+        $batchFixtureState.invocations.Clear()
+        & "$scripts/ci/test-focused.ps1" -Scope $case[0] -Race
+        Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestOne|TestTwo)$,^(TestOne)$') "Wrong coverage for $($case[0])"
+    }
 } finally {
     $env:GOMAXPROCS = $oldProcs
     $global:LASTEXITCODE = 0

@@ -1,0 +1,41 @@
+name: Native Buzz adapter
+description: Build and verify the adapter against the current native ACP binaries
+runs:
+  using: composite
+  steps:
+    # On Windows build.ps1 -DesktopRoot already runs all three checks with
+    # the native integration enabled. Race is separate on both platforms.
+    - name: Verify Buzz module and native integration
+      if: runner.os == 'Linux'
+      env:
+        DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp
+        DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd
+      working-directory: integrations/buzz
+      shell: bash
+      run: |
+        go mod verify
+        go test -count=1 -timeout=3m ./...
+        go vet ./...
+    - working-directory: integrations/buzz
+      shell: bash
+      run: go test -race -count=1 -timeout=5m ./...
+    - name: Package Windows
+      if: runner.os == 'Windows'
+      working-directory: integrations/buzz
+      shell: pwsh
+      run: ./build.ps1 -OutputDirectory "${{ github.workspace }}/dist/buzz/windows-x64-ci" -DesktopRoot "${{ github.workspace }}/bridge/target/debug"
+    - name: Build Linux executable
+      if: runner.os == 'Linux'
+      env:
+        CGO_ENABLED: '0'
+      working-directory: integrations/buzz
+      shell: bash
+      run: |
+        mkdir -p ../../dist/buzz/linux-x64
+        go build -trimpath -ldflags '-s -w -X main.version=0.3.0' -o ../../dist/buzz/linux-x64/buzz-deerflow-adapter ./cmd/buzz-deerflow-adapter
+        ../../dist/buzz/linux-x64/buzz-deerflow-adapter --version
+    - uses: actions/upload-artifact@v4
+      with:
+        name: buzz-go-${{ runner.os }}-x64
+        path: dist/buzz/
+        if-no-files-found: error

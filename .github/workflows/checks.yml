@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [codex/skill-evolution-auto-20261109, main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.select.outputs.go }}
+      portable: ${{ steps.select.outputs.portable }}
+      desktop: ${{ steps.select.outputs.desktop }}
+      buzz: ${{ steps.select.outputs.buzz }}
+      team: ${{ steps.select.outputs.team }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The pull_request merge commit's first parent is the base.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - run: node --test scripts/ci/plan.test.mjs
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/ci/plan.mjs
+
+  harness:
+    needs: plan
+    if: needs.plan.outputs.go != 'none' || needs.plan.outputs.portable == 'true' || needs.plan.outputs.buzz == 'true' || needs.plan.outputs.team == 'true'
+    uses: ./.github/workflows/go-harness.yml
+    with:
+      scope: ${{ needs.plan.outputs.go }}
+      portable: ${{ needs.plan.outputs.portable == 'true' }}
+      buzz: ${{ needs.plan.outputs.buzz == 'true' }}
+      team: ${{ needs.plan.outputs.team == 'true' }}
+
+  desktop:
+    needs: plan
+    if: needs.plan.outputs.desktop == 'true'
+    uses: ./.github/workflows/ci.yml

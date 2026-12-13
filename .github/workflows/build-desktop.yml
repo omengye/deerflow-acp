@@ -2,8 +2,6 @@ name: Build Windows Desktop
 
 on:
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: read
@@ -11,14 +9,5 @@ permissions:
 jobs:
   build:
     uses: ./.github/workflows/build-windows.yml
-    with:
-      package: Desktop
-  publish:
-    name: Attach verified desktop package to release
-    needs: build
-    if: github.event_name == 'release'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/publish-windows.yml
     with:
       package: Desktop

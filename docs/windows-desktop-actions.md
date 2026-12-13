@@ -1,6 +1,6 @@
 # Windows Waku 与 Eino Go 构建
 
-[Build Windows MVP](../.github/workflows/build-windows.yml) 使用 `scripts/build-windows.ps1`，可选择 Desktop、ACP 或 All。已有 [Build Windows Desktop](../.github/workflows/build-desktop.yml) 和 [Release Windows Portable ACP](../.github/workflows/build-portable.yml) 复用该工作流，保留手动运行和发布 Release 触发。构建链路不安装或打包 Python、uv、pip。
+[Build Windows MVP](../.github/workflows/build-windows.yml) 使用 `scripts/build-windows.ps1`，可选择 Desktop、ACP 或 All。[Build Windows Desktop](../.github/workflows/build-desktop.yml) 和 [Release Windows Portable ACP](../.github/workflows/build-portable.yml) 用于手动构建单个包。[Publish Windows release](../.github/workflows/publish-windows.yml) 在发布时一次构建并验证两套包。构建链路不安装或打包 Python、uv、pip。
 
 ## 本地构建
 
@@ -106,6 +106,23 @@ Visual Studio 开发环境会使用实际安装位置，不要求 SDK 位于 C �
 
 ## CI 触发与产物
 
+### 日常检查
+
+[CI](../.github/workflows/checks.yml) 根据实际变更选择检查。同一个 PR 的新提交会取消旧一轮检查。没有每日定时任务，推送标签也不会触发普通分支检查。
+
+| 修改范围或触发方式 | 执行的检查 |
+|---|---|
+| 仅普通文档 | 验证选测规则。随安装包或便携包分发的文档仍会触发对应构建检查 |
+| 只改桌面、Buzz 或 Agent Team | 运行对应的桌面合约或双平台原生集成测试。Bridge 改动同时覆盖便携包、桌面与两种集成 |
+| 单一领域的 Go PR | 技能学习、记忆、调度与渠道各有独立范围。Windows 和 Linux 上运行实现包的普通和 Race 测试，并执行相关 SDK 或 runtime 用例。调度与渠道还会验证 Buzz 和桌面 |
+| 共享 Go 接口、依赖、跨领域 Go PR 或选测规则变更 | 执行完整检查，含两个平台各三组 Race |
+| 默认分支上的 Go 变更 | 双平台全量普通回归、Bridge、便携包冒烟及相关集成。分支过滤覆盖 `codex/skill-evolution-auto-20261109`、`main`、`master`，默认分支改名时同步更新 `checks.yml` |
+| 手动运行 **CI** | 执行所有检查，不上传 Release 附件 |
+
+[选测规则](../scripts/ci/plan.mjs) 比较 PR 的合并结果与目标提交，分支推送比较推送前后的提交。重命名同时检查新旧路径。基线缺失或无法比较时执行完整检查。原生集成在同一平台共享调试版 Bridge 和 daemon。Windows Buzz 由其打包脚本执行依赖校验、普通测试、原生集成与 vet，Race 另行执行。
+
+本地可以运行 `node --test scripts/ci/plan.test.mjs` 检查规则。用 `./scripts/ci/test-focused.ps1 -Scope skills` 复跑选中的 Go 用例，范围也可选 `memory` 或 `schedules`，追加 `-Race` 启用竞态检测。筛选后没有匹配用例会报错。
+
 ### Go 回归分批执行
 
 本地与 Actions 共用 `scripts/test-go-harness.ps1`。脚本先通过 `go test -list` 获取实际测试清单，再按每批最多 32 个顶层测试串行运行，包含所有子测试。普通回归保留每批 30 分钟上限，race 回归为 40 分钟，不使用测试结果缓存。这样避免大型包的累计耗时耗尽单次 `go test` 的包级超时，同时减少多个 SQLite 测试包并行落盘的争用。单个测试及产品代码内的 deadline 不因此延长。
@@ -118,11 +135,15 @@ Visual Studio 开发环境会使用实际安装位置，不要求 SDK 位于 C �
 
 脚本逐批校验清单中的测试是否都有结束结果。退出码非零、遗漏、重复或失败均中止；环境相关 skip 单独记录，不算通过。`.build-cache/go-tests/<run>/manifest.json` 保存清单、批次及结果，每批 JSONL 保留实时输出和超时堆栈。Go harness 与 Windows 打包工作流均上传这些诊断，无须等待最终 ZIP 生成。普通回归与 race 在独立 runner 作业执行，不争用同一磁盘，也不共同消耗一个作业的时限。分批执行不是重试，也不改变 SQLite 持久化级别。
 
-race 进一步划分为 runtime、SDK 根包、其余 internal 包三个独立作业。其余 internal 包从 `go list` 动态获取，仅排除已单独运行的 runtime，整体范围仍为 `./internal/... ./`。
+完整 Race 进一步划分为 runtime、SDK 根包、其余 internal 包三个独立作业。其余 internal 包从 `go list` 动态获取，仅排除已单独运行的 runtime，整体范围仍为 `./internal/... ./`。普通全量回归的 Eino 包已覆盖 `TestBehaviorEval`。嵌套模块中的 checkpoint 补丁仍单独测试。
 
-发布 GitHub Release（含预发布）时，**Build Windows Desktop** 与 **Release Windows Portable ACP** 会分别检出发布标签对应的提交，在 Windows 上构建并运行回归测试。每个工作流在上传前核对标签仍指向该提交，并校验本包的 SHA-256 文件。Release 页面会收到桌面版的 6 个附件和 ACP 版的 4 个附件。某一作业失败时，可在对应的 Actions 运行页选择 **Re-run failed jobs**。
+### 正式发布与手动打包
 
-在 **Actions → Build Windows MVP → Run workflow** 可以选择分支与包类型，`All` 在一次作业中生成桌面和 ACP 两套包。上述两个发布工作流也支持手动构建，产物可在该次运行的 **Artifacts** 中下载。手动工作流入口需先存在于默认分支。
+发布 GitHub Release（含预发布）时，**Publish Windows release** 始终对发布提交运行双平台全量 Go 回归、六组 Race、Bridge、两套原生集成与桌面合约检查。它同时调用 `Build Windows MVP` 的 `All` 模式，保留正式包的源码回归、每个包的协议验证、桌面双模式冒烟和安装、升级、卸载验证。该流程不使用 PR 选测规则。
+
+三组作业全部成功后，上传作业才会从 `DeerFlow-Windows-All-x64` 取出两套产物，逐一核验 SHA-256，并确认标签仍指向该提交。Release 页面会收到桌面版的 6 个附件和 ACP 版的 4 个附件。失败时可在 Actions 运行页选择 **Re-run failed jobs**。
+
+在 **Actions → Build Windows MVP → Run workflow** 可以选择分支与包类型，`All` 在一次作业中生成桌面和 ACP 两套包。手动运行只生成 **Artifacts**，不上传 Release 附件。手动工作流入口需先存在于默认分支。
 
 只需要桌面安装包时，打开 **Actions → Build Windows Desktop → Run workflow**，选择分支后运行。成功后在运行摘要点击 **Download the Windows x64 installer**，或在 **Artifacts** 下载 `DeerFlow-Windows-Installer-x64`。登录 GitHub 后下载并解压，运行其中的 `DeerFlow-Desktop-<版本>-windows-x64-Setup.exe`。该独立下载包含安装器及其 SHA-256 文件、对应源码 ZIP 及其 SHA-256 文件；Desktop 和 All 都生成这一下载入口。Actions 产物保留 14 天，过期后需重新运行工作流；正式 Release 的附件不受该保留期影响。无需配置签名证书或额外的 Repository secrets。
 

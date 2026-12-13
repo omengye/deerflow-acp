@@ -1,0 +1,36 @@
+name: Agent team coordinator
+description: Build and verify the coordinator against the current native ACP binaries
+runs:
+  using: composite
+  steps:
+    - name: Verify coordinator module
+      working-directory: integrations/agent-team
+      shell: bash
+      run: |
+        go mod verify
+        go test -count=1 -timeout=3m ./...
+        go vet ./...
+        go test -race -count=1 -timeout=5m ./...
+    - name: Build executable
+      env:
+        CGO_ENABLED: '0'
+      working-directory: integrations/agent-team
+      shell: bash
+      run: |
+        out=../../dist/agent-team/${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64
+        mkdir -p "$out"
+        go build -trimpath -ldflags '-s -w' -o "$out/agent-team${{ runner.os == 'Windows' && '.exe' || '' }}" ./cmd/agent-team
+        cp README.md agent-team.example.toml "$out/"
+    - name: Verify the packaged coordinator against native ACP
+      env:
+        DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp${{ runner.os == 'Windows' && '.exe' || '' }}
+        DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }}
+        DEERFLOW_TEST_TEAM_MCP: ${{ github.workspace }}/dist/agent-team/${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64/agent-team${{ runner.os == 'Windows' && '.exe' || '' }}
+      working-directory: integrations/agent-team
+      shell: bash
+      run: go test -count=1 -run TestNativeTeam -v -timeout=8m ./internal/service
+    - uses: actions/upload-artifact@v4
+      with:
+        name: agent-team-${{ runner.os }}-x64
+        path: dist/agent-team/
+        if-no-files-found: error
