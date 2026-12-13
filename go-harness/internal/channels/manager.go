@@ -145,6 +145,18 @@ ALTER TABLE harness_channel_messages ADD COLUMN confirmation_sent_ms INTEGER NOT
 			return nil, err
 		}
 	}
+	var retryColumns bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='retry_at_ms')`).Scan(&retryColumns); err != nil {
+		return nil, err
+	}
+	if !retryColumns {
+		// Scheduled notifications that a provider explicitly refused for rate
+		// limiting are known to be unsent and may be retried with backoff.
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE harness_channel_messages ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

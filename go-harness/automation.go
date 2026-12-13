@@ -131,7 +131,7 @@ func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 				return automation.Outcome{}, err
 			}
 		}
-		return c.unattended(ctx, "", spec.Workspace, spec.Prompt, spec.Approval, bind)
+		return c.unattended(ctx, c.reusableScheduleSession(ctx, spec), spec.Workspace, spec.Prompt, spec.Approval, bind)
 	})
 	if err != nil {
 		return err
@@ -149,6 +149,7 @@ func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 		return err
 	}
 	c.scheduler.NotifyTx = c.enqueueScheduleNotification
+	c.scheduler.Maintenance = c.pruneScheduleSources
 	c.scheduler.Start(context.Background())
 	c.channels.Start()
 	return nil
@@ -188,6 +189,7 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 		Revision int64             `json:"expected_revision"`
 		Timing   automation.Timing `json:"timing"`
 		Rearm    bool              `json:"rearm"`
+		Patch    automation.Patch  `json:"patch"`
 	}
 	var keys []string
 	switch r.Operation {
@@ -199,6 +201,10 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 		keys = []string{"id", "expected_revision"}
 	case "schedule.reschedule":
 		keys = []string{"id", "expected_revision", "timing", "rearm"}
+	case "schedule.update":
+		keys = []string{"id", "expected_revision", "patch"}
+	case "schedule.run":
+		keys = []string{"id", "expected_revision"}
 	case "schedule.preview":
 		keys = []string{"timing"}
 	case "schedule.snapshot", "schedule.history", "schedule.ack", "wechat.review":
@@ -211,11 +217,11 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 	}
 	switch r.Operation {
 	case "schedule.create":
-		target := in.Spec.Notify
-		if in.Spec.NotifyWeChat != "" {
-			target = c.channels.LegacyTarget(in.Spec.NotifyWeChat)
+		if in.Spec.NotifyWeChat != "" && in.Spec.Notify == nil {
+			// Older clients send notify_wechat; bind it to the live account now.
+			in.Spec.Notify, in.Spec.NotifyWeChat = c.channels.LegacyTarget(in.Spec.NotifyWeChat), ""
 		}
-		if (in.Spec.NotifyWeChat != "" || in.Spec.Notify != nil) && !c.channels.CanNotify(target) {
+		if in.Spec.Notify != nil && !c.channels.CanNotify(in.Spec.Notify) {
 			return nil, managementInvalid("notification requires a bound sender on an enabled channel")
 		}
 		workspace, err := session.NormalizeWorkspace(in.Spec.Workspace)
@@ -256,6 +262,15 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 		return v, scheduleManagementError(err)
 	case "schedule.reschedule":
 		v, err := c.scheduler.Reschedule(ctx, in.ID, in.Revision, in.Timing, in.Rearm)
+		return v, scheduleManagementError(err)
+	case "schedule.update":
+		if in.Patch.Notify != nil && !c.channels.CanNotify(in.Patch.Notify) {
+			return nil, managementInvalid("notification requires a bound sender on an enabled channel")
+		}
+		v, err := c.scheduler.Update(ctx, in.ID, in.Revision, in.Patch)
+		return v, scheduleManagementError(err)
+	case "schedule.run":
+		v, err := c.scheduler.RunNow(ctx, in.ID, in.Revision)
 		return v, scheduleManagementError(err)
 	case "schedule.status":
 		return c.scheduler.Status(), nil
@@ -312,6 +327,30 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 	default:
 		return nil, managementInvalid("unsupported automation operation")
 	}
+}
+
+// reusableScheduleSession continues the latest completed session of a
+// ReuseSession task when it still exists in the task workspace.
+func (c *Client) reusableScheduleSession(ctx context.Context, spec automation.Spec) string {
+	previous := automation.PreviousSession(ctx)
+	if !spec.ReuseSession || previous == "" {
+		return ""
+	}
+	x, err := c.service.Store.Session(ctx, previous)
+	if err != nil || !session.SameWorkspace(x.CWD, spec.Workspace) {
+		return ""
+	}
+	return previous
+}
+
+// pruneScheduleSources drops provenance rows whose session or run is gone.
+func (c *Client) pruneScheduleSources(ctx context.Context, _ time.Time) error {
+	db := c.store.DB()
+	if _, err := db.ExecContext(ctx, `DELETE FROM harness_schedule_sources WHERE session_id NOT IN (SELECT id FROM harness_sessions)`); err != nil {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `DELETE FROM harness_schedule_run_sources WHERE run_id NOT IN (SELECT id FROM harness_runs)`)
+	return err
 }
 
 func scheduleSummary(value string) string {

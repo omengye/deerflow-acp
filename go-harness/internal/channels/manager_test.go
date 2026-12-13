@@ -511,7 +511,9 @@ func TestNotificationContextRequirementComesFromDescriptor(t *testing.T) {
 		if err = m.db.QueryRow(`SELECT status FROM harness_channel_messages WHERE id=?`, "schedule-"+id).Scan(&status); err != nil {
 			t.Fatal(err)
 		}
-		if (required && status != "unknown") || (!required && status != "ready") {
+		// A missing reply context is a known non-delivery and must not fence
+		// later messages in the conversation the way an ambiguous send does.
+		if (required && status != "reply_unavailable") || (!required && status != "ready") {
 			t.Fatal(required, status)
 		}
 	}

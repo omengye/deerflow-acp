@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -39,7 +38,7 @@ func (c *Client) enqueueScheduleNotification(ctx context.Context, tx *sql.Tx, sp
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("Scheduled task: %s\nStatus: %s\nTask: %s\nSession: %s\n%s", spec.Name, occ.Outcome.Status, spec.ID, occ.Outcome.SessionID, occ.Outcome.Text)
+	text := automation.NotificationText(spec, occ)
 	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_schedule_deliveries(id,schedule_id,target,source,account,workspace,text,status,updated_ms) VALUES(?,?,?,?,?,?,?,'ready',?)`, occ.ID, spec.ID, raw, source, spec.Notify.Account, spec.Workspace, text, time.Now().UnixMilli())
 	return err
 }

@@ -178,3 +178,61 @@ func TestScheduleExplicitGrantsSurviveRescheduleAndReopen(t *testing.T) {
 		})
 	}
 }
+
+func TestScheduleUpdateRunNowAndSessionReuseThroughClient(t *testing.T) {
+	ctx := context.Background()
+	var sessions []string
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Engine: engineFunc(func(ctx context.Context, r harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		sessions = append(sessions, r.Session.ID)
+		return harness.RunResult{StopReason: "end_turn"}, emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "ok"})
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	call := func(input map[string]any) (any, error) {
+		raw, _ := json.Marshal(input)
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		return c.ManageLocal(ctx, localhost.ManagementRequest{Operation: input["operation"].(string), Fields: fields})
+	}
+	created, err := call(map[string]any{"operation": "schedule.create", "spec": automation.Spec{Name: "daily", Workspace: t.TempDir(), Prompt: "first", Kind: "cron", Cron: "0 9 * * *", Timezone: "UTC", Approval: "read_only"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := created.(automation.Schedule)
+	if _, err = call(map[string]any{"operation": "schedule.update", "id": v.Spec.ID, "expected_revision": v.Revision, "patch": map[string]any{"name": "daily", "unknown": true}}); err == nil {
+		t.Fatal("unknown patch field accepted")
+	}
+	updated, err := call(map[string]any{"operation": "schedule.update", "id": v.Spec.ID, "expected_revision": v.Revision, "patch": map[string]any{"prompt": "second", "reuse_session": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = updated.(automation.Schedule)
+	if v.Spec.Prompt != "second" || !v.Spec.ReuseSession || v.Spec.Approval != "read_only" {
+		t.Fatal(v.Spec)
+	}
+	for range 2 {
+		requested, err := call(map[string]any{"operation": "schedule.run", "id": v.Spec.ID, "expected_revision": v.Revision})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v = requested.(automation.Schedule)
+		if err = c.scheduler.Tick(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if v, err = c.scheduler.Get(ctx, v.Spec.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sessions) != 2 || sessions[0] != sessions[1] {
+		t.Fatal("reuse_session did not continue the completed session", sessions)
+	}
+	if v.Last.Outcome.Status != "completed" || v.Last.Trigger != "manual" || v.Paused {
+		t.Fatal(v)
+	}
+	status := c.scheduler.Status().(map[string]any)
+	if status["update_version"] != 1 || status["default_timezone"] == "" {
+		t.Fatal(status)
+	}
+}

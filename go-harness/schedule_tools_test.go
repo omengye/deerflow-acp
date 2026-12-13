@@ -225,7 +225,11 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 		t.Fatal(pinned, err)
 	}
 	phase = "scheduled"
-	if err = c.scheduler.Tick(ctx, time.Now().Add(8*24*time.Hour)); err != nil {
+	due, err := c.scheduler.Get(ctx, created.Spec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, due.Next); err != nil {
 		t.Fatal(err)
 	}
 	history, err := c.scheduler.History(ctx, created.Spec.ID)
@@ -257,7 +261,10 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 	register(false)
 	phase = "revoked"
 	run("alice")
-	if err = c.scheduler.Tick(ctx, time.Now().Add(16*24*time.Hour)); err != nil {
+	if due, err = c.scheduler.Get(ctx, created.Spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, due.Next); err != nil {
 		t.Fatal(err)
 	}
 	state, err := c.scheduler.Get(ctx, created.Spec.ID)
@@ -519,5 +526,80 @@ func TestScheduleDelegatedAgentCannotCreatePersistentWork(t *testing.T) {
 				t.Fatal("delegation not exercised", calls)
 			}
 		})
+	}
+}
+
+func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
+	ctx := context.Background()
+	var c *Client
+	var created automation.Schedule
+	scheduledRuns := 0
+	engine := engineFunc(func(ctx context.Context, req harness.RunRequest, _ harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		list, _, err := c.scheduleTools(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) == 0 {
+			scheduledRuns++
+			return harness.RunResult{StopReason: "end_turn"}, nil
+		}
+		tools := backgroundToolsByName(t, list)
+		invoke := func(input any) (automation.Schedule, error) {
+			raw, _ := json.Marshal(input)
+			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			var v automation.Schedule
+			if err == nil {
+				err = json.Unmarshal([]byte(out), &v)
+			}
+			return v, err
+		}
+		if created, err = invoke(map[string]any{"action": "create", "request_id": "r1", "name": "report", "prompt": "summarize", "timing": map[string]any{"kind": "cron", "cron": "0 9 * * *", "timezone": "UTC"}, "pause_after_failures": 2}); err != nil {
+			t.Fatal(err)
+		}
+		if created.Spec.PauseAfterFailures != 2 || created.Spec.Approval != harness.ApprovalAllowAlways {
+			t.Fatal(created.Spec)
+		}
+		for _, bad := range []map[string]any{
+			{"action": "pause", "id": created.Spec.ID, "expected_revision": created.Revision, "name": "renamed"},
+			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision},
+			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "notify_when": "failure"},
+			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "approval": "read_only"},
+		} {
+			if _, err = invoke(bad); err == nil {
+				t.Fatal("accepted", bad)
+			}
+		}
+		if created, err = invoke(map[string]any{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "name": "daily report", "reuse_session": true}); err != nil {
+			t.Fatal(err)
+		}
+		if created.Spec.Name != "daily report" || !created.Spec.ReuseSession || created.Spec.Prompt != "summarize" {
+			t.Fatal(created.Spec)
+		}
+		if created, err = invoke(map[string]any{"action": "run", "id": created.Spec.ID, "expected_revision": created.Revision}); err != nil || !created.RunRequested {
+			t.Fatal(created, err)
+		}
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	})
+	var err error
+	if c, err = Open(ctx, Config{DataDir: t.TempDir(), Engine: engine}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	x, err := c.NewSession(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "manage my report"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.scheduler.Get(ctx, created.Spec.ID)
+	if err != nil || scheduledRuns != 1 || v.Last == nil || v.Last.Trigger != "manual" || v.RunRequested || !v.Next.Equal(created.Next) {
+		t.Fatal(scheduledRuns, v, err)
 	}
 }
