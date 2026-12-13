@@ -25,7 +25,8 @@ func (s *Service) DeleteChannelSession(ctx context.Context, instance, account, i
 
 func (h *channelSessionHistory) remove(ctx context.Context, tx *sql.Tx, id string) error {
 	scope := []any{h.instance, h.account, id}
-	const messages = ` FROM harness_channel_messages WHERE instance=? AND account=? AND session_id=?`
+	const pluginScope = ` WHERE instance=? AND account=? AND session_id=? AND delivery_mode=''`
+	const messages = ` FROM harness_channel_messages` + pluginScope
 	var count, uncertain, active int
 	err := tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE status='unknown'),
 count(*) FILTER (WHERE status IN ('queued','running','ready','sending','waiting_task'))`+messages, scope...).Scan(&count, &uncertain, &active)
@@ -45,7 +46,7 @@ count(*) FILTER (WHERE status IN ('queued','running','ready','sending','waiting_
 	// the session ID. Keep that handoff fenced as well as already-bound work.
 	var claiming bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_channel_threads t JOIN harness_channel_messages m
-USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.account=? AND t.session_id=? AND m.session_id='' AND m.status='running')`, scope...).Scan(&claiming); err != nil {
+USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.account=? AND t.session_id=? AND m.session_id='' AND m.delivery_mode='' AND m.status='running')`, scope...).Scan(&claiming); err != nil {
 		return err
 	}
 	if claiming {
@@ -64,10 +65,10 @@ USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.a
 	}
 	// Keep message IDs and final delivery outcomes for transport deduplication
 	// and schedule receipts. Erase the conversation data itself.
-	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',offered_confirmation='',confirmation_sent_ms=0,context='',client_id='',conversation='',sender='',workspace='',created_ms=0
-WHERE instance=? AND account=? AND session_id=?`, scope...); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',offered_confirmation='',confirmation_sent_ms=0,context='',client_id='',conversation='',sender='',workspace='',created_ms=0`+pluginScope, scope...); err != nil {
 		return err
 	}
+	// A pull adapter can still own the same session after the plugin is cleared.
 	if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM harness_channel_messages WHERE session_id=? AND history_deleted=0
 UNION ALL SELECT 1 FROM harness_channel_threads WHERE session_id=?)`, id, id).Scan(&h.releaseLocal); err != nil || !h.releaseLocal {
 		return err

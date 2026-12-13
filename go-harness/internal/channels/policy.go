@@ -140,7 +140,7 @@ func (m *Manager) SetPermissions(ctx context.Context, id string, revision int64,
 		return nil, userError("任务正在运行；请先发送 /stop 并等待结束")
 	}
 	var running bool
-	if err = m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_channel_messages WHERE instance=? AND status IN ('running','sending'))`, i.id).Scan(&running); err != nil {
+	if err = m.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_channel_messages WHERE instance=? AND delivery_mode='' AND status IN ('running','sending'))`, i.id).Scan(&running); err != nil {
 		return nil, err
 	}
 	if running {

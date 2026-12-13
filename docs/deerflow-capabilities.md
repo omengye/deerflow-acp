@@ -138,8 +138,10 @@ promise. The model receives native capability guidance and a clock/status tool.
   `schedule.buzz.poll` / `claim` / `ack` operations (unchanged protocol; `ack`
   accepts `delivered`, `unknown`, or `ready` for a known non-delivery); their
   in-flight sends survive a daemon restart and are quarantined only after a
-  5-minute unacknowledged claim; plugin lifecycle changes (disable, workspace
-  switch, login, logout) never touch them, even for a plugin of the same name.
+  5-minute unacknowledged claim. Even if a plugin shares the adapter's name
+  and account, adapter deliveries do not consume plugin inbox capacity, block
+  permission changes, or supply reply context. Plugin status, history, history
+  deletion, login, logout, disabling and workspace changes exclude these rows.
   Each notification row stores an explicit kind plus its occurrence and schedule
   IDs, so `schedule_id` survives history retention and restarts. The former
   Buzz-only table is migrated into the shared outbox at startup and dropped only

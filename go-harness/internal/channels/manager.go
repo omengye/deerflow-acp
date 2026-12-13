@@ -407,7 +407,7 @@ func (m *Manager) status(ctx context.Context, i *instance) (any, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	var queued, unknown int
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status IN ('queued','ready','waiting_task') THEN 1 END),COUNT(CASE WHEN status='unknown' THEN 1 END) FROM harness_channel_messages WHERE instance=? AND account=?`, i.id, i.auth.Account).Scan(&queued, &unknown); err != nil {
+	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status IN ('queued','ready','waiting_task') THEN 1 END),COUNT(CASE WHEN status='unknown' THEN 1 END) FROM harness_channel_messages WHERE instance=? AND account=? AND delivery_mode=''`, i.id, i.auth.Account).Scan(&queued, &unknown); err != nil {
 		return nil, err
 	}
 	phase := "disabled"
