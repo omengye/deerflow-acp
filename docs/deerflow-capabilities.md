@@ -239,11 +239,11 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   coalesce to one run, not an unbounded catch-up backlog. A fire claimed later than
   `misfire_grace_seconds` after its due time (default 3600 for recurring tasks,
   unlimited for once; `-1` never skips) is recorded as `skipped` and not run.
-- `schedule.run` starts one manual occurrence (`trigger: "manual"`) within a
-  second, even for paused or ended tasks. It never changes the calendar, pause
-  state or failure count. A request that coincides with a due fire is kept: the
-  scheduled occurrence runs first and the manual one right after it. Pause affects future
-  fires, not the active run. An actively running session is owned by the worker;
+- `schedule.run` queues one manual occurrence (`trigger: "manual"`), even for
+  paused or ended tasks. It preserves the calendar, pause state and failure count.
+  If a calendar fire is also due, it runs first. The manual request keeps the next
+  available turn for this task even if another interval elapses or the daemon
+  restarts. Pausing affects future fires. An active run keeps its session lease;
   the page never steals that lease. Session links become available after the
   run completes or suspends for attention.
 - A recurring task pauses (`needs_attention`) after `pause_after_failures`
@@ -279,8 +279,10 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   occurrence commit share one transaction; if admission fails the occurrence is
   still saved, with notification `enqueue_failed`. If the channel is
   disabled/logged out, the local history remains the delivery destination.
-  Missing context is recorded as `reply_unavailable`; an ambiguous send is not
-  retried automatically; inspect `wechat.history`. Push text is localized
+  Missing context is recorded as `reply_unavailable`. On explicit rate limiting,
+  retries resume at the refused text, image or image failure notice, preserving
+  earlier acknowledgements. An ambiguous send requires review in
+  `wechat.history`. Push text is localized
   (`定时任务「name」已完成`) and includes the session only when attention is needed.
 - Upgrade note: tasks created before these settings existed use the new
   defaults. A recurring task now skips a fire claimed more than one hour late

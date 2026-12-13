@@ -239,6 +239,73 @@ func TestImageQueueCommitsAtomicallyAndScheduledImagesUseSameOutbox(t *testing.T
 	}
 }
 
+func TestScheduledImagesResumeOnlyTheRefusedPartAfterRestart(t *testing.T) {
+	for _, tc := range []struct{ refuse, want string }{
+		{"text", "text text image-0 image-1"},
+		{"image-0", "text image-0 image-0 image-1"},
+		{"image-1", "text image-0 image-1 image-1"},
+		{"image-notice", "text image-0 image-1 image-notice image-notice"},
+	} {
+		t.Run(tc.refuse, func(t *testing.T) {
+			ctx := t.Context()
+			m, i, _ := imageFixture(t, "")
+			spec := automation.Spec{Name: "chart", Workspace: i.cfg.Workspace, Notify: &automation.NotificationTarget{Channel: i.id, Account: "bot", Conversation: "alice", Sender: "alice"}}
+			occ := automation.Occurrence{ID: "chart", ScheduleID: "task", Outcome: automation.Outcome{
+				Status: "completed", Text: "report", SessionID: "session", Images: []harness.AssetRef{imageRef(1), imageRef(2)},
+			}}
+			tx, err := m.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if err := m.EnqueueNotificationTx(ctx, tx, spec, occ); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			var sent []string
+			refused := false
+			p := &fakeTransport{call: func(_ context.Context, _ string, in, out any) error {
+				send := in.(channelproto.Send)
+				part := strings.TrimPrefix(send.Key, "df-schedule-chart-")
+				if send.Key == "df-schedule-chart" {
+					part = "text"
+				}
+				sent = append(sent, part)
+				if tc.refuse == "image-notice" && part == "image-0" {
+					return channelproto.ErrImageNotSent
+				}
+				if !refused && part == tc.refuse {
+					refused = true
+					return channelproto.ErrRateLimited
+				}
+				return assign(out, map[string]bool{"sent": true})
+			}}
+			if _, err := m.process(ctx, i, p, i.auth, i.cfg); !errors.Is(err, channelproto.ErrRateLimited) {
+				t.Fatal("expected rate limit", sent, err)
+			}
+			if _, err := m.db.Exec("UPDATE harness_channel_messages SET retry_at_ms=0 WHERE id='schedule-chart'"); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := New(ctx, m.db, m.run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			reopened.ResolveImage = m.ResolveImage
+			loaded := reopened.items[i.id]
+			if _, err := reopened.process(ctx, loaded, p, loaded.auth, loaded.cfg); err != nil {
+				t.Fatal(err)
+			}
+			var status string
+			if err := m.db.QueryRow("SELECT status FROM harness_channel_messages WHERE id='schedule-chart'").Scan(&status); err != nil || status != "sent" || strings.Join(sent, " ") != tc.want {
+				t.Fatal("unexpected resumed delivery", sent, status, err)
+			}
+		})
+	}
+}
+
 func TestImageInFlightRestartRequiresReview(t *testing.T) {
 	m, i, _ := imageFixture(t, "answer")
 	ctx := t.Context()

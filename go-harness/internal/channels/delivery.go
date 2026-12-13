@@ -329,7 +329,8 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	if n, e := claim.RowsAffected(); e != nil || n != 1 {
 		return true, e
 	}
-	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply)
+	scheduled := kind == MessageKindSchedule
+	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply, scheduled)
 	terminal := "sent"
 	if err != nil {
 		terminal = "unknown"
@@ -350,9 +351,9 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 			}
 		}
 	}
-	scheduled := kind == MessageKindSchedule
 	if scheduled && err != nil && errors.Is(err, channelproto.ErrRateLimited) {
-		// An explicit rate-limit refusal is a known non-delivery on any channel.
+		// Only the refused part is unsent. sendReply resumes from the
+		// persisted image receipts rather than replaying the whole reply.
 		terminal = "rate_limited"
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

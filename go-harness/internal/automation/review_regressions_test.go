@@ -130,6 +130,52 @@ func TestScheduleRunNowCoincidingWithDueKeepsBothTriggers(t *testing.T) {
 	}
 }
 
+func TestScheduleDeferredManualGetsNextTurnEvenAfterRestart(t *testing.T) {
+	for _, elapsed := range []time.Duration{time.Minute, 61 * time.Second} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			ctx := t.Context()
+			s := fixture(t, func(context.Context, Spec, func(string) error) (Outcome, error) {
+				return Outcome{Status: "completed"}, nil
+			})
+			v := mustCreate(t, s, Spec{Name: "slow", Kind: "interval", EverySeconds: 60})
+			v, err := s.RunNow(ctx, v.Spec.ID, v.Revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(now time.Time, manual bool) {
+				t.Helper()
+				c, _, err := s.claim(ctx, now)
+				if err != nil || c == nil || c.manual != manual {
+					t.Fatalf("want manual=%v, got %+v, err=%v", manual, c, err)
+				}
+				if err := s.execute(ctx, c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(v.Next, false)
+			// The worker becomes available only after the next calendar fire
+			// is due. Reopen to prove priority survives a daemon restart.
+			s, err = New(ctx, s.db, s.run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := currentSchedule(t, s, v.Spec.ID)
+			if !before.RunRequested || !before.Next.Equal(v.Next.Add(time.Minute)) {
+				t.Fatal("lost pending manual request or calendar", before)
+			}
+			run(v.Next.Add(elapsed), true)
+			after := currentSchedule(t, s, v.Spec.ID)
+			if after.RunRequested || !after.Next.Equal(before.Next) || after.Failures != 0 || after.Paused {
+				t.Fatal("manual turn changed the calendar", after)
+			}
+			run(v.Next.Add(elapsed), false)
+			if got := currentSchedule(t, s, v.Spec.ID); !got.Next.Equal(v.Next.Add(2 * time.Minute)) {
+				t.Fatal("missed the next scheduled fire", got)
+			}
+		})
+	}
+}
+
 // Work queued behind a busy workspace must not hold worker slots: another
 // workspace's due task starts on the production dispatch path.
 func TestScheduleDispatchSkipsBusyWorkspace(t *testing.T) {

@@ -140,7 +140,7 @@ CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrenc
 	return nil
 }
 
-const scheduleSelect = `SELECT s.id,s.spec,s.paused,s.next_ms,s.revision,s.pause_reason,EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE schedule_id=s.id AND status='running'),s.failures,s.run_requested,
+const scheduleSelect = `SELECT s.id,s.spec,s.paused,s.next_ms,s.revision,s.pause_reason,EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE schedule_id=s.id AND status='running'),s.failures,s.run_requested<>0,
 COALESCE(o.id,''),COALESCE(o.due_ms,0),COALESCE(o.status,''),COALESCE(o.session_id,''),COALESCE(substr(o.text,1,512),''),COALESCE(o.is_read,0),COALESCE(o.trigger,''),COALESCE(o.notify_state,'')
 FROM harness_schedules s LEFT JOIN harness_schedule_occurrences o ON o.rowid=(SELECT rowid FROM harness_schedule_occurrences WHERE schedule_id=s.id ORDER BY due_ms DESC,rowid DESC LIMIT 1)`
 
