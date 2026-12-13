@@ -910,19 +910,24 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 	defer tx.Rollback()
 	nowMS := now.UnixMilli()
 	type candidate struct {
-		id             string
-		raw            []byte
-		nextMS         int64
-		paused, manual bool
+		id               string
+		raw              []byte
+		nextMS           int64
+		paused, deferred bool
 	}
 	var candidates []candidate
-	rows, err := tx.QueryContext(ctx, `SELECT id,spec,next_ms,paused,run_requested FROM harness_schedules s WHERE ((paused=0 AND next_ms>0 AND next_ms<=?) OR run_requested=1) AND NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences o WHERE o.schedule_id=s.id AND o.status='running') ORDER BY run_requested DESC,next_ms,id LIMIT 200`, nowMS)
+	// run_requested is durable: 0 = none, 1 = pending, 2 = already yielded
+	// to one calendar fire. A slow recurring task cannot keep jumping the queue.
+	rows, err := tx.QueryContext(ctx, `SELECT id,spec,next_ms,paused,run_requested=2 FROM harness_schedules s
+WHERE ((paused=0 AND next_ms>0 AND next_ms<=?) OR run_requested<>0)
+AND NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences o WHERE o.schedule_id=s.id AND o.status='running')
+ORDER BY run_requested DESC,next_ms,id LIMIT 200`, nowMS)
 	if err != nil {
 		return nil, false, err
 	}
 	for rows.Next() {
 		var v candidate
-		if err = rows.Scan(&v.id, &v.raw, &v.nextMS, &v.paused, &v.manual); err != nil {
+		if err = rows.Scan(&v.id, &v.raw, &v.nextMS, &v.paused, &v.deferred); err != nil {
 			rows.Close()
 			return nil, false, err
 		}
@@ -932,7 +937,7 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 		return nil, false, err
 	}
 	for _, v := range candidates {
-		c, progressed, err = s.claimCandidate(ctx, tx, now, v.id, v.raw, v.nextMS, v.paused)
+		c, progressed, err = s.claimCandidate(ctx, tx, now, v.id, v.raw, v.nextMS, v.paused, v.deferred)
 		if c != nil || progressed || err != nil {
 			return c, progressed, err
 		}
@@ -942,7 +947,7 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 
 // claimCandidate admits one due or requested schedule. It returns nothing
 // when the schedule's workspace is reserved by a running occurrence.
-func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Time, id string, raw []byte, nextMS int64, paused bool) (c *claimed, progressed bool, err error) {
+func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Time, id string, raw []byte, nextMS int64, paused, deferred bool) (c *claimed, progressed bool, err error) {
 	nowMS := now.UnixMilli()
 	c = &claimed{id: id}
 	quarantine := func(cause error) (*claimed, bool, error) {
@@ -960,7 +965,7 @@ func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Tim
 		return quarantine(err)
 	}
 	c.occurrence = rand.Text()
-	if !paused && nextMS > 0 && nextMS <= nowMS {
+	if !deferred && !paused && nextMS > 0 && nextMS <= nowMS {
 		c.due = time.UnixMilli(nextMS)
 		next, err := c.spec.nextAfterDue(c.due, now)
 		if err != nil {
@@ -970,26 +975,29 @@ func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Tim
 		if !next.IsZero() {
 			advanced = next.UnixMilli()
 		}
-		if grace := c.spec.misfireGrace(); grace > 0 && now.Sub(c.due) > grace {
+		grace := c.spec.misfireGrace()
+		skipped := grace > 0 && now.Sub(c.due) > grace
+		if skipped {
 			text := fmt.Sprintf("错过计划时间 %s 超过宽限期 %s，本次已跳过，不会补跑。", localTime(c.due, c.spec.Timezone), grace)
 			if _, err = tx.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status,text) VALUES(?,?,?,'skipped',?)`, c.occurrence, c.id, nextMS, text); err != nil {
 				return nil, false, err
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=?,paused=?,pause_reason=CASE WHEN ?=0 THEN 'exhausted' ELSE '' END,revision=revision+1 WHERE id=?`, advanced, advanced == 0, advanced, c.id); err != nil {
+		} else {
+			if s.workspaceBusy(c.spec.Workspace) {
+				return nil, false, nil
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status) VALUES(?,?,?,'running')`, c.occurrence, c.id, nextMS); err != nil {
 				return nil, false, err
 			}
+		}
+		// Advance the calendar and give any pending request the next turn
+		// atomically, including across a restart during this occurrence.
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=?,paused=?,pause_reason=CASE WHEN ?=0 THEN 'exhausted' ELSE '' END,
+run_requested=CASE WHEN run_requested=1 THEN 2 ELSE run_requested END,revision=revision+1 WHERE id=?`, advanced, advanced == 0, advanced, c.id); err != nil {
+			return nil, false, err
+		}
+		if skipped {
 			return nil, true, tx.Commit()
-		}
-		if s.workspaceBusy(c.spec.Workspace) {
-			return nil, false, nil
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status) VALUES(?,?,?,'running')`, c.occurrence, c.id, nextMS); err != nil {
-			return nil, false, err
-		}
-		// A pending manual request is left untouched: it is consumed only by the
-		// transaction that records its own manual occurrence, after this one.
-		if _, err = tx.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=?,paused=?,pause_reason=CASE WHEN ?=0 THEN 'exhausted' ELSE '' END,revision=revision+1 WHERE id=?`, advanced, advanced == 0, advanced, c.id); err != nil {
-			return nil, false, err
 		}
 	} else {
 		if s.workspaceBusy(c.spec.Workspace) {
@@ -1001,6 +1009,11 @@ func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Tim
 			return nil, false, err
 		}
 		dueMS := max(nowMS, latest+1)
+		// Leave the unique (schedule_id, due_ms) slot for the calendar
+		// occurrence even when this manual turn lands on its exact millisecond.
+		if dueMS == nextMS {
+			dueMS++
+		}
 		c.due = time.UnixMilli(dueMS)
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status,trigger) VALUES(?,?,?,'running','manual')`, c.occurrence, c.id, dueMS); err != nil {
 			return nil, false, err
