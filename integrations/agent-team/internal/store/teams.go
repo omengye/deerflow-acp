@@ -47,14 +47,28 @@ func (s *Store) CreateTeam(ctx context.Context, requestKey, name, goal string, m
 		seen[folded] = true
 		clean = append(clean, c)
 	}
+	fingerprint := creationFingerprint(name, goal, clean)
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		existing, err := teamTx(ctx, tx, id)
 		if err == nil {
-			roster, err := membersTx(ctx, tx, id)
-			if err != nil {
+			var original string
+			if err = tx.QueryRowContext(ctx, "SELECT creation_fingerprint FROM teams WHERE id=?", id).Scan(&original); err != nil {
 				return err
 			}
-			if existing.Name != name || existing.Goal != goal || !sameRoster(roster, clean) {
+			if original == "" {
+				// Older databases have no creation snapshot. Preserve the old
+				// exact-match rule and pin the first verified replay.
+				roster, err := membersTx(ctx, tx, id)
+				if err != nil {
+					return err
+				}
+				if creationFingerprint(existing.Name, existing.Goal, roster) != fingerprint {
+					return team.Invalid("request id already used for another team")
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE teams SET creation_fingerprint=? WHERE id=?", fingerprint, id); err != nil {
+					return err
+				}
+			} else if original != fingerprint {
 				return team.Invalid("request id already used for another team")
 			}
 			out = existing
@@ -64,7 +78,7 @@ func (s *Store) CreateTeam(ctx context.Context, requestKey, name, goal string, m
 			return err
 		}
 		now := s.now()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO teams(id,name,goal,created_at) VALUES(?,?,?,?)`, id, name, goal, stamp(now)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO teams(id,name,goal,creation_fingerprint,created_at) VALUES(?,?,?,?,?)`, id, name, goal, fingerprint, stamp(now)); err != nil {
 			return err
 		}
 		for i, m := range clean {
@@ -104,16 +118,13 @@ func description(d string) (string, error) {
 	return d, nil
 }
 
-func sameRoster(a, b []team.Member) bool {
-	if len(a) != len(b) {
-		return false
+// Hash only normalized request fields. Member order determines the coordinator.
+func creationFingerprint(name, goal string, members []team.Member) string {
+	parts := []string{"team-create-v1", name, goal}
+	for _, m := range members {
+		parts = append(parts, m.Name, m.Profile, m.Description)
 	}
-	for i := range a {
-		if a[i].ID != b[i].ID || a[i].Name != b[i].Name || a[i].Profile != b[i].Profile || a[i].Description != b[i].Description {
-			return false
-		}
-	}
-	return true
+	return team.Identity(parts...)
 }
 
 func teamTx(ctx context.Context, q querier, id string) (team.Team, error) {

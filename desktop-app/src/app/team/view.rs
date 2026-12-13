@@ -136,11 +136,17 @@ impl Waku {
             .selected_team()
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "尚未创建团队".to_owned());
-        let team_goal = tw
-            .selected_team()
-            .map(|t| t.goal.trim().to_owned())
-            .filter(|g| !g.is_empty())
-            .unwrap_or_else(|| "点击左侧“+ 新建团队”或从下拉菜单切换团队".to_owned());
+        let team_goal = match tw.selected_team() {
+            None => "点击“+ 新建团队”开始协作".to_owned(),
+            Some(team) if team.goal.trim().is_empty() => "可在团队菜单中设置协作目标".to_owned(),
+            Some(team) => team
+                .goal
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+        };
 
         let (dot_color, serve_label) = match &tw.serve_state {
             ServeState::RunningManaged { .. } => {
@@ -431,7 +437,9 @@ impl Waku {
                     .py(px(10.0))
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
-                    .child(if has_team {
+                    .child(if has_team && tw.profiles.is_empty() {
+                        "请先配置运行节点，再添加成员"
+                    } else if has_team {
                         "暂无成员，点击“+ 添加”添加第一位成员"
                     } else {
                         "新建团队后将在此展示成员与节点"
@@ -636,7 +644,11 @@ impl Waku {
                                         .hover(|h| h.bg(theme.overlay))
                                         .tab_index(0)
                                         .focus_visible(|el| el.border_color(theme.accent))
-                                        .child("+ 添加")
+                                        .child(if tw.profiles.is_empty() {
+                                            "配置节点"
+                                        } else {
+                                            "+ 添加"
+                                        })
                                         .on_activation(cx, |this, window, cx| {
                                             this.team_open_add_member_modal(None, window, cx);
                                         }),
@@ -809,7 +821,10 @@ impl Waku {
                     .when(!overlay_open, |el| el.child(team_selection_input(selection))),
             );
         }
-        if let Some(reply) = &tw.work.pending_reply {
+        if let Some(reply) = &tw.work.pending_reply
+            && !tw.needs_reselection()
+            && !tw.profiles.is_empty()
+        {
             col = col.child(self.render_user_input(
                 reply,
                 &tw.work.reply_input,
@@ -1850,8 +1865,11 @@ impl Waku {
         let parsed = tw.participants(cx);
         let action_state = tw.composer_action_state();
         let needs_members = self.team_needs_members();
+        let needs_nodes = tw.selected_team_id.is_some() && tw.profiles.is_empty();
+        let reselect = !needs_members && !needs_nodes && !tw.running() && tw.needs_reselection();
         let can_send = !busy
             && tw.selected_team_id.is_some()
+            && !needs_nodes
             && !needs_members
             && !body.trim().is_empty()
             && parsed.is_ok();
@@ -1862,6 +1880,7 @@ impl Waku {
         let team_name = tw.selected_team().map_or("团队", |team| team.name.as_str());
         let picking = !tw.work.picker.is_empty();
         let hint = match &parsed {
+            _ if needs_nodes => "先配置运行节点".to_owned(),
             _ if needs_members => "先添加成员后再发起任务".to_owned(),
             Ok(ids) if !ids.is_empty() => ids
                 .iter()
@@ -1869,6 +1888,7 @@ impl Waku {
                 .collect::<Vec<_>>()
                 .join("、"),
             Err(_) if picking => "选择成员".to_owned(),
+            Err(_) if reselect && body.trim().is_empty() => "原参与成员已离开".to_owned(),
             Err(message) if !body.trim().is_empty() => message.clone(),
             _ => "自动选择成员".to_owned(),
         };
@@ -1901,7 +1921,36 @@ impl Waku {
                 .tooltip(Tooltip::text(hint.clone()))
                 .child(div().min_w_0().truncate().child(hint))
                 .into_any_element(),
-        ]);
+        ])
+        .when(reselect && parsed.is_err(), |row| {
+            row.child(df_button(
+                "team-reselect-members",
+                "重新选择成员",
+                busy,
+                false,
+                *theme,
+                cx,
+                |this, window, cx| this.team_choose_participants(window, cx),
+            ))
+        })
+        .when(
+            (needs_members || needs_nodes) && !tw.work.timeline.is_empty(),
+            |row| {
+                row.child(df_button(
+                    "team-history-add-member",
+                    if needs_nodes {
+                        "配置节点"
+                    } else {
+                        "添加成员"
+                    },
+                    busy,
+                    false,
+                    *theme,
+                    cx,
+                    |this, window, cx| this.team_open_add_member_modal(None, window, cx),
+                ))
+            },
+        );
         let action = match action_state {
             TeamComposerAction::Preparing => {
                 composer_spinner_button("team-composer-preparing", theme)
@@ -2195,7 +2244,7 @@ impl Waku {
             &handle,
             MenuAlign::BelowLeft,
             move |_| {
-                let mut items = Vec::with_capacity(teams.len() + 3);
+                let mut items = Vec::with_capacity(teams.len() + 4);
                 if teams.is_empty() {
                     items.push(MenuItem::new("暂无团队", |_, _| {}).disabled(true));
                 }
@@ -2215,11 +2264,20 @@ impl Waku {
                 let create = weak.clone();
                 items.push(
                     MenuItem::new("新建团队", move |window, cx| {
-                        let _ = create.update(cx, |this, cx| this.team_open_create_modal(window, cx));
+                        let _ =
+                            create.update(cx, |this, cx| this.team_open_create_modal(window, cx));
                     })
                     .disabled(busy),
                 );
                 if selected_id.is_some() {
+                    let edit = weak.clone();
+                    items.push(
+                        MenuItem::new("编辑名称与目标…", move |window, cx| {
+                            let _ =
+                                edit.update(cx, |this, cx| this.team_open_edit_modal(window, cx));
+                        })
+                        .disabled(busy),
+                    );
                     let delete = weak.clone();
                     items.push(
                         MenuItem::new("删除当前团队…", move |window, cx| {
@@ -2250,8 +2308,8 @@ impl Waku {
         if tw.confirm.is_some() {
             return self.render_team_confirm_dialog(&theme, cx);
         }
-        if tw.create_team_open {
-            return Some(self.render_create_team_modal(&theme, cx));
+        if let Some(editor) = &tw.team_editor {
+            return Some(self.render_team_editor(editor, &theme, cx));
         }
         if tw.add_member_team_id.is_some() {
             return Some(self.render_add_member_modal(&theme, cx));
@@ -2538,7 +2596,7 @@ impl Waku {
                                 row.child(df_button(
                                     "team-cfg-delete-profile",
                                     "删除所选节点",
-                                    tw.config_doc.profiles.len() <= 1,
+                                    busy,
                                     false,
                                     theme,
                                     cx,
@@ -2911,9 +2969,15 @@ impl Waku {
             .child(card)
     }
 
-    fn render_create_team_modal(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_team_editor(
+        &self,
+        editor: &super::TeamEditor,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tw = &self.team_workbench;
         let busy = tw.busy();
+        let editing = matches!(editor, super::TeamEditor::Edit(_));
 
         let modal = div()
             .id("team-create-modal-card")
@@ -2932,16 +2996,37 @@ impl Waku {
                     .text_size(sp(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child("新建协同团队"),
+                    .child(if editing {
+                        "编辑团队"
+                    } else {
+                        "新建协同团队"
+                    }),
             )
             .child(labeled_field("团队名称", tw.modal_team_name.clone(), theme))
+            .when(editing, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(sp(12.0))
+                                .text_color(theme.text_secondary)
+                                .child("协作目标（可选）"),
+                        )
+                        .child(render_input_frame(tw.modal_team_goal.clone(), theme).h(px(96.0))),
+                )
+            })
             .child(
                 div()
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
-                    .child(format!(
-                        "创建后可在团队页添加成员，最多 {MAX_TEAM_MEMBERS} 名"
-                    )),
+                    .child(if editing {
+                        "目标变更从下一次任务开始生效，历史会话保持不变".to_owned()
+                    } else {
+                        format!("创建后可在团队页添加成员，最多 {MAX_TEAM_MEMBERS} 名")
+                    }),
             )
             .children(modal_error_line(tw.modal_error.as_deref(), theme))
             .child(
@@ -2965,12 +3050,16 @@ impl Waku {
                     .child(
                         df_button(
                             "team-create-submit",
-                            "创建团队",
+                            if editing {
+                                "保存更改"
+                            } else {
+                                "创建团队"
+                            },
                             busy,
                             true,
                             *theme,
                             cx,
-                            |this, _, cx| this.team_create_team(cx),
+                            |this, _, cx| this.team_save_editor(cx),
                         )
                         .track_focus(&tw.modal_focus.accept),
                     ),

@@ -94,7 +94,7 @@ fn is_tab(event: &KeyDownEvent) -> bool {
 
 impl TeamWorkbench {
     pub(super) fn clear_page_modals(&mut self) {
-        self.create_team_open = false;
+        self.team_editor = None;
         self.add_member_team_id = None;
         self.confirm = None;
         self.modal_error = None;
@@ -102,7 +102,7 @@ impl TeamWorkbench {
 
     pub(super) fn modal_open(&self) -> bool {
         self.work.dialog.is_some()
-            || self.create_team_open
+            || self.team_editor.is_some()
             || self.add_member_team_id.is_some()
             || self.confirm.is_some()
     }

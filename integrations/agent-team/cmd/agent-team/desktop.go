@@ -42,12 +42,12 @@ func assignment(members []team.Member, text string) (team.Member, string, error)
 }
 
 func (c *cli) grant(m team.Member, target string) (access, key string, err error) {
-	if target == "" {
-		return "review", "", nil
-	}
 	p, ok := c.cfg.Profiles[m.Profile]
 	if !ok {
 		return "", "", errors.New("member profile is unavailable")
+	}
+	if target == "" {
+		return "review", "", nil
 	}
 	if p.IsRemote() {
 		return "", "", errors.New("edit grants require a local execution workspace")

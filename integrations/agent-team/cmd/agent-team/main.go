@@ -112,6 +112,9 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if args[0] == "serve" && len(cfg.Profiles) == 0 {
+		return errors.New("configure at least one [profiles.<name>] member daemon before starting the coordinator")
+	}
 	if args[0] == "serve" && configPath == portableConfig {
 		workspace := filepath.Join(filepath.Dir(filepath.Dir(portableConfig)), "user-data", "agent-team", "workspace")
 		if cfg.Profiles["desktop"].Workspace == workspace {

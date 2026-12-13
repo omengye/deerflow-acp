@@ -22,14 +22,15 @@ type ThreadInfo struct {
 }
 
 type Turn struct {
-	ID            string  `json:"id"`
-	Body          string  `json:"body"`
-	Planning      bool    `json:"planning,omitempty"`
-	PlanningSince string  `json:"planningSince,omitempty"`
-	WaitReason    string  `json:"waitReason,omitempty"`
-	Note          string  `json:"note,omitempty"`
-	Status        string  `json:"status"`
-	Steps         []Stage `json:"steps"`
+	ID            string   `json:"id"`
+	MemberIDs     []string `json:"memberIds,omitempty"`
+	Body          string   `json:"body"`
+	Planning      bool     `json:"planning,omitempty"`
+	PlanningSince string   `json:"planningSince,omitempty"`
+	WaitReason    string   `json:"waitReason,omitempty"`
+	Note          string   `json:"note,omitempty"`
+	Status        string   `json:"status"`
+	Steps         []Stage  `json:"steps"`
 }
 
 type Stage struct {
@@ -110,7 +111,7 @@ func (s *Store) Timeline(ctx context.Context, thread string) ([]Turn, error) {
 			if t.Answer != nil {
 				step.Error = t.Answer.Error
 			}
-			turns = append(turns, Turn{Body: original.Text, Status: status, Steps: []Stage{step}})
+			turns = append(turns, Turn{Body: original.Text, MemberIDs: []string{original.MemberID}, Status: status, Steps: []Stage{step}})
 		}
 		data, err := stringRows(ctx, tx, `SELECT data FROM task_runs WHERE thread=? ORDER BY seq`, thread)
 		if err != nil {
@@ -122,6 +123,13 @@ func (s *Store) Timeline(ctx context.Context, thread string) ([]Turn, error) {
 				return err
 			}
 			turn := Turn{ID: r.ID, Body: r.Body, Status: r.Status, Note: r.Note, Steps: []Stage{}}
+			// A participant may have no public step, including the coordinator.
+			for _, member := range r.Members {
+				turn.MemberIDs = append(turn.MemberIDs, member.ID)
+			}
+			if len(turn.MemberIDs) == 0 && len(r.Steps) > 0 {
+				turn.MemberIDs = []string{r.Steps[0].MemberID}
+			}
 			for index, step := range r.Steps {
 				stage := Stage{Index: index, MemberID: step.MemberID, Text: step.Text, Status: step.Status, Attempt: step.Attempt, Error: step.Error}
 				if step.Status == team.StatusFailed && step.Error == team.DesktopMCPDenied {

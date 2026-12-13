@@ -221,6 +221,9 @@ func TestCoordinatorValidatesRosterAndRequestsClarification(t *testing.T) {
 	if err != nil || turns[0].Status != "needs_reply" || turns[0].Note != "Which file?" || len(turns[0].Steps) != 0 {
 		t.Fatal("clarification unavailable")
 	}
+	if ids := turns[0].MemberIDs; len(ids) != 2 || ids[0] != m[0].ID || ids[1] != m[1].ID {
+		t.Fatalf("missing participants on a turn without public steps: %v", ids)
+	}
 	answer := store.CollaborationRequest{Body: "report.md", ReplyTo: turns[0].ID}
 	if _, err = st.Collaborate(ctx, tm.ID, root, "r2", answer, testGrant); err != nil {
 		t.Fatal(err)
@@ -264,6 +267,9 @@ func TestTeamStartsEmptyAndMembersComeLater(t *testing.T) {
 	if _, _, err := st.AddMember(ctx, tm.ID, store.NewMember{Name: "A", Profile: "p"}); err != nil {
 		t.Fatal(err)
 	}
+	if replay, err := st.CreateTeam(ctx, "empty", "Docs", "", nil); err != nil || replay.ID != tm.ID {
+		t.Fatalf("retry after adding a member: %+v, %v", replay, err)
+	}
 	if _, err := st.RemoveMember(ctx, tm.ID, "A"); err != nil {
 		t.Fatalf("removing the last idle member = %v", err)
 	}
@@ -292,5 +298,47 @@ func TestTeamStartsEmptyAndMembersComeLater(t *testing.T) {
 	}
 	if _, err := st.CreateTeam(ctx, "too-many", "Big", "", nine); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("nine members = %v", err)
+	}
+}
+
+func TestHistoryAfterReplacingLastMember(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(filepath.Join(t.TempDir(), "history.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tm, err := st.CreateTeam(ctx, "team", "Docs", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, _, err := st.AddMember(ctx, tm.ID, store.NewMember{Name: "A", Profile: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := store.CollaborationRequest{Body: "draft"}
+	root, err := st.Collaborate(ctx, tm.ID, "", "first", req, testGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, pendingJob(t, st).ID, "first result")
+	if _, err = st.RemoveMember(ctx, tm.ID, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := st.AddMember(ctx, tm.ID, store.NewMember{Name: "B", Profile: "q"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "implicit", req, testGrant); !errors.Is(err, team.ErrInvalid) {
+		t.Fatal("implicitly switched participants", err)
+	}
+	req.MemberIDs = []string{next.ID}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "explicit", req, testGrant); err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, pendingJob(t, st).ID, "second result")
+	turns, err := st.Timeline(ctx, root)
+	if err != nil || len(turns) != 2 || len(turns[0].MemberIDs) != 1 || turns[0].MemberIDs[0] != old.ID || len(turns[1].MemberIDs) != 1 || turns[1].MemberIDs[0] != next.ID || turns[1].Status != team.StatusCompleted {
+		t.Fatalf("wrong participant history: %+v, %v", turns, err)
 	}
 }

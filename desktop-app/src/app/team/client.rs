@@ -384,6 +384,8 @@ pub struct ThreadIndex {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Turn {
     pub id: String,
+    #[serde(default, rename = "memberIds")]
+    pub member_ids: Vec<String>,
     pub body: String,
     pub status: String,
     #[serde(default)]
@@ -560,27 +562,36 @@ impl TeamCliClient {
         self.run_json(&["team", "show", team_id_or_name, "--json"])
     }
 
-    pub fn create_team(
-        &self,
-        name: &str,
-        goal: &str,
-        members: &[String],
-    ) -> anyhow::Result<TeamInfo> {
-        let mut args = vec!["team", "create", "--name", name];
-        if !goal.trim().is_empty() {
-            args.push("--goal");
-            args.push(goal);
-        }
-        for spec in members {
-            args.push("--member");
-            args.push(spec);
-        }
-        args.push("--json");
-        self.run_json(&args)
+    pub fn create_team(&self, name: &str, request_id: &str) -> anyhow::Result<TeamInfo> {
+        self.run_json(&[
+            "team",
+            "create",
+            "--name",
+            name,
+            "--request-id",
+            request_id,
+            "--json",
+        ])
     }
 
-    pub fn update_team_goal(&self, team_id: &str, goal: &str) -> anyhow::Result<TeamInfo> {
-        self.run_json(&["team", "update", team_id, "--goal", goal, "--json"])
+    pub fn update_team(
+        &self,
+        original: &TeamInfo,
+        name: &str,
+        goal: &str,
+    ) -> anyhow::Result<TeamInfo> {
+        // Only write edited fields. An explicit empty goal clears the old value.
+        if name == original.name && goal == original.goal {
+            return Ok(original.clone());
+        }
+        let mut args = vec!["team", "update", original.id.as_str(), "--json"];
+        if name != original.name {
+            args.extend(["--name", name]);
+        }
+        if goal != original.goal {
+            args.extend(["--goal", goal]);
+        }
+        self.run_json(&args)
     }
 
     pub fn delete_team(&self, team_id: &str) -> anyhow::Result<()> {

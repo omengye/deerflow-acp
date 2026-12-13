@@ -76,6 +76,66 @@ func run(t *testing.T, st *store.Store, id string) {
 	}
 }
 
+func TestCreateTeamRetriesUseOriginalIntent(t *testing.T) {
+	ctx := t.Context()
+	st, tm, members := open(t)
+	if _, err := st.RemoveMember(ctx, tm.ID, members[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	name, goal := "Renamed", "New goal"
+	if _, err := st.UpdateTeam(ctx, tm.ID, &name, &goal); err != nil {
+		t.Fatal(err)
+	}
+	initial := []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}, {Name: "C", Profile: "p"}}
+	if got, err := st.CreateTeam(ctx, "k", " T ", "goal", initial); err != nil || got.ID != tm.ID || got.Name != name || got.Goal != goal {
+		t.Fatalf("retry must return the current team without overwriting it: %+v, %v", got, err)
+	}
+	for _, changed := range [][]store.NewMember{initial[1:], {initial[1], initial[0], initial[2]}} {
+		if _, err := st.CreateTeam(ctx, "k", "T", "goal", changed); !errors.Is(err, team.ErrInvalid) {
+			t.Fatalf("accepted changed creation parameters: %v", err)
+		}
+	}
+	if got, err := st.Members(ctx, tm.ID); err != nil || len(got) != 2 {
+		t.Fatalf("replay changed roster: %v, %v", got, err)
+	}
+}
+
+func TestLegacyTeamReplayRequiresMatchBeforePinning(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy.sqlite3")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := team.Identity("team", "legacy")
+	if _, err = db.Exec("CREATE TABLE teams(id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL, created_at TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("INSERT INTO teams VALUES(?,?,?,?)", id, "Old", "Goal", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.CreateTeam(ctx, "legacy", "Different", "Goal", nil); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("accepted mismatched legacy replay: %v", err)
+	}
+	if _, err = st.CreateTeam(ctx, "legacy", "Old", "Goal", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.AddMember(ctx, id, store.NewMember{Name: "new", Profile: "desktop"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.CreateTeam(ctx, "legacy", "Old", "Goal", nil); err != nil || got.ID != id {
+		t.Fatalf("verified legacy replay: %v, %v", got, err)
+	}
+}
+
 func TestDatabasePathPreservesReservedURICharacters(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data #100%")
 	ctx := context.Background()

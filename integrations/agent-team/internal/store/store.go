@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS teams (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,
 	goal TEXT NOT NULL,
+	creation_fingerprint TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS members (
@@ -194,6 +195,7 @@ func migrate(db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, c := range []struct{ table, column, def string }{
+		{"teams", "creation_fingerprint", "TEXT NOT NULL DEFAULT ''"},
 		{"members", "removed_at", "TEXT NOT NULL DEFAULT ''"},
 		{"jobs", "tools_used", "INTEGER NOT NULL DEFAULT 0"},
 		{"jobs", "scope_id", "TEXT NOT NULL DEFAULT ''"},

@@ -77,11 +77,32 @@ impl Workflows {
 }
 
 impl TeamWorkbench {
+    /// Implicit follow-ups reuse the entire previous roster, including any
+    /// participant who did not produce a visible step. Never switch it silently.
+    pub(super) fn needs_reselection(&self) -> bool {
+        let (Some(detail), Some(last)) = (&self.team_detail, self.work.timeline.last()) else {
+            return false;
+        };
+        let missing = |id: &str| !detail.members.iter().any(|m| !m.removed && m.id == id);
+        if last.member_ids.is_empty() {
+            // Older coordinators only return public steps.
+            last.steps
+                .iter()
+                .any(|s| !s.member_id.is_empty() && missing(&s.member_id))
+        } else {
+            last.member_ids.iter().any(|id| missing(id))
+        }
+    }
+
     pub(super) fn participants(&self, cx: &App) -> Result<Vec<String>, String> {
-        planner::participants(
+        let ids = planner::participants(
             self.composer_input.read(cx).content(),
             &self.active_members(),
-        )
+        )?;
+        if ids.is_empty() && self.needs_reselection() {
+            return Err("原参与成员已离开，请重新选择本轮成员".to_owned());
+        }
+        Ok(ids)
     }
 
     pub(super) fn running(&self) -> bool {
@@ -130,6 +151,8 @@ impl TeamWorkbench {
             self.team_detail = None;
             self.confirm = None;
             self.add_member_team_id = None;
+            self.team_editor = None;
+            self.modal_error = None;
         }
         self.selected_team_id = Some(team);
         self.selected_task_root = root;
@@ -195,6 +218,18 @@ impl Waku {
         cx.notify();
     }
 
+    pub(super) fn team_choose_participants(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tw = &mut self.team_workbench;
+        tw.work.picker = tw
+            .active_members()
+            .into_iter()
+            .map(|m| m.name.clone())
+            .collect();
+        tw.work.cursor = 0;
+        window.focus(&tw.composer_input.read(cx).focus(), cx);
+        cx.notify();
+    }
+
     pub(super) fn insert_team_member(
         &mut self,
         name: &str,
@@ -206,7 +241,14 @@ impl Waku {
         let body = input.content();
         let range = planner::at_cursor(body, input.cursor())
             .map(|part| part.range)
-            .unwrap_or_else(|| input.selected_range());
+            .unwrap_or_else(|| {
+                if tw.needs_reselection() {
+                    // Keep the draft intact even when the text was selected.
+                    input.cursor()..input.cursor()
+                } else {
+                    input.selected_range()
+                }
+            });
         let prefix = if body[..range.start]
             .ends_with(|c: char| c.is_ascii_alphanumeric() || "_.%+-@＠".contains(c))
         {
@@ -277,6 +319,16 @@ impl Waku {
         };
         let body = input.read(cx).content().trim().to_owned();
         if body.is_empty() || tw.busy() || tw.running() {
+            return;
+        }
+        if tw.profiles.is_empty() {
+            tw.error = Some("请先在团队设置中配置运行节点".to_owned());
+            cx.notify();
+            return;
+        }
+        if replying && tw.needs_reselection() {
+            tw.error = Some("原参与成员已离开，请重新选择成员并发送新消息".to_owned());
+            cx.notify();
             return;
         }
         // Answers are literal text. Even an @name must not change the original roster.

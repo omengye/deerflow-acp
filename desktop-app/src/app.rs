@@ -2731,17 +2731,22 @@ impl Waku {
             .detach();
             // Enter in the create-team / add-member dialogs submits them, and
             // editing a field clears the dialog's stale error.
-            cx.subscribe(
+            for input in [
                 &team_workbench.modal_team_name,
-                |this: &mut Self, _, event: &InputEvent, cx| match event {
-                    InputEvent::Submit(_) if this.team_workbench.create_team_open => {
-                        this.team_create_team(cx)
-                    }
-                    InputEvent::Edited => this.team_modal_field_edited(cx),
-                    _ => {}
-                },
-            )
-            .detach();
+                &team_workbench.modal_team_goal,
+            ] {
+                cx.subscribe(
+                    input,
+                    |this: &mut Self, _, event: &InputEvent, cx| match event {
+                        InputEvent::Submit(_) if this.team_workbench.team_editor.is_some() => {
+                            this.team_save_editor(cx)
+                        }
+                        InputEvent::Edited => this.team_modal_field_edited(cx),
+                        _ => {}
+                    },
+                )
+                .detach();
+            }
             for input in [
                 &team_workbench.modal_member_name,
                 &team_workbench.modal_member_desc,

@@ -218,9 +218,8 @@ func (c *Config) normalize() error {
 	if !filepath.IsAbs(c.MCPCommand) {
 		return errors.New("mcp_command must be an absolute path")
 	}
-	if len(c.Profiles) == 0 {
-		return errors.New("configure at least one [profiles.<name>] member daemon")
-	}
+	// An empty roster of profiles is valid for setup and browsing history.
+	// The scheduler and dispatch paths require an available execution profile.
 	for name, p := range c.Profiles {
 		if !profileName.MatchString(name) {
 			return fmt.Errorf("profile name %q must use letters, digits, '.', '_' or '-'", name)

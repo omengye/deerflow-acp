@@ -19,6 +19,47 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
+func TestManageTeamsBeforeConfiguringProfiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "team.toml")
+	write := func(profiles string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("database = \"team.sqlite3\"\n"+profiles), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invoke := func(ok bool, args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(append([]string{"--config", path}, args...), &out); (err == nil) != ok {
+			t.Fatalf("%v: %v, output: %s", args, err, &out)
+		}
+		return strings.TrimSpace(out.String())
+	}
+	write("")
+	if result := invoke(true, "profiles", "--json"); result != "[]" {
+		t.Fatalf("profiles: %s", result)
+	}
+	var tm team.Team
+	if err := json.Unmarshal([]byte(invoke(true, "team", "create", "--name", "Docs", "--json")), &tm); err != nil || tm.ID == "" {
+		t.Fatalf("create team: %v, %v", tm, err)
+	}
+	invoke(true, "team", "list", "--json")
+	invoke(true, "team", "update", tm.ID, "--name", "Team", "--goal", "publish", "--json")
+	invoke(true, "team", "update", tm.ID, "--goal", "", "--json")
+	invoke(true, "team", "show", tm.ID, "--json")
+	invoke(true, "task", "threads", "--with-status")
+	invoke(false, "member", "add", tm.ID, "worker=local")
+	invoke(false, "serve")
+	write("[profiles.local]\nbridge='bridge'\nruntime_dir='runtime'\nworkspace='workspace'\n")
+	invoke(true, "member", "add", tm.ID, "worker=local")
+	write("")
+	invoke(false, "send", tm.ID, "worker", "task")
+	invoke(false, "task", "submit", tm.ID, "@worker task", "--request-id", "no-profile")
+	if result := invoke(true, "task", "threads"); result != "[]" {
+		t.Fatalf("queued work without a node: %s", result)
+	}
+}
+
 func TestDesktopAssignmentSnapshotCursorAndArtifactAcceptance(t *testing.T) {
 	c, out, tm, members := testCLI(t)
 	ctx := context.Background()
@@ -108,7 +149,8 @@ func testCLI(t *testing.T) (*cli, *bytes.Buffer, team.Team, []team.Member) {
 	}
 	members, _ := st.Members(context.Background(), tm.ID)
 	out := &bytes.Buffer{}
-	return &cli{st: st, out: out}, out, tm, members
+	cfg := &config.Config{Profiles: map[string]config.Profile{"p": {Name: "p"}}}
+	return &cli{cfg: cfg, st: st, out: out}, out, tm, members
 }
 
 func start(t *testing.T, st *store.Store, id string) {

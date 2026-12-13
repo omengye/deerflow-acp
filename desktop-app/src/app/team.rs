@@ -55,6 +55,12 @@ pub(super) fn single_step_auto_expand_id(task: &TaskInfo) -> Option<String> {
     (task.steps.len() == 1).then(|| task.steps[0].id.clone())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TeamEditor {
+    Create { request_id: String },
+    Edit(TeamInfo),
+}
+
 /// A destructive team action awaiting explicit confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TeamConfirm {
@@ -325,8 +331,9 @@ pub(super) struct TeamWorkbench {
     pub(super) prof_mcp_url: Entity<TextInput>,
     pub(super) prof_permission: String,
     pub(super) token_revealed: bool,
-    pub(super) create_team_open: bool,
+    pub(super) team_editor: Option<TeamEditor>,
     pub(super) modal_team_name: Entity<TextInput>,
+    pub(super) modal_team_goal: Entity<TextInput>,
     /// Validation or backend error for the open create/add-member dialog,
     /// shown inside the dialog rather than in the page banner behind it.
     pub(super) modal_error: Option<String>,
@@ -389,6 +396,12 @@ impl TeamWorkbench {
             cx.new(|cx| TextInput::new(window, cx).placeholder("可选：覆盖此节点的 mcp_url"));
         let modal_team_name =
             cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("例如 架构评审组"));
+        let modal_team_goal = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .multi_line()
+                .placeholder("描述团队的长期协作目标，留空可清除")
+        });
         let modal_member_name =
             cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员名称，例如 docs-editor"));
         let modal_member_desc =
@@ -441,8 +454,9 @@ impl TeamWorkbench {
             prof_mcp_url,
             prof_permission: "ask".to_owned(),
             token_revealed: false,
-            create_team_open: false,
+            team_editor: None,
             modal_team_name,
+            modal_team_goal,
             modal_error: None,
             add_member_team_id: None,
             modal_member_name,
@@ -520,6 +534,12 @@ impl TeamWorkbench {
 
     // A refresh may select a fallback team or remove a member while a dialog is open.
     fn discard_stale_team_modals(&mut self) {
+        if let Some(TeamEditor::Edit(original)) = &self.team_editor
+            && self.selected_team().map(|t| &t.id) != Some(&original.id)
+        {
+            self.team_editor = None;
+            self.modal_error = None;
+        }
         if self
             .confirm
             .as_ref()
@@ -621,6 +641,7 @@ pub(super) const MAX_TEAM_MEMBERS: usize = 8;
 /// Mirrors agent-team's `team.Text` limits for names: 80 characters and at
 /// most twice that many UTF-8 bytes (so about 53 CJK characters).
 const MAX_TEAM_NAME_CHARS: usize = 80;
+const MAX_TEAM_GOAL_CHARS: usize = 2000;
 
 pub(super) fn validate_team_name(name: &str) -> Result<(), String> {
     let name = name.trim();
@@ -1042,7 +1063,7 @@ impl Waku {
                     };
 
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    let profiles = cli.list_profiles().unwrap_or_else(|_| Vec::new());
+                    let profiles = cli.list_profiles()?;
                     let teams = cli.list_teams()?;
 
                     let selected_team_id = selected_team_hint
@@ -1218,15 +1239,20 @@ impl Waku {
             self.team_refresh_all(false, cx);
             return;
         }
+        let is_running = matches!(
+            self.team_workbench.serve_state,
+            ServeState::RunningManaged { .. } | ServeState::Starting
+        );
+        if !is_running && self.team_workbench.profiles.is_empty() {
+            self.team_workbench.error = Some("请先配置运行节点，再启动团队协调器".to_owned());
+            cx.notify();
+            return;
+        }
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
         let paths = self.team_workbench.paths.clone();
         let supervisor = self.team_workbench.supervisor.clone();
-        let is_running = matches!(
-            self.team_workbench.serve_state,
-            ServeState::RunningManaged { .. } | ServeState::Starting
-        );
         self.team_workbench.error = None;
         self.team_workbench.notice = None;
         cx.notify();
@@ -1472,13 +1498,42 @@ impl Waku {
     }
 
     pub(super) fn team_open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.team_workbench.create_team_open = true;
-        self.team_workbench.modal_error = None;
+        let editor = TeamEditor::Create {
+            request_id: format!("waku-{}", Uuid::new_v4()),
+        };
+        self.team_open_editor(editor, window, cx);
+    }
+
+    pub(super) fn team_open_edit_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(team) = self.team_workbench.selected_team().cloned() {
+            self.team_open_editor(TeamEditor::Edit(team), window, cx);
+        }
+    }
+
+    fn team_open_editor(
+        &mut self,
+        editor: TeamEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tw = &mut self.team_workbench;
+        if tw.busy() {
+            return;
+        }
+        let (name, goal) = match &editor {
+            TeamEditor::Create { .. } => (String::new(), String::new()),
+            TeamEditor::Edit(team) => (team.name.clone(), team.goal.clone()),
+        };
+        tw.team_editor = Some(editor);
+        tw.modal_error = None;
+        tw.modal_team_name
+            .update(cx, |i, cx| i.set_content(name, cx));
+        tw.modal_team_goal
+            .update(cx, |i, cx| i.set_content(goal, cx));
+        let focus = tw.modal_team_name.read(cx).focus();
         self.team_workbench
-            .modal_team_name
-            .update(cx, |i, cx| i.clear(cx));
-        let focus = self.team_workbench.modal_team_name.read(cx).focus();
-        self.team_workbench.modal_focus.enter(Some(focus), window, cx);
+            .modal_focus
+            .enter(Some(focus), window, cx);
         cx.notify();
     }
 
@@ -1488,12 +1543,10 @@ impl Waku {
         }
     }
 
-    /// Creates a team from just its name. Members are added afterwards on the
-    /// team page, which guides the user while the roster is empty.
-    pub(super) fn team_create_team(&mut self, cx: &mut Context<Self>) {
-        if !self.team_workbench.create_team_open {
+    pub(super) fn team_save_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.team_workbench.team_editor.clone() else {
             return;
-        }
+        };
         let name = self
             .team_workbench
             .modal_team_name
@@ -1506,6 +1559,29 @@ impl Waku {
             cx.notify();
             return;
         }
+        let goal = self
+            .team_workbench
+            .modal_team_goal
+            .read(cx)
+            .content()
+            .trim()
+            .to_owned();
+        if let TeamEditor::Edit(original) = &editor {
+            let error = if self.team_workbench.selected_team() != Some(original) {
+                Some("团队资料已变更，请关闭弹窗后重新编辑")
+            } else if goal.len() > MAX_TEAM_GOAL_CHARS * 2
+                || goal.chars().count() > MAX_TEAM_GOAL_CHARS
+            {
+                Some("协作目标过长，请缩短后再试")
+            } else {
+                None
+            };
+            if let Some(message) = error {
+                self.team_workbench.modal_error = Some(message.to_owned());
+                cx.notify();
+                return;
+            }
+        }
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
@@ -1513,6 +1589,7 @@ impl Waku {
         self.team_workbench.modal_error = None;
         cx.notify();
 
+        let creating = matches!(editor, TeamEditor::Create { .. });
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1523,7 +1600,10 @@ impl Waku {
                         .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    cli.create_team(&name, "", &[])
+                    match editor {
+                        TeamEditor::Create { request_id } => cli.create_team(&name, &request_id),
+                        TeamEditor::Edit(original) => cli.update_team(&original, &name, &goal),
+                    }
                 })
                 .await;
 
@@ -1533,15 +1613,24 @@ impl Waku {
                 }
                 match res {
                     Ok(team) => {
-                        this.team_workbench.create_team_open = false;
+                        this.team_workbench.team_editor = None;
                         this.team_workbench.modal_error = None;
-                        this.team_workbench.select_thread(team.id, None, cx);
-                        this.team_workbench.notice =
-                            Some(format!("已创建团队 {}，接下来添加成员", team.name));
+                        let notice = if creating {
+                            this.team_workbench.select_thread(team.id, None, cx);
+                            format!("已创建团队 {}，接下来添加成员", team.name)
+                        } else {
+                            format!("已更新团队 {}", team.name)
+                        };
+                        this.team_workbench.notice = Some(notice);
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.modal_error = Some(format!("创建团队失败：{err}"));
+                        let message = format!("保存团队失败：{err}");
+                        if this.team_workbench.team_editor.is_some() {
+                            this.team_workbench.modal_error = Some(message);
+                        } else {
+                            this.team_workbench.error = Some(message);
+                        }
                         cx.notify();
                     }
                 }
@@ -1664,6 +1753,10 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.team_workbench.profiles.is_empty() {
+            self.open_settings_page(SettingsPage::Team, cx);
+            return;
+        }
         let Some(team) = self.team_workbench.selected_team() else {
             return;
         };
@@ -2050,11 +2143,6 @@ impl Waku {
     }
 
     pub(super) fn team_delete_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.team_workbench.config_doc.profiles.len() <= 1 {
-            self.team_workbench.error = Some("至少需要保留一个节点配置".to_owned());
-            cx.notify();
-            return;
-        }
         self.team_workbench.config_doc.profiles.remove(name);
         if self.team_workbench.selected_profile_name.as_deref() == Some(name) {
             self.team_workbench.selected_profile_name = self
@@ -2066,6 +2154,14 @@ impl Waku {
                 .cloned();
             if let Some(next) = self.team_workbench.selected_profile_name.clone() {
                 self.load_profile_into_editor(&next, cx);
+            } else {
+                // Do not add the removed profile back when saving the empty draft.
+                self.team_start_new_profile(false, cx);
+                self.team_workbench
+                    .prof_name
+                    .update(cx, |i, cx| i.clear(cx));
+                self.team_workbench.notice =
+                    Some("保存后将没有运行节点。添加节点后才能执行任务。".to_owned());
             }
         }
         cx.notify();
@@ -2207,6 +2303,12 @@ impl Waku {
                 return;
             }
         }
+        if restart_serve && doc.profiles.is_empty() {
+            self.team_workbench.error =
+                Some("启动协调器需要运行节点。请先添加节点，或选择仅保存配置。".to_owned());
+            cx.notify();
+            return;
+        }
 
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
@@ -2283,9 +2385,7 @@ impl Waku {
                         }
                         this.team_workbench.serve_state = serve_state;
                         this.team_workbench.serve_logs = serve_logs;
-                        if !profiles.is_empty() {
-                            this.team_workbench.profiles = profiles;
-                        }
+                        this.team_workbench.profiles = profiles;
                         this.team_workbench.notice = Some(if matches!(this.team_workbench.serve_state,ServeState::RunningExternal) {
                             "配置已保存。外部协调器将在下次写入时读取权限，其他连接设置需重启协调器生效。".to_owned()
                         } else if restart_serve {
@@ -2334,6 +2434,69 @@ mod tests {
         assert!(validate_team_name(&"a".repeat(81)).is_err());
         assert!(validate_team_name(&"团".repeat(53)).is_ok());
         assert!(validate_team_name(&"团".repeat(54)).is_err());
+    }
+
+    #[gpui::test]
+    fn history_needs_explicit_participants_after_removal(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let team = TeamInfo { id: "team".into(), ..Default::default() };
+            tw.selected_team_id = Some(team.id.clone());
+            tw.selected_task_root = Some("thread".into());
+            tw.team_detail = Some(TeamShowResponse {
+                team,
+                members: vec![
+                    client::MemberInfo {
+                        id: "old".into(),
+                        name: "previous".into(),
+                        removed: true,
+                        ..Default::default()
+                    },
+                    client::MemberInfo {
+                        id: "current".into(),
+                        name: "dev".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            // A coordinator that asked for clarification can have no public steps.
+            tw.work.timeline.push(serde_json::from_str(
+                r#"{"id":"t1","body":"draft","memberIds":["old","current"],"status":"needs_reply","steps":[]}"#,
+            ).unwrap());
+            tw.composer_input.update(cx, |input, cx| input.set_content("继续", cx));
+            assert!(tw.needs_reselection());
+            assert!(tw.participants(cx).is_err());
+            tw.composer_input.update(cx, |input, cx| input.set_content("@dev 继续", cx));
+            assert_eq!(tw.participants(cx).unwrap(), ["current"]);
+            tw.work.timeline[0].member_ids = vec!["current".into()];
+            tw.composer_input.update(cx, |input, cx| input.set_content("继续", cx));
+            assert!(!tw.needs_reselection());
+            assert!(tw.participants(cx).unwrap().is_empty());
+            tw.team_detail.as_mut().unwrap().members[1].removed = true;
+            assert!(tw.participants(cx).is_err());
+        });
+    }
+
+    #[gpui::test]
+    fn editing_is_scoped_to_the_selected_team(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let team = TeamInfo {
+                id: "alpha".into(),
+                ..Default::default()
+            };
+            tw.selected_team_id = Some(team.id.clone());
+            tw.teams.push(team.clone());
+            tw.team_editor = Some(TeamEditor::Edit(team));
+            tw.discard_stale_team_modals();
+            assert!(tw.modal_open());
+            tw.modal_error = Some("stale".into());
+            tw.selected_team_id = None;
+            tw.discard_stale_team_modals();
+            assert!(!tw.modal_open());
+            assert!(tw.modal_error.is_none());
+        });
     }
 
     #[gpui::test]
@@ -2636,6 +2799,7 @@ mod tests {
     fn merge_live_tool_calls_preserves_fresher_running_calls_and_prunes_terminal() {
         let mut timeline = vec![client::Turn {
             id: "r1".into(),
+            member_ids: vec!["m1".into()],
             body: "go".into(),
             status: "running".into(),
             planning: false,
