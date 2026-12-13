@@ -105,8 +105,6 @@ CREATE TABLE IF NOT EXISTS harness_schedule_sources(session_id TEXT PRIMARY KEY,
 CREATE TABLE IF NOT EXISTS harness_schedule_run_sources(run_id TEXT PRIMARY KEY,source BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_schedule_buzz_grants(account TEXT NOT NULL,workspace TEXT NOT NULL,policy BLOB NOT NULL,version TEXT NOT NULL,expires_ms INTEGER NOT NULL,PRIMARY KEY(account,workspace));
 CREATE TABLE IF NOT EXISTS harness_schedule_owner_links(principal TEXT PRIMARY KEY,owner TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS harness_schedule_deliveries(id TEXT PRIMARY KEY,schedule_id TEXT NOT NULL,target BLOB NOT NULL,source BLOB NOT NULL,account TEXT NOT NULL,workspace TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,updated_ms INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS harness_schedule_delivery_pending ON harness_schedule_deliveries(account,workspace,status,updated_ms);
 CREATE INDEX IF NOT EXISTS harness_schedule_latest ON harness_schedule_occurrences(schedule_id,due_ms DESC);
 CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrences(schedule_id) WHERE status='running'`)
 	if err != nil {

@@ -343,14 +343,17 @@ func (c *Client) reusableScheduleSession(ctx context.Context, spec automation.Sp
 	return previous
 }
 
-// pruneScheduleSources drops provenance rows whose session or run is gone.
+// pruneScheduleSources drops provenance rows whose session or run is gone and
+// outbox rows whose occurrence has left schedule history.
 func (c *Client) pruneScheduleSources(ctx context.Context, _ time.Time) error {
 	db := c.store.DB()
 	if _, err := db.ExecContext(ctx, `DELETE FROM harness_schedule_sources WHERE session_id NOT IN (SELECT id FROM harness_sessions)`); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `DELETE FROM harness_schedule_run_sources WHERE run_id NOT IN (SELECT id FROM harness_runs)`)
-	return err
+	if _, err := db.ExecContext(ctx, `DELETE FROM harness_schedule_run_sources WHERE run_id NOT IN (SELECT id FROM harness_runs)`); err != nil {
+		return err
+	}
+	return c.channels.PruneScheduleDeliveries(ctx)
 }
 
 func scheduleSummary(value string) string {

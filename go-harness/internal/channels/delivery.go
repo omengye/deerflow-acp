@@ -241,7 +241,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
@@ -386,8 +386,6 @@ WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, terminal, time
 	return true, errors.Join(err, saveErr)
 }
 
-const maxScheduledDeliveryRetries = 3
-
 func boundedText(text string) string {
 	if len(text) > 10000 {
 		r := []rune(text)
@@ -423,7 +421,7 @@ func (m *Manager) Review(ctx context.Context, id, msg string) error {
 	return m.ReviewMessage(ctx, id, account, msg)
 }
 func (m *Manager) ReviewMessage(ctx context.Context, id, account, msg string) error {
-	r, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='reviewed' WHERE instance=? AND account=? AND id=? AND status='unknown'`, id, account, msg)
+	r, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='reviewed' WHERE instance=? AND account=? AND id=? AND status='unknown' AND delivery_mode=''`, id, account, msg)
 	if err != nil {
 		return err
 	}

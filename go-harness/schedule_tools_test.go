@@ -351,13 +351,16 @@ func TestScheduleBuzzLeaseExpiryAndDeliverySurvivesDeletion(t *testing.T) {
 		t.Fatal("deletion lost committed notification", poll, err)
 	}
 	id := poll.([]scheduleDelivery)[0].ID
+	if got := poll.([]scheduleDelivery)[0].ScheduleID; got != task.Spec.ID {
+		t.Fatal("adapter protocol lost schedule_id", got)
+	}
 	for _, op := range []string{"schedule.buzz.claim", "schedule.buzz.ack"} {
 		if _, err = scheduleManageTest(t, c, map[string]any{"operation": op, "account": "bot", "workspace": workspace, "id": id, "status": "delivered"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	history, err := c.scheduleHistory(ctx, task.Spec.ID)
-	if err != nil || len(history) != 1 || history[0].Notification != "delivered" {
+	if err != nil || len(history) != 1 || history[0].Notification != "sent" {
 		t.Fatal(history, err)
 	}
 	register["full_access"] = false
