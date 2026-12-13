@@ -97,6 +97,7 @@ impl TeamWorkbench {
         self.create_team_open = false;
         self.add_member_team_id = None;
         self.confirm = None;
+        self.modal_error = None;
     }
 
     pub(super) fn modal_open(&self) -> bool {

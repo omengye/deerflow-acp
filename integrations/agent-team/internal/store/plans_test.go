@@ -2,6 +2,9 @@ package store_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -232,5 +235,62 @@ func TestCoordinatorValidatesRosterAndRequestsClarification(t *testing.T) {
 	reply(t, st, pendingJob(t, st).ID, `{"action":"ask","message":"Which folder?"}`)
 	if _, err = st.Collaborate(ctx, tm.ID, root, "r3", answer, testGrant); err == nil {
 		t.Fatal("answered a newer question with a stale card")
+	}
+}
+
+// A team can be created with just a name, gain members later, and lose its
+// last member again. Work needs at least one member.
+func TestTeamStartsEmptyAndMembersComeLater(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "team.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	tm, err := st.CreateTeam(ctx, "empty", "Docs", "", nil)
+	if err != nil || tm.Goal != "" {
+		t.Fatalf("create empty team = %+v, %v", tm, err)
+	}
+	again, err := st.CreateTeam(ctx, "empty", "Docs", "", nil)
+	if err != nil || again.ID != tm.ID {
+		t.Fatalf("idempotent create = %+v, %v", again, err)
+	}
+	request := store.CollaborationRequest{Body: "write the docs"}
+	if _, err := st.Collaborate(ctx, tm.ID, "", "no-members", request, testGrant); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("work for a team without members = %v", err)
+	}
+
+	if _, _, err := st.AddMember(ctx, tm.ID, store.NewMember{Name: "A", Profile: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RemoveMember(ctx, tm.ID, "A"); err != nil {
+		t.Fatalf("removing the last idle member = %v", err)
+	}
+	if members, err := st.Members(ctx, tm.ID); err != nil || len(members) != 0 {
+		t.Fatalf("members after removing the last = %+v, %v", members, err)
+	}
+	if _, _, err := st.AddMember(ctx, tm.ID, store.NewMember{Name: "A", Profile: "p"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Collaborate(ctx, tm.ID, "", "one-member", request, testGrant); err != nil {
+		t.Fatalf("work for a one-member team = %v", err)
+	}
+
+	goal := "ship the new docs site"
+	if got, err := st.UpdateTeam(ctx, tm.ID, nil, &goal); err != nil || got.Goal != goal {
+		t.Fatalf("set goal = %+v, %v", got, err)
+	}
+	cleared := ""
+	if got, err := st.UpdateTeam(ctx, tm.ID, nil, &cleared); err != nil || got.Goal != "" {
+		t.Fatalf("clear goal = %+v, %v", got, err)
+	}
+
+	var nine []store.NewMember
+	for i := range 9 {
+		nine = append(nine, store.NewMember{Name: fmt.Sprintf("M%d", i), Profile: "p"})
+	}
+	if _, err := st.CreateTeam(ctx, "too-many", "Big", "", nine); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("nine members = %v", err)
 	}
 }

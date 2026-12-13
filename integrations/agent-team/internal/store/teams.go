@@ -26,11 +26,11 @@ func (s *Store) CreateTeam(ctx context.Context, requestKey, name, goal string, m
 	if name, err = team.Text("team name", name, team.NameChars); err != nil {
 		return out, err
 	}
-	if goal, err = team.Text("team goal", goal, team.GoalChars); err != nil {
+	if goal, err = team.OptionalText("team goal", goal, team.GoalChars); err != nil {
 		return out, err
 	}
-	if len(members) < team.MinMembers || len(members) > team.MaxMembers {
-		return out, team.Invalid("choose %d to %d members", team.MinMembers, team.MaxMembers)
+	if len(members) > team.MaxMembers {
+		return out, team.Invalid("a team has at most %d members", team.MaxMembers)
 	}
 	id := team.Identity("team", key)
 	seen := map[string]bool{}
@@ -296,9 +296,6 @@ func (s *Store) RemoveMember(ctx context.Context, teamID, ref string) (team.Memb
 		var ok bool
 		if m, ok = FindMember(roster, ref); !ok {
 			return ErrNotFound
-		}
-		if len(roster) <= team.MinMembers {
-			return team.Invalid("a team needs at least %d members", team.MinMembers)
 		}
 		if err = idleTx(ctx, tx, m); err != nil {
 			return err

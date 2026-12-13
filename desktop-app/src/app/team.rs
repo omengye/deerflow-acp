@@ -327,8 +327,9 @@ pub(super) struct TeamWorkbench {
     pub(super) token_revealed: bool,
     pub(super) create_team_open: bool,
     pub(super) modal_team_name: Entity<TextInput>,
-    pub(super) modal_team_goal: Entity<TextInput>,
-    pub(super) modal_team_members: Entity<TextInput>,
+    /// Validation or backend error for the open create/add-member dialog,
+    /// shown inside the dialog rather than in the page banner behind it.
+    pub(super) modal_error: Option<String>,
     pub(super) add_member_team_id: Option<String>,
     pub(super) modal_member_name: Entity<TextInput>,
     pub(super) modal_member_profile: Option<String>,
@@ -388,13 +389,6 @@ impl TeamWorkbench {
             cx.new(|cx| TextInput::new(window, cx).placeholder("可选：覆盖此节点的 mcp_url"));
         let modal_team_name =
             cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("例如 架构评审组"));
-        let modal_team_goal =
-            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("描述该团队的协作目标"));
-        let modal_team_members = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .tab_stop(0)
-                .placeholder("成员定义，例如 coordinator=desktop:主控, worker=worker-gpu:GPU")
-        });
         let modal_member_name =
             cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员名称，例如 docs-editor"));
         let modal_member_desc =
@@ -449,8 +443,7 @@ impl TeamWorkbench {
             token_revealed: false,
             create_team_open: false,
             modal_team_name,
-            modal_team_goal,
-            modal_team_members,
+            modal_error: None,
             add_member_team_id: None,
             modal_member_name,
             modal_member_profile: None,
@@ -621,6 +614,40 @@ impl TeamWorkbench {
     pub(super) fn merge_live_tool_calls_into_timeline(&mut self) {
         merge_live_tool_calls(&mut self.work.timeline, &mut self.task_snapshot, &mut self.live_tool_calls);
     }
+}
+
+/// Mirrors agent-team's `team.MaxMembers`.
+pub(super) const MAX_TEAM_MEMBERS: usize = 8;
+/// Mirrors agent-team's `team.Text` limits for names: 80 characters and at
+/// most twice that many UTF-8 bytes (so about 53 CJK characters).
+const MAX_TEAM_NAME_CHARS: usize = 80;
+
+pub(super) fn validate_team_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请输入团队名称".to_owned());
+    }
+    if name.chars().count() > MAX_TEAM_NAME_CHARS || name.len() > MAX_TEAM_NAME_CHARS * 2 {
+        return Err("团队名称过长，请缩短后再试".to_owned());
+    }
+    Ok(())
+}
+
+/// Picks `base`, or `base-2`, `base-3`, … so the default member name never
+/// collides (case-insensitively) with an active member.
+pub(super) fn unique_member_name<'a>(
+    base: &str,
+    taken: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let taken: Vec<String> = taken.into_iter().map(str::to_lowercase).collect();
+    let free = |candidate: &str| !taken.contains(&candidate.to_lowercase());
+    if free(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|candidate| free(candidate))
+        .expect("unbounded suffix search always finds a free name")
 }
 
 pub(super) fn is_terminal_job_status(status: &str) -> bool {
@@ -1446,27 +1473,27 @@ impl Waku {
 
     pub(super) fn team_open_create_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.team_workbench.create_team_open = true;
+        self.team_workbench.modal_error = None;
         self.team_workbench
             .modal_team_name
             .update(cx, |i, cx| i.clear(cx));
-        self.team_workbench
-            .modal_team_goal
-            .update(cx, |i, cx| i.clear(cx));
-        let default_spec = self
-            .team_workbench
-            .profiles
-            .first()
-            .map(|p| format!("coordinator={}:团队主控", p.name))
-            .unwrap_or_else(|| "coordinator=desktop:团队主控".to_owned());
-        self.team_workbench
-            .modal_team_members
-            .update(cx, |i, cx| i.set_content(default_spec, cx));
         let focus = self.team_workbench.modal_team_name.read(cx).focus();
         self.team_workbench.modal_focus.enter(Some(focus), window, cx);
         cx.notify();
     }
 
+    pub(super) fn team_modal_field_edited(&mut self, cx: &mut Context<Self>) {
+        if self.team_workbench.modal_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Creates a team from just its name. Members are added afterwards on the
+    /// team page, which guides the user while the roster is empty.
     pub(super) fn team_create_team(&mut self, cx: &mut Context<Self>) {
+        if !self.team_workbench.create_team_open {
+            return;
+        }
         let name = self
             .team_workbench
             .modal_team_name
@@ -1474,34 +1501,8 @@ impl Waku {
             .content()
             .trim()
             .to_owned();
-        if name.is_empty() {
-            self.team_workbench.error = Some("请输入团队名称".to_owned());
-            cx.notify();
-            return;
-        }
-        let goal = self
-            .team_workbench
-            .modal_team_goal
-            .read(cx)
-            .content()
-            .trim()
-            .to_owned();
-        let members_raw = self
-            .team_workbench
-            .modal_team_members
-            .read(cx)
-            .content()
-            .trim()
-            .to_owned();
-        let members = members_raw
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if members.is_empty() {
-            self.team_workbench.error =
-                Some("请至少指定一名初始成员（格式：名称=节点名）".to_owned());
+        if let Err(message) = validate_team_name(&name) {
+            self.team_workbench.modal_error = Some(message);
             cx.notify();
             return;
         }
@@ -1509,7 +1510,7 @@ impl Waku {
             return;
         };
         let paths = self.team_workbench.paths.clone();
-        self.team_workbench.error = None;
+        self.team_workbench.modal_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1522,7 +1523,7 @@ impl Waku {
                         .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    cli.create_team(&name, &goal, &members)
+                    cli.create_team(&name, "", &[])
                 })
                 .await;
 
@@ -1533,12 +1534,14 @@ impl Waku {
                 match res {
                     Ok(team) => {
                         this.team_workbench.create_team_open = false;
+                        this.team_workbench.modal_error = None;
                         this.team_workbench.select_thread(team.id, None, cx);
-                        this.team_workbench.notice = Some(format!("已创建团队 {}", team.name));
+                        this.team_workbench.notice =
+                            Some(format!("已创建团队 {}，接下来添加成员", team.name));
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("创建团队失败: {err}"));
+                        this.team_workbench.modal_error = Some(format!("创建团队失败：{err}"));
                         cx.notify();
                     }
                 }
@@ -1653,8 +1656,11 @@ impl Waku {
         .detach();
     }
 
+    /// Opens the add-member dialog. `profile` preselects a node (from the
+    /// onboarding card) and prefills a unique member name derived from it.
     pub(super) fn team_open_add_member_modal(
         &mut self,
+        profile: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1662,13 +1668,29 @@ impl Waku {
             return;
         };
         self.team_workbench.add_member_team_id = Some(team.id.clone());
-        self.team_workbench
-            .modal_member_name
-            .update(cx, |i, cx| i.clear(cx));
+        self.team_workbench.modal_error = None;
+        let default_name = profile.as_deref().map(|base| {
+            let members = self.team_workbench.active_members();
+            unique_member_name(base, members.iter().map(|m| m.name.as_str()))
+        });
+        self.team_workbench.modal_member_name.update(cx, |i, cx| {
+            i.clear(cx);
+            if let Some(name) = default_name {
+                i.set_content(name, cx);
+            }
+        });
         self.team_workbench
             .modal_member_desc
             .update(cx, |i, cx| i.clear(cx));
-        if self.team_workbench.modal_member_profile.is_none() {
+        let known = |name: &str| self.team_workbench.profiles.iter().any(|p| p.name == name);
+        if let Some(profile) = profile.filter(|p| known(p)) {
+            self.team_workbench.modal_member_profile = Some(profile);
+        } else if self
+            .team_workbench
+            .modal_member_profile
+            .as_deref()
+            .is_none_or(|p| !known(p))
+        {
             self.team_workbench.modal_member_profile =
                 self.team_workbench.profiles.first().map(|p| p.name.clone());
         }
@@ -1693,14 +1715,29 @@ impl Waku {
             .content()
             .trim()
             .to_owned();
-        if name.is_empty() {
-            self.team_workbench.error = Some("请输入成员名称".to_owned());
+        let local_error = {
+            let members = self.team_workbench.active_members();
+            if name.is_empty() {
+                Some("请输入成员名称".to_owned())
+            } else if members.len() >= MAX_TEAM_MEMBERS {
+                Some(format!("团队最多 {MAX_TEAM_MEMBERS} 名成员"))
+            } else if members
+                .iter()
+                .any(|m| m.name.to_lowercase() == name.to_lowercase())
+            {
+                Some(format!("已有名为 {name} 的成员"))
+            } else if self.team_workbench.modal_member_profile.is_none() {
+                Some("请选择运行节点".to_owned())
+            } else {
+                None
+            }
+        };
+        if let Some(message) = local_error {
+            self.team_workbench.modal_error = Some(message);
             cx.notify();
             return;
         }
         let Some(profile) = self.team_workbench.modal_member_profile.clone() else {
-            self.team_workbench.error = Some("请选择运行节点 (Profile)".to_owned());
-            cx.notify();
             return;
         };
         let desc = self
@@ -1719,7 +1756,7 @@ impl Waku {
             return;
         };
         let paths = self.team_workbench.paths.clone();
-        self.team_workbench.error = None;
+        self.team_workbench.modal_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1743,13 +1780,19 @@ impl Waku {
                 match res {
                     Ok(added) => {
                         this.team_workbench.add_member_team_id = None;
-
+                        this.team_workbench.modal_error = None;
                         this.team_workbench.notice =
                             Some(format!("已添加成员 {}", added.member.name));
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("添加成员失败: {err}"));
+                        // Only surface the error if the dialog is still up.
+                        let message = format!("添加成员失败：{err}");
+                        if this.team_workbench.add_member_team_id.is_some() {
+                            this.team_workbench.modal_error = Some(message);
+                        } else {
+                            this.team_workbench.error = Some(message);
+                        }
                         cx.notify();
                     }
                 }
@@ -2271,6 +2314,27 @@ impl Waku {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_member_name_skips_taken_names_case_insensitively() {
+        assert_eq!(unique_member_name("desktop", []), "desktop");
+        assert_eq!(unique_member_name("desktop", ["worker"]), "desktop");
+        assert_eq!(unique_member_name("desktop", ["Desktop"]), "desktop-2");
+        assert_eq!(
+            unique_member_name("desktop", ["desktop", "DESKTOP-2"]),
+            "desktop-3"
+        );
+    }
+
+    #[test]
+    fn team_name_validation_matches_backend_limits() {
+        assert!(validate_team_name("  ").is_err());
+        assert!(validate_team_name("研发").is_ok());
+        assert!(validate_team_name(&"a".repeat(80)).is_ok());
+        assert!(validate_team_name(&"a".repeat(81)).is_err());
+        assert!(validate_team_name(&"团".repeat(53)).is_ok());
+        assert!(validate_team_name(&"团".repeat(54)).is_err());
+    }
 
     #[gpui::test]
     fn member_confirmation_requires_the_original_active_member(cx: &mut gpui::TestAppContext) {

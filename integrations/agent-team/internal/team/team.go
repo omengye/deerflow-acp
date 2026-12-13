@@ -15,14 +15,15 @@ import (
 )
 
 const (
-	MinMembers = 2
+	// A team may start empty and gain members later; it only needs a member
+	// before work can be sent to it.
 	MaxMembers = 8
 	// Limits stop runaway delegation rather than cap a team's lifetime:
 	// a handoff chain is bounded, and so is the backlog of requests members
 	// have sent that have not finished yet. Requests the user sends are
 	// deliberate and only queue. Finished chains leave through retention.
-	MaxChainRequests    = 12 // requests sharing one root, so peer loops stay bounded
-	MaxPendingFromPeers = 16 // unfinished requests members sent, per team
+	MaxChainRequests    = 12  // requests sharing one root, so peer loops stay bounded
+	MaxPendingFromPeers = 16  // unfinished requests members sent, per team
 	MaxJobToolCalls     = 200 // recorded tool invocations per job
 	ContextBytes        = 24000
 	ResultBytes         = 6000  // excerpt in receipts and listings
@@ -93,6 +94,14 @@ func Text(name, value string, limit int) (string, error) {
 		return "", Invalid("%s must contain 1 to %d characters", name, limit)
 	}
 	return value, nil
+}
+
+// OptionalText is Text for fields that may be left empty, such as a goal.
+func OptionalText(name, value string, limit int) (string, error) {
+	if strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	return Text(name, value, limit)
 }
 
 // Truncate keeps at most limit UTF-8 bytes without splitting a character.

@@ -316,8 +316,8 @@ func TestCancelDependsOnSubmission(t *testing.T) {
 	}
 }
 
-// A member can leave only when no work is addressed to it and the team keeps
-// its minimum size; once gone it can neither receive nor send requests.
+// A member can leave only when no work is addressed to it; once gone it can
+// neither receive nor send requests.
 func TestRemovedMemberTakesNoWork(t *testing.T) {
 	st, tm, m := open(t)
 	ctx := context.Background()
@@ -331,8 +331,8 @@ func TestRemovedMemberTakesNoWork(t *testing.T) {
 	if _, err := st.RemoveMember(ctx, tm.ID, "c"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RemoveMember(ctx, tm.ID, "B"); !errors.Is(err, team.ErrInvalid) {
-		t.Fatalf("removing below the minimum = %v", err)
+	if _, err := st.RemoveMember(ctx, tm.ID, "B"); err != nil {
+		t.Fatalf("removing an idle member = %v", err)
 	}
 	if _, _, err := st.Enqueue(ctx, fill(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "more", RequestKey: "2"})); !errors.Is(err, team.ErrInvalid) {
 		t.Fatalf("request to a removed member = %v", err)

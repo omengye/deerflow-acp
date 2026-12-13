@@ -63,7 +63,10 @@ func (r *planRun) initialize(ctx context.Context, tx *sql.Tx, roster []team.Memb
 			}
 		}
 	}
-	if len(ids) == 0 || len(ids) > team.MaxMembers {
+	if len(ids) == 0 {
+		return team.Invalid("团队还没有成员，请先添加成员")
+	}
+	if len(ids) > team.MaxMembers {
 		return team.Invalid("请先选择有效的团队成员")
 	}
 	for _, id := range ids {
