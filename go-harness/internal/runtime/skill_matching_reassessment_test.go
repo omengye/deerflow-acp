@@ -147,14 +147,12 @@ func TestSkillLearningMatchingReassessmentFailedInputRestartAndFreshDecision(t *
 			case "after-paid":
 				matcher.during = action
 			case "saved-before-ack":
-				if _, err := s.Store.db.Exec(`CREATE TRIGGER reassessment_ack_fail BEFORE UPDATE OF state ON df_skill_maintenance_jobs
- WHEN OLD.id='` + oldID + `' AND NEW.state='completed' BEGIN SELECT RAISE(ABORT,'fixture ack'); END`); err != nil {
-					t.Fatal(err)
+				// Completion now commits atomically with the saved result, so
+				// simulate a lost terminal ACK by reopening the completed job.
+				if worked, err := s.Store.Learning.RunOne(ctx); err != nil || !worked {
+					t.Fatal("matching did not run", worked, err)
 				}
-				if worked, err := s.Store.Learning.RunOne(ctx); err == nil || !worked {
-					t.Fatal("fixture did not interrupt the saved matching ACK", worked, err)
-				}
-				if _, err := s.Store.db.Exec(`DROP TRIGGER reassessment_ack_fail; UPDATE df_skill_maintenance_jobs SET lease_ns=0 WHERE id=?`, oldID); err != nil {
+				if _, err := s.Store.db.Exec(`UPDATE df_skill_maintenance_jobs SET state='retry',state_version=state_version+1,token='',lease_ns=0,retry_ns=0 WHERE id=?`, oldID); err != nil {
 					t.Fatal(err)
 				}
 				action()
