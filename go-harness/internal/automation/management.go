@@ -14,6 +14,9 @@ var (
 	ErrBusy     = errors.New("schedule occurrence is running; pause future fires or wait for completion")
 	ErrNotFound = errors.New("schedule no longer exists")
 	ErrInvalid  = errors.New("invalid schedule change")
+	// ErrCorrupt marks a stored task whose definition cannot be decoded. It is
+	// listed with minimal fields and can only be deleted.
+	ErrCorrupt = fmt.Errorf("%w: stored schedule definition is unreadable; delete it", ErrInvalid)
 )
 
 // Timing deliberately excludes prompts, grants, workspaces and notification targets.
@@ -116,6 +119,9 @@ CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrenc
 		{"harness_schedule_occurrences", "notify_state", `ALTER TABLE harness_schedule_occurrences ADD COLUMN notify_state TEXT NOT NULL DEFAULT ''`, ""},
 		// Existing tombstones start their retention window at upgrade time.
 		{"harness_schedule_requests", "created_ms", `ALTER TABLE harness_schedule_requests ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0`, `UPDATE harness_schedule_requests SET created_ms=? WHERE created_ms=0`},
+		// Tombstones age from deletion. Tasks already deleted before this
+		// column existed start their retention window at upgrade time.
+		{"harness_schedule_requests", "deleted_ms", `ALTER TABLE harness_schedule_requests ADD COLUMN deleted_ms INTEGER NOT NULL DEFAULT 0`, `UPDATE harness_schedule_requests SET deleted_ms=? WHERE schedule_id NOT IN (SELECT id FROM harness_schedules)`},
 	} {
 		var exists bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, column.table, column.name).Scan(&exists); err != nil {
@@ -136,16 +142,17 @@ CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrenc
 	return nil
 }
 
-const scheduleSelect = `SELECT s.spec,s.paused,s.next_ms,s.revision,s.pause_reason,EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE schedule_id=s.id AND status='running'),s.failures,s.run_requested,
+const scheduleSelect = `SELECT s.id,s.spec,s.paused,s.next_ms,s.revision,s.pause_reason,EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE schedule_id=s.id AND status='running'),s.failures,s.run_requested,
 COALESCE(o.id,''),COALESCE(o.due_ms,0),COALESCE(o.status,''),COALESCE(o.session_id,''),COALESCE(substr(o.text,1,512),''),COALESCE(o.is_read,0),COALESCE(o.trigger,''),COALESCE(o.notify_state,'')
 FROM harness_schedules s LEFT JOIN harness_schedule_occurrences o ON o.rowid=(SELECT rowid FROM harness_schedule_occurrences WHERE schedule_id=s.id ORDER BY due_ms DESC,rowid DESC LIMIT 1)`
 
 func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var v Schedule
+	var id string
 	var raw []byte
 	var ms, due int64
 	var last Occurrence
-	err := row.Scan(&raw, &v.Paused, &ms, &v.Revision, &v.PauseReason, &v.Active, &v.Failures, &v.RunRequested, &last.ID, &due, &last.Outcome.Status, &last.Outcome.SessionID, &last.Outcome.Text, &last.Read, &last.Trigger, &last.Notification)
+	err := row.Scan(&id, &raw, &v.Paused, &ms, &v.Revision, &v.PauseReason, &v.Active, &v.Failures, &v.RunRequested, &last.ID, &due, &last.Outcome.Status, &last.Outcome.SessionID, &last.Outcome.Text, &last.Read, &last.Trigger, &last.Notification)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -153,7 +160,15 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 		return v, err
 	}
 	if err = json.Unmarshal(raw, &v.Spec); err != nil {
-		return v, err
+		// Columns stay trustworthy: identity, revision and pause state let the
+		// owner see and delete the task. Nothing derived from the spec (source,
+		// workspace, prompt) is reported, so ownership can never be inferred.
+		v = Schedule{Spec: Spec{ID: id}, Paused: v.Paused, Revision: v.Revision, PauseReason: "invalid_spec", Active: v.Active, Failures: v.Failures, Invalid: true}
+		if last.ID != "" {
+			last.ScheduleID, last.Due = id, time.UnixMilli(due).UTC()
+			v.Last = &last
+		}
+		return v, ErrCorrupt
 	}
 	// Legacy omitted grants retain the dispatcher's historical read-only fallback.
 	if v.Spec.Approval == "" {
@@ -175,13 +190,13 @@ func checkedSchedule(ctx context.Context, tx *sql.Tx, id string, revision int64)
 		return Schedule{}, fmt.Errorf("%w: id and expected_revision are required", ErrInvalid)
 	}
 	v, err := scanSchedule(tx.QueryRowContext(ctx, scheduleSelect+` WHERE s.id=?`, id))
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrCorrupt) {
 		return v, err
 	}
 	if v.Revision != revision {
 		return v, ErrConflict
 	}
-	return v, nil
+	return v, err
 }
 
 func (s *Scheduler) Reschedule(ctx context.Context, id string, revision int64, timing Timing, rearm bool) (Schedule, error) {

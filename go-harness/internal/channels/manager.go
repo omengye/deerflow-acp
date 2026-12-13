@@ -157,6 +157,9 @@ ALTER TABLE harness_channel_messages ADD COLUMN retry_at_ms INTEGER NOT NULL DEF
 			return nil, err
 		}
 	}
+	if err = migrateMessageKind(ctx, tx); err != nil {
+		return nil, err
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

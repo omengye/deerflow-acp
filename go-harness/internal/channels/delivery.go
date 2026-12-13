@@ -228,7 +228,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 }
 func (m *Manager) process(ctx context.Context, i *instance, p transport, auth channelproto.Auth, cfg Config) (bool, error) {
 	var msg channelproto.Message
-	var state, reply, session, key, workspace string
+	var state, reply, session, key, workspace, kind string
 	i.mu.Lock()
 	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || cfg.Workspace != i.cfg.Workspace {
 		i.mu.Unlock()
@@ -241,12 +241,12 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.id NOT LIKE 'schedule-%'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
 	query += ` ORDER BY CASE WHEN (` + controlSQL + `) THEN 0 ELSE 1 END,rowid LIMIT 1`
-	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace)
+	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind)
 	empty := errors.Is(err, sql.ErrNoRows)
 	if !busy && m.Continue != nil && i.manifest.supportsTaskMessages() && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
 		if handled, waitErr := m.continueWaiting(ctx, i, auth, cfg, revision); handled || waitErr != nil {
@@ -350,7 +350,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 			}
 		}
 	}
-	scheduled := strings.HasPrefix(msg.ID, "schedule-")
+	scheduled := kind == MessageKindSchedule
 	if scheduled && err != nil && errors.Is(err, channelproto.ErrRateLimited) {
 		// An explicit rate-limit refusal is a known non-delivery on any channel.
 		terminal = "rate_limited"
@@ -484,7 +484,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		if manifest.ID != "feishu" {
 			return nil
 		}
-		_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,'','','blocked',?,'',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, occ.Outcome.SessionID, spec.Workspace, time.Now().UnixMilli())
+		_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,'','','blocked',?,'',?,?,'schedule',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, occ.Outcome.SessionID, spec.Workspace, time.Now().UnixMilli(), occ.ID, occ.ScheduleID)
 		return e
 	}
 	if !cfg.Enabled || len(rawAuth) == 0 {
@@ -537,7 +537,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		state = "reply_unavailable"
 	}
 	reply := boundedText(automation.NotificationText(spec, occ))
-	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli())
+	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?,'schedule',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli(), occ.ID, occ.ScheduleID)
 	if err != nil {
 		return err
 	}

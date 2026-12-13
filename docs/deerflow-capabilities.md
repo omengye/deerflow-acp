@@ -226,7 +226,8 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   unlimited for once; `-1` never skips) is recorded as `skipped` and not run.
 - `schedule.run` starts one manual occurrence (`trigger: "manual"`) within a
   second, even for paused or ended tasks. It never changes the calendar, pause
-  state or failure count. Pause affects future
+  state or failure count. A request that coincides with a due fire is kept: the
+  scheduled occurrence runs first and the manual one right after it. Pause affects future
   fires, not the active run. An actively running session is owned by the worker;
   the page never steals that lease. Session links become available after the
   run completes or suspends for attention.
@@ -236,14 +237,19 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   receipt is `unknown`, never replayed, and counts as a failure; it pauses
   one-time tasks (`interrupted`) but keeps a recurring calendar. A task whose
   stored definition cannot be read pauses as `invalid_spec` without stopping the
-  worker. Expired once schedules cannot resume.
+  worker; lists still show it (`invalid_spec: true`, id/revision/pause fields
+  only) and it can be deleted with its revision, but nothing else. Model tools
+  never see it, because its source cannot be verified. Expired once schedules
+  cannot resume.
+- Up to 3 occurrences run at once, one per workspace: a due task whose workspace
+  is busy waits unclaimed and does not hold a worker slot.
 - History is the durable notification inbox (latest 100 occurrences, optionally
   filtered by schedule); `ack` marks an occurrence read. Delete removes scheduling
   but retains history. `schedule.status` reports worker errors from the last hour;
   a failing tick is retried and never stops the worker. An hourly retention pass
   keeps at most 100 occurrences per task and nothing older than 90 days except
   each existing task's latest result, removes terminal Buzz deliveries after 90
-  days, deleted-task `request_id` tombstones after 30 days, and schedule source
+  days, deleted-task `request_id` tombstones 30 days after deletion, and schedule source
   records whose session or run no longer exists. Sessions are never deleted.
 - Optional generic `notify` selects a bound channel account/conversation/sender;
   `notify.when` is `always` (default), `failure`, or `changed` (failures plus
@@ -259,6 +265,12 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   Missing context is recorded as `reply_unavailable`; an ambiguous send is not
   retried automatically; inspect `wechat.history`. Push text is localized
   (`定时任务「name」已完成`) and includes the session only when attention is needed.
+- Upgrade note: tasks created before these settings existed use the new
+  defaults. A recurring task now skips a fire claimed more than one hour late
+  (previously any missed fires coalesced into one catch-up run), and pauses
+  after 3 consecutive failures (previously after the first). To keep the old
+  behavior for a task, `schedule.update` its patch with
+  `misfire_grace_seconds: -1` and/or `pause_after_failures: 1`.
 
 ## Channel plugins and WeChat iLink
 

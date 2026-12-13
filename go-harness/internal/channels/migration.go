@@ -79,6 +79,10 @@ func (m *Manager) MigrateWeChat(ctx context.Context, cfg Config) error {
 		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms) SELECT 'wechat',bot,id,sender,sender,context_token,text,CASE WHEN status IN ('running','sending') THEN 'unknown' ELSE status END,reply,session_id,client_id,?,created_ms FROM harness_wechat_messages`, cfg.Workspace); err != nil {
 			return err
 		}
+		// Legacy WeChat scheduled notifications keep their explicit kind.
+		if err = markScheduleNotifications(ctx, tx); err != nil {
+			return err
+		}
 	}
 	i.cfg = cfg
 	i.cursor = cursor

@@ -154,7 +154,9 @@ func (t *scheduleTool) read(ctx context.Context, in scheduleReadInput) (any, err
 		items, err := t.client.scheduleList(ctx)
 		out := []automation.Schedule{}
 		for _, item := range items {
-			if t.client.ownsSchedule(ctx, t.source, item.Spec) {
+			// An unreadable definition has no verifiable source: never expose it
+			// to a model, even in a shared workspace.
+			if !item.Invalid && t.client.ownsSchedule(ctx, t.source, item.Spec) {
 				item.Spec.Prompt = scheduleSummary(item.Spec.Prompt)
 				out = append(out, item)
 			}

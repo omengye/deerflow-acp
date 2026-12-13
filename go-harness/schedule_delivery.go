@@ -166,11 +166,8 @@ func (c *Client) scheduleNotifications(ctx context.Context, entries []*automatio
 		return nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := append([]any{}, ids...)
-	for _, id := range ids {
-		args = append(args, "schedule-"+id.(string))
-	}
-	rows, err := c.store.DB().QueryContext(ctx, `SELECT id,status FROM harness_schedule_deliveries WHERE id IN (`+placeholders+`) UNION ALL SELECT substr(id,10),status FROM harness_channel_messages WHERE id IN (`+placeholders+`)`, args...)
+	args := append(append([]any{}, ids...), ids...)
+	rows, err := c.store.DB().QueryContext(ctx, `SELECT id,status FROM harness_schedule_deliveries WHERE id IN (`+placeholders+`) UNION ALL SELECT occurrence_id,status FROM harness_channel_messages WHERE kind='schedule' AND occurrence_id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return err
 	}

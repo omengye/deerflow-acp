@@ -58,16 +58,19 @@ type NotificationTarget struct {
 	When string `json:"when,omitempty"`
 }
 type Schedule struct {
-	Spec         Spec        `json:"spec"`
-	Paused       bool        `json:"paused"`
-	Next         time.Time   `json:"next"`
-	Revision     int64       `json:"revision"`
-	PauseReason  string      `json:"pause_reason"`
-	NextLocal    string      `json:"next_local"`
-	Active       bool        `json:"active"`
-	Failures     int         `json:"consecutive_failures"`
-	RunRequested bool        `json:"run_requested"`
-	Last         *Occurrence `json:"last,omitempty"`
+	Spec         Spec      `json:"spec"`
+	Paused       bool      `json:"paused"`
+	Next         time.Time `json:"next"`
+	Revision     int64     `json:"revision"`
+	PauseReason  string    `json:"pause_reason"`
+	NextLocal    string    `json:"next_local"`
+	Active       bool      `json:"active"`
+	Failures     int       `json:"consecutive_failures"`
+	RunRequested bool      `json:"run_requested"`
+	// Invalid reports a stored definition that cannot be decoded; only the
+	// id, revision and pause fields are meaningful and only Delete succeeds.
+	Invalid bool        `json:"invalid_spec,omitempty"`
+	Last    *Occurrence `json:"last,omitempty"`
 }
 type Outcome struct {
 	// Channel-only identity of a run actually started or explicitly resumed.
@@ -118,10 +121,11 @@ type Scheduler struct {
 	workers sync.WaitGroup
 	// slots bounds concurrently executing occurrences across all schedules.
 	slots chan struct{}
-	// workspaces serializes occurrences sharing a workspace, preserving the
-	// historical one-writer-at-a-time behavior where it matters.
+	// busy reserves the workspace of every claimed occurrence in this process,
+	// preserving the historical one-writer-per-workspace behavior. Claim skips
+	// reserved workspaces, so queued work never holds a slot while it waits.
 	workspaceMu sync.Mutex
-	workspaces  map[string]*workspaceLock
+	busy        map[string]int
 	lastError   string
 	lastErrorAt time.Time
 	NotifyTx    func(context.Context, *sql.Tx, Spec, Occurrence) error
@@ -129,31 +133,31 @@ type Scheduler struct {
 	Maintenance func(context.Context, time.Time) error
 }
 
-type workspaceLock struct {
-	mu   sync.Mutex
-	refs int
+func workspaceKey(workspace string) string {
+	return filepath.Clean(workspace)
 }
 
-func (s *Scheduler) lockWorkspace(workspace string) func() {
+func (s *Scheduler) workspaceBusy(workspace string) bool {
 	s.workspaceMu.Lock()
-	if s.workspaces == nil {
-		s.workspaces = map[string]*workspaceLock{}
+	defer s.workspaceMu.Unlock()
+	return s.busy[workspaceKey(workspace)] > 0
+}
+
+func (s *Scheduler) reserveWorkspace(workspace string) {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+	if s.busy == nil {
+		s.busy = map[string]int{}
 	}
-	l := s.workspaces[workspace]
-	if l == nil {
-		l = &workspaceLock{}
-		s.workspaces[workspace] = l
-	}
-	l.refs++
-	s.workspaceMu.Unlock()
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		s.workspaceMu.Lock()
-		if l.refs--; l.refs == 0 {
-			delete(s.workspaces, workspace)
-		}
-		s.workspaceMu.Unlock()
+	s.busy[workspaceKey(workspace)]++
+}
+
+func (s *Scheduler) releaseWorkspace(workspace string) {
+	s.workspaceMu.Lock()
+	defer s.workspaceMu.Unlock()
+	key := workspaceKey(workspace)
+	if s.busy[key]--; s.busy[key] <= 0 {
+		delete(s.busy, key)
 	}
 }
 
@@ -521,9 +525,10 @@ func (s *Scheduler) List(ctx context.Context) ([]Schedule, error) {
 	out := []Schedule{}
 	for rows.Next() {
 		v, err := scanSchedule(rows)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrCorrupt) {
 			return nil, err
 		}
+		// One unreadable task must not hide every other task.
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -574,14 +579,21 @@ func (s *Scheduler) Delete(ctx context.Context, id string, revision int64) error
 		return err
 	}
 	defer tx.Rollback()
+	// A corrupt definition is still deletable: revision and the running check
+	// come from columns, not from the unreadable spec.
 	v, err := checkedSchedule(ctx, tx, id, revision)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrCorrupt) {
 		return err
 	}
 	if v.Active {
 		return ErrBusy
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_schedules WHERE id=?`, id); err != nil {
+		return err
+	}
+	// The request_id tombstone keeps replays from recreating the task for
+	// requestTombstoneRetention after the deletion, not after creation.
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_schedule_requests SET deleted_ms=? WHERE schedule_id=?`, time.Now().UnixMilli(), id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -838,32 +850,41 @@ func (s *Scheduler) Stop() {
 // occurrences concurrently and waits for them. Start uses the same claim and
 // execute steps without waiting.
 func (s *Scheduler) Tick(ctx context.Context, now time.Time) error {
-	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var errs []error
-	for ctx.Err() == nil {
-		c, progressed, err := s.claim(ctx, now)
-		if err != nil {
-			errs = append(errs, err)
+	// Each round claims everything whose workspace is free; work skipped for
+	// a busy workspace is claimed in the next round, after the round drains.
+	for failed := false; ctx.Err() == nil && !failed; {
+		var wg sync.WaitGroup
+		started := 0
+		for ctx.Err() == nil {
+			c, progressed, err := s.claim(ctx, now)
+			if err != nil {
+				errs, failed = append(errs, err), true
+				break
+			}
+			if c == nil {
+				if progressed {
+					continue
+				}
+				break
+			}
+			started++
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := s.execute(ctx, c); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if started == 0 {
 			break
 		}
-		if c == nil {
-			if progressed {
-				continue
-			}
-			break
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := s.execute(ctx, c); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-		}()
 	}
-	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -888,17 +909,42 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 	}
 	defer tx.Rollback()
 	nowMS := now.UnixMilli()
-	var raw []byte
-	var nextMS int64
-	var paused, requested bool
-	c = &claimed{}
-	err = tx.QueryRowContext(ctx, `SELECT id,spec,next_ms,paused,run_requested FROM harness_schedules s WHERE ((paused=0 AND next_ms>0 AND next_ms<=?) OR run_requested=1) AND NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences o WHERE o.schedule_id=s.id AND o.status='running') ORDER BY run_requested DESC,next_ms,id LIMIT 1`, nowMS).Scan(&c.id, &raw, &nextMS, &paused, &requested)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+	type candidate struct {
+		id             string
+		raw            []byte
+		nextMS         int64
+		paused, manual bool
 	}
+	var candidates []candidate
+	rows, err := tx.QueryContext(ctx, `SELECT id,spec,next_ms,paused,run_requested FROM harness_schedules s WHERE ((paused=0 AND next_ms>0 AND next_ms<=?) OR run_requested=1) AND NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences o WHERE o.schedule_id=s.id AND o.status='running') ORDER BY run_requested DESC,next_ms,id LIMIT 200`, nowMS)
 	if err != nil {
 		return nil, false, err
 	}
+	for rows.Next() {
+		var v candidate
+		if err = rows.Scan(&v.id, &v.raw, &v.nextMS, &v.paused, &v.manual); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		candidates = append(candidates, v)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, false, err
+	}
+	for _, v := range candidates {
+		c, progressed, err = s.claimCandidate(ctx, tx, now, v.id, v.raw, v.nextMS, v.paused)
+		if c != nil || progressed || err != nil {
+			return c, progressed, err
+		}
+	}
+	return nil, false, nil
+}
+
+// claimCandidate admits one due or requested schedule. It returns nothing
+// when the schedule's workspace is reserved by a running occurrence.
+func (s *Scheduler) claimCandidate(ctx context.Context, tx *sql.Tx, now time.Time, id string, raw []byte, nextMS int64, paused bool) (c *claimed, progressed bool, err error) {
+	nowMS := now.UnixMilli()
+	c = &claimed{id: id}
 	quarantine := func(cause error) (*claimed, bool, error) {
 		// One unreadable task must not block the calendar of every other task.
 		if _, err := tx.ExecContext(ctx, `UPDATE harness_schedules SET paused=1,pause_reason='invalid_spec',run_requested=0,revision=revision+1 WHERE id=?`, c.id); err != nil {
@@ -934,13 +980,21 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 			}
 			return nil, true, tx.Commit()
 		}
+		if s.workspaceBusy(c.spec.Workspace) {
+			return nil, false, nil
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status) VALUES(?,?,?,'running')`, c.occurrence, c.id, nextMS); err != nil {
 			return nil, false, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=?,paused=?,pause_reason=CASE WHEN ?=0 THEN 'exhausted' ELSE '' END,run_requested=0,revision=revision+1 WHERE id=?`, advanced, advanced == 0, advanced, c.id); err != nil {
+		// A pending manual request is left untouched: it is consumed only by the
+		// transaction that records its own manual occurrence, after this one.
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=?,paused=?,pause_reason=CASE WHEN ?=0 THEN 'exhausted' ELSE '' END,revision=revision+1 WHERE id=?`, advanced, advanced == 0, advanced, c.id); err != nil {
 			return nil, false, err
 		}
 	} else {
+		if s.workspaceBusy(c.spec.Workspace) {
+			return nil, false, nil
+		}
 		c.manual = true
 		var latest int64
 		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(due_ms),0) FROM harness_schedule_occurrences WHERE schedule_id=?`, c.id).Scan(&latest); err != nil {
@@ -964,6 +1018,9 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 	if err = tx.Commit(); err != nil {
 		return nil, false, err
 	}
+	// claimMu is held, so no other claim can observe the workspace as free
+	// between this commit and the reservation.
+	s.reserveWorkspace(c.spec.Workspace)
 	return c, false, nil
 }
 
@@ -971,8 +1028,7 @@ func (s *Scheduler) claim(ctx context.Context, now time.Time) (c *claimed, progr
 // receipt is committed even when notification admission fails; interrupted
 // or ambiguous effects are never automatically retried.
 func (s *Scheduler) execute(ctx context.Context, c *claimed) error {
-	unlock := s.lockWorkspace(c.spec.Workspace)
-	defer unlock()
+	defer s.releaseWorkspace(c.spec.Workspace)
 	runCtx := ctx
 	if c.previous != "" {
 		runCtx = context.WithValue(ctx, previousSessionKey{}, c.previous)
@@ -1104,7 +1160,12 @@ WHERE status<>'running' AND (rn>? OR (due_ms<? AND (rn>1 OR schedule_id NOT IN (
 		return err
 	}
 	// Deleted-task tombstones keep request_id replays from recreating work.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_schedule_requests WHERE created_ms<? AND schedule_id NOT IN (SELECT id FROM harness_schedules)`, now.Add(-requestTombstoneRetention).UnixMilli()); err != nil {
+	// A task removed by any path other than Delete is stamped here, so its
+	// retention window starts no earlier than the first pass that sees it.
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_schedule_requests SET deleted_ms=? WHERE deleted_ms=0 AND schedule_id NOT IN (SELECT id FROM harness_schedules)`, now.UnixMilli()); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_schedule_requests WHERE deleted_ms>0 AND deleted_ms<? AND schedule_id NOT IN (SELECT id FROM harness_schedules)`, now.Add(-requestTombstoneRetention).UnixMilli()); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

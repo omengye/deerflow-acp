@@ -176,6 +176,20 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 			}
 			out = invoke("schedule_manage", map[string]any{"action": "resume", "id": created.Spec.ID, "expected_revision": created.Revision})
 			_ = json.Unmarshal([]byte(out), &created)
+		case "corrupt":
+			// An unreadable definition has no verifiable source: hidden from the
+			// owner's model tools too, even though desktop management lists it.
+			if strings.Contains(invoke("schedule_read", map[string]any{"action": "list"}), created.Spec.ID) {
+				t.Fatal("corrupt task exposed to a model")
+			}
+			for _, input := range []string{`{"action":"get","id":"` + created.Spec.ID + `"}`} {
+				if _, err = tools["schedule_read"].InvokableRun(ctx, input); !errors.Is(err, automation.ErrNotFound) {
+					t.Fatal(err)
+				}
+			}
+			if _, err = tools["schedule_manage"].InvokableRun(ctx, fmt.Sprintf(`{"action":"delete","id":%q,"expected_revision":%d}`, created.Spec.ID, created.Revision)); !errors.Is(err, automation.ErrNotFound) {
+				t.Fatal("model deleted a task with an unverifiable source", err)
+			}
 		case "revoked":
 			if _, err = tools["schedule_manage"].InvokableRun(ctx, `{"action":"delete","id":"`+created.Spec.ID+`","expected_revision":1}`); !errors.Is(err, harness.ErrPermissionDenied) {
 				t.Fatal("grant bypass", err)
@@ -216,6 +230,22 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 	run("bob")
 	phase = "owner"
 	run("alice")
+	var spec []byte
+	if err = c.store.DB().QueryRowContext(ctx, `SELECT spec FROM harness_schedules WHERE id=?`, created.Spec.ID).Scan(&spec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.store.DB().ExecContext(ctx, `UPDATE harness_schedules SET spec='not json' WHERE id=?`, created.Spec.ID); err != nil {
+		t.Fatal(err)
+	}
+	phase = "corrupt"
+	run("alice")
+	listed, err := c.scheduleList(ctx)
+	if err != nil || len(listed) != 1 || !listed[0].Invalid {
+		t.Fatal("management list lost the corrupt task", listed, err)
+	}
+	if _, err = c.store.DB().ExecContext(ctx, `UPDATE harness_schedules SET spec=? WHERE id=?`, spec, created.Spec.ID); err != nil {
+		t.Fatal(err)
+	}
 	// A new message/session binding cannot change the already admitted run.
 	if err = c.bindScheduleSource(ctx, originalRun.Session.ID, automation.Source{Kind: "desktop", Workspace: workspace}); err != nil {
 		t.Fatal(err)

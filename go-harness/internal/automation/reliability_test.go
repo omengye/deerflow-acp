@@ -401,7 +401,9 @@ func TestSchedulePruneBoundsHistoryAndTombstones(t *testing.T) {
 	if _, err := s.db.Exec(`DELETE FROM harness_schedules WHERE id=?`, gone.Spec.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`INSERT INTO harness_schedule_requests(request_key,schedule_id,spec,created_ms) VALUES('stale',?,'{}',?),('fresh',?,'{}',?),('live',?,'{}',?)`, gone.Spec.ID, old, gone.Spec.ID, now.UnixMilli(), kept.Spec.ID, old); err != nil {
+	// Retention follows deletion time: an old request deleted recently stays,
+	// and an unstamped deletion (removed by another path) starts aging now.
+	if _, err := s.db.Exec(`INSERT INTO harness_schedule_requests(request_key,schedule_id,spec,created_ms,deleted_ms) VALUES('stale',?,'{}',?,?),('fresh',?,'{}',?,?),('created-long-ago',?,'{}',?,?),('unstamped',?,'{}',?,0),('live',?,'{}',?,0)`, gone.Spec.ID, old, old, gone.Spec.ID, now.UnixMilli(), now.UnixMilli(), gone.Spec.ID, old, now.UnixMilli(), gone.Spec.ID, old, kept.Spec.ID, old); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec(`INSERT INTO harness_schedule_deliveries(id,schedule_id,target,source,account,workspace,text,status,updated_ms) VALUES('orphan','x','{}','{}','a','w','t','delivered',?),('pending','x','{}','{}','a','w','t','ready',?)`, now.UnixMilli(), old); err != nil {
@@ -429,8 +431,11 @@ func TestSchedulePruneBoundsHistoryAndTombstones(t *testing.T) {
 	if n := count(`SELECT COUNT(*) FROM harness_schedule_occurrences WHERE id='orphan-running'`); n != 1 {
 		t.Fatal("running occurrence pruned")
 	}
-	if n := count(`SELECT COUNT(*) FROM harness_schedule_requests`); n != 2 {
+	if n := count(`SELECT COUNT(*) FROM harness_schedule_requests WHERE request_key<>'stale'`); n != 4 || count(`SELECT COUNT(*) FROM harness_schedule_requests`) != 4 {
 		t.Fatal("tombstone retention", n)
+	}
+	if n := count(`SELECT COUNT(*) FROM harness_schedule_requests WHERE request_key='unstamped' AND deleted_ms=?`, now.UnixMilli()); n != 1 {
+		t.Fatal("unstamped deletion did not start aging at prune time", n)
 	}
 	if n := count(`SELECT COUNT(*) FROM harness_schedule_deliveries`); n != 1 {
 		t.Fatal("delivery retention", n)
