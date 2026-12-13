@@ -292,7 +292,7 @@ func (s *Store) UpdateTeam(ctx context.Context, teamID string, name, goal *strin
 			}
 		}
 		if goal != nil {
-			if t.Goal, err = team.Text("team goal", *goal, team.GoalChars); err != nil {
+			if t.Goal, err = team.OptionalText("team goal", *goal, team.GoalChars); err != nil {
 				return err
 			}
 		}

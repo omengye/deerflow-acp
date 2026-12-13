@@ -4,7 +4,10 @@ use super::super::composer::{
 };
 use super::super::deerflow_settings::df_button;
 use super::super::*;
-use super::{ConfigEditor, ProcessDrawerMode, TeamComposerAction, TeamConfirm, team_process_drawer_mode};
+use super::{
+    ConfigEditor, MAX_TEAM_MEMBERS, ProcessDrawerMode, TeamComposerAction, TeamConfirm,
+    team_process_drawer_mode,
+};
 use super::config_file::{CommandShell, gateway_command_preview};
 use super::supervisor::ServeState;
 
@@ -429,7 +432,7 @@ impl Waku {
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
                     .child(if has_team {
-                        "暂无成员，点击右上角“+ 添加”"
+                        "暂无成员，点击“+ 添加”添加第一位成员"
                     } else {
                         "新建团队后将在此展示成员与节点"
                     }),
@@ -635,7 +638,7 @@ impl Waku {
                                         .focus_visible(|el| el.border_color(theme.accent))
                                         .child("+ 添加")
                                         .on_activation(cx, |this, window, cx| {
-                                            this.team_open_add_member_modal(window, cx);
+                                            this.team_open_add_member_modal(None, window, cx);
                                         }),
                                 )
                             })
@@ -750,7 +753,9 @@ impl Waku {
             .flex()
             .flex_col()
             .child(header);
-        if tw.work.timeline.is_empty() {
+        if tw.work.timeline.is_empty() && self.team_needs_members() {
+            col = col.child(self.render_team_onboarding(theme, busy, cx));
+        } else if tw.work.timeline.is_empty() {
             col = col.child(
                 div()
                     .flex_1()
@@ -1844,8 +1849,10 @@ impl Waku {
         let body = input.content();
         let parsed = tw.participants(cx);
         let action_state = tw.composer_action_state();
+        let needs_members = self.team_needs_members();
         let can_send = !busy
             && tw.selected_team_id.is_some()
+            && !needs_members
             && !body.trim().is_empty()
             && parsed.is_ok();
         let can_stop = tw.can_trigger_stop();
@@ -1855,6 +1862,7 @@ impl Waku {
         let team_name = tw.selected_team().map_or("团队", |team| team.name.as_str());
         let picking = !tw.work.picker.is_empty();
         let hint = match &parsed {
+            _ if needs_members => "先添加成员后再发起任务".to_owned(),
             Ok(ids) if !ids.is_empty() => ids
                 .iter()
                 .map(|id| tw.member_name(id))
@@ -2268,7 +2276,13 @@ impl Waku {
             ),
             TeamConfirm::RemoveMember { name, .. } => (
                 "移除成员？",
-                format!("将从当前团队中移除成员「{name}」。"),
+                if tw.active_members().len() <= 1 {
+                    format!(
+                        "将从当前团队中移除成员「{name}」。移除后团队将没有成员，暂时无法发起任务。"
+                    )
+                } else {
+                    format!("将从当前团队中移除成员「{name}」。")
+                },
                 "确认移除",
             ),
         };
@@ -2794,13 +2808,116 @@ impl Waku {
             .into_any_element()
     }
 
+    /// True once the selected team's detail has loaded and it has no active
+    /// members. Waiting for the detail avoids flashing the onboarding card
+    /// while a populated team is still loading.
+    pub(super) fn team_needs_members(&self) -> bool {
+        let tw = &self.team_workbench;
+        let loaded = tw
+            .team_detail
+            .as_ref()
+            .is_some_and(|detail| tw.selected_team_id.as_deref() == Some(detail.team.id.as_str()));
+        loaded && tw.active_members().is_empty()
+    }
+
+    /// Shown in place of the empty timeline for a team without members: one
+    /// button per configured node adds a member bound to it.
+    fn render_team_onboarding(&self, theme: &Theme, busy: bool, cx: &mut Context<Self>) -> Div {
+        let tw = &self.team_workbench;
+        let team_name = tw.selected_team().map_or("", |team| team.name.as_str());
+        let mut card = div()
+            .w(px(440.))
+            .max_w_full()
+            .p(px(18.))
+            .rounded(px(12.))
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(sp(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(format!("团队「{team_name}」还没有成员")),
+            );
+        if tw.profiles.is_empty() {
+            card = card
+                .child(
+                    div()
+                        .text_size(sp(12.5))
+                        .text_color(theme.text_secondary)
+                        .child("成员需要绑定一个运行节点，请先在团队设置中配置本地或远程节点。"),
+                )
+                .child(div().flex().child(df_button(
+                    "team-onboarding-settings",
+                    "先配置节点",
+                    false,
+                    true,
+                    *theme,
+                    cx,
+                    |this, _, cx| this.open_settings_page(SettingsPage::Team, cx),
+                )));
+        } else {
+            let mut nodes = div().flex().flex_wrap().gap(px(6.));
+            for (idx, prof) in tw.profiles.iter().enumerate() {
+                let pname = prof.name.clone();
+                let kind = if prof.remote_url.is_empty() {
+                    "本地"
+                } else {
+                    "远程"
+                };
+                nodes = nodes.child(df_button(
+                    SharedString::from(format!("team-onboarding-node-{idx}")),
+                    format!("+ {} · {kind}", prof.name),
+                    busy,
+                    false,
+                    *theme,
+                    cx,
+                    move |this, window, cx| {
+                        this.team_open_add_member_modal(Some(pname.clone()), window, cx)
+                    },
+                ));
+            }
+            nodes = nodes.child(df_button(
+                "team-onboarding-custom",
+                "+ 自定义成员…",
+                busy,
+                false,
+                *theme,
+                cx,
+                |this, window, cx| this.team_open_add_member_modal(None, window, cx),
+            ));
+            card = card
+                .child(
+                    div()
+                        .text_size(sp(12.5))
+                        .text_color(theme.text_secondary)
+                        .child(format!(
+                            "选择一个节点添加成员，名称和职责可在弹窗中修改。添加至少 1 名成员后即可发起任务，最多 {MAX_TEAM_MEMBERS} 名。"
+                        )),
+                )
+                .child(nodes);
+        }
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .px(px(16.))
+            .child(card)
+    }
+
     fn render_create_team_modal(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let tw = &self.team_workbench;
         let busy = tw.busy();
 
         let modal = div()
             .id("team-create-modal-card")
-            .w(px(440.0))
+            .w(px(400.0))
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(theme.surface)
@@ -2818,46 +2935,15 @@ impl Waku {
                     .child("新建协同团队"),
             )
             .child(labeled_field("团队名称", tw.modal_team_name.clone(), theme))
-            .child(labeled_field("协作目标", tw.modal_team_goal.clone(), theme))
-            .child(labeled_field(
-                "初始成员（逗号分隔 名称=节点名[:说明]）",
-                tw.modal_team_members.clone(),
-                theme,
-            ))
-            .when(!tw.profiles.is_empty(), |card| {
-                let mut chips = div().flex().flex_wrap().gap(px(4.0));
-                for (idx, prof) in tw.profiles.iter().enumerate() {
-                    let pname = prof.name.clone();
-                    chips = chips.child(df_button(
-                        SharedString::from(format!("team-modal-append-prof-{idx}")),
-                        format!("+ 追加 ={pname}"),
-                        false,
-                        false,
-                        *theme,
-                        cx,
-                        move |this, _, cx| {
-                            let current = this
-                                .team_workbench
-                                .modal_team_members
-                                .read(cx)
-                                .content()
-                                .trim()
-                                .to_owned();
-                            let entry = format!("{pname}={pname}");
-                            let next = if current.is_empty() {
-                                entry
-                            } else {
-                                format!("{current}, {entry}")
-                            };
-                            this.team_workbench
-                                .modal_team_members
-                                .update(cx, |i, cx| i.set_content(next, cx));
-                            cx.notify();
-                        },
-                    ));
-                }
-                card.child(chips)
-            })
+            .child(
+                div()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child(format!(
+                        "创建后可在团队页添加成员，最多 {MAX_TEAM_MEMBERS} 名"
+                    )),
+            )
+            .children(modal_error_line(tw.modal_error.as_deref(), theme))
             .child(
                 div()
                     .flex()
@@ -2946,7 +3032,10 @@ impl Waku {
                     .text_size(sp(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child("添加团队成员"),
+                    .child(format!(
+                        "添加团队成员（{}/{MAX_TEAM_MEMBERS}）",
+                        tw.active_members().len()
+                    )),
             )
             .child(labeled_field(
                 "成员名称",
@@ -2971,6 +3060,13 @@ impl Waku {
                 tw.modal_member_desc.clone(),
                 theme,
             ))
+            .child(
+                div()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_tertiary)
+                    .child("留空时使用节点的描述"),
+            )
+            .children(modal_error_line(tw.modal_error.as_deref(), theme))
             .child(
                 div()
                     .flex()
@@ -3015,6 +3111,16 @@ impl Waku {
             .child(modal)
             .into_any_element()
     }
+}
+
+/// The in-dialog error line for the create-team and add-member dialogs.
+fn modal_error_line(error: Option<&str>, theme: &Theme) -> Option<Div> {
+    error.map(|message| {
+        div()
+            .text_size(sp(12.0))
+            .text_color(theme.danger)
+            .child(message.to_owned())
+    })
 }
 
 /// Dimming behind team dialogs and the overlay drawer, matched to the commit

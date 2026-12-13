@@ -32,7 +32,7 @@ const usage = `agent-team coordinates DeerFlow agents as a team.
 Usage:
   agent-team serve                       run the scheduler (keep it running)
   agent-team profiles                    list configured member profiles
-  agent-team team create --name N --goal G --member NAME=PROFILE[:DESCRIPTION] ...
+  agent-team team create --name N [--goal G] [--member NAME=PROFILE[:DESCRIPTION] ...]
   agent-team team list
   agent-team team show TEAM [--all] [--json]
   agent-team team update TEAM [--name N] [--goal G]
@@ -282,7 +282,7 @@ func (c *cli) create(ctx context.Context, args []string) error {
 	goal := fs.String("goal", "", "shared team goal")
 	key := fs.String("request-id", "", "idempotency key (default: random)")
 	var specs multi
-	fs.Var(&specs, "member", "NAME=PROFILE[:DESCRIPTION], repeat 2 to 8 times")
+	fs.Var(&specs, "member", "NAME=PROFILE[:DESCRIPTION], repeat up to 8 times (members can also be added later)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
