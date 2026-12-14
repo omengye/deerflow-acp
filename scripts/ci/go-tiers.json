@@ -1,0 +1,33 @@
+{
+  ".": {
+    "samples": {
+      "TestSDKMixedRoleAncestryAndSingleSlotWait": ["FBF", "BFB_restart", "BBB_parallel_root_permission_restart"],
+      "TestSDKBackgroundParentContinuation": ["BB", "BFB_automatic"],
+      "TestSDKBackgroundParentContinuationCancellation": ["BB_subtree", "BFB_automatic_root"],
+      "TestSDKBackgroundParentContinuationSiblings": ["FBB"],
+      "TestSDKPrivateParentContinuationKeepsContextAndApprovalAcrossRestart": ["explicit_two_private_ancestors", "automatic_ordinary_failure"],
+      "TestSDKNestedBackgroundRolesKeepTreeAndSharedLimits": ["durable_wait_true", "mixed_wait_and_permission"],
+      "TestExplicitDeleteFailedMemoryModelRequiresEvidence": ["active_lease", "mismatched_fence", "missing_usage_record"],
+      "TestMemoryStage3ScopeAndDispatchFences": ["root", "lease", "change_after_reserve"],
+      "TestSkillLearningMatchingSDKLifecycleSharedDispatcherAndBudget": ["generation-shared", "tools-denied"]
+    }
+  },
+  "./internal/runtime": {
+    "fullOnly": ["TestSkillLearningCapacity129PatternsAndDurableInputs", "TestSkillLearningLedgerBeyond32StillRejectsChangedSource"],
+    "samples": {
+      "TestSkillLearningAutoPatchAdmissionAndRevocation": ["on", "consent", "regression", "atomic-observation"],
+      "TestSkillTriggerLearningDescriptionPublicationRequiresIndependentEvidence": ["description-only", "negative-fail", "receipt"],
+      "TestSkillTriggerLearningPendingRestartFencesSuiteAndEvaluator": ["original", "evaluator-change"],
+      "TestSkillLearningExperienceNewSkillDestinationOutputAndRevocationGuards": ["separate-gate", "collision", "revocation"],
+      "TestSkillLearningMatchingReassessmentCannotReviveDeniedOrGeneratedWork": ["source", "consent", "rehashed-input", "pending-review"],
+      "TestSkillLearningInFlightGenerationAndReviewResumeWithoutManualWork": ["generation", "behavior"],
+      "TestSkillLearningExperienceDiscoveryApprovalRevalidatesLiveAuthority": ["receipt", "host-disabled"],
+      "TestSkillLearningMatchingRejectsStaleConsentSourceHeadAndPattern": ["consent-before-reserve", "head-after-call", "mutated-shortlist"],
+      "TestSkillLearningExperienceDiscoveryHeadReceiptAndGenerationOutputGuards": ["head-before-discovery", "consent-during-review"],
+      "TestSkillLearningLaterVerificationCannotResolveUncoveredOrLaterIssues": ["old-receipt-only", "later-unresolved"],
+      "TestSkillLearningDelegatedExecutionSnapshotAndLiveAuthorityGuards": ["child-receipt", "member-parent", "provider-output-change"],
+      "TestSkillLearningResolvedTaskCheckpointRevalidatesLinksAndLiveSources": ["valid-restart", "rehashed-policy", "receipt-changed"],
+      "TestSkillLearningExperienceDiscoverySharedQuotaCrossTriggerDedupAndAtomicity": ["daily", "cross-trigger", "fault"]
+    }
+  }
+}

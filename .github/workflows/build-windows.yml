@@ -98,7 +98,8 @@ jobs:
           ./scripts/test-go-build-entrypoints.ps1
           ./scripts/test-go-test-batches.ps1
           ./scripts/test-windows-package.ps1
-          ./scripts/test-windows-installer.ps1
+          # -Install below already exercises the same input and failure cases.
+          if ($env:PACKAGE_SELECTION -eq 'ACP') { ./scripts/test-windows-installer.ps1 }
       - name: Test installer compilation, upgrade and uninstall
         if: inputs.package != 'ACP'
         timeout-minutes: 5

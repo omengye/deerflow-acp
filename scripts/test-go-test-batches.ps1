@@ -41,6 +41,35 @@ Assert-BatchFailure { Assert-GoTestCoverage @('TestOne') ([ordered]@{ TestOne = 
 Assert-BatchFailure { Assert-GoTestCoverage @() ([ordered]@{ TestExtra = 'pass' }) } 'Unexpected'
 Assert-GoTestCoverage @('TestSkip') ([ordered]@{ TestSkip = 'skip' })
 
+# Partition by exact import path. Nested runtime packages and new packages
+# must stay in the third group and no test may be allocated twice.
+$module = 'github.com/omengye/deerflow-acp/go-harness'
+$packages = @($module, "$module/internal/runtime", "$module/internal/runtime/nested", "$module/cmd/new", "$module/tests")
+$partition = @(foreach ($shard in 'sdk', 'runtime', 'packages') {
+    Select-GoPackageShard -Packages $packages -Shard $shard
+})
+Assert-Batch (($partition -join ',') -ceq ($packages -join ',')) 'Package partitions lost or repeated a package'
+$policy = Get-Content "$PSScriptRoot/ci/go-tiers.json" -Raw | ConvertFrom-Json -AsHashtable
+$limit = 'TestSkillLearningCapacity129PatternsAndDurableInputs'
+$selection = Get-DailyGoSelection "$module/internal/runtime" @($limit, 'TestNew', 'TestConcurrentNew') $policy
+Assert-Batch (($selection.Names -join ',') -ceq 'TestNew,TestConcurrentNew' -and $selection.Deferred[0] -ceq $limit) 'Capacity deferral leaked to a new test'
+$selection = Get-DailyGoSelection "$module/internal/runtime/nested" @($limit) $policy
+Assert-Batch ($selection.Names.Count -eq 1) 'Capacity policy leaked to another package'
+$selection = Get-DailyGoSelection $module @('TestConcurrentNew','TestNew','TestSDKMixedRoleAncestryAndSingleSlotWait') $policy -Race
+Assert-Batch ($selection.Names.Count -eq 2 -and $selection.Deferred[0] -ceq 'TestNew') 'Wrong daily Race selection'
+$mixedPattern = Get-GoTestPattern @('TestOne', 'TestTwo', 'TestMore') @{TestOne=@('a','b');TestTwo=@('c')}
+Assert-Batch ($mixedPattern -ceq '^(TestMore)$|^TestOne$/^(a|b)$|^TestTwo$/^(c)$') 'Go subtests lost their parent boundary'
+Assert-BatchFailure { Get-GoTestPattern @('TestX') @{TestX=@('.*')} } 'Invalid subtest'
+foreach ($key in $policy.Keys) {
+    $rule = $policy[$key]
+    foreach ($test in $rule.samples.Keys) {
+        Assert-Batch ($rule['fullOnly'] -cnotcontains $test) "Conflicting tiers for $test"
+        $cases = @($rule.samples[$test])
+        Assert-Batch (@($cases | Sort-Object -Unique -CaseSensitive).Count -eq $cases.Count) "Repeated subtest: $test"
+        $null = Get-GoTestPattern @($test) $rule.samples
+    }
+}
+
 # Exercise the real runner with a scoped native-command fixture. Coverage
 # errors, nonzero exits and duplicate events must block release packaging.
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -53,17 +82,24 @@ function go {
     $global:LASTEXITCODE = 0
     if ($args[0] -eq 'version') { 'go version fixture'; return }
     if ($args[0] -eq 'list') { 'fixture/pkg'; return }
-    if ($args -contains '-list=^(Test|Example|Fuzz)') { 'TestOne'; 'TestTwo'; "ok`tfixture/pkg`t0.01s"; return }
+    $fixtureTests = if ($batchFixtureState.mode -eq 'race') { 'TestSkillConcurrent'; 'TestTwo' } else { 'TestOne'; 'TestTwo' }
+    if ($args -contains '-list=^(Test|Example|Fuzz)') { $fixtureTests; "ok`tfixture/pkg`t0.01s"; return }
     Assert-Batch ((Get-Location).Path -eq (Join-Path $fixture 'go-harness')) 'Runner used wrong module directory'
     Assert-Batch ($args -contains '-p=1' -and $args -contains '-count=1' -and $args -contains '-json') 'Runner lost serial uncached JSON flags'
     $pattern = (($args | Where-Object { $_ -like '-run=*' }) -replace '^-run=', '')
     $batchFixtureState.invocations.Add($pattern)
-    foreach ($name in @('TestOne', 'TestTwo')) {
-        if ($name -cnotmatch $pattern) { continue }
+    if ($batchFixtureState.mode -eq 'race') { Assert-Batch ($args -contains '-race') 'Lost Race instrumentation' }
+    foreach ($name in $fixtureTests) {
+        # Go anchors each slash-separated path component independently.
+        $fixturePattern = $pattern.Replace('$/^', '/')
+        if ($name -cnotmatch $fixturePattern -and "$name/subtest" -cnotmatch $fixturePattern) { continue }
         if ($batchFixtureState.mode -eq 'missing') { continue }
         $action = if ($name -eq 'TestTwo') { 'skip' } else { 'pass' }
         if ($batchFixtureState.mode -eq 'failed_test') { $action = 'fail' }
-        @{ Action = 'pass'; Test = "$name/subtest" } | ConvertTo-Json -Compress
+        if ($batchFixtureState.mode -ne 'no_subtest') {
+            $subAction = if ($batchFixtureState.mode -eq 'skipped_subtest') { 'skip' } else { 'pass' }
+            @{ Action = $subAction; Test = "$name/subtest" } | ConvertTo-Json -Compress
+        }
         $event = @{ Action = $action; Test = $name } | ConvertTo-Json -Compress
         $event
         if ($batchFixtureState.mode -eq 'duplicate') { $event }
@@ -102,11 +138,31 @@ try {
     # A test declared in a relevant file need not have the area in its name.
     $null = New-Item -ItemType Directory -Path "$scripts/ci", "$fixture/go-harness/internal/runtime" -Force
     Copy-Item -LiteralPath "$PSScriptRoot/ci/test-focused.ps1" -Destination "$scripts/ci"
+    Copy-Item -LiteralPath "$PSScriptRoot/ci/go-tiers.json" -Destination "$scripts/ci"
     foreach ($case in @(@('skills', 'skill'), @('memory', 'memory'), @('schedules', 'channel'))) {
         'func TestOne(t *testing.T) {}' | Set-Content "$fixture/go-harness/$($case[1])_sample_test.go"
         $batchFixtureState.invocations.Clear()
-        & "$scripts/ci/test-focused.ps1" -Scope $case[0] -Race
+        & "$scripts/ci/test-focused.ps1" -Scope $case[0]
         Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestOne|TestTwo)$,^(TestOne)$') "Wrong coverage for $($case[0])"
+    }
+    Assert-BatchFailure { & $entry -Daily -Race } 'Daily selection matched no tests'
+    Assert-BatchFailure { & $entry -Shard sdk } 'limited to daily'
+    Assert-BatchFailure { & $entry -Daily -Shard sdk } 'Empty Go shard'
+    Assert-BatchFailure { & "$scripts/ci/test-focused.ps1" -Scope skills -Shard rest -Race } 'one selection'
+    $batchFixtureState.mode = 'race'
+    $batchFixtureState.invocations.Clear()
+    & "$scripts/ci/test-focused.ps1" -Scope daily -Race
+    Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestSkillConcurrent)$') 'Daily Race selected the wrong inventory'
+    $batchFixtureState.mode = 'pass'
+    '{"fixture/pkg":{"fullOnly":["TestTwo"],"samples":{"TestOne":["subtest"]}}}' | Set-Content "$scripts/ci/go-tiers.json"
+    $batchFixtureState.invocations.Clear()
+    & $entry -Daily
+    & $entry
+    & $entry -Race
+    Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^TestOne$/^(subtest)$,^(TestOne|TestTwo)$,^(TestOne|TestTwo)$') 'Full regression or Race inherited the daily filter'
+    foreach ($mode in 'no_subtest', 'skipped_subtest') {
+        $batchFixtureState.mode = $mode
+        Assert-BatchFailure { & $entry -Daily } 'Missing or skipped daily subtests'
     }
 } finally {
     $env:GOMAXPROCS = $oldProcs

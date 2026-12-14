@@ -23,9 +23,55 @@ function Get-GoTestBatches {
 }
 
 function Get-GoTestPattern {
-    param([string[]]$Names)
+    param([string[]]$Names, [Collections.IDictionary]$Samples = @{})
     if ($Names.Count -eq 0) { return '^$' }
-    return '^(' + (($Names | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
+    # Go treats top-level | as alternatives of slash-separated matchers.
+    # Group ordinary tests separately so no subtest filter leaks to a sibling.
+    $whole = @($Names | Where-Object { -not $Samples.Contains($_) })
+    $patterns = @(
+        if ($whole.Count) { '^(' + (($whole | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$' }
+        foreach ($name in $Names) {
+            if (-not $Samples.Contains($name)) { continue }
+            $cases = $Samples[$name]
+            if (-not $cases.Count -or ($cases -cmatch '[^A-Za-z0-9_=-]|^$')) { throw "Invalid subtest selection: $name" }
+            '^' + [regex]::Escape($name) + '$/^(' + ($cases -join '|') + ')$'
+        }
+    )
+    return $patterns -join '|'
+}
+
+function Select-GoPackageShard {
+    param([string[]]$Packages, [ValidateSet('sdk', 'runtime', 'packages')][string]$Shard)
+    $module = 'github.com/omengye/deerflow-acp/go-harness'
+    foreach ($package in $Packages) {
+        $part = if ($package -ceq $module) { 'sdk' } elseif ($package -ceq "$module/internal/runtime") { 'runtime' } else { 'packages' }
+        if ($part -eq $Shard) { $package }
+    }
+}
+
+function Get-DailyGoSelection {
+    param([string]$Package, [string[]]$Names, [Collections.IDictionary]$Policy, [switch]$Race)
+    $key = $Package -creplace '^github\.com/omengye/deerflow-acp/go-harness(?=/|$)', '.'
+    $rules = $Policy[$key]
+    $fullOnly = if ($rules) { $rules['fullOnly'] }
+    $samples = if ($rules) { $rules['samples'] }
+    # Normal regression defaults to all new top-level tests. Race targets
+    # concurrency and selected long-lived workflows on the same platforms.
+    $racePattern = 'Concurrent|Concurrency|Race|Deadlock|Coalesc|Parallel|SingleFlight|Cancel|Heartbeat|Drain|Atomic|Lease|Serializ|CAS|Shutdown|' +
+        '^Test(SDKMixedRoleAncestry|SkillLearningAutoPatchAdmission|SkillLearningMatchingSDKLifecycle|MemoryStage4FixedFlushWait|' +
+        'ScheduleDeferredManual|ScheduledImagesResume|Plugin(InboxCapacity|PermissionsIgnore|HistoryKeeps|NotificationSkips))'
+    $selected = [Collections.Generic.List[string]]::new()
+    $deferred = [Collections.Generic.List[string]]::new()
+    $cases = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    foreach ($name in $Names) {
+        if ($fullOnly -ccontains $name -or ($Race -and $name -cnotmatch $racePattern)) {
+            $deferred.Add($name)
+            continue
+        }
+        $selected.Add($name)
+        if ($samples -and $samples.Contains($name)) { $cases.Add($name, $samples[$name]) }
+    }
+    return [pscustomobject]@{ Names = $selected.ToArray(); Deferred = $deferred.ToArray(); Samples = $cases }
 }
 
 function Assert-GoTestCoverage {

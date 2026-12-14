@@ -3,8 +3,9 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const full = { go: 'full', portable: true, desktop: true, buzz: true, team: true };
+const daily = { ...full, go: 'daily' };
 
-// Only narrow a PR when every Go path belongs to one known area. The SDK
+// Only narrow a diff when every Go path belongs to one known area. The SDK
 // dispatcher, runtime core, dependencies and new packages take the broad path.
 function goArea(path) {
   if (/^internal\/(learning|skillmaintenance|skilllearningtest)\/[^/]+$/.test(path) ||
@@ -34,7 +35,7 @@ export function plan(event, paths) {
       result.desktop = true;
     } else if (/^scripts\/(ci\/|.*go.*test.*\.ps1$|test-go-harness\.ps1$)/.test(path) ||
                path.startsWith('.github/')) {
-      return { ...full };
+      return { ...daily };
     } else if (/^(scripts\/|acp-.*\.ps1$|start\.|stop\.|daemon\.sh$)/.test(path) ||
                /^docs\/(go-acp-portable|harness-reliability-20261012|skill-business-suites|deerflow-capabilities|channel-plugins)\.md$/.test(path)) {
       // Both portable assemblers copy these files into the package.
@@ -47,11 +48,11 @@ export function plan(event, paths) {
     }
   }
   if (areas.has('core') || areas.size > 1) {
-    return { ...full, go: event === 'push' ? 'regression' : 'full' };
+    return { ...daily };
   }
   if (areas.has('schedules')) result.buzz = result.desktop = true;
   if (areas.size) {
-    result.go = event === 'push' ? 'regression' : [...areas][0];
+    result.go = [...areas][0];
     if (event === 'push') result.portable = true;
   }
   return result;

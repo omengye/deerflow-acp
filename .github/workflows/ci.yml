@@ -9,7 +9,13 @@ permissions:
 
 jobs:
   test:
-    name: Waku and build contracts on Windows
+    name: Waku ${{ matrix.task }} on Windows
+    # GPUI's shipping and test-support builds use different features. Run the
+    # two cold builds in parallel and keep independent dependency caches.
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [check, contracts]
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -17,6 +23,7 @@ jobs:
         shell: pwsh
     env:
       CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
@@ -26,25 +33,27 @@ jobs:
         with:
           toolchain: '1.96.0'
       - uses: actions/setup-go@v5
+        if: matrix.task == 'contracts'
         with:
           go-version: '1.26.8'
           cache-dependency-path: go-harness/go.sum
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.task }}
           workspaces: desktop-app -> target
       - name: Check Waku desktop and daemon
+        if: matrix.task == 'check'
         working-directory: desktop-app
         run: cargo check --locked -p waku --bin waku -p waku-daemon --bin waku-daemon -p waku-core
       - name: Test Waku DeerFlow contracts
+        if: matrix.task == 'contracts'
         working-directory: desktop-app
         run: cargo test --locked -p waku -p waku-core --lib deerflow
-      - name: Test source archive identity guard
-        run: ./scripts/test-desktop-source-identity.ps1
-      - name: Validate build entry points
-        run: ./scripts/test-go-build-entrypoints.ps1
-      - name: Test Go regression inventory and failure gates
-        run: ./scripts/test-go-test-batches.ps1
-      - name: Test Windows package release gates
-        run: ./scripts/test-windows-package.ps1
-      - name: Test Windows installer input and failure gates
-        run: ./scripts/test-windows-installer.ps1
+      # Release packaging runs these checks on the actual build runner.
+      - name: Verify Windows build and packaging guards
+        if: matrix.task == 'check' && github.event_name != 'release'
+        run: |
+          ./scripts/test-desktop-source-identity.ps1
+          ./scripts/test-go-build-entrypoints.ps1
+          ./scripts/test-windows-package.ps1
+          ./scripts/test-windows-installer.ps1

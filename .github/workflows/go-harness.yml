@@ -23,10 +23,13 @@ permissions:
 jobs:
   test:
     if: inputs.scope != 'none'
+    name: Regression (${{ matrix.os }}, ${{ matrix.shard }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        # Keep the serial 32-test limit inside each disjoint package set.
+        shard: ${{ fromJSON(inputs.scope == 'daily' && '["sdk","runtime","packages"]' || inputs.scope == 'skills' && '["runtime","rest"]' || '["all"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -35,19 +38,22 @@ jobs:
     env:
       GOMAXPROCS: "2"
       SCOPE: ${{ inputs.scope || 'full' }}
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.8"
           cache-dependency-path: go-harness/go.sum
+      # One module check and runner self-test per OS, independent of shard count.
       - run: go mod verify
+        if: matrix.shard == 'runtime' || matrix.shard == 'all'
       - name: Verify Eino checkpoint compatibility patch
-        if: env.SCOPE == 'full' || env.SCOPE == 'regression'
+        if: env.SCOPE == 'full' || env.SCOPE == 'regression' || matrix.shard == 'packages'
         working-directory: go-harness/third_party/eino
         run: go test -mod=readonly ./adk -run '^TestCheckpointPatch' -count=1 -timeout=2m
       - name: Test regression runner
-        if: env.SCOPE == 'full' || env.SCOPE == 'regression'
+        if: (matrix.shard == 'runtime' || matrix.shard == 'all') && (github.event_name != 'release' || runner.os != 'Windows')
         shell: pwsh
         run: ../scripts/test-go-test-batches.ps1
       - name: Go regression (serial bounded batches)
@@ -57,20 +63,22 @@ jobs:
             # Includes TestBehaviorEval in the Eino test inventory.
             ../scripts/test-go-harness.ps1
           } else {
-            ../scripts/ci/test-focused.ps1 -Scope $env:SCOPE
+            ../scripts/ci/test-focused.ps1 -Scope $env:SCOPE -Shard $env:SHARD
           }
       - name: Upload Go regression diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Go-regression-${{ runner.os }}
+          name: Go-regression-${{ runner.os }}${{ matrix.shard != 'all' && format('-{0}', matrix.shard) || '' }}
           path: .build-cache/go-tests/**
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
 
   race:
-    if: inputs.scope != 'none' && inputs.scope != 'regression'
+    # PRs exercise concurrency on both platforms. Default-branch pushes run
+    # the normal regression shards. Full dispatches and releases keep all six.
+    if: inputs.scope != 'none' && inputs.scope != 'regression' && (github.event_name != 'push' || inputs.scope == 'full')
     name: Race (${{ matrix.os }}, ${{ matrix.suite }})
     strategy:
       fail-fast: false
@@ -93,7 +101,6 @@ jobs:
         with:
           go-version: "1.26.8"
           cache-dependency-path: go-harness/go.sum
-      - run: go mod verify
       - name: Go race regression (serial bounded batches)
         run: |
           if ($env:RACE_SUITE -eq 'focused') {

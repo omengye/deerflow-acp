@@ -1,16 +1,29 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('skills', 'schedules', 'memory')][string]$Scope,
+    [Parameter(Mandatory)][ValidateSet('daily', 'skills', 'schedules', 'memory')][string]$Scope,
+    [ValidateSet('all', 'sdk', 'runtime', 'packages', 'rest')][string]$Shard = 'all',
     [switch]$Race
 )
 $ErrorActionPreference = 'Stop'
 $runner = Join-Path $PSScriptRoot '../test-go-harness.ps1'
-$options = @{ Race = $Race }
+$options = @{ Daily = $true; Race = $Race }
 if ($Race) { $options.TestTimeoutMinutes = 40 }
+if ($Race -and $Shard -ne 'all') { throw 'Daily race runs one selection per platform' }
 
-# Run whole implementation packages. Only the large SDK and runtime suites
-# use a name filter, with the same inventory and failure checks as full CI.
+if ($Scope -eq 'daily') {
+    if ($Race) {
+        & $runner @options -Packages @('./', './internal/...')
+    } else {
+        & $runner @options -Shard $Shard
+    }
+    return
+}
+if ($Shard -ne 'all' -and ($Scope -ne 'skills' -or $Shard -notin 'runtime', 'rest')) {
+    throw "Unexpected $Scope shard: $Shard"
+}
+
+# Narrow SDK and runtime consumers before applying the daily policy.
 $consumers = @('./', './internal/runtime')
 switch ($Scope) {
     skills {
@@ -30,6 +43,12 @@ switch ($Scope) {
         $pattern = 'Memory|Memories|Recall'
     }
 }
+if ($Shard -eq 'runtime') {
+    $packages = @()
+    $consumers = @('./internal/runtime')
+} elseif ($Shard -eq 'rest') {
+    $consumers = @('./')
+}
 # Include tests in the area's files even if their names lack a keyword.
 # Intersecting with go test -list in the runner respects platform/build tags.
 $extra = foreach ($package in $consumers) {
@@ -40,5 +59,5 @@ $extra = foreach ($package in $consumers) {
         Where-Object { $_ -notmatch $pattern }
 }
 if ($extra) { $pattern += '|^(' + ($extra -join '|') + ')$' }
-& $runner @options -Packages $packages
+if ($packages.Count) { & $runner @options -Packages $packages }
 & $runner @options -Packages $consumers -TestNamePattern $pattern
