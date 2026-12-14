@@ -592,21 +592,33 @@ func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
 		if created.Spec.PauseAfterFailures != 2 || created.Spec.Approval != harness.ApprovalAllowAlways {
 			t.Fatal(created.Spec)
 		}
+		if created.Spec.Notify == nil || created.Spec.Notify.Channel != desktopChannel || created.Spec.Notify.Account != desktopAccount || created.Spec.Notify.Conversation != req.Session.ID || created.Spec.Notify.Sender != desktopChannel {
+			t.Fatalf("desktop create did not default desktop notify target: %+v", created.Spec.Notify)
+		}
 		for _, bad := range []map[string]any{
 			{"action": "pause", "id": created.Spec.ID, "expected_revision": created.Revision, "name": "renamed"},
 			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision},
-			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "notify_when": "failure"},
 			{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "approval": "read_only"},
 		} {
 			if _, err = invoke(bad); err == nil {
 				t.Fatal("accepted", bad)
 			}
 		}
-		if created, err = invoke(map[string]any{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "name": "daily report", "reuse_session": true}); err != nil {
+		if created, err = invoke(map[string]any{"action": "update", "id": created.Spec.ID, "expected_revision": created.Revision, "name": "daily report", "reuse_session": true, "notify_when": "failure"}); err != nil {
 			t.Fatal(err)
 		}
-		if created.Spec.Name != "daily report" || !created.Spec.ReuseSession || created.Spec.Prompt != "summarize" {
+		if created.Spec.Name != "daily report" || !created.Spec.ReuseSession || created.Spec.Prompt != "summarize" || created.Spec.Notify == nil || created.Spec.Notify.When != "failure" {
 			t.Fatal(created.Spec)
+		}
+		silent, err := invoke(map[string]any{"action": "create", "request_id": "r-silent", "name": "silent report", "prompt": "summarize", "timing": map[string]any{"kind": "cron", "cron": "0 10 * * *", "timezone": "UTC"}, "notify": false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if silent.Spec.Notify != nil {
+			t.Fatalf("notify=false still set notify target: %+v", silent.Spec.Notify)
+		}
+		if _, err = invoke(map[string]any{"action": "update", "id": silent.Spec.ID, "expected_revision": silent.Revision, "notify_when": "failure"}); err == nil {
+			t.Fatal("accepted notify_when on silent desktop task")
 		}
 		if created, err = invoke(map[string]any{"action": "run", "id": created.Spec.ID, "expected_revision": created.Revision}); err != nil || !created.RunRequested {
 			t.Fatal(created, err)
@@ -634,5 +646,143 @@ func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
 	v, err := c.scheduler.Get(ctx, created.Spec.ID)
 	if err != nil || scheduledRuns != 1 || v.Last == nil || v.Last.Trigger != "manual" || v.RunRequested || !v.Next.Equal(created.Next) {
 		t.Fatal(scheduledRuns, v, err)
+	}
+}
+
+func TestDesktopScheduleNotificationPollAndAckLifecycle(t *testing.T) {
+	ctx := context.Background()
+	var c *Client
+	var created, failureOnly automation.Schedule
+	engine := engineFunc(func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		list, _, err := c.scheduleTools(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) == 0 {
+			if emit != nil {
+				_ = emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "构建正常，全部通过"})
+			}
+			return harness.RunResult{StopReason: "end_turn"}, nil
+		}
+		tools := backgroundToolsByName(t, list)
+		invoke := func(input any) automation.Schedule {
+			raw, _ := json.Marshal(input)
+			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v automation.Schedule
+			if err = json.Unmarshal([]byte(out), &v); err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		due := time.Now().Add(time.Hour)
+		created = invoke(map[string]any{
+			"action": "create", "request_id": "desk-1", "name": "构建巡检",
+			"prompt": "检查构建", "timing": map[string]any{"kind": "once", "at": due, "timezone": "Asia/Shanghai"},
+		})
+		failureOnly = invoke(map[string]any{
+			"action": "create", "request_id": "desk-2", "name": "仅失败通知",
+			"prompt": "检查构建", "notify_when": "failure",
+			"timing": map[string]any{"kind": "once", "at": due, "timezone": "Asia/Shanghai"},
+		})
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	})
+	var err error
+	if c, err = Open(ctx, Config{DataDir: t.TempDir(), Engine: engine}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	x, err := c.NewSession(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "create desktop schedules"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, time.Now().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll pending desktop notifications: only the default task should appear; failureOnly is suppressed.
+	pollResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.desktop.poll", "limit": 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRaw, _ := json.Marshal(pollResp)
+	var poll struct {
+		Items []channels.DesktopDelivery `json:"items"`
+	}
+	if err = json.Unmarshal(pollRaw, &poll); err != nil {
+		t.Fatal(err)
+	}
+	if len(poll.Items) != 1 {
+		t.Fatalf("expected 1 desktop delivery, got %d: %+v", len(poll.Items), poll.Items)
+	}
+	item := poll.Items[0]
+	if item.ScheduleID != created.Spec.ID || item.ScheduleName != "构建巡检" ||
+		item.SourceSessionID != x.ID || item.RunSessionID == "" || item.RunSessionID == x.ID ||
+		item.Status != "completed" || item.DeliveryStatus != "ready" ||
+		!strings.Contains(item.Text, "定时任务「构建巡检」已完成") || !strings.Contains(item.Text, "构建正常，全部通过") {
+		t.Fatalf("unexpected desktop delivery item: %+v", item)
+	}
+
+	// Snapshot reports ready for created and suppressed for failureOnly.
+	snapResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapRaw, _ := json.Marshal(snapResp)
+	var snap struct {
+		Items []automation.Schedule `json:"items"`
+	}
+	if err = json.Unmarshal(snapRaw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]automation.Schedule{}
+	for _, s := range snap.Items {
+		byID[s.Spec.ID] = s
+	}
+	if byID[created.Spec.ID].Last == nil || byID[created.Spec.ID].Last.Notification != "ready" {
+		t.Fatalf("expected ready notification on snapshot: %+v", byID[created.Spec.ID].Last)
+	}
+	if byID[failureOnly.Spec.ID].Last == nil || byID[failureOnly.Spec.ID].Last.Notification != "suppressed" {
+		t.Fatalf("expected suppressed notification on failureOnly: %+v", byID[failureOnly.Spec.ID].Last)
+	}
+
+	// Ack delivery twice (idempotent) with mark_read=true.
+	for range 2 {
+		if _, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.desktop.ack", "ids": []string{item.ID}, "mark_read": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pollResp, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.desktop.poll"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRaw, _ = json.Marshal(pollResp)
+	poll.Items = nil
+	if err = json.Unmarshal(pollRaw, &poll); err != nil || len(poll.Items) != 0 {
+		t.Fatalf("expected empty poll after ack, got %+v %v", poll.Items, err)
+	}
+
+	snapResp, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapRaw, _ = json.Marshal(snapResp)
+	snap.Items = nil
+	if err = json.Unmarshal(snapRaw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range snap.Items {
+		byID[s.Spec.ID] = s
+	}
+	if byID[created.Spec.ID].Last.Notification != "sent" || !byID[created.Spec.ID].Last.Read {
+		t.Fatalf("expected sent+read after ack: %+v", byID[created.Spec.ID].Last)
 	}
 }

@@ -1,9 +1,196 @@
 //! The settings page renders bounded, cached projections; all host I/O is background work.
 use super::deerflow_settings::df_button;
 use super::*;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const PAGE_SIZE: usize = 10;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct DesktopScheduleDelivery {
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) schedule_id: String,
+    #[serde(default)]
+    pub(super) schedule_name: String,
+    #[serde(default)]
+    pub(super) workspace: String,
+    #[serde(default)]
+    pub(super) source_session_id: String,
+    #[serde(default)]
+    pub(super) run_session_id: String,
+    #[serde(default)]
+    pub(super) status: String,
+    #[serde(default)]
+    pub(super) trigger: String,
+    #[serde(default)]
+    pub(super) due: String,
+    #[serde(default)]
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) created_ms: i64,
+}
+
+#[derive(Default)]
+pub(super) struct ScheduleNotificationInbox {
+    poll_in_flight: bool,
+    ack_in_flight: bool,
+    pending: Vec<DesktopScheduleDelivery>,
+    alerted_occurrences: HashSet<String>,
+    pending_acks: Vec<(String, bool)>,
+    unread_sessions: HashSet<Uuid>,
+    unread_fallback: usize,
+}
+
+impl ScheduleNotificationInbox {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn has_unread_session(&self, session_id: Uuid) -> bool {
+        self.unread_sessions.contains(&session_id)
+    }
+
+    pub(super) fn clear_unread_session(&mut self, session_id: Uuid) {
+        self.unread_sessions.remove(&session_id);
+    }
+
+    pub(super) fn has_unread_fallback(&self) -> bool {
+        self.unread_fallback > 0
+    }
+
+    pub(super) fn clear_unread_fallback(&mut self) {
+        self.unread_fallback = 0;
+    }
+
+    fn knows_occurrence(&self, id: &str) -> bool {
+        self.pending.iter().any(|item| item.id == id)
+            || self.pending_acks.iter().any(|(ack_id, _)| ack_id == id)
+    }
+
+    fn queue_ack(&mut self, id: String, mark_read: bool) {
+        if let Some((_, existing_read)) = self
+            .pending_acks
+            .iter_mut()
+            .find(|(ack_id, _)| ack_id == &id)
+        {
+            *existing_read |= mark_read;
+        } else {
+            self.pending_acks.push((id, mark_read));
+        }
+    }
+}
+
+fn schedule_delivery_message_id(occurrence_id: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"deerflow-schedule-delivery:v1:");
+    hasher.update(occurrence_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn notify_channel_label(channel: &str) -> &str {
+    match channel {
+        "desktop" => "桌面会话",
+        other => other,
+    }
+}
+
+fn delivery_status_word(status: &str) -> &'static str {
+    match status {
+        "completed" => "已完成",
+        "needs_attention" => "需要处理",
+        "skipped" => "已跳过",
+        "unknown" => "结果未知",
+        _ => "已执行",
+    }
+}
+
+fn schedule_notification_title(delivery: &DesktopScheduleDelivery) -> String {
+    let prefix = if delivery.trigger == "manual" {
+        "定时任务（手动运行）"
+    } else {
+        "定时任务"
+    };
+    let name = delivery.schedule_name.trim();
+    if name.is_empty() {
+        format!("{prefix}{}", delivery_status_word(&delivery.status))
+    } else {
+        format!("{prefix}「{name}」{}", delivery_status_word(&delivery.status))
+    }
+}
+
+fn schedule_delivery_body(delivery: &DesktopScheduleDelivery) -> &str {
+    let trimmed = delivery.text.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    if let Some((first_line, rest)) = trimmed.split_once('\n') {
+        if first_line.trim_start().starts_with("定时任务") {
+            return rest.trim();
+        }
+    } else if trimmed.starts_with("定时任务") {
+        return "";
+    }
+    trimmed
+}
+
+fn schedule_notification_preview(delivery: &DesktopScheduleDelivery) -> String {
+    let body = schedule_delivery_body(delivery);
+    let compact: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.is_empty() {
+        return match delivery.status.as_str() {
+            "completed" => "本次定时任务已完成，可查看会话结果。".into(),
+            "needs_attention" => "本次定时任务需要处理，请查看结果或打开执行会话。".into(),
+            _ => "定时任务已产生新的执行记录。".into(),
+        };
+    }
+    const MAX_PREVIEW_CHARS: usize = 140;
+    let mut chars = compact.chars();
+    let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn delivery_timestamp(delivery: &DesktopScheduleDelivery) -> u64 {
+    if delivery.created_ms > 0 {
+        return (delivery.created_ms / 1000) as u64;
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(delivery.due.trim()) {
+        return parsed.timestamp().max(0) as u64;
+    }
+    unix_time()
+}
+
+fn format_desktop_schedule_message(delivery: &DesktopScheduleDelivery) -> String {
+    let title = schedule_notification_title(delivery);
+    let due_suffix = chrono::DateTime::parse_from_rfc3339(delivery.due.trim())
+        .ok()
+        .map(|dt| {
+            let local = dt.with_timezone(&chrono::Local);
+            format!(" · {}", local.format("%Y-%m-%d %H:%M"))
+        })
+        .unwrap_or_default();
+    let header = format!("**{title}**{due_suffix}");
+    let body = schedule_delivery_body(delivery);
+    if body.is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{body}")
+    }
+}
 
 #[derive(Default)]
 struct Requests {
@@ -298,6 +485,7 @@ impl Waku {
     }
 
     pub(super) fn enter_schedules(&mut self, cx: &mut Context<Self>) {
+        self.schedule_inbox.clear_unread_fallback();
         self.schedule_refresh(false, cx);
         if self.schedule_settings.polling {
             return;
@@ -320,6 +508,335 @@ impl Waku {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_desktop_schedule_notifications(&mut self, cx: &mut Context<Self>) {
+        if self.schedule_inbox.has_pending() {
+            self.drain_pending_schedule_deliveries(cx);
+        }
+        self.flush_schedule_delivery_acks(cx);
+        if self.schedule_inbox.poll_in_flight || self.daemon.local_transport_unavailable() {
+            return;
+        }
+        self.schedule_inbox.poll_in_flight = true;
+        let client = self.daemon.client();
+        cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<Value> = cx
+                .background_executor()
+                .spawn(async move {
+                    match client.request(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        waku_client::Command::DeerFlow {
+                            operation: "manage-envelope".into(),
+                            input: json!({"operation": "schedule.desktop.poll", "limit": 50}),
+                        },
+                    )? {
+                        waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
+                        _ => anyhow::bail!("无法识别定时任务通知响应"),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.schedule_inbox.poll_in_flight = false;
+                let Ok(envelope) = result else {
+                    return;
+                };
+                if envelope["ok"] != true {
+                    return;
+                }
+                let Ok(items) = serde_json::from_value::<Vec<DesktopScheduleDelivery>>(
+                    envelope["data"]["items"].clone(),
+                ) else {
+                    return;
+                };
+                let mut added = false;
+                for item in items {
+                    if item.id.is_empty() || this.schedule_inbox.knows_occurrence(&item.id) {
+                        continue;
+                    }
+                    this.schedule_inbox.pending.push(item);
+                    added = true;
+                }
+                if added || this.schedule_inbox.has_pending() {
+                    this.drain_pending_schedule_deliveries(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn drain_pending_schedule_deliveries(&mut self, cx: &mut Context<Self>) {
+        if self.schedule_inbox.pending.is_empty() {
+            return;
+        }
+        let deliveries = std::mem::take(&mut self.schedule_inbox.pending);
+        let mut deferred = Vec::new();
+        let mut hydrate_targets = Vec::new();
+        let mut mutated_sessions = false;
+        let mut delivered_to_session = Vec::new();
+        let mut fallback_deliveries = Vec::new();
+        let mut changed = false;
+
+        for delivery in deliveries {
+            let matched = (!delivery.source_session_id.is_empty()).then(|| {
+                self.state
+                    .sessions
+                    .iter()
+                    .find(|session| {
+                        matches!(
+                            &session.provider_cursor,
+                            Some(ProviderResumeCursor::DeerFlow { session_id })
+                                if session_id == &delivery.source_session_id
+                        )
+                    })
+                    .map(|session| {
+                        (
+                            session.id,
+                            session.detail_loaded,
+                            session.active_turn_id().is_some(),
+                        )
+                    })
+            })
+            .flatten();
+
+            let Some((target_id, detail_loaded, has_active_turn)) = matched else {
+                fallback_deliveries.push(delivery);
+                continue;
+            };
+
+            if !detail_loaded {
+                if !hydrate_targets.contains(&target_id) {
+                    hydrate_targets.push(target_id);
+                }
+                deferred.push(delivery);
+                continue;
+            }
+
+            if has_active_turn {
+                if self
+                    .schedule_inbox
+                    .alerted_occurrences
+                    .insert(delivery.id.clone())
+                {
+                    let title = schedule_notification_title(&delivery);
+                    let preview = schedule_notification_preview(&delivery);
+                    if cx.active_window().is_none() {
+                        crate::platform::show_task_notification(
+                            &schedule_session_notification_tag(target_id, &delivery.id),
+                            &title,
+                            &preview,
+                            cx,
+                        );
+                    } else if self.state.selected_session != Some(target_id)
+                        || self.settings_page.is_some()
+                        || self.team_page_open
+                    {
+                        if delivery.status == "completed" {
+                            self.show_success_toast(format!("{title}，结果将在本轮结束后推送到原会话"));
+                        } else {
+                            self.show_toast(format!("{title}，结果将在本轮结束后推送到原会话"));
+                        }
+                    }
+                    changed = true;
+                }
+                deferred.push(delivery);
+                continue;
+            }
+
+            let msg_id = schedule_delivery_message_id(&delivery.id);
+            let ts = delivery_timestamp(&delivery);
+            let already_present = self
+                .state
+                .sessions
+                .iter()
+                .find(|session| session.id == target_id)
+                .is_some_and(|session| session.messages.iter().any(|m| m.id == msg_id));
+
+            if !already_present {
+                let previous_kinds = self.snapshot_selected_transcript_rows(target_id);
+                if let Some(session) = self.state.session_mut(target_id) {
+                    let mut message = Message::new(
+                        MessageRole::Assistant,
+                        format_desktop_schedule_message(&delivery),
+                    );
+                    message.id = msg_id;
+                    message.created_at = ts;
+                    session.messages.push(message);
+                    session.updated_at = session.updated_at.max(ts);
+                    session.last_reply_at = Some(session.last_reply_at.unwrap_or(0).max(ts));
+                    self.state.mark_session_dirty(target_id);
+                    mutated_sessions = true;
+                    changed = true;
+                }
+                if let Some(previous_kinds) = previous_kinds.as_deref() {
+                    self.splice_active_transcript_rows_after_visibility_change(previous_kinds);
+                    if !self.transcript_is_scrolled.get() {
+                        self.active_transcript_rows().scroll_to_end();
+                    }
+                }
+            }
+            delivered_to_session.push((target_id, already_present, delivery));
+        }
+
+        let saved_ok = if mutated_sessions {
+            self.save_with_outcome()
+        } else {
+            true
+        };
+
+        for (target_id, already_present, delivery) in delivered_to_session {
+            if !saved_ok && !already_present {
+                deferred.push(delivery);
+                continue;
+            }
+            let actively_viewing = cx.active_window().is_some()
+                && self.settings_page.is_none()
+                && !self.team_page_open
+                && self.state.selected_session == Some(target_id);
+            if !actively_viewing {
+                self.schedule_inbox.unread_sessions.insert(target_id);
+                changed = true;
+            }
+            self.schedule_inbox
+                .queue_ack(delivery.id.clone(), actively_viewing);
+            if !already_present
+                && self
+                    .schedule_inbox
+                    .alerted_occurrences
+                    .insert(delivery.id.clone())
+            {
+                let title = schedule_notification_title(&delivery);
+                let preview = schedule_notification_preview(&delivery);
+                if cx.active_window().is_none() {
+                    crate::platform::show_task_notification(
+                        &schedule_session_notification_tag(target_id, &delivery.id),
+                        &title,
+                        &preview,
+                        cx,
+                    );
+                } else if !actively_viewing {
+                    if delivery.status == "completed" {
+                        self.show_success_toast(format!("{title}，结果已推送到原会话"));
+                    } else {
+                        self.show_toast(format!("{title}，结果已推送到原会话"));
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        let mut refresh_schedule_page = false;
+        for delivery in fallback_deliveries {
+            let viewing_schedules =
+                cx.active_window().is_some() && self.settings_page == Some(SettingsPage::Schedules);
+            self.schedule_inbox
+                .queue_ack(delivery.id.clone(), viewing_schedules);
+            if self
+                .schedule_inbox
+                .alerted_occurrences
+                .insert(delivery.id.clone())
+            {
+                let title = schedule_notification_title(&delivery);
+                let preview = schedule_notification_preview(&delivery);
+                if viewing_schedules {
+                    refresh_schedule_page = true;
+                } else {
+                    self.schedule_inbox.unread_fallback += 1;
+                    changed = true;
+                    if cx.active_window().is_none() {
+                        crate::platform::show_task_notification(
+                            &schedule_page_notification_tag(&delivery.id),
+                            &title,
+                            &preview,
+                            cx,
+                        );
+                    } else if delivery.status == "completed" {
+                        self.show_success_toast(format!(
+                            "{title}，请在「设置 → 定时任务」查看结果"
+                        ));
+                    } else {
+                        self.show_toast(format!("{title}，请在「设置 → 定时任务」查看结果"));
+                    }
+                }
+            }
+        }
+
+        self.schedule_inbox.pending.extend(deferred);
+        for target_id in hydrate_targets {
+            self.ensure_session_loaded(target_id, cx);
+        }
+        if refresh_schedule_page {
+            self.schedule_refresh(true, cx);
+        }
+        self.flush_schedule_delivery_acks(cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn flush_schedule_delivery_acks(&mut self, cx: &mut Context<Self>) {
+        if self.schedule_inbox.ack_in_flight
+            || self.schedule_inbox.pending_acks.is_empty()
+            || self.daemon.local_transport_unavailable()
+        {
+            return;
+        }
+        let mark_read = self.schedule_inbox.pending_acks[0].1;
+        let ids: Vec<String> = self
+            .schedule_inbox
+            .pending_acks
+            .iter()
+            .filter(|(_, flag)| *flag == mark_read)
+            .take(50)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.schedule_inbox.ack_in_flight = true;
+        let client = self.daemon.client();
+        let sent_ids = ids.clone();
+        cx.spawn(async move |this, cx| {
+            let result: anyhow::Result<Value> = cx
+                .background_executor()
+                .spawn(async move {
+                    match client.request(
+                        Uuid::nil(),
+                        Uuid::nil(),
+                        waku_client::Command::DeerFlow {
+                            operation: "manage-envelope".into(),
+                            input: json!({
+                                "operation": "schedule.desktop.ack",
+                                "ids": ids,
+                                "mark_read": mark_read,
+                            }),
+                        },
+                    )? {
+                        waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
+                        _ => anyhow::bail!("无法识别定时任务确认响应"),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.schedule_inbox.ack_in_flight = false;
+                if let Ok(envelope) = result
+                    && envelope["ok"] == true
+                {
+                    let acked: HashSet<&str> = sent_ids.iter().map(String::as_str).collect();
+                    this.schedule_inbox
+                        .pending_acks
+                        .retain(|(id, _)| !acked.contains(id.as_str()));
+                    if this.schedule_inbox.alerted_occurrences.len() > 512 {
+                        this.schedule_inbox.alerted_occurrences.clear();
+                    }
+                    if !this.schedule_inbox.pending_acks.is_empty() {
+                        this.flush_schedule_delivery_acks(cx);
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -897,7 +1414,7 @@ impl Waku {
                     if spec["notify"].is_object() {
                         format!(
                             "{}（{}）",
-                            text(&spec["notify"], "channel"),
+                            notify_channel_label(text(&spec["notify"], "channel")),
                             notify_when_label(&spec["notify"])
                         )
                     } else if !text(spec, "notify_wechat").is_empty() {
@@ -1308,5 +1825,64 @@ mod tests {
         assert!(known_rejection(&json!({"code":"instance_mismatch"})));
         assert!(!known_rejection(&json!({"code":"operation_failed"})));
         assert!(!known_rejection(&Value::Null));
+    }
+
+    #[test]
+    fn desktop_schedule_delivery_id_formatting_and_preview() {
+        let id_a1 = schedule_delivery_message_id("occ-123");
+        let id_a2 = schedule_delivery_message_id("occ-123");
+        let id_b = schedule_delivery_message_id("occ-456");
+        assert_eq!(id_a1, id_a2);
+        assert_ne!(id_a1, id_b);
+        assert_eq!(notify_channel_label("desktop"), "桌面会话");
+        assert_eq!(notify_channel_label("wechat"), "wechat");
+
+        let delivery = DesktopScheduleDelivery {
+            id: "occ-123".into(),
+            schedule_id: "sched-1".into(),
+            schedule_name: "构建巡检".into(),
+            workspace: "D:/repo".into(),
+            source_session_id: "sess-1".into(),
+            run_session_id: "run-1".into(),
+            status: "completed".into(),
+            trigger: String::new(),
+            due: "2026-12-14T09:00:00+08:00".into(),
+            text: "定时任务「构建巡检」已完成\n\n- 单元测试通过\n- 无新增警告".into(),
+            created_ms: 1_797_210_000_000,
+        };
+        assert_eq!(
+            schedule_notification_title(&delivery),
+            "定时任务「构建巡检」已完成"
+        );
+        let formatted = format_desktop_schedule_message(&delivery);
+        assert!(formatted.starts_with("**定时任务「构建巡检」已完成** · "));
+        assert!(formatted.contains("- 单元测试通过\n- 无新增警告"));
+        assert_eq!(formatted.matches("定时任务「构建巡检」已完成").count(), 1);
+        assert_eq!(
+            schedule_notification_preview(&delivery),
+            "- 单元测试通过 - 无新增警告"
+        );
+
+        let manual_attention = DesktopScheduleDelivery {
+            status: "needs_attention".into(),
+            trigger: "manual".into(),
+            text: "定时任务（手动运行）「构建巡检」需要处理".into(),
+            ..delivery.clone()
+        };
+        assert_eq!(
+            schedule_notification_title(&manual_attention),
+            "定时任务（手动运行）「构建巡检」需要处理"
+        );
+        assert!(
+            schedule_notification_preview(&manual_attention).contains("需要处理")
+        );
+
+        let long_delivery = DesktopScheduleDelivery {
+            text: format!("定时任务「构建巡检」已完成\n\n{}", "测".repeat(200)),
+            ..delivery
+        };
+        let preview = schedule_notification_preview(&long_delivery);
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), 141);
     }
 }

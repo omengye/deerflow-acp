@@ -221,7 +221,15 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 			// Older clients send notify_wechat; bind it to the live account now.
 			in.Spec.Notify, in.Spec.NotifyWeChat = c.channels.LegacyTarget(in.Spec.NotifyWeChat), ""
 		}
-		if in.Spec.Notify != nil && !c.channels.CanNotify(in.Spec.Notify) {
+		if in.Spec.Notify != nil && in.Spec.Notify.Channel == desktopChannel {
+			if in.Spec.Notify.Account == "" {
+				in.Spec.Notify.Account = desktopAccount
+			}
+			if in.Spec.Notify.Sender == "" {
+				in.Spec.Notify.Sender = desktopChannel
+			}
+		}
+		if in.Spec.Notify != nil && !c.canNotifySchedule(in.Spec.Notify) {
 			return nil, managementInvalid("notification requires a bound sender on an enabled channel")
 		}
 		workspace, err := session.NormalizeWorkspace(in.Spec.Workspace)
@@ -264,7 +272,15 @@ func (c *Client) managementAutomation(ctx context.Context, r localhost.Managemen
 		v, err := c.scheduler.Reschedule(ctx, in.ID, in.Revision, in.Timing, in.Rearm)
 		return v, scheduleManagementError(err)
 	case "schedule.update":
-		if in.Patch.Notify != nil && !c.channels.CanNotify(in.Patch.Notify) {
+		if in.Patch.Notify != nil && in.Patch.Notify.Channel == desktopChannel {
+			if in.Patch.Notify.Account == "" {
+				in.Patch.Notify.Account = desktopAccount
+			}
+			if in.Patch.Notify.Sender == "" {
+				in.Patch.Notify.Sender = desktopChannel
+			}
+		}
+		if in.Patch.Notify != nil && !c.canNotifySchedule(in.Patch.Notify) {
 			return nil, managementInvalid("notification requires a bound sender on an enabled channel")
 		}
 		v, err := c.scheduler.Update(ctx, in.ID, in.Revision, in.Patch)

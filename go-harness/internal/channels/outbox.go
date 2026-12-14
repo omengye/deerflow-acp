@@ -54,6 +54,29 @@ type PullDelivery struct {
 	Source     automation.Source             `json:"-"`
 }
 
+// DesktopDelivery is one scheduled notification queued for the desktop client.
+type DesktopDelivery struct {
+	ID              string `json:"id"`
+	ScheduleID      string `json:"schedule_id"`
+	ScheduleName    string `json:"schedule_name"`
+	Workspace       string `json:"workspace"`
+	SourceSessionID string `json:"source_session_id,omitempty"`
+	RunSessionID    string `json:"run_session_id,omitempty"`
+	Status          string `json:"status"`
+	Trigger         string `json:"trigger,omitempty"`
+	Due             string `json:"due,omitempty"`
+	Text            string `json:"text"`
+	DeliveryStatus  string `json:"delivery_status"`
+	CreatedMS       int64  `json:"created_ms"`
+}
+
+type desktopDeliveryMeta struct {
+	ScheduleName string `json:"schedule_name"`
+	Status       string `json:"status"`
+	Trigger      string `json:"trigger,omitempty"`
+	Due          string `json:"due,omitempty"`
+}
+
 func migrateOutbox(ctx context.Context, tx *sql.Tx) error {
 	var current bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='delivery_mode')`).Scan(&current); err != nil {
@@ -113,6 +136,113 @@ func EnqueuePullNotificationTx(ctx context.Context, tx *sql.Tx, spec automation.
 	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,delivery_mode,notify_source,delivery_updated_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,?,'','ready',?,?,?,?,?,'pull',?,?,'schedule',?,?)`,
 		target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, target.ReplyTo, boundedText(automation.NotificationText(spec, occ)), occ.Outcome.SessionID, "df-schedule-"+occ.ID, spec.Workspace, now, string(source), now, occ.ID, occ.ScheduleID)
 	return err
+}
+
+// EnqueueDesktopNotificationTx admits a scheduled notification for the desktop
+// client in the caller's transaction. It performs no I/O.
+func EnqueueDesktopNotificationTx(ctx context.Context, tx *sql.Tx, spec automation.Spec, occ automation.Occurrence) error {
+	target := spec.Notify
+	if target == nil || target.Channel != "desktop" {
+		return errors.New("desktop notification requires a desktop target")
+	}
+	account := target.Account
+	if account == "" {
+		account = "local"
+	}
+	conversation := target.Conversation
+	if conversation == "" {
+		conversation = "desktop"
+	}
+	sender := target.Sender
+	if sender == "" {
+		sender = "desktop"
+	}
+	meta := desktopDeliveryMeta{
+		ScheduleName: spec.Name,
+		Status:       occ.Outcome.Status,
+		Trigger:      occ.Trigger,
+	}
+	if !occ.Due.IsZero() {
+		meta.Due = occ.Due.UTC().Format(time.RFC3339)
+	}
+	metaJSON, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	var sourceJSON string
+	if spec.Source != nil {
+		raw, err := json.Marshal(spec.Source)
+		if err != nil {
+			return err
+		}
+		sourceJSON = string(raw)
+	}
+	now := time.Now().UnixMilli()
+	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,delivery_mode,notify_source,delivery_updated_ms,kind,occurrence_id,schedule_id) VALUES('desktop',?,?,?,?,?,'','ready',?,?,?,?,?,'pull',?,?,'schedule',?,?)`,
+		account, "schedule-"+occ.ID, conversation, sender, string(metaJSON), boundedText(automation.NotificationText(spec, occ)), occ.Outcome.SessionID, "df-schedule-"+occ.ID, spec.Workspace, now, sourceJSON, now, occ.ID, occ.ScheduleID)
+	return err
+}
+
+// DesktopPending lists ready scheduled notifications queued for the desktop client.
+func (m *Manager) DesktopPending(ctx context.Context, limit int) ([]DesktopDelivery, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT m.occurrence_id,m.schedule_id,m.workspace,m.conversation,m.session_id,m.context,m.reply,m.status,m.created_ms
+FROM harness_channel_messages m
+WHERE m.delivery_mode='pull' AND m.instance='desktop' AND m.account='local' AND m.kind='schedule' AND m.status='ready'
+ORDER BY m.created_ms,m.rowid LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DesktopDelivery{}
+	for rows.Next() {
+		var v DesktopDelivery
+		var conversation, metaRaw string
+		if err = rows.Scan(&v.ID, &v.ScheduleID, &v.Workspace, &conversation, &v.RunSessionID, &metaRaw, &v.Text, &v.DeliveryStatus, &v.CreatedMS); err != nil {
+			return nil, err
+		}
+		if conversation != "desktop" {
+			v.SourceSessionID = conversation
+		}
+		if metaRaw != "" {
+			var meta desktopDeliveryMeta
+			if json.Unmarshal([]byte(metaRaw), &meta) == nil {
+				v.ScheduleName = meta.ScheduleName
+				v.Status = meta.Status
+				v.Trigger = meta.Trigger
+				v.Due = meta.Due
+			}
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// DesktopAck idempotently marks desktop scheduled notifications as delivered.
+func (m *Manager) DesktopAck(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return automation.ErrInvalid
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, id := range ids {
+		if id == "" {
+			return automation.ErrInvalid
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='sent',delivery_updated_ms=? WHERE delivery_mode='pull' AND instance='desktop' AND account='local' AND kind='schedule' AND occurrence_id=? AND status='ready'`, now, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // PullPending lists ready notifications for one adapter account/workspace.

@@ -364,3 +364,93 @@ func TestPluginLifecycleLeavesSameNamePullRowsAlone(t *testing.T) {
 		})
 	}
 }
+
+func TestDesktopOutboxEnqueuePollAckAndPrune(t *testing.T) {
+	m, i := fixture(t, nil)
+	ctx := context.Background()
+	workspace := i.cfg.Workspace
+	due := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+
+	enqueueDesktop := func(occID, conversation, name, status, trigger, text string) {
+		t.Helper()
+		tx, err := m.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		spec := automation.Spec{
+			Name:      name,
+			Workspace: workspace,
+			Source:    &automation.Source{Kind: "desktop", Workspace: workspace, SessionID: conversation},
+			Notify:    &automation.NotificationTarget{Channel: "desktop", Account: "local", Conversation: conversation, Sender: "desktop"},
+		}
+		occ := automation.Occurrence{
+			ID:         occID,
+			ScheduleID: "sched-" + occID,
+			Due:        due,
+			Trigger:    trigger,
+			Outcome:    automation.Outcome{Status: status, SessionID: "run-" + occID, Text: text},
+		}
+		if err = EnqueueDesktopNotificationTx(ctx, tx, spec, occ); err != nil {
+			t.Fatal(err)
+		}
+		if err = tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	enqueueDesktop("occ-1", "origin-session-1", "日报", "completed", "", "一切正常")
+	enqueueDesktop("occ-2", "desktop", "系统巡检", "needs_attention", "manual", "需要检查权限")
+
+	// Plugin worker and Buzz pull must never see desktop rows.
+	never := &fakeTransport{call: func(context.Context, string, any, any) error {
+		t.Fatal("worker sent a desktop notification")
+		return nil
+	}}
+	if handled, err := m.process(ctx, i, never, i.auth, i.cfg); err != nil || handled {
+		t.Fatal(handled, err)
+	}
+	if buzz, err := m.PullPending(ctx, "buzz", "bot", workspace, 20); err != nil || len(buzz) != 0 {
+		t.Fatal("desktop rows leaked to buzz", buzz, err)
+	}
+
+	items, err := m.DesktopPending(ctx, 50)
+	if err != nil || len(items) != 2 {
+		t.Fatal(items, err)
+	}
+	if items[0].ID != "occ-1" || items[0].ScheduleID != "sched-occ-1" || items[0].ScheduleName != "日报" ||
+		items[0].SourceSessionID != "origin-session-1" || items[0].RunSessionID != "run-occ-1" ||
+		items[0].Status != "completed" || items[0].Trigger != "" || items[0].Due != due.Format(time.RFC3339) ||
+		items[0].Text != "定时任务「日报」已完成\n\n一切正常" || items[0].DeliveryStatus != "ready" {
+		t.Fatalf("unexpected first desktop delivery: %+v", items[0])
+	}
+	if items[1].ID != "occ-2" || items[1].SourceSessionID != "" || items[1].Trigger != "manual" || items[1].Status != "needs_attention" {
+		t.Fatalf("unexpected second desktop delivery: %+v", items[1])
+	}
+
+	// Ack occ-1 twice to confirm idempotency.
+	for range 2 {
+		if err = m.DesktopAck(ctx, []string{"occ-1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state := outboxState(t, m, "occ-1"); state != "sent" {
+		t.Fatal("expected sent state, got", state)
+	}
+	remaining, err := m.DesktopPending(ctx, 50)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != "occ-2" {
+		t.Fatal(remaining, err)
+	}
+
+	// PruneScheduleDeliveries keeps ready desktop rows and prunes aged-out sent rows.
+	if _, err = m.db.Exec(`CREATE TABLE harness_schedule_occurrences(id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.PruneScheduleDeliveries(ctx); err != nil {
+		t.Fatal(err)
+	}
+	states, err := m.ScheduleDeliveryStates(ctx, []string{"occ-1", "occ-2"})
+	if err != nil || len(states) != 1 || states["occ-2"] != "ready" {
+		t.Fatal("unexpected states after prune", states, err)
+	}
+}

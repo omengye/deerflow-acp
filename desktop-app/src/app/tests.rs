@@ -17,7 +17,9 @@ use super::{
     persist_turn_finish_message, pop_stream_batch, push_transcript_activity,
     response_footer_message_index, response_row_turn_id, session_accepts_turn_output,
     session_is_reapable, should_refresh_branch_after_activity, should_show_navigation_rail,
-    should_show_scroll_to_bottom, task_id_from_notification_tag, task_notification_tag,
+    should_show_scroll_to_bottom, NotificationTarget, notification_target_from_tag,
+    schedule_page_notification_tag, schedule_session_notification_tag,
+    task_id_from_notification_tag, task_notification_tag,
     transcript_anchor_end_space, transcript_navigation_turns, transcript_rests_at_tail,
     transcript_row_kinds, transcript_row_splice, transcript_rows_fingerprint, turn_finish_summary,
     widened_panel_width_for_file_editor, widened_panel_width_for_review,
@@ -583,6 +585,30 @@ fn task_notification_tags_route_to_the_corresponding_task() {
     assert_eq!(task_id_from_notification_tag(&tag), Some(session_id));
     assert_eq!(task_id_from_notification_tag("waku-task:not-a-uuid"), None);
     assert_eq!(task_id_from_notification_tag(&session_id.to_string()), None);
+
+    assert_eq!(
+        notification_target_from_tag(&tag),
+        Some(NotificationTarget::Task(session_id))
+    );
+    let schedule_session_tag = schedule_session_notification_tag(session_id, "occ-42");
+    assert_eq!(
+        notification_target_from_tag(&schedule_session_tag),
+        Some(NotificationTarget::ScheduleSession(session_id))
+    );
+    let schedule_page_tag = schedule_page_notification_tag("occ-42");
+    assert_eq!(
+        notification_target_from_tag(&schedule_page_tag),
+        Some(NotificationTarget::SchedulePage)
+    );
+    assert_eq!(
+        notification_target_from_tag(&format!("waku-schedule-session:{session_id}:")),
+        None
+    );
+    assert_eq!(
+        notification_target_from_tag("waku-schedule-session:not-a-uuid:occ-42"),
+        None
+    );
+    assert_eq!(notification_target_from_tag("waku-schedule-page:"), None);
 }
 
 #[test]

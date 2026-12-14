@@ -1319,6 +1319,7 @@ impl Waku {
 
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
+        let has_unread_schedule_fallback = self.schedule_inbox.has_unread_fallback();
         div()
             .flex_none()
             .h(px(40.0))
@@ -1328,6 +1329,7 @@ impl Waku {
             .child(
                 div()
                     .id("open-settings")
+                    .relative()
                     .tab_index(0)
                     .focus_visible(|style| style.border_1().border_color(theme.accent))
                     .w(px(26.0))
@@ -1342,8 +1344,24 @@ impl Waku {
                     .active(|element| element.bg(theme.overlay_strong))
                     .tooltip(Tooltip::text(tr_cow!("common.settings")))
                     .child(icon("icons/settings.svg", 14.0, theme.text_tertiary))
+                    .when(has_unread_schedule_fallback, |element| {
+                        element.child(
+                            div()
+                                .absolute()
+                                .top(px(3.0))
+                                .right(px(3.0))
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        )
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_action(&OpenSettings, window, cx);
+                        if this.schedule_inbox.has_unread_fallback() {
+                            this.open_settings_page(SettingsPage::Schedules, cx);
+                            window.focus(&this.settings_focus, cx);
+                        } else {
+                            this.open_settings_action(&OpenSettings, window, cx);
+                        }
                     })),
             )
             .child(div().flex_1())
@@ -2191,6 +2209,7 @@ impl Waku {
         let external_activity = self.deerflow_tasks.get(&session_id)
             .and_then(|browser| browser.external_activity_label());
         let has_external_activity = external_activity.is_some();
+        let has_unread_schedule = !selected && self.schedule_inbox.has_unread_session(session_id);
         let project = self
             .state
             .projects
@@ -2296,7 +2315,7 @@ impl Waku {
                     .overflow_hidden()
                     .line_height(sp(18.0))
                     .child(title)
-                    .when(has_external_activity, |element| {
+                    .when(has_external_activity || has_unread_schedule, |element| {
                         element.child(div().size(px(6.0)).flex_none().rounded_full().bg(theme.accent))
                     })
                     .when(working && !has_external_activity, |element| {

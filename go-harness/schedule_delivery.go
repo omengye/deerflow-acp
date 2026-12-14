@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
@@ -16,18 +17,90 @@ import (
 type scheduleDelivery = channels.PullDelivery
 
 // buzzChannel is the outbox instance used by the external Buzz adapter.
-const buzzChannel = "buzz"
+const (
+	buzzChannel    = "buzz"
+	desktopChannel = "desktop"
+	desktopAccount = "local"
+)
 
 // Every channel shares one scheduled-notification outbox. Plugin channels are
-// pushed by the channel worker; Buzz is pulled by its external adapter.
+// pushed by the channel worker; Buzz and Desktop are pulled via local management.
 func (c *Client) enqueueScheduleNotification(ctx context.Context, tx *sql.Tx, spec automation.Spec, occ automation.Occurrence) error {
-	if spec.Notify == nil || spec.Notify.Channel != buzzChannel {
+	if spec.Notify == nil {
+		return nil
+	}
+	switch spec.Notify.Channel {
+	case buzzChannel:
+		if spec.Source == nil {
+			return errors.New("Buzz delivery requires a trusted schedule source")
+		}
+		return channels.EnqueuePullNotificationTx(ctx, tx, spec, occ)
+	case desktopChannel:
+		return channels.EnqueueDesktopNotificationTx(ctx, tx, spec, occ)
+	default:
 		return c.channels.EnqueueNotificationTx(ctx, tx, spec, occ)
 	}
-	if spec.Source == nil {
-		return errors.New("Buzz delivery requires a trusted schedule source")
+}
+
+func (c *Client) canNotifySchedule(target *automation.NotificationTarget) bool {
+	if target == nil {
+		return false
 	}
-	return channels.EnqueuePullNotificationTx(ctx, tx, spec, occ)
+	if target.Channel == desktopChannel {
+		return (target.Account == "" || target.Account == desktopAccount) &&
+			target.Conversation != "" &&
+			(target.Sender == "" || target.Sender == desktopChannel)
+	}
+	return c.channels.CanNotify(target)
+}
+
+func (c *Client) managementDesktopScheduleDelivery(ctx context.Context, r localhost.ManagementRequest) (any, error) {
+	switch r.Operation {
+	case "schedule.desktop.poll":
+		var in struct {
+			Limit int `json:"limit"`
+		}
+		if err := decodeManagement(r, &in, "limit"); err != nil {
+			return nil, err
+		}
+		if in.Limit < 0 || in.Limit > 100 {
+			return nil, managementInvalid("limit must be between 0 and 100")
+		}
+		items, err := c.channels.DesktopPending(ctx, in.Limit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"items": items}, nil
+	case "schedule.desktop.ack":
+		var in struct {
+			IDs      []string `json:"ids"`
+			MarkRead bool     `json:"mark_read"`
+		}
+		if err := decodeManagement(r, &in, "ids", "mark_read"); err != nil {
+			return nil, err
+		}
+		if len(in.IDs) < 1 || len(in.IDs) > 100 {
+			return nil, managementInvalid("ids must contain 1..100 occurrence IDs")
+		}
+		for _, id := range in.IDs {
+			if id == "" || len(id) > 256 || strings.TrimSpace(id) != id {
+				return nil, managementInvalid("invalid occurrence id")
+			}
+		}
+		if err := c.channels.DesktopAck(ctx, in.IDs); err != nil {
+			return nil, scheduleManagementError(err)
+		}
+		if in.MarkRead {
+			for _, id := range in.IDs {
+				if err := c.scheduler.Acknowledge(ctx, id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+			}
+		}
+		return map[string]any{"acked": true}, nil
+	default:
+		return nil, managementInvalid("unknown desktop schedule delivery operation")
+	}
 }
 
 // managementScheduleDelivery is the local-only Buzz adapter facade over the

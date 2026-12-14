@@ -124,6 +124,7 @@ const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_WORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const BACKGROUND_WORK_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const SCHEDULE_NOTIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const STREAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Zed keeps status toasts on screen for ten seconds, pausing the countdown
 /// while the pointer is over the toast so a long message remains readable.
@@ -131,6 +132,15 @@ const DEFAULT_TOAST_DURATION: Duration = Duration::from_secs(5);
 const MINIMUM_TOAST_RESUME_DURATION: Duration = Duration::from_millis(800);
 const TOAST_ANIMATION_DURATION: Duration = Duration::from_millis(150);
 const TASK_NOTIFICATION_TAG_PREFIX: &str = "waku-task:";
+const SCHEDULE_SESSION_NOTIFICATION_TAG_PREFIX: &str = "waku-schedule-session:";
+const SCHEDULE_PAGE_NOTIFICATION_TAG_PREFIX: &str = "waku-schedule-page:";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NotificationTarget {
+    Task(Uuid),
+    ScheduleSession(Uuid),
+    SchedulePage,
+}
 
 pub(crate) fn task_notification_tag(session_id: Uuid) -> String {
     format!("{TASK_NOTIFICATION_TAG_PREFIX}{session_id}")
@@ -138,6 +148,35 @@ pub(crate) fn task_notification_tag(session_id: Uuid) -> String {
 
 pub(crate) fn task_id_from_notification_tag(tag: &str) -> Option<Uuid> {
     tag.strip_prefix(TASK_NOTIFICATION_TAG_PREFIX)?.parse().ok()
+}
+
+pub(crate) fn schedule_session_notification_tag(session_id: Uuid, occurrence_id: &str) -> String {
+    format!("{SCHEDULE_SESSION_NOTIFICATION_TAG_PREFIX}{session_id}:{occurrence_id}")
+}
+
+pub(crate) fn schedule_page_notification_tag(occurrence_id: &str) -> String {
+    format!("{SCHEDULE_PAGE_NOTIFICATION_TAG_PREFIX}{occurrence_id}")
+}
+
+pub(crate) fn notification_target_from_tag(tag: &str) -> Option<NotificationTarget> {
+    if let Some(session_id) = task_id_from_notification_tag(tag) {
+        return Some(NotificationTarget::Task(session_id));
+    }
+    if let Some(rest) = tag.strip_prefix(SCHEDULE_SESSION_NOTIFICATION_TAG_PREFIX) {
+        let (session_str, occurrence_id) = rest.split_once(':')?;
+        if occurrence_id.is_empty() {
+            return None;
+        }
+        return Some(NotificationTarget::ScheduleSession(
+            session_str.parse().ok()?,
+        ));
+    }
+    if let Some(occurrence_id) = tag.strip_prefix(SCHEDULE_PAGE_NOTIFICATION_TAG_PREFIX)
+        && !occurrence_id.is_empty()
+    {
+        return Some(NotificationTarget::SchedulePage);
+    }
+    None
 }
 
 fn signal_event_pump(wake: &smol::channel::Sender<()>) {
@@ -1205,6 +1244,7 @@ pub struct Waku {
     search_plugins: search_plugins::SearchPlugins,
     channel_settings: channels::ChannelSettings,
     schedule_settings: schedules::ScheduleSettings,
+    schedule_inbox: schedules::ScheduleNotificationInbox,
     team_page_open: bool,
     team_workbench: team::TeamWorkbench,
     deerflow_approval_states: HashMap<Uuid, String>,
@@ -2882,6 +2922,26 @@ impl Waku {
             })
             .detach();
 
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                loop {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.poll_desktop_schedule_notifications(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(SCHEDULE_NOTIFICATION_POLL_INTERVAL)
+                        .await;
+                }
+            })
+            .detach();
+
             let markdown_link_handler: md::render::LinkHandler = {
                 let waku = cx.entity().downgrade();
                 Rc::new(move |target, _, cx| {
@@ -2956,6 +3016,7 @@ impl Waku {
                 search_plugins,
                 channel_settings,
                 schedule_settings,
+                schedule_inbox: schedules::ScheduleNotificationInbox::default(),
                 team_page_open: false,
                 team_workbench,
                 deerflow_approval_states: HashMap::new(),

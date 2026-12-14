@@ -401,13 +401,21 @@ pub fn run() {
             cx.on_system_notification_response({
                 let window = window;
                 move |response, cx| {
-                    let Some(session_id) = crate::app::task_id_from_notification_tag(&response.tag)
+                    let Some(target) = crate::app::notification_target_from_tag(&response.tag)
                     else {
                         return;
                     };
                     window
                         .update(cx, |waku, window, cx| {
-                            waku.open_task_from_notification(session_id, cx);
+                            match target {
+                                crate::app::NotificationTarget::Task(session_id)
+                                | crate::app::NotificationTarget::ScheduleSession(session_id) => {
+                                    waku.open_task_from_notification(session_id, cx);
+                                }
+                                crate::app::NotificationTarget::SchedulePage => {
+                                    waku.open_schedules_from_notification(window, cx);
+                                }
+                            }
                             window.activate_window();
                             cx.activate(true);
                         })

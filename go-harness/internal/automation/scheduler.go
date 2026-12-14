@@ -826,7 +826,7 @@ func (s *Scheduler) Status() any {
 	if time.Since(s.lastErrorAt) > errorReportWindow {
 		lastError = ""
 	}
-	status := map[string]any{"error": lastError, "running": running, "reschedule_version": 1, "update_version": 1, "active_runs": len(s.slots), "max_concurrent": cap(s.slots), "default_timezone": DefaultTimezone(), "notifications": "durable unread occurrences; optional channel delivery"}
+	status := map[string]any{"error": lastError, "running": running, "reschedule_version": 1, "update_version": 1, "desktop_notify_version": 1, "active_runs": len(s.slots), "max_concurrent": cap(s.slots), "default_timezone": DefaultTimezone(), "notifications": "durable unread occurrences; optional channel delivery"}
 	if lastError != "" {
 		status["error_at"] = s.lastErrorAt.Format(time.RFC3339)
 	}

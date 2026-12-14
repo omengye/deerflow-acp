@@ -138,7 +138,11 @@ promise. The model receives native capability guidance and a clock/status tool.
   `schedule.buzz.poll` / `claim` / `ack` operations (unchanged protocol; `ack`
   accepts `delivered`, `unknown`, or `ready` for a known non-delivery); their
   in-flight sends survive a daemon restart and are quarantined only after a
-  5-minute unacknowledged claim. Even if a plugin shares the adapter's name
+  5-minute unacknowledged claim. Desktop-created tasks default to
+  `channel: "desktop"` pull notifications; the desktop app polls
+  `schedule.desktop.poll`, injects results durably into the originating desktop
+  conversation (with OS/in-app notifications and sidebar unread indicators), and
+  confirms delivery via idempotent `schedule.desktop.ack`. Even if a plugin shares the adapter's name
   and account, adapter deliveries do not consume plugin inbox capacity, block
   permission changes, or supply reply context. Plugin status, history, history
   deletion, login, logout, disabling and workspace changes exclude these rows.

@@ -2,7 +2,8 @@
 //! No YAML or credentials are interpreted by the GPUI client.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -761,7 +762,104 @@ impl Paths {
         decode_envelope(&self.bridge_command("--manage", Some(input))?)
     }
 
+    fn direct_manage_envelope(&self, input: &Value) -> Result<Option<Value>> {
+        const MAX_ENDPOINT_BYTES: usize = 16 * 1024;
+        const MAX_REQUEST_BYTES: usize = 64 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let endpoint_path = self.runtime.join("endpoint.json");
+        let file = match std::fs::File::open(&endpoint_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("无法读取 DeerFlow 运行端点"),
+        };
+        let mut raw = Vec::new();
+        file.take((MAX_ENDPOINT_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_ENDPOINT_BYTES {
+            bail!("DeerFlow 运行端点文件超过大小限制");
+        }
+        let endpoint: DaemonEndpoint =
+            serde_json::from_slice(&raw).context("DeerFlow 运行端点格式无效")?;
+        let ip: IpAddr = match endpoint.host.as_str() {
+            "127.0.0.1" => "127.0.0.1".parse()?,
+            "::1" => "::1".parse()?,
+            _ => bail!("DeerFlow 运行端点仅允许本机回环地址"),
+        };
+        if endpoint.port == 0
+            || endpoint.token.len() < 32
+            || endpoint.token.len() > 256
+            || endpoint.token.chars().any(char::is_whitespace)
+        {
+            bail!("DeerFlow 运行端点参数无效");
+        }
+        if !endpoint.config_path.is_empty()
+            && !same_local_path(Path::new(&endpoint.config_path), &self.config)
+        {
+            bail!("DeerFlow 运行配置路径不一致");
+        }
+        if !endpoint.data_dir.is_empty()
+            && !same_local_path(Path::new(&endpoint.data_dir), &self.data_dir)
+        {
+            bail!("DeerFlow 运行数据目录不一致");
+        }
+        let mut request = input.clone();
+        let Some(object) = request.as_object_mut() else {
+            bail!("DeerFlow 管理请求必须是 JSON 对象");
+        };
+        if !endpoint.instance_id.is_empty() {
+            if let Some(expected) = object.get("expected_instance_id")
+                && expected.as_str() != Some(endpoint.instance_id.as_str())
+            {
+                bail!("daemon instance changed; no operation was sent");
+            }
+            object.insert(
+                "expected_instance_id".into(),
+                Value::String(endpoint.instance_id.clone()),
+            );
+        }
+        let mut encoded = serde_json::to_vec(&request)?;
+        if encoded.len() > MAX_REQUEST_BYTES {
+            bail!("DeerFlow 管理请求超过 64 KiB 限制");
+        }
+        encoded.push(b'\n');
+
+        let addr = SocketAddr::new(ip, endpoint.port);
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .context("无法连接本机 DeerFlow 后台服务")?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        write!(stream, "DFACP/1 {} MANAGE\n", endpoint.token)?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let handshake = read_bounded_line(&mut reader, 4096)?;
+        if handshake != "OK" {
+            bail!("DeerFlow 后台服务拒绝本地管理握手");
+        }
+        stream.write_all(&encoded)?;
+        stream.flush()?;
+
+        let response = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)?;
+        let envelope: Value =
+            serde_json::from_str(&response).context("DeerFlow 返回了无效 JSON")?;
+        if !endpoint.instance_id.is_empty()
+            && envelope["runtime"]["instance_id"].as_str() != Some(endpoint.instance_id.as_str())
+        {
+            bail!("management response came from a different daemon instance");
+        }
+        Ok(Some(validate_management_envelope(envelope)?))
+    }
+
     fn manage_envelope(&self, input: &Value) -> Result<Value> {
+        if let Some(envelope) = self.direct_manage_envelope(input)? {
+            return Ok(envelope);
+        }
+        if matches!(
+            input["operation"].as_str(),
+            Some("schedule.desktop.poll" | "schedule.desktop.ack")
+        ) {
+            bail!("DeerFlow ACP daemon is not running");
+        }
         let output = self.bridge_command("--manage", Some(input))?;
         let envelope: Value =
             serde_json::from_str(output.trim()).context("DeerFlow 返回了无效 JSON")?;
@@ -1177,6 +1275,49 @@ fn validate_management_envelope(envelope: Value) -> Result<Value> {
         }
         _ => bail!("DeerFlow 管理响应格式无效"),
     }
+}
+
+#[derive(Deserialize)]
+struct DaemonEndpoint {
+    host: String,
+    port: u16,
+    token: String,
+    #[serde(default)]
+    config_path: String,
+    #[serde(default)]
+    data_dir: String,
+    #[serde(default)]
+    instance_id: String,
+}
+
+fn same_local_path(left: &Path, right: &Path) -> bool {
+    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let read = limited.read_until(b'\n', &mut bytes)?;
+    if read == 0 {
+        bail!("DeerFlow 后台服务提前关闭了管理连接");
+    }
+    if bytes.len() > max_bytes {
+        bail!("DeerFlow 管理响应超过大小限制");
+    }
+    while bytes
+        .last()
+        .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+    {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).context("DeerFlow 管理响应不是有效的 UTF-8")
 }
 
 fn bridge_command_timeout(mode: &str) -> Duration {
@@ -1814,5 +1955,88 @@ mod tests {
         ] {
             assert!(validate_management_envelope(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn direct_manage_envelope_roundtrips_over_loopback_and_fast_fails_without_endpoint() {
+        let root = std::env::temp_dir().join(format!(
+            "deerflow-direct-manage-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runtime = root.join("runtime");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config = root.join("config.yaml");
+        std::fs::write(&config, "models: []\n").unwrap();
+
+        let paths = Paths {
+            root: root.clone(),
+            user_data: root.clone(),
+            data_dir: data_dir.clone(),
+            config: config.clone(),
+            client_mcp_config: root.join("mcp.json"),
+            resources: root.clone(),
+            config_cli: root.join("missing-config-cli"),
+            daemon: root.join("missing-daemon"),
+            bridge: root.join("missing-bridge"),
+            runtime: runtime.clone(),
+        };
+
+        // Missing endpoint.json returns None directly and fast-fails desktop schedule poll.
+        assert!(
+            paths
+                .direct_manage_envelope(&json!({"operation":"schedule.desktop.poll"}))
+                .unwrap()
+                .is_none()
+        );
+        let err = paths
+            .manage_envelope(&json!({"operation":"schedule.desktop.poll"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("not running"), "{err}");
+
+        // Live loopback DFACP/1 server succeeds without invoking the bridge binary.
+        let token = "a".repeat(40);
+        let expected_token = token.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let handshake = read_bounded_line(&mut reader, 4096).unwrap();
+            assert_eq!(handshake, format!("DFACP/1 {expected_token} MANAGE"));
+            stream.write_all(b"OK\n").unwrap();
+            let request = read_bounded_line(&mut reader, 64 * 1024).unwrap();
+            let parsed: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(parsed["operation"], "schedule.desktop.poll");
+            assert_eq!(parsed["expected_instance_id"], "inst-1");
+            let reply = json!({
+                "ok": true,
+                "data": {"items": []},
+                "runtime": {"instance_id": "inst-1"}
+            });
+            writeln!(stream, "{reply}").unwrap();
+        });
+        std::fs::write(
+            runtime.join("endpoint.json"),
+            serde_json::to_vec(&json!({
+                "host": "127.0.0.1",
+                "port": port,
+                "token": token,
+                "config_path": config,
+                "data_dir": data_dir,
+                "instance_id": "inst-1"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let response = paths
+            .manage_envelope(&json!({"operation":"schedule.desktop.poll"}))
+            .unwrap();
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["data"]["items"], json!([]));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

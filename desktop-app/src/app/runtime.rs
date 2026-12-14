@@ -983,24 +983,30 @@ impl Waku {
     }
 
     pub(super) fn save(&mut self) {
+        let _ = self.save_with_outcome();
+    }
+
+    pub(super) fn save_with_outcome(&mut self) -> bool {
         self.last_stream_save = Instant::now();
         let daemon_error = self
             .daemon
             .update_settings(self.state.daemon_settings())
             .err()
             .map(|error| error.to_string());
-        let app_error = match self.store.save(&mut self.state) {
+        let (store_saved, app_error) = match self.store.save(&mut self.state) {
+            Ok(()) => (true, None),
             Err(error) if !self.daemon.is_remote() && error.kind() == std::io::ErrorKind::ConnectionAborted => {
                 self.retry_local_state_save = true;
-                None
+                (false, None)
             }
-            outcome => outcome.err().map(|error| error.to_string()),
+            Err(error) => (false, Some(error.to_string())),
         };
         if let Some(error) = daemon_error.or(app_error) {
             self.show_toast(tr!("errors.save_local_state", error = error));
         } else if !self.retry_local_state_save {
             self.stream_state_dirty = false;
         }
+        store_saved
     }
 
     fn checkpoint_capture_pending(&self, session_id: Uuid, turn_count: usize) -> bool {
@@ -2782,6 +2788,9 @@ impl Waku {
             | self.drain_task_state_sync_events(cx)
         {
             cx.notify();
+        }
+        if self.schedule_inbox.has_pending() {
+            self.drain_pending_schedule_deliveries(cx);
         }
         if std::mem::take(&mut self.workspace_queries_stale) {
             self.invalidate_workspace_queries(cx);

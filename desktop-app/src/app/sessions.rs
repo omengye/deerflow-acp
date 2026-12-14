@@ -25,7 +25,20 @@ fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode
 
 impl Waku {
     pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        self.settings_page = None;
+        self.team_page_open = false;
+        self.schedule_inbox.clear_unread_session(session_id);
         self.select_session(session_id, cx);
+    }
+
+    pub(crate) fn open_schedules_from_notification(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_page(SettingsPage::Schedules, cx);
+        window.focus(&self.settings_focus, cx);
+        cx.notify();
     }
 
     pub(super) fn select_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
@@ -160,6 +173,9 @@ impl Waku {
                             waku.reset_transcript_rows(waku.transcript_row_count());
                             waku.refresh_composer_sources(cx);
                         }
+                        if replaced {
+                            waku.drain_pending_schedule_deliveries(cx);
+                        }
                     }
                     Err(error) => {
                         if waku
@@ -186,6 +202,7 @@ impl Waku {
             self.store_selected_right_panel_state();
         }
         self.state.selected_session = Some(session_id);
+        self.schedule_inbox.clear_unread_session(session_id);
         self.deerflow_sync_missing_session(cx);
         self.task_switcher.record_access(session_id);
         if let Some((

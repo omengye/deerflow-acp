@@ -33,7 +33,7 @@ type scheduleWriteInput struct {
 	Prompt           string             `json:"prompt,omitempty"`
 	Timing           *automation.Timing `json:"timing,omitempty"`
 	Rearm            bool               `json:"rearm,omitempty"`
-	Notify           *bool              `json:"notify,omitempty" jsonschema:"description=Notify the trusted source conversation on completion, defaults true for channels"`
+	Notify           *bool              `json:"notify,omitempty" jsonschema:"description=Notify the trusted source conversation on completion, defaults true (desktop pushes to the originating desktop conversation; channels push to the source chat)"`
 	NotifyWhen       string             `json:"notify_when,omitempty" jsonschema:"enum=always,enum=failure,enum=changed,description=Which outcomes are pushed: always (default), failure only, or changed (failures plus results that differ from the previous run)"`
 	ReuseSession     *bool              `json:"reuse_session,omitempty" jsonschema:"description=Continue the previous completed run's session to keep context between runs"`
 	PauseAfter       *int               `json:"pause_after_failures,omitempty" jsonschema:"description=Pause a recurring task after this many consecutive failed runs (1..100, default 3)"`
@@ -73,7 +73,7 @@ func (c *Client) scheduleTools(ctx context.Context, req harness.RunRequest) ([]t
 		return nil, "", err
 	}
 	items := []tool.BaseTool{&scheduleTool{toolidentity.Builtin(read.Name), c, req, source, read}, &scheduleTool{toolidentity.Builtin(write.Name), c, req, source, write}}
-	instruction := "\nDeerFlow supports native scheduled tasks through schedule_read and schedule_manage (including Buzz and WeChat conversations). Use these tools for reminders, future or recurring agent work, not shell scripts or claims that future work is unsupported. Requires the local daemon to remain running, not an open chat. Read status for the current clock and authorization. Never claim a task was saved or a notification delivered without a tool receipt. Only the foreground user may request schedule management; do not delegate it.\n"
+	instruction := "\nDeerFlow supports native scheduled tasks through schedule_read and schedule_manage (including Desktop, Buzz and WeChat conversations). Use these tools for reminders, future or recurring agent work, not shell scripts or claims that future work is unsupported. Requires the local daemon to remain running, not an open chat. Desktop schedules push completion results back to the originating desktop conversation and Settings > Scheduled tasks by default; use schedule_read (list/history) when the user refers to a recent scheduled result. Read status for the current clock and authorization. Never claim a task was saved or a notification delivered without a tool receipt. Only the foreground user may request schedule management; do not delegate it.\n"
 	return items, instruction, nil
 }
 
@@ -194,8 +194,16 @@ func (t *scheduleTool) write(ctx context.Context, in scheduleWriteInput) (any, e
 		if in.MisfireGrace != nil {
 			spec.MisfireGraceSeconds = *in.MisfireGrace
 		}
-		if t.source.Kind != "desktop" && (in.Notify == nil || *in.Notify) {
-			spec.Notify = &automation.NotificationTarget{Channel: t.source.Kind, Account: t.source.Account, Conversation: t.source.Conversation, Sender: t.source.Sender, ReplyTo: t.source.MessageID, When: in.NotifyWhen}
+		if in.Notify == nil || *in.Notify {
+			if t.source.Kind == desktopChannel {
+				conversation := t.source.SessionID
+				if conversation == "" {
+					conversation = desktopChannel
+				}
+				spec.Notify = &automation.NotificationTarget{Channel: desktopChannel, Account: desktopAccount, Conversation: conversation, Sender: desktopChannel, ReplyTo: t.source.MessageID, When: in.NotifyWhen}
+			} else {
+				spec.Notify = &automation.NotificationTarget{Channel: t.source.Kind, Account: t.source.Account, Conversation: t.source.Conversation, Sender: t.source.Sender, ReplyTo: t.source.MessageID, When: in.NotifyWhen}
+			}
 		} else if in.NotifyWhen != "" {
 			return nil, fmt.Errorf("%w: notify_when requires source-channel notification", automation.ErrInvalid)
 		}
