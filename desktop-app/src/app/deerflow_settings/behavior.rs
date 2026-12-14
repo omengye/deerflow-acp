@@ -40,15 +40,15 @@ impl Selection {
     }
 
     pub(super) fn detail(&self) -> String {
-        format!(
-            "仅元数据首次选择：{} · 目标 {} · 目录摘要 {}（SHA-256 前 16 位）；未加载正文、未执行工具，也不是质量确认。",
-            if self.selected_name.is_empty() {
-                "未选择技能"
+        tr!(
+            "deerflow.behavior.first_selection",
+            selection = if self.selected_name.is_empty() {
+                crate::i18n::label("deerflow.behavior.no_skill")
             } else {
                 &self.selected_name
             },
-            self.target_name,
-            &self.catalog_digest[..16]
+            target = self.target_name,
+            digest = &self.catalog_digest[..16]
         )
     }
 }
@@ -118,29 +118,29 @@ fn code(value: &str) -> bool {
 
 fn outcome(passed: bool, error: &str) -> String {
     if passed {
-        return "通过".into();
+        return crate::i18n::label("deerflow.probe.passed").into();
     }
     let label = match error {
-        "" | "assertion_failed" => "断言未通过",
-        "timeout" | "deadline_exceeded" => "执行超时",
-        "deferred_capacity" => "等待维护资源",
-        "cancelled" => "执行已取消",
-        "model_error" => "模型调用失败",
-        "step_limit" | "max_steps" => "达到执行步数上限",
-        "fixture_mismatch" => "fixture 调用不匹配",
-        "tool_error" => "fixture 工具执行失败",
-        "isolation_unavailable" => "隔离环境不可用",
-        _ => return format!("未通过（{error}）"),
+        "" | "assertion_failed" => crate::i18n::label("deerflow.behavior.assertion"),
+        "timeout" | "deadline_exceeded" => crate::i18n::label("deerflow.behavior.timeout"),
+        "deferred_capacity" => crate::i18n::label("deerflow.behavior.waiting"),
+        "cancelled" => crate::i18n::label("deerflow.behavior.cancelled"),
+        "model_error" => crate::i18n::label("deerflow.behavior.model_failed"),
+        "step_limit" | "max_steps" => crate::i18n::label("deerflow.behavior.limit"),
+        "fixture_mismatch" => crate::i18n::label("deerflow.behavior.fixture_mismatch"),
+        "tool_error" => crate::i18n::label("deerflow.behavior.fixture_failed"),
+        "isolation_unavailable" => crate::i18n::label("deerflow.behavior.isolation"),
+        _ => return tr!("deerflow.behavior.failed", error = error),
     };
     label.into()
 }
 
 fn effect(comparison: &Comparison) -> &'static str {
     match (comparison.base_passed, comparison.candidate_passed) {
-        (true, false) => "出现退化",
-        (false, true) => "样例改善",
-        (true, true) => "均通过",
-        (false, false) => "均未通过",
+        (true, false) => crate::i18n::label("deerflow.behavior.regressed"),
+        (false, true) => crate::i18n::label("deerflow.behavior.improved"),
+        (true, true) => crate::i18n::label("deerflow.behavior.both_passed"),
+        (false, false) => crate::i18n::label("deerflow.behavior.both_failed"),
     }
 }
 
@@ -161,7 +161,7 @@ impl BehaviorView {
         if value.is_null() {
             anyhow::ensure!(
                 evaluation["behavior_digest"].is_null() || evaluation["behavior_digest"] == "",
-                "行为报告摘要缺少对应的报告"
+                crate::i18n::label("deerflow.behavior.missing_report")
             );
             return Ok(None);
         }
@@ -169,7 +169,7 @@ impl BehaviorView {
         // report. Parse once on response, never while building a frame.
         anyhow::ensure!(
             serde_json::to_vec(evaluation)?.len() <= MAX_REPORT_BYTES,
-            "行为评测报告超过大小限制"
+            crate::i18n::label("deerflow.behavior.oversize")
         );
         let report: Report = serde_json::from_value(value.clone())?;
         anyhow::ensure!(
@@ -188,7 +188,7 @@ impl BehaviorView {
                 && (!report.base_version.is_empty() || !report.candidate_version.is_empty())
                 && matches!(report.state.as_str(), "passed" | "failed")
                 && evaluation["behavior"] == report.state,
-            "行为评测报告与提案版本或评测身份不一致"
+            crate::i18n::label("deerflow.behavior.identity_mismatch")
         );
         anyhow::ensure!(
             report.targeted_cases >= 1
@@ -207,7 +207,7 @@ impl BehaviorView {
                 ]
                 .iter()
                 .all(|value| *value <= i64::MAX as u64),
-            "行为评测报告的样例数量或用量无效"
+            crate::i18n::label("deerflow.behavior.invalid_counts")
         );
         let mut cases: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
         let mut regressions = 0;
@@ -227,7 +227,7 @@ impl BehaviorView {
                     && code(&result.candidate_error_code)
                     && (!result.base_passed || result.base_error_code.is_empty())
                     && (!result.candidate_passed || result.candidate_error_code.is_empty()),
-                "行为样例缺少有效结果或输出摘要"
+                crate::i18n::label("deerflow.behavior.invalid_case")
             );
             let trigger = matches!(
                 result.kind.as_str(),
@@ -256,19 +256,19 @@ impl BehaviorView {
                                 == Some(selection.target_name.as_str())
                             && passed == (selection.target_selected() == expected)
                             && error == if passed { "" } else { "assertion_failed" },
-                        "触发选择证据与宿主正负标签不一致"
+                        crate::i18n::label("deerflow.behavior.trigger_mismatch")
                     );
                 } else if trigger {
                     anyhow::ensure!(
                         !passed && !error.is_empty() && error != "assertion_failed",
-                        "触发断言缺少真实选择记录"
+                        crate::i18n::label("deerflow.behavior.missing_selection")
                     );
                 }
             }
             let previous = cases.entry(&result.case_id).or_insert((&result.kind, 0));
             anyhow::ensure!(
                 previous.0 == result.kind && result.repetition == previous.1 + 1,
-                "行为样例重复次数或类型不一致"
+                crate::i18n::label("deerflow.behavior.repeat_mismatch")
             );
             previous.1 = result.repetition;
             regressions += u64::from(result.base_passed && !result.candidate_passed);
@@ -300,7 +300,7 @@ impl BehaviorView {
                     || (report.trigger_positive_cases > 0
                         && report.trigger_negative_cases > 0
                         && report.rule_version == "skill-behavior-comparison-v2")),
-            "触发评测需完整正例、负例与独立评分规则"
+            crate::i18n::label("deerflow.behavior.trigger_incomplete")
         );
         let complete = report
             .total_comparisons
@@ -325,80 +325,91 @@ impl BehaviorView {
                 } else {
                     targeted > 0 && all_targeted_passed && regressions == 0
                 }) == (report.state == "passed"),
-            "行为评测汇总与逐样例结果不一致"
+            crate::i18n::label("deerflow.behavior.summary_mismatch")
         );
-        let rows =
-            report
-                .results
-                .iter()
-                .map(|result| {
-                    (
-                        format!(
-                            "{} · {}样例 · 第 {} 次 · {}",
-                            result.case_id,
-                            match result.kind.as_str() {
-                                "targeted" => "针对性",
-                                "trigger_positive" => "触发正例",
-                                "trigger_negative" => "触发负例",
-                                _ => "回归",
-                            },
-                            result.repetition,
-                            effect(result)
-                        ),
-                        format!(
-                            "基础：{} · 候选：{}\n输出 SHA-256 摘要：基础 {} · 候选 {}{}",
-                            outcome(result.base_passed, &result.base_error_code),
-                            outcome(result.candidate_passed, &result.candidate_error_code),
-                            &result.base_output_digest[..16],
-                            &result.candidate_output_digest[..16],
-                            result.base_selection.as_ref().map_or(
-                                String::new(),
-                                |selection| format!("\n基础 {}", selection.detail())
-                            ) + &result.candidate_selection.as_ref().map_or(
-                                String::new(),
-                                |selection| format!("\n候选 {}", selection.detail())
-                            )
-                        ),
-                    )
-                })
-                .collect();
+        let rows = report
+            .results
+            .iter()
+            .map(|result| {
+                (
+                    tr!(
+                        "deerflow.behavior.case",
+                        case_id = result.case_id,
+                        kind = match result.kind.as_str() {
+                            "targeted" => crate::i18n::label("deerflow.behavior.targeted"),
+                            "trigger_positive" => crate::i18n::label("deerflow.behavior.positive"),
+                            "trigger_negative" => crate::i18n::label("deerflow.behavior.negative"),
+                            _ => crate::i18n::label("deerflow.behavior.regression"),
+                        },
+                        run = result.repetition,
+                        status = effect(result)
+                    ),
+                    tr!(
+                        "deerflow.behavior.comparison",
+                        base = outcome(result.base_passed, &result.base_error_code),
+                        candidate = outcome(result.candidate_passed, &result.candidate_error_code),
+                        base_hash = &result.base_output_digest[..16],
+                        candidate_hash = &result.candidate_output_digest[..16],
+                        selection =
+                            result
+                                .base_selection
+                                .as_ref()
+                                .map_or(String::new(), |selection| tr!(
+                                    "deerflow.behavior.base",
+                                    value = selection.detail()
+                                ))
+                                + &result.candidate_selection.as_ref().map_or(
+                                    String::new(),
+                                    |selection| tr!(
+                                        "deerflow.behavior.candidate",
+                                        value = selection.detail()
+                                    )
+                                )
+                    ),
+                )
+            })
+            .collect();
         Ok(Some(Self {
             proposal_id: proposal["id"].as_str().unwrap_or("").to_owned(),
             state_version: proposal["state_version"].as_u64().unwrap_or(0),
-            title: format!(
-                "可信样例行为评测 · {}",
-                if passed { "通过" } else { "未通过" }
+            title: tr!(
+                "deerflow.behavior.title",
+                status = if passed {
+                    crate::i18n::label("deerflow.probe.passed")
+                } else {
+                    crate::i18n::label("deerflow.probe.failed")
+                }
             ),
-            summary: format!(
-                "套件 {} · 针对性样例 {} · 回归样例 {}\n触发正例 {} · 触发负例 {}（仅元数据选择）\n共 {} 次基础/候选对照 · 改善 {} · 退化 {}",
-                report.suite_id,
-                targeted,
-                regression,
-                positive,
-                negative,
-                report
+            summary: tr!(
+                "deerflow.behavior.summary",
+                suite = report.suite_id,
+                target = targeted,
+                regressions = regression,
+                positive = positive,
+                negative = negative,
+                total = report
                     .total_comparisons
                     .unwrap_or(report.results.len() as u64),
-                improvements,
-                regressions
+                improved = improvements,
+                regressed = regressions
             ),
-            identity: format!(
-                "评测 {}\n套件摘要 {}\n评分规则 {}\n行为执行器身份 {}\n报告摘要 {}",
-                report.evaluation_id,
-                report.suite_digest,
-                report.rule_version,
-                report.evaluator_identity,
-                evaluation["behavior_digest"].as_str().unwrap_or("")
+            identity: tr!(
+                "deerflow.behavior.identity",
+                evaluation = report.evaluation_id,
+                suite = report.suite_digest,
+                scoring = report.rule_version,
+                runner = report.evaluator_identity,
+                report = evaluation["behavior_digest"].as_str().unwrap_or("")
             ),
-            usage: format!(
-                "模型调用 {} · fixture 工具调用 {} · 耗时 {} ms\n输入 {} / 输出 {} tokens{}；使用量单独记录。",
-                report.model_calls,
-                report.tool_calls,
-                report.elapsed_millis,
-                report.input_tokens,
-                report.output_tokens,
-                if report.usage_estimated {
-                    "（估算）"
+            usage: tr!(
+                "deerflow.behavior.usage",
+                models = report.model_calls,
+                tools = report.tool_calls,
+                elapsed = report.elapsed_millis,
+                input = report.input_tokens,
+                output = report.output_tokens,
+                estimate = if report.usage_estimated {
+                    crate::i18n::label("deerflow.tasks.estimated")
                 } else {
                     ""
                 }
@@ -415,9 +426,21 @@ impl BehaviorView {
     pub(super) fn render(&self, theme: Theme) -> AnyElement {
         let mut group = div().flex().flex_col().gap(px(6.0))
             .child(df_label(self.title.clone(), self.summary.clone(), theme))
-            .child(df_label("评测身份与评分规则", self.identity.clone(), theme))
-            .child(df_label("评测用量", self.usage.clone(), theme))
-            .child(df_label("逐样例基础与候选对照", "正文样例使用可信 fixture 工具；触发正负例只看名称/描述并记录首次 Skill 选择，不加载正文或执行工具。摘要显示前 16 位；结果仅代表当前宿主套件的覆盖范围，不等于真实任务质量通过。", theme));
+            .child(df_label(
+                crate::i18n::label("deerflow.behavior.scoring"),
+                self.identity.clone(),
+                theme,
+            ))
+            .child(df_label(
+                crate::i18n::label("deerflow.behavior.usage_title"),
+                self.usage.clone(),
+                theme,
+            ))
+            .child(df_label(
+                crate::i18n::label("deerflow.behavior.cases"),
+                crate::i18n::label("deerflow.behavior.hint"),
+                theme,
+            ));
         for (title, detail) in &self.rows {
             group = group.child(df_label(title.clone(), detail.clone(), theme));
         }
@@ -449,14 +472,21 @@ mod tests {
     fn deerflow_behavior_report_caches_repeated_case_comparisons_and_bound_identity() {
         let proposal = proposal();
         let view = BehaviorView::parse(&proposal).unwrap().unwrap();
-        assert!(view.title.contains("通过"));
-        assert!(view.summary.contains("针对性样例 1 · 回归样例 1"));
-        assert!(view.summary.contains("改善 2 · 退化 0"));
+        assert!(view.title.contains("Passed"));
+        assert!(
+            view.summary
+                .contains("Targeted cases 1 · Regression cases 1")
+        );
+        assert!(view.summary.contains("Improvements 2 · Regressions 0"));
         assert!(view.identity.contains("fixture-rules-v1"));
         assert!(view.identity.contains("eino-skill-behavior-v1/"));
-        assert!(view.usage.contains("模型调用 6"));
+        assert!(view.usage.contains("Model calls 6"));
         assert_eq!(view.rows.len(), 3);
-        assert!(view.rows[0].1.contains("基础：断言未通过 · 候选：通过"));
+        assert!(
+            view.rows[0]
+                .1
+                .contains("Base · Assertion failed · Candidate · Passed")
+        );
         assert!(view.matches(&proposal));
         let mut changed = proposal.clone();
         changed["state_version"] = json!(5);
@@ -524,11 +554,11 @@ mod tests {
         report["results"][2]["candidate_error_code"] = json!("fixture_mismatch");
         report["usage_estimated"] = json!(true);
         let view = BehaviorView::parse(&failed).unwrap().unwrap();
-        assert!(view.title.contains("未通过"));
-        assert!(view.summary.contains("退化 1"));
-        assert!(view.rows[2].0.contains("出现退化"));
-        assert!(view.rows[2].1.contains("fixture 调用不匹配"));
-        assert!(view.usage.contains("估算"));
+        assert!(view.title.contains("Failed"));
+        assert!(view.summary.contains("Regressions 1"));
+        assert!(view.rows[2].0.contains("Regression"));
+        assert!(view.rows[2].1.contains("Unexpected fixture call"));
+        assert!(view.usage.contains("estimated"));
         failed["evaluation"]["behavior"] = json!("passed");
         assert!(BehaviorView::parse(&failed).is_err());
     }
@@ -626,11 +656,18 @@ mod tests {
     fn skill_trigger_report_caches_positive_negative_and_nonexecution_evidence() {
         let value = trigger_proposal();
         let view = BehaviorView::parse(&value).unwrap().unwrap();
-        assert!(view.summary.contains("触发正例 1 · 触发负例 1"));
-        assert!(view.rows[3].0.contains("触发正例"));
-        assert!(view.rows[4].0.contains("触发负例"));
-        assert!(view.rows[3].1.contains("未加载正文、未执行工具"));
-        assert!(view.rows[3].1.contains("不是质量确认"));
+        assert!(
+            view.summary
+                .contains("Positive triggers 1 · Negative triggers 1")
+        );
+        assert!(view.rows[3].0.contains("Positive trigger"));
+        assert!(view.rows[4].0.contains("Negative trigger"));
+        assert!(
+            view.rows[3]
+                .1
+                .contains("No skill content was loaded or tools run")
+        );
+        assert!(view.rows[3].1.contains("Quality is unconfirmed"));
     }
 
     #[test]

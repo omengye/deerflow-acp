@@ -156,6 +156,11 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
             "turnFinished",
             json!({ "success": success, "summary": summary }),
         ),
+        DriverEvent::Diagnostic(diagnostic) => {
+            let mut wire = WireDriverEvent::new("error", Value::String(diagnostic.to_string()));
+            wire.diagnostic = Some(diagnostic);
+            return Ok(wire);
+        }
         DriverEvent::Error(error) => ("error", Value::String(error)),
         DriverEvent::ProcessExited => ("processExited", Value::Null),
     };
@@ -275,7 +280,10 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
                 DriverEvent::TurnFinished { success: finished.success, summary: finished.summary }
             }
         }
-        "error" => DriverEvent::Error(serde_json::from_value(payload)?),
+        "error" => match event.diagnostic {
+            Some(diagnostic) => DriverEvent::Diagnostic(diagnostic),
+            None => DriverEvent::Error(serde_json::from_value(payload)?),
+        },
         "processExited" => DriverEvent::ProcessExited,
         kind => bail!("daemon sent an unsupported driver event {kind:?}"),
     })

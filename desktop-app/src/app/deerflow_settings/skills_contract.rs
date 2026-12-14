@@ -84,30 +84,40 @@ impl PageNav {
         next: &str,
         field: &str,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(next.len() <= 2048, "分页游标过长");
+        anyhow::ensure!(
+            next.len() <= 2048,
+            crate::i18n::label("deerflow.skill_contract.cursor_long")
+        );
         let cursor = request[field].as_str().unwrap_or("");
         let mut query = request.clone();
         query
             .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("分页请求无效"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!(crate::i18n::label(
+                    "deerflow.skill_contract.invalid_request"
+                ))
+            })?
             .remove(field);
         if cursor.is_empty() {
             self.previous.clear();
         } else {
             anyhow::ensure!(
                 query == self.query && field == self.cursor_field,
-                "分页条件已变化，请刷新"
+                crate::i18n::label("deerflow.skill_contract.changed")
             );
             if cursor == self.next && cursor != self.cursor {
                 anyhow::ensure!(
                     self.previous.len() < 1000,
-                    "分页数量达到上限，请缩小筛选范围"
+                    crate::i18n::label("deerflow.skill_contract.limit")
                 );
                 self.previous.push(self.cursor.clone());
             } else if self.previous.last().is_some_and(|value| value == cursor) {
                 self.previous.pop();
             } else {
-                anyhow::ensure!(cursor == self.cursor, "分页游标已变化，请刷新");
+                anyhow::ensure!(
+                    cursor == self.cursor,
+                    crate::i18n::label("deerflow.skill_contract.cursor_changed")
+                );
             }
         }
         self.query = query;

@@ -1327,7 +1327,7 @@ fn send_dispatch_error(
     let outcome = hub
         .cached_response(request_id)
         .unwrap_or_else(|| ResponseOutcome::Error {
-            error: RpcError { message },
+            error: RpcError { message, diagnostic: None },
         });
     hub.cache_response(request_id, &outcome);
     let _ = outgoing.send(ServerMessage::Response {

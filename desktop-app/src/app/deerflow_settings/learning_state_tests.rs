@@ -27,17 +27,21 @@ fn diagnostic_browser() -> LearningBrowser {
 fn learning_diagnostics_keep_counts_metadata_and_unknown_reasons_visible() {
     let browser = diagnostic_browser();
     let diagnostics = browser.diagnostics.unwrap();
-    assert!(diagnostics.queue.summary().contains("失败作业 1"));
+    assert!(diagnostics.queue.summary().contains("Failed jobs 1"));
     assert!(
         diagnostics
             .queue
             .reasons_summary()
-            .contains("原任务或子任务尚未结算")
+            .contains("original task or a subtask is still pending")
     );
     assert!(learning_diagnostics::reason("future_blocker").contains("future_blocker"));
     let old = ready();
     assert!(old.status.as_ref().unwrap().queue.is_none());
-    assert!(old.status_summary.unwrap().contains("状态未知"));
+    assert!(
+        old.status_summary
+            .unwrap()
+            .contains("Unknown (not reported by the current service)")
+    );
 }
 
 #[test]
@@ -134,7 +138,7 @@ fn extraction_retry_unknown_transport_uses_read_only_diagnostics_without_replay(
             .reconciliation
             .as_ref()
             .unwrap()
-            .contains("不是原重试请求的回执")
+            .contains("cannot confirm the original retry outcome")
     );
 }
 
@@ -150,7 +154,7 @@ fn extraction_retry_receipt_must_match_original_job_and_version() {
     browser.accept(&request, json!({"job":job})).unwrap();
     assert!(browser.pending_request().is_none());
     assert!(browser.diagnostics.is_none());
-    assert!(browser.last_result.as_ref().unwrap().contains("已重新排队"));
+    assert!(browser.last_result.as_ref().unwrap().contains("requeued"));
 }
 
 fn status() -> Value {
@@ -228,7 +232,7 @@ fn learning_status_is_runtime_truth_not_an_automatic_publication_claim() {
             .status_summary
             .as_ref()
             .unwrap()
-            .contains("安全审查后自动发布")
+            .contains("publish automatically after safety review")
     );
     let mut candidate = status();
     candidate["version"] = json!("procedural-experience-v1");
@@ -239,7 +243,7 @@ fn learning_status_is_runtime_truth_not_an_automatic_publication_claim() {
             .status_summary
             .as_ref()
             .unwrap()
-            .contains("安全审查后自动发布")
+            .contains("publish automatically after safety review")
     );
     for field in ["version", "mode", "idle_seconds", "cross_session_enabled"] {
         let mut bad = status();
@@ -389,6 +393,44 @@ fn learning_workspace_history_requires_host_and_explicit_session_sharing() {
 }
 
 #[test]
+fn deerflow_learning_language_switch_preserves_selection_and_page() {
+    use crate::i18n::{AppLanguage, set_language};
+    if !crate::app::tests::locale_test_child() {
+        return;
+    }
+    let mut browser = ready();
+    let first = browser.page_request().unwrap();
+    let entries = (1..=20).map(experience).collect::<Vec<_>>();
+    read(
+        &mut browser,
+        first,
+        json!({"experiences":entries, "next_cursor":experience(20)["id"]}),
+    );
+    let next = browser.nav.request(true).unwrap();
+    read(&mut browser, next, json!({"experiences":[experience(21)]}));
+    let id = browser.rows[0].id.clone();
+    browser.select_row(&id);
+    let source = browser.source_request(&id).unwrap();
+    let title = browser.rows[0].title.clone();
+    for (language, detail) in [
+        (AppLanguage::SimplifiedChinese, "模型提取 / 质量未评估"),
+        (
+            AppLanguage::English,
+            "Extracted by the model / Quality unassessed",
+        ),
+        (AppLanguage::SimplifiedChinese, "模型提取 / 质量未评估"),
+    ] {
+        set_language(language);
+        browser.refresh_localized_text();
+        assert_eq!(browser.rows[0].title, title);
+        assert!(browser.rows[0].detail.contains(detail));
+        assert_eq!(browser.selected.as_ref(), Some(&id));
+        assert_eq!(browser.nav.page_number(), 2);
+        assert_eq!(browser.source_request(&id).as_ref(), Some(&source));
+    }
+}
+
+#[test]
 fn learning_experience_pages_are_bounded_ordered_and_commit_atomically() {
     let mut browser = ready();
     let request = browser.page_request().unwrap();
@@ -431,8 +473,12 @@ fn learning_history_preserves_unassessed_sources_and_independent_episode_counts(
         request.clone(),
         json!({"patterns":[pattern()]}),
     );
-    assert!(browser.rows[0].detail.contains("历史，未重新核验"));
-    assert!(browser.rows[0].detail.contains("质量未评估"));
+    assert!(
+        browser.rows[0]
+            .detail
+            .contains("Historical source status, not rechecked")
+    );
+    assert!(browser.rows[0].detail.contains("Quality unassessed"));
     for (field, bad) in [
         ("quality", json!("passed")),
         ("source_state", json!("checked_at_consolidation")),
@@ -484,7 +530,7 @@ fn learning_match_keeps_old_actual_reads_separate_from_fixed_head() {
         json!({"matches":[matched()]}),
     );
     let detail = &browser.rows[0].detail;
-    assert!(detail.contains(&format!("固定 head {}", "e".repeat(64))));
+    assert!(detail.contains(&format!("Pinned head {}", "e".repeat(64))));
     assert!(detail.contains(&format!("version {}", "f".repeat(64))));
     for (field, bad) in [
         ("source_state", json!("checked_at_matching")),
@@ -512,7 +558,7 @@ fn learning_match_keeps_old_actual_reads_separate_from_fixed_head() {
         request.clone(),
         json!({"matches":[unknown.clone()]}),
     );
-    assert!(browser.rows[0].detail.contains("无实际读取记录"));
+    assert!(browser.rows[0].detail.contains("No actual read recorded"));
     for name in [
         "json-audit",
         "",
@@ -556,7 +602,7 @@ fn learning_jobs_pin_pattern_not_single_episode_and_cancel_with_observed_version
             .last_result
             .as_ref()
             .unwrap()
-            .contains("已发生用量保留")
+            .contains("Prior usage")
     );
     let mut terminal = job();
     terminal["state"] = json!("completed");
@@ -582,7 +628,7 @@ fn learning_uncertain_mutations_are_never_replayed_or_cleared_by_current_state_r
             .reconciliation
             .as_ref()
             .unwrap()
-            .contains("不是原操作的幂等回执")
+            .contains("cannot confirm the original operation")
     );
     assert!(browser.control.is_none());
     browser.definitive_failure(
@@ -635,14 +681,20 @@ fn learning_cancel_reconciliation_is_bounded_and_absence_is_not_failure() {
             .reconciliation
             .as_ref()
             .unwrap()
-            .contains("不代表作业不存在")
+            .contains("does not prove the job is missing")
     );
     assert_eq!(browser.pending_request(), Some(&cancel));
     let mut cancelled = job();
     cancelled["state"] = json!("cancelled");
     cancelled["state_version"] = json!(4);
     read(&mut browser, query, json!({"jobs":[cancelled]}));
-    assert!(browser.reconciliation.as_ref().unwrap().contains("已取消"));
+    assert!(
+        browser
+            .reconciliation
+            .as_ref()
+            .unwrap()
+            .contains("Cancelled")
+    );
     assert_eq!(browser.pending_request(), Some(&cancel));
     assert!(browser.rows.is_empty());
 }
@@ -696,7 +748,11 @@ fn learning_status_uses_one_automatic_policy_and_reports_worker_readiness() {
     observed["auto_patch_enabled"] = json!(true);
     let parsed: Status = serde_json::from_value(observed.clone()).unwrap();
     parsed.validate().unwrap();
-    assert!(parsed.summary().contains("安全审查后自动发布"));
+    assert!(
+        parsed
+            .summary()
+            .contains("publish automatically after safety review")
+    );
     for (key, value) in [
         ("mode", json!("shadow")),
         ("proposal_discovery_enabled", json!(false)),
@@ -714,7 +770,7 @@ fn learning_status_uses_one_automatic_policy_and_reports_worker_readiness() {
     observed["auto_patch_enabled"] = json!(false);
     let unavailable: Status = serde_json::from_value(observed).unwrap();
     unavailable.validate().unwrap();
-    assert!(!unavailable.summary().contains("人工发布"));
+    assert!(!unavailable.summary().contains("manual publication"));
 }
 
 fn pattern_review(state_version: u64, ignored: bool, adjudication: &str) -> Value {
@@ -756,7 +812,13 @@ fn learning_review_uses_loaded_scope_revision_and_control_version() {
         .accept(&request, json!({"review":pattern_review(1, true, "")}))
         .unwrap();
     assert!(!browser.loaded);
-    assert!(browser.last_result.as_ref().unwrap().contains("消费记录"));
+    assert!(
+        browser
+            .last_result
+            .as_ref()
+            .unwrap()
+            .contains("usage records")
+    );
     assert!(browser.ignore_request().is_none());
     let legacy = pattern();
     let query = browser.page_request().unwrap();
@@ -844,9 +906,17 @@ fn learning_review_adjudication_is_not_model_or_quality_authority() {
     decision["review"] = review;
     let query = browser.page_request().unwrap();
     read(&mut browser, query, json!({"matches":[decision]}));
-    assert!(browser.rows[0].detail.contains("人工目标裁决"));
-    assert!(browser.rows[0].detail.contains("不是模型判断或质量确认"));
-    assert!(browser.rows[0].detail.contains("候选需人工发布"));
+    assert!(browser.rows[0].detail.contains("Target assessed manually"));
+    assert!(
+        browser.rows[0]
+            .detail
+            .contains("Model judgment and quality approval are unconfirmed")
+    );
+    assert!(
+        browser.rows[0]
+            .detail
+            .contains("Candidates require manual publication")
+    );
 }
 
 #[test]
@@ -886,7 +956,11 @@ fn learning_review_old_match_cannot_authorize_new_pattern_revision() {
     read(&mut browser, query, json!({"matches":[value]}));
     browser.selected = Some(matched()["id"].as_str().unwrap().to_owned());
     assert!(browser.ignore_request().is_none());
-    assert!(browser.rows[0].detail.contains("建议控制版本"));
+    assert!(
+        browser.rows[0]
+            .detail
+            .contains("Suggestion control version")
+    );
 }
 
 fn creation_retry_ready() -> LearningBrowser {
@@ -953,7 +1027,7 @@ fn learning_creation_retry_requires_fresh_complete_observation_and_explicit_key(
         browser
             .creation_retry_caption()
             .unwrap()
-            .contains("cooldown")
+            .contains("Cooldown")
     );
     browser.invalidate();
     assert!(!browser.can_begin(&request));
@@ -1046,8 +1120,8 @@ fn learning_source_selected_member_is_read_only_bounded_and_attributed() {
     }
     read(&mut browser, request.clone(), source_response(&request));
     let detail = browser.source_detail().unwrap();
-    assert!(detail.contains("读取时重建"));
-    assert!(detail.contains("不增加独立票"));
+    assert!(detail.contains("at read time"));
+    assert!(detail.contains("adds no independent votes"));
     assert!(detail.contains("verified: true"));
     assert!(browser.pending_request().is_none());
     browser.choose_pane(Pane::Jobs);
@@ -1094,8 +1168,13 @@ fn learning_source_response_rejects_wrong_binding_external_body_and_corruption()
     external["references"][1]["text"] = json!("Argument shape: {query: string}");
     external["references"][1]["truncated"] = json!(true);
     read(&mut browser, request, external);
-    assert!(browser.source_detail().unwrap().contains("无结果正文"));
-    assert!(browser.source_detail().unwrap().contains("已截断"));
+    assert!(
+        browser
+            .source_detail()
+            .unwrap()
+            .contains("Result content excluded")
+    );
+    assert!(browser.source_detail().unwrap().contains("Truncated"));
 }
 
 #[test]
@@ -1185,7 +1264,12 @@ fn learning_source_skill_read_keeps_exact_version_not_quality_or_causality() {
         "skill":matched()["actual_reads"][0], "path":"SKILL.md", "sha256":"a".repeat(64), "role_id":"lead"}));
     read(&mut browser, request.clone(), data.clone());
     assert!(browser.source_detail().unwrap().contains(&"f".repeat(64)));
-    assert!(browser.source_detail().unwrap().contains("不证明因果贡献"));
+    assert!(
+        browser
+            .source_detail()
+            .unwrap()
+            .contains("causal contribution unverified")
+    );
     data["references"][2]["skill"]["hash"] = json!("a".repeat(64));
     browser.begin(&request);
     assert!(browser.accept(&request, data).is_err());

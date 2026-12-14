@@ -715,6 +715,7 @@ pub struct TextInput {
     active_search_match: Option<usize>,
     content: SharedString,
     placeholder: SharedString,
+    placeholder_key: Option<&'static str>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -802,6 +803,7 @@ impl TextInput {
             active_search_match: None,
             content: "".into(),
             placeholder: "".into(),
+            placeholder_key: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -888,7 +890,15 @@ impl TextInput {
 
     /// Placeholder shown while the field is empty.
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder_key = None;
         self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Resolve the hint when visible so a language change never has to
+    /// recreate a focused editor, replace its text or disturb IME composition.
+    pub fn localized_placeholder(mut self, key: &'static str) -> Self {
+        self.placeholder_key = Some(key);
         self
     }
 
@@ -901,7 +911,7 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let placeholder = placeholder.into();
-        if self.placeholder != placeholder {
+        if self.placeholder_key.take().is_some() || self.placeholder != placeholder {
             self.placeholder = placeholder;
             cx.notify();
         }
@@ -2708,7 +2718,11 @@ impl Element for InputElement {
         let theme = Theme::current(cx);
         let content_is_empty = content.is_empty();
         let (display_text, text_color, selected_range, marked_range) = if content_is_empty {
-            (input.placeholder.clone(), theme.text_ghost, None, None)
+            let hint = input.placeholder_key.map_or_else(
+                || input.placeholder.clone(),
+                |key| SharedString::from(crate::i18n::label(key)),
+            );
+            (hint, theme.text_ghost, None, None)
         } else {
             (
                 content,

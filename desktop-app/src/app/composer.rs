@@ -1184,9 +1184,9 @@ impl Waku {
 
         if !picker_enabled {
             let reason = if session.is_some() {
-                "当前任务结束后可切换模型"
+                crate::i18n::label("deerflow.composer.switch_after_task")
             } else {
-                "新建会话后可选择模型"
+                crate::i18n::label("deerflow.composer.choose_after_create")
             };
             return div()
                 .id("composer-provider-model-disabled-wrapper")
@@ -1455,7 +1455,7 @@ impl Waku {
                     {
                         tr!("models.loading")
                     } else if selected_tab.provider() == Some(ProviderKind::DeerFlow) {
-                        "DeerFlow 尚未提供可切换的模型；请在模型设置中检查并应用配置。".into()
+                        crate::i18n::label("deerflow.composer.no_models").into()
                     } else {
                         tr!("models.none_reported")
                     };
@@ -1699,7 +1699,7 @@ impl Waku {
                                                 12.0,
                                                 theme.text_tertiary,
                                             ))
-                                            .child("在 DeerFlow 设置中管理模型")
+                                            .child(crate::i18n::label("deerflow.composer.manage_models"))
                                             .on_click(move |_, window, cx| {
                                                 settings_popover.close(window, cx);
                                                 let _ = settings_weak.update(cx, |this, cx| {
@@ -1832,18 +1832,18 @@ impl Waku {
             .clone()
             .unwrap_or_else(|| "default".into());
         let label = if pending {
-            "思考模式：设置中"
+            crate::i18n::label("deerflow.composer.thinking_pending")
         } else if modes.is_empty() {
             match metadata.and_then(|model| model.thinking_availability.as_deref()) {
-                Some("unconfigured") => "思考模式：未配置",
-                Some("unsupported") => "思考模式：不支持切换",
-                _ => "思考模式：能力未知",
+                Some("unconfigured") => crate::i18n::label("deerflow.composer.thinking_unconfigured"),
+                Some("unsupported") => crate::i18n::label("deerflow.composer.thinking_unsupported"),
+                _ => crate::i18n::label("deerflow.composer.thinking_unknown"),
             }
         } else {
             match selected.as_str() {
-                "on" => "思考模式：开启",
-                "off" => "思考模式：关闭",
-                _ => "思考模式：跟随模型默认",
+                "on" => crate::i18n::label("deerflow.composer.thinking_on"),
+                "off" => crate::i18n::label("deerflow.composer.thinking_off"),
+                _ => crate::i18n::label("deerflow.composer.thinking_default"),
             }
         };
         let disabled = pending
@@ -1879,9 +1879,9 @@ impl Waku {
                             let mode = option.id.clone();
                             let weak = weak.clone();
                             let label = match mode.as_str() {
-                                "on" => "开启思考",
-                                "off" => "关闭思考",
-                                _ => "跟随模型默认",
+                                "on" => crate::i18n::label("deerflow.composer.enable_thinking"),
+                                "off" => crate::i18n::label("deerflow.composer.disable_thinking"),
+                                _ => crate::i18n::label("deerflow.composer.model_default"),
                             };
                             MenuItem::new(label, move |_, cx| {
                                 let _ = weak.update(cx, |this, cx| {
@@ -2424,7 +2424,7 @@ impl Waku {
         if let Some(id) = self.state.selected_session
             && self.local_session_unavailable(id)
         {
-            self.local_action_notice = Some((id, "本地连接正在恢复，草稿已保留。"));
+            self.local_action_notice = Some((id, "deerflow.composer.draft_reconnecting"));
             cx.notify();
             return None;
         }
@@ -2439,7 +2439,7 @@ impl Waku {
                     .get(&session.id)
                     .is_some_and(|runtime| runtime.deerflow_options_pending)
         }) {
-            self.show_toast("会话设置切换尚未确认，请稍后发送。草稿已保留。");
+            self.show_toast(crate::i18n::label("deerflow.composer.settings_pending"));
             cx.notify();
             return None;
         }
@@ -2932,11 +2932,11 @@ impl Waku {
         let can_send = has_draft && !no_providers && !recovery_notice && !uncertain;
         let action_notice = self.local_action_notice.filter(|(id, _)| Some(*id) == self.state.selected_session);
         let message = if uncertain {
-            Some("消息的发送结果待确认，请查看会话记录。")
-        } else if let Some((_, message)) = action_notice {
-            Some(message)
+            Some(crate::i18n::label("deerflow.composer.delivery_unknown"))
+        } else if let Some((_, key)) = action_notice {
+            Some(crate::i18n::label(key))
         } else if recovery_notice {
-            Some("正在重新连接本地服务…")
+            Some(crate::i18n::label("deerflow.composer.reconnecting"))
         } else if let Some(runtime) = self.selected_runtime() {
             runtime.pending_action_notice()
         } else {

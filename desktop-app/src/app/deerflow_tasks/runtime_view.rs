@@ -17,9 +17,9 @@ enum TodoStatus {
 impl TodoStatus {
     fn label(self) -> &'static str {
         match self {
-            Self::Pending => "待执行",
-            Self::InProgress => "进行中",
-            Self::Completed => "已完成",
+            Self::Pending => crate::i18n::label("deerflow.overview.pending"),
+            Self::InProgress => crate::i18n::label("deerflow.overview.active"),
+            Self::Completed => crate::i18n::label("deerflow.tasks.completed"),
         }
     }
 
@@ -99,7 +99,7 @@ impl TodoProgress {
             .iter()
             .filter(|row| row.status == TodoStatus::InProgress)
             .count();
-        let summary = format!("{completed}/{} 已完成 · {running} 进行中", rows.len()).into();
+        let summary = tr!("deerflow.overview.todo_summary", completed = completed, total = rows.len(), running = running).into();
         Some(Self {
             rows,
             completed,
@@ -151,7 +151,7 @@ impl Default for RuntimeView {
             todos: None,
             activity: None,
             agent_rows: Vec::new(),
-            agent_summary: "尚无子 Agent".into(),
+            agent_summary: crate::i18n::label("deerflow.overview.no_agents").into(),
             latest_root: None,
             rows: vec![
                 OverviewRow::Settings,
@@ -243,6 +243,20 @@ impl RuntimeView {
         }
     }
 
+    pub(super) fn refresh_localized_text(&mut self, nodes: &BTreeMap<Key, Rc<CachedNode>>) {
+        if let Some(todos) = &mut self.todos {
+            let running = todos.rows.iter().filter(|row| row.status == TodoStatus::InProgress).count();
+            todos.summary = tr!(
+                "deerflow.overview.todo_summary",
+                completed = todos.completed,
+                total = todos.rows.len(),
+                running = running
+            ).into();
+        }
+        self.rebuild_agents(nodes);
+        self.list.remeasure_items(0..self.rows.len());
+    }
+
     pub(super) fn rebuild_agents(&mut self, nodes: &BTreeMap<Key, Rc<CachedNode>>) {
         self.latest_root = nodes
             .iter()
@@ -279,11 +293,11 @@ impl RuntimeView {
             counts[agent_rank(&nodes[key].node)] += 1;
         }
         self.agent_summary = if rows.is_empty() {
-            "尚无子 Agent".into()
+            crate::i18n::label("deerflow.overview.no_agents").into()
         } else {
             counts
                 .into_iter()
-                .zip(["执行", "等待", "排队", "失败", "完成", "取消", "状态未确认"])
+                .zip([crate::i18n::label("deerflow.overview.running"), crate::i18n::label("deerflow.overview.waiting"), crate::i18n::label("deerflow.overview.queued"), crate::i18n::label("deerflow.tasks.failed"), crate::i18n::label("deerflow.overview.completed"), crate::i18n::label("deerflow.tasks.cancelled"), crate::i18n::label("deerflow.overview.unconfirmed")])
                 .filter(|(count, _)| *count > 0)
                 .map(|(count, label)| format!("{count} {label}"))
                 .collect::<Vec<_>>()
@@ -439,7 +453,7 @@ mod tests {
             .map(|key| key.1.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["new-live", "old-live", "new-wait", "new-done"]);
-        assert!(view.agent_summary.contains("2 执行 · 1 等待"));
+        assert!(view.agent_summary.contains("2 running · 1 waiting"));
         view.list.scroll_to(gpui::ListOffset {
             item_ix: view.agent_heading_index() + 3,
             offset_in_item: px(17.0),
@@ -499,21 +513,21 @@ fn activity_summary(item: &ActivityItem) -> ActivitySnapshot {
 
 fn main_status(session: &AgentSession, phase: Option<StreamPhase>) -> &'static str {
     match session.status {
-        SessionStatus::Connecting => "正在连接",
+        SessionStatus::Connecting => crate::i18n::label("deerflow.overview.connecting"),
         SessionStatus::Working => match phase {
-            Some(StreamPhase::Reasoning) => "思考中",
-            Some(StreamPhase::Text) => "生成回复中",
-            _ => "执行中",
+            Some(StreamPhase::Reasoning) => crate::i18n::label("deerflow.overview.thinking"),
+            Some(StreamPhase::Text) => crate::i18n::label("deerflow.overview.generating"),
+            _ => crate::i18n::label("deerflow.tasks.running"),
         },
-        SessionStatus::Waiting => "等待你的审批或回复",
-        SessionStatus::Background => "等待后台任务",
-        SessionStatus::Failed => "执行失败",
+        SessionStatus::Waiting => crate::i18n::label("deerflow.overview.approval"),
+        SessionStatus::Background => crate::i18n::label("deerflow.overview.background"),
+        SessionStatus::Failed => crate::i18n::label("deerflow.external_tasks.failed"),
         SessionStatus::Idle => match session.turns.last().map(|turn| turn.status) {
-            Some(TurnStatus::Completed) => "已完成",
-            Some(TurnStatus::Interrupted) => "已中断",
-            Some(TurnStatus::Failed) => "执行失败",
-            Some(TurnStatus::Running) => "运行状态待同步",
-            None => "等待任务",
+            Some(TurnStatus::Completed) => crate::i18n::label("deerflow.tasks.completed"),
+            Some(TurnStatus::Interrupted) => crate::i18n::label("deerflow.overview.interrupted"),
+            Some(TurnStatus::Failed) => crate::i18n::label("deerflow.external_tasks.failed"),
+            Some(TurnStatus::Running) => crate::i18n::label("deerflow.overview.pending_sync"),
+            None => crate::i18n::label("deerflow.settings.waiting"),
         },
     }
 }
@@ -589,7 +603,7 @@ impl Waku {
             .filter(|session| session.provider == ProviderKind::DeerFlow)
             .map(|session| session.id)
         else {
-            return task_text("请选择 DeerFlow 会话", theme).into_any_element();
+            return task_text(crate::i18n::label("deerflow.tasks.select_chat"), theme).into_any_element();
         };
         let view = &mut self
             .deerflow_tasks
@@ -676,7 +690,7 @@ impl Waku {
                 .gap(px(6.0))
                 .child(task_button(
                     "df-runtime-management",
-                    "任务详情与管理",
+                    crate::i18n::label("deerflow.overview.manage"),
                     false,
                     cx,
                     move |this, _, cx| {
@@ -691,11 +705,11 @@ impl Waku {
         panel = panel.child(
             task_text(
                 if disconnected {
-                    "运行状态未连接；Todo 来自当前对话记录。"
+                    crate::i18n::label("deerflow.overview.offline")
                 } else if browser.is_some_and(|browser| !browser.capabilities.tree) {
-                    "Todo 实时更新 · 当前服务未提供 Agent 状态"
+                    crate::i18n::label("deerflow.overview.todos_only")
                 } else {
-                    browser.map_or("正在读取任务状态…", TaskBrowser::sync_status)
+                    browser.map_or(crate::i18n::label("deerflow.tasks.loading"), TaskBrowser::sync_status)
                 },
                 theme,
             )
@@ -719,7 +733,7 @@ impl Waku {
             .map(|root| root.node.model.as_str())
             .filter(|model| !model.is_empty())
             .or(session.model.as_deref())
-            .unwrap_or("默认模型");
+            .unwrap_or(crate::i18n::label("deerflow.provider.default"));
         let mut main = div()
             .flex_none()
             .p(px(10.0))
@@ -728,20 +742,20 @@ impl Waku {
             .border_color(theme.border)
             .bg(theme.raised)
             .child(heading(
-                &format!("主 Agent · {}", main_status(session, phase)),
+                &tr!("deerflow.overview.main_agent", status = main_status(session, phase)),
                 theme,
             ))
             .child(task_text(model.to_owned(), theme));
         if let Some(activity) = view.and_then(|view| view.activity.as_ref()) {
             let label = if activity.failed {
-                "工具失败"
+                crate::i18n::label("deerflow.overview.tool_failed")
             } else if !activity.complete
                 && session.status.is_busy()
                 && phase == Some(StreamPhase::Activity)
             {
-                "正在执行"
+                crate::i18n::label("deerflow.overview.executing")
             } else {
-                "最近活动"
+                crate::i18n::label("deerflow.overview.activity")
             };
             main = main
                 .child(task_text(format!("{label} · {}", activity.subject), theme).line_clamp(2));
@@ -763,14 +777,14 @@ impl Waku {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(heading("Todo 进度", theme));
+            .child(heading(crate::i18n::label("deerflow.overview.progress"), theme));
         if let Some(todos) = self
             .deerflow_tasks
             .get(&session_id)
             .and_then(|b| b.runtime_view.todos.as_ref())
         {
             if todos.rows.is_empty() {
-                panel = panel.child(task_text("当前 Todo 列表为空。", theme));
+                panel = panel.child(task_text(crate::i18n::label("deerflow.overview.empty"), theme));
             } else {
                 panel = panel.child(task_text(todos.summary.clone(), theme)).child(
                     div()
@@ -790,7 +804,7 @@ impl Waku {
             }
         } else {
             panel = panel.child(task_text(
-                "当前任务尚未上报 Todo；Agent 制定计划后会显示进度。",
+                crate::i18n::label("deerflow.overview.unreported"),
                 theme,
             ));
         }
@@ -810,27 +824,27 @@ impl Waku {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(heading("子 Agent", theme));
+            .child(heading(crate::i18n::label("deerflow.overview.agents"), theme));
         if let Some(view) = view {
             panel = panel.child(task_text(view.agent_summary.clone(), theme));
             if browser.is_some_and(|browser| {
                 browser.has_more || browser.partial_view || browser.root_filter.is_some()
             }) {
                 panel = panel.child(task_text(
-                    "当前 Agent 列表不完整，可在任务详情与管理中加载更多。",
+                    crate::i18n::label("deerflow.overview.partial"),
                     theme,
                 ));
             }
             if view.agent_rows.is_empty() {
                 panel = panel.child(task_text(
                     if browser.is_none_or(|browser| !browser.loaded || browser.stale) {
-                        "子 Agent 状态尚未同步。"
+                        crate::i18n::label("deerflow.overview.stale")
                     } else if browser.is_some_and(|browser| {
                         browser.has_more || browser.partial_view || browser.root_filter.is_some()
                     }) {
-                        "已读取的记录中暂无子 Agent，完整列表仍待加载。"
+                        crate::i18n::label("deerflow.overview.not_loaded")
                     } else {
-                        "尚未委派子任务，当前由主 Agent 执行。"
+                        crate::i18n::label("deerflow.overview.none")
                     },
                     theme,
                 ));
@@ -887,7 +901,7 @@ impl Waku {
             node_id: key.1.clone(),
         };
         let context = cached.runtime_context.as_ref();
-        let context_label = context.map_or_else(|| "上下文 —".into(), |(label, _)| label.clone());
+        let context_label = context.map_or_else(|| crate::i18n::label("deerflow.overview.context").into(), |(label, _)| label.clone());
         let context_text = task_text(context_label, theme)
             .id(SharedString::from(format!(
                 "df-runtime-context-{}-{}", key.0, key.1

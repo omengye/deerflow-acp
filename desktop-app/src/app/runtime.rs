@@ -1886,7 +1886,7 @@ impl Waku {
             .iter()
             .find(|session| session.id == session_id)
         else {
-            self.fail_deerflow_budget_connection(session_id, "会话已不存在".into());
+            self.fail_deerflow_budget_connection(session_id, crate::i18n::label("deerflow.runtime.chat_gone").into());
             return;
         };
         if !session.provider.is_available() {
@@ -1931,7 +1931,7 @@ impl Waku {
                         return Ok(PreparedIdleRuntime::Attached(session, prepared));
                     }
                     if waku_client::WorkspaceClient::has_pending_history(session_id) {
-                        anyhow::bail!("会话历史操作的结果尚未确认，请重试原回合的分叉或回退操作");
+                        anyhow::bail!(crate::i18n::label("deerflow.runtime.history_unknown"));
                     }
                     prepare_submission(
                         workspace_client,
@@ -2753,7 +2753,7 @@ impl Waku {
 
     fn restore_unsent_turn(&mut self, session_id: Uuid, turn_id: Option<Uuid>, submission: ComposerSubmission, cx: &mut Context<Self>) {
         self.submission_preparations.remove(&session_id);
-        self.local_action_notice = Some((session_id, "本地连接已变更，消息尚未发送，草稿已保留。"));
+        self.local_action_notice = Some((session_id, "deerflow.runtime.connection_changed"));
         if let Some(session) = self.state.session_mut(session_id)
             && let Some(turn_id) = turn_id
             && session.active_turn_id() == Some(turn_id)
@@ -2898,6 +2898,7 @@ impl Waku {
                         | DriverEvent::ConversationCapability { .. }
                         | DriverEvent::SteeringUpdated(_)
                         | DriverEvent::TurnFinished { .. } | DriverEvent::TurnCancelled
+                        | DriverEvent::Diagnostic(_)
                         | DriverEvent::Error(_)
                         | DriverEvent::ProcessExited
                 );

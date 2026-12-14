@@ -71,7 +71,7 @@ fn mentions<'a>(
                         .starts_with(|c: char| c.is_ascii_alphanumeric() || "-_".contains(c))
             })
             .max_by_key(|m| m.name.len())
-            .ok_or_else(|| "请从 @ 列表中选择当前团队的成员".to_owned())?;
+            .ok_or_else(|| crate::i18n::label("deerflow.team.choose_member").to_owned())?;
         result.push((at..start + member.name.len(), member));
     }
     Ok(result)
@@ -81,7 +81,7 @@ fn mentions<'a>(
 /// An empty list lets it choose participants from the conversation or team.
 pub(super) fn participants(body: &str, members: &[&MemberInfo]) -> Result<Vec<String>, String> {
     if members.is_empty() {
-        return Err("请先添加团队成员".to_owned());
+        return Err(crate::i18n::label("deerflow.team.add_first").to_owned());
     }
     let found = mentions(body, members)?;
     let mut ids = Vec::new();
@@ -102,7 +102,7 @@ pub(super) fn participants(body: &str, members: &[&MemberInfo]) -> Result<Vec<St
             .trim_matches(|c: char| c.is_whitespace() || ",，、:：".contains(c))
             .is_empty()
     {
-        return Err("请描述希望团队完成的任务".to_owned());
+        return Err(crate::i18n::label("deerflow.team.describe").to_owned());
     }
     Ok(ids)
 }

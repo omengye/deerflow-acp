@@ -545,6 +545,8 @@ pub enum Event {
         command: Command,
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::diagnostic::optional")]
+        diagnostic: Option<crate::Diagnostic>,
     },
 }
 
@@ -583,6 +585,7 @@ mod tests {
             command: command.clone(),
             code: "-32021".into(),
             message: "refresh".into(),
+            diagnostic: None,
         });
         let wire = crate::event_to_wire(event).unwrap();
         assert_eq!(wire.kind, "deerflowTasks");

@@ -87,11 +87,11 @@ impl CatalogSkill {
                 } else {
                     self.head.version.is_empty() && !self.head.enabled
                 }),
-            "技能响应缺少有效来源或版本"
+            crate::i18n::label("deerflow.skill_center.invalid_source")
         );
         anyhow::ensure!(
             self.record.is_object() == self.head.exists,
-            "技能条目状态不一致"
+            crate::i18n::label("deerflow.skill_center.inconsistent")
         );
         if !self.export.is_null() {
             let export_head: Head = serde_json::from_value(self.export["head"].clone())?;
@@ -100,7 +100,7 @@ impl CatalogSkill {
                 export_head == self.head
                     && export_target == self.target
                     && self.export["stateToken"].as_str().is_some_and(digest),
-                "导出状态与技能版本不一致"
+                crate::i18n::label("deerflow.skill_center.export_mismatch")
             );
         }
         Ok(())
@@ -361,7 +361,7 @@ impl SkillBrowser {
         let mut page: CatalogPage = serde_json::from_value(data)?;
         anyhow::ensure!(
             page.skills.len() <= PAGE_SIZE && page.sources.len() <= 32,
-            "技能目录超出分页限制"
+            crate::i18n::label("deerflow.skill_center.catalog_limit")
         );
         for skill in &page.skills {
             skill.validate()?;
@@ -390,9 +390,9 @@ impl SkillBrowser {
         if mutation(request) {
             let mut expected: Head = serde_json::from_value(request["expected_head"].clone())?;
             if request["operation"] == "skill.set_enabled" {
-                let enabled = request["enabled"]
-                    .as_bool()
-                    .ok_or_else(|| anyhow::anyhow!("启停请求无效"))?;
+                let enabled = request["enabled"].as_bool().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.skill_center.toggle_invalid"))
+                })?;
                 if !expected.managed || expected.enabled != enabled {
                     expected.state_version += 1;
                     expected.managed = true;
@@ -409,13 +409,16 @@ impl SkillBrowser {
             let applied: Head = serde_json::from_value(data["applied_head"].clone())?;
             anyhow::ensure!(
                 applied == expected && data["replayed"].is_boolean(),
-                "技能操作响应缺少原请求结果"
+                crate::i18n::label("deerflow.skill_center.missing_result")
             );
         }
         let detail: CatalogDetail = serde_json::from_value(data)?;
         detail.skill.validate()?;
         let target: Target = serde_json::from_value(request["target"].clone())?;
-        anyhow::ensure!(target == detail.skill.target, "技能响应与请求来源不一致");
+        anyhow::ensure!(
+            target == detail.skill.target,
+            crate::i18n::label("deerflow.skill_center.source_mismatch")
+        );
         let removed = request["operation"] == "skill.delete" && !detail.skill.head.exists;
         let show_deleted = self
             .catalog_nav
@@ -452,10 +455,7 @@ impl SkillBrowser {
     fn record_source_review_failure(&mut self, request: &Value, code: &str) {
         if request["operation"] == "proposal.source_review" {
             if let Some(id) = request["proposal_id"].as_str() {
-                self.source_review_feedback = Some((
-                    id.to_owned(),
-                    publication_state::source_review_error(code).into(),
-                ));
+                self.source_review_feedback = Some((id.to_owned(), code.to_owned()));
             }
         }
     }
@@ -478,18 +478,23 @@ impl SkillBrowser {
         let history = request["operation"] == "proposal.history";
         let rows = data[if history { "revisions" } else { "proposals" }]
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("技能列表响应缺少条目"))?;
-        anyhow::ensure!(rows.len() <= PAGE_SIZE, "技能列表超出分页限制");
+            .ok_or_else(|| {
+                anyhow::anyhow!(crate::i18n::label("deerflow.skill_center.missing_items"))
+            })?;
+        anyhow::ensure!(
+            rows.len() <= PAGE_SIZE,
+            crate::i18n::label("deerflow.skill_center.page_limit")
+        );
         for row in rows {
             let target: Target = serde_json::from_value(row["target"].clone())?;
             anyhow::ensure!(
                 !target.name.is_empty() && digest(&target.source_identity),
-                "技能列表来源无效"
+                crate::i18n::label("deerflow.skill_center.source_invalid")
             );
             if history {
                 anyhow::ensure!(
                     row["version"].as_u64().is_some_and(|v| v > 0),
-                    "发布修订无效"
+                    crate::i18n::label("deerflow.skill_center.revision_invalid")
                 );
             } else {
                 if !row["disposition"].is_null() {
@@ -498,13 +503,13 @@ impl SkillBrowser {
                             && row["disposition"]["reason"]
                                 .as_str()
                                 .is_some_and(|r| !r.is_empty() && r.len() <= 128),
-                        "候选处理状态无效"
+                        crate::i18n::label("deerflow.skill_center.candidate_invalid")
                     );
                 }
                 anyhow::ensure!(
                     row["id"].as_str().is_some_and(|v| !v.is_empty())
                         && row["state_version"].as_u64().is_some_and(|v| v > 0),
-                    "提案版本无效"
+                    crate::i18n::label("deerflow.skill_center.proposal_invalid")
                 );
             }
         }
@@ -614,12 +619,12 @@ impl SkillBrowser {
     pub(super) fn learning_target_caption(&self) -> Option<String> {
         let detail = self.selected.as_ref()?;
         (!self.catalog_stale).then(|| {
-            format!(
-                "{} / {} · head {} · 状态版本 {}",
-                detail.skill.target.source_id,
-                detail.skill.target.name,
-                detail.skill.head.version,
-                detail.skill.head.state_version
+            tr!(
+                "deerflow.skill_center.version",
+                source = detail.skill.target.source_id,
+                name = detail.skill.target.name,
+                head = detail.skill.head.version,
+                version = detail.skill.head.state_version
             )
         })
     }
@@ -627,42 +632,60 @@ impl SkillBrowser {
 
 pub(super) fn proposal_disposition_label(proposal: &Value) -> &str {
     match proposal["publication"]["state"].as_str() {
-        Some("blocked") => return "已批准 · 发布被阻止",
-        Some("approved_pending") => return "已批准 · 待发布",
-        Some("needs_reconciliation" | "publishing") => return "已批准 · 发布待恢复",
-        Some("published") => return "已发布",
+        Some("blocked") => return crate::i18n::label("deerflow.skill_center.approved_blocked"),
+        Some("approved_pending") => {
+            return crate::i18n::label("deerflow.skill_center.approved_pending");
+        }
+        Some("needs_reconciliation" | "publishing") => {
+            return crate::i18n::label("deerflow.skill_center.approved_resume");
+        }
+        Some("published") => return crate::i18n::label("deerflow.skill_center.published"),
         _ => {}
     }
     match proposal["status"].as_str() {
-        Some("stale") => return "状态冲突 · 未发布",
-        Some("failed") => return "处理失败 · 未发布",
-        Some("rejected") => return "已拒绝",
+        Some("stale") => return crate::i18n::label("deerflow.skill_center.conflict"),
+        Some("failed") => return crate::i18n::label("deerflow.skill_center.failed"),
+        Some("rejected") => return crate::i18n::label("deerflow.skill_center.rejected"),
         _ => {}
     }
     if proposal["publication_policy"] == "security_only" {
         return match proposal["status"].as_str() {
-            Some("validating") => "安全审查中",
-            Some("pending_review" | "publishing") => "安全审查已通过，正在发布",
-            Some("published") => "已发布",
-            _ => "等待宿主状态",
+            Some("validating") => crate::i18n::label("deerflow.skill_center.reviewing"),
+            Some("pending_review" | "publishing") => {
+                crate::i18n::label("deerflow.skill_center.publishing")
+            }
+            Some("published") => crate::i18n::label("deerflow.skill_center.published"),
+            _ => crate::i18n::label("deerflow.skill_center.waiting_host"),
         };
     }
     match proposal["disposition"]["reason"].as_str() {
-        Some("waiting_evidence") => "等待独立证据 · 可自愿提前审核",
-        Some("automatic_checks") => "后台检查中",
-        Some("waiting_observation") => "等待当前版本观察结束",
-        Some("waiting_quota") => "等待自动采用额度",
-        Some("learning_authorization_required") => "需要经验来源授权",
-        Some("blocked_scope_or_coverage") => "范围或可信覆盖需要确认",
-        Some("script_package_requires_review") => "含脚本，需要人工确认",
-        Some("improvement_not_proven") => "改善不足或元数据超范围",
-        Some("change_size_exceeded") => "修改规模超出自动采用范围",
-        Some("configuration_requires_review") => "配置已变化，请核对后重新生成",
-        Some("source_authorization_required") => "来源授权需要确认",
-        Some("validation_requires_review") => "验证不完整或已失效，请核对；不能绕过检查",
-        Some("manual_review") => "需要人工确认",
-        Some(_) => "需要核对生成或来源证据",
-        None => "尚无宿主分类，请刷新核对",
+        Some("waiting_evidence") => crate::i18n::label("deerflow.skill_center.waiting_evidence"),
+        Some("automatic_checks") => crate::i18n::label("deerflow.skill_center.checking"),
+        Some("waiting_observation") => crate::i18n::label("deerflow.skill_center.observing"),
+        Some("waiting_quota") => crate::i18n::label("deerflow.skill_center.waiting_quota"),
+        Some("learning_authorization_required") => {
+            crate::i18n::label("deerflow.skill_center.experience_permission")
+        }
+        Some("blocked_scope_or_coverage") => {
+            crate::i18n::label("deerflow.skill_center.scope_confirmation")
+        }
+        Some("script_package_requires_review") => {
+            crate::i18n::label("deerflow.skill_center.script_confirmation")
+        }
+        Some("improvement_not_proven") => crate::i18n::label("deerflow.skill_center.improvement"),
+        Some("change_size_exceeded") => crate::i18n::label("deerflow.skill_center.change_size"),
+        Some("configuration_requires_review") => {
+            crate::i18n::label("deerflow.skill_center.configuration_changed")
+        }
+        Some("source_authorization_required") => {
+            crate::i18n::label("deerflow.skill_center.confirm_source")
+        }
+        Some("validation_requires_review") => {
+            crate::i18n::label("deerflow.skill_center.validation")
+        }
+        Some("manual_review") => crate::i18n::label("deerflow.skill_center.manual"),
+        Some(_) => crate::i18n::label("deerflow.skill_center.verify_evidence"),
+        None => crate::i18n::label("deerflow.skill_center.unclassified"),
     }
 }
 
@@ -677,7 +700,7 @@ pub(super) fn validate_proposal(
         proposal["id"] == request["proposal_id"]
             && proposal["state_version"].as_u64().is_some_and(|v| v > 0)
             && digest(&target.source_identity),
-        "提案响应缺少已观察版本或来源"
+        crate::i18n::label("deerflow.skill_center.missing_version")
     );
     behavior::BehaviorView::parse(proposal)
 }
@@ -697,24 +720,39 @@ impl Waku {
         let learning = learning_state::mutation(request);
         let review = learning_state::review_mutation(request);
         let mut group = df_group(theme).child(df_label(
-            "操作结果待确认",
+            crate::i18n::label("deerflow.skill_center.pending"),
             if review {
-                format!("原会话 {}\n操作 {}\n原控制条件 {}\n人工控制与显式创建重试保存请求键回执。只可向原服务数据目录重发完整原请求；不能改目标、版本或请求键。回执是原操作结果，不代表当前状态。",
-                    request["session_id"].as_str().unwrap_or(""), request["operation"].as_str().unwrap_or(""),
-                    if request["operation"] == "skill.learning.creation_retry.enqueue" { &request["retry"] } else { &request["review"] })
+                tr!(
+                    "deerflow.skill_center.manual_receipt",
+                    chat = request["session_id"].as_str().unwrap_or(""),
+                    action = request["operation"].as_str().unwrap_or(""),
+                    conditions = if request["operation"] == "skill.learning.creation_retry.enqueue"
+                    {
+                        &request["retry"]
+                    } else {
+                        &request["review"]
+                    }
+                )
             } else if learning {
-                format!("原会话 {}\n操作 {}\n授权条件 {}\n学习操作没有请求键回执，不能把重发当作安全核对。原请求结果未明时，禁止新修改；当前状态核对仅限原服务数据目录。",
-                    request["session_id"].as_str().unwrap_or(""), request["operation"].as_str().unwrap_or(""),
-                    if request["operation"] == "skill.learning.control.set" { request["control"].to_string() } else { request["expected_state_version"].to_string() })
+                tr!(
+                    "deerflow.skill_center.learning_receipt",
+                    chat = request["session_id"].as_str().unwrap_or(""),
+                    action = request["operation"].as_str().unwrap_or(""),
+                    conditions = if request["operation"] == "skill.learning.control.set" {
+                        request["control"].to_string()
+                    } else {
+                        request["expected_state_version"].to_string()
+                    }
+                )
             } else {
-                "保留了原请求和版本条件。重试使用同一请求键；状态冲突时请刷新核对结果。".to_owned()
+                crate::i18n::label("deerflow.skill_center.retry_hint").to_owned()
             }, theme));
         if learning {
             if review {
                 let retry = request.clone();
                 group = group.child(df_button(
                     "df-learning-review-retry",
-                    "核对 / 重试原人工操作",
+                    crate::i18n::label("deerflow.skill_center.retry_manual"),
                     unavailable || !browser.can_begin_at(&retry, &state.status),
                     false,
                     theme,
@@ -724,7 +762,7 @@ impl Waku {
             } else if let Some(query) = browser.learning.reconciliation_request() {
                 group = group.child(df_button(
                     "df-learning-reconcile",
-                    "核对原会话当前状态",
+                    crate::i18n::label("deerflow.skill_center.check_chat"),
                     unavailable || !browser.can_begin_at(&query, &state.status),
                     false,
                     theme,
@@ -732,19 +770,36 @@ impl Waku {
                     move |this, _, cx| this.deerflow_request("manage", query.clone(), cx),
                 ));
             } else {
-                group = group.child(df_label("任务边界结果无法通过查询确认",
-                    "当前服务没有 episode.start 的幂等回执或当前边界查询。不要重发同一操作；结束待确认状态只恢复界面操作，不证明原请求失败，也不新增边界。", theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.skill_center.boundary_unknown"),
+                    crate::i18n::label("deerflow.skill_center.boundary_hint"),
+                    theme,
+                ));
             }
             if let Some(result) = &browser.learning.reconciliation {
-                group = group.child(df_label("当前状态核对", result.clone(), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.skill_center.check_state"),
+                    result.clone(),
+                    theme,
+                ));
             }
-            group = group.child(df_button("df-learning-end-unresolved",
-                if browser.learning_acknowledgment { "确认结束待确认状态（不重发）" } else { "我已核对，结束待确认状态" },
-                unavailable, browser.learning_acknowledgment, theme, cx, |this, _, cx| {
+            group = group.child(df_button(
+                "df-learning-end-unresolved",
+                if browser.learning_acknowledgment {
+                    crate::i18n::label("deerflow.skill_center.confirm_clear")
+                } else {
+                    crate::i18n::label("deerflow.skill_center.clear")
+                },
+                unavailable,
+                browser.learning_acknowledgment,
+                theme,
+                cx,
+                |this, _, cx| {
                     if this.deerflow_settings.skill_browser.learning_acknowledgment {
                         this.deerflow_settings.skill_browser.abandon_retry();
                         this.deerflow_settings.confirm_manage = None;
-                        this.deerflow_settings.notice = Some("已结束界面的待确认状态，没有重发、撤销或证明原操作失败。请刷新当前会话设置后继续。".into());
+                        this.deerflow_settings.notice =
+                            Some(crate::i18n::label("deerflow.skill_center.cleared").into());
                     } else {
                         this.deerflow_settings.skill_browser.learning_acknowledgment = true;
                     }
@@ -755,7 +810,7 @@ impl Waku {
             group = group
                 .child(df_button(
                     "df-skill-retry",
-                    "重试原操作",
+                    crate::i18n::label("deerflow.skill_center.retry"),
                     unavailable || !browser.can_begin_at(&retry, &state.status),
                     false,
                     theme,
@@ -764,7 +819,7 @@ impl Waku {
                 ))
                 .child(df_button(
                     "df-skill-dismiss-retry",
-                    "结束重试并刷新",
+                    crate::i18n::label("deerflow.skill_center.end_retry"),
                     unavailable,
                     false,
                     theme,
@@ -805,31 +860,31 @@ impl Waku {
         let evaluation = &proposal["evaluation"];
         let security_only = proposal["publication_policy"] == "security_only";
         let check = |value: &Value| match value.as_str().unwrap_or("") {
-            "passed" => "通过",
-            "failed" => "未通过",
-            "not_run" => "未执行",
-            "unavailable" => "未能完成",
-            _ => "未完成",
+            "passed" => crate::i18n::label("deerflow.probe.passed"),
+            "failed" => crate::i18n::label("deerflow.probe.failed"),
+            "not_run" => crate::i18n::label("deerflow.receipts.not_executed"),
+            "unavailable" => crate::i18n::label("deerflow.skill_center.incomplete"),
+            _ => crate::i18n::label("deerflow.skill_center.unfinished"),
         };
         let mut group = div()
             .flex()
             .flex_col()
             .gap(px(6.0))
             .child(df_label(
-                "提案状态",
-                format!(
-                    "{} · 状态版本 {} · 更新于 {}",
-                    text(&proposal["status"]),
-                    proposal["state_version"],
-                    text(&proposal["updated_at"])
+                crate::i18n::label("deerflow.skill_center.proposal_status"),
+                tr!(
+                    "deerflow.skill_center.updated",
+                    status = text(&proposal["status"]),
+                    version = proposal["state_version"],
+                    time = text(&proposal["updated_at"])
                 ),
                 theme,
             ))
             .child(df_label(
                 if security_only {
-                    "安全审查"
+                    crate::i18n::label("deerflow.skill_center.safety")
                 } else {
-                    "历史评测报告"
+                    crate::i18n::label("deerflow.skill_center.past_report")
                 },
                 if security_only {
                     format!(
@@ -838,18 +893,18 @@ impl Waku {
                         text(&evaluation["validator_version"])
                     )
                 } else {
-                    format!(
-                        "内容检查 {} · 行为评测 {} · 规则版本 {}",
-                        check(&evaluation["security"]),
-                        check(&evaluation["behavior"]),
-                        text(&evaluation["validator_version"])
+                    tr!(
+                        "deerflow.skill_center.checks",
+                        content = check(&evaluation["security"]),
+                        behavior = check(&evaluation["behavior"]),
+                        version = text(&evaluation["validator_version"])
                     )
                 },
                 theme,
             ));
         if let Some(reviewer) = proposal["reviewed_by"].as_str().filter(|s| !s.is_empty()) {
             group = group.child(df_label(
-                "审查记录",
+                crate::i18n::label("deerflow.skill_center.review_history"),
                 format!(
                     "{reviewer} · {}\n{}",
                     text(&proposal["reviewed_at"]),
@@ -859,23 +914,41 @@ impl Waku {
             ));
         }
         if proposal["script_review_required"] == true {
-            group = group.child(df_label("脚本未进行真实隔离执行验证", "候选暂不能发布，需在隔离环境中完成脚本执行验证。缺少环境时等待运行条件，静态检查和模拟测试不能代替真实执行。", theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.skill_center.scripts_pending"),
+                crate::i18n::label("deerflow.skill_center.scripts_hint"),
+                theme,
+            ));
         }
         if proposal["validation_failure"].is_object() {
             let failure = &proposal["validation_failure"];
-            group = group.child(df_label("审核失败诊断", format!("阶段：{} · 原因：{} · 细分：{}\n审核响应字节数：{}；仅保留摘要，不显示原始模型响应。", text(&failure["stage"]), text(&failure["code"]), text(&failure["detail_code"]), failure["response_bytes"]), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.skill_center.review_failure"),
+                tr!(
+                    "deerflow.skill_center.failure_detail",
+                    stage = text(&failure["stage"]),
+                    reason = text(&failure["code"]),
+                    detail = text(&failure["detail_code"]),
+                    bytes = failure["response_bytes"]
+                ),
+                theme,
+            ));
         }
         group = group.child(df_label(
-            "候选与基础版本",
-            format!(
-                "基础：{}\n候选：{}",
-                text(&proposal["base"]["version"]),
-                text(&proposal["candidate_sha256"])
+            crate::i18n::label("deerflow.skill_center.versions"),
+            tr!(
+                "deerflow.skill_center.comparison",
+                base = text(&proposal["base"]["version"]),
+                candidate = text(&proposal["candidate_sha256"])
             ),
             theme,
         ));
         if let Some(overlay) = proposal["overlay_base"]["version"].as_str() {
-            group = group.child(df_label("内置覆盖来源", overlay.to_owned(), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.skill_center.builtin_source"),
+                overlay.to_owned(),
+                theme,
+            ));
         }
         if let Some(checks) = evaluation["model_checks"].as_array() {
             for model in checks.iter().take(16) {
@@ -886,18 +959,18 @@ impl Waku {
                         text(&model["provider"]),
                         text(&model["model"]),
                         if model["passed"] == true {
-                            "通过"
+                            crate::i18n::label("deerflow.probe.passed")
                         } else {
-                            "未通过"
+                            crate::i18n::label("deerflow.probe.failed")
                         }
                     ),
-                    format!(
-                        "{}\n用量：输入 {} / 输出 {} tokens{}",
-                        text(&model["reason"]),
-                        model["input_tokens"],
-                        model["output_tokens"],
-                        if model["usage_estimated"] == true {
-                            "（估算）"
+                    tr!(
+                        "deerflow.skill_center.usage",
+                        details = text(&model["reason"]),
+                        input = model["input_tokens"],
+                        output = model["output_tokens"],
+                        estimate = if model["usage_estimated"] == true {
+                            crate::i18n::label("deerflow.tasks.estimated")
                         } else {
                             ""
                         }
@@ -908,7 +981,11 @@ impl Waku {
         }
         if let Some(evidence) = evaluation["evidence"].as_array() {
             for item in evidence.iter().take(32) {
-                group = group.child(df_label("验证依据", text(item), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.skill_center.evidence"),
+                    text(item),
+                    theme,
+                ));
             }
         }
         if let Some(behavior) = self
@@ -921,25 +998,29 @@ impl Waku {
             group = group.child(behavior.render(theme));
         } else if evaluation["behavior_report"].is_object() {
             group = group.child(df_label(
-                "行为评测报告需要刷新",
-                "服务或提案状态已变化；重新选择当前提案后查看样例对照。",
+                crate::i18n::label("deerflow.skill_center.refresh_report"),
+                crate::i18n::label("deerflow.skill_center.refresh_hint"),
                 theme,
             ));
         } else if evaluation["behavior"] == "passed" {
             group = group.child(df_label(
-                "未提供结构化行为报告",
-                "此历史报告未包含可核对的样例对照记录。",
+                crate::i18n::label("deerflow.skill_center.no_report"),
+                crate::i18n::label("deerflow.skill_center.no_comparison"),
                 theme,
             ));
         } else if evaluation["behavior"] == "unavailable" {
             group = group.child(df_label(
-                "行为评测未能完成",
-                "没有完整的基础与候选对照结果。查看提案处理结果和维护作业错误状态。",
+                crate::i18n::label("deerflow.skill_center.evaluation_incomplete"),
+                crate::i18n::label("deerflow.skill_center.compare_hint"),
                 theme,
             ));
         }
         if let Some(error) = proposal["error"].as_str().filter(|s| !s.is_empty()) {
-            group = group.child(df_label("提案处理结果", error.to_owned(), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.skill_center.outcome"),
+                error.to_owned(),
+                theme,
+            ));
         }
         group.into_any_element()
     }
@@ -993,7 +1074,8 @@ impl Waku {
                     .accept_absent(request)
                 {
                     Ok(()) => {
-                        self.deerflow_settings.notice = Some("此提案没有行为评测记录。".into())
+                        self.deerflow_settings.notice =
+                            Some(crate::i18n::label("deerflow.skill_center.no_evaluation").into())
                     }
                     Err(error) => self.deerflow_service_error(&error.to_string(), cx),
                 }
@@ -1008,38 +1090,38 @@ impl Waku {
             let learning = learning_state::is_operation(request);
             let message = match code {
                 "conflict" if learning => {
-                    "学习授权或作业版本已变化，请刷新后核对；本次修改未覆盖新状态。"
+                    crate::i18n::label("deerflow.skill_center.learning_changed")
                 }
                 "permission_denied" if learning => {
-                    "当前聊天或学习授权不可用，请刷新学习状态和工作区共享设置。"
+                    crate::i18n::label("deerflow.skill_center.learning_unavailable")
                 }
-                "not_found" if learning => "会话或学习来源已不存在，请刷新当前会话。",
-                "conflict" if missing => {
-                    "报告已被更新，请刷新当前报告后重试；本次修改未覆盖新状态。"
+                "not_found" if learning => crate::i18n::label("deerflow.skill_center.chat_gone"),
+                "conflict" if missing => crate::i18n::label("deerflow.skill_center.report_changed"),
+                "permission_denied" if missing => {
+                    crate::i18n::label("deerflow.skill_center.task_unavailable")
                 }
-                "permission_denied" if missing => "当前会话或任务不可访问，请刷新任务列表。",
-                "not_found" if missing => "会话或任务已不存在，请刷新任务列表。",
-                "conflict" => "技能或导出状态已变化，请刷新后重新检查；本次操作未覆盖新状态。",
-                "permission_denied" => "技能源授权已变化，请刷新目录。",
+                "not_found" if missing => crate::i18n::label("deerflow.skill_center.task_gone"),
+                "conflict" => crate::i18n::label("deerflow.skill_center.skill_changed"),
+                "permission_denied" => crate::i18n::label("deerflow.skill_center.source_changed"),
                 "unsupported" | "unsupported_operation" => {
-                    "当前服务不支持此技能管理操作，请使用配套的 Eino Go 服务。"
+                    crate::i18n::label("deerflow.skill_center.unsupported")
                 }
-                "not_found" => "技能或提案已不存在，请刷新目录。",
+                "not_found" => crate::i18n::label("deerflow.skill_center.gone"),
                 "target_content_differs" => {
-                    "目标目录与候选不一致。保留全部文件，基于当前目录创建新的审核版本。"
+                    crate::i18n::label("deerflow.skill_center.directory_conflict")
                 }
                 "source_invalid_or_unavailable" | "source_unavailable" => {
-                    "源目录无法安全读取或结构无效；未覆盖任何文件。"
+                    crate::i18n::label("deerflow.skill_center.source_unsafe")
                 }
                 "source_changed_while_reading" => {
-                    "读取期间源文件发生变化，请待编辑完成后重新核对。"
+                    crate::i18n::label("deerflow.skill_center.files_changed")
                 }
                 "source_credentials_require_local_handling" => {
-                    "目录含疑似凭据，未发送给审核模型，也未修改文件。请将凭据改为外部环境配置后重新审核；不要直接删除原配置。"
+                    crate::i18n::label("deerflow.skill_center.credentials")
                 }
                 _ => envelope["error"]
                     .as_str()
-                    .unwrap_or("技能管理失败，请刷新状态后重试。"),
+                    .unwrap_or(crate::i18n::label("deerflow.skill_center.operation_failed")),
             };
             self.deerflow_service_error(message, cx);
             return;
@@ -1145,7 +1227,10 @@ impl Waku {
             self.deerflow_settings
                 .skill_browser
                 .transport_failed(request);
-            self.deerflow_service_error(&format!("技能管理响应无效：{error}"), cx);
+            self.deerflow_service_error(
+                &tr!("deerflow.skill_center.invalid_response", error = error),
+                cx,
+            );
             return;
         }
         self.deerflow_settings.confirm_manage = None;
@@ -1185,12 +1270,12 @@ impl Waku {
                         "source_id":skill.target.source_id,"name":skill.target.name,"version":revision["version"],
                         "expected_head":skill.head,"request_key":Uuid::new_v4().to_string()});
                     self.deerflow_settings.confirm_manage = Some((
-                        format!(
-                            "将 {} / {} 从状态版本 {} 恢复到修订 {}，并创建新修订。历史任务保留原快照。",
-                            skill.target.source_id,
-                            skill.target.name,
-                            skill.head.state_version,
-                            revision["version"]
+                        tr!(
+                            "deerflow.skill_center.rollback",
+                            source = skill.target.source_id,
+                            name = skill.target.name,
+                            version = skill.head.state_version,
+                            revision = revision["version"]
                         ),
                         command,
                     ));
@@ -1199,23 +1284,29 @@ impl Waku {
         }
         self.deerflow_settings.notice = Some(
             match operation {
-                "skill.set_enabled" => "技能启停状态已保存，对新任务生效。",
-                "skill.delete" => "技能已从列表中删除。",
-                "skill.imports.refresh" => "源变化检查已完成；已发布技能保持当前版本。",
-                "skill.export.retry" => "已提交导出检查与重试；刷新详情可查看结果。",
-                "skill.generation.enqueue" => {
-                    "生成请求已入队。刷新作业查看进展；发布遵循审核和自动补丁规则。"
-                }
-                "skill.generation.cancel" => "生成作业已取消。已发生的模型用量仍计入维护额度。",
+                "skill.set_enabled" => crate::i18n::label("deerflow.skill_center.toggled"),
+                "skill.delete" => crate::i18n::label("deerflow.skill_center.removed"),
+                "skill.imports.refresh" => crate::i18n::label("deerflow.skill_center.checked"),
+                "skill.export.retry" => crate::i18n::label("deerflow.skill_center.export_retry"),
+                "skill.generation.enqueue" => crate::i18n::label("deerflow.skill_center.queued"),
+                "skill.generation.cancel" => crate::i18n::label("deerflow.skill_center.cancelled"),
                 "skill.feedback.submit" => {
-                    "反馈操作已确认。刷新当前反馈核对修订及归因；已启用的自动发现和发布观察可使用有效证据。"
+                    crate::i18n::label("deerflow.skill_center.feedback_done")
                 }
-                "skill.missing.submit" => "缺失技能报告操作已确认。刷新当前报告核对修订。",
-                "skill.learning.control.set" => "工作区共享设置已更新。",
-                "skill.learning.episode.start" => "新任务边界操作已确认，只影响之后的真实输入。",
-                "skill.learning.cancel" => "学习作业取消已确认；已发生的维护用量保留。",
-                "skill.learning.extraction.retry" => "原经验提取已重新排队；保留原尝试次数、期限和已发生用量。",
-                _ => "技能状态已刷新。",
+                "skill.missing.submit" => crate::i18n::label("deerflow.skill_center.missing_done"),
+                "skill.learning.control.set" => {
+                    crate::i18n::label("deerflow.skill_center.sharing_updated")
+                }
+                "skill.learning.episode.start" => {
+                    crate::i18n::label("deerflow.skill_center.boundary_done")
+                }
+                "skill.learning.cancel" => {
+                    crate::i18n::label("deerflow.skill_center.learning_cancelled")
+                }
+                "skill.learning.extraction.retry" => {
+                    crate::i18n::label("deerflow.skill_center.retry_extraction")
+                }
+                _ => crate::i18n::label("deerflow.skill_center.refreshed"),
             }
             .into(),
         );
@@ -1231,16 +1322,22 @@ impl Waku {
         let unavailable =
             state.busy() || state.applying() || state.status["running"].as_bool() != Some(true);
         let mut group = df_group(theme).child(df_label(
-            "已安装技能",
-            "启停和删除立即生效。删除后不再用于新任务，已有任务保留原快照。",
+            crate::i18n::label("deerflow.skill_center.installed"),
+            crate::i18n::label("deerflow.skill_center.installed_hint"),
             theme,
         ));
         let mut filters = div().flex().flex_wrap().gap(px(6.0));
         for (status, label) in [
-            ("current", "刷新当前"),
-            ("enabled", "已启用"),
-            ("disabled", "已停用"),
-            ("deleted", "已删除历史"),
+            (
+                "current",
+                crate::i18n::label("deerflow.skill_center.refresh"),
+            ),
+            ("enabled", crate::i18n::label("deerflow.schedules.enabled")),
+            ("disabled", crate::i18n::label("deerflow.channels.disabled")),
+            (
+                "deleted",
+                crate::i18n::label("deerflow.skill_center.deleted_history"),
+            ),
         ] {
             filters = filters.child(df_button(
                 SharedString::from(format!("df-skills-{status}")),
@@ -1269,7 +1366,7 @@ impl Waku {
                     )
                     .child(df_button(
                         "df-catalog-search-submit",
-                        "搜索技能",
+                        crate::i18n::label("deerflow.skill_center.search"),
                         unavailable,
                         false,
                         theme,
@@ -1285,12 +1382,12 @@ impl Waku {
                 div()
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
-                    .child("支持技能名称部分匹配，不区分大小写；留空查询全部当前技能，不含已删除历史。"),
+                    .child(crate::i18n::label("deerflow.skill_center.search_hint")),
             );
         if browser.catalog_stale {
             group = group.child(df_label(
-                "目录需要刷新",
-                "服务或发布状态已变化，刷新目录后继续翻页。",
+                crate::i18n::label("deerflow.skill_center.refresh_catalog"),
+                crate::i18n::label("deerflow.skill_center.catalog_changed"),
                 theme,
             ));
         }
@@ -1303,15 +1400,15 @@ impl Waku {
             .min_w(px(0.0));
         if let Some(page) = &browser.catalog {
             list = list.child(df_label(
-                format!(
-                    "目录版本 {} · 第 {} 页",
-                    page.catalog_version,
-                    browser.catalog_nav.page_number()
+                tr!(
+                    "deerflow.skill_center.page",
+                    version = page.catalog_version,
+                    page = browser.catalog_nav.page_number()
                 ),
-                format!(
-                    "本页 {} 项 · {} 个已配置来源",
-                    page.skills.len(),
-                    page.sources.len()
+                tr!(
+                    "deerflow.skill_center.sources",
+                    count = page.skills.len(),
+                    sources = page.sources.len()
                 ),
                 theme,
             ));
@@ -1319,11 +1416,11 @@ impl Waku {
                 let target = serde_json::to_value(&skill.target).unwrap();
                 let key = format!("{}-{}", skill.target.source_identity, skill.target.name);
                 let status = if !skill.head.exists {
-                    "· 已删除"
+                    crate::i18n::label("deerflow.skill_center.deleted")
                 } else if skill.head.enabled {
-                    "· 已启用"
+                    crate::i18n::label("deerflow.skill_center.enabled")
                 } else {
-                    "· 已停用"
+                    crate::i18n::label("deerflow.skill_center.disabled")
                 };
                 let name = div().flex_1().min_w_0().truncate().child(format!(
                     "{} / {}",
@@ -1358,7 +1455,7 @@ impl Waku {
                     let observed = skill.clone();
                     row = row.child(df_button(
                         SharedString::from(format!("df-skill-delete-{key}")),
-                        "删除",
+                        crate::i18n::label("deerflow.channels.delete"),
                         unavailable
                             || state.dirty
                             || browser.mutations_pending()
@@ -1382,8 +1479,8 @@ impl Waku {
             ));
         } else {
             list = list.child(df_label(
-                "尚未加载技能目录",
-                "启动服务后点击刷新，读取当前服务的已发布技能。",
+                crate::i18n::label("deerflow.skill_center.not_loaded"),
+                crate::i18n::label("deerflow.skill_center.load_hint"),
                 theme,
             ));
         }
@@ -1398,7 +1495,7 @@ impl Waku {
         if let Some(detail) = &browser.selected {
             group = group.child(df_button(
                 "df-skill-detail-close",
-                "返回列表／收起详情",
+                crate::i18n::label("deerflow.skill_center.back"),
                 unavailable,
                 false,
                 theme,
@@ -1412,17 +1509,17 @@ impl Waku {
             let disabled = unavailable || state.dirty || browser.mutations_pending();
             group = group.child(df_label(
                 format!("{} / {}", skill.target.source_id, skill.target.name),
-                format!(
-                    "{} · 状态版本 {} · {}{}",
-                    skill.target.scope,
-                    skill.head.state_version,
-                    if skill.builtin {
-                        "内置技能"
+                tr!(
+                    "deerflow.skill_center.metadata",
+                    name = skill.target.scope,
+                    version = skill.head.state_version,
+                    kind = if skill.builtin {
+                        crate::i18n::label("deerflow.skill_center.builtin")
                     } else {
-                        "用户技能"
+                        crate::i18n::label("skills.section_user_skills")
                     },
-                    if skill.managed_source {
-                        " · 托管来源"
+                    source = if skill.managed_source {
+                        crate::i18n::label("deerflow.skill_center.managed")
                     } else {
                         ""
                     }
@@ -1430,22 +1527,30 @@ impl Waku {
                 theme,
             ));
             if let Some(description) = skill.record["description"].as_str() {
-                group = group.child(df_label("说明", description.to_owned(), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.skill_center.description"),
+                    description.to_owned(),
+                    theme,
+                ));
             }
             if skill.head.exists {
-                group = group.child(df_label("当前内容版本", skill.head.version.clone(), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.skill_center.current"),
+                    skill.head.version.clone(),
+                    theme,
+                ));
             }
             if let Some(base) = skill.overlay_base["version"].as_str() {
                 group = group.child(df_label(
-                    "内置覆盖版本",
-                    format!("基于原始版本 {base}；分发源文件保持只读。"),
+                    crate::i18n::label("deerflow.skill_center.override"),
+                    tr!("deerflow.skill_center.base_revision", base = base),
                     theme,
                 ));
             }
             let mut actions = div().flex().flex_wrap().gap(px(6.0));
             let history_source = skill.target.source_id.clone();
             let history_name = skill.target.name.clone();
-            actions = actions.child(df_button("df-skill-history", "此技能版本历史", unavailable, false, theme, cx, move |this, _, cx| {
+            actions = actions.child(df_button("df-skill-history", crate::i18n::label("deerflow.skill_center.history"), unavailable, false, theme, cx, move |this, _, cx| {
                 this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::History;
                 this.deerflow_settings.show_more = false;
                 this.deerflow_rebind(cx);
@@ -1454,7 +1559,7 @@ impl Waku {
             let target = serde_json::to_value(&skill.target).unwrap();
             actions = actions.child(df_button(
                 "df-skill-refresh",
-                "刷新详情",
+                crate::i18n::label("deerflow.skill_center.refresh_details"),
                 unavailable,
                 false,
                 theme,
@@ -1472,9 +1577,9 @@ impl Waku {
                 actions = actions.child(df_button(
                     "df-skill-toggle",
                     if skill.head.enabled {
-                        "停用技能"
+                        crate::i18n::label("deerflow.skill_center.disable")
                     } else {
-                        "启用技能"
+                        crate::i18n::label("deerflow.skill_center.enable")
                     },
                     disabled,
                     false,
@@ -1487,7 +1592,7 @@ impl Waku {
                 let observed = skill.clone();
                 actions = actions.child(df_button(
                     "df-skill-detail-delete",
-                    "删除技能",
+                    crate::i18n::label("deerflow.skill_center.delete"),
                     disabled || browser.catalog_stale,
                     false,
                     theme,
@@ -1501,7 +1606,7 @@ impl Waku {
                 let request = skill.request("skill.imports.refresh");
                 actions = actions.child(df_button(
                     "df-skill-import-refresh",
-                    "检查源变化",
+                    crate::i18n::label("deerflow.skill_center.check_source"),
                     unavailable,
                     false,
                     theme,
@@ -1515,7 +1620,7 @@ impl Waku {
                 let observed = skill.clone();
                 actions = actions.child(df_button(
                     "df-skill-export-retry",
-                    "重试导出",
+                    crate::i18n::label("deerflow.skill_center.export_again"),
                     disabled,
                     false,
                     theme,
@@ -1528,14 +1633,14 @@ impl Waku {
             group = group.child(actions);
             if state.dirty {
                 group = group.child(df_label(
-                    "草稿尚未保存",
-                    "先处理配置草稿，再修改技能状态。",
+                    crate::i18n::label("deerflow.review.unsaved"),
+                    crate::i18n::label("deerflow.skill_center.draft_hint"),
                     theme,
                 ));
             }
             if !skill.import_observation.is_null() {
                 group = group.child(df_label(
-                    "源变化检查",
+                    crate::i18n::label("deerflow.skill_center.source_check"),
                     format!(
                         "{} · {}",
                         status_label(&skill.import_observation["status"]),
@@ -1554,36 +1659,44 @@ impl Waku {
                 }
                 if skill.import_observation["truncated"] == true {
                     group = group.child(df_label(
-                        "差异已截断",
-                        "报告最多包含 100 条文件差异。",
+                        crate::i18n::label("deerflow.skill_center.truncated"),
+                        crate::i18n::label("deerflow.skill_center.truncated_hint"),
                         theme,
                     ));
                 }
             }
             if !skill.export.is_null() {
                 group = group.child(df_label(
-                    "导出状态",
-                    format!(
-                        "{} · 尝试 {} 次 · {}",
-                        status_label(&skill.export["status"]),
-                        skill.export["attempts"],
-                        text(&skill.export["updatedAt"])
+                    crate::i18n::label("deerflow.skill_center.export_status"),
+                    tr!(
+                        "deerflow.skill_center.attempts",
+                        status = status_label(&skill.export["status"]),
+                        count = skill.export["attempts"],
+                        detail = text(&skill.export["updatedAt"])
                     ),
                     theme,
                 ));
                 if let Some(directory) = skill.export["directory"].as_str() {
-                    group = group.child(df_label("导出视图", directory.to_owned(), theme));
+                    group = group.child(df_label(
+                        crate::i18n::label("deerflow.skill_center.export_view"),
+                        directory.to_owned(),
+                        theme,
+                    ));
                 }
                 if skill.export["errorCode"] == "filesystem_unavailable" {
                     group = group.child(df_label(
-                        "导出目录暂不可写",
-                        "已发布版本仍可使用。检查目录后重试导出。",
+                        crate::i18n::label("deerflow.skill_center.unwritable"),
+                        crate::i18n::label("deerflow.skill_center.retry_export"),
                         theme,
                     ));
                 }
             }
         } else {
-            group = group.child(df_label("选择一个技能查看详情", "SQLite 中的已发布版本是当前生效内容；外部目录只是导入来源，导出失败不影响已发布技能。", theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.skill_center.select"),
+                crate::i18n::label("deerflow.skill_center.storage_hint"),
+                theme,
+            ));
         }
         header
             .child(
@@ -1606,7 +1719,10 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut row = div().flex().flex_wrap().gap(px(6.0));
-        for (next, label) in [(false, "上一页"), (true, "下一页")] {
+        for (next, label) in [
+            (false, crate::i18n::label("common.previous_page")),
+            (true, crate::i18n::label("common.next_page")),
+        ] {
             let request = nav.request(next);
             row = row.child(df_button(
                 SharedString::from(format!("df-page-{kind}-{next}")),
@@ -1636,26 +1752,29 @@ fn text(value: &Value) -> String {
 
 fn status_label(value: &Value) -> &str {
     match value.as_str().unwrap_or("") {
-        "unchanged" => "未变化",
-        "changed" => "源文件已变化",
-        "missing" => "源文件缺失",
-        "invalid" => "源内容无效",
-        "unavailable" => "源暂不可读",
-        "pending" => "等待同步",
-        "synced" => "已同步",
-        "failed" => "同步失败",
-        _ => "状态未知",
+        "unchanged" => crate::i18n::label("deerflow.skill_center.unchanged"),
+        "changed" => crate::i18n::label("deerflow.skill_center.modified"),
+        "missing" => crate::i18n::label("deerflow.skill_center.missing"),
+        "invalid" => crate::i18n::label("deerflow.skill_center.invalid"),
+        "unavailable" => crate::i18n::label("deerflow.skill_center.unreadable"),
+        "pending" => crate::i18n::label("deerflow.skill_center.pending_sync"),
+        "synced" => crate::i18n::label("deerflow.skill_center.synced"),
+        "failed" => crate::i18n::label("deerflow.skill_center.sync_failed"),
+        _ => crate::i18n::label("deerflow.channels.unknown_status"),
     }
 }
 
 fn validate_review_result(request: &Value, data: &Value) -> anyhow::Result<()> {
-    anyhow::ensure!(data["catalog_version"].is_u64(), "管理结果缺少目录版本");
+    anyhow::ensure!(
+        data["catalog_version"].is_u64(),
+        crate::i18n::label("deerflow.skill_center.no_catalog_version")
+    );
     if request["operation"] == "proposal.rollback" {
         anyhow::ensure!(
             data["revision"]["target"] == request["target"]
                 && data["revision"]["rollback_of"] == request["version"]
                 && data["revision"]["version"].as_u64().is_some_and(|v| v > 0),
-            "回滚结果与请求不一致"
+            crate::i18n::label("deerflow.skill_center.rollback_mismatch")
         );
     } else if request["operation"] == "proposal.review_retry" {
         anyhow::ensure!(
@@ -1667,7 +1786,7 @@ fn validate_review_result(request: &Value, data: &Value) -> anyhow::Result<()> {
                 && data["proposal"]["state_version"]
                     .as_u64()
                     .is_some_and(|v| v > 0),
-            "审核重试结果与原提案不一致"
+            crate::i18n::label("deerflow.skill_center.review_mismatch")
         );
     } else if request["operation"] == "proposal.source_review" {
         anyhow::ensure!(
@@ -1678,7 +1797,7 @@ fn validate_review_result(request: &Value, data: &Value) -> anyhow::Result<()> {
                 && data["proposal"]["state_version"]
                     .as_u64()
                     .is_some_and(|v| v > 0),
-            "目录审核结果无效"
+            crate::i18n::label("deerflow.skill_center.directory_invalid")
         );
     } else {
         let publishing = matches!(
@@ -1689,7 +1808,7 @@ fn validate_review_result(request: &Value, data: &Value) -> anyhow::Result<()> {
             anyhow::ensure!(
                 data["proposal"]["approval"]["review"]["ExpectedStateVersion"]
                     == request["expected_approval_version"],
-                "发布重试结果与原批准不一致"
+                crate::i18n::label("deerflow.skill_center.publish_mismatch")
             );
         }
         let expected_status = if publishing { "published" } else { "rejected" };
@@ -1702,7 +1821,7 @@ fn validate_review_result(request: &Value, data: &Value) -> anyhow::Result<()> {
                 && data["proposal"]["state_version"]
                     .as_u64()
                     .is_some_and(|v| v > 0),
-            "审查结果与请求不一致"
+            crate::i18n::label("deerflow.skill_center.request_mismatch")
         );
     }
     Ok(())
@@ -1733,24 +1852,19 @@ mod tests {
         browser.backend_failed(&request, "source_credentials_require_local_handling");
         assert!(!browser.mutations_pending());
         assert!(browser.review_stale);
-        let (id, message) = browser.source_review_feedback.as_ref().unwrap();
+        let (id, code) = browser.source_review_feedback.as_ref().unwrap();
+        let message = publication_state::source_review_error(code);
         assert_eq!(id, "p_old");
-        assert!(message.contains("未创建新候选"));
-        assert!(message.contains("凭据"));
+        assert!(message.contains("No new candidate created"));
+        assert!(message.contains("credentials"));
         browser.begin(&json!({"operation":"proposal.get","proposal_id":"p_old"}));
         assert!(browser.source_review_feedback.is_some());
         browser.begin(&request);
         assert!(browser.source_review_feedback.is_none());
         browser.transport_failed(&request);
         assert!(browser.mutations_pending());
-        assert!(
-            browser
-                .source_review_feedback
-                .as_ref()
-                .unwrap()
-                .1
-                .contains("原请求")
-        );
+        let (_, code) = browser.source_review_feedback.as_ref().unwrap();
+        assert!(publication_state::source_review_error(code).contains("original request"));
     }
 
     #[test]

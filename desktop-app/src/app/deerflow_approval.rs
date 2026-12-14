@@ -34,7 +34,7 @@ impl Waku {
                     .get(&session.id)
                     .is_some_and(|runtime| runtime.deerflow_options_pending)
         }) {
-            self.show_toast("请等待会话设置切换完成后再修改。");
+            self.show_toast(crate::i18n::label("deerflow.approval.settings_pending"));
             cx.notify();
             true
         } else {
@@ -74,7 +74,7 @@ impl Waku {
                 .get(&session_id)
                 .is_some_and(|runtime| runtime.deerflow_options_pending)
         {
-            self.show_toast("请先等待当前操作结束，或停止任务后切换权限。");
+            self.show_toast(crate::i18n::label("deerflow.approval.wait_for_idle"));
             cx.notify();
             return;
         }
@@ -83,7 +83,7 @@ impl Waku {
             .get(&session_id)
             .is_some_and(|value| value == "off")
         {
-            self.show_toast("服务已关闭工具审批，请在 DeerFlow 设置的“工具与权限”中启用。");
+            self.show_toast(crate::i18n::label("deerflow.approval.service_disabled"));
             cx.notify();
             return;
         }
@@ -157,8 +157,8 @@ impl Waku {
                         this.state.last_runtime_mode = request.mode;
                         this.save();
                     }
-                    Ok(_) => this.show_toast("权限切换未得到服务确认，请重新连接后重试。"),
-                    Err(error) => this.show_toast(format!("权限切换失败：{error}")),
+                    Ok(_) => this.show_toast(crate::i18n::label("deerflow.approval.unconfirmed")),
+                    Err(error) => this.show_toast(tr!("deerflow.approval.failed", error = error)),
                 }
                 cx.notify();
             });
@@ -184,20 +184,20 @@ impl Waku {
         let read_only = confirmed == Some("read_only");
         let global = confirmed == Some("global");
         let label = if pending {
-            "切换权限中…".to_owned()
+            crate::i18n::label("deerflow.approval.switching").to_owned()
         } else {
             let label = match confirmed {
-                Some("off") => "Full Access · 服务关闭审批",
-                Some("reject_always") => "拒绝受控操作",
-                Some("read_only") => "只读 · 仅允许本地查看",
-                Some("global") => "继承全局工具策略",
-                Some("ask") => "Ask · 操作前确认",
-                Some("allow_always") => "Full Access",
-                _ if session.runtime_mode == RuntimeMode::Ask => "Ask · 操作前确认",
-                _ => "Full Access",
+                Some("off") => crate::i18n::label("deerflow.approval.disabled"),
+                Some("reject_always") => crate::i18n::label("deerflow.approval.reject"),
+                Some("read_only") => crate::i18n::label("deerflow.approval.read_only"),
+                Some("global") => crate::i18n::label("deerflow.approval.inherit"),
+                Some("ask") => crate::i18n::label("deerflow.approval.ask"),
+                Some("allow_always") => crate::i18n::label("mode.full_access"),
+                _ if session.runtime_mode == RuntimeMode::Ask => crate::i18n::label("deerflow.approval.ask"),
+                _ => crate::i18n::label("mode.full_access"),
             };
             if confirmed.is_none() && session.provider_cursor.is_some() {
-                format!("{label} · 待同步")
+                tr!("deerflow.approval.pending", label = label)
             } else {
                 label.to_owned()
             }
@@ -218,13 +218,13 @@ impl Waku {
             &handle,
             MenuAlign::AboveLeft,
             move |_| {
-                let mut items = vec![MenuItem::Header("当前会话的工具审批".into())];
+                let mut items = vec![MenuItem::Header(crate::i18n::label("deerflow.approval.title").into())];
                 for (mode, label) in [
                     (
                         RuntimeMode::FullAccess,
-                        "Full Access · 常规工具自动执行，已绑定的凭据自动使用",
+                        crate::i18n::label("deerflow.approval.full_description"),
                     ),
-                    (RuntimeMode::Ask, "Ask · 按配置确认受控操作"),
+                    (RuntimeMode::Ask, crate::i18n::label("deerflow.approval.ask_description")),
                 ] {
                     let weak = weak.clone();
                     items.push(
@@ -242,14 +242,14 @@ impl Waku {
                     );
                 }
                 items.push(MenuItem::Separator);
-                items.push(MenuItem::Header("工具禁用及文件访问范围仍然有效".into()));
+                items.push(MenuItem::Header(crate::i18n::label("deerflow.approval.limits").into()));
                 if busy || pending {
-                    items.push(MenuItem::Header("当前操作结束或停止任务后可切换".into()));
+                    items.push(MenuItem::Header(crate::i18n::label("deerflow.approval.wait_hint").into()));
                 }
                 if disabled {
                     let weak = weak.clone();
                     items.push(MenuItem::new(
-                        "前往工具与权限设置…",
+                        crate::i18n::label("deerflow.approval.open_settings"),
                         move |_, cx| {
                             let _ =
                                 weak.update(cx, |this, cx| this.open_deerflow_tools_settings(cx));

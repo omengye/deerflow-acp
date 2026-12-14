@@ -509,7 +509,7 @@ impl TeamCliClient {
             let write = child
                 .stdin
                 .take()
-                .context("任务输入通道不可用")?
+                .context(crate::i18n::label("deerflow.team.input_unavailable"))?
                 .write_all(data);
             let output = child.wait_with_output()?;
             if output.status.success() {
@@ -519,7 +519,7 @@ impl TeamCliClient {
         } else {
             command
                 .output()
-                .with_context(|| format!("执行 {} 失败", self.bin.display()))?
+                .with_context(|| tr!("deerflow.team.command_failed", path = self.bin.display()))?
         };
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -529,7 +529,10 @@ impl TeamCliClient {
             } else if !stdout.is_empty() {
                 stdout
             } else {
-                format!("退出码 {:?}", output.status.code())
+                tr!(
+                    "deerflow.team.exit_code",
+                    code = format!("{:?}", output.status.code())
+                )
             };
             bail!("{detail}");
         }
@@ -539,9 +542,10 @@ impl TeamCliClient {
     fn run_json<T: for<'de> Deserialize<'de>>(&self, args: &[&str]) -> anyhow::Result<T> {
         let raw = self.run_raw(args)?;
         if raw.is_empty() {
-            bail!("agent-team 返回空 JSON");
+            bail!(crate::i18n::label("deerflow.team.empty_json"));
         }
-        serde_json::from_str(&raw).map_err(|err| anyhow!("解析 agent-team JSON 失败：{err}"))
+        serde_json::from_str(&raw)
+            .map_err(|err| anyhow!(tr!("deerflow.team.parse_json", err = err)))
     }
 
     pub fn list_profiles(&self) -> anyhow::Result<Vec<ProfileInfo>> {
@@ -613,7 +617,7 @@ impl TeamCliClient {
 
     pub fn thread_index(&self) -> anyhow::Result<ThreadIndex> {
         self.run_json(&["task", "threads", "--with-status"])
-            .context("读取团队会话失败，请确认 agent-team 已与桌面端同步更新")
+            .context(crate::i18n::label("deerflow.team.read_chat"))
     }
 
     pub fn timeline(&self, root: &str) -> anyhow::Result<Vec<Turn>> {
@@ -705,7 +709,7 @@ impl TeamCliClient {
             owned_args.push("--option".to_owned());
             owned_args.push(opt.to_owned());
         } else {
-            bail!("需要指定审批选项或拒绝操作");
+            bail!(crate::i18n::label("deerflow.team.approval_required"));
         }
         let refs = owned_args.iter().map(String::as_str).collect::<Vec<_>>();
         let env: JobEnvelope = self.run_json(&refs)?;

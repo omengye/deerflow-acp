@@ -245,9 +245,12 @@ fn stream_once(
     let addr: SocketAddr = endpoint
         .addr
         .parse()
-        .with_context(|| format!("无效事件流地址 {}", endpoint.addr))?;
+        .with_context(|| tr!("deerflow.team.event_url", address = endpoint.addr))?;
     if !addr.ip().is_loopback() {
-        bail!("拒绝连接非本机事件流地址 {}", endpoint.addr);
+        bail!(tr!(
+            "deerflow.team.external_stream",
+            address = endpoint.addr
+        ));
     }
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
@@ -262,17 +265,20 @@ fn stream_once(
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
-        bail!("事件流连接被立即关闭");
+        bail!(crate::i18n::label("deerflow.team.stream_closed"));
     }
     if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
-        bail!("事件流返回异常状态: {}", status_line.trim());
+        bail!(tr!(
+            "deerflow.team.stream_status",
+            status = status_line.trim()
+        ));
     }
 
     let mut chunked = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
-            bail!("事件流响应头不完整");
+            bail!(crate::i18n::label("deerflow.team.stream_headers"));
         }
         let trimmed = header.trim();
         if trimmed.is_empty() {
@@ -324,15 +330,15 @@ fn read_sse_frames<R: BufRead>(
                 if should_stop(control) {
                     return Ok(());
                 }
-                bail!("事件流读取超时");
+                bail!(crate::i18n::label("deerflow.team.stream_timeout"));
             }
             Err(err) => return Err(err.into()),
         };
         if n == 0 {
-            bail!("事件流已断开 (EOF)");
+            bail!(crate::i18n::label("deerflow.team.stream_eof"));
         }
         if line_buf.len() > MAX_SSE_LINE_BYTES {
-            bail!("事件流单行超限");
+            bail!(crate::i18n::label("deerflow.team.stream_limit"));
         }
         let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.is_empty() {

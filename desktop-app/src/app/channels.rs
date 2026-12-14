@@ -136,30 +136,30 @@ impl ChannelSettings {
 
 fn task_status_label(status: &str) -> &str {
     match status {
-        "completed" => "已完成",
-        "running" | "resuming" | "suspending" => "执行中",
-        "waiting_tasks" => "等待后台任务",
-        "waiting_approval" => "等待确认",
-        "waiting_input" => "等待输入",
-        "blocked" => "恢复受阻",
-        "stopped" => "自动续跑已停止",
-        "needs_reconciliation" => "待核对",
-        "failed" => "执行失败",
-        "cancelled" => "已取消",
-        "idle" => "尚无任务",
-        "history_only" => "仅有历史记录",
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "running" | "resuming" | "suspending" => crate::i18n::label("deerflow.tasks.running"),
+        "waiting_tasks" => crate::i18n::label("deerflow.overview.background"),
+        "waiting_approval" => crate::i18n::label("deerflow.channels.waiting_confirmation"),
+        "waiting_input" => crate::i18n::label("deerflow.channels.waiting_input"),
+        "blocked" => crate::i18n::label("deerflow.channels.blocked"),
+        "stopped" => crate::i18n::label("deerflow.channels.stopped"),
+        "needs_reconciliation" => crate::i18n::label("deerflow.channels.needs_review"),
+        "failed" => crate::i18n::label("deerflow.external_tasks.failed"),
+        "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+        "idle" => crate::i18n::label("deerflow.channels.idle"),
+        "history_only" => crate::i18n::label("deerflow.channels.history_only"),
         other => other,
     }
 }
 
 pub(super) fn delivery_status_label(status: &str) -> Option<&'static str> {
     Some(match status {
-        "permission_denied" => "飞书拒绝发送，请检查机器人发信权限和应用可用范围",
-        "reply_unavailable" => "原消息已不可回复",
-        "rate_limited" => "飞书发送频率受限，回复未送达",
-        "invalid_credentials" => "应用凭据失效，请重新验证",
-        "send_rejected" => "飞书拒绝发送，回复未送达",
-        "unknown" => "发送或执行结果待核对",
+        "permission_denied" => crate::i18n::label("deerflow.channels.denied"),
+        "reply_unavailable" => crate::i18n::label("deerflow.channels.no_reply"),
+        "rate_limited" => crate::i18n::label("deerflow.channels.rate_limited"),
+        "invalid_credentials" => crate::i18n::label("deerflow.channels.invalid_credentials"),
+        "send_rejected" => crate::i18n::label("deerflow.channels.rejected"),
+        "unknown" => crate::i18n::label("deerflow.channels.unknown"),
         _ => return None,
     })
 }
@@ -216,15 +216,15 @@ fn feishu_pairing_command(
 
 fn feishu_connection_label(item: &Value) -> &'static str {
     if item["enabled"] != true {
-        "已停用"
+        crate::i18n::label("deerflow.channels.disabled")
     } else if item["authenticated"] != true {
-        "等待验证应用凭据"
+        crate::i18n::label("deerflow.channels.verify_wait")
     } else if item["connected"] == true {
-        "长连接已就绪"
+        crate::i18n::label("deerflow.channels.ready")
     } else if item["error"].as_str().is_some_and(|e| !e.is_empty()) {
-        "连接异常"
+        crate::i18n::label("deerflow.channels.connection_error")
     } else {
-        "正在建立长连接"
+        crate::i18n::label("deerflow.channels.connecting")
     }
 }
 
@@ -253,7 +253,7 @@ fn channel_field_placeholder(item: &Value, field: &Value) -> &'static str {
         && item["authenticated"] == true
         && matches!(field["key"].as_str(), Some("app_id" | "app_secret"))
     {
-        "留空保留已保存的密钥"
+        crate::i18n::label("deerflow.channels.saved_secret")
     } else {
         ""
     }
@@ -276,19 +276,19 @@ fn channel_login_poll_matches(request: &Value, selected: &str, login: &Value) ->
 
 fn phase_label(value: &str) -> &'static str {
     match value {
-        "disabled" => "已停用",
-        "login_required" => "需要登录",
-        "login_pending" | "pending" => "等待扫码",
-        "scanned" => "已扫码，请在手机确认",
-        "verification_required" => "需要输入验证码",
-        "binding_required" => "需要确认使用者",
-        "connecting" => "正在连接",
-        "connected" => "已连接",
-        "error" => "连接异常",
-        "expired" => "二维码已过期",
-        "failed" => "登录失败",
-        "confirmed" => "已绑定",
-        _ => "等待状态更新",
+        "disabled" => crate::i18n::label("deerflow.channels.disabled"),
+        "login_required" => crate::i18n::label("deerflow.channels.login_required"),
+        "login_pending" | "pending" => crate::i18n::label("deerflow.channels.scan_wait"),
+        "scanned" => crate::i18n::label("deerflow.channels.scan_confirm"),
+        "verification_required" => crate::i18n::label("deerflow.channels.code_required"),
+        "binding_required" => crate::i18n::label("deerflow.channels.confirm_owner"),
+        "connecting" => crate::i18n::label("deerflow.overview.connecting"),
+        "connected" => crate::i18n::label("daemon.phase_connected"),
+        "error" => crate::i18n::label("deerflow.channels.connection_error"),
+        "expired" => crate::i18n::label("deerflow.channels.qr_expired"),
+        "failed" => crate::i18n::label("deerflow.channels.login_failed"),
+        "confirmed" => crate::i18n::label("deerflow.channels.linked"),
+        _ => crate::i18n::label("deerflow.channels.updating"),
     }
 }
 
@@ -339,7 +339,8 @@ impl Waku {
             return;
         }
         if self.channel_has_draft(cx) {
-            self.channel_settings.error = Some("请先保存或还原未保存的修改，再切换渠道。".into());
+            self.channel_settings.error =
+                Some(crate::i18n::label("deerflow.channels.draft_pending").into());
             cx.notify();
             return;
         }
@@ -347,7 +348,8 @@ impl Waku {
             .as_str()
             .is_some_and(|s| !s.is_empty())
         {
-            self.channel_settings.error = Some("请先取消当前登录，再切换渠道。".into());
+            self.channel_settings.error =
+                Some(crate::i18n::label("deerflow.channels.login_pending").into());
             cx.notify();
             return;
         }
@@ -469,7 +471,7 @@ impl Waku {
                         },
                     )?;
                     let waku_client::ResponsePayload::DeerFlow { data } = response else {
-                        anyhow::bail!("无法识别渠道响应")
+                        anyhow::bail!(crate::i18n::label("deerflow.channels.invalid_response"))
                     };
                     let image = data["qr_png"]
                         .as_str()
@@ -512,12 +514,12 @@ impl Waku {
                 match result {
                     Err(error) => {
                         if operation == "channel.sessions" {
-                            this.channel_settings.history_error = Some(format!("无法加载最近会话：{error}"));
+                            this.channel_settings.history_error = Some(tr!("deerflow.channels.history_error", error = error));
                         } else if operation == "channel.session.delete" {
-                            this.channel_settings.history_error = Some(format!("无法删除会话：{error}"));
+                            this.channel_settings.history_error = Some(tr!("deerflow.channels.delete_error", error = error));
                         } else if operation == "channel.review" {
                             this.channel_settings.confirm_review = None;
-                            this.channel_settings.history_error = Some(format!("无法登记核对结果，请刷新最近会话：{error}"));
+                            this.channel_settings.history_error = Some(tr!("deerflow.channels.review_error", error = error));
                         } else if mode == ChannelRequestMode::Poll {
                             let error = Some(error.to_string());
                             changed |= this.channel_settings.poll_error != error;
@@ -613,11 +615,11 @@ impl Waku {
                                     this.channel_request(json!({"operation":"channel.list"}), cx)
                                 }
                                 this.channel_settings.notice =
-                                    Some("渠道配置已保存并单独应用，不影响其他渠道。".into());
+                                    Some(crate::i18n::label("deerflow.channels.applied").into());
                             }
                             "channel.permissions" => {
                                 this.channel_settings.confirm_full_access = false;
-                                this.channel_settings.notice = Some("权限已保存。新消息使用当前策略；可在原会话发送 /resume 恢复待确认任务。".into());
+                                this.channel_settings.notice = Some(crate::i18n::label("deerflow.channels.permissions_saved").into());
                                 this.channel_request(json!({"operation":"channel.list"}),cx);
                             }
                             "channel.login.start" | "channel.login.poll" | "channel.pair.refresh" => {
@@ -646,7 +648,7 @@ impl Waku {
                                     this.channel_settings.login["id"] = json!("");
                                     if this.channel_settings.login["state"] == "confirmed" {
                                         this.channel_settings.login = Value::Null;
-                                        this.channel_settings.notice = Some("登录成功，已绑定当前账号。".into());
+                                        this.channel_settings.notice = Some(crate::i18n::label("deerflow.channels.signed_in").into());
                                     }
                                     this.channel_settings
                                         .verify
@@ -664,10 +666,10 @@ impl Waku {
                             "channel.review" => {
                                 this.channel_settings.confirm_review = None;
                                 if data["reviewed_without_replay"] == true {
-                                    this.channel_settings.notice = Some("该消息已标记为已核对。".into());
+                                    this.channel_settings.notice = Some(crate::i18n::label("deerflow.channels.reviewed").into());
                                     this.channel_request(json!({"operation":"channel.sessions", "id":sent["id"]}), cx);
                                 } else {
-                                    this.channel_settings.history_error = Some("服务未确认核对结果，请刷新最近会话。".into());
+                                    this.channel_settings.history_error = Some(crate::i18n::label("deerflow.channels.review_unknown").into());
                                 }
                             }
                             "channel.session.delete" => {
@@ -685,7 +687,7 @@ impl Waku {
                                     this.channel_settings.remove_history_row(&sent["account"], &sent["session_id"]);
                                     this.channel_request(json!({"operation":"channel.sessions","id":sent["id"]}), cx);
                                 } else {
-                                    this.channel_settings.history_error = Some("服务未确认删除结果，请刷新最近会话。".into());
+                                    this.channel_settings.history_error = Some(crate::i18n::label("deerflow.channels.delete_unknown").into());
                                 }
                             }
                             "channel.sessions" => {
@@ -802,7 +804,10 @@ impl Waku {
             cursor: ProviderResumeCursor::DeerFlow {
                 session_id: id.to_owned(),
             },
-            title: entry["title"].as_str().unwrap_or("渠道会话").to_owned(),
+            title: entry["title"]
+                .as_str()
+                .unwrap_or(crate::i18n::label("deerflow.channels.chat"))
+                .to_owned(),
             cwd: std::path::PathBuf::from(entry["workspace"].as_str().unwrap_or("")),
             created_at: entry["created_ms"].as_u64().unwrap_or(0) / 1000,
             updated_at: entry["updated_ms"].as_u64().unwrap_or(0) / 1000,
@@ -860,7 +865,8 @@ impl Waku {
     }
     fn channel_pick_workspace(&mut self, cx: &mut Context<Self>) {
         if self.daemon.is_remote() {
-            self.channel_settings.error = Some("远程服务请手动填写服务端工作目录。".into());
+            self.channel_settings.error =
+                Some(crate::i18n::label("deerflow.channels.remote_path").into());
             cx.notify();
             return;
         }
@@ -868,7 +874,7 @@ impl Waku {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择渠道工作目录".into()),
+            prompt: Some(crate::i18n::label("deerflow.channels.pick_path").into()),
         });
         let id = self.channel_settings.selected.clone();
         cx.spawn(async move |this, cx| {
@@ -904,7 +910,8 @@ impl Waku {
     fn channel_login(&mut self, cx: &mut Context<Self>) {
         let item = self.channel_settings.current();
         if item["descriptor"]["id"] == "feishu" && !self.feishu_credentials_entered(cx) {
-            self.channel_settings.error = Some("请输入飞书应用的 App ID 和 App Secret。".into());
+            self.channel_settings.error =
+                Some(crate::i18n::label("deerflow.channels.feishu_required").into());
             cx.notify();
             return;
         }
@@ -940,11 +947,11 @@ impl Waku {
         let mut body = div().mt(px(16.0)).flex().flex_col().gap(px(16.0)).child(
             div()
                 .text_color(theme.text_secondary)
-                .child("渠道插件独立运行；渠道授权可覆盖普通工具审批，但不绕过本机工具限制。"),
+                .child(crate::i18n::label("deerflow.channels.hint")),
         );
         body = body.child(df_button(
             "channel-refresh",
-            "刷新渠道",
+            crate::i18n::label("deerflow.channels.refresh"),
             busy,
             false,
             theme,
@@ -955,7 +962,11 @@ impl Waku {
             let id = entry["id"].as_str().unwrap_or("").to_owned();
             let label = format!(
                 "{} · {}",
-                entry["descriptor"]["name"].as_str().unwrap_or(&id),
+                if id == "feishu" {
+                    crate::i18n::label("deerflow.channels.feishu")
+                } else {
+                    entry["descriptor"]["name"].as_str().unwrap_or(&id)
+                },
                 phase_label(entry["phase"].as_str().unwrap_or(""))
             );
             body = body.child(df_button(
@@ -969,8 +980,7 @@ impl Waku {
             ));
         }
         if s.items.is_empty() {
-            body = body
-                .child("暂无可用渠道插件。请检查安装包是否完整，或通过本地管理命令注册可信插件。");
+            body = body.child(crate::i18n::label("deerflow.channels.empty"));
         }
         if !item.is_null() {
             let enabled = item["enabled"] == true;
@@ -988,7 +998,7 @@ impl Waku {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("启用渠道")
+                    .child(crate::i18n::label("deerflow.channels.enable"))
                     .child(toggle_switch(
                         "channel-enabled",
                         enabled,
@@ -998,7 +1008,7 @@ impl Waku {
                         move |this, _, cx| this.channel_save(!enabled, cx),
                     )),
             );
-            card = card.child("工作目录").child(
+            card = card.child(crate::i18n::label("background.cwd")).child(
                 div()
                     .flex()
                     .gap(px(8.0))
@@ -1009,7 +1019,7 @@ impl Waku {
                     )
                     .child(df_button(
                         "channel-directory",
-                        "选择目录",
+                        crate::i18n::label("deerflow.channels.browse"),
                         busy,
                         false,
                         theme,
@@ -1018,15 +1028,21 @@ impl Waku {
                     )),
             );
             if feishu && !authenticated {
-                card = card.child("在飞书开放平台创建企业自建应用并启用机器人，开通 im:message.p2p_msg:readonly 和 im:message:send_as_bot。")
-                    .child("填写应用凭据并连接后，在「事件与回调」选择长连接，订阅 im.message.receive_v1，发布版本并将自己加入可用范围。");
+                card = card
+                    .child(crate::i18n::label("deerflow.channels.feishu_create"))
+                    .child(crate::i18n::label("deerflow.channels.feishu_subscribe"));
             }
             for (index, field) in visible_channel_fields(&item["descriptor"]) {
                 s.options[index].update(cx, |input, cx| {
                     input.set_placeholder(channel_field_placeholder(&item, field), cx);
                 });
                 card = card
-                    .child(field["label"].as_str().unwrap_or("插件配置").to_owned())
+                    .child(
+                        field["label"]
+                            .as_str()
+                            .unwrap_or(crate::i18n::label("deerflow.channels.plugin_settings"))
+                            .to_owned(),
+                    )
                     .child(
                         TextField::new(("channel-option", index), s.options[index].clone())
                             .w_full()
@@ -1035,7 +1051,7 @@ impl Waku {
             }
             card = card.child(df_button(
                 "channel-save",
-                "保存并应用",
+                crate::i18n::label("deerflow.save.save_apply"),
                 busy,
                 false,
                 theme,
@@ -1044,7 +1060,7 @@ impl Waku {
             ));
             card = card.child(df_button(
                 "channel-reset",
-                "还原未保存修改",
+                crate::i18n::label("deerflow.channels.revert"),
                 busy,
                 false,
                 theme,
@@ -1056,17 +1072,17 @@ impl Waku {
                 },
             ));
             card = card
-                .child(format!(
-                    "绑定状态：{}",
-                    if item["bound"] == true {
-                        "已绑定"
+                .child(tr!(
+                    "deerflow.channels.binding",
+                    status = if item["bound"] == true {
+                        crate::i18n::label("deerflow.channels.linked")
                     } else {
-                        "未绑定"
+                        crate::i18n::label("deerflow.channels.unlinked")
                     }
                 ))
-                .child(format!(
-                    "连接状态：{}",
-                    if feishu {
+                .child(tr!(
+                    "deerflow.channels.connection",
+                    state = if feishu {
                         feishu_connection_label(&item)
                     } else {
                         phase_label(item["phase"].as_str().unwrap_or(""))
@@ -1074,37 +1090,42 @@ impl Waku {
                 ));
             if feishu {
                 if authenticated {
-                    card = card.child("飞书应用凭据已验证");
+                    card = card.child(crate::i18n::label("deerflow.channels.verified"));
                 }
                 if let Some(minute) = channel_success_minute(&item) {
-                    card = card.child(format!(
-                        "上次成功连接：{}",
-                        format_message_time((minute * 60) as u64)
+                    card = card.child(tr!(
+                        "deerflow.channels.last_success",
+                        time = format_message_time((minute * 60) as u64)
                     ));
                 }
                 if let Some(count) = item["unknown"].as_u64().filter(|&n| n > 0) {
-                    card = card.child(format!("{count} 条消息待核对，请查看最近会话。"));
+                    card = card.child(tr!("deerflow.channels.review_count", count = count));
                 }
             }
             if let Some(account) = item["account"].as_str().filter(|s| !s.is_empty()) {
-                card = card.child(format!("账号：{account}"));
+                card = card.child(tr!("deerflow.channels.account", account = account));
             }
             if item["legacy_policy"] == true {
-                card = card.child("已保留旧版渠道策略；重新绑定后使用个人账号绑定及全局权限。");
+                card = card.child(crate::i18n::label("deerflow.channels.legacy_policy"));
             }
-            card = card.child(format!(
-                "工具权限：{}",
-                item["permissions"].as_str().unwrap_or("跟随全局")
+            card = card.child(tr!(
+                "deerflow.channels.permissions",
+                policy = item["permissions"]
+                    .as_str()
+                    .unwrap_or(crate::i18n::label("deerflow.channels.global"))
             ));
             let policy_busy = busy || item["bound"] != true || self.channel_has_draft(cx);
             if item["bound"] != true {
-                card = card.child("请先完成渠道登录和账号绑定，再设置 Full Access 等工具权限。");
+                card = card.child(crate::i18n::label("deerflow.channels.link_first"));
             } else if self.channel_has_draft(cx) {
-                card = card.child("请先保存或还原未保存的修改，再设置工具权限。");
+                card = card.child(crate::i18n::label("deerflow.channels.save_first"));
             }
             for (mode, label) in [
-                ("global", "跟随全局 / 撤销 Full Access"),
-                ("read_only", "只读"),
+                ("global", crate::i18n::label("deerflow.channels.revoke")),
+                (
+                    "read_only",
+                    crate::i18n::label("deerflow.channels.read_only"),
+                ),
                 ("allow_always", "Full Access"),
             ] {
                 card = card.child(df_button(
@@ -1116,25 +1137,25 @@ impl Waku {
                 ));
             }
             if s.confirm_full_access {
-                card=card.child("授权此绑定用户在当前工作区使用已启用的本机工具，普通调用不再逐次询问。本地命令不保证隔离在工作目录内；账号被盗或模型误操作可能修改文件或发送数据。更换账号、工作区或退出登录将撤销授权。");
-                card=card.child(df_button("channel-confirm-full","我理解风险，授权 Full Access",policy_busy,false,theme,cx,|this,_,cx| {
+                card = card.child(crate::i18n::label("deerflow.channels.full_warning"));
+                card=card.child(df_button("channel-confirm-full",crate::i18n::label("deerflow.channels.authorize"),policy_busy,false,theme,cx,|this,_,cx| {
                     let current=this.channel_settings.current();this.channel_request(json!({"operation":"channel.permissions","id":this.channel_settings.selected,"revision":current["revision"],"approval":"allow_always"}),cx);
-                })).child(df_button("channel-cancel-full","取消",busy,false,theme,cx,|this,_,cx|{this.channel_settings.confirm_full_access=false;cx.notify();}));
+                })).child(df_button("channel-cancel-full",crate::i18n::label("common.cancel"),busy,false,theme,cx,|this,_,cx|{this.channel_settings.confirm_full_access=false;cx.notify();}));
             }
             if let Some(error) = item["error"].as_str().filter(|s| !s.is_empty()) {
                 card = card.child(error.to_owned());
             }
             let login_label = if feishu && authenticated {
-                "重新验证应用凭据"
+                crate::i18n::label("deerflow.channels.verify_again")
             } else if feishu {
-                "验证并连接飞书应用"
+                crate::i18n::label("deerflow.channels.verify_connect")
             } else if item["descriptor"]["login"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == "qr"))
             {
-                "扫码登录 / 刷新二维码"
+                crate::i18n::label("deerflow.channels.scan")
             } else {
-                "开始登录"
+                crate::i18n::label("deerflow.channels.login")
             };
             card = card.child(
                 div()
@@ -1150,12 +1171,12 @@ impl Waku {
                         |this, _, cx| this.channel_login(cx),
                     ))
                     .when(feishu && authenticated && item["bound"] != true, |row| row.child(df_button(
-                        "channel-pair-refresh", "获取新配对码", busy || !enabled, false, theme, cx,
+                        "channel-pair-refresh", crate::i18n::label("deerflow.channels.new_code"), busy || !enabled, false, theme, cx,
                         |this, _, cx| this.channel_request(json!({"operation":"channel.pair.refresh","id":this.channel_settings.selected}), cx),
                     )))
                     .child(df_button(
                         "channel-logout",
-                        "退出登录",
+                        crate::i18n::label("deerflow.channels.logout"),
                         busy || item["authenticated"] != true,
                         false,
                         theme,
@@ -1167,11 +1188,11 @@ impl Waku {
                     )),
             );
             if !enabled {
-                card = card.child("选择工作目录并启用渠道后即可登录。");
+                card = card.child(crate::i18n::label("deerflow.channels.enable_first"));
             }
             if s.confirm_logout {
-                card = card.child("退出将停用渠道、清除本机登录凭据并停止渠道任务，聊天历史保留。")
-                    .child(df_button("channel-logout-confirm", "确认退出", busy, false, theme, cx, |this, _, cx| {
+                card = card.child(crate::i18n::label("deerflow.channels.logout_warning"))
+                    .child(df_button("channel-logout-confirm", crate::i18n::label("deerflow.channels.confirm_logout"), busy, false, theme, cx, |this, _, cx| {
                         this.channel_request(json!({"operation": "channel.logout", "id": this.channel_settings.selected}), cx);
                     }));
             }
@@ -1182,7 +1203,7 @@ impl Waku {
                 }
                 if s.login["state"] == "verification_required" {
                     card = card
-                        .child("输入平台显示的验证码")
+                        .child(crate::i18n::label("deerflow.channels.enter_code"))
                         .child(
                             TextField::new("channel-verification-code", s.verify.clone())
                                 .w_full()
@@ -1190,7 +1211,7 @@ impl Waku {
                         )
                         .child(df_button(
                             "channel-verify",
-                            "提交验证码",
+                            crate::i18n::label("deerflow.channels.submit_code"),
                             busy,
                             false,
                             theme,
@@ -1216,12 +1237,14 @@ impl Waku {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(format!(
-                                        "在飞书私聊机器人并发送 {command}（剩余 {seconds} 秒）。"
+                                    .child(tr!(
+                                        "deerflow.channels.pair_feishu",
+                                        command = command,
+                                        seconds = seconds
                                     ))
                                     .child(df_button(
                                         "channel-copy-pairing-command",
-                                        "复制配对命令",
+                                        crate::i18n::label("deerflow.channels.copy_pair"),
                                         busy,
                                         false,
                                         theme,
@@ -1238,23 +1261,25 @@ impl Waku {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     command.clone(),
                                                 ));
-                                                this.show_success_toast("配对命令已复制");
+                                                this.show_success_toast(crate::i18n::label(
+                                                    "deerflow.channels.copied",
+                                                ));
                                             }
                                             cx.notify();
                                         },
                                     )),
                             );
                         } else {
-                            card = card.child("配对码已过期，请获取新配对码。");
+                            card = card.child(crate::i18n::label("deerflow.channels.expired"));
                         }
                     } else {
-                        card = card.child(format!("请在 3 分钟内向机器人发送 /pair {code}。"));
+                        card = card.child(tr!("deerflow.channels.pair", code = code));
                     }
                 }
                 if s.login["id"].as_str().is_some_and(|id| !id.is_empty())
                     || (!feishu && s.login["state"] == "binding_required")
                 {
-                    card = card.child(df_button("channel-login-cancel", "取消登录", busy, false, theme, cx, |this, _, cx| {
+                    card = card.child(df_button("channel-login-cancel", crate::i18n::label("deerflow.channels.cancel_login"), busy, false, theme, cx, |this, _, cx| {
                         this.channel_request(json!({"operation": "channel.login.cancel", "id": this.channel_settings.selected}), cx);
                     }));
                 }
@@ -1264,14 +1289,14 @@ impl Waku {
         }
         if let Some(error) = s.error.as_ref().or(s.poll_error.as_ref()) {
             let label = if s.error.is_some() {
-                "操作失败"
+                crate::i18n::label("deerflow.channels.failed")
             } else {
-                "状态更新失败"
+                crate::i18n::label("deerflow.channels.update_failed")
             };
-            body = body.child(format!("{label}：{error}"));
+            body = body.child(format!("{label} · {error}"));
             body = body.child(df_button(
                 "channel-host-settings",
-                "打开 DeerFlow 服务设置",
+                crate::i18n::label("deerflow.channels.service"),
                 busy,
                 false,
                 theme,
@@ -1300,7 +1325,7 @@ mod tests {
             item["authenticated"] = json!(true);
             assert_eq!(
                 channel_field_placeholder(&item, &field),
-                "留空保留已保存的密钥"
+                crate::i18n::label("deerflow.channels.saved_secret")
             );
         }
         assert_eq!(
@@ -1354,21 +1379,30 @@ mod tests {
         previous["descriptor"]["id"] = json!("feishu");
         previous["bound"] = json!(false);
         previous["phase"] = json!("binding_required");
-        assert_eq!(feishu_connection_label(&previous), "长连接已就绪");
+        assert_eq!(
+            feishu_connection_label(&previous),
+            crate::i18n::label("deerflow.channels.ready")
+        );
         let mut next = previous.clone();
         next["last_success"] = json!("2026-10-17T15:00:12Z");
         assert!(!channel_view_changed(&previous, &next));
         next["last_success"] = json!("2026-10-17T15:01:00Z");
         assert!(channel_view_changed(&previous, &next));
         next["connected"] = json!(false);
-        assert_eq!(feishu_connection_label(&next), "正在建立长连接");
+        assert_eq!(
+            feishu_connection_label(&next),
+            crate::i18n::label("deerflow.channels.connecting")
+        );
         next["last_success"] = json!("0001-01-01T00:00:00Z");
         assert_eq!(channel_success_minute(&next), None);
     }
 
     #[test]
     fn task_status_distinguishes_different_waits() {
-        assert_eq!(task_status_label("blocked"), "恢复受阻");
+        assert_eq!(
+            task_status_label("blocked"),
+            crate::i18n::label("deerflow.channels.blocked")
+        );
         assert_ne!(
             task_status_label("waiting_tasks"),
             task_status_label("waiting_approval")

@@ -74,7 +74,7 @@ fn describe_resources(resources: &Resources) -> anyhow::Result<SharedString> {
     let descriptor = &resources.descriptor;
     anyhow::ensure!(
         bounded(&resources.status, 64) && resources.reason.len() <= 4096,
-        "任务资源描述无效"
+        crate::i18n::label("deerflow.tasks.invalid_resources")
     );
     if resources.status == "unreconstructable" {
         anyhow::ensure!(
@@ -82,25 +82,29 @@ fn describe_resources(resources: &Resources) -> anyhow::Result<SharedString> {
                 && descriptor.config_digest.is_empty() && descriptor.schema_digest.is_empty()
                 && descriptor.servers.as_deref().unwrap_or_default().is_empty()
                 && descriptor.tools.as_deref().unwrap_or_default().is_empty(),
-            "任务资源描述无效"
+            crate::i18n::label("deerflow.tasks.invalid_resources")
         );
-        return Ok(format!("连接资源无法恢复\n{}", resources.reason).into());
+        return Ok(tr!("deerflow.tasks.resources_failed", reason = resources.reason).into());
     }
     let (Some(servers), Some(tools)) = (&descriptor.servers, &descriptor.tools) else {
-        anyhow::bail!("任务资源描述无效");
+        anyhow::bail!(crate::i18n::label("deerflow.tasks.invalid_resources"));
     };
     anyhow::ensure!(
         resources.version > 0 && version(resources.version) && matches!(descriptor.version, 1 | 2)
             && digest(&descriptor.config_digest) && digest(&descriptor.schema_digest)
             && servers.len() <= 128 && tools.len() <= 1024
             && servers.iter().chain(tools).all(|s| bounded(s, 512)),
-        "任务资源描述无效"
+        crate::i18n::label("deerflow.tasks.invalid_resources")
     );
-    Ok(format!(
-        "连接资源：{}\n{}\n服务：{}\n工具：{}\n配置摘要 {}\n工具协议摘要 {}",
-        resources.status, resources.reason, servers.join(", "), tools.join(", "),
-        descriptor.config_digest, descriptor.schema_digest
-    ).into())
+    Ok(tr!(
+            "deerflow.tasks.resources",
+            state = resources.status,
+            detail = resources.reason,
+            services = servers.join(", "),
+            tools = tools.join(", "),
+            config = descriptor.config_digest,
+            protocol = descriptor.schema_digest
+        ).into())
 }
 fn key(node: &Node) -> Key {
     (node.root_id.clone(), node.id.clone())
@@ -125,18 +129,18 @@ fn background_version(node: &Node) -> u64 {
 }
 fn status_label(status: &str) -> &str {
     match status {
-        "queued" | "pending" => "排队中",
-        "cancelling" => "正在取消",
-        "running" => "执行中",
-        "waiting_input" => "等待继续",
-        "suspended" => "已暂停",
-        "suspending" => "正在暂停",
-        "resuming" => "正在恢复",
-        "completed" => "已完成",
-        "failed" => "失败",
-        "cancelled" | "canceled" => "已取消",
-        "needs_reconciliation" => "已中断 · 结果尚不确定",
-        "unavailable" => "历史状态不可用",
+        "queued" | "pending" => crate::i18n::label("deerflow.tasks.queued"),
+        "cancelling" => crate::i18n::label("deerflow.tasks.cancelling"),
+        "running" => crate::i18n::label("deerflow.tasks.running"),
+        "waiting_input" => crate::i18n::label("deerflow.tasks.waiting"),
+        "suspended" => crate::i18n::label("deerflow.tasks.paused"),
+        "suspending" => crate::i18n::label("deerflow.tasks.pausing"),
+        "resuming" => crate::i18n::label("deerflow.tasks.resuming"),
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "failed" => crate::i18n::label("deerflow.tasks.failed"),
+        "cancelled" | "canceled" => crate::i18n::label("deerflow.tasks.cancelled"),
+        "needs_reconciliation" => crate::i18n::label("deerflow.tasks.interrupted"),
+        "unavailable" => crate::i18n::label("deerflow.tasks.unavailable"),
         _ => status,
     }
 }
@@ -183,19 +187,19 @@ impl CachedNode {
                 && node.parent_id.len() <= 4096
                 && node.parent_id != node.id
                 && node.artifacts.len() <= 128,
-            "任务节点身份或状态无效"
+            crate::i18n::label("deerflow.tasks.invalid_node")
         );
         if node.mode == "root" {
             anyhow::ensure!(
                 node.id == format!("root/{}", node.root_id)
                     && node.parent_id.is_empty()
                     && node.depth == 0,
-                "根任务身份无效"
+                crate::i18n::label("deerflow.tasks.invalid_root")
             );
         } else {
             anyhow::ensure!(
                 node.id == node.invocation_id && !node.parent_id.is_empty() && node.depth > 0,
-                "子任务身份无效"
+                crate::i18n::label("deerflow.tasks.invalid_child")
             );
         }
         if let Some(execution) = &node.execution {
@@ -204,7 +208,7 @@ impl CachedNode {
                     && bounded(&execution.status, 64)
                     && execution.version > 0
                     && version(execution.version),
-                "任务执行引用无效"
+                crate::i18n::label("deerflow.tasks.invalid_execution")
             );
         }
         if let Some(reference) = &node.background_execution {
@@ -214,53 +218,53 @@ impl CachedNode {
                     && version(reference.version)
                     && reference.interaction_id.len() <= 256
                     && bounded(&reference.status, 64),
-                "后台执行引用无效"
+                crate::i18n::label("deerflow.tasks.invalid_background")
             );
         }
         for time in [&node.created_at, &node.updated_at].into_iter().flatten() {
             anyhow::ensure!(
                 chrono::DateTime::parse_from_rfc3339(time).is_ok(),
-                "任务时间无效"
+                crate::i18n::label("deerflow.tasks.invalid_time")
             );
         }
-        let mut lines = vec![format!(
-            "角色：{}\n模式：{}\n状态：{}\n模型：{}\n尝试 {} · 状态版本 {}",
-            node.role,
-            match node.mode.as_str() {
-                "root" => "根任务",
-                "foreground" => "前台",
-                _ => "后台",
+        let mut lines = vec![tr!(
+                "deerflow.tasks.metadata",
+                role = node.role,
+                mode = match node.mode.as_str() {
+                "root" => crate::i18n::label("deerflow.tasks.root"),
+                "foreground" => crate::i18n::label("deerflow.tasks.foreground"),
+                _ => crate::i18n::label("deerflow.tasks.background"),
             },
-            status_label(&node.status),
-            if node.model.is_empty() {
-                "未提供"
+                status = status_label(&node.status),
+                model = if node.model.is_empty() {
+                crate::i18n::label("deerflow.tasks.missing")
             } else {
                 &node.model
             },
-            node.attempt,
-            node.version
-        )];
+                attempt = node.attempt,
+                version = node.version
+            )];
         if !node.description.is_empty() {
             lines.push(node.description.clone());
         }
         if let Some(cmd) = &node.command {
-            anyhow::ensure!(bounded(&cmd.state, 64) && cmd.tail.len() <= 4096, "命令进度无效");
-            lines.push(format!("命令{} · 开始于 {}", status_label(&cmd.state), cmd.started_at));
+            anyhow::ensure!(bounded(&cmd.state, 64) && cmd.tail.len() <= 4096, crate::i18n::label("deerflow.tasks.invalid_progress"));
+            lines.push(tr!("deerflow.tasks.command", state = status_label(&cmd.state), time = cmd.started_at));
             if let Some(at) = &cmd.last_output_at {
-                lines.push(format!("最近输出（{at}）\n{}", cmd.tail));
+                lines.push(tr!("deerflow.tasks.output", at = at, output = cmd.tail));
             }
             if let Some(code) = cmd.exit_code {
-                lines.push(format!("退出码 {code}"));
+                lines.push(tr!("deerflow.tasks.exit_code", code = code));
             }
         }
         if let Some(external) = &node.external {
             external::validate(external)?;
-            lines.push(format!("外部 Agent：{}\n工作目录：{}", external.agent, external.workspace));
+            lines.push(tr!("deerflow.tasks.external_agent", agent = external.agent, workspace = external.workspace));
             if let Some(elapsed) = external::elapsed(&node) {
-                lines.push(format!("已用时间：{elapsed}"));
+                lines.push(tr!("deerflow.tasks.elapsed", elapsed = elapsed));
             }
             if !external.last_activity.is_empty() {
-                lines.push(format!("最近活动：{}", external.last_activity));
+                lines.push(tr!("deerflow.tasks.activity", activity = external.last_activity));
             }
         }
         let mut wait_label = String::new();
@@ -270,19 +274,19 @@ impl CachedNode {
                     && waiting.task_ids.len() <= 128
                     && waiting.task_ids.iter().all(|s| bounded(s, 256))
                     && waiting.intent_count <= 128,
-                "等待状态无效"
+                crate::i18n::label("deerflow.tasks.invalid_wait")
             );
             wait_label = match waiting.kind.as_str() {
-                "permission" => format!("等待 {} 项工具审批", waiting.intent_count),
-                "task_wait" => format!("等待 {} 个后代任务", waiting.task_ids.len()),
-                "mixed" => "等待审批及后代任务".into(),
-                "suspended" => "等待恢复".into(),
-                _ => "等待条件尚未满足".into(),
+                "permission" => tr!("deerflow.tasks.approvals_pending", count = waiting.intent_count),
+                "task_wait" => tr!("deerflow.tasks.children_pending", count = waiting.task_ids.len()),
+                "mixed" => crate::i18n::label("deerflow.tasks.both_pending").into(),
+                "suspended" => crate::i18n::label("deerflow.tasks.wait_resume").into(),
+                _ => crate::i18n::label("deerflow.tasks.condition").into(),
             };
             lines.push(wait_label.clone());
         }
         if !node.blocked_reason.is_empty() {
-            lines.push(format!("等待原因：{}", node.blocked_reason));
+            lines.push(tr!("deerflow.tasks.reason", reason = node.blocked_reason));
         }
         if let Some(usage) = &node.usage {
             anyhow::ensure!(
@@ -298,23 +302,23 @@ impl CachedNode {
                     ]
                     .into_iter()
                     .all(version),
-                "任务用量无效"
+                crate::i18n::label("deerflow.tasks.invalid_usage")
             );
-            lines.push(format!(
-                "{}：模型 {} 次 · 工具 {} 次\n输入 {} / 输出 {} / 总计 {} tokens · 预留 {}{}",
-                if usage.scope == "root_total" {
-                    "根预算总量（含后代，不与子任务累加）"
+            lines.push(tr!(
+                    "deerflow.tasks.usage",
+                    scope = if usage.scope == "root_total" {
+                    crate::i18n::label("deerflow.tasks.root_usage")
                 } else {
-                    "此角色自身用量（不含后代，不与根预算累加）"
+                    crate::i18n::label("deerflow.tasks.own_usage")
                 },
-                usage.model_calls,
-                usage.tool_calls,
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.total_tokens,
-                usage.held_tokens,
-                if usage.estimated { "（估算）" } else { "" }
-            ));
+                    models = usage.model_calls,
+                    tools = usage.tool_calls,
+                    input = usage.input_tokens,
+                    output = usage.output_tokens,
+                    total = usage.total_tokens,
+                    reserved = usage.held_tokens,
+                    estimate = if usage.estimated { crate::i18n::label("deerflow.tasks.estimated") } else { "" }
+                ));
             if let Some(budget) = &node.budget {
                 anyhow::ensure!(
                     node.mode == "root"
@@ -326,7 +330,7 @@ impl CachedNode {
                         .into_iter()
                         .all(version)
                         && budget.stop_reason.len() <= 128,
-                    "任务预算无效"
+                    crate::i18n::label("deerflow.tasks.invalid_budget")
                 );
                 for (label, limit, used, reserved) in [
                     (
@@ -335,44 +339,47 @@ impl CachedNode {
                         usage.total_tokens,
                         usage.held_tokens,
                     ),
-                    ("模型调用", budget.max_model_calls, usage.model_calls, 0),
-                    ("工具调用", budget.max_tool_calls, usage.tool_calls, 0),
+                    (crate::i18n::label("deerflow.tasks.model_calls"), budget.max_model_calls, usage.model_calls, 0),
+                    (crate::i18n::label("deerflow.memory.tool"), budget.max_tool_calls, usage.tool_calls, 0),
                 ] {
                     lines.push(if limit == 0 {
-                        format!("{label}：已用 {used} · 不设限额")
+                        tr!("deerflow.tasks.unlimited", label = label, used = used)
                     } else {
-                        format!(
-                            "{label}：已用 {used} / 上限 {limit} · 剩余 {}{}",
-                            limit.saturating_sub(used).saturating_sub(reserved),
-                            if reserved > 0 {
-                                "（已扣除预留）"
+                        tr!(
+                                "deerflow.tasks.remaining",
+                                label = label,
+                                used = used,
+                                limit = limit,
+                                remaining = limit.saturating_sub(used).saturating_sub(reserved),
+                                reserved = if reserved > 0 {
+                                crate::i18n::label("deerflow.tasks.reserved")
                             } else {
                                 ""
                             }
-                        )
+                            )
                     });
                 }
                 if !budget.stop_reason.is_empty() {
                     let reason = match budget.stop_reason.as_str() {
-                        "max_tokens" => "累计 Token 预算已耗尽",
-                        "max_turn_requests" => "模型或工具调用额度已耗尽",
-                        "cancelled" => "执行已取消或达到时限",
-                        "end_turn" => "本轮已完成",
+                        "max_tokens" => crate::i18n::label("deerflow.tasks.tokens_exhausted"),
+                        "max_turn_requests" => crate::i18n::label("deerflow.tasks.calls_exhausted"),
+                        "cancelled" => crate::i18n::label("deerflow.tasks.cancelled_timeout"),
+                        "end_turn" => crate::i18n::label("deerflow.tasks.turn_complete"),
                         other => other,
                     };
-                    lines.push(format!("停止原因：{reason}"));
+                    lines.push(tr!("deerflow.tasks.stop_reason", reason = reason));
                 }
             }
         } else {
-            lines.push("累计用量：宿主未提供可归属的记录".into());
+            lines.push(crate::i18n::label("deerflow.tasks.no_usage").into());
         }
         let runtime_context = node.context_usage.and_then(|usage| {
             let percent = usage_meter::context_percent(ContextUsage {
                 tokens: usage.used,
                 window: Some(usage.size),
             })?;
-            let label = format!("上下文 {percent:.1}%");
-            let hint = format!("最近一次已上报的对话用量为 {} / {} tokens", usage.used, usage.size);
+            let label = tr!("deerflow.tasks.context", percent = format!("{:.1}", percent));
+            let hint = tr!("deerflow.tasks.last_usage", used = usage.used, total = usage.size);
             lines.push(format!("{label} · {hint}"));
             Some((SharedString::from(label), SharedString::from(hint)))
         });
@@ -382,48 +389,51 @@ impl CachedNode {
                     && bounded(&artifact.name, 1024)
                     && artifact.mime_type.len() <= 256
                     && version(artifact.size),
-                "产物元数据无效"
+                crate::i18n::label("deerflow.tasks.invalid_artifact")
             );
-            lines.push(format!(
-                "产物：{} · {} · {} 字节\n标识：{}",
-                artifact.name, artifact.mime_type, artifact.size, artifact.id
-            ));
+            lines.push(tr!(
+                    "deerflow.tasks.artifact",
+                    name = artifact.name,
+                    type_name = artifact.mime_type,
+                    bytes = artifact.size,
+                    id = artifact.id
+                ));
         }
         if !node.artifacts.is_empty() {
-            lines.push("此处为最多 32 项产物摘要，完整产物请使用下方分页入口。".into());
+            lines.push(crate::i18n::label("deerflow.tasks.artifact_hint").into());
         }
         let result = if let Some(result) = &node.result {
-            anyhow::ensure!(result.text.len() <= 131072, "任务结果超过限制");
+            anyhow::ensure!(result.text.len() <= 131072, crate::i18n::label("deerflow.tasks.oversize"));
             format!(
                 "{}{}",
                 result.text,
                 if result.truncated {
-                    "\n（结果已截断）"
+                    crate::i18n::label("deerflow.tasks.truncated")
                 } else {
                     ""
                 }
             )
         } else {
-            "尚无可展示的最终结果".into()
+            crate::i18n::label("deerflow.tasks.no_result").into()
         };
-        lines.push(format!(
-            "根任务 {}\n节点 {}{}",
-            node.root_id,
-            node.id,
-            if node.task_id.is_empty() {
+        lines.push(tr!(
+                "deerflow.tasks.node",
+                root = node.root_id,
+                node = node.id,
+                background = if node.task_id.is_empty() {
                 String::new()
             } else {
-                format!("\n后台执行 {}", node.task_id)
+                tr!("deerflow.tasks.background_id", id = node.task_id)
             }
-        ));
+            ));
         let display_role = node.external.as_ref().map_or(node.role.as_str(), |e| e.agent.as_str());
         let title = format!("{} · {}", display_role, status_label(&node.status)).into();
         let subtitle = format!(
             "{}{}",
             match node.mode.as_str() {
-                "root" => "根任务",
-                "foreground" => "前台",
-                _ => "后台",
+                "root" => crate::i18n::label("deerflow.tasks.root"),
+                "foreground" => crate::i18n::label("deerflow.tasks.foreground"),
+                _ => crate::i18n::label("deerflow.tasks.background"),
             },
             if wait_label.is_empty() {
                 String::new()
@@ -438,7 +448,7 @@ impl CachedNode {
         let runtime_description: SharedString = if !node.blocked_reason.is_empty() {
             format!("{} · {}", node.description, node.blocked_reason)
         } else if node.description.is_empty() {
-            "宿主未提供任务描述".into()
+            crate::i18n::label("deerflow.tasks.no_description").into()
         } else {
             node.description.clone()
         }
@@ -447,20 +457,20 @@ impl CachedNode {
             .usage
             .as_ref()
             .map_or_else(
-                || "调用进度尚未上报".to_owned(),
+                || crate::i18n::label("deerflow.tasks.no_progress").to_owned(),
                 |usage| {
-                    format!(
-                        "{}模型 {} 次 · 工具 {} 次 · {} tokens{}",
-                        if node.mode == "root" {
-                            "含子 Agent · "
+                    tr!(
+                            "deerflow.tasks.progress",
+                            prefix = if node.mode == "root" {
+                            crate::i18n::label("deerflow.tasks.includes_agents")
                         } else {
                             ""
                         },
-                        usage.model_calls,
-                        usage.tool_calls,
-                        usage.total_tokens,
-                        if usage.estimated { "（估算）" } else { "" }
-                    )
+                            models = usage.model_calls,
+                            tools = usage.tool_calls,
+                            tokens = usage.total_tokens,
+                            suffix = if usage.estimated { crate::i18n::label("deerflow.tasks.estimated") } else { "" }
+                        )
                 },
             )
             .into();
@@ -471,7 +481,7 @@ impl CachedNode {
             "{} · {}",
             subtitle,
             if node.model.is_empty() {
-                "模型未上报"
+                crate::i18n::label("deerflow.tasks.no_model")
             } else {
                 &node.model
             }
@@ -509,7 +519,8 @@ impl CachedNode {
 }
 
 struct Preview {
-    text: SharedString,
+    // Only cache the unmodified arguments. The header follows the UI locale.
+    arguments: SharedString,
     decision: Option<Decision>,
 }
 pub(super) struct TaskBrowser {
@@ -572,7 +583,7 @@ pub(super) struct TaskBrowser {
     resource_summary: Option<SharedString>,
     previews: HashMap<String, Preview>,
     intent_index: usize,
-    confirmation: Option<(String, Action)>,
+    confirmation: Option<(&'static str, Action)>,
     receipts: receipts::ReceiptBrowser,
     transfer: Option<artifacts::Transfer>,
     save_selecting: bool,
@@ -718,6 +729,44 @@ impl TaskBrowser {
         }
     }
 
+    /// A language switch is a one-shot UI action. Reformat the existing
+    /// bounded snapshots in memory without resetting selections, pending
+    /// approvals, scroll positions, cursors or the live request generation.
+    pub(super) fn refresh_localized_text(&mut self) {
+        if let Some(error) = &mut self.error {
+            waku_client::Diagnostic::refresh_cached(error);
+        }
+        if let BudgetLoadState::Error(error) = &mut self.budget_state {
+            waku_client::Diagnostic::refresh_cached(error);
+        }
+        self.foreground.refresh_localized_text();
+        for (key, cached) in &mut self.nodes {
+            if let Ok(next) = CachedNode::parse(cached.node.clone(), &cached.node.root_session_id) {
+                let next = Rc::new(next);
+                if let Some(external) = self.external_nodes.get_mut(key)
+                    && Rc::ptr_eq(cached, external)
+                {
+                    *external = next.clone();
+                }
+                *cached = next;
+            }
+        }
+        for (key, cached) in &mut self.external_nodes {
+            if self.nodes.get(key).is_some_and(|node| Rc::ptr_eq(node, cached)) {
+                continue;
+            }
+            if let Ok(next) = CachedNode::parse(cached.node.clone(), &cached.node.root_session_id) {
+                *cached = Rc::new(next);
+            }
+        }
+        self.runtime_view.refresh_localized_text(&self.nodes);
+        self.receipts.refresh_localized_text();
+        self.list.remeasure_items(0..self.rows.len());
+        if let Some(resources) = self.detail.as_ref().and_then(|detail| detail.resources.as_ref()) {
+            self.resource_summary = describe_resources(resources).ok();
+        }
+    }
+
     pub(super) fn sync_runtime(&mut self, session: &AgentSession) -> bool {
         if self.runtime_view.sync(session) {
             self.runtime_view.rebuild_agents(&self.nodes);
@@ -784,20 +833,20 @@ impl TaskBrowser {
         let count = self.external_updates.len();
         if count == 0 {
             return self.finished_turn_at.map(|_| if self.activity_syncing() {
-                "状态同步中".into()
-            } else { "工作中".into() });
+                crate::i18n::label("deerflow.tasks.syncing").into()
+            } else { crate::i18n::label("deerflow.acp.working").into() });
         }
         if self.activity_syncing() {
-            return Some("状态同步中".into());
+            return Some(crate::i18n::label("deerflow.tasks.syncing").into());
         }
         Some(match (self.external_approval_count, count) {
-            (0, 1) => "工作中".into(),
-            (0, total) => format!("工作中 · {total} 项"),
+            (0, 1) => crate::i18n::label("deerflow.acp.working").into(),
+            (0, total) => tr!("deerflow.tasks.working", total = total),
             (pending, total) if pending < total => {
-                format!("{} 项运行中 · {pending} 项待确认", total - pending)
+                tr!("deerflow.tasks.pending_summary", running = total - pending, pending = pending)
             }
-            (1, _) => "待你确认".into(),
-            (pending, _) => format!("{pending} 项待确认"),
+            (1, _) => crate::i18n::label("deerflow.tasks.confirm_required").into(),
+            (pending, _) => tr!("deerflow.tasks.pending_count", pending = pending),
         })
     }
     pub(super) fn defer_completion_notification(&mut self, chat: &AgentSession) -> bool {
@@ -823,7 +872,7 @@ impl TaskBrowser {
         if !matches!(self.budget_state, BudgetLoadState::Idle) {
             self.budget_open_requested = false;
             self.budget_state =
-                BudgetLoadState::Error("连接已断开，资源上限尚未同步。可重试读取。".into());
+                BudgetLoadState::Error(crate::i18n::label("deerflow.tasks.limits_disconnected").into());
         }
         self.receipts.clear();
         self.connection.clear();
@@ -836,7 +885,7 @@ impl TaskBrowser {
         self.transfer = None;
         self.save_selecting = false;
         self.artifact_page = None;
-        self.error = Some("连接已断开。任务可能仍在运行，重新连接后刷新。".into());
+        self.error = Some(crate::i18n::label("deerflow.tasks.disconnected").into());
     }
     fn clear_detail(&mut self) {
         self.detail = None;
@@ -928,7 +977,7 @@ impl TaskBrowser {
         } else {
             !self.capabilities.tree
         } {
-            self.error = Some("当前服务尚未提供此任务记录的查询能力。".into());
+            self.error = Some(crate::i18n::label("deerflow.tasks.unsupported").into());
             return None;
         }
         self.show_management = true;
@@ -1094,17 +1143,17 @@ impl TaskBrowser {
     }
     fn sync_status(&self) -> &'static str {
         if self.connection.is_empty() {
-            "运行状态未连接"
+            crate::i18n::label("deerflow.tasks.offline")
         } else if self.stale && self.loaded {
-            "缓存状态 · 请刷新后操作"
+            crate::i18n::label("deerflow.tasks.stale")
         } else if !self.loaded {
-            "正在读取任务状态…"
+            crate::i18n::label("deerflow.tasks.loading")
         } else if self.refresh_needed || self.refreshing() {
-            "正在同步 · 保留当前内容"
+            crate::i18n::label("deerflow.tasks.syncing_cached")
         } else if self.capabilities.status_updates {
-            "状态已同步 · 变更时自动更新"
+            crate::i18n::label("deerflow.tasks.synced")
         } else {
-            "状态已同步 · 每 5 秒自动更新"
+            crate::i18n::label("deerflow.tasks.polling")
         }
     }
     fn begin(&mut self, action: Action) -> Option<Command> {
@@ -1212,7 +1261,7 @@ impl TaskBrowser {
         {
             anyhow::ensure!(
                 parent.node.depth + 1 == node.node.depth,
-                "任务层级与父节点不一致"
+                crate::i18n::label("deerflow.tasks.parent_mismatch")
             );
         }
         anyhow::ensure!(
@@ -1221,13 +1270,13 @@ impl TaskBrowser {
                 .filter(|child| child.node.root_id == node.node.root_id
                     && child.node.parent_id == node.node.id)
                 .all(|child| child.node.depth == node.node.depth + 1),
-            "后代任务层级不一致"
+            crate::i18n::label("deerflow.tasks.depth_mismatch")
         );
         if let Some(old) = self.nodes.get(&key) {
             anyhow::ensure!(
                 old.node.root_session_id == node.node.root_session_id
                     && old.node.parent_id == node.node.parent_id,
-                "任务关系发生变化"
+                crate::i18n::label("deerflow.tasks.tree_changed")
             );
             if old.node.task_id == node.node.task_id && old.node.version > node.node.version {
                 return Ok(());
@@ -1235,7 +1284,7 @@ impl TaskBrowser {
         }
         anyhow::ensure!(
             self.nodes.contains_key(&key) || self.nodes.len() < MAX_NODES,
-            "任务缓存已达上限，请选择一个根任务后刷新"
+            crate::i18n::label("deerflow.tasks.cache_full")
         );
         let retained_bytes: usize = self
             .nodes
@@ -1245,7 +1294,7 @@ impl TaskBrowser {
             .sum();
         anyhow::ensure!(
             retained_bytes + node.bytes <= MAX_CACHE_BYTES,
-            "任务结果缓存已达上限，请按根任务筛选后刷新"
+            crate::i18n::label("deerflow.tasks.result_cache_full")
         );
         let node = Rc::new(node);
         self.cache_external(&key, &node);
@@ -1265,14 +1314,14 @@ impl TaskBrowser {
         self.external_nodes.insert(key.clone(), cached.clone());
     }
     fn accept(&mut self, command: &Command, response: Response) -> anyhow::Result<()> {
-        anyhow::ensure!(self.accepts(command), "任务响应已过期");
+        anyhow::ensure!(self.accepts(command), crate::i18n::label("deerflow.tasks.expired"));
         match (&command.action, response) {
             (Action::BudgetGet | Action::BudgetSet { .. }, Response::Budget(budget)) => {
                 anyhow::ensure!(
                     budget.session_id == self.session
                         && budget.version > 0
                         && version(budget.version),
-                    "任务预算响应身份无效"
+                    crate::i18n::label("deerflow.tasks.budget_mismatch")
                 );
                 self.budget = Some(budget);
                 if matches!(command.action, Action::BudgetSet { .. }) {
@@ -1323,7 +1372,7 @@ impl TaskBrowser {
                                 && old.node_id == *node_id
                                 && old.has_more
                                 && Some(old.next_cursor.as_str()) == cursor.as_deref())),
-                    "产物分页响应与当前节点不一致"
+                    crate::i18n::label("deerflow.tasks.artifact_mismatch")
                 );
                 let mut previous = if cursor.as_deref().unwrap_or("").is_empty() {
                     None
@@ -1340,7 +1389,7 @@ impl TaskBrowser {
                             && artifact.mime_type.len() <= 256
                             && version(artifact.size)
                             && previous.is_none_or(|id| id < artifact.id.as_str()),
-                        "产物分页元数据无效"
+                        crate::i18n::label("deerflow.tasks.invalid_page")
                     );
                     previous = Some(&artifact.id);
                 }
@@ -1349,7 +1398,7 @@ impl TaskBrowser {
             (Action::ArtifactRead { .. }, Response::Artifact(chunk)) => {
                 self.transfer
                     .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("产物保存已取消"))?
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.save_cancelled")))?
                     .receive(command, chunk)?;
                 self.pending = None;
                 return Ok(());
@@ -1371,14 +1420,14 @@ impl TaskBrowser {
                         && root_id == &self.root_filter
                         && (cursor.as_deref().unwrap_or("").is_empty()
                             || cursor.as_deref() == Some(self.cursor.as_str())),
-                    "任务分页响应无效"
+                    crate::i18n::label("deerflow.tasks.invalid_pagination")
                 );
                 let mut page_keys = HashSet::new();
                 for node in &page.nodes {
                     anyhow::ensure!(
                         root_id.as_ref().is_none_or(|root| root == &node.root_id)
                             && page_keys.insert(key(node)),
-                        "任务分页来源无效"
+                        crate::i18n::label("deerflow.tasks.invalid_origin")
                     );
                     CachedNode::parse(node.clone(), &self.session)?;
                 }
@@ -1450,7 +1499,7 @@ impl TaskBrowser {
             ) => {
                 anyhow::ensure!(
                     node.root_id == *root_id && node.id == *node_id,
-                    "节点响应与选择不一致"
+                    crate::i18n::label("deerflow.tasks.node_mismatch")
                 );
                 let task_id = background_id(&node).unwrap_or_default().to_owned();
                 let execution = node.execution.clone();
@@ -1479,7 +1528,7 @@ impl TaskBrowser {
                 return Ok(());
             }
             (Action::ExecutionCancel { run_id, .. }, Response::Execution(execution)) => {
-                anyhow::ensure!(&execution.run_id == run_id, "取消响应与当前执行不一致");
+                anyhow::ensure!(&execution.run_id == run_id, crate::i18n::label("deerflow.tasks.cancel_mismatch"));
                 self.foreground.update(&self.session, execution)?;
                 self.foreground.refresh_needed = true;
                 self.invalidate_status(true, false, false);
@@ -1494,7 +1543,7 @@ impl TaskBrowser {
                         && bounded(&execution.status, 64)
                         && execution.blocked_reason.len() <= 4096
                         && self.execution_matches(&execution),
-                    "前台执行状态与当前任务不一致"
+                    crate::i18n::label("deerflow.tasks.foreground_mismatch")
                 );
                 self.execution = Some(execution);
             }
@@ -1517,7 +1566,7 @@ impl TaskBrowser {
                         && (detail.root_session_id == self.session
                             || (detail.root_session_id.is_empty()
                                 && detail.session_id == self.session)),
-                    "后台详情与当前任务不一致"
+                    crate::i18n::label("deerflow.tasks.background_mismatch")
                 );
                 if matches!(command.action, Action::BackgroundGet { .. })
                     && let Some(reference) = self
@@ -1531,7 +1580,7 @@ impl TaskBrowser {
                                     .interaction
                                     .as_ref()
                                     .map_or("", |interaction| interaction.id.as_str()),
-                        "后台执行交互已变化，请刷新节点"
+                        crate::i18n::label("deerflow.tasks.interaction_changed")
                     );
                 }
                 if let Some(interaction) = &detail.interaction {
@@ -1539,7 +1588,7 @@ impl TaskBrowser {
                         bounded(&interaction.id, 256)
                             && interaction.task_version == detail.version
                             && interaction.inputs().len() <= 128,
-                        "任务交互身份无效"
+                        crate::i18n::label("deerflow.tasks.invalid_interaction")
                     );
                     let mut ids = HashSet::new();
                     for intent in interaction.inputs() {
@@ -1552,7 +1601,7 @@ impl TaskBrowser {
                                 && bounded(&intent.tool_name, 512)
                                 && digest(&intent.arguments_digest)
                                 && intent.arguments_summary.len() <= 16384,
-                            "任务审批描述无效"
+                            crate::i18n::label("deerflow.tasks.invalid_approval")
                         );
                     }
                 }
@@ -1565,7 +1614,7 @@ impl TaskBrowser {
                 }
                 if let Some(pending) = &detail.external_pending {
                     anyhow::ensure!(bounded(&pending.session_id, 512) && bounded(&pending.prompt_id, 512)
-                        && bounded(&pending.agent, 64), "外部任务核对记录无效");
+                        && bounded(&pending.agent, 64), crate::i18n::label("deerflow.tasks.invalid_receipt"));
                 }
                 self.detail = Some(detail);
                 if matches!(command.action, Action::BackgroundGet { .. }) {
@@ -1589,16 +1638,16 @@ impl TaskBrowser {
                 let detail = self
                     .detail
                     .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("审批详情已变化"))?;
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.approval_changed")))?;
                 let interaction = detail
                     .interaction
                     .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("审批已结束"))?;
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.approval_closed")))?;
                 let intent = interaction
                     .inputs()
                     .iter()
                     .find(|i| i.id == *intent_id)
-                    .ok_or_else(|| anyhow::anyhow!("审批项目已变化"))?;
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.item_changed")))?;
                 anyhow::ensure!(
                     detail.id == *task_id
                         && interaction.id == *interaction_id
@@ -1610,24 +1659,18 @@ impl TaskBrowser {
                         && data["configVersion"].as_u64() == Some(intent.config_version)
                         && data["arguments"].is_object()
                         && serde_json::to_vec(&data)?.len() <= 131072,
-                    "工具参数预览与当前审批不一致"
+                    crate::i18n::label("deerflow.tasks.preview_mismatch")
                 );
-                let text = format!(
-                    "工具：{}\n调用：{}\n参数摘要：{}\n\n{}",
-                    intent.tool_name,
-                    intent.tool_call_id,
-                    intent.arguments_digest,
-                    serde_json::to_string_pretty(&data["arguments"])?
-                );
+                let arguments = serde_json::to_string_pretty(&data["arguments"])?;
                 self.previews.insert(
                     intent_id.clone(),
                     Preview {
-                        text: text.into(),
+                        arguments: arguments.into(),
                         decision: None,
                     },
                 );
             }
-            _ => anyhow::bail!("任务响应类型不一致"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.tasks.response_mismatch")),
         }
         self.pending = None;
         self.rebuild();
@@ -1732,7 +1775,7 @@ impl Waku {
                     .or_default()
                     .fail_budget_request(
                         &action,
-                        "连接已断开，尚未确认保存结果。请重新读取资源上限。".into(),
+                        crate::i18n::label("deerflow.tasks.save_unknown").into(),
                     );
                 cx.notify();
             }
@@ -1836,7 +1879,7 @@ impl Waku {
                             chat.display_title().to_owned()
                         };
                         crate::platform::show_task_notification(
-                            &task_notification_tag(session), &title, "本轮工作已结束，可查看会话结果。", cx,
+                            &task_notification_tag(session), &title, crate::i18n::label("deerflow.tasks.finished"), cx,
                         );
                     }
                 }
@@ -1845,6 +1888,7 @@ impl Waku {
                 command,
                 code,
                 message,
+                diagnostic,
             } => {
                 if !browser.accepts(&command) {
                     return;
@@ -1854,18 +1898,21 @@ impl Waku {
                     return;
                 }
                 browser.chat_scan.stale |= matches!(command.action, Action::List { .. });
-                if browser.foreground.failed(&command.action, &code, &message) {
+                let localized = match diagnostic {
+                    Some(diagnostic) => std::borrow::Cow::Owned(diagnostic.localized()),
+                    None => waku_client::Diagnostic::localize_legacy(&message),
+                };
+                let message = localized.as_ref();
+                if browser.foreground.failed(&command.action, &code, message) {
                     browser.pending = None;
                     return;
                 }
-                browser.fail_budget_request(
-                    &command.action,
-                    format!(
-                        "{}（{}）",
-                        message.chars().take(4000).collect::<String>(),
-                        code
-                    ),
+                let error = tr!(
+                    "deerflow.tasks.failure_with_code",
+                    message = message.chars().take(4000).collect::<String>(),
+                    code = code
                 );
+                browser.fail_budget_request(&command.action, error.clone());
                 browser.pending = None;
                 if matches!(command.action, Action::BudgetGet | Action::BudgetSet { .. }) {
                     return;
@@ -1873,16 +1920,12 @@ impl Waku {
                 browser.queued_action = None;
                 browser.next = None;
                 if let Some(transfer) = &browser.transfer {
-                    transfer.fail(message.clone());
+                    transfer.fail(message.to_owned());
                 }
                 browser.stale = true;
                 browser.receipts.invalidate();
                 browser.clear_detail();
-                browser.error = Some(format!(
-                    "{}（{}）",
-                    message.chars().take(4000).collect::<String>(),
-                    code
-                ));
+                browser.error = Some(error);
             }
         }
         self.sync_external_result_history(session);
@@ -2112,7 +2155,7 @@ impl Waku {
         let id = session.id;
         let browser = self.deerflow_tasks.entry(id).or_default();
         if !browser.queue_learning_recovery(native_session, run_id, receipts) {
-            self.show_toast("任务操作仍在处理中，完成后可打开学习来源任务。");
+            self.show_toast(crate::i18n::label("deerflow.tasks.busy"));
             cx.notify();
             return;
         }
@@ -2142,7 +2185,7 @@ impl Waku {
                 .gap(px(6.0))
                 .child(task_button(
                     "deerflow-task-tree-chip",
-                    format!("运行状态 · {count} 个子 Agent"),
+                    tr!("deerflow.tasks.chip", count = count),
                     false,
                     cx,
                     |this, _, cx| this.open_deerflow_tasks(cx),
@@ -2169,11 +2212,11 @@ impl Waku {
                             && (b.pending.is_some() || b.panel_execution_requested || b.budget_open_requested)
                     });
                 let label = if connecting {
-                    "连接中…"
+                    crate::i18n::label("deerflow.tasks.connecting")
                 } else if disconnected {
-                    "重新连接"
+                    crate::i18n::label("deerflow.tasks.reconnect")
                 } else {
-                    "刷新状态"
+                    crate::i18n::label("deerflow.settings.refresh_status")
                 };
                 div()
                     .flex_none()
@@ -2182,7 +2225,7 @@ impl Waku {
                     .justify_between()
                     .px(px(12.0))
                     .py(px(6.0))
-                    .child(task_text("运行状态", theme))
+                    .child(task_text(crate::i18n::label("deerflow.tasks.title"), theme))
                     .child(task_button("df-runtime-refresh", label, disabled, cx, move |this, _, cx| {
                         this.queue_deerflow_panel_snapshot(id, cx);
                         this.maybe_refresh_deerflow_tasks(cx);
@@ -2234,7 +2277,7 @@ impl Waku {
             .filter(|s| s.provider == ProviderKind::DeerFlow)
             .map(|s| s.id)
         else {
-            return task_text("请选择 DeerFlow 会话", theme).into_any_element();
+            return task_text(crate::i18n::label("deerflow.tasks.select_chat"), theme).into_any_element();
         };
         let mut panel = div()
             .id("deerflow-task-tree")
@@ -2247,7 +2290,7 @@ impl Waku {
             .overflow_hidden()
             .child(task_button(
                 "df-runtime-back",
-                "返回运行状态",
+                crate::i18n::label("deerflow.tasks.back"),
                 false,
                 cx,
                 move |this, _, cx| {
@@ -2261,7 +2304,7 @@ impl Waku {
         let Some(browser) = self.deerflow_tasks.get(&session) else {
             return panel
                 .child(task_text(
-                    "已有会话可以重连读取后台任务。新会话发送第一条消息后显示任务树。",
+                    crate::i18n::label("deerflow.tasks.select_hint"),
                     theme,
                 ))
                 .into_any_element();
@@ -2269,7 +2312,7 @@ impl Waku {
         let busy = browser.controls_busy() || browser.transfer.is_some() || browser.save_selecting;
         let unavailable = busy || browser.connection.is_empty() || !browser.capabilities.tree;
         if !browser.capabilities.tree && !browser.connection.is_empty() {
-            panel = panel.child(task_text("此服务尚未提供完整任务树协议。", theme));
+            panel = panel.child(task_text(crate::i18n::label("deerflow.tasks.no_tree"), theme));
         }
         if let Some(error) = &browser.error {
             panel = panel.child(task_text(error.clone(), theme));
@@ -2285,14 +2328,14 @@ impl Waku {
             panel = panel
                 .child(task_button(
                     "df-task-more",
-                    "继续加载任务",
+                    crate::i18n::label("deerflow.tasks.more"),
                     unavailable || browser.nodes.len() + PAGE_SIZE as usize > MAX_NODES,
                     cx,
                     move |this, _, cx| this.request_deerflow_task(session, action.clone(), cx),
                 ))
                 .child(task_button(
                     "df-task-next-window",
-                    "清空已读缓存并继续下一页",
+                    crate::i18n::label("deerflow.tasks.next"),
                     unavailable,
                     cx,
                     move |this, _, cx| {
@@ -2302,15 +2345,15 @@ impl Waku {
                         this.request_deerflow_task(session, action, cx);
                     },
                 ))
-                .child(task_text("列表尚未加载完整，父节点可能位于后续页。", theme));
+                .child(task_text(crate::i18n::label("deerflow.tasks.incomplete"), theme));
         }
         if browser.partial_view {
-            panel = panel.child(task_text("当前是局部分页视图，已读节点已移出缓存。任务控制仍由宿主确定完整范围；未再看到的运行任务尚不能判定已结束。刷新可从第一页重新读取。", theme));
+            panel = panel.child(task_text(crate::i18n::label("deerflow.tasks.partial"), theme));
         }
         if browser.root_filter.is_some() {
             panel = panel.child(task_button(
                 "df-task-all-roots",
-                "查看所有根任务",
+                crate::i18n::label("deerflow.tasks.all_roots"),
                 unavailable,
                 cx,
                 move |this, _, cx| {
@@ -2323,7 +2366,7 @@ impl Waku {
             ));
         }
         if browser.loaded && browser.nodes.is_empty() {
-            panel = panel.child(task_text("当前会话尚无子代理任务记录。", theme));
+            panel = panel.child(task_text(crate::i18n::label("deerflow.tasks.empty"), theme));
         }
         let weak = cx.entity().downgrade();
         panel = panel.child(
@@ -2355,7 +2398,7 @@ impl Waku {
         if browser.capabilities.tool_receipts {
             detail = detail.child(task_button(
                 "df-task-execution-records",
-                "查看工具执行记录",
+                crate::i18n::label("deerflow.tasks.receipts"),
                 false,
                 cx,
                 |this, _, cx| this.open_deerflow_receipts(cx),
@@ -2372,14 +2415,14 @@ impl Waku {
                 .child(task_text(cached.details.clone(), theme))
                 .child(task_button(
                     "df-task-node-refresh",
-                    "刷新所选任务详情",
+                    crate::i18n::label("deerflow.tasks.refresh_selected"),
                     unavailable,
                     cx,
                     move |this, _, cx| this.request_deerflow_task(session, get.clone(), cx),
                 ))
                 .child(task_button(
                     "df-task-filter-root",
-                    "只查看这棵任务树",
+                    crate::i18n::label("deerflow.tasks.filter_tree"),
                     unavailable,
                     cx,
                     move |this, _, cx| {
@@ -2393,12 +2436,12 @@ impl Waku {
             if let Some(action) = browser.stop_selected_agent(node) {
                 detail = detail.child(task_button(
                     "df-task-cancel",
-                    "停止此子智能体",
+                    crate::i18n::label("deerflow.tasks.stop_agent"),
                     unavailable || browser.stale,
                     cx,
                     move |this, _, cx| {
                         this.deerflow_tasks.get_mut(&session).unwrap().confirmation = Some((
-                            "停止此子智能体及它启动的任务？".into(),
+                            "deerflow.tasks.stop_confirm",
                             action.clone(),
                         ));
                         cx.notify();
@@ -2418,7 +2461,7 @@ impl Waku {
                         };
                         detail = detail.child(task_button(
                             SharedString::from(format!("df-task-dependency-{task}")),
-                            format!("查看等待的角色 {}", target.node.role),
+                            tr!("deerflow.tasks.waiting_role", role = target.node.role),
                             unavailable,
                             cx,
                             move |this, _, cx| {
@@ -2438,20 +2481,18 @@ impl Waku {
                 .filter(|d| d.id == node.task_id)
                 .and_then(|d| d.external_pending.as_ref()) {
                 let remote = pending.session_id.clone();
-                detail = detail.child(task_text(format!(
-                    "外部执行结果待核对\n{} 的任务缺少已提交的最终回执，请核对远端会话。\n远端会话：{}\n请求：{}",
-                    pending.agent, remote, pending.prompt_id), theme))
-                    .child(task_button("df-copy-external-session", "复制远端会话 ID", false, cx,
+                detail = detail.child(task_text(tr!("deerflow.tasks.verify_remote", agent = pending.agent, chat = remote, request = pending.prompt_id), theme))
+                    .child(task_button("df-copy-external-session", crate::i18n::label("deerflow.tasks.copy_remote"), false, cx,
                         move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(remote.clone()))));
             }
             detail = detail
-                .child(task_text("最终结果", theme))
+                .child(task_text(crate::i18n::label("deerflow.tasks.result"), theme))
                 .child(task_text(cached.result.clone(), theme));
             if let Some(result) = &node.result {
                 let text = result.text.clone();
                 detail = detail.child(task_button(
                     "df-task-copy-result",
-                    "复制最终结果",
+                    crate::i18n::label("deerflow.tasks.copy_result"),
                     false,
                     cx,
                     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
@@ -2466,12 +2507,12 @@ impl Waku {
                 };
                 detail = detail
                     .child(task_text(
-                        "产物按每页 32 项显示；有新产物时从首页刷新。",
+                        crate::i18n::label("deerflow.tasks.artifacts_hint"),
                         theme,
                     ))
                     .child(task_button(
                         "df-task-artifact-first",
-                        "查看全部产物 / 刷新首页",
+                        crate::i18n::label("deerflow.tasks.all_artifacts"),
                         unavailable || browser.stale,
                         cx,
                         move |this, _, cx| this.request_deerflow_task(session, first.clone(), cx),
@@ -2482,15 +2523,15 @@ impl Waku {
                     .filter(|page| page.root_id == node.root_id && page.node_id == node.id)
                 {
                     detail = detail.child(task_text(
-                        format!(
-                            "本页 {} 项{}",
-                            page.artifacts.len(),
-                            if page.has_more {
-                                "，还有更多"
+                        tr!(
+                                "deerflow.tasks.page_total",
+                                count = page.artifacts.len(),
+                                suffix = if page.has_more {
+                                crate::i18n::label("deerflow.tasks.more_suffix")
                             } else {
-                                "，已到末页"
+                                crate::i18n::label("deerflow.tasks.last_suffix")
                             }
-                        ),
+                            ),
                         theme,
                     ));
                     let next = Action::ArtifactList {
@@ -2501,7 +2542,7 @@ impl Waku {
                     };
                     detail = detail.child(task_button(
                         "df-task-artifact-next",
-                        "下一页产物",
+                        crate::i18n::label("deerflow.tasks.next_artifacts"),
                         unavailable || browser.stale || !page.has_more,
                         cx,
                         move |this, _, cx| this.request_deerflow_task(session, next.clone(), cx),
@@ -2514,7 +2555,7 @@ impl Waku {
                 let artifact = artifact.clone();
                 detail = detail.child(task_button(
                     SharedString::from(format!("df-task-save-artifact-{}", artifact.id)),
-                    format!("另存为 {}（{} 字节）", artifact.name, artifact.size),
+                    tr!("deerflow.tasks.save_as", name = artifact.name, bytes = artifact.size),
                     unavailable || browser.stale || !browser.capabilities.artifact_read,
                     cx,
                     move |this, _, cx| {
@@ -2530,7 +2571,7 @@ impl Waku {
             }
         } else {
             detail = detail.child(task_text(
-                "选择一个节点查看用量、结果、等待原因和控制操作。",
+                crate::i18n::label("deerflow.tasks.select_node"),
                 theme,
             ));
         }
@@ -2631,7 +2672,7 @@ impl Waku {
         if browser.transfer.is_some() {
             group = group.child(task_button(
                 "df-task-save-cancel",
-                "取消产物保存",
+                crate::i18n::label("deerflow.tasks.cancel_save"),
                 false,
                 cx,
                 move |this, _, cx| {
@@ -2639,7 +2680,7 @@ impl Waku {
                     if let Some(transfer) = &browser.transfer {
                         transfer.cancel();
                     }
-                    browser.artifact_notice = Some("正在取消产物保存…".into());
+                    browser.artifact_notice = Some(crate::i18n::label("deerflow.tasks.cancelling_save").into());
                     cx.notify();
                 },
             ));
@@ -2668,7 +2709,7 @@ impl Waku {
                 let preview = path.to_string_lossy().into_owned();
                 group = group.child(task_button(
                     "df-task-save-preview",
-                    "预览已保存产物",
+                    crate::i18n::label("deerflow.tasks.preview_saved"),
                     false,
                     cx,
                     move |this, _, cx| {
@@ -2679,7 +2720,7 @@ impl Waku {
             let path = path.clone();
             group = group.child(task_button(
                 "df-task-save-reveal",
-                "在文件管理器中显示已保存产物",
+                crate::i18n::label("deerflow.tasks.reveal_saved"),
                 false,
                 cx,
                 move |_, _, cx| crate::platform::reveal_in_file_manager(&path, cx),
@@ -2689,7 +2730,7 @@ impl Waku {
             group = group.child(task_text(preview.clone(), theme));
             group = group.child(task_button(
                 "df-task-preview-close",
-                "关闭产物预览",
+                crate::i18n::label("deerflow.tasks.close_preview"),
                 false,
                 cx,
                 move |this, _, cx| {
@@ -2712,18 +2753,18 @@ impl Waku {
                         task_version: detail.version,
                         resource_version: resources.version,
                     };
-                    group=group.child(task_button("df-task-authorize-resources","重新授权当前连接资源…",unavailable||browser.stale,cx,move|this,_,cx|{this.deerflow_tasks.get_mut(&session).unwrap().confirmation=Some(("将上方所列 MCP 服务和工具重新授权给此任务。授权不会重跑已完成任务，后续执行仍受宿主调度和工具审批控制。".into(),action.clone()));cx.notify();}));
+                    group=group.child(task_button("df-task-authorize-resources",crate::i18n::label("deerflow.tasks.reauthorize"),unavailable||browser.stale,cx,move|this,_,cx|{this.deerflow_tasks.get_mut(&session).unwrap().confirmation=Some(("deerflow.tasks.reauthorize_hint",action.clone()));cx.notify();}));
                 }
             }
             if let Some(action) = browser.resume_action() {
                 group = group.child(task_button(
                     "df-task-resume",
-                    "恢复暂停任务…",
+                    crate::i18n::label("deerflow.tasks.resume_task"),
                     unavailable || browser.stale,
                     cx,
                     move |this, _, cx| {
                         this.deerflow_tasks.get_mut(&session).unwrap().confirmation =
-                            Some(("从宿主保存的检查点继续此任务。".into(), action.clone()));
+                            Some(("deerflow.tasks.resume_hint", action.clone()));
                         cx.notify();
                     },
                 ));
@@ -2737,7 +2778,7 @@ impl Waku {
             && !browser.selected_allows("approve")
         {
             group = group.child(task_text(
-                "剩余审批属于后台执行中的其他角色，请打开所属后台任务处理。",
+                crate::i18n::label("deerflow.tasks.other_roles"),
                 theme,
             ));
             if let Some(target) = browser
@@ -2751,7 +2792,7 @@ impl Waku {
                 };
                 group = group.child(task_button(
                     "df-task-parent-background-approval",
-                    "打开所属后台任务",
+                    crate::i18n::label("deerflow.tasks.open_background"),
                     unavailable,
                     cx,
                     move |this, _, cx| this.request_deerflow_task(session, action.clone(), cx),
@@ -2760,17 +2801,17 @@ impl Waku {
         }
         if let Some(execution) = &browser.execution {
             group = group.child(task_text(
-                format!(
-                    "前台执行：{} · 版本 {}\n{}",
-                    status_label(&execution.status),
-                    execution.version,
-                    execution.blocked_reason
-                ),
+                tr!(
+                        "deerflow.tasks.foreground_status",
+                        state = status_label(&execution.status),
+                        version = execution.version,
+                        detail = execution.blocked_reason
+                    ),
                 theme,
             ));
             if let Some(action) = browser.execution_resume_action() {
-                group = group.child(task_button("df-task-execution-resume", "恢复执行 / 重新显示审批…", unavailable, cx, move |this, _, cx| {
-                    this.deerflow_tasks.get_mut(&session).unwrap().confirmation = Some(("从已保存的前台执行继续；若有待审批工具，将在对话区重新显示原始工具请求，由你选择允许或拒绝。".into(), action.clone()));
+                group = group.child(task_button("df-task-execution-resume", crate::i18n::label("deerflow.tasks.resume_review"), unavailable, cx, move |this, _, cx| {
+                    this.deerflow_tasks.get_mut(&session).unwrap().confirmation = Some(("deerflow.tasks.resume_review_hint", action.clone()));
                     cx.notify();
                 }));
             }
@@ -2896,6 +2937,46 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn deerflow_live_language_switch_preserves_task_identity_and_navigation() {
+        if !crate::app::tests::locale_test_child() {
+            return;
+        }
+        use crate::i18n::{AppLanguage, set_language};
+        let mut b = browser();
+        let mut child = node("worker", "root/run", "foreground", 1);
+        child.description = "用户输入 / user content".into();
+        let key = key(&child);
+        load(&mut b, vec![node("root/run", "", "root", 0), child]);
+        b.selected = Some(key.clone());
+        let rows = b.rows.clone();
+        b.error = Some(tr!("deerflow.tasks.failure_with_code", message = waku_client::Diagnostic::Timeout.localized(), code = "timeout"));
+        for (language, status, title) in [
+            (AppLanguage::SimplifiedChinese, "执行中", "工具与权限"),
+            (AppLanguage::English, "Running", "Tools and permissions"),
+            (AppLanguage::SimplifiedChinese, "执行中", "工具与权限"),
+        ] {
+            set_language(language);
+            b.refresh_localized_text();
+            let timeout = "任务操作等待超时，实际结果尚未确认。请刷新状态后再操作。";
+            let translated = crate::app::streaming::compact_driver_error(timeout);
+            assert_eq!(translated.starts_with("The task request timed out"), language == AppLanguage::English);
+            assert_eq!(b.error.as_ref().unwrap(), &tr!("deerflow.tasks.failure_with_code", message = translated, code = "timeout"));
+            let raw = format!("provider: {timeout}");
+            assert_eq!(crate::app::streaming::compact_driver_error(&raw), raw);
+            let current = b.selected().unwrap();
+            assert_eq!(current.node.id, "worker");
+            assert_eq!(current.node.description, "用户输入 / user content");
+            assert!(current.details.contains(status), "{}", current.details);
+            assert_eq!(b.rows, rows);
+            assert_eq!(crate::i18n::label("settings.deerflow_tools"), title);
+            for (page, label, _) in crate::app::settings::visible_settings_pages("") {
+                assert!(crate::app::settings::visible_settings_pages(&label.to_lowercase())
+                    .any(|(found, _, _)| found == page), "{label}");
+            }
+        }
+    }
+
     #[test]
     fn stop_targets_only_the_current_child_and_version() {
         let mut b = browser();
@@ -3427,8 +3508,8 @@ mod tests {
         legacy.version = 0;
         legacy.allowed_actions.clear();
         let cached = CachedNode::parse(legacy, "session").unwrap();
-        assert!(cached.details.contains("未提供可归属"));
-        assert_eq!(cached.result.as_ref(), "尚无可展示的最终结果");
+        assert!(cached.details.contains("No cumulative usage records"));
+        assert_eq!(cached.result.as_ref(), crate::i18n::label("deerflow.tasks.no_result"));
         assert_eq!(cached.node.version, 0);
         assert!(!is_terminal("waiting_input"));
         assert!(!is_terminal("suspended"));
@@ -3452,7 +3533,7 @@ mod tests {
         );
         assert_eq!(
             status_label("needs_reconciliation"),
-            "已中断 · 结果尚不确定"
+            crate::i18n::label("deerflow.tasks.interrupted")
         );
         assert!(b.next.is_none());
     }
@@ -3479,6 +3560,8 @@ mod tests {
         b.accept(&command, Response::Permission(preview)).unwrap();
         assert!(b.approval_action().is_none());
         b.previews.get_mut("intent").unwrap().decision = Some(Decision::RejectOnce);
+        b.refresh_localized_text();
+        assert!(b.previews["intent"].arguments.contains("report.md"));
         let Action::Approve {
             decisions,
             task_version,
@@ -3604,7 +3687,7 @@ mod tests {
         b.previews.insert(
             "intent".into(),
             Preview {
-                text: "old".into(),
+                arguments: "old".into(),
                 decision: Some(Decision::AllowOnce),
             },
         );

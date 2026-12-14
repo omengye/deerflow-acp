@@ -77,7 +77,7 @@ fn validate_experience_policy(version: &str) -> anyhow::Result<()> {
             version,
             "procedural-experience-v1" | "procedural-experience-v2"
         ),
-        "不支持的学习策略版本"
+        crate::i18n::label("deerflow.learning_state.unsupported")
     );
     Ok(())
 }
@@ -95,11 +95,11 @@ fn row_title(value: &str) -> String {
 
 fn evidence_label(value: &str) -> Option<&'static str> {
     Some(match value {
-        "observed_execution" => "已有本地执行回执（不等于质量通过）",
-        "insufficient_evidence" => "独立任务证据不足",
-        "unresolved" => "结果未解决",
-        "ambiguous" => "归属有歧义",
-        "conflicting" => "存在冲突",
+        "observed_execution" => crate::i18n::label("deerflow.learning_state.receipt"),
+        "insufficient_evidence" => crate::i18n::label("deerflow.learning_state.insufficient"),
+        "unresolved" => crate::i18n::label("deerflow.learning_state.unresolved"),
+        "ambiguous" => crate::i18n::label("deerflow.learning_state.ambiguous"),
+        "conflicting" => crate::i18n::label("deerflow.learning_state.conflict"),
         _ => return None,
     })
 }
@@ -116,10 +116,10 @@ pub(super) enum Pane {
 impl Pane {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Experiences => "过程经验",
-            Self::Patterns => "归并结果",
-            Self::Matches => "技能匹配",
-            Self::Jobs => "学习作业",
+            Self::Experiences => crate::i18n::label("deerflow.learning_state.experience"),
+            Self::Patterns => crate::i18n::label("deerflow.learning_state.patterns"),
+            Self::Matches => crate::i18n::label("deerflow.learning_state.matches"),
+            Self::Jobs => crate::i18n::label("deerflow.learning_state.jobs"),
         }
     }
 
@@ -189,34 +189,40 @@ impl Status {
                 ]
                 .iter()
                 .all(|n| *n <= i64::MAX as u64),
-            "学习模式、阶段关系或计数无效"
+            crate::i18n::label("deerflow.learning_state.invalid_status")
         );
         Ok(())
     }
 
     fn summary(&self) -> String {
-        let on = |enabled| if enabled { "已启用" } else { "关闭" };
-        format!(
-            "{}\n提取 {} · 归并 {} · 匹配 {} · 跨会话 {}\n模式 {} · 空闲等待 {} 秒\n此数据目录合计：待处理 {} · 经验 {} · 归并 {} · 匹配 {}\n后台执行器{}。统计包含此数据目录中的所有聊天。任务结束并经过空闲等待后，后台提取和归并经验、匹配技能、生成候选包。安全审查通过后自动发布。",
-            if self.enabled {
-                "所有 DeerFlow 聊天自动贡献新的任务经验"
+        let on = |enabled| {
+            if enabled {
+                crate::i18n::label("deerflow.schedules.enabled")
             } else {
-                "全局技能学习已关闭"
+                crate::i18n::label("deerflow.team.close")
+            }
+        };
+        tr!(
+            "deerflow.learning_state.summary",
+            contribution = if self.enabled {
+                crate::i18n::label("deerflow.learning_state.active")
+            } else {
+                crate::i18n::label("deerflow.learning_state.disabled")
             },
-            on(self.enabled),
-            on(self.consolidation_enabled),
-            on(self.matching_enabled),
-            on(self.cross_session_enabled),
-            "安全审查后自动发布",
-            self.idle_seconds,
-            self.pending_inputs,
-            self.experiences,
-            self.patterns,
-            self.matches,
-            match self.running {
-                Some(true) => "在线",
-                Some(false) => "离线",
-                None => "状态未知（当前服务未提供）",
+            extract = on(self.enabled),
+            group = on(self.consolidation_enabled),
+            match_status = on(self.matching_enabled),
+            shared = on(self.cross_session_enabled),
+            mode = crate::i18n::label("deerflow.auto_patch.auto_publish"),
+            idle = self.idle_seconds,
+            pending = self.pending_inputs,
+            experiences = self.experiences,
+            patterns = self.patterns,
+            matches = self.matches,
+            worker = match self.running {
+                Some(true) => crate::i18n::label("deerflow.auto_patch.running"),
+                Some(false) => crate::i18n::label("deerflow.learning.offline"),
+                None => crate::i18n::label("deerflow.learning_state.unknown"),
             }
         )
     }
@@ -237,7 +243,7 @@ impl Control {
                 && identity(session)
                 && self.consent_epoch < i64::MAX as u64
                 && (!self.workspace_shared || self.contribute),
-            "学习设置的会话、授权版本或共享状态无效"
+            crate::i18n::label("deerflow.learning_state.invalid_control")
         );
         Ok(())
     }
@@ -278,22 +284,22 @@ impl Recipe {
                     "observed_execution" | "user_reported" | "unresolved"
                 )
                 && (self.kind != "proven_recipe" || self.outcome == "observed_execution"),
-            "经验类型、内容边界或引用无效"
+            crate::i18n::label("deerflow.learning_state.invalid_experience")
         );
         Ok(())
     }
 
     fn detail(&self) -> String {
         let kind = match self.kind.as_str() {
-            "correction_chain" => "纠正链",
-            "proven_recipe" => "执行配方",
-            "capability_gap" => "能力缺口",
-            _ => "触发不匹配",
+            "correction_chain" => crate::i18n::label("deerflow.learning_state.correction"),
+            "proven_recipe" => crate::i18n::label("deerflow.learning_state.recipe"),
+            "capability_gap" => crate::i18n::label("deerflow.learning_state.gap"),
+            _ => crate::i18n::label("deerflow.learning_state.trigger"),
         };
         let outcome = match self.outcome.as_str() {
-            "observed_execution" => "存在宿主保存的本地完成回执；方法质量尚未评估",
-            "user_reported" => "用户陈述，未证明执行成功",
-            _ => "未解决，不能视为成功样本",
+            "observed_execution" => crate::i18n::label("deerflow.learning_state.completed"),
+            "user_reported" => crate::i18n::label("deerflow.learning_state.reported"),
+            _ => crate::i18n::label("deerflow.learning_state.unresolved_sample"),
         };
         let steps = self
             .steps
@@ -302,14 +308,17 @@ impl Recipe {
             .map(|(i, step)| format!("{}. {step}", i + 1))
             .collect::<Vec<_>>()
             .join("\n");
-        format!(
-            "类型 {kind} · 模型提取 / 质量未评估\n目标\n{}\n适用条件\n{}\n问题\n{}\n方法\n{}\n步骤\n{steps}\n验证说明（模型文本）\n{}\n结果\n{outcome}\n引用 ID（不替代完整回执核验）\n{}",
-            self.goal,
-            self.applicability,
-            self.problem,
-            self.resolution,
-            self.verification,
-            self.references.join("\n")
+        tr!(
+            "deerflow.learning_state.recipe_detail",
+            kind = kind,
+            goal = self.goal,
+            conditions = self.applicability,
+            problem = self.problem,
+            method = self.resolution,
+            steps = steps,
+            verification = self.verification,
+            outcome = outcome,
+            refs = self.references.join("\n")
         )
     }
 }
@@ -368,22 +377,22 @@ impl PatternReview {
                 && (self.adjudication_revision == 0) == self.adjudication_id.is_empty()
                 && (self.adjudication_id.is_empty()
                     || named_digest(&self.adjudication_id, "ladj_")),
-            "学习建议控制版本或人工裁决身份无效"
+            crate::i18n::label("deerflow.learning_state.invalid_review")
         );
         Ok(())
     }
 
     fn detail(&self) -> String {
-        format!(
-            "建议控制版本 {} · {}\n人工裁决 {} · 对应修订 {}\n忽略不删除来源经验、不退款、不撤销已采用技能；恢复不会重试旧作业或重置消费记录。",
-            self.state_version,
-            if self.ignored {
-                "已忽略后续建议"
+        tr!(
+            "deerflow.learning_state.review",
+            version = self.state_version,
+            control = if self.ignored {
+                crate::i18n::label("deerflow.learning_state.ignored")
             } else {
-                "允许建议"
+                crate::i18n::label("deerflow.learning_state.allowed")
             },
-            self.adjudication_id,
-            self.adjudication_revision
+            assessment = self.adjudication_id,
+            revision = self.adjudication_revision
         )
     }
 }
@@ -457,6 +466,26 @@ pub(super) struct Job {
     deadline: String,
 }
 
+// Retain only the typed, validated page for language changes. A switch
+// must never replay a request or change an action's version conditions.
+enum LearningItem {
+    Experience(Experience),
+    Pattern(Pattern),
+    Match(Match),
+    Job(Job),
+}
+
+impl LearningItem {
+    fn row(&self, session: &str, shared: bool) -> anyhow::Result<Row> {
+        match self {
+            Self::Experience(item) => item.row(session),
+            Self::Pattern(item) => item.row(session, shared),
+            Self::Match(item) => item.row(session, shared),
+            Self::Job(item) => item.row(session),
+        }
+    }
+}
+
 pub(super) struct Row {
     pub(super) id: String,
     pub(super) title: String,
@@ -468,7 +497,7 @@ pub(super) struct Row {
 }
 
 impl Experience {
-    fn row(self, session: &str) -> anyhow::Result<Row> {
+    fn row(&self, session: &str) -> anyhow::Result<Row> {
         self.experience.validate()?;
         anyhow::ensure!(
             named_digest(&self.id, "lexp_")
@@ -479,18 +508,18 @@ impl Experience {
                 && self.origin == "model_extracted"
                 && self.quality == "unassessed"
                 && time(&self.created_at),
-            "过程经验的会话、身份或归因无效"
+            crate::i18n::label("deerflow.learning_state.invalid_identity")
         );
         Ok(Row {
             title: row_title(&self.experience.goal),
-            detail: format!(
-                "经验 {} · 修订 {}\n会话 {}\n任务边界 {}\n记录时间 {}\n{}",
-                self.id,
-                self.revision,
-                self.session_id,
-                self.episode_id,
-                self.created_at,
-                self.experience.detail()
+            detail: tr!(
+                "deerflow.learning_state.experience_detail",
+                id = self.id,
+                revision = self.revision,
+                session = self.session_id,
+                episode = self.episode_id,
+                time = self.created_at,
+                detail = self.experience.detail()
             ),
             source: Some(SourceSelection {
                 kind: "experience",
@@ -498,7 +527,7 @@ impl Experience {
                 revision: self.revision,
                 members: vec![self.id.clone()],
             }),
-            id: self.id,
+            id: self.id.clone(),
             cancel: None,
             review: None,
             adjudication_allowed: false,
@@ -507,7 +536,7 @@ impl Experience {
 }
 
 impl Pattern {
-    fn row(self, session: &str, shared: bool) -> anyhow::Result<Row> {
+    fn row(&self, session: &str, shared: bool) -> anyhow::Result<Row> {
         self.experience.validate()?;
         anyhow::ensure!(
             named_digest(&self.id, "lpat_")
@@ -544,45 +573,45 @@ impl Pattern {
                 && evidence_label(&self.evidence_state).is_some()
                 && (self.evidence_state != "observed_execution" || self.observed_episodes >= 2)
                 && (self.evidence_state == "conflicting") == !self.conflicts_with.is_empty(),
-            "归并结果的成员、独立计数或来源状态无效"
+            crate::i18n::label("deerflow.learning_state.invalid_pattern")
         );
         if let Some(review) = &self.review {
             review.validate(&self.id)?;
             anyhow::ensure!(
                 review.pattern_revision == self.revision,
-                "建议控制与归并当前修订不一致"
+                crate::i18n::label("deerflow.learning_state.control_mismatch")
             );
         }
         let mut row = Row {
-            title: row_title(&format!(
-                "{} · {} 个独立任务 · {}",
-                self.experience.goal,
-                self.support_episodes,
-                evidence_label(&self.evidence_state).unwrap()
+            title: row_title(&tr!(
+                "deerflow.learning_state.pattern",
+                name = self.experience.goal,
+                count = self.support_episodes,
+                status = evidence_label(&self.evidence_state).unwrap()
             )),
-            detail: format!(
-                "归并 {} · 修订 {}\n代表来源会话 {}\n更新于 {}\n独立支持 {} · 有本地回执 {}\n来源状态：历史，未重新核验\n代表经验 {}\n成员经验\n{}\n任务边界\n{}\n冲突对象\n{}\n{}",
-                self.id,
-                self.revision,
-                self.session_id,
-                self.updated_at,
-                self.support_episodes,
-                self.observed_episodes,
-                self.representative_id,
-                self.experience_ids.join("\n"),
-                self.episode_ids.join("\n"),
-                self.conflicts_with.join("\n"),
-                self.experience.detail()
+            detail: tr!(
+                "deerflow.learning_state.pattern_detail",
+                id = self.id,
+                revision = self.revision,
+                session = self.session_id,
+                updated = self.updated_at,
+                independent = self.support_episodes,
+                receipts = self.observed_episodes,
+                representative = self.representative_id,
+                members = self.experience_ids.join("\n"),
+                boundaries = self.episode_ids.join("\n"),
+                conflicts = self.conflicts_with.join("\n"),
+                detail = self.experience.detail()
             ),
             source: Some(SourceSelection {
                 kind: "pattern",
                 id: self.id.clone(),
                 revision: self.revision,
-                members: self.experience_ids,
+                members: self.experience_ids.clone(),
             }),
-            id: self.id,
+            id: self.id.clone(),
             cancel: None,
-            review: self.review,
+            review: self.review.clone(),
             adjudication_allowed: matches!(
                 self.evidence_state.as_str(),
                 "observed_execution" | "insufficient_evidence"
@@ -615,15 +644,30 @@ fn capability_name(name: &str) -> bool {
 }
 
 impl Match {
-    fn row(self, session: &str, shared: bool) -> anyhow::Result<Row> {
+    fn row(&self, session: &str, shared: bool) -> anyhow::Result<Row> {
         let (caption, targeted) = match self.relation.as_str() {
-            "body_gap" => ("已有技能正文缺口", true),
-            "trigger_mismatch" => ("已有技能触发不匹配", true),
-            "already_covered" => ("已有技能已覆盖", true),
-            "new_capability" => ("建议新能力（仅分类）", false),
-            "ambiguous" => ("归属未定", false),
-            "irrelevant" => ("无相关技能", false),
-            _ => anyhow::bail!("未知技能匹配关系"),
+            "body_gap" => (
+                crate::i18n::label("deerflow.learning_state.content_gap"),
+                true,
+            ),
+            "trigger_mismatch" => (
+                crate::i18n::label("deerflow.learning_state.trigger_gap"),
+                true,
+            ),
+            "already_covered" => (crate::i18n::label("deerflow.learning_state.covered"), true),
+            "new_capability" => (
+                crate::i18n::label("deerflow.learning_state.new_capability"),
+                false,
+            ),
+            "ambiguous" => (
+                crate::i18n::label("deerflow.learning_state.undecided"),
+                false,
+            ),
+            "irrelevant" => (
+                crate::i18n::label("deerflow.learning_state.irrelevant"),
+                false,
+            ),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.learning_state.unknown_match")),
         };
         anyhow::ensure!(
             (named_digest(&self.id, "lmatch_") && self.origin == "model_matched"
@@ -646,9 +690,9 @@ impl Match {
                 && self.actual_reads.len() <= 32
                 && self.actual_reads.iter().all(SkillRef::validate)
                 && (targeted || self.actual_reads.is_empty() && self.overlay_base.is_none()),
-            "技能匹配身份、目标或历史归因无效"
+            crate::i18n::label("deerflow.learning_state.invalid_match")
         );
-        let mut target_text = "无固定目标；名称建议不授予来源、创建或发布权限".to_owned();
+        let mut target_text = crate::i18n::label("deerflow.learning_state.no_target").to_owned();
         if let (Some(target), Some(head)) = (&self.target, &self.head) {
             anyhow::ensure!(
                 identity(&target.source_id)
@@ -666,18 +710,22 @@ impl Match {
                         .all(|r| r.source_id == target.source_id
                             && r.source_identity == target.source_identity
                             && r.name == target.name),
-                "匹配目标、固定 head 或实际读取归属无效"
+                crate::i18n::label("deerflow.learning_state.invalid_target")
             );
-            target_text = format!(
-                "{} / {} · {}\nsource {}\nworkspace {}\n固定 head {} · 状态版本 {} · {}",
-                target.source_id,
-                target.name,
-                target.scope,
-                target.source_identity,
-                target.workspace,
-                head.version,
-                head.state_version,
-                if head.managed { "托管" } else { "非托管" }
+            target_text = tr!(
+                "deerflow.learning_state.target",
+                source = target.source_id,
+                skill = target.name,
+                name = target.scope,
+                source_id = target.source_identity,
+                workspace = target.workspace,
+                head = head.version,
+                version = head.state_version,
+                managed = if head.managed {
+                    crate::i18n::label("deerflow.learning_state.managed")
+                } else {
+                    crate::i18n::label("deerflow.learning_state.unmanaged")
+                }
             );
             if let Some(base) = &self.overlay_base {
                 anyhow::ensure!(
@@ -686,13 +734,16 @@ impl Match {
                         && base.source_id == target.source_id
                         && base.source_identity == target.source_identity
                         && base.name == target.name,
-                    "内置覆盖来源无效"
+                    crate::i18n::label("deerflow.learning_state.invalid_override")
                 );
-                target_text.push_str(&format!("\n覆盖基础 {}", base.version));
+                target_text.push_str(&tr!(
+                    "deerflow.learning_state.override_base",
+                    base = base.version
+                ));
             }
         }
         let reads = if self.actual_reads.is_empty() {
-            "无实际读取记录，模型相关性推断不能补造调用归因".to_owned()
+            crate::i18n::label("deerflow.learning_state.no_read").to_owned()
         } else {
             self.actual_reads
                 .iter()
@@ -704,7 +755,7 @@ impl Match {
             review.validate(&self.pattern_id)?;
             anyhow::ensure!(
                 review.pattern_revision >= self.pattern_revision,
-                "历史裁决修订大于当前来源"
+                crate::i18n::label("deerflow.learning_state.revision_ahead")
             );
         }
         let mut row = Row {
@@ -715,25 +766,27 @@ impl Match {
                     .map(|t| t.name.as_str())
                     .unwrap_or(&self.suggested_name)
             )),
-            detail: format!(
-                "匹配 {}\n代表来源会话 {}\n归并 {} · 修订 {}\n记录于 {}\n{} / 质量未评估\n证据 {}\n来源状态：历史，未重新核验\n裁决理由\n{}\n固定目标（裁决时）\n{target_text}\n名称建议 {}\n实际读取版本（可与固定 head 不同）\n{reads}",
-                self.id,
-                self.session_id,
-                self.pattern_id,
-                self.pattern_revision,
-                self.created_at,
-                if self.origin == "host_adjudicated" {
-                    "人工目标裁决；不是模型判断或质量确认，候选需人工发布"
+            detail: tr!(
+                "deerflow.learning_state.match_detail",
+                id = self.id,
+                session = self.session_id,
+                pattern = self.pattern_id,
+                revision = self.pattern_revision,
+                recorded = self.created_at,
+                origin = if self.origin == "host_adjudicated" {
+                    crate::i18n::label("deerflow.learning_state.manual")
                 } else {
-                    "模型匹配"
+                    crate::i18n::label("deerflow.learning_state.model")
                 },
-                evidence_label(&self.evidence_state).unwrap(),
-                self.reason,
-                self.suggested_name
+                evidence = evidence_label(&self.evidence_state).unwrap(),
+                rationale = self.reason,
+                target_text = target_text,
+                name = self.suggested_name,
+                reads = reads
             ),
-            id: self.id,
+            id: self.id.clone(),
             cancel: None,
-            review: self.review,
+            review: self.review.clone(),
             adjudication_allowed: false,
             source: None,
         };
@@ -752,21 +805,21 @@ impl Match {
 }
 
 impl Job {
-    pub(super) fn row(self, session: &str) -> anyhow::Result<Row> {
+    pub(super) fn row(&self, session: &str) -> anyhow::Result<Row> {
         let kind = match self.kind.as_str() {
-            "experience_extract" => "经验提取",
-            "experience_consolidate" => "经验归并",
-            "skill_match" => "技能匹配",
-            _ => anyhow::bail!("未知学习作业类型"),
+            "experience_extract" => crate::i18n::label("deerflow.learning_state.extract"),
+            "experience_consolidate" => crate::i18n::label("deerflow.learning_state.group"),
+            "skill_match" => crate::i18n::label("deerflow.learning_state.matches"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.learning_state.unknown_job")),
         };
         let state = match self.state.as_str() {
-            "queued" => "等待执行",
-            "retry" => "等待后台重试",
-            "running" => "执行中",
-            "completed" => "已完成",
-            "failed" => "失败",
-            "cancelled" => "已取消",
-            _ => anyhow::bail!("未知学习作业状态"),
+            "queued" => crate::i18n::label("deerflow.inspector.pending"),
+            "retry" => crate::i18n::label("deerflow.learning_state.waiting"),
+            "running" => crate::i18n::label("deerflow.tasks.running"),
+            "completed" => crate::i18n::label("deerflow.tasks.completed"),
+            "failed" => crate::i18n::label("team.status.failed"),
+            "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.learning_state.unknown_state")),
         };
         let matching = self.kind == "skill_match";
         anyhow::ensure!(
@@ -786,25 +839,27 @@ impl Job {
                         && self.pattern_id.is_empty()
                         && self.pattern_revision == 0
                 },
-            "学习作业身份、版本或任务归属无效"
+            crate::i18n::label("deerflow.learning_state.invalid_job")
         );
         let cancel = matches!(self.state.as_str(), "queued" | "retry" | "running").then(|| json!({
             "operation":"skill.learning.cancel", "session_id":session, "job_id":self.id, "expected_state_version":self.state_version
         }));
         Ok(Row {
             title: format!("{kind} · {state} · {}", self.id),
-            detail: format!(
-                "作业 {}\n类型 {kind} · {state} · 状态版本 {}\n尝试 {} 次\n任务边界 {}\n归并 {} · 修订 {}\n错误代码 {}\n期限 {}\n匹配作业归属于归并修订，不伪称单一任务。取消不退款，也不删除已保存历史。",
-                self.id,
-                self.state_version,
-                self.attempts,
-                self.episode_id,
-                self.pattern_id,
-                self.pattern_revision,
-                self.error_code,
-                self.deadline
+            detail: tr!(
+                "deerflow.learning_state.job_detail",
+                id = self.id,
+                kind = kind,
+                state = state,
+                version = self.state_version,
+                attempts = self.attempts,
+                episode = self.episode_id,
+                pattern = self.pattern_id,
+                revision = self.pattern_revision,
+                code = self.error_code,
+                deadline = self.deadline
             ),
-            id: self.id,
+            id: self.id.clone(),
             cancel,
             review: None,
             adjudication_allowed: false,
@@ -824,6 +879,7 @@ pub(super) struct LearningBrowser {
     pub(super) pane: Pane,
     pub(super) scope: Scope,
     pub(super) rows: Vec<Row>,
+    items: Vec<LearningItem>,
     pub(super) loaded: bool,
     pub(super) selected: Option<String>,
     pub(super) nav: PageNav,
@@ -834,13 +890,35 @@ pub(super) struct LearningBrowser {
     pending: Option<Value>,
     pending_generation: Option<u64>,
     creation_retry: Option<Value>,
-    source_detail: Option<(Value, String)>,
+    source_detail: Option<(Value, SourceDetail, String)>,
     source_requested: Option<Value>,
 }
 
 impl LearningBrowser {
+    pub(super) fn refresh_localized_text(&mut self) {
+        self.status_summary = self.status.as_ref().map(Status::summary);
+        let Some(session) = self.session_id.as_deref() else {
+            return;
+        };
+        let shared = self.scope == Scope::Workspace;
+        for (row, item) in self.rows.iter_mut().zip(&self.items) {
+            if let Ok(localized) = item.row(session, shared)
+                && row.id == localized.id
+            {
+                row.title = localized.title;
+                row.detail = localized.detail;
+            }
+        }
+        if let Some((request, source, text)) = &mut self.source_detail
+            && let Ok(localized) = source.detail(request)
+        {
+            *text = localized;
+        }
+    }
+
     fn clear_page(&mut self) {
         self.rows.clear();
+        self.items.clear();
         self.nav = PageNav::default();
         self.loaded = false;
         self.selected = None;
@@ -981,7 +1059,7 @@ impl LearningBrowser {
     }
 
     pub(super) fn source_detail(&self) -> Option<&str> {
-        let (request, detail) = self.source_detail.as_ref()?;
+        let (request, _, detail) = self.source_detail.as_ref()?;
         let member = request["source"]["experience_id"].as_str()?;
         (self.source_request(member).as_ref() == Some(request)).then_some(detail.as_str())
     }
@@ -989,7 +1067,7 @@ impl LearningBrowser {
     pub(super) fn source_selected(&self, member: &str) -> bool {
         self.source_detail
             .as_ref()
-            .is_some_and(|(request, _)| request["source"]["experience_id"] == member)
+            .is_some_and(|(request, _, _)| request["source"]["experience_id"] == member)
     }
 
     pub(super) fn sharing_request(&self, shared: bool) -> Option<Value> {
@@ -1098,18 +1176,18 @@ impl LearningBrowser {
 
     pub(super) fn creation_retry_caption(&self) -> Option<String> {
         let prepared = self.creation_retry.as_ref()?;
-        Some(format!(
-            "原作业 {} · {}\n原提案 {} · {}\n目标 {} / {} · source {}\n人工重试 {} / {} · 原证据预留 {}\n新入队仍受 cooldown、提案数量和维护额度限制。",
-            prepared["request"]["previous_generation_id"],
-            prepared["previous_generation_state"],
-            prepared["request"]["previous_proposal_id"],
-            prepared["previous_proposal_status"],
-            prepared["request"]["target"]["source_id"],
-            prepared["request"]["target"]["name"],
-            prepared["request"]["target"]["source_identity"],
-            prepared["retry"]["retry_number"],
-            prepared["max_retries"],
-            prepared["retry"]["evidence_reservation_id"]
+        Some(tr!(
+            "deerflow.learning_state.retry",
+            job = prepared["request"]["previous_generation_id"],
+            state = prepared["previous_generation_state"],
+            proposal = prepared["request"]["previous_proposal_id"],
+            status = prepared["previous_proposal_status"],
+            source = prepared["request"]["target"]["source_id"],
+            skill = prepared["request"]["target"]["name"],
+            source_id = prepared["request"]["target"]["source_identity"],
+            retries = prepared["retry"]["retry_number"],
+            limit = prepared["max_retries"],
+            reservation = prepared["retry"]["evidence_reservation_id"]
         ))
     }
 
@@ -1368,10 +1446,9 @@ impl LearningBrowser {
         }
         match request["operation"].as_str() {
             Some("skill.learning.diagnostics") => {
-                let session = self
-                    .session_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("请选择原生会话"))?;
+                let session = self.session_id.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.select_chat"))
+                })?;
                 let diagnostics = Diagnostics::read(data, session)?;
                 self.diagnostics = Some(diagnostics);
             }
@@ -1381,11 +1458,11 @@ impl LearningBrowser {
                 }
                 anyhow::ensure!(
                     serde_json::to_vec(&data)?.len() <= 512 << 10,
-                    "学习来源响应超出边界"
+                    crate::i18n::label("deerflow.learning_state.source_limit")
                 );
                 let source: SourceDetail = serde_json::from_value(data)?;
                 let detail = source.detail(request)?;
-                self.source_detail = Some((request.clone(), detail));
+                self.source_detail = Some((request.clone(), source, detail));
                 self.source_requested = None;
             }
             Some("skill.learning.status") => {
@@ -1399,10 +1476,9 @@ impl LearningBrowser {
                 }
             }
             Some("skill.learning.control.get") => {
-                let session = self
-                    .session_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("请选择原生会话"))?;
+                let session = self.session_id.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.select_chat"))
+                })?;
                 let control: Control = serde_json::from_value(data)?;
                 control.validate(session)?;
                 if self.control.as_ref() != Some(&control) {
@@ -1416,7 +1492,10 @@ impl LearningBrowser {
                 }
             }
             Some("skill.learning.creation_retry.prepare") => {
-                anyhow::ensure!(self.can_begin(request), "新技能重试观察已过期");
+                anyhow::ensure!(
+                    self.can_begin(request),
+                    crate::i18n::label("deerflow.learning_state.retry_expired")
+                );
                 let fixed = &data["request"];
                 for key in [
                     "pattern_id",
@@ -1427,14 +1506,16 @@ impl LearningBrowser {
                 ] {
                     anyhow::ensure!(
                         fixed[key] == request["retry"][key],
-                        "新技能重试观察与原条件不一致"
+                        crate::i18n::label("deerflow.learning_state.retry_mismatch")
                     );
                 }
                 let target: Target = serde_json::from_value(fixed["target"].clone())?;
                 let head: Head = serde_json::from_value(fixed["expected_head"].clone())?;
-                let proposal = fixed["previous_proposal_id"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("缺少原提案身份"))?;
+                let proposal = fixed["previous_proposal_id"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label(
+                        "deerflow.learning_state.missing_proposal"
+                    ))
+                })?;
                 anyhow::ensure!(
                     identity(&target.source_id)
                         && digest(&target.source_identity)
@@ -1484,7 +1565,7 @@ impl LearningBrowser {
                             .as_u64()
                             .is_some_and(|v| (1..=3).contains(&v))
                         && data["max_retries"] == 3,
-                    "新技能重试条件、目标或上限无效"
+                    crate::i18n::label("deerflow.learning_state.invalid_retry")
                 );
                 self.creation_retry = Some(data);
             }
@@ -1497,10 +1578,12 @@ impl LearningBrowser {
         let pending = self
             .pending
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("原学习请求已结束"))?;
-        let session = pending["session_id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("原会话无效"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.ended")))?;
+        let session = pending["session_id"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(crate::i18n::label(
+                "deerflow.learning_state.invalid_session"
+            ))
+        })?;
         let summary = if request["operation"] == "skill.learning.diagnostics" {
             let diagnostics = Diagnostics::read(data.clone(), session)?;
             let found = diagnostics
@@ -1509,25 +1592,32 @@ impl LearningBrowser {
                 .find(|j| pending["job_id"] == j.job.id)
                 .map(|j| j.job.row(session).map(|r| r.detail))
                 .transpose()?;
-            format!(
-                "原会话 {session}\n{}\n这是当前状态，不是原重试请求的回执；未找到也不代表原操作未执行。核对后再结束待确认状态，不自动重发。",
-                found
-                    .unwrap_or_else(|| "本次有界诊断未包含原作业；请在学习作业中继续核对。".into())
+            tr!(
+                "deerflow.learning_state.reconcile_retry",
+                session = session,
+                details = found.unwrap_or_else(|| crate::i18n::label(
+                    "deerflow.learning_state.job_not_listed"
+                )
+                .into())
             )
         } else if request["operation"] == "skill.learning.control.get" {
             let control: Control = serde_json::from_value(data.clone())?;
             control.validate(session)?;
-            format!(
-                "原会话 {session}\n当前授权版本 {} · 工作区共享 {}\n原请求授权版本 {}\n这是当前状态，不是原操作的幂等回执；核对后再结束待确认状态。",
-                control.consent_epoch,
-                control.workspace_shared,
-                pending["control"]["expected_epoch"]
+            tr!(
+                "deerflow.learning_state.reconcile_sharing",
+                session = session,
+                version = control.consent_epoch,
+                sharing = control.workspace_shared,
+                original = pending["control"]["expected_epoch"]
             )
         } else {
-            let values = data["jobs"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("学习作业核对缺少条目"))?;
-            anyhow::ensure!(values.len() <= PAGE_SIZE, "学习作业核对超出分页限制");
+            let values = data["jobs"].as_array().ok_or_else(|| {
+                anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.missing_jobs"))
+            })?;
+            anyhow::ensure!(
+                values.len() <= PAGE_SIZE,
+                crate::i18n::label("deerflow.learning_state.job_limit")
+            );
             let mut found = None;
             for value in values {
                 let job: Job = serde_json::from_value(value.clone())?;
@@ -1536,10 +1626,11 @@ impl LearningBrowser {
                     found = Some(row.detail);
                 }
             }
-            format!(
-                "原会话 {session}\n{}\n这是当前作业状态，不证明原取消操作被执行。第一页未找到也不代表作业不存在。",
-                found.unwrap_or_else(|| {
-                    "第一页未包含原作业；回到原会话翻页核对，不能据此重发取消请求。".into()
+            tr!(
+                "deerflow.learning_state.reconcile_job",
+                session = session,
+                details = found.unwrap_or_else(|| {
+                    crate::i18n::label("deerflow.learning_state.check_pages").into()
                 })
             )
         };
@@ -1550,51 +1641,63 @@ impl LearningBrowser {
     fn accept_mutation(&mut self, request: &Value, data: Value) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.pending.as_ref() == Some(request),
-            "学习操作响应与原请求不一致"
+            crate::i18n::label("deerflow.learning_state.request_mismatch")
         );
         let current = self.current_response(request)
             && self.pending_generation == Some(self.selection_generation);
-        let session = request["session_id"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("学习操作缺少会话"))?;
+        let session = request["session_id"].as_str().ok_or_else(|| {
+            anyhow::anyhow!(crate::i18n::label(
+                "deerflow.learning_state.session_missing"
+            ))
+        })?;
         let (control, result) = match request["operation"].as_str() {
             Some("skill.learning.control.set") => {
                 let control: Control = serde_json::from_value(data)?;
                 control.validate(session)?;
                 let expected = request["control"]["expected_epoch"]
                     .as_u64()
-                    .ok_or_else(|| anyhow::anyhow!("缺少原授权版本"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label(
+                            "deerflow.learning_state.authorization_missing"
+                        ))
+                    })?;
                 anyhow::ensure!(
                     expected.checked_add(1) == Some(control.consent_epoch)
                         && control.contribute
                         && request["control"]["workspace_shared"] == control.workspace_shared,
-                    "工作区共享响应与原请求不一致"
+                    crate::i18n::label("deerflow.learning_state.sharing_mismatch")
                 );
                 (
                     Some(control),
-                    "工作区共享设置已更新。旧的未发布学习来源及派生内容已清理。".to_owned(),
+                    crate::i18n::label("deerflow.learning_state.sharing_saved").to_owned(),
                 )
             }
             Some("skill.learning.episode.start") => {
-                let episode = data["episode_id"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("任务边界响应缺少 ID"))?;
+                let episode = data["episode_id"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label(
+                        "deerflow.learning_state.boundary_missing"
+                    ))
+                })?;
                 anyhow::ensure!(
                     identity(episode) && episode.starts_with("lep_"),
-                    "任务边界 ID 无效"
+                    crate::i18n::label("deerflow.learning_state.invalid_boundary")
                 );
                 (
                     None,
-                    format!(
-                        "新任务边界已确认 {episode}。只影响之后输入；不会回填聊天，也不代表新增成功证据。"
+                    tr!(
+                        "deerflow.learning_state.boundary_confirmed",
+                        episode = episode
                     ),
                 )
             }
             Some("skill.learning.cancel") => {
-                anyhow::ensure!(data["cancelled"] == true, "取消操作未提供完成结果");
+                anyhow::ensure!(
+                    data["cancelled"] == true,
+                    crate::i18n::label("deerflow.learning_state.cancel_unconfirmed")
+                );
                 (
                     None,
-                    "学习作业已取消。已发生用量保留，不删除已保存经验或正式技能。".to_owned(),
+                    crate::i18n::label("deerflow.learning_state.cancelled").to_owned(),
                 )
             }
             Some("skill.learning.extraction.retry") => {
@@ -1608,24 +1711,18 @@ impl LearningBrowser {
                             .as_u64()
                             .and_then(|v| v.checked_add(1))
                             == Some(job.state_version),
-                    "提取重试回执与原作业条件不一致"
+                    crate::i18n::label("deerflow.learning_state.retry_receipt")
                 );
-                (
-                    None,
-                    format!(
-                        "原经验提取作业 {} 已重新排队。原尝试次数、期限及维护用量保留；没有重放原任务工具。",
-                        job.id
-                    ),
-                )
+                (None, tr!("deerflow.learning_state.requeued", id = job.id))
             }
             Some("skill.learning.pattern.ignore" | "skill.learning.pattern.adjudicate") => {
                 let review: PatternReview = serde_json::from_value(data["review"].clone())?;
                 let original = &request["review"];
-                review.validate(
-                    original["pattern_id"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("缺少原归并身份"))?,
-                )?;
+                review.validate(original["pattern_id"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label(
+                        "deerflow.learning_state.pattern_missing"
+                    ))
+                })?)?;
                 anyhow::ensure!(
                     original["expected_state_version"]
                         .as_u64()
@@ -1633,12 +1730,12 @@ impl LearningBrowser {
                         == Some(review.state_version)
                         && original["expected_pattern_revision"].as_u64()
                             == Some(review.pattern_revision),
-                    "人工控制回执与原版本不一致"
+                    crate::i18n::label("deerflow.learning_state.receipt_mismatch")
                 );
                 if request["operation"] == "skill.learning.pattern.ignore" {
                     anyhow::ensure!(
                         original["ignored"] == review.ignored && review.adjudication_id.is_empty(),
-                        "忽略回执状态不一致"
+                        crate::i18n::label("deerflow.learning_state.ignore_mismatch")
                     );
                 } else {
                     anyhow::ensure!(
@@ -1654,25 +1751,25 @@ impl LearningBrowser {
                             && data["match"]["source_state"] == "checked_at_adjudication"
                             && review.adjudication_revision == review.pattern_revision
                             && data["match"]["relation"] == original["relation"],
-                        "人工裁决回执与原目标不一致"
+                        crate::i18n::label("deerflow.learning_state.manual_mismatch")
                     );
                 }
                 (
                     None,
-                    format!(
-                        "已确认原人工操作（控制版本 {}）。历史回执不代表当前状态；请刷新。来源经验、费用、消费记录和已采用技能保留。人工裁决候选仍需人工发布。",
-                        review.state_version
+                    tr!(
+                        "deerflow.learning_state.confirmed",
+                        version = review.state_version
                     ),
                 )
             }
             Some("skill.learning.creation_retry.enqueue") => {
                 let original = &request["retry"];
                 let review: PatternReview = serde_json::from_value(data["review"].clone())?;
-                review.validate(
-                    original["pattern_id"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("缺少原归并身份"))?,
-                )?;
+                review.validate(original["pattern_id"].as_str().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label(
+                        "deerflow.learning_state.pattern_missing"
+                    ))
+                })?)?;
                 anyhow::ensure!(
                     data["id"]
                         .as_str()
@@ -1702,17 +1799,17 @@ impl LearningBrowser {
                         && data["retry"]["retry_number"]
                             .as_u64()
                             .is_some_and(|v| (1..=3).contains(&v)),
-                    "新技能重试回执与原条件不一致"
+                    crate::i18n::label("deerflow.learning_state.creation_mismatch")
                 );
                 (
                     None,
-                    format!(
-                        "原人工重试已入队 {}。这是原请求结果，不代表当前作业或授权状态。原创建预留、费用和 episode 消费保留；此次复用原证据不新增票，新候选通过安全审查后自动发布。",
-                        data["generation_id"]
+                    tr!(
+                        "deerflow.learning_state.creation_queued",
+                        job = data["generation_id"]
                     ),
                 )
             }
-            _ => anyhow::bail!("未知学习操作响应"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.learning_state.unknown_action")),
         };
         self.pending = None;
         self.pending_generation = None;
@@ -1731,17 +1828,23 @@ impl LearningBrowser {
     }
 
     fn accept_page(&mut self, request: &Value, data: Value) -> anyhow::Result<()> {
-        anyhow::ensure!(self.can_begin(request), "学习列表的会话或查询条件已变化");
-        let session = self
-            .session_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("请选择原生会话"))?;
+        anyhow::ensure!(
+            self.can_begin(request),
+            crate::i18n::label("deerflow.learning_state.query_changed")
+        );
+        let session = self.session_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.select_chat"))
+        })?;
         let shared = self.scope == Scope::Workspace;
-        let values = data[self.pane.suffix()]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("学习列表缺少条目"))?;
-        anyhow::ensure!(values.len() <= PAGE_SIZE, "学习列表超出分页限制");
+        let values = data[self.pane.suffix()].as_array().ok_or_else(|| {
+            anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.missing_items"))
+        })?;
+        anyhow::ensure!(
+            values.len() <= PAGE_SIZE,
+            crate::i18n::label("deerflow.learning_state.page_limit")
+        );
         let mut rows = Vec::with_capacity(values.len());
+        let mut items = Vec::with_capacity(values.len());
         for value in values {
             let max_bytes = match self.pane {
                 Pane::Experiences => 64 << 10,
@@ -1751,27 +1854,26 @@ impl LearningBrowser {
             };
             anyhow::ensure!(
                 serde_json::to_vec(value)?.len() <= max_bytes,
-                "学习条目超出内容限制"
+                crate::i18n::label("deerflow.learning_state.item_limit")
             );
-            rows.push(match self.pane {
+            let item = match self.pane {
                 Pane::Experiences => {
-                    serde_json::from_value::<Experience>(value.clone())?.row(session)?
+                    LearningItem::Experience(serde_json::from_value(value.clone())?)
                 }
-                Pane::Patterns => {
-                    serde_json::from_value::<Pattern>(value.clone())?.row(session, shared)?
-                }
-                Pane::Matches => {
-                    serde_json::from_value::<Match>(value.clone())?.row(session, shared)?
-                }
-                Pane::Jobs => serde_json::from_value::<Job>(value.clone())?.row(session)?,
-            });
+                Pane::Patterns => LearningItem::Pattern(serde_json::from_value(value.clone())?),
+                Pane::Matches => LearningItem::Match(serde_json::from_value(value.clone())?),
+                Pane::Jobs => LearningItem::Job(serde_json::from_value(value.clone())?),
+            };
+            rows.push(item.row(session, shared)?);
+            items.push(item);
         }
         let cursor = request["cursor"].as_str().unwrap_or("");
         let next = data
             .get("next_cursor")
             .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| anyhow::anyhow!("学习游标类型无效"))
+                v.as_str().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.learning_state.invalid_cursor"))
+                })
             })
             .transpose()?
             .unwrap_or("");
@@ -1782,10 +1884,11 @@ impl LearningBrowser {
                 && rows.first().is_none_or(|row| row.id.as_str() > cursor)
                 && (next.is_empty()
                     || rows.len() == PAGE_SIZE && rows.last().is_some_and(|row| row.id == next)),
-            "学习列表顺序或分页边界无效"
+            crate::i18n::label("deerflow.learning_state.invalid_order")
         );
         self.nav.accept(request, next, "cursor")?;
         self.rows = rows;
+        self.items = items;
         self.loaded = true;
         self.selected = None;
         self.source_detail = None;

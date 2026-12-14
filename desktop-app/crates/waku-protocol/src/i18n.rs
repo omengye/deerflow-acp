@@ -78,6 +78,22 @@ pub fn translate(key: &str) -> String {
     rust_i18n::t!(key).into_owned()
 }
 
+/// Unformatted UI labels use the embedded catalog's static strings. This
+/// keeps status/choice helpers allocation-free and safe to pass to GPUI.
+/// A missing key has an owned diagnostic, so return the key itself instead.
+pub fn label(key: &'static str) -> &'static str {
+    match rust_i18n::t!(key) {
+        std::borrow::Cow::Borrowed(text) => {
+            debug_assert!(
+                !text.contains("%{"),
+                "label({key}) requires a static translation. Use tr! with arguments"
+            );
+            text
+        }
+        std::borrow::Cow::Owned(_) => key,
+    }
+}
+
 pub fn uses_east_asian_date_format() -> bool {
     locale_uses_east_asian_date_format(&rust_i18n::locale())
 }
@@ -111,6 +127,45 @@ fn system_locale() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deerflow_desktop_catalogs_match_before_fallback() {
+        use std::collections::BTreeSet;
+        fn keys(yaml: &str) -> BTreeSet<&str> {
+            let mut keys = BTreeSet::new();
+            for line in yaml.lines().filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase())) {
+                let (key, _) = line.split_once(':').expect("expected a flat translation key");
+                assert!(keys.insert(key), "duplicate translation key {key}");
+            }
+            keys
+        }
+        fn parameters(text: &str) -> Vec<&str> {
+            let mut args: Vec<_> = text.split("%{").skip(1)
+                .map(|arg| arg.split_once('}').expect("missing closing brace").0)
+                .collect();
+            args.sort_unstable();
+            args
+        }
+        let [en, zh, _] = crate::_LOCALE_SOURCES;
+        let english = keys(en);
+        let chinese = keys(zh);
+        let missing = english.symmetric_difference(&chinese).collect::<Vec<_>>();
+        assert!(missing.is_empty(), "unpaired translations {missing:?}");
+        for key in english {
+            let en = rust_i18n::t!(key, locale = "en");
+            let zh = rust_i18n::t!(key, locale = "zh-CN");
+            assert!(!en.trim().is_empty() && !zh.trim().is_empty(), "{key}");
+            assert_eq!(parameters(&en), parameters(&zh), "{key}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "requires a static translation")]
+    fn label_rejects_templates() {
+        let key = "errors.delete_session";
+        let _ = label(key);
+    }
 
     #[test]
     fn language_locale_ids_are_supported() {

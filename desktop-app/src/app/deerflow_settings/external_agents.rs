@@ -4,25 +4,25 @@ const KEY: &str = "external_agents";
 
 fn apply_status(document: &Value, status: &Value) -> &'static str {
     if status["running"] != true {
-        return "服务未运行";
+        return crate::i18n::label("deerflow.external.stopped");
     }
     let saved = document["external_agents_effective_revision"]
         .as_str()
         .unwrap_or("disabled");
     let loaded = status["acp_agents_revision"].as_str().unwrap_or("disabled");
     if saved != loaded {
-        return "已保存，等待应用";
+        return crate::i18n::label("deerflow.external.pending");
     }
     if loaded == "disabled" {
-        return "服务当前未启用外部 ACP 智能体";
+        return crate::i18n::label("deerflow.external.disabled");
     }
     // An active agent also inherits the daemon's saved network configuration.
     if document["config_revision"].as_str().is_none()
         || document["config_revision"] != status["config_revision"]
     {
-        return "已保存，等待应用";
+        return crate::i18n::label("deerflow.external.pending");
     }
-    "已保存的 ACP 配置已生效"
+    crate::i18n::label("deerflow.external.applied")
 }
 
 pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
@@ -34,38 +34,38 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
     vec![
         Field::new(
             format!("{root}/enabled"),
-            "启用外部 ACP 智能体",
-            "Antigravity（agy）或自定义 ACP Agent",
+            crate::i18n::label("deerflow.external.enable"),
+            crate::i18n::label("deerflow.external.agent_hint"),
             Kind::Bool,
         ),
         Field::new(
             format!("{root}/name"),
-            "Agent 标识",
-            "主智能体派单时使用的唯一名称",
+            crate::i18n::label("deerflow.external.id"),
+            crate::i18n::label("deerflow.external.id_hint"),
             Kind::Text,
         ),
         Field::new(
             format!("{root}/command"),
-            "ACP 可执行文件",
-            "运行 DeerFlow 服务的主机上的绝对路径",
+            crate::i18n::label("deerflow.external.executable"),
+            crate::i18n::label("deerflow.external.path_hint"),
             Kind::Text,
         ),
         Field::new(
             format!("{root}/args"),
-            "ACP 启动参数",
-            "每行一个参数。Antigravity 使用 acp",
+            crate::i18n::label("deerflow.external.arguments"),
+            crate::i18n::label("deerflow.external.arguments_hint"),
             Kind::Arguments,
         ),
         Field::new(
             format!("{root}/workspace_mode"),
-            "子智能体工作目录",
-            "跟随会话时使用当前项目或 worktree",
-            Kind::Choice(&[("session", "跟随会话"), ("isolated", "独立目录")]),
+            crate::i18n::label("deerflow.external.directory"),
+            crate::i18n::label("deerflow.external.directory_hint"),
+            Kind::Choice(&[("session", "deerflow.external.follow"), ("isolated", "deerflow.external.isolated")]),
         ),
         Field::new(
             format!("{root}/description"),
-            "委派说明",
-            "帮助主智能体选择合适的 Agent",
+            crate::i18n::label("deerflow.external.description"),
+            crate::i18n::label("deerflow.external.description_hint"),
             Kind::Text,
         ),
     ]
@@ -82,8 +82,8 @@ impl Waku {
         let rows = doc[KEY].as_array().map(Vec::as_slice).unwrap_or_default();
         if !doc[KEY].is_array() {
             return df_label(
-                "外部 ACP 智能体",
-                "当前配置服务尚未提供外部 ACP 设置。",
+                crate::i18n::label("deerflow.external.title"),
+                crate::i18n::label("deerflow.external.unavailable"),
                 theme,
             )
             .into_any_element();
@@ -119,7 +119,7 @@ impl Waku {
             .gap(px(6.0))
             .child(df_button(
                 "df-acp-add",
-                "添加自定义 ACP Agent",
+                crate::i18n::label("deerflow.external.add"),
                 !editable || rows.len() >= 16,
                 false,
                 theme,
@@ -128,7 +128,7 @@ impl Waku {
             ))
             .child(df_button(
                 "df-acp-remove",
-                "移除",
+                crate::i18n::label("common.remove"),
                 !editable || row.is_none() || row.is_some_and(|item| item["name"] == "agy"),
                 false,
                 theme,
@@ -150,7 +150,7 @@ impl Waku {
             actions = actions
                 .child(df_button(
                     "df-acp-pick",
-                    "选择可执行文件",
+                    crate::i18n::label("deerflow.external.select"),
                     !editable,
                     false,
                     theme,
@@ -160,9 +160,9 @@ impl Waku {
                 .child(df_button(
                     "df-acp-probe",
                     if saved_command {
-                        "测试 ACP 连接"
+                        crate::i18n::label("deerflow.external.test")
                     } else {
-                        "保存后可测试连接"
+                        crate::i18n::label("deerflow.external.save_first")
                     },
                     !editable
                         || !saved_command
@@ -185,7 +185,7 @@ impl Waku {
         }
         let mut panel = df_group(theme)
             .child(df_label(
-                "外部 ACP 智能体",
+                crate::i18n::label("deerflow.external.title"),
                 apply_status(doc, &state.status),
                 theme,
             ))
@@ -246,8 +246,8 @@ mod tests {
             json!({"external_agents_effective_revision":"agent-list","config_revision":"new-yaml"});
         let mut live =
             json!({"running":true,"acp_agents_revision":"agent-list","config_revision":"old-yaml"});
-        assert_eq!(apply_status(&document, &live), "已保存，等待应用");
+        assert_eq!(apply_status(&document, &live), crate::i18n::label("deerflow.external.pending"));
         live["config_revision"] = json!("new-yaml");
-        assert_eq!(apply_status(&document, &live), "已保存的 ACP 配置已生效");
+        assert_eq!(apply_status(&document, &live), crate::i18n::label("deerflow.external.applied"));
     }
 }

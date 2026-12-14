@@ -17,12 +17,12 @@ const SPKI: &[u8] = &[
 
 pub fn fields(form: &CredentialForm) -> Result<(bool, bool)> {
     let fields = form.required_fields.as_slice();
-    ensure!(form.version == 2, "此凭据表单需要更新桌面客户端");
+    ensure!(form.version == 2, crate::i18n::label("deerflow.credentials.update_required"));
     match fields {
         [u, k] if u == "username" && k == "key" => Ok((true, true)),
         [u] if u == "username" => Ok((true, false)),
         [k] if k == "key" => Ok((false, true)),
-        _ => Err(anyhow!("无法识别凭据表单要求的字段")),
+        _ => Err(anyhow!(crate::i18n::label("deerflow.credentials.unknown_fields"))),
     }
 }
 
@@ -31,20 +31,20 @@ pub fn seal(form: &CredentialForm, username: &str, key: &str) -> Result<SealedCr
     for (required, value) in [(user_required, username), (key_required, key)] {
         ensure!(
             required == !value.is_empty() && value.len() <= 65536 && !value.contains('\0'),
-            "请填写表单要求的字段，每项最多 64 KiB"
+            crate::i18n::label("deerflow.credentials.required")
         );
     }
-    ensure!(form.public_key.len() == 124, "凭据表单的公钥无效");
+    ensure!(form.public_key.len() == 124, crate::i18n::label("deerflow.credentials.invalid_key"));
     let der = STANDARD
         .decode(&form.public_key)
-        .map_err(|_| anyhow!("凭据表单的公钥无效"))?;
+        .map_err(|_| anyhow!(crate::i18n::label("deerflow.credentials.invalid_key")))?;
     let point = der
         .strip_prefix(SPKI)
         .filter(|p| p.len() == 65 && p[0] == 4)
-        .ok_or_else(|| anyhow!("凭据表单的公钥无效"))?;
+        .ok_or_else(|| anyhow!(crate::i18n::label("deerflow.credentials.invalid_key")))?;
     let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, point);
     let rng = SystemRandom::new();
-    let failed = |_| anyhow!("无法加密本次凭据");
+    let failed = |_| anyhow!(crate::i18n::label("deerflow.credentials.encryption_failed"));
     let ephemeral =
         agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).map_err(failed)?;
     let public = ephemeral.compute_public_key().map_err(failed)?;

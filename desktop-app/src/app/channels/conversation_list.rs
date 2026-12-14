@@ -61,7 +61,7 @@ impl Waku {
                         div()
                             .text_size(sp(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("最近会话"),
+                            .child(crate::i18n::label("deerflow.channels.recent")),
                     )
                     .when(s.history_loaded && !s.history.is_empty(), |el| {
                         el.child(
@@ -75,11 +75,11 @@ impl Waku {
             .child(df_button(
                 "channel-history",
                 if s.history_loading {
-                    "加载中…"
+                    crate::i18n::label("deerflow.channels.loading")
                 } else if s.history_loaded {
-                    "刷新"
+                    crate::i18n::label("file_picker.refresh")
                 } else {
-                    "查看最近会话"
+                    crate::i18n::label("deerflow.channels.show_recent")
                 },
                 busy,
                 false,
@@ -122,7 +122,7 @@ impl Waku {
                     .border_color(theme.border)
                     .text_size(sp(13.0))
                     .text_color(theme.text_secondary)
-                    .child("这个渠道还没有会话"),
+                    .child(crate::i18n::label("deerflow.channels.no_chats")),
             );
         }
         for (index, entry) in s
@@ -150,14 +150,18 @@ impl Waku {
                     .border_color(theme.border)
                     .text_size(sp(12.0))
                     .text_color(theme.text_secondary)
-                    .child(format!("第 {} / {pages} 页", page + 1))
+                    .child(tr!(
+                        "deerflow.channels.page",
+                        page = page + 1,
+                        pages = pages
+                    ))
                     .child(
                         div()
                             .flex()
                             .gap(px(6.0))
                             .child(df_button(
                                 "channel-history-prev",
-                                "上一页",
+                                crate::i18n::label("common.previous_page"),
                                 busy || page == 0,
                                 false,
                                 theme,
@@ -172,7 +176,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "channel-history-next",
-                                "下一页",
+                                crate::i18n::label("common.next_page"),
                                 busy || page + 1 >= pages,
                                 false,
                                 theme,
@@ -203,9 +207,11 @@ impl Waku {
         let status = entry["status"].as_str().unwrap_or("");
         let can_open = can_open_channel_task(entry);
         let label = match status {
-            "" if !can_open => "未关联任务",
-            "" => "状态未知",
-            "history_only" if entry["local_history"] == true => "本地历史",
+            "" if !can_open => crate::i18n::label("deerflow.channels.unassigned"),
+            "" => crate::i18n::label("deerflow.channels.unknown_status"),
+            "history_only" if entry["local_history"] == true => {
+                crate::i18n::label("deerflow.channels.local_history")
+            }
             _ => task_status_label(status),
         };
         let color = match status {
@@ -216,7 +222,7 @@ impl Waku {
             _ => theme.text_secondary,
         };
         let count = entry["message_count"].as_u64().unwrap_or(0);
-        let mut meta = format!("{count} 条消息");
+        let mut meta = tr!("deerflow.channels.messages", count = count);
         if let Some(ms) = entry["updated_ms"].as_u64().filter(|&ms| ms > 0) {
             meta.push_str(&format!(" · {}", format_message_time(ms / 1000)));
         }
@@ -224,12 +230,12 @@ impl Waku {
             .as_str()
             .filter(|a| !a.is_empty() && channel["account"] != *a)
         {
-            meta.push_str(&format!(" · 账号 {account}"));
+            meta.push_str(&tr!("deerflow.channels.account_suffix", account = account));
         }
         let title = entry["title"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("渠道会话");
+            .unwrap_or(crate::i18n::label("deerflow.channels.chat"));
         let summary = div()
             .min_w_0()
             .flex_1()
@@ -298,9 +304,11 @@ impl Waku {
                 let preview = entry["review_preview"].as_str().unwrap_or("");
                 return div().flex().flex_col().child(row).child(
                     div().flex().flex_col().px(px(16.0)).pb(px(12.0)).gap(px(6.0))
-                        .child(format!("飞书消息 ID：{message}"))
-                        .when(!preview.is_empty(), |panel| panel.child(format!("消息摘要：{preview}")))
-                        .child("请先在飞书和桌面任务中核对实际结果。确认后，后续排队消息可以继续，原任务及回复不会重试。")
+                        .child(tr!("deerflow.channels.message_id", message = message))
+                        .when(!preview.is_empty(), |panel| {
+                            panel.child(tr!("deerflow.channels.summary", preview = preview))
+                        })
+                        .child(crate::i18n::label("deerflow.channels.review_hint"))
                         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                             if !busy && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                                 this.channel_settings.confirm_review = None;
@@ -308,21 +316,43 @@ impl Waku {
                                 cx.notify();
                             }
                         }))
-                        .child(div().flex().gap(px(8.0))
-                            .child(df_button(button, "取消", busy, false, theme, cx, |this, _, cx| {
-                                this.channel_settings.confirm_review = None;
-                                cx.notify();
-                            }))
-                            .child(df_button(SharedString::from(format!("channel-review-confirm-{index}")), "已核对此消息", busy, false, theme, cx, |this, _, cx| {
-                                if let Some(request) = this.channel_settings.review_request() {
-                                    this.channel_request(request, cx);
-                                }
-                            })))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child(df_button(
+                                    button,
+                                    crate::i18n::label("common.cancel"),
+                                    busy,
+                                    false,
+                                    theme,
+                                    cx,
+                                    |this, _, cx| {
+                                        this.channel_settings.confirm_review = None;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(df_button(
+                                    SharedString::from(format!("channel-review-confirm-{index}")),
+                                    crate::i18n::label("deerflow.channels.confirm_review"),
+                                    busy,
+                                    false,
+                                    theme,
+                                    cx,
+                                    |this, _, cx| {
+                                        if let Some(request) =
+                                            this.channel_settings.review_request()
+                                        {
+                                            this.channel_request(request, cx);
+                                        }
+                                    },
+                                )),
+                        ),
                 );
             }
             row = row.child(df_button(
                 button,
-                "核对投递",
+                crate::i18n::label("deerflow.channels.review"),
                 busy,
                 false,
                 theme,
@@ -357,7 +387,7 @@ impl Waku {
                 }))
                 .child(df_button(
                     delete_button_id,
-                    "取消",
+                    crate::i18n::label("common.cancel"),
                     busy,
                     false,
                     theme,
@@ -370,7 +400,7 @@ impl Waku {
                 .child(
                     df_button(
                         SharedString::from(format!("channel-delete-confirm-{index}")),
-                        "确认删除",
+                        crate::i18n::label("common.confirm_delete"),
                         busy,
                         false,
                         theme,
@@ -385,7 +415,7 @@ impl Waku {
             row = row.child(
                 df_button(
                     SharedString::from(format!("channel-task-{index}")),
-                    "打开任务",
+                    crate::i18n::label("deerflow.channels.open_task"),
                     busy,
                     false,
                     theme,
@@ -402,7 +432,7 @@ impl Waku {
         }
         row.child(df_button(
             delete_button_id,
-            "删除",
+            crate::i18n::label("deerflow.channels.delete"),
             busy,
             false,
             theme,

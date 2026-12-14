@@ -49,29 +49,35 @@ impl Queue {
                 && self.reasons.iter().all(|r| bounded(&r.code, 128, true)
                     && r.count <= i64::MAX as u64
                     && seen.insert(&r.code)),
-            "学习队列统计无效"
+            crate::i18n::label("deerflow.learning_diagnostics.invalid_counts")
         );
         Ok(())
     }
 
     pub(super) fn summary(&self) -> String {
-        format!(
-            "输入：待处理 {} · 已入队 {} · 可调度 {} · 阻塞 {} · 跳过 {} · 失败 {}\n失败作业 {} 个 · 捕获达到上限的会话 {} 个。输入数与作业数分别计数。",
-            self.pending,
-            self.queued,
-            self.ready,
-            self.blocked,
-            self.skipped,
-            self.failed,
-            self.failed_jobs,
-            self.capture_limited_sessions
+        tr!(
+            "deerflow.learning_diagnostics.counts",
+            pending = self.pending,
+            queued = self.queued,
+            eligible = self.ready,
+            blocked = self.blocked,
+            skipped = self.skipped,
+            failed = self.failed,
+            jobs = self.failed_jobs,
+            chats = self.capture_limited_sessions
         )
     }
 
     pub(super) fn reasons_summary(&self) -> String {
         self.reasons
             .iter()
-            .map(|r| format!("{} 条：{}", r.count, reason(&r.code)))
+            .map(|r| {
+                tr!(
+                    "deerflow.learning_diagnostics.count",
+                    count = r.count,
+                    reason = reason(&r.code)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -79,43 +85,45 @@ impl Queue {
 
 pub(super) fn reason(code: &str) -> String {
     let label = match code {
-        "host_disabled" => "后台学习未运行；请检查服务状态和技能加载状态",
-        "contribution_disabled" => "后台未采集这条输入",
-        "consent_changed" => "来源授权已变化；旧来源不可复用，仅捕获授权后的输入",
-        "tree_unsettled" => "原任务或子任务尚未结算；可查看原任务的运行状态和执行记录",
-        "source_active" => "当前任务边界仍有活跃输入；等待任务结束后再查看学习状态",
-        "waiting_input" => "原任务正在等待用户输入或审批；打开原任务查看需要补充的内容并继续",
-        "needs_reconciliation" => {
-            "原任务已中断，执行结果尚不确定；学习暂不采用这段证据，可在原对话中由代理继续处理"
+        "host_disabled" => crate::i18n::label("deerflow.learning_diagnostics.inactive"),
+        "contribution_disabled" => crate::i18n::label("deerflow.learning_diagnostics.not_captured"),
+        "consent_changed" => {
+            crate::i18n::label("deerflow.learning_diagnostics.authorization_changed")
         }
-        "idle_window" => "尚未达到空闲等待时间；停止追加输入后等待自动提取",
-        "extraction_active" => "此来源已在提取中；等待作业完成后刷新",
-        "extracting" => "经验提取正在执行；完成后可在过程经验中查看结果",
-        "retry_backoff" => "暂态失败后正在等待后台重试；可在学习作业中核对错误和尝试次数",
-        "awaiting_worker" => "已排队等待后台执行器；检查后台在线状态后等待调度",
-        "awaiting_cleanup" => "作业已结束，正在等待后台整理输入状态；稍后刷新",
-        "job_missing" => "输入指向的学习作业未找到；请记录作业编号排查服务数据",
-        "other" => "还有其他服务原因；请查看此聊天诊断或学习作业明细",
-        "queue_backpressure" => "后台队列已满；等待现有作业完成后刷新",
-        "ready" => "已满足调度条件；提取前仍会校验来源完整性和大小",
-        "unsafe_outcome" => "执行结果不适合学习；已保留原任务和执行记录供查看",
+        "tree_unsettled" => crate::i18n::label("deerflow.learning_diagnostics.unfinished"),
+        "source_active" => crate::i18n::label("deerflow.learning_diagnostics.active"),
+        "waiting_input" => crate::i18n::label("deerflow.learning_diagnostics.awaiting_input"),
+        "needs_reconciliation" => crate::i18n::label("deerflow.learning_diagnostics.uncertain"),
+        "idle_window" => crate::i18n::label("deerflow.learning_diagnostics.idle"),
+        "extraction_active" => {
+            crate::i18n::label("deerflow.learning_diagnostics.extracting_source")
+        }
+        "extracting" => crate::i18n::label("deerflow.learning_diagnostics.extracting"),
+        "retry_backoff" => crate::i18n::label("deerflow.learning_diagnostics.retry_pending"),
+        "awaiting_worker" => crate::i18n::label("deerflow.learning_diagnostics.queued"),
+        "awaiting_cleanup" => crate::i18n::label("deerflow.learning_diagnostics.finishing"),
+        "job_missing" => crate::i18n::label("deerflow.learning_diagnostics.job_missing"),
+        "other" => crate::i18n::label("deerflow.learning_diagnostics.other"),
+        "queue_backpressure" => crate::i18n::label("deerflow.learning_diagnostics.full"),
+        "ready" => crate::i18n::label("deerflow.learning_diagnostics.eligible"),
+        "unsafe_outcome" => crate::i18n::label("deerflow.learning_diagnostics.excluded"),
         "source_invalid" | "unsafe_root_evidence" => {
-            "来源、工具执行记录或任务树证据校验失败；本段证据暂不用于学习，原记录仍可查看"
+            crate::i18n::label("deerflow.learning_diagnostics.invalid_evidence")
         }
         "source_bounds" | "capture_limited" => {
-            "来源达到捕获边界；本段无法完整提取，开始新目标不会回填旧输入"
+            crate::i18n::label("deerflow.learning_diagnostics.capture_limit")
         }
-        "deferred_capacity" => "等待维护资源恢复，已保存的阶段进度将继续",
-        "source_unavailable" => "完整来源已不可用；无法复用这次提取快照",
-        "attempts_exhausted" => "已达到重试次数上限；不能重置尝试次数",
-        "deadline_expired" => "原作业期限已到；不能通过重试延长期限",
-        "non_retryable_failure" => "此失败不可安全重试；保留记录供排查",
-        "result_committed" => "已有结果提交；不可重复提取",
-        "not_failed" => "作业并非失败状态；不需要手动重试",
-        "unsupported_kind" => "仅失败的经验提取作业支持此重试入口",
-        "cancelled" => "作业已取消；已发生的用量保留",
-        "" => "服务未提供原因；请刷新状态核对",
-        _ => return format!("服务原因 {code}；请按该代码排查"),
+        "deferred_capacity" => crate::i18n::label("deerflow.learning_diagnostics.resources"),
+        "source_unavailable" => crate::i18n::label("deerflow.learning_diagnostics.source_gone"),
+        "attempts_exhausted" => crate::i18n::label("deerflow.learning_diagnostics.attempts"),
+        "deadline_expired" => crate::i18n::label("deerflow.learning_diagnostics.deadline"),
+        "non_retryable_failure" => crate::i18n::label("deerflow.learning_diagnostics.unsafe_retry"),
+        "result_committed" => crate::i18n::label("deerflow.learning_diagnostics.already_submitted"),
+        "not_failed" => crate::i18n::label("deerflow.learning_diagnostics.no_retry"),
+        "unsupported_kind" => crate::i18n::label("deerflow.learning_diagnostics.retry_type"),
+        "cancelled" => crate::i18n::label("deerflow.learning_diagnostics.cancelled"),
+        "" => crate::i18n::label("deerflow.learning_diagnostics.no_reason"),
+        _ => return tr!("deerflow.learning_diagnostics.reason", code = code),
     };
     label.to_owned()
 }
@@ -138,15 +146,15 @@ pub(super) struct Input {
 
 impl Input {
     pub(super) fn summary(&self) -> String {
-        format!(
-            "运行 {} · {} · 学习状态 {}\n{}\n任务树 {} · 任务边界 {} · 作业 {}",
-            self.run_id,
-            self.run_status,
-            self.state,
-            reason(&self.reason),
-            self.root_id,
-            self.episode_id,
-            self.job_id
+        tr!(
+            "deerflow.learning_diagnostics.run",
+            run = self.run_id,
+            status = self.run_status,
+            learning = self.state,
+            reason = reason(&self.reason),
+            tree = self.root_id,
+            episode = self.episode_id,
+            job = self.job_id
         )
     }
 }
@@ -175,7 +183,7 @@ impl Diagnostics {
     pub(super) fn read(data: Value, session: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
             serde_json::to_vec(&data)?.len() <= 256 << 10,
-            "学习诊断响应过大"
+            crate::i18n::label("deerflow.learning_diagnostics.too_large")
         );
         let parsed: Self = serde_json::from_value(data)?;
         parsed.queue.validate()?;
@@ -205,7 +213,7 @@ impl Diagnostics {
                     )
                     && (i.ended_at.is_empty()
                         || chrono::DateTime::parse_from_rfc3339(&i.ended_at).is_ok())),
-            "学习诊断的会话、授权或输入边界无效"
+            crate::i18n::label("deerflow.learning_diagnostics.invalid")
         );
         for item in &parsed.jobs {
             item.job.clone().row(session)?;
@@ -218,7 +226,7 @@ impl Diagnostics {
                             && item.job.state == "failed"
                             && parsed.contribute
                             && parsed.consent_epoch > 0),
-                "学习重试条件无效"
+                crate::i18n::label("deerflow.learning_diagnostics.invalid_retry")
             );
         }
         Ok(parsed)

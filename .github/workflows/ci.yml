@@ -45,10 +45,16 @@ jobs:
         if: matrix.task == 'check'
         working-directory: desktop-app
         run: cargo check --locked -p waku --bin waku -p waku-daemon --bin waku-daemon -p waku-core
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.task == 'contracts'
+      - name: Check desktop translations
+        if: matrix.task == 'contracts'
+        working-directory: desktop-app
+        run: bun run check:i18n
       - name: Test Waku DeerFlow contracts
         if: matrix.task == 'contracts'
         working-directory: desktop-app
-        run: cargo test --locked -p waku -p waku-core --lib deerflow
+        run: cargo test --locked -p waku -p waku-core -p waku-protocol --lib deerflow
       # Release packaging runs these checks on the actual build runner.
       - name: Verify Windows build and packaging guards
         if: matrix.task == 'check' && github.event_name != 'release'

@@ -182,7 +182,13 @@ fn deerflow_feedback_replay_receipt_never_becomes_current_judgment() {
         .unwrap();
     assert!(browser.current.is_none());
     assert!(!browser.snapshot_ready);
-    assert!(browser.last_result.as_ref().unwrap().contains("当前修订 3"));
+    assert!(
+        browser
+            .last_result
+            .as_ref()
+            .unwrap()
+            .contains("Current service revision · 3")
+    );
     assert!(browser.pending_submit.is_none());
     assert!(!browser.summary.is_empty());
 }

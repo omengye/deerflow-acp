@@ -241,7 +241,7 @@ pub trait DriverControl: Send + Sync {
         _request_id: String,
         _sealed: waku_protocol::model::SealedCredential,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("当前运行时无法提交凭据")
+        anyhow::bail!(crate::i18n::label("deerflow.credentials.unsupported"))
     }
     fn prompt(&self, prompt: String, turn_id: Option<Uuid>, message_id: Option<Uuid>);
     fn prompt_with_attachments(

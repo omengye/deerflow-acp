@@ -14,11 +14,11 @@ pub(super) fn elapsed(node: &Node) -> Option<String> {
     };
     let seconds = (end - start).max(0);
     Some(if seconds < 60 {
-        format!("{seconds} 秒")
+        tr!("deerflow.external_tasks.seconds", seconds = seconds)
     } else if seconds < 3600 {
-        format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+        tr!("deerflow.external_tasks.minutes", minutes = seconds / 60, seconds = seconds % 60)
     } else {
-        format!("{} 小时 {} 分", seconds / 3600, seconds / 60 % 60)
+        tr!("deerflow.external_tasks.hours", hours = seconds / 3600, minutes = seconds / 60 % 60)
     })
 }
 
@@ -37,7 +37,7 @@ pub(super) fn validate(report: &ExternalDelivery) -> anyhow::Result<()> {
                 .tests
                 .iter()
                 .all(|t| t.command.len() <= 1030 && t.status.len() <= 64),
-        "外部 Agent 交付记录无效"
+        crate::i18n::label("deerflow.external_tasks.invalid_delivery")
     );
     Ok(())
 }
@@ -56,27 +56,27 @@ impl Waku {
         let syncing = browser.activity_syncing();
         let approval = approvals::needs_approval(node);
         let (status, tint) = if syncing {
-            ("状态同步中", theme.text_secondary)
+            (crate::i18n::label("deerflow.tasks.syncing"), theme.text_secondary)
         } else if approval {
-            ("待你确认", theme.warning)
+            (crate::i18n::label("deerflow.tasks.confirm_required"), theme.warning)
         } else {
             (status_label(&node.status), theme.gauge)
         };
         let activity = if syncing {
-            "正在核对后台任务状态"
+            crate::i18n::label("deerflow.external_tasks.checking")
         } else if approval {
-            "等待你的授权"
+            crate::i18n::label("deerflow.external_tasks.waiting_approval")
         } else if report.last_activity.trim().is_empty() {
-            "等待 Agent 上报进度"
+            crate::i18n::label("deerflow.external_tasks.waiting_progress")
         } else {
             report.last_activity.trim()
         };
-        let title = node.description.trim().lines().next().unwrap_or("后台任务");
+        let title = node.description.trim().lines().next().unwrap_or(crate::i18n::label("deerflow.external_tasks.background"));
         let count = browser.external_updates.len();
         let subtitle = if count == 1 {
-            SharedString::from("后台任务")
+            SharedString::from(crate::i18n::label("deerflow.external_tasks.background"))
         } else {
-            SharedString::from(format!("后台任务 · 共 {count} 项"))
+            SharedString::from(tr!("deerflow.external_tasks.count", count = count))
         };
         let header = div()
             .flex()
@@ -133,7 +133,7 @@ impl Waku {
                             session,
                             &key.0,
                             &key.1,
-                            "查看详情",
+                            crate::i18n::label("deerflow.external_tasks.details"),
                             cx,
                         )),
                 )
@@ -241,24 +241,24 @@ impl Waku {
             .get(&session)
             .and_then(|b| b.external_diff);
         let mut view = div().flex().flex_col().gap(px(5.0)).child(task_text(
-            format!("{} · 工作目录\n{}", report.agent, report.workspace),
+            tr!("deerflow.external_tasks.workspace", agent = report.agent, path = report.workspace),
             theme,
         ));
         if !report.tests.is_empty() {
-            view = view.child(task_text("已观察到的测试命令", theme));
+            view = view.child(task_text(crate::i18n::label("deerflow.external_tasks.commands"), theme));
         }
         for test in &report.tests {
             let status = match test.status.as_str() {
-                "completed" => "执行完成",
-                "failed" => "执行失败",
-                "in_progress" => "执行中",
-                "pending" => "等待执行",
-                "" => "未上报状态",
+                "completed" => crate::i18n::label("deerflow.external_tasks.done"),
+                "failed" => crate::i18n::label("deerflow.external_tasks.failed"),
+                "in_progress" => crate::i18n::label("deerflow.tasks.running"),
+                "pending" => crate::i18n::label("deerflow.external_tasks.pending"),
+                "" => crate::i18n::label("deerflow.external_tasks.missing"),
                 s => s,
             };
             let exit = test
                 .exit_code
-                .map_or(String::new(), |c| format!(" · 退出码 {c}"));
+                .map_or(String::new(), |c| tr!("deerflow.external_tasks.exit", c = c));
             view = view.child(task_text(
                 format!("{}\n{status}{exit}", test.command),
                 theme,
@@ -266,7 +266,7 @@ impl Waku {
         }
         if report.finished {
             view = view.child(task_text(
-                format!("任务期间的工作区变更 · {} 个文件", report.changes.len()),
+                tr!("deerflow.external_tasks.changes", count = report.changes.len()),
                 theme,
             ));
         }
@@ -275,9 +275,9 @@ impl Waku {
         }
         for (index, file) in report.changes.iter().enumerate() {
             let kind = match file.kind.as_str() {
-                "added" => "新增",
-                "deleted" => "删除",
-                _ => "修改",
+                "added" => crate::i18n::label("deerflow.external_tasks.added"),
+                "deleted" => crate::i18n::label("deerflow.external_tasks.deleted"),
+                _ => crate::i18n::label("deerflow.external_tasks.modified"),
             };
             view = view.child(task_button(
                 SharedString::from(format!("df-external-file-{index}")),

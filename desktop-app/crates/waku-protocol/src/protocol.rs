@@ -331,6 +331,8 @@ pub struct WireDriverEvent {
     pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_message: Option<WireMessagePatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::diagnostic::optional")]
+    pub diagnostic: Option<crate::Diagnostic>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -349,6 +351,7 @@ impl WireDriverEvent {
             kind: kind.into(),
             payload,
             acp_message: None,
+            diagnostic: None,
         }
     }
 }
@@ -511,12 +514,26 @@ pub enum ResponsePayload {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcError {
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::diagnostic::optional")]
+    pub diagnostic: Option<crate::Diagnostic>,
 }
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.diagnostic {
+            Some(diagnostic) => f.write_str(&diagnostic.localized()),
+            None => f.write_str(&crate::Diagnostic::localize_legacy(&self.message)),
+        }
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 impl From<anyhow::Error> for RpcError {
     fn from(error: anyhow::Error) -> Self {
         Self {
             message: error.to_string(),
+            diagnostic: error.downcast_ref::<crate::Diagnostic>().cloned(),
         }
     }
 }

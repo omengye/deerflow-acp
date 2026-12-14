@@ -1,6 +1,7 @@
 //! Cross-store deletion: intent -> provider confirmation -> local tombstone.
 //! No operation in this module removes a workspace or worktree directory.
 
+use waku_protocol::Diagnostic;
 use super::*;
 use crate::driver::SessionDeleteError;
 use crate::persistence::{ComposerDraftChange, ComposerDraftTarget, SessionDeletion};
@@ -101,11 +102,11 @@ impl DeletionContext {
                             {
                                 native_session_id = Some(session_id.clone())
                             }
-                            Some(_) => bail!("会话后端身份不匹配，未执行删除"),
+                            Some(_) => bail!(Diagnostic::SessionMismatch),
                             None if session.has_started()
                                 || self.sessions.lock().contains_key(&session_id) =>
                             {
-                                bail!("无法确认会话后端身份，请先重新连接会话后再删除")
+                                bail!(Diagnostic::SessionUnverified)
                             }
                             None => {}
                         }
@@ -119,7 +120,7 @@ impl DeletionContext {
                     if !session.queued_messages.is_empty()
                         || (session.is_busy() && native_session_id.is_none())
                     {
-                        bail!("会话仍有运行或等待中的任务，请先完成或停止任务后再删除");
+                        bail!(Diagnostic::SessionBusy);
                     }
                     workspace_path =
                         session.workspace.path().map(Path::to_path_buf).or_else(|| {
@@ -131,7 +132,7 @@ impl DeletionContext {
                         });
                     turn_count = session.turns.len();
                 } else if self.sessions.lock().contains_key(&session_id) {
-                    bail!("会话尚未持久保存，无法确认删除目标");
+                    bail!(Diagnostic::SessionUnsaved);
                 }
                 let entry = SessionDeletion {
                     session_id,
@@ -152,6 +153,9 @@ impl DeletionContext {
                     let _state = self.task_state.lock();
                     self.task_store.cancel_session_deletion(&entry)?;
                     self.removed_session_ids.lock().remove(&session_id);
+                }
+                if let Some(diagnostic) = failure.diagnostic() {
+                    bail!(diagnostic);
                 }
                 bail!("{failure}");
             }
@@ -226,12 +230,12 @@ fn confirm_native_deletion(
         {
             return Ok(());
         }
-        return Err(SessionDeleteError::Unconfirmed("后端未确认目标会话".into()));
+        return Err(SessionDeleteError::Unconfirmed(Diagnostic::DeleteTarget.to_string()));
     }
     let message = envelope["error"]
         .as_str()
-        .unwrap_or("删除未完成")
-        .to_owned();
+        .map(str::to_owned)
+        .unwrap_or_else(|| Diagnostic::DeleteIncomplete.to_string());
     // A refusal of the second request cannot settle an earlier ACP request
     // that lost its reply: 'busy' can mean that purge is still in progress.
     if attached.is_none()

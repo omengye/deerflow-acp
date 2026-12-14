@@ -19,18 +19,18 @@ impl Options {
                 && (1..=720).contains(&self.observation_hours)
                 && (1..=100).contains(&self.min_observations)
                 && (1..=100).contains(&self.rollback_failure_threshold),
-            "自动补丁观察参数无效"
+            crate::i18n::label("deerflow.auto_patch.invalid_options")
         );
         Ok(())
     }
 
     fn summary(&self) -> String {
-        format!(
-            "最多修改 {} 行 · 观察 {} 小时 · 最少 {} 个有效样本 · 累计 {} 个独立任务质量失败撤回",
-            self.max_changed_lines,
-            self.observation_hours,
-            self.min_observations,
-            self.rollback_failure_threshold,
+        tr!(
+            "deerflow.auto_patch.policy",
+            lines = self.max_changed_lines,
+            hours = self.observation_hours,
+            samples = self.min_observations,
+            failures = self.rollback_failure_threshold
         )
     }
 }
@@ -85,41 +85,42 @@ impl Readiness {
                     .reasons
                     .iter()
                     .all(|r| bounded(r, 128) && !r.chars().any(char::is_control)),
-            "维护就绪回执无效"
+            crate::i18n::label("deerflow.auto_patch.receipt_invalid")
         );
         let state = match self.state.as_str() {
-            "ready" => "已就绪",
-            "partial" => "部分可用",
-            _ => "自动进化暂不可用",
+            "ready" => crate::i18n::label("deerflow.auto_patch.ready"),
+            "partial" => crate::i18n::label("deerflow.auto_patch.partial"),
+            _ => crate::i18n::label("deerflow.auto_patch.unavailable"),
         };
-        Ok(format!(
-            "自动采用条件：{state} · 目录版本 {}\n{} / {} 个安装目标具备自动补丁基础条件 · {} 个受管目标缺少可信覆盖\n当前授权来源共有 {} 个待处理候选。{}{}候选仍须通过本次来源、评测及版本检查。{}",
-            self.catalog_version,
-            self.eligible_targets,
-            self.installed,
-            self.missing_suite,
-            self.pending_review,
-            self.needs_attention
+        Ok(tr!(
+            "deerflow.auto_patch.readiness",
+            state = state,
+            version = self.catalog_version,
+            ready = self.eligible_targets,
+            total = self.installed,
+            uncovered = self.missing_suite,
+            pending = self.pending_review,
+            counts = self
+                .needs_attention
                 .zip(self.waiting_candidates)
-                .map(|(a, w)| format!("需处理 {a} 个，后台检查或等待 {w} 个。 "))
+                .map(|(a, w)| tr!("deerflow.auto_patch.counts", a = a, w = w))
                 .unwrap_or_default(),
-            "新技能与已有技能均经验证自动采用。",
-            self.reasons
+            policy = crate::i18n::label("deerflow.auto_patch.both"),
+            reason = self
+                .reasons
                 .iter()
                 .map(|code| format!(
                     "\n{}",
                     match code.as_str() {
                         "automatic_publication_disabled" =>
-                            "自动采用服务未就绪；请查看后台服务状态。".to_owned(),
+                            crate::i18n::label("deerflow.auto_patch.not_ready").to_owned(),
                         "trusted_suite_missing" =>
-                            "缺少可信评测覆盖；等待新的可信任务证据，宿主将自动扩展评测。"
-                                .to_owned(),
+                            crate::i18n::label("deerflow.auto_patch.coverage").to_owned(),
                         "some_targets_require_review" =>
-                            "部分目标正在等待证据或运行环境；可查看具体原因。".to_owned(),
+                            crate::i18n::label("deerflow.auto_patch.waiting").to_owned(),
                         "no_eligible_targets" =>
-                            "尚无符合条件的安装目标；新任务产生充分证据后将自动建立并验证候选。"
-                                .to_owned(),
-                        _ => format!("服务就绪原因 {code}；请按该代码排查。"),
+                            crate::i18n::label("deerflow.auto_patch.none").to_owned(),
+                        _ => tr!("deerflow.auto_patch.reason", code = code),
                     }
                 ))
                 .collect::<String>()
@@ -181,28 +182,31 @@ impl LearningSource {
                 && digest(&self.discovery_sha256)
                 && digest(&self.policy_identity)
                 && digest(&self.evidence_sha256),
-            "自动补丁学习来源引用无效"
+            crate::i18n::label("deerflow.auto_patch.source_invalid")
         );
         let state = match self.source_state.as_str() {
-            "valid_at_publication" => "仅发布时已核验；不是当前来源授权",
-            "withdrawn" => "来源已撤销；等待撤回处理",
-            "unavailable" => "来源链接不可用；不作为质量判断",
-            _ => anyhow::bail!("未知自动补丁学习来源状态"),
+            "valid_at_publication" => crate::i18n::label("deerflow.auto_patch.verified_at_publish"),
+            "withdrawn" => crate::i18n::label("deerflow.auto_patch.revoked"),
+            "unavailable" => crate::i18n::label("deerflow.auto_patch.source_unavailable"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.auto_patch.unknown_source")),
         };
-        Ok(format!(
-            "\n学习来源：{state}\n发现 {} · 生成 {}\n归并 {} 修订 {} · 匹配 {}\n来源证据摘要 {}\n观察计算宿主可验证结果及明确质量反馈，不把经验摘要当质量票。",
-            self.discovery_id,
-            self.generation_id,
-            self.pattern_id,
-            self.pattern_revision,
-            self.match_id,
-            self.evidence_sha256,
+        Ok(tr!(
+            "deerflow.auto_patch.learning",
+            state = state,
+            discovery = self.discovery_id,
+            job = self.generation_id,
+            pattern = self.pattern_id,
+            revision = self.pattern_revision,
+            match_id = self.match_id,
+            digest = self.evidence_sha256
         ))
     }
 }
 
 #[derive(Default)]
 pub(super) struct AutoPatchBrowser {
+    status_data: Option<Status>,
+    observations: Vec<Observation>,
     status: Option<(String, String)>,
     pub(super) readiness_label: Option<String>,
     pub(super) needs_attention: Option<u64>,
@@ -216,6 +220,230 @@ fn bounded(value: &str, max: usize) -> bool {
 }
 
 impl AutoPatchBrowser {
+    pub(super) fn refresh_localized_text(&mut self) {
+        if let Some(status) = self.status_data.take() {
+            // This snapshot passed validation on receipt. Never advance the page
+            // cursor or clear the selected evidence when only the locale changes.
+            let _ = self.show_status(&status);
+            self.status_data = Some(status);
+        }
+        if let Ok(rows) = Self::display_rows(&self.observations) {
+            self.rows = rows;
+        }
+    }
+
+    fn show_status(&mut self, status: &Status) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            chrono::NaiveDate::parse_from_str(&status.today, "%Y-%m-%d").is_ok()
+                && status.published_today <= i64::MAX as u64
+                && status.observing <= i64::MAX as u64
+                && status.last_error_code.len() <= 128
+                && (!status.enabled
+                    || status.publication_policy == "security_only"
+                    || status.options.is_some()),
+            crate::i18n::label("deerflow.auto_patch.invalid_status")
+        );
+        if status.publication_policy == "security_only" {
+            self.needs_attention = None;
+            self.readiness_label =
+                Some(crate::i18n::label("deerflow.auto_patch.auto_publish").into());
+            self.status = Some((
+                if status.running {
+                    crate::i18n::label("deerflow.auto_patch.online")
+                } else {
+                    crate::i18n::label("deerflow.auto_patch.offline")
+                }
+                .into(),
+                tr!(
+                    "deerflow.auto_patch.daily",
+                    day = status.today,
+                    publications = status.published_today
+                ),
+            ));
+            return Ok(());
+        }
+        if let Some(options) = &status.options {
+            options.validate()?;
+        }
+        let readiness = status
+            .readiness
+            .as_ref()
+            .map(Readiness::summary)
+            .transpose()?;
+        self.needs_attention = status.readiness.as_ref().and_then(|r| r.needs_attention);
+        self.readiness_label = status.readiness.as_ref().map(|r| {
+            match r.state.as_str() {
+                "ready" => crate::i18n::label("deerflow.auto_patch.adoption_ready"),
+                "partial" => crate::i18n::label("deerflow.auto_patch.adoption_partial"),
+                _ => crate::i18n::label("deerflow.auto_patch.unavailable"),
+            }
+            .to_owned()
+        });
+        self.status = Some((
+            tr!(
+                "deerflow.auto_patch.workers",
+                enabled = if status.enabled {
+                    crate::i18n::label("deerflow.schedules.enabled")
+                } else {
+                    crate::i18n::label("deerflow.auto_patch.disabled")
+                },
+                worker = if status.running {
+                    crate::i18n::label("deerflow.auto_patch.running")
+                } else {
+                    crate::i18n::label("deerflow.auto_patch.stopped")
+                }
+            ),
+            tr!(
+                "deerflow.auto_patch.summary",
+                day = status.today,
+                publications = status.published_today,
+                count = status.observing,
+                policy = status
+                    .options
+                    .as_ref()
+                    .map(Options::summary)
+                    .unwrap_or_else(|| crate::i18n::label("deerflow.auto_patch.no_policy").into()),
+                maintenance = if !status.running && status.observing > 0 {
+                    crate::i18n::label("deerflow.auto_patch.maintenance_off")
+                } else {
+                    ""
+                },
+                error = if status.last_error_code.is_empty() {
+                    String::new()
+                } else {
+                    tr!(
+                        "deerflow.auto_patch.last_error",
+                        error = status.last_error_code
+                    )
+                },
+                coverage = readiness.unwrap_or_else(|| {
+                    crate::i18n::label("deerflow.auto_patch.no_coverage").into()
+                })
+            ),
+        ));
+        Ok(())
+    }
+
+    fn display_rows(observations: &[Observation]) -> anyhow::Result<Vec<(String, String)>> {
+        let mut rows = Vec::with_capacity(observations.len());
+        let mut seen = std::collections::HashSet::new();
+        for observation in observations {
+            observation.options.validate()?;
+            let learning = observation
+                .learning_source
+                .as_ref()
+                .map(|source| source.summary())
+                .transpose()?
+                .unwrap_or_default();
+            anyhow::ensure!(
+                bounded(&observation.proposal_id, 128)
+                    && seen.insert(observation.proposal_id.clone())
+                    && bounded(&observation.target.source_id, 64)
+                    && bounded(&observation.target.name, 64)
+                    && digest(&observation.target.source_identity)
+                    && matches!(observation.target.scope.as_str(), "global" | "workspace")
+                    && if observation.target.scope == "workspace" {
+                        bounded(&observation.target.workspace, 32768)
+                    } else {
+                        observation.target.workspace.is_empty()
+                    },
+                crate::i18n::label("deerflow.auto_patch.invalid_observation")
+            );
+            anyhow::ensure!(
+                observation.publication_revision > observation.baseline_revision
+                    && observation.baseline_revision > 0
+                    && observation.head.exists
+                    && observation.head.managed
+                    && digest(&observation.head.version)
+                    && observation.head.state_version > 0
+                    && [
+                        observation.publication_revision,
+                        observation.head.state_version,
+                        observation.rollback_revision,
+                        observation.successes,
+                        observation.failures,
+                        observation.ignored
+                    ]
+                    .iter()
+                    .all(|value| *value <= i64::MAX as u64)
+                    && observation.consecutive_failures <= observation.failures
+                    && observation.reason.len() <= 512
+                    && [
+                        &observation.started_at,
+                        &observation.deadline,
+                        &observation.updated_at
+                    ]
+                    .iter()
+                    .all(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok()),
+                crate::i18n::label("deerflow.auto_patch.invalid_counts")
+            );
+            let state = match observation.status.as_str() {
+                "observing" => crate::i18n::label("deerflow.auto_patch.observing"),
+                "stable" => crate::i18n::label("deerflow.auto_patch.stable"),
+                "passed" => crate::i18n::label("deerflow.auto_patch.passed"),
+                "withdrawn" => crate::i18n::label("deerflow.auto_patch.withdrawn"),
+                "insufficient_evidence" => crate::i18n::label("deerflow.auto_patch.insufficient"),
+                "rolled_back" => crate::i18n::label("deerflow.auto_patch.rolled_back"),
+                "superseded" => crate::i18n::label("deerflow.auto_patch.superseded"),
+                _ => anyhow::bail!(crate::i18n::label("deerflow.auto_patch.unknown_status")),
+            };
+            let verification = match observation.verification_state.as_str() {
+                "current" => crate::i18n::label("deerflow.auto_patch.valid"),
+                "stale" => crate::i18n::label("deerflow.auto_patch.environment_changed"),
+                "rechecking" => crate::i18n::label("deerflow.auto_patch.rechecking"),
+                "blocked_evidence" => crate::i18n::label("deerflow.auto_patch.awaiting"),
+                "unavailable" => crate::i18n::label("deerflow.auto_patch.validation_down"),
+                "historical" | "" => crate::i18n::label("deerflow.auto_patch.history"),
+                _ => anyhow::bail!(crate::i18n::label(
+                    "deerflow.auto_patch.unknown_environment"
+                )),
+            };
+            anyhow::ensure!(
+                observation.verification_identity.is_empty()
+                    || digest(&observation.verification_identity),
+                crate::i18n::label("deerflow.auto_patch.invalid_environment")
+            );
+            rows.push((
+                format!(
+                    "{} / {} · {state}",
+                    observation.target.source_id, observation.target.name
+                ),
+                tr!(
+                    "deerflow.auto_patch.observation",
+                    proposal = observation.proposal_id,
+                    revision = observation.publication_revision,
+                    base = observation.baseline_revision,
+                    head = observation.head.version,
+                    version = observation.head.state_version,
+                    verification = verification,
+                    start = observation.started_at,
+                    end = observation.deadline,
+                    updated = observation.updated_at,
+                    successes = observation.successes,
+                    failures = observation.failures,
+                    consecutive = observation.consecutive_failures,
+                    excluded = observation.ignored,
+                    source = observation.options.summary(),
+                    rollback = if observation.rollback_revision > 0 {
+                        tr!(
+                            "deerflow.auto_patch.rollback",
+                            revision = observation.rollback_revision
+                        )
+                    } else {
+                        String::new()
+                    },
+                    reason = if observation.reason.is_empty() {
+                        String::new()
+                    } else {
+                        tr!("deerflow.auto_patch.details", reason = observation.reason)
+                    },
+                    detail = learning
+                ),
+            ));
+        }
+        Ok(rows)
+    }
+
     pub(super) fn invalidate(&mut self) {
         *self = Self::default();
     }
@@ -224,86 +452,8 @@ impl AutoPatchBrowser {
         match request["operation"].as_str() {
             Some("skill.auto_patch.status") => {
                 let status: Status = serde_json::from_value(data)?;
-                anyhow::ensure!(
-                    chrono::NaiveDate::parse_from_str(&status.today, "%Y-%m-%d").is_ok()
-                        && status.published_today <= i64::MAX as u64
-                        && status.observing <= i64::MAX as u64
-                        && status.last_error_code.len() <= 128
-                        && (!status.enabled
-                            || status.publication_policy == "security_only"
-                            || status.options.is_some()),
-                    "自动补丁状态无效"
-                );
-                if status.publication_policy == "security_only" {
-                    self.needs_attention = None;
-                    self.readiness_label = Some("安全审查后自动发布".into());
-                    self.status = Some((
-                        if status.running {
-                            "自动发布执行器在线"
-                        } else {
-                            "自动发布执行器未运行"
-                        }
-                        .into(),
-                        format!("UTC {} 已发布 {} 次", status.today, status.published_today),
-                    ));
-                    return Ok(());
-                }
-                if let Some(options) = &status.options {
-                    options.validate()?;
-                }
-                let readiness = status
-                    .readiness
-                    .as_ref()
-                    .map(Readiness::summary)
-                    .transpose()?;
-                self.needs_attention = status.readiness.as_ref().and_then(|r| r.needs_attention);
-                self.readiness_label = status.readiness.as_ref().map(|r| {
-                    match r.state.as_str() {
-                        "ready" => "自动采用条件 · 已就绪",
-                        "partial" => "自动采用条件 · 部分可用",
-                        _ => "自动进化暂不可用",
-                    }
-                    .to_owned()
-                });
-                self.status = Some((
-                    format!(
-                        "自动发布{} · 后台执行器{}（不代表已有发布产出）",
-                        if status.enabled {
-                            "已启用"
-                        } else {
-                            "未启用"
-                        },
-                        if status.running {
-                            "在线"
-                        } else {
-                            "未运行"
-                        }
-                    ),
-                    format!(
-                        "UTC {} 已发布 {} 次 · 观察记录 {} 项\n{}{}{}\n{}",
-                        status.today,
-                        status.published_today,
-                        status.observing,
-                        status
-                            .options
-                            .as_ref()
-                            .map(Options::summary)
-                            .unwrap_or_else(|| "服务尚未返回观察策略".into()),
-                        if !status.running && status.observing > 0 {
-                            "\n当前后台未运行观察维护；历史记录保留，请检查服务状态。"
-                        } else {
-                            ""
-                        },
-                        if status.last_error_code.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n最近错误：{}", status.last_error_code)
-                        },
-                        readiness.unwrap_or_else(|| {
-                            "当前服务尚未提供目标覆盖回执；不能确认自动维护就绪。".into()
-                        })
-                    ),
-                ));
+                self.show_status(&status)?;
+                self.status_data = Some(status);
             }
             Some("skill.auto_patch.list") => {
                 #[derive(Deserialize)]
@@ -313,99 +463,17 @@ impl AutoPatchBrowser {
                     next_cursor: String,
                 }
                 let page: Page = serde_json::from_value(data)?;
-                anyhow::ensure!(page.observations.len() <= PAGE_SIZE, "观察记录超出分页限制");
-                let mut rows = Vec::with_capacity(page.observations.len());
-                let mut seen = std::collections::HashSet::new();
-                for observation in page.observations {
-                    observation.options.validate()?;
-                    let learning = observation
-                        .learning_source
-                        .as_ref()
-                        .map(|source| source.summary())
-                        .transpose()?
-                        .unwrap_or_default();
-                    anyhow::ensure!(
-                        bounded(&observation.proposal_id, 128)
-                            && seen.insert(observation.proposal_id.clone())
-                            && bounded(&observation.target.source_id, 64)
-                            && bounded(&observation.target.name, 64)
-                            && digest(&observation.target.source_identity)
-                            && matches!(observation.target.scope.as_str(), "global" | "workspace")
-                            && if observation.target.scope == "workspace" {
-                                bounded(&observation.target.workspace, 32768)
-                            } else {
-                                observation.target.workspace.is_empty()
-                            },
-                        "观察记录的提案或来源无效"
-                    );
-                    anyhow::ensure!(
-                        observation.publication_revision > observation.baseline_revision
-                            && observation.baseline_revision > 0
-                            && observation.head.exists
-                            && observation.head.managed
-                            && digest(&observation.head.version)
-                            && observation.head.state_version > 0
-                            && [
-                                observation.publication_revision,
-                                observation.head.state_version,
-                                observation.rollback_revision,
-                                observation.successes,
-                                observation.failures,
-                                observation.ignored
-                            ]
-                            .iter()
-                            .all(|value| *value <= i64::MAX as u64)
-                            && observation.consecutive_failures <= observation.failures
-                            && observation.reason.len() <= 512
-                            && [
-                                &observation.started_at,
-                                &observation.deadline,
-                                &observation.updated_at
-                            ]
-                            .iter()
-                            .all(|time| chrono::DateTime::parse_from_rfc3339(time).is_ok()),
-                        "观察记录的版本、时间或计数无效"
-                    );
-                    let state = match observation.status.as_str() {
-                        "observing" => "观察中",
-                        "stable" => "已稳定",
-                        "passed" => "历史观察通过",
-                        "withdrawn" => "已退出分发",
-                        "insufficient_evidence" => "观察结束，证据不足",
-                        "rolled_back" => "已自动回滚",
-                        "superseded" => "已被后续版本取代",
-                        _ => anyhow::bail!("未知自动补丁观察状态"),
-                    };
-                    let verification = match observation.verification_state.as_str() {
-                        "current" => "当前环境验证有效",
-                        "stale" => "验证环境已变化",
-                        "rechecking" => "正在按当前环境重新验证",
-                        "blocked_evidence" => "等待可信验证证据",
-                        "unavailable" => "验证服务暂不可用",
-                        "historical" | "" => "历史验证记录",
-                        _ => anyhow::bail!("未知验证环境状态"),
-                    };
-                    anyhow::ensure!(
-                        observation.verification_identity.is_empty()
-                            || digest(&observation.verification_identity),
-                        "验证环境身份无效"
-                    );
-                    rows.push((
-                        format!("{} / {} · {state}", observation.target.source_id, observation.target.name),
-                        format!("提案 {} · 发布修订 {} · 基线修订 {}\n发布版本 {} · 状态版本 {}\n验证：{verification}\n开始 {} · 截止 {} · 更新 {}\n有效成功 {} · 累计质量失败 {} · 当前连续失败 {} · 未计入 {}\n{}{}{}{}",
-                            observation.proposal_id, observation.publication_revision, observation.baseline_revision,
-                            observation.head.version, observation.head.state_version,
-                            observation.started_at, observation.deadline, observation.updated_at,
-                            observation.successes, observation.failures, observation.consecutive_failures, observation.ignored, observation.options.summary(),
-                            if observation.rollback_revision > 0 { format!("\n回滚修订 {}", observation.rollback_revision) } else { String::new() },
-                            if observation.reason.is_empty() { String::new() } else { format!("\n原因：{}", observation.reason) }, learning),
-                    ));
-                }
+                anyhow::ensure!(
+                    page.observations.len() <= PAGE_SIZE,
+                    crate::i18n::label("deerflow.auto_patch.page_limit")
+                );
+                let rows = Self::display_rows(&page.observations)?;
                 self.nav.accept(request, &page.next_cursor, "cursor")?;
+                self.observations = page.observations;
                 self.rows = rows;
                 self.loaded = true;
             }
-            _ => anyhow::bail!("未知自动补丁查询"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.auto_patch.unknown_query")),
         }
         Ok(())
     }
@@ -427,23 +495,31 @@ impl Waku {
         let unavailable =
             !supported || state.busy() || state.applying() || state.status["running"] != true;
         let mut group = df_group(theme).child(df_label(
-            "自动发布",
-            "创建和更新的技能通过安全审查后自动发布。可在提案详情中查看审查和发布结果。",
+            crate::i18n::label("deerflow.auto_patch.publication"),
+            crate::i18n::label("deerflow.auto_patch.policy_hint"),
             theme,
         ));
         if !supported {
             return group
                 .child(df_label(
-                    "当前服务未提供此能力",
-                    "更新配套服务后，可查看自动采用状态。",
+                    crate::i18n::label("deerflow.auto_patch.unsupported"),
+                    crate::i18n::label("deerflow.auto_patch.upgrade"),
                     theme,
                 ))
                 .into_any_element();
         }
         let mut actions = div().flex().flex_wrap().gap(px(6.0));
         for (suffix, label, operation) in [
-            ("status", "刷新采用状态", "skill.auto_patch.status"),
-            ("list", "刷新历史观察记录", "skill.auto_patch.list"),
+            (
+                "status",
+                crate::i18n::label("deerflow.auto_patch.refresh"),
+                "skill.auto_patch.status",
+            ),
+            (
+                "list",
+                crate::i18n::label("deerflow.auto_patch.refresh_history"),
+                "skill.auto_patch.list",
+            ),
         ] {
             actions = actions.child(df_button(
                 SharedString::from(format!("df-auto-patch-{suffix}")),
@@ -467,8 +543,8 @@ impl Waku {
         }
         if browser.loaded && browser.rows.is_empty() {
             group = group.child(df_label(
-                "暂无历史观察记录",
-                "此列表保留旧版发布流程的观察和撤回记录。",
+                crate::i18n::label("deerflow.auto_patch.empty"),
+                crate::i18n::label("deerflow.auto_patch.legacy"),
                 theme,
             ));
         }

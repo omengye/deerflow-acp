@@ -154,7 +154,7 @@ fn learning_transport_fences_unknown_operations_to_original_store_without_replay
             .reconciliation
             .as_ref()
             .unwrap()
-            .contains("不是原操作的幂等回执")
+            .contains("cannot confirm the original operation")
     );
 }
 

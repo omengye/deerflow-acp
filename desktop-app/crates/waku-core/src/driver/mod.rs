@@ -8,6 +8,7 @@ pub(crate) use acp::{catalog_agent, parse_acp_config_models};
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use waku_protocol::Diagnostic;
 
 use crossbeam_channel::{Receiver, SendError, Sender, unbounded};
 
@@ -77,13 +78,24 @@ pub enum SessionDeleteError {
     Unconfirmed(String),
 }
 
+impl SessionDeleteError {
+    pub(crate) fn diagnostic(&self) -> Option<Diagnostic> {
+        match self {
+            Self::Disconnected => Some(Diagnostic::SessionDisconnected),
+            Self::Rejected(message) => Diagnostic::from_legacy(message),
+            Self::Unconfirmed(message) => Some(Diagnostic::DeleteUncertain {
+                message: message.clone(),
+            }),
+        }
+    }
+}
+
 impl std::fmt::Display for SessionDeleteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Disconnected => f.write_str("会话连接已断开"),
-            Self::Rejected(message) => f.write_str(message),
-            Self::Unconfirmed(message) => write!(f, "删除结果尚未确认，请重试删除：{message}"),
+        if let Self::Rejected(message) = self {
+            return f.write_str(message);
         }
+        self.diagnostic().expect("typed deletion failure").fmt(f)
     }
 }
 

@@ -87,7 +87,7 @@ pub(super) fn model_options(document: &Value, first: (Value, &str)) -> Vec<(Valu
 pub(super) fn default_model_label(document: &Value) -> String {
     let name = string_field(document, "default_model");
     if name.is_empty() {
-        return "未配置".into();
+        return crate::i18n::label("common.unconfigured").into();
     }
     model_labels(document)
         .into_iter()

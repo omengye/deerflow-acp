@@ -255,7 +255,7 @@ impl Backend for WakuBackend {
             Command::RemoveSession | Command::CloseSession
         ) && self.removed_session_ids.lock().contains(&session_id)
         {
-            bail!("会话正在删除或已删除，请重试删除以完成操作");
+            bail!(waku_protocol::Diagnostic::DeletePending);
         }
         if !matches!(
             &request.command,
@@ -1360,7 +1360,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::TurnStarted => ("turnStarted", Value::Null),
         DriverEvent::TurnParked => ("turnParked", Value::Null),
         DriverEvent::TextDelta(text) => ("textDelta", Value::String(text)),
-        DriverEvent::AcpMessage(_) => return waku_protocol::event_to_wire(event),
+        DriverEvent::AcpMessage(_) | DriverEvent::Diagnostic(_) => return waku_protocol::event_to_wire(event),
         DriverEvent::ReasoningDelta(text) => ("reasoningDelta", Value::String(text)),
         DriverEvent::Activity {
             id,
@@ -1463,7 +1463,7 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
 }
 
 pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
-    if event.acp_message.is_some() { return waku_protocol::event_from_wire(event) }
+    if event.acp_message.is_some() || event.diagnostic.is_some() { return waku_protocol::event_from_wire(event) }
     let payload = event.payload;
     Ok(match event.kind.as_str() {
         "connected" => DriverEvent::Connected {

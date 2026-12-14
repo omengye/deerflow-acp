@@ -29,7 +29,7 @@ mod tests {
             .unwrap(),
         );
         load(&mut browser, vec![task.clone()]);
-        assert_eq!(browser.external_activity_label().as_deref(), Some("工作中"));
+        assert_eq!(browser.external_activity_label().as_deref(), Some(crate::i18n::label("deerflow.acp.working")));
         browser.root_filter = Some("other".into());
         browser.drop_cached_nodes();
         assert!(browser.nodes.is_empty());
@@ -71,7 +71,7 @@ mod tests {
         browser.disconnect();
         assert_eq!(
             browser.external_activity_label().as_deref(),
-            Some("状态同步中")
+            Some(crate::i18n::label("deerflow.tasks.syncing"))
         );
         assert_eq!(browser.external_updates.len(), 1);
     }
@@ -130,7 +130,7 @@ impl TaskBrowser {
 
     pub(super) fn accept_chat_page(&mut self, response: Response) -> anyhow::Result<()> {
         let Response::Page(page) = response else {
-            anyhow::bail!("任务页响应类型无效")
+            anyhow::bail!(crate::i18n::label("deerflow.task_page.invalid_type"))
         };
         anyhow::ensure!(
             page.session_id == self.session
@@ -139,7 +139,7 @@ impl TaskBrowser {
                 && page.next_cursor.len() <= 16384
                 && page.has_more == !page.next_cursor.is_empty()
                 && (!page.has_more || self.chat_scan.cursor.as_ref() != Some(&page.next_cursor)),
-            "会话任务页无效"
+            crate::i18n::label("deerflow.task_page.invalid_chat_page")
         );
         for node in page
             .nodes

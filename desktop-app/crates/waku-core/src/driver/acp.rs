@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use waku_protocol::Diagnostic;
 use agent_client_protocol::schema::v1::{
     CancelNotification, ClientCapabilities, ContentBlock, DeleteSessionRequest,
     InitializeResponse, LoadSessionRequest, McpServer, NewSessionRequest, PermissionOptionKind,
@@ -648,10 +649,9 @@ async fn run_sdk_connection(
             });
             let skipped = std::mem::take(&mut *skipped_mcp.lock());
             if !skipped.is_empty() {
-                let _ = events.send(DriverEvent::Error(format!(
-                    "当前 Agent 不支持该远程 MCP 传输方式（如 SSE），已跳过：{}",
-                    skipped.join("、")
-                )));
+                let _ = events.send(DriverEvent::Diagnostic(Diagnostic::TransportSkipped {
+                    servers: skipped.join(", "),
+                }));
             }
             let task_connection = (provider == ProviderKind::DeerFlow).then(|| deerflow_tasks::TaskConnection::new(&initialize, &native_session_id, &events));
             stream_state.lock().deerflow_tasks = task_connection.as_ref().map(deerflow_tasks::TaskConnection::notifications);
@@ -683,7 +683,7 @@ async fn run_sdk_connection(
                         if let Some(tasks) = &task_connection {
                             if matches!(command.action, waku_protocol::deerflow_tasks::Action::ExecutionResume { .. }) {
                                 if !access.lock().ready {
-                                    deerflow_tasks::failed(&events, command, "approval_not_ready", "工具审批策略尚未确认，请等待设置同步后恢复。");
+                                    deerflow_tasks::failed(&events, command, "approval_not_ready", Diagnostic::ApprovalPending);
                                 } else {
                                     tasks.resume_execution(&connection, command, &prompt_requests, &events, &stream_state);
                                 }
@@ -725,7 +725,15 @@ async fn run_sdk_connection(
                             continue;
                         }
                         if let Err(error) = refresh_session_mcp(&connection, &initialize, &session_id, &cwd, &additional_directories, &mut mcp_revision, &events).await {
-                            let _ = events.send(DriverEvent::Error(format!("当前会话应用工作目录或 MCP 配置失败：{error}")));
+                            let _ = events.send(DriverEvent::Diagnostic(Diagnostic::SessionOptions { error: error.to_string() }));
+                            let _ = events.send(DriverEvent::TurnFinished { success: false, summary: None });
+                            continue;
+                        }
+                        if !initialize.agent_capabilities.prompt_capabilities.audio
+                            && attachments.iter().any(|file| audio_mime(&file.name).is_some())
+                        {
+                            stream_state.lock().produced_content = false;
+                            let _ = events.send(DriverEvent::Diagnostic(Diagnostic::AudioUnsupported));
                             let _ = events.send(DriverEvent::TurnFinished { success: false, summary: None });
                             continue;
                         }
@@ -734,7 +742,6 @@ async fn run_sdk_connection(
                             &session_id,
                             text,
                             &attachments,
-                            initialize.agent_capabilities.prompt_capabilities.audio,
                             &prompt_requests,
                             &events,
                             &native_session_id,
@@ -824,7 +831,7 @@ async fn run_sdk_connection(
                                 Err(error) => Err(error.into()),
                             };
                             if let Err(error) = result {
-                                let _ = events.send(DriverEvent::Error(format!("更新工作目录失败：{error}")));
+                                let _ = events.send(DriverEvent::Diagnostic(Diagnostic::WorkingDirectory { error: error.to_string() }));
                             }
                         }
                         model = options.model;
@@ -873,7 +880,7 @@ async fn run_sdk_connection(
                     }
                     CommandMessage::DeleteSession(expected, reply) => {
                         if expected != native_session_id {
-                            let _ = reply.send(Err(SessionDeleteError::Rejected("会话后端身份不匹配，未执行删除".into())));
+                            let _ = reply.send(Err(SessionDeleteError::Rejected(Diagnostic::SessionMismatch.to_string())));
                             continue;
                         }
                         let request = DeleteSessionRequest::new(session_id.clone());
@@ -1249,10 +1256,9 @@ async fn refresh_session_mcp(
         }).await?;
         let skipped = std::mem::take(&mut *skipped_mcp.lock());
         if !skipped.is_empty() {
-            let _ = events.send(DriverEvent::Error(format!(
-                "当前 Agent 不支持该远程 MCP 传输方式（如 SSE），已跳过：{}",
-                skipped.join("、")
-            )));
+            let _ = events.send(DriverEvent::Diagnostic(Diagnostic::TransportSkipped {
+                servers: skipped.join(", "),
+            }));
         }
         *applied_revision = revision;
     }
@@ -1608,16 +1614,12 @@ fn send_prompt(
     session_id: &SessionId,
     text: String,
     attachments: &[crate::model::MessageAttachment],
-    supports_audio: bool,
     prompt_requests: &PendingPromptRequests,
     events: &DriverEventSender,
     native_session_id: &str,
     stream_state: Arc<Mutex<AcpStreamState>>,
 ) -> agent_client_protocol::Result<()> {
     stream_state.lock().produced_content = false;
-    if !supports_audio && attachments.iter().any(|attachment| audio_mime(&attachment.name).is_some()) {
-        return Err(image_attachment_error("当前 Agent 未声明音频输入能力。请在模型设置中启用支持音频输入的模型。"));
-    }
     let content = deerflow_prompt_content(text, attachments, &waku_protocol::identity::desktop_data_directory())?;
     let mut request = PromptRequest::new(session_id.clone(), content);
     let foreground_id = {
@@ -1665,10 +1667,10 @@ fn send_prompt(
             }
             deerflow_tasks::flush_early_updates(&mut stream, false, &callback_events)?;
         } else if removed && let Err(error) = result {
-            let message = deerflow_failure_message(&error)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Prompt failed: {error}"));
-            let _ = callback_events.send(DriverEvent::Error(message));
+            let event = deerflow_failure_diagnostic(&error)
+                .map(DriverEvent::Diagnostic)
+                .unwrap_or_else(|| DriverEvent::Error(format!("Prompt failed: {error}")));
+            let _ = callback_events.send(event);
         }
         Ok(())
     });
@@ -2010,62 +2012,28 @@ fn token_limit_summary(limit: Option<&str>) -> String {
 
 // Both prompt and explicit resume can fail after an approval was accepted.
 // Use the durable execution status before telling the user the turn has ended.
-fn deerflow_failure_message(error: &agent_client_protocol::Error) -> Option<&'static str> {
+fn deerflow_failure_diagnostic(error: &agent_client_protocol::Error) -> Option<Diagnostic> {
     let data = error.data.as_ref();
     let kind = data.and_then(|data| data["kind"].as_str());
     let status = data.and_then(|data| data["execution"]["status"].as_str());
     match (i32::from(error.code), kind) {
-        (-32035, _) | (_, Some("execution_cleanup_pending")) => Some(
-            "后台正在确认上一轮任务的最终状态，完成后可在此对话继续。",
-        ),
-        (-32034, _) | (_, Some("subagent_lease_lost")) if status == Some("failed") => Some(
-            "子任务执行租约已失效，本轮已结束。可查看已完成的结果，再在此对话继续。",
-        ),
-        (-32034, _) | (_, Some("subagent_lease_lost")) => Some(
-            "一个子任务的执行租约已失效，请查看此对话的最新任务状态。",
-        ),
-        (_, Some("pinned_search_config_invalid")) if status == Some("failed") => Some(
-            "本轮保存的搜索配置未通过完整性校验，本轮已停止。已完成的工具结果已保留，可在此对话发送新消息继续。",
-        ),
-        (_, Some("pinned_search_config_invalid")) => Some(
-            "本轮保存的搜索配置未通过完整性校验。已完成的工具结果已保留。",
-        ),
-        (-32012, _) | (_, Some("execution_waiting_input")) if status == Some("waiting_input") => Some(
-            "上一轮执行仍在等待处理。可在此对话继续或结束上一轮。",
-        ),
-        (-32012, _) | (_, Some("execution_waiting_input")) => Some(
-            "上一轮执行尚未结束，请查看此对话中的最新任务状态。",
-        ),
-        (-32014, _) | (_, Some("execution_unresumable")) if status == Some("failed") => Some(
-            "上一次执行无法从保存的进度恢复，本轮已停止。已完成的工具结果已保留，可在此对话发送新消息继续。",
-        ),
-        (-32014, _) | (_, Some("execution_unresumable")) => Some(
-            "上一次执行无法从保存的进度恢复。已完成的工具结果已保留。",
-        ),
-        (_, Some("execution_stopped")) => Some(
-            "上一次执行已经停止，可在此对话发送新消息继续。",
-        ),
-        (-32013, None) | (_, Some("execution_conflict")) => Some(
-            "执行状态已经变化，请按此对话中的最新状态继续。",
-        ),
-        (-32026, _) | (_, Some("model_response_invalid")) => Some(
-            "模型流式响应解析失败，本轮已停止。已完成的工具结果已保留，请发送新消息继续。",
-        ),
-        (-32033, _) | (_, Some("model_transport_failed")) => Some(
-            "模型服务或本地代理连接中断，本轮已停止。已完成的工具结果已保留；请检查网络或代理后在原会话发送新消息继续，系统不会自动重放已完成的操作。",
-        ),
-        (-32028, _) | (_, Some("checkpoint_too_large")) => Some(
-            "执行状态过大，无法保存本轮进度。请减少并行子任务后发送新消息继续；已保存的工具结果会保留。",
-        ),
-        (-32029, _) | (_, Some("checkpoint_invalid")) => Some(
-            "执行状态校验失败，暂时无法恢复。本轮已停止，已保存的记录会保留；请发送新消息继续。",
-        ),
-        (-32030, _) | (_, Some("checkpoint_persist_failed")) => Some(
-            "执行进度保存失败，本轮已停止。请检查本机存储后重试；已保存的记录会保留。",
-        ),
-        (-32027, _) | (_, Some("model_rate_limited")) => Some(
-            "模型服务请求受到限流，本轮已停止。请稍后重试或切换模型；已完成的工具结果已保留，请检查结果后再继续。",
-        ),
+        (-32035, _) | (_, Some("execution_cleanup_pending")) => Some(Diagnostic::CleanupPending),
+        (-32034, _) | (_, Some("subagent_lease_lost")) if status == Some("failed") => Some(Diagnostic::LeaseFailed),
+        (-32034, _) | (_, Some("subagent_lease_lost")) => Some(Diagnostic::LeaseLost),
+        (_, Some("pinned_search_config_invalid")) if status == Some("failed") => Some(Diagnostic::SearchStopped),
+        (_, Some("pinned_search_config_invalid")) => Some(Diagnostic::SearchInvalid),
+        (-32012, _) | (_, Some("execution_waiting_input")) if status == Some("waiting_input") => Some(Diagnostic::WaitingInput),
+        (-32012, _) | (_, Some("execution_waiting_input")) => Some(Diagnostic::Unfinished),
+        (-32014, _) | (_, Some("execution_unresumable")) if status == Some("failed") => Some(Diagnostic::ResumeStopped),
+        (-32014, _) | (_, Some("execution_unresumable")) => Some(Diagnostic::Unresumable),
+        (_, Some("execution_stopped")) => Some(Diagnostic::Stopped),
+        (-32013, None) | (_, Some("execution_conflict")) => Some(Diagnostic::Conflict),
+        (-32026, _) | (_, Some("model_response_invalid")) => Some(Diagnostic::ModelResponse),
+        (-32033, _) | (_, Some("model_transport_failed")) => Some(Diagnostic::ModelTransport),
+        (-32028, _) | (_, Some("checkpoint_too_large")) => Some(Diagnostic::CheckpointSize),
+        (-32029, _) | (_, Some("checkpoint_invalid")) => Some(Diagnostic::CheckpointInvalid),
+        (-32030, _) | (_, Some("checkpoint_persist_failed")) => Some(Diagnostic::CheckpointSave),
+        (-32027, _) | (_, Some("model_rate_limited")) => Some(Diagnostic::RateLimited),
         _ => None,
     }
 }
@@ -2079,22 +2047,22 @@ fn finish_prompt(
     let response = match result {
         Ok(response) => response,
         Err(error) => {
-            let known_failure_message = (provider == ProviderKind::DeerFlow)
-                .then(|| deerflow_failure_message(&error))
+            let known_failure = (provider == ProviderKind::DeerFlow)
+                .then(|| deerflow_failure_diagnostic(&error))
                 .flatten();
             let message = error.to_string();
-            let message = if let Some(known_failure_message) = known_failure_message {
-                known_failure_message.to_owned()
+            let event = if let Some(diagnostic) = known_failure {
+                DriverEvent::Diagnostic(diagnostic)
             } else if provider == ProviderKind::DeerFlow
                 && (message.contains("reconciliation_required")
                     || message.contains("Uncertain tool effects require review")
                     || message.contains("previous execution could not finish safely"))
             {
-                "上一次执行未能正常结束，已保留执行记录。系统不会自动重放旧操作。".to_owned()
+                DriverEvent::Diagnostic(Diagnostic::UnsafeEnd)
             } else {
-                message
+                DriverEvent::Error(message)
             };
-            let _ = events.send(DriverEvent::Error(message));
+            let _ = events.send(event);
             let _ = events.send(DriverEvent::TurnFinished {
                 success: false,
                 summary: None,
@@ -2625,7 +2593,8 @@ impl DriverControl for AcpDriver {
                 waku_protocol::deerflow_tasks::Event::Failed {
                     command,
                     code: "connection_closed".into(),
-                    message: "任务连接已断开，请重新连接后刷新。".into(),
+                    message: Diagnostic::TaskDisconnected.to_string(),
+                    diagnostic: Some(Diagnostic::TaskDisconnected),
                 },
             ));
         }
@@ -4348,9 +4317,10 @@ mod tests {
             None,
             &events
         ));
-        let DriverEvent::Error(message) = event_rx.try_recv().unwrap() else {
+        let DriverEvent::Diagnostic(diagnostic) = event_rx.try_recv().unwrap() else {
             panic!("expected recovery message");
         };
+        let message = diagnostic.to_string();
         assert_eq!(
             message,
             "上一次执行未能正常结束，已保留执行记录。系统不会自动重放旧操作。"
@@ -4372,9 +4342,9 @@ mod tests {
         assert!(!execution_blocks_model_sync(&agent_client_protocol::Error::new(-32000, "other busy service")));
         assert!(!execution_blocks_model_sync(&agent_client_protocol::Error::new(-32602, "invalid setting")));
         let lost = agent_client_protocol::Error::new(-32034, "private error");
-        assert!(!deerflow_failure_message(&lost).unwrap().contains("本轮已结束"));
-        assert!(deerflow_failure_message(&lost.data(json!({"execution":{"status":"failed"}})))
-            .unwrap().contains("本轮已结束"));
+        assert!(!deerflow_failure_diagnostic(&lost).unwrap().to_string().contains("本轮已结束"));
+        assert!(deerflow_failure_diagnostic(&lost.data(json!({"execution":{"status":"failed"}})))
+            .unwrap().to_string().contains("本轮已结束"));
     }
 
     #[test]
@@ -4398,7 +4368,7 @@ mod tests {
             ));
             assert!(matches!(
                 event_rx.try_recv().unwrap(),
-                DriverEvent::Error(message) if message == "上一轮执行尚未结束，请查看此对话中的最新任务状态。"
+                DriverEvent::Diagnostic(Diagnostic::Unfinished)
             ));
             assert!(matches!(
                 event_rx.try_recv().unwrap(),
@@ -4415,7 +4385,7 @@ mod tests {
                 "kind": "pinned_search_config_invalid",
                 "execution": { "status": status, "blockedReason": "fixture-secret" }
             }));
-            let message = deerflow_failure_message(&error).unwrap();
+            let message = deerflow_failure_diagnostic(&error).unwrap().to_string();
             assert!(message.contains("搜索配置"));
             assert_eq!(message.contains("本轮已停止"), status == Some("failed"));
             assert!(!message.contains("fixture-secret") && !message.contains("private-snapshot"));
@@ -4457,9 +4427,10 @@ mod tests {
                     None,
                     &events
                 ));
-                let DriverEvent::Error(message) = event_rx.try_recv().unwrap() else {
+                let DriverEvent::Diagnostic(diagnostic) = event_rx.try_recv().unwrap() else {
                     panic!("expected checkpoint message");
                 };
+                let message = diagnostic.to_string();
                 assert_eq!(message, expected);
                 assert!(matches!(
                     event_rx.try_recv().unwrap(),
@@ -4488,9 +4459,10 @@ mod tests {
                 None,
                 &events
             ));
-            let DriverEvent::Error(message) = event_rx.try_recv().unwrap() else {
+            let DriverEvent::Diagnostic(diagnostic) = event_rx.try_recv().unwrap() else {
                 panic!("expected stream failure message");
             };
+            let message = diagnostic.to_string();
             assert_eq!(
                 message,
                 "模型流式响应解析失败，本轮已停止。已完成的工具结果已保留，请发送新消息继续。"
@@ -4521,9 +4493,10 @@ mod tests {
                 None,
                 &events
             ));
-            let DriverEvent::Error(message) = event_rx.try_recv().unwrap() else {
+            let DriverEvent::Diagnostic(diagnostic) = event_rx.try_recv().unwrap() else {
                 panic!("expected rate limit message");
             };
+            let message = diagnostic.to_string();
             assert_eq!(
                 message,
                 "模型服务请求受到限流，本轮已停止。请稍后重试或切换模型；已完成的工具结果已保留，请检查结果后再继续。"
@@ -4554,9 +4527,10 @@ mod tests {
                 None,
                 &events
             ));
-            let DriverEvent::Error(message) = event_rx.try_recv().unwrap() else {
+            let DriverEvent::Diagnostic(diagnostic) = event_rx.try_recv().unwrap() else {
                 panic!("expected transport failure");
             };
+            let message = diagnostic.to_string();
             assert!(message.contains("本地代理连接中断"));
             assert!(message.contains("原会话"));
             assert!(!message.contains("private"));

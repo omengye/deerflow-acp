@@ -178,6 +178,31 @@ fn model_settings_row_and_batch_removal(cx: &mut TestAppContext) {
                 state.saved_draft = Some(doc.clone());
                 state.draft = Some(doc);
                 app.deerflow_rebind(cx);
+                // This fixture already has a private process and profile. Exercise
+                // the real language action with an unsaved draft in the editor.
+                use crate::i18n::AppLanguage;
+                let state = &mut app.deerflow_settings;
+                let path = "/model_providers/0/name";
+                let slot = state.fields.iter().find(|f| f.path == path).unwrap().slot.unwrap();
+                let input = state.inputs[slot].clone();
+                let original = state.draft.clone();
+                state.dirty = true;
+                for (language, label, query) in [
+                    (AppLanguage::English, "Name", "default chat model"),
+                    (AppLanguage::SimplifiedChinese, "名称", "默认聊天模型"),
+                ] {
+                    app.set_language(language, window, cx);
+                    let state = &app.deerflow_settings;
+                    let field = state.fields.iter().find(|f| f.path == path).unwrap();
+                    assert_eq!(field.label, label);
+                    assert_eq!(field.slot, Some(slot));
+                    assert_eq!(input.entity_id(), state.inputs[slot].entity_id());
+                    assert_eq!(input.read(cx).content(), "Fixture");
+                    assert_eq!(state.draft, original);
+                    assert!(state.dirty);
+                    assert!(presentation::search(query, state).iter().any(|item| item.path == "/default_model"));
+                }
+                app.deerflow_settings.dirty = false;
                 cx.notify();
             });
             app

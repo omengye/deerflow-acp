@@ -58,7 +58,7 @@ impl Reference {
                 && text(&self.failure_code, 128, false)
                 && text(&self.path, 32768, false)
                 && text(&self.role_id, 256, false),
-            "来源引用超出身份或文本边界"
+            crate::i18n::label("deerflow.learning_source.limits")
         );
         let label = match self.kind.as_str() {
             "user" => {
@@ -69,9 +69,9 @@ impl Reference {
                         && self.tool_call_id.is_empty()
                         && self.state.is_empty()
                         && self.skill.is_none(),
-                    "真人输入引用身份不一致"
+                    crate::i18n::label("deerflow.learning_source.user_mismatch")
                 );
-                "宿主接受的真人输入（脱敏）".to_owned()
+                crate::i18n::label("deerflow.learning_source.user").to_owned()
             }
             "assistant" => {
                 anyhow::ensure!(
@@ -81,9 +81,9 @@ impl Reference {
                         && self.tool_call_id.is_empty()
                         && self.state.is_empty()
                         && self.skill.is_none(),
-                    "主代理回答引用身份不一致"
+                    crate::i18n::label("deerflow.learning_source.agent_mismatch")
                 );
-                "主代理回答（脱敏，不含隐藏推理 / 子代理正文）".to_owned()
+                crate::i18n::label("deerflow.learning_source.answer").to_owned()
             }
             "tool_observation" => {
                 anyhow::ensure!(
@@ -101,7 +101,7 @@ impl Reference {
                         )
                         && self.input_id.is_empty()
                         && self.skill.is_none(),
-                    "工具回执引用身份或终态无效"
+                    crate::i18n::label("deerflow.learning_source.receipt_invalid")
                 );
                 let local = matches!(
                     self.tool_name.as_str(),
@@ -119,27 +119,31 @@ impl Reference {
                 );
                 anyhow::ensure!(
                     local || self.text.starts_with("Argument shape: "),
-                    "外部来源不能包含结果正文"
+                    crate::i18n::label("deerflow.learning_source.external_body")
                 );
-                format!(
-                    "{} · {} · 回执版本 {} · {}\n错误代码 {}",
-                    self.tool_name,
-                    self.state,
-                    self.version,
-                    if local {
-                        "本地观察（脱敏）"
+                tr!(
+                    "deerflow.learning_source.receipt",
+                    tool = self.tool_name,
+                    status = self.state,
+                    version = self.version,
+                    detail = if local {
+                        crate::i18n::label("deerflow.learning_source.local")
                     } else {
-                        "外部提示，仅参数形状；无结果正文"
+                        crate::i18n::label("deerflow.learning_source.external")
                     },
-                    self.failure_code
+                    error = self.failure_code
                 )
             }
             "skill_read" => {
-                let skill = self
-                    .skill
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("缺少真实技能读取版本"))?;
-                anyhow::ensure!(skill.validate(), "真实技能读取版本身份无效");
+                let skill = self.skill.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label(
+                        "deerflow.learning_source.missing_version"
+                    ))
+                })?;
+                anyhow::ensure!(
+                    skill.validate(),
+                    crate::i18n::label("deerflow.learning_source.invalid_version")
+                );
                 anyhow::ensure!(
                     self.id
                         .strip_prefix("skill_read/")
@@ -150,28 +154,29 @@ impl Reference {
                         && self.input_id.is_empty()
                         && identity(&self.path)
                         && super::digest(&self.sha256),
-                    "技能读取引用或文件摘要不一致"
+                    crate::i18n::label("deerflow.learning_source.read_mismatch")
                 );
-                format!(
-                    "真实技能读取（不证明因果贡献）\n{}\n文件 {} · sha256 {}\n角色 {}",
-                    skill.detail(),
-                    self.path,
-                    self.sha256,
-                    self.role_id
+                tr!(
+                    "deerflow.learning_source.read",
+                    skill = skill.detail(),
+                    file = self.path,
+                    digest = self.sha256,
+                    role = self.role_id
                 )
             }
-            _ => anyhow::bail!("不支持的来源引用类型"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.learning_source.unsupported")),
         };
-        Ok(format!(
-            "{label}\n引用 {} · run {}\n{}\n{}",
-            self.id,
-            self.run_id,
-            if self.truncated {
-                "已截断；不能当作完整成功证据"
+        Ok(tr!(
+            "deerflow.learning_source.reference",
+            label = label,
+            reference = self.id,
+            run = self.run_id,
+            details = if self.truncated {
+                crate::i18n::label("deerflow.learning_source.truncated")
             } else {
-                "学习捕获边界内的引用，不等于完整原始会话"
+                crate::i18n::label("deerflow.learning_source.partial")
             },
-            self.text
+            scope = self.text
         ))
     }
 }
@@ -220,7 +225,7 @@ impl SourceDetail {
                     .collect::<HashSet<_>>()
                     .len()
                     == self.references.len(),
-            "来源检查响应与原请求、授权或内容边界不一致"
+            crate::i18n::label("deerflow.learning_source.mismatch")
         );
         let refs = self
             .references
@@ -228,15 +233,16 @@ impl SourceDetail {
             .map(Reference::detail)
             .collect::<anyhow::Result<Vec<_>>>()?
             .join("\n\n");
-        Ok(format!(
-            "来源会话 {} · 任务边界 {} · 授权版本 {}\n经验 {}\n提取 {}\n输入摘要 {}\n结果摘要 {}\n服务在此次读取时重建此成员的捕获视图并核验授权；缓存不保证持续有效。未重新裁决整条归并、技能匹配或方法质量，不增加独立票。\n只显示该经验引用的脱敏来源；外部 / MCP / 未知工具不返回结果正文。\n\n{refs}",
-            self.source_session_id,
-            self.episode_id,
-            self.consent_epoch,
-            self.source["experience_id"].as_str().unwrap_or(""),
-            self.extraction_id,
-            self.input_sha256,
-            self.result_sha256
+        Ok(tr!(
+            "deerflow.learning_source.details",
+            session = self.source_session_id,
+            episode = self.episode_id,
+            version = self.consent_epoch,
+            experience = self.source["experience_id"].as_str().unwrap_or(""),
+            extraction = self.extraction_id,
+            input = self.input_sha256,
+            result = self.result_sha256,
+            refs = refs
         ))
     }
 }

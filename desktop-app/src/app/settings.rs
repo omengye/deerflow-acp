@@ -1,5 +1,6 @@
 use super::composer::next_picker_highlight;
 use super::*;
+use crate::i18n::AppLanguage;
 use crate::ui::ActivationExt;
 
 const SETTINGS_CONTENT_MAX_WIDTH: f32 = 760.0;
@@ -19,7 +20,7 @@ gpui::actions!(waku_settings, [FocusNextControl, FocusPreviousControl]);
 
 /// The sidebar's rows in display order, each with the keyword haystack the
 /// search field filters against.
-const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 15] = [
+pub(super) const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 15] = [
     (
         SettingsPage::DeerFlow,
         "settings.deerflow",
@@ -137,6 +138,27 @@ fn settings_focus_root(focus: &FocusHandle) -> Div {
         .on_action(|_: &FocusPreviousControl, window, cx| window.focus_prev(cx))
 }
 
+// Keep Japanese available for existing preferences and system locale detection.
+fn language_options() -> impl Iterator<Item = AppLanguage> {
+    AppLanguage::ALL
+        .into_iter()
+        .filter(|language| *language != AppLanguage::Japanese)
+}
+
+/// Keep search aliases across the language switch. The localized title is
+/// matched separately, so a full title always finds its own settings page.
+pub(super) fn settings_keywords(key: &'static str) -> String {
+    let english = rust_i18n::t!(key, locale = "en");
+    let chinese = rust_i18n::t!(key, locale = "zh-CN");
+    let local = crate::i18n::label(key);
+    let mut keywords = format!("{english} {chinese}");
+    if local != english && local != chinese {
+        keywords.push(' ');
+        keywords.push_str(local);
+    }
+    keywords.to_lowercase()
+}
+
 /// The sidebar rows the query leaves visible, in display order. `query` must
 /// already be trimmed and lowercased; when it is empty every page matches.
 pub(super) fn visible_settings_pages(
@@ -147,8 +169,10 @@ pub(super) fn visible_settings_pages(
         .filter(|(page, ..)| page.is_visible_in_navigation())
         .filter_map(move |(page, label_key, icon, keywords_key)| {
             let label = crate::i18n::translate(label_key);
-            let keywords = crate::i18n::translate(keywords_key).to_lowercase();
-            (query.is_empty() || keywords.contains(query)).then_some((page, label, icon))
+            (query.is_empty()
+                || label.to_lowercase().contains(query)
+                || settings_keywords(keywords_key).contains(query))
+                .then_some((page, label, icon))
         })
 }
 
@@ -328,7 +352,7 @@ impl Waku {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.settings_page = None;
                             if this.has_unsaved_deerflow_settings() {
-                                this.show_toast("DeerFlow 配置草稿已保留；返回设置可继续编辑。");
+                                this.show_toast(crate::i18n::label("deerflow.settings.draft_saved"));
                             }
                             let focus_handle = this.composer_focus(cx);
                             window.focus(&focus_handle, cx);
@@ -1406,8 +1430,7 @@ impl Waku {
             &language_handle,
             MenuAlign::BelowRight,
             move |_| {
-                crate::i18n::AppLanguage::ALL
-                    .into_iter()
+                language_options()
                     .map(|language| {
                         let weak = weak.clone();
                         MenuItem::new(language.label(), move |window, cx| {
@@ -2469,9 +2492,9 @@ impl Waku {
         cx.notify();
     }
 
-    fn set_language(
+    pub(super) fn set_language(
         &mut self,
-        language: crate::i18n::AppLanguage,
+        language: AppLanguage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2506,11 +2529,14 @@ impl Waku {
         self.refresh_command_palette_localized_text(cx);
         self.refresh_file_search_localized_text(cx);
         self.refresh_transcript_search_localized_text(cx);
+        self.assistant_footer_cache.borrow_mut().clear();
+        self.transcript_navigation_turns_fingerprint.set(None);
         for browser in self.right_panel_browsers.values() {
             browser.update(cx, |browser, cx| browser.refresh_localized_text(cx));
         }
-        for terminal in self.right_panel_terminals.values() {
-            terminal.update(cx, |terminal, cx| terminal.refresh_localized_text(cx));
+        self.deerflow_settings.refresh_localized_text(cx);
+        for browser in self.deerflow_tasks.values_mut() {
+            browser.refresh_localized_text();
         }
         for probe in &mut self.probes {
             probe.models = Vec::new();
@@ -2640,6 +2666,15 @@ fn permission_status_row(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn deerflow_language_menu_offers_system_english_and_simplified_chinese() {
+        assert!(language_options().eq([
+            AppLanguage::System,
+            AppLanguage::English,
+            AppLanguage::SimplifiedChinese,
+        ]));
+    }
 
     #[gpui::test]
     fn settings_tab_traverses_and_activates_controls_without_affecting_other_views(

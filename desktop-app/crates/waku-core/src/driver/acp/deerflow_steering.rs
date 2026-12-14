@@ -501,7 +501,6 @@ mod tests {
                     &SessionId::new("session"),
                     text.into(),
                     &[],
-                    false,
                     &pending,
                     &events,
                     "session",

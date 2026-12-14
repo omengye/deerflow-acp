@@ -367,7 +367,7 @@ impl Waku {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(waku_client::ResponsePayload::Ack) => this.forget_session(session_id, cx),
-                    Ok(_) => this.show_toast("删除会话返回了无法识别的响应"),
+                    Ok(_) => this.show_toast(crate::i18n::label("deerflow.session.delete_invalid")),
                     Err(error) => this.show_toast(tr!("errors.delete_session", error = error)),
                 }
                 cx.notify();
@@ -1196,7 +1196,7 @@ impl Waku {
                 .get(&session.id)
                 .is_some_and(|runtime| runtime.deerflow_options_pending)
         {
-            self.show_toast("请等待当前操作结束后再切换思考模式。");
+            self.show_toast(crate::i18n::label("deerflow.session.thinking_busy"));
             cx.notify();
             return;
         }
@@ -1204,7 +1204,7 @@ impl Waku {
             .model_metadata_for_session(session)
             .is_some_and(|model| model.thinking_modes.iter().any(|option| option.id == mode))
         {
-            self.show_toast("此模型或后台版本不支持该思考模式。");
+            self.show_toast(crate::i18n::label("deerflow.session.thinking_unsupported"));
             cx.notify();
             return;
         }
@@ -1231,7 +1231,7 @@ impl Waku {
                     || self.submission_preparations.contains(&session.id)
                     || self.idle_runtime_starts.contains(&session.id))
         }) {
-            self.show_toast("请等待当前操作结束后再切换推理强度。");
+            self.show_toast(crate::i18n::label("deerflow.session.effort_busy"));
             cx.notify();
             return;
         }
@@ -1292,7 +1292,7 @@ impl Waku {
         // provider runtime exists, and the keyboard action follows the same
         // boundary.
         if self.local_session_unavailable(session_id) {
-            self.local_action_notice = Some((session_id, "本地连接正在恢复，停止请求尚未发送。"));
+            self.local_action_notice = Some((session_id, "deerflow.session.stop_unsent"));
             cx.notify();
             return;
         }
@@ -1311,7 +1311,7 @@ impl Waku {
                 runtime.driver.cancel_computer_use();
                 self.pending_queue_drains.retain(|id| *id != session_id);
             } else {
-                self.local_action_notice = Some((session_id, "本地连接正在恢复，停止请求尚未发送。"));
+                self.local_action_notice = Some((session_id, "deerflow.session.stop_unsent"));
             }
             cx.notify();
             return;
@@ -1433,7 +1433,7 @@ impl Waku {
                 return;
             }
             if !runtime.driver.try_respond(request_id.clone(), option_id.clone()) {
-                self.local_action_notice = Some((session_id, "本地连接正在恢复，审批决定尚未发送。"));
+                self.local_action_notice = Some((session_id, "deerflow.session.approval_unsent"));
                 cx.notify();
                 return;
             }
@@ -1620,7 +1620,7 @@ impl Waku {
                 return;
             };
             if !runtime.driver.try_respond_user_input(pending.request_id.clone(), pending.answers()) {
-                self.local_action_notice = Some((session_id, "本地连接正在恢复，回答已保留。"));
+                self.local_action_notice = Some((session_id, "deerflow.session.answer_saved"));
                 cx.notify();
                 return;
             }

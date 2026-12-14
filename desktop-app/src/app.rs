@@ -957,21 +957,21 @@ impl SessionRuntime {
     fn pending_action_notice(&self) -> Option<&'static str> {
         if let Some(sent) = self.local_cancel_generation {
             return Some(if sent == self.driver.local_connection_generation() {
-                "已请求停止，正在等待本轮结束。"
+                crate::i18n::label("deerflow.delivery.stop_requested")
             } else {
-                "停止请求的结果待确认，请查看会话状态。"
+                crate::i18n::label("deerflow.delivery.stop_unknown")
             });
         }
         if let Some(sent) = self.pending_local_permission.as_ref() {
             return Some(if sent.generation == self.driver.local_connection_generation() {
-                "正在确认审批决定。"
+                crate::i18n::label("deerflow.delivery.approval_sending")
             } else {
-                "审批结果待确认，可手动重试原决定。"
+                crate::i18n::label("deerflow.delivery.approval_unknown")
             });
         }
         match self.pending_user_input.as_ref()?.delivery {
-            AnswerDelivery::Sending => Some("正在确认回答是否送达。"),
-            AnswerDelivery::Unknown => Some("回答的送达结果待确认，已保留原回答。"),
+            AnswerDelivery::Sending => Some(crate::i18n::label("deerflow.delivery.answer_sending")),
+            AnswerDelivery::Unknown => Some(crate::i18n::label("deerflow.delivery.answer_unknown")),
             AnswerDelivery::Editing => None,
         }
     }
@@ -1705,6 +1705,7 @@ mod streaming;
 mod task_switcher;
 mod team;
 mod transcript;
+mod transcript_diagnostics;
 mod transcript_search;
 mod transcript_view;
 mod usage_meter;
@@ -1725,6 +1726,7 @@ use sidebar::{SidebarGroup, SidebarRow};
 pub use skills_page::init as init_skills_keys;
 use streaming::*;
 use transcript::*;
+use transcript_diagnostics::transcript_text;
 use transcript_view::ConversationNavigationRail;
 
 /// Collapse provider- or page-supplied text into a label that cannot contain
@@ -2077,7 +2079,7 @@ impl Waku {
 
         let composer = cx.new(|cx| ComposerInput::new(window, cx).padding_x(px(14.0), cx));
         let user_input_answer = cx
-            .new(|cx| TextInput::new(window, cx).placeholder(tr!("user_input.other_placeholder")));
+            .new(|cx| TextInput::new(window, cx).localized_placeholder("user_input.other_placeholder"));
         let command_palette_search = cx.new(|cx| {
             TextInput::new(window, cx)
                 .clear_on_escape()
@@ -2108,14 +2110,14 @@ impl Waku {
         let daemon_port_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .select_all_on_focus_click()
-                .placeholder(tr!("daemon.port_placeholder"));
+                .localized_placeholder("daemon.port_placeholder");
             input.set_content(daemon_port, cx);
             input
         });
         let daemon_origins_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .select_all_on_focus_click()
-                .placeholder(tr!("daemon.allowed_origins_placeholder"));
+                .localized_placeholder("daemon.allowed_origins_placeholder");
             input.set_content(daemon_origins, cx);
             input
         });
@@ -2137,7 +2139,7 @@ impl Waku {
         let schedule_settings = schedules::ScheduleSettings::new(window, cx);
         let team_workbench = team::TeamWorkbench::new(window, cx);
         let right_panel_diff_filter =
-            cx.new(|cx| TextInput::new(window, cx).placeholder(tr!("diff.filter_files")));
+            cx.new(|cx| TextInput::new(window, cx).localized_placeholder("diff.filter_files"));
         let navigation_rail = cx.new(|_| ConversationNavigationRail::new());
         let sidebar_pane = WakuPane::new(Waku::sidebar_pane_content, cx);
         let transcript_pane = WakuPane::new(Waku::transcript_pane_content, cx);

@@ -103,7 +103,7 @@ impl TeamSupervisor {
 
         let mut child = command
             .spawn()
-            .with_context(|| format!("启动 {} serve 失败", bin.display()))?;
+            .with_context(|| tr!("deerflow.team.start_failed", command = bin.display()))?;
         let pid = child.id();
 
         if let Some(stdout) = child.stdout.take() {
@@ -185,7 +185,7 @@ impl TeamSupervisor {
                         .logs
                         .back()
                         .cloned()
-                        .unwrap_or_else(|| format!("进程异常退出: {status}"));
+                        .unwrap_or_else(|| tr!("deerflow.team.exit_error", status = status));
                     guard.state = ServeState::Failed(last);
                 }
             }

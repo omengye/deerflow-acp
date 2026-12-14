@@ -85,8 +85,24 @@ struct Row {
     evidence: Vec<(String, String)>,
 }
 
+#[derive(Deserialize)]
+struct Status {
+    version: String,
+    enabled: bool,
+    running: bool,
+    triggers: Vec<String>,
+    today: String,
+    daily_reservations: u64,
+    pending: u64,
+    failed_signals: u64,
+    #[serde(default)]
+    last_error_code: String,
+}
+
 #[derive(Default)]
 pub(super) struct DiscoveryBrowser {
+    status_data: Option<Status>,
+    discoveries: Vec<Record>,
     status: Option<String>,
     rows: Vec<Row>,
     loaded: bool,
@@ -101,15 +117,290 @@ fn bounded(value: &str, max: usize) -> bool {
 
 fn label(kind: &str) -> Option<&'static str> {
     match kind {
-        "operator_corrections" => Some("重复纠正"),
-        "missing_skill" => Some("缺失技能报告"),
-        "repeated_workflow" => Some("重复成功流程"),
-        "experience_pattern" => Some("多轮会话经验"),
+        "operator_corrections" => Some(crate::i18n::label("deerflow.discovery.correction")),
+        "missing_skill" => Some(crate::i18n::label("deerflow.discovery.missing")),
+        "repeated_workflow" => Some(crate::i18n::label("deerflow.discovery.success")),
+        "experience_pattern" => Some(crate::i18n::label("deerflow.discovery.experience")),
         _ => None,
     }
 }
 
 impl DiscoveryBrowser {
+    pub(super) fn refresh_localized_text(&mut self) {
+        if let Some(status) = self.status_data.take() {
+            // This snapshot passed validation on receipt. Never advance the page
+            // cursor or clear the selected evidence when only the locale changes.
+            let _ = self.show_status(&status);
+            self.status_data = Some(status);
+        }
+        if let Ok(rows) = Self::display_rows(&self.discoveries) {
+            self.rows = rows;
+        }
+    }
+
+    fn show_status(&mut self, status: &Status) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            status.version == "skill-discovery-v1"
+                && status.triggers.len() <= 4
+                && status.triggers.iter().all(|kind| label(kind).is_some())
+                && chrono::NaiveDate::parse_from_str(&status.today, "%Y-%m-%d").is_ok()
+                && [
+                    status.daily_reservations,
+                    status.pending,
+                    status.failed_signals
+                ]
+                .iter()
+                .all(|v| *v <= i64::MAX as u64)
+                && status.last_error_code.len() <= 128,
+            crate::i18n::label("deerflow.discovery.invalid_status")
+        );
+        self.status = Some(tr!(
+            "deerflow.discovery.status",
+            enabled = if status.enabled {
+                crate::i18n::label("deerflow.schedules.enabled")
+            } else {
+                crate::i18n::label("deerflow.auto_patch.disabled")
+            },
+            worker = if status.running {
+                crate::i18n::label("deerflow.auto_patch.running")
+            } else {
+                crate::i18n::label("deerflow.auto_patch.stopped")
+            },
+            supported = status
+                .triggers
+                .iter()
+                .filter_map(|kind| label(kind))
+                .collect::<Vec<_>>()
+                .join(crate::i18n::label("deerflow.list_separator")),
+            day = status.today,
+            reserved = status.daily_reservations,
+            pending = status.pending,
+            invalid = status.failed_signals,
+            error = if status.last_error_code.is_empty() {
+                String::new()
+            } else {
+                tr!("deerflow.discovery.error", error = status.last_error_code)
+            }
+        ));
+        Ok(())
+    }
+
+    fn display_rows(discoveries: &[Record]) -> anyhow::Result<Vec<Row>> {
+        let mut rows = Vec::with_capacity(discoveries.len());
+        let mut seen = std::collections::HashSet::new();
+        for record in discoveries {
+            let kind = label(&record.kind).ok_or_else(|| {
+                anyhow::anyhow!(crate::i18n::label("deerflow.discovery.unknown_type"))
+            })?;
+            anyhow::ensure!(
+                bounded(&record.id, 128)
+                    && seen.insert(record.id.clone())
+                    && bounded(&record.generation_id, 128)
+                    && record.generation_id.starts_with("smj_")
+                    && bounded(&record.target.source_id, 64)
+                    && bounded(&record.target.name, 64)
+                    && digest(&record.target.source_identity)
+                    && matches!(record.target.scope.as_str(), "global" | "workspace")
+                    && (record.proposal_id.is_empty() || bounded(&record.proposal_id, 128))
+                    && matches!(
+                        record.state.as_str(),
+                        "queued" | "running" | "retry" | "completed" | "failed" | "cancelled"
+                    )
+                    && chrono::DateTime::parse_from_rfc3339(&record.created_at).is_ok()
+                    && !record.evidence.is_empty()
+                    && record.evidence.len() <= 16
+                    && record.base.state_version <= i64::MAX as u64
+                    && if record.base.exists {
+                        digest(&record.base.version)
+                    } else {
+                        record.base.version.is_empty()
+                    },
+                crate::i18n::label("deerflow.discovery.invalid_record")
+            );
+            let independent_count = record.evidence.len();
+            anyhow::ensure!(
+                !record.review_draft
+                    || record.kind == "experience_pattern" && record.creation_retry.is_none(),
+                crate::i18n::label("deerflow.discovery.draft_invalid")
+            );
+            let mut evidence = Vec::with_capacity(
+                independent_count + usize::from(record.creation_retry.is_some()),
+            );
+            if let Some(retry) = &record.creation_retry {
+                anyhow::ensure!(
+                    record.kind == "experience_pattern"
+                        && !record.host_adjudicated
+                        && !record.base.exists
+                        && record.base.state_version == 0
+                        && record.base.version.is_empty()
+                        && bounded(&retry.previous_generation_id, 128)
+                        && retry.previous_generation_id.starts_with("smj_")
+                        && bounded(&retry.evidence_reservation_id, 128)
+                        && retry.evidence_reservation_id.starts_with("sd_")
+                        && retry.evidence_reservation_id != record.id
+                        && (1..=3).contains(&retry.retry_number),
+                    crate::i18n::label("deerflow.discovery.invalid_retry")
+                );
+                evidence.push((
+                    crate::i18n::label("deerflow.discovery.retry_authorization").into(),
+                    tr!(
+                        "deerflow.discovery.retry",
+                        count = retry.retry_number,
+                        job = retry.previous_generation_id,
+                        reservation = retry.evidence_reservation_id
+                    ),
+                ));
+            }
+            let mut roots = std::collections::HashSet::new();
+            if !record.previous_proposal_id.is_empty() {
+                anyhow::ensure!(
+                    bounded(&record.previous_proposal_id, 131)
+                        && record.previous_proposal_id.starts_with("p_")
+                        && !record.review_draft
+                        && record.base.exists,
+                    crate::i18n::label("deerflow.discovery.invalid_successor")
+                );
+                evidence.push((
+                    crate::i18n::label("deerflow.discovery.successor").into(),
+                    tr!(
+                        "deerflow.discovery.supersedes",
+                        draft = record.previous_proposal_id
+                    ),
+                ));
+            }
+            for item in &record.evidence {
+                anyhow::ensure!(
+                    bounded(&item.root_id, 256) && roots.insert(item.root_id.clone()),
+                    crate::i18n::label("deerflow.discovery.invalid_root")
+                );
+                let detail = match record.kind.as_str() {
+                    "operator_corrections" => {
+                        let reads = item.read_ids.as_deref().unwrap_or_default();
+                        anyhow::ensure!(
+                            bounded(&item.signal_id, 128)
+                                && item.signal_state_version > 0
+                                && item.feedback_revision > 0
+                                && !reads.is_empty()
+                                && reads.len() <= 16
+                                && reads.iter().all(|v| *v > 0 && *v <= i64::MAX as u64),
+                            crate::i18n::label("deerflow.discovery.invalid_correction")
+                        );
+                        tr!(
+                            "deerflow.discovery.signal",
+                            signal = item.signal_id,
+                            version = item.signal_state_version,
+                            revision = item.feedback_revision,
+                            reads = format!("{:?}", reads)
+                        )
+                    }
+                    "missing_skill" => {
+                        anyhow::ensure!(
+                            bounded(&item.missing_report_id, 128) && item.report_revision > 0,
+                            crate::i18n::label("deerflow.discovery.invalid_report")
+                        );
+                        tr!(
+                            "deerflow.discovery.report",
+                            id = item.missing_report_id,
+                            revision = item.report_revision
+                        )
+                    }
+                    "experience_pattern" => {
+                        let experience = item.experience.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!(crate::i18n::label("deerflow.discovery.source_missing"))
+                        })?;
+                        anyhow::ensure!(
+                            bounded(&experience.match_id, 128)
+                                && bounded(&experience.pattern_id, 128)
+                                && experience.pattern_revision > 0
+                                && experience.pattern_revision <= i64::MAX as u64
+                                && digest(&experience.match_input_sha256)
+                                && digest(&experience.match_result_sha256)
+                                && digest(&experience.pattern_sha256)
+                                && digest(&experience.policy_identity)
+                                && bounded(&experience.episode_id, 256)
+                                && digest(&experience.independence_key)
+                                && item.episode_key == experience.independence_key,
+                            crate::i18n::label("deerflow.discovery.source_invalid")
+                        );
+                        tr!(
+                            "deerflow.discovery.source",
+                            pattern = experience.pattern_id,
+                            revision = experience.pattern_revision,
+                            match_id = experience.match_id,
+                            episode = experience.episode_id,
+                            key = experience.independence_key,
+                            input = experience.match_input_sha256,
+                            result = experience.match_result_sha256,
+                            digest = experience.pattern_sha256,
+                            policy = experience.policy_identity,
+                            detail = if record.host_adjudicated {
+                                crate::i18n::label("deerflow.discovery.corrected")
+                            } else {
+                                crate::i18n::label("deerflow.discovery.publication")
+                            }
+                        )
+                    }
+                    _ => {
+                        anyhow::ensure!(
+                            digest(&item.workflow_digest)
+                                && (3..=32).contains(&item.receipts.len()),
+                            crate::i18n::label("deerflow.discovery.invalid_success")
+                        );
+                        let mut receipt_lines = Vec::with_capacity(item.receipts.len());
+                        for receipt in &item.receipts {
+                            anyhow::ensure!(
+                                bounded(&receipt.run_id, 256)
+                                    && bounded(&receipt.tool_call_id, 256)
+                                    && receipt.version > 0
+                                    && receipt.version <= i64::MAX as u64,
+                                crate::i18n::label("deerflow.discovery.invalid_tool")
+                            );
+                            receipt_lines.push(format!(
+                                "{} / {} · v{}",
+                                receipt.run_id, receipt.tool_call_id, receipt.version
+                            ));
+                        }
+                        tr!(
+                            "deerflow.discovery.workflow",
+                            digest = item.workflow_digest,
+                            receipts = receipt_lines.join("\n")
+                        )
+                    }
+                };
+                evidence.push((tr!("deerflow.discovery.root", id = item.root_id), detail));
+            }
+            rows.push(Row {
+                title: format!(
+                    "{kind} · {} / {}",
+                    record.target.source_id, record.target.name
+                ),
+                details: tr!(
+                    "deerflow.discovery.record",
+                    id = record.id,
+                    trigger = record.created_at,
+                    job = record.generation_id,
+                    status = record.state,
+                    proposal = if record.proposal_id.is_empty() {
+                        crate::i18n::label("deerflow.discovery.not_generated")
+                    } else {
+                        &record.proposal_id
+                    },
+                    version = record.base.state_version,
+                    count = independent_count,
+                    detail = if record.review_draft {
+                        crate::i18n::label("deerflow.discovery.legacy")
+                    } else {
+                        crate::i18n::label("deerflow.discovery.automatic")
+                    }
+                ),
+                id: record.id.clone(),
+                generation_id: record.generation_id.clone(),
+                evidence,
+            });
+        }
+        Ok(rows)
+    }
+
     pub(super) fn status_summary(&self) -> Option<&str> {
         self.status.as_deref()
     }
@@ -121,63 +412,9 @@ impl DiscoveryBrowser {
     pub(super) fn accept(&mut self, request: &Value, data: Value) -> anyhow::Result<()> {
         match request["operation"].as_str() {
             Some("skill.discovery.status") => {
-                #[derive(Deserialize)]
-                struct Status {
-                    version: String,
-                    enabled: bool,
-                    running: bool,
-                    triggers: Vec<String>,
-                    today: String,
-                    daily_reservations: u64,
-                    pending: u64,
-                    failed_signals: u64,
-                    #[serde(default)]
-                    last_error_code: String,
-                }
                 let status: Status = serde_json::from_value(data)?;
-                anyhow::ensure!(
-                    status.version == "skill-discovery-v1"
-                        && status.triggers.len() <= 4
-                        && status.triggers.iter().all(|kind| label(kind).is_some())
-                        && chrono::NaiveDate::parse_from_str(&status.today, "%Y-%m-%d").is_ok()
-                        && [
-                            status.daily_reservations,
-                            status.pending,
-                            status.failed_signals
-                        ]
-                        .iter()
-                        .all(|v| *v <= i64::MAX as u64)
-                        && status.last_error_code.len() <= 128,
-                    "自动发现状态无效"
-                );
-                self.status = Some(format!(
-                    "自动发现{} · 后台执行器{}（在线不代表已有提案）\n支持 {}\nUTC {} 已预留 {} 次 · 待处理 {} · 无效信号 {}{}",
-                    if status.enabled {
-                        "已启用"
-                    } else {
-                        "未启用"
-                    },
-                    if status.running {
-                        "在线"
-                    } else {
-                        "未运行"
-                    },
-                    status
-                        .triggers
-                        .iter()
-                        .filter_map(|kind| label(kind))
-                        .collect::<Vec<_>>()
-                        .join("、"),
-                    status.today,
-                    status.daily_reservations,
-                    status.pending,
-                    status.failed_signals,
-                    if status.last_error_code.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n最近错误 {}", status.last_error_code)
-                    }
-                ));
+                self.show_status(&status)?;
+                self.status_data = Some(status);
             }
             Some("skill.discovery.list") => {
                 #[derive(Deserialize)]
@@ -187,196 +424,19 @@ impl DiscoveryBrowser {
                     next_cursor: String,
                 }
                 let page: Page = serde_json::from_value(data)?;
-                anyhow::ensure!(page.discoveries.len() <= PAGE_SIZE, "自动发现页面超出限制");
-                let mut rows = Vec::with_capacity(page.discoveries.len());
-                let mut seen = std::collections::HashSet::new();
-                for record in page.discoveries {
-                    let kind =
-                        label(&record.kind).ok_or_else(|| anyhow::anyhow!("未知自动发现类型"))?;
-                    anyhow::ensure!(
-                        bounded(&record.id, 128)
-                            && seen.insert(record.id.clone())
-                            && bounded(&record.generation_id, 128)
-                            && record.generation_id.starts_with("smj_")
-                            && bounded(&record.target.source_id, 64)
-                            && bounded(&record.target.name, 64)
-                            && digest(&record.target.source_identity)
-                            && matches!(record.target.scope.as_str(), "global" | "workspace")
-                            && (record.proposal_id.is_empty() || bounded(&record.proposal_id, 128))
-                            && matches!(
-                                record.state.as_str(),
-                                "queued"
-                                    | "running"
-                                    | "retry"
-                                    | "completed"
-                                    | "failed"
-                                    | "cancelled"
-                            )
-                            && chrono::DateTime::parse_from_rfc3339(&record.created_at).is_ok()
-                            && !record.evidence.is_empty()
-                            && record.evidence.len() <= 16
-                            && record.base.state_version <= i64::MAX as u64
-                            && if record.base.exists {
-                                digest(&record.base.version)
-                            } else {
-                                record.base.version.is_empty()
-                            },
-                        "自动发现记录的身份、状态或证据无效"
-                    );
-                    let independent_count = record.evidence.len();
-                    anyhow::ensure!(
-                        !record.review_draft
-                            || record.kind == "experience_pattern"
-                                && record.creation_retry.is_none(),
-                        "待审经验草案不能伪称其他触发或人工创建重试"
-                    );
-                    let mut evidence = Vec::with_capacity(
-                        independent_count + usize::from(record.creation_retry.is_some()),
-                    );
-                    if let Some(retry) = &record.creation_retry {
-                        anyhow::ensure!(
-                            record.kind == "experience_pattern"
-                                && !record.host_adjudicated
-                                && !record.base.exists
-                                && record.base.state_version == 0
-                                && record.base.version.is_empty()
-                                && bounded(&retry.previous_generation_id, 128)
-                                && retry.previous_generation_id.starts_with("smj_")
-                                && bounded(&retry.evidence_reservation_id, 128)
-                                && retry.evidence_reservation_id.starts_with("sd_")
-                                && retry.evidence_reservation_id != record.id
-                                && (1..=3).contains(&retry.retry_number),
-                            "人工创建重试来源无效"
-                        );
-                        evidence.push(("人工创建重试授权".into(), format!("人工重试 {} / 3\n原作业 {}\n原独立 episode 消费预留 {}\n复用证据不新增独立票，已发生用量保留；新候选仍须通过验证后自动采用。",
-                            retry.retry_number, retry.previous_generation_id, retry.evidence_reservation_id)));
-                    }
-                    let mut roots = std::collections::HashSet::new();
-                    if !record.previous_proposal_id.is_empty() {
-                        anyhow::ensure!(
-                            bounded(&record.previous_proposal_id, 131)
-                                && record.previous_proposal_id.starts_with("p_")
-                                && !record.review_draft
-                                && record.base.exists,
-                            "草案后继引用无效"
-                        );
-                        evidence.push(("证据成熟后继候选".into(), format!("替代旧草案 {}。使用新的未消费独立证据；旧草案不直接发布，旧费用及消费记录保留。", record.previous_proposal_id)));
-                    }
-                    for item in record.evidence {
-                        anyhow::ensure!(
-                            bounded(&item.root_id, 256) && roots.insert(item.root_id.clone()),
-                            "自动发现根任务重复或无效"
-                        );
-                        let detail = match record.kind.as_str() {
-                            "operator_corrections" => {
-                                let reads = item.read_ids.unwrap_or_default();
-                                anyhow::ensure!(
-                                    bounded(&item.signal_id, 128)
-                                        && item.signal_state_version > 0
-                                        && item.feedback_revision > 0
-                                        && !reads.is_empty()
-                                        && reads.len() <= 16
-                                        && reads.iter().all(|v| *v > 0 && *v <= i64::MAX as u64),
-                                    "纠正证据无效"
-                                );
-                                format!(
-                                    "信号 {} · 状态版本 {} · 反馈修订 {}\n读取 ID {:?}",
-                                    item.signal_id,
-                                    item.signal_state_version,
-                                    item.feedback_revision,
-                                    reads
-                                )
-                            }
-                            "missing_skill" => {
-                                anyhow::ensure!(
-                                    bounded(&item.missing_report_id, 128)
-                                        && item.report_revision > 0,
-                                    "缺失报告引用无效"
-                                );
-                                format!(
-                                    "缺失报告 {} · 修订 {}",
-                                    item.missing_report_id, item.report_revision
-                                )
-                            }
-                            "experience_pattern" => {
-                                let experience = item
-                                    .experience
-                                    .ok_or_else(|| anyhow::anyhow!("经验来源引用缺失"))?;
-                                anyhow::ensure!(
-                                    bounded(&experience.match_id, 128)
-                                        && bounded(&experience.pattern_id, 128)
-                                        && experience.pattern_revision > 0
-                                        && experience.pattern_revision <= i64::MAX as u64
-                                        && digest(&experience.match_input_sha256)
-                                        && digest(&experience.match_result_sha256)
-                                        && digest(&experience.pattern_sha256)
-                                        && digest(&experience.policy_identity)
-                                        && bounded(&experience.episode_id, 256)
-                                        && digest(&experience.independence_key)
-                                        && item.episode_key == experience.independence_key,
-                                    "经验来源身份或摘要无效"
-                                );
-                                format!(
-                                    "Pattern {} · 修订 {}\n匹配 {}\nEpisode {} · 独立键 {}\n输入 {}\n结果 {}\nPattern 摘要 {}\n策略 {}\n质量尚未评估；本地完成回执不证明有效性或技能因果贡献。{}",
-                                    experience.pattern_id,
-                                    experience.pattern_revision,
-                                    experience.match_id,
-                                    experience.episode_id,
-                                    experience.independence_key,
-                                    experience.match_input_sha256,
-                                    experience.match_result_sha256,
-                                    experience.pattern_sha256,
-                                    experience.policy_identity,
-                                    if record.host_adjudicated {
-                                        "目标经人工纠正，系统仍需核对来源并重新验证候选"
-                                    } else {
-                                        "发布遵循独立宿主准入或人工审核"
-                                    }
-                                )
-                            }
-                            _ => {
-                                anyhow::ensure!(
-                                    digest(&item.workflow_digest)
-                                        && (3..=32).contains(&item.receipts.len()),
-                                    "成功流程证据无效"
-                                );
-                                let mut receipt_lines = Vec::with_capacity(item.receipts.len());
-                                for receipt in item.receipts {
-                                    anyhow::ensure!(
-                                        bounded(&receipt.run_id, 256)
-                                            && bounded(&receipt.tool_call_id, 256)
-                                            && receipt.version > 0
-                                            && receipt.version <= i64::MAX as u64,
-                                        "流程工具回执引用无效"
-                                    );
-                                    receipt_lines.push(format!(
-                                        "{} / {} · v{}",
-                                        receipt.run_id, receipt.tool_call_id, receipt.version
-                                    ));
-                                }
-                                format!(
-                                    "流程摘要 {}\n工具回执（run / tool call / version）\n{}",
-                                    item.workflow_digest,
-                                    receipt_lines.join("\n")
-                                )
-                            }
-                        };
-                        evidence.push((format!("根任务 {}", item.root_id), detail));
-                    }
-                    rows.push(Row { title: format!("{kind} · {} / {}", record.target.source_id, record.target.name),
-                        details: format!("发现 {} · {}\n生成作业 {} · {}\n提案 {} · 基础状态版本 {} · {} 个独立任务来源\n{}",
-                            record.id, record.created_at, record.generation_id, record.state,
-                            if record.proposal_id.is_empty() { "尚未生成" } else { &record.proposal_id }, record.base.state_version, independent_count,
-                            if record.review_draft { "旧版草稿，仅保留原起草授权" } else { "系统自动生成，候选包通过安全审查后自动发布" }),
-                        id: record.id, generation_id: record.generation_id, evidence });
-                }
+                anyhow::ensure!(
+                    page.discoveries.len() <= PAGE_SIZE,
+                    crate::i18n::label("deerflow.discovery.limit")
+                );
+                let rows = Self::display_rows(&page.discoveries)?;
                 self.nav.accept(request, &page.next_cursor, "cursor")?;
+                self.discoveries = page.discoveries;
                 self.rows = rows;
                 self.loaded = true;
                 self.selected = None;
                 self.selected_evidence = 0;
             }
-            _ => anyhow::bail!("未知自动发现查询"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.discovery.unknown_query")),
         }
         Ok(())
     }
@@ -394,23 +454,31 @@ impl Waku {
         let unavailable =
             !supported || state.busy() || state.applying() || state.status["running"] != true;
         let mut group = df_group(theme).child(df_label(
-            "自动发现记录",
-            "查看触发任务和经验来源。系统使用主模型生成候选包。创建和更新的技能通过安全审查后自动发布。",
+            crate::i18n::label("deerflow.discovery.records"),
+            crate::i18n::label("deerflow.discovery.hint"),
             theme,
         ));
         if !supported {
             return group
                 .child(df_label(
-                    "当前服务未提供此能力",
-                    "更新配套 Go 服务并重新加载配置后可查看。",
+                    crate::i18n::label("deerflow.auto_patch.unsupported"),
+                    crate::i18n::label("deerflow.discovery.update"),
                     theme,
                 ))
                 .into_any_element();
         }
         let mut actions = div().flex().flex_wrap().gap(px(6.0));
         for (suffix, caption, operation) in [
-            ("status", "刷新发现状态", "skill.discovery.status"),
-            ("list", "刷新发现记录", "skill.discovery.list"),
+            (
+                "status",
+                crate::i18n::label("deerflow.discovery.refresh_status"),
+                "skill.discovery.status",
+            ),
+            (
+                "list",
+                crate::i18n::label("deerflow.discovery.refresh_records"),
+                "skill.discovery.list",
+            ),
         ] {
             actions = actions.child(df_button(
                 SharedString::from(format!("df-discovery-{suffix}")),
@@ -430,12 +498,16 @@ impl Waku {
         }
         group = group.child(actions);
         if let Some(status) = &browser.status {
-            group = group.child(df_label("运行状态", status.clone(), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.tasks.title"),
+                status.clone(),
+                theme,
+            ));
         }
         if browser.loaded && browser.rows.is_empty() {
             group = group.child(df_label(
-                "暂无发现记录",
-                "启用所需触发器后，满足条件的证据会生成候选作业。",
+                crate::i18n::label("deerflow.discovery.empty"),
+                crate::i18n::label("deerflow.discovery.trigger_hint"),
                 theme,
             ));
         }
@@ -474,7 +546,7 @@ impl Waku {
             let job = row.generation_id.clone();
             group = group.child(df_button(
                 "df-discovery-job",
-                "查看关联生成作业",
+                crate::i18n::label("deerflow.discovery.view_job"),
                 unavailable,
                 false,
                 theme,
@@ -491,7 +563,7 @@ impl Waku {
             for index in 0..row.evidence.len() {
                 choices = choices.child(df_button(
                     SharedString::from(format!("df-discovery-evidence-{index}")),
-                    format!("证据 {}", index + 1),
+                    tr!("deerflow.discovery.evidence", number = index + 1),
                     false,
                     browser.selected_evidence == index,
                     theme,
@@ -544,8 +616,16 @@ mod tests {
         browser
             .accept(&query, json!({"discoveries":[record.clone()]}))
             .unwrap();
-        assert!(browser.rows[0].details.contains("1 个独立任务来源"));
-        assert!(browser.rows[0].details.contains("仅保留原起草授权"));
+        assert!(
+            browser.rows[0]
+                .details
+                .contains("Independent task sources 1")
+        );
+        assert!(
+            browser.rows[0]
+                .details
+                .contains("Only the original drafting authorization remains")
+        );
         assert_eq!(browser.rows[0].evidence.len(), 1);
         record["creation_retry"] = retry_record()["creation_retry"].clone();
         assert!(
@@ -562,9 +642,17 @@ mod tests {
         browser
             .accept(&query, json!({"discoveries":[retry_record()]}))
             .unwrap();
-        assert!(browser.rows[0].details.contains("2 个独立任务来源"));
+        assert!(
+            browser.rows[0]
+                .details
+                .contains("Independent task sources 2")
+        );
         assert_eq!(browser.rows[0].evidence.len(), 3);
-        assert!(browser.rows[0].evidence[0].1.contains("不新增独立票"));
+        assert!(
+            browser.rows[0].evidence[0]
+                .1
+                .contains("adds no independent votes")
+        );
         for number in [0, 4] {
             let mut wrong = retry_record();
             wrong["creation_retry"]["retry_number"] = json!(number);

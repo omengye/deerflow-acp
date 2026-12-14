@@ -12,22 +12,37 @@ impl Waku {
         let browser = &state.skill_browser.learning;
         let unavailable = state.busy() || state.applying() || state.status["running"] != true;
         let mut body = df_group(theme)
-            .child(df_label("自动进化状态", "汇总学习、发现和生成进度。进入页面时自动读取；后台在线表示可接收任务，是否已有产出请查看下方记录。", theme))
-            .child(df_button("df-learning-overview-refresh", "刷新状态与记录", unavailable, false, theme, cx,
-                |this, _, cx| this.deerflow_queue_skill_center(cx)));
+            .child(df_label(
+                crate::i18n::label("deerflow.learning.overview"),
+                crate::i18n::label("deerflow.learning.overview_hint"),
+                theme,
+            ))
+            .child(df_button(
+                "df-learning-overview-refresh",
+                crate::i18n::label("deerflow.learning.refresh_all"),
+                unavailable,
+                false,
+                theme,
+                cx,
+                |this, _, cx| this.deerflow_queue_skill_center(cx),
+            ));
         body = body.child(df_label(
-            "全目录学习状态",
+            crate::i18n::label("deerflow.learning.catalog"),
             browser
                 .status_summary
                 .clone()
-                .unwrap_or_else(|| "正在读取；若当前服务不支持诊断，请更新配套服务后重试。".into()),
+                .unwrap_or_else(|| crate::i18n::label("deerflow.learning.loading").into()),
             theme,
         ));
         if let Some(queue) = browser.status.as_ref().and_then(|s| s.queue.as_ref()) {
-            body = body.child(df_label("全目录队列", queue.summary(), theme));
+            body = body.child(df_label(
+                crate::i18n::label("deerflow.learning.queue"),
+                queue.summary(),
+                theme,
+            ));
             if !queue.reasons.is_empty() {
                 body = body.child(df_label(
-                    "全目录等待与阻塞原因",
+                    crate::i18n::label("deerflow.learning.reasons"),
                     queue.reasons_summary(),
                     theme,
                 ));
@@ -35,22 +50,24 @@ impl Waku {
         }
         body = body
             .child(df_label(
-                "自动发现",
+                crate::i18n::label("deerflow.learning.discovery"),
                 state
                     .skill_browser
                     .discovery
                     .status_summary()
-                    .unwrap_or("尚未读取发现状态")
+                    .unwrap_or(crate::i18n::label("deerflow.learning.no_discovery"))
                     .to_owned(),
                 theme,
             ))
             .child(df_label(
-                "草稿生成",
+                crate::i18n::label("deerflow.learning.generation"),
                 state
                     .skill_browser
                     .generation
                     .status_summary()
-                    .unwrap_or_else(|| "尚未读取生成状态".into()),
+                    .unwrap_or_else(|| {
+                        crate::i18n::label("deerflow.learning.no_generation").into()
+                    }),
                 theme,
             ));
         let Some(session) = state
@@ -63,13 +80,13 @@ impl Waku {
         let query = browser.diagnostics_request();
         body = body
             .child(df_label(
-                format!("此聊天：{}", state.skills_session_title),
-                "诊断显示运行与作业状态。任务未结束或执行结果不确定时，相应输入暂不用于学习。",
+                tr!("deerflow.learning.chat", chat = state.skills_session_title),
+                crate::i18n::label("deerflow.learning.diagnostics_hint"),
                 theme,
             ))
             .child(df_button(
                 "df-learning-diagnostics-refresh",
-                "刷新此聊天诊断",
+                crate::i18n::label("deerflow.learning.refresh_chat"),
                 unavailable || query.is_none(),
                 false,
                 theme,
@@ -83,37 +100,37 @@ impl Waku {
         let Some(diagnostics) = &browser.diagnostics else {
             return body
                 .child(df_label(
-                    "尚未读取此聊天诊断",
-                    "进入进化记录时会自动查询；不支持此接口的旧服务仍可展开学习详情查询作业。",
+                    crate::i18n::label("deerflow.learning.no_diagnostics"),
+                    crate::i18n::label("deerflow.learning.diagnostics_help"),
                     theme,
                 ))
                 .into_any_element();
         };
         body = body.child(df_label(
-            "此聊天的学习队列",
-            format!(
-                "授权版本 {} · 后台执行器{}\n{}",
-                diagnostics.consent_epoch,
-                if diagnostics.running {
-                    "在线"
+            crate::i18n::label("deerflow.learning.chat_queue"),
+            tr!(
+                "deerflow.learning.authorization",
+                version = diagnostics.consent_epoch,
+                worker = if diagnostics.running {
+                    crate::i18n::label("deerflow.auto_patch.running")
                 } else {
-                    "离线"
+                    crate::i18n::label("deerflow.learning.offline")
                 },
-                diagnostics.queue.summary()
+                summary = diagnostics.queue.summary()
             ),
             theme,
         ));
         if !diagnostics.queue.reasons.is_empty() {
             body = body.child(df_label(
-                "此聊天等待与阻塞原因",
+                crate::i18n::label("deerflow.learning.chat_reasons"),
                 diagnostics.queue.reasons_summary(),
                 theme,
             ));
         }
         if diagnostics.inputs.is_empty() && diagnostics.jobs.is_empty() {
             body = body.child(df_label(
-                "此聊天暂无已捕获的学习输入或作业",
-                "新任务结束并产生有效证据后，后台会自动提取经验。",
+                crate::i18n::label("deerflow.learning.empty"),
+                crate::i18n::label("deerflow.learning.capture_hint"),
                 theme,
             ));
         }
@@ -133,9 +150,9 @@ impl Waku {
             body = body.child(df_button(
                 "df-learning-diagnostics-details",
                 if browser.diagnostics_expanded {
-                    "收起诊断明细"
+                    crate::i18n::label("deerflow.learning.collapse")
                 } else {
-                    "展开全部已载入诊断（当前最多显示 3 条输入 / 失败作业）"
+                    crate::i18n::label("deerflow.learning.expand")
                 },
                 false,
                 browser.diagnostics_expanded,
@@ -156,7 +173,7 @@ impl Waku {
         }
         for (index, input) in diagnostics.inputs.iter().take(visible).enumerate() {
             body = body.child(df_label(
-                format!("学习输入 {}", index + 1),
+                tr!("deerflow.learning.input", id = index + 1),
                 input.summary(),
                 theme,
             ));
@@ -169,7 +186,7 @@ impl Waku {
                 let run_id = input.run_id.clone();
                 body = body.child(df_button(
                     SharedString::from(format!("df-learning-task-{index}")),
-                    "查看原任务",
+                    crate::i18n::label("deerflow.learning.original"),
                     unavailable,
                     false,
                     theme,
@@ -187,7 +204,7 @@ impl Waku {
                 let run_id = input.run_id.clone();
                 body = body.child(df_button(
                     SharedString::from(format!("df-learning-receipt-{index}")),
-                    "查看结果不确定的执行记录",
+                    crate::i18n::label("deerflow.learning.uncertain"),
                     unavailable,
                     false,
                     theme,
@@ -212,14 +229,14 @@ impl Waku {
         {
             let request = browser.extraction_retry_request(&item.job.id);
             body = body.child(df_label(
-                format!("失败学习作业 {}", item.job.id),
-                format!(
-                    "类型 {} · 错误 {} · 状态版本 {}\n{}",
-                    item.job.kind,
-                    item.job.error_code,
-                    item.job.state_version,
-                    if item.retryable {
-                        "可重试原提取；保留尝试次数、期限与已发生用量。".to_owned()
+                tr!("deerflow.learning.failed_job", id = item.job.id),
+                tr!(
+                    "deerflow.learning.failure_detail",
+                    kind = item.job.kind,
+                    code = item.job.error_code,
+                    version = item.job.state_version,
+                    details = if item.retryable {
+                        crate::i18n::label("deerflow.learning.retry_hint").to_owned()
                     } else {
                         super::learning_diagnostics::reason(&item.retry_reason)
                     }
@@ -227,19 +244,30 @@ impl Waku {
                 theme,
             ));
             if item.retryable {
-                body = body.child(df_button(SharedString::from(format!("df-learning-extraction-retry-{index}")),
-                    "重试原经验提取", unavailable || state.skill_browser.mutations_pending() || request.is_none(), false, theme, cx,
+                body = body.child(df_button(
+                    SharedString::from(format!("df-learning-extraction-retry-{index}")),
+                    crate::i18n::label("deerflow.learning.retry"),
+                    unavailable || state.skill_browser.mutations_pending() || request.is_none(),
+                    false,
+                    theme,
+                    cx,
                     move |this, _, cx| {
                         if let Some(request) = &request {
                             this.deerflow_settings.confirm_manage = Some((
-                                "重新排队原失败的经验提取，会继续消耗学习与共享维护额度。保留原尝试次数和期限，不重放任务工具，也不补录历史。服务会再次核验来源、授权版本及作业版本。".into(), request.clone()));
+                                crate::i18n::label("deerflow.learning.retry_warning").into(),
+                                request.clone(),
+                            ));
                             cx.notify();
                         }
                     }));
             }
         }
         if diagnostics.truncated {
-            body = body.child(df_label("诊断结果已截断", "仅显示有界输入和作业，未出现的记录不代表不存在。展开学习详情，在学习作业中分页核对历史。", theme));
+            body = body.child(df_label(
+                crate::i18n::label("deerflow.learning.truncated"),
+                crate::i18n::label("deerflow.learning.truncated_hint"),
+                theme,
+            ));
         }
         body.into_any_element()
     }
@@ -256,22 +284,22 @@ impl Waku {
             !supported || state.busy() || state.applying() || state.status["running"] != true;
         let mutation_disabled = unavailable || state.skill_browser.mutations_pending();
         let mut body = div().child(df_group(theme).child(df_label(
-            "学习来源",
-            "系统在后台提取、归并和匹配真实用户多轮经验，并按授权自动生成提案；候选通过宿主验证后自动采用，无需手工触发或批准。以下内容是模型推断，质量未评估；历史查询不授予创建或发布权限。",
+            crate::i18n::label("deerflow.learning.sources"),
+            crate::i18n::label("deerflow.learning.sources_hint"),
             theme,
         )));
         if !supported {
             return body
                 .child(df_label(
-                    "当前服务未提供兼容的学习能力",
-                    "更新配套 Go 服务并重新加载配置。此页面不会修改草稿或自动开启后台模型工作。",
+                    crate::i18n::label("deerflow.learning.unsupported"),
+                    crate::i18n::label("deerflow.learning.upgrade"),
                     theme,
                 ))
                 .into_any_element();
         }
         let mut status = df_group(theme).child(df_button(
             "df-learning-status",
-            "刷新学习状态",
+            crate::i18n::label("deerflow.learning.refresh"),
             unavailable,
             false,
             theme,
@@ -281,11 +309,15 @@ impl Waku {
             },
         ));
         if let Some(summary) = &browser.status_summary {
-            status = status.child(df_label("宿主运行状态", summary.clone(), theme));
+            status = status.child(df_label(
+                crate::i18n::label("deerflow.learning.host"),
+                summary.clone(),
+                theme,
+            ));
         } else {
             status = status.child(df_label(
-                "尚未读取学习状态",
-                "以运行服务的响应为准，不从配置草稿推断已启用。",
+                crate::i18n::label("deerflow.learning.no_status"),
+                crate::i18n::label("deerflow.learning.service_hint"),
                 theme,
             ));
         }
@@ -299,13 +331,16 @@ impl Waku {
         };
         let mut controls = df_group(theme)
             .child(df_label(
-                format!("学习来源所属聊天：{}", state.skills_session_title),
-                format!("原生会话 {session}"),
+                tr!(
+                    "deerflow.learning.source_chat",
+                    name = state.skills_session_title
+                ),
+                tr!("deerflow.learning.native", session = session),
                 theme,
             ))
             .child(df_button(
                 "df-learning-control-refresh",
-                "刷新工作区共享设置",
+                crate::i18n::label("deerflow.learning.refresh_sharing"),
                 unavailable,
                 false,
                 theme,
@@ -324,18 +359,22 @@ impl Waku {
         if let Some(control) = &browser.control {
             let (shared_status, sharing_label, explanation) = if control.workspace_shared {
                 (
-                    "已开启",
-                    "撤销工作区共享",
-                    "撤销后，此聊天之后的经验仅用于本聊天。系统会清理旧学习来源及其派生内容，并取消相关未完成作业。",
+                    crate::i18n::label("deerflow.learning.enabled"),
+                    crate::i18n::label("deerflow.learning.revoke"),
+                    crate::i18n::label("deerflow.learning.revoke_warning"),
                 )
             } else {
                 (
-                    "已关闭",
-                    "允许同工作区共享",
-                    "开启后，此聊天可与同工作区内已允许共享的聊天归并经验。系统会清理旧学习来源及其派生内容，并从之后的输入开始共享。",
+                    crate::i18n::label("deerflow.learning.disabled"),
+                    crate::i18n::label("deerflow.learning.share"),
+                    crate::i18n::label("deerflow.learning.share_warning"),
                 )
             };
-            controls = controls.child(df_label("此聊天的工作区共享", shared_status, theme));
+            controls = controls.child(df_label(
+                crate::i18n::label("deerflow.learning.sharing"),
+                shared_status,
+                theme,
+            ));
             let sharing = browser.sharing_request(!control.workspace_shared);
             let mut actions = div().flex().flex_wrap().gap(px(6.0)).child(df_button(
                 "df-learning-sharing",
@@ -353,11 +392,19 @@ impl Waku {
                 },
             ));
             let episode = browser.episode_request();
-            actions = actions.child(df_button("df-learning-episode", "开始一个新目标", mutation_disabled || episode.is_none(), false, theme, cx,
+            actions = actions.child(df_button(
+                "df-learning-episode",
+                crate::i18n::label("deerflow.learning.new_goal"),
+                mutation_disabled || episode.is_none(),
+                false,
+                theme,
+                cx,
                 move |this, _, cx| {
                     if let Some(request) = &episode {
                         this.deerflow_settings.confirm_manage = Some((
-                            "仅当用户确实开始独立的新任务时建立新边界；普通追问、纠正、恢复和复制不应新增独立票。只影响之后输入，不回填历史。此操作无幂等回执，结果未知时不要重发。".into(), request.clone()));
+                            crate::i18n::label("deerflow.learning.goal_warning").into(),
+                            request.clone(),
+                        ));
                         cx.notify();
                     }
                 }));
@@ -368,24 +415,32 @@ impl Waku {
                 .is_some_and(|s| s.cross_session_enabled)
             {
                 controls = controls.child(df_label(
-                    "工作区共享尚不可用",
-                    "开启共享需要后台启用跨聊天经验归并。",
+                    crate::i18n::label("deerflow.learning.sharing_unavailable"),
+                    crate::i18n::label("deerflow.learning.sharing_required"),
                     theme,
                 ));
             }
         } else {
             controls = controls.child(df_label(
-                "工作区共享设置需要刷新",
-                "刷新后可查看此聊天的共享状态。",
+                crate::i18n::label("deerflow.learning.sharing_stale"),
+                crate::i18n::label("deerflow.learning.sharing_hint"),
                 theme,
             ));
         }
         if let Some(result) = &browser.last_result {
-            controls = controls.child(df_label("操作回执", result.clone(), theme));
+            controls = controls.child(df_label(
+                crate::i18n::label("deerflow.learning.receipt"),
+                result.clone(),
+                theme,
+            ));
         }
         body = body.child(controls);
 
-        let mut history = df_group(theme).child(df_label("已保存学习历史", "每次仅显示 20 条，按服务 ID 顺序分页，不代表时间倒序。无记录不等于未执行任务；共享归并与会话私有归并分开查询。", theme));
+        let mut history = df_group(theme).child(df_label(
+            crate::i18n::label("deerflow.learning.history"),
+            crate::i18n::label("deerflow.learning.history_hint"),
+            theme,
+        ));
         let mut panes = div().flex().flex_wrap().gap(px(6.0));
         for pane in [Pane::Experiences, Pane::Patterns, Pane::Matches, Pane::Jobs] {
             panes = panes.child(df_button(
@@ -409,8 +464,14 @@ impl Waku {
         if browser.pane.supports_workspace() {
             let mut scopes = div().flex().flex_wrap().gap(px(6.0));
             for (scope, caption) in [
-                (Scope::Session, "此聊天私有"),
-                (Scope::Workspace, "同工作区已授权共享"),
+                (
+                    Scope::Session,
+                    crate::i18n::label("deerflow.learning.private"),
+                ),
+                (
+                    Scope::Workspace,
+                    crate::i18n::label("deerflow.learning.shared"),
+                ),
             ] {
                 scopes = scopes.child(df_button(
                     SharedString::from(format!("df-learning-scope-{scope:?}")),
@@ -432,13 +493,19 @@ impl Waku {
                     },
                 ));
             }
-            history = history.child(scopes).child(df_label("共享读取边界",
-                "仅通过认证的本机 MANAGE 查询；服务核对同工作区所有来源会话的共享授权。单会话 owner-bound ACP 并不具有这项权限。", theme));
+            history = history.child(scopes).child(df_label(
+                crate::i18n::label("deerflow.learning.boundary"),
+                crate::i18n::label("deerflow.learning.boundary_hint"),
+                theme,
+            ));
         }
         let query = browser.page_request();
         history = history.child(df_button(
             "df-learning-history-refresh",
-            format!("刷新{}", browser.pane.label()),
+            tr!(
+                "deerflow.learning.refresh_tab",
+                section = browser.pane.label()
+            ),
             unavailable || query.is_none(),
             false,
             theme,
@@ -451,8 +518,8 @@ impl Waku {
         ));
         if browser.loaded && browser.rows.is_empty() {
             history = history.child(df_label(
-                "此范围暂无记录",
-                "可刷新学习状态，或查看当前范围内的学习作业。",
+                crate::i18n::label("deerflow.learning.empty_scope"),
+                crate::i18n::label("deerflow.learning.empty_hint"),
                 theme,
             ));
         }
@@ -496,14 +563,17 @@ impl Waku {
             history = history
                 .child(df_label(row.title.clone(), row.detail.clone(), theme).whitespace_normal());
             if !browser.source_members().is_empty() {
-                history = history.child(df_label("查看所引用的脱敏来源",
-                    "按经验成员读取真人输入、本地工具回执或实际技能读取版本。仅此成员在读取时核验，不重新认证整条归并或匹配质量；不会调用模型、增加独立票或授予发布权限。每次只缓存一份详情，服务或选择变化后清除。", theme));
+                history = history.child(df_label(
+                    crate::i18n::label("deerflow.learning.redacted"),
+                    crate::i18n::label("deerflow.learning.redacted_hint"),
+                    theme,
+                ));
                 let mut members = div().flex().flex_wrap().gap(px(6.0));
                 for (i, member) in browser.source_members().iter().enumerate() {
                     let request = browser.source_request(member);
                     members = members.child(df_button(
                         SharedString::from(format!("df-learning-source-{member}")),
-                        format!("读取成员 {} 来源", i + 1),
+                        tr!("deerflow.learning.member_source", member = i + 1),
                         unavailable || request.is_none(),
                         browser.source_selected(member),
                         theme,
@@ -518,19 +588,34 @@ impl Waku {
                 history = history.child(members);
                 if let Some(detail) = browser.source_detail() {
                     history = history.child(
-                        df_label("已读取的来源（缓存）", detail.to_owned(), theme)
-                            .whitespace_normal(),
+                        df_label(
+                            crate::i18n::label("deerflow.learning.cached"),
+                            detail.to_owned(),
+                            theme,
+                        )
+                        .whitespace_normal(),
                     );
                 }
             }
             if let Some(request) = browser.ignore_request() {
                 let ignored = request["review"]["ignored"] == true;
-                history = history.child(df_button("df-learning-pattern-ignore",
-                    if ignored { "忽略此条后续建议" } else { "恢复此条后续建议" }, mutation_disabled,
-                    false, theme, cx, move |this, _, cx| {
+                history = history.child(df_button(
+                    "df-learning-pattern-ignore",
+                    if ignored {
+                        crate::i18n::label("deerflow.learning.ignore")
+                    } else {
+                        crate::i18n::label("deerflow.learning.restore")
+                    },
+                    mutation_disabled,
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, cx| {
                         if ignored {
                             this.deerflow_settings.confirm_manage = Some((
-                                "忽略此归并结果及之后修订的建议；取消相关匹配和未发布候选，并撤销旧候选来源。保留原经验、费用、消费记录和已采用技能。这不是质量驳回票。".into(), request.clone()));
+                                crate::i18n::label("deerflow.learning.ignore_warning").into(),
+                                request.clone(),
+                            ));
                             cx.notify();
                         } else {
                             this.deerflow_settings.confirm_manage = None;
@@ -539,9 +624,9 @@ impl Waku {
                     }));
             }
             if browser.pane == Pane::Patterns {
-                history = history.child(df_label("显式重试新技能创建",
-                    "仅适用于此归并结果已失败、已取消或提案已驳回的新技能创建。在上方生成记录中刷新并选择原作业，再核对重试条件。最多 3 次人工重试，保留原始证据、已发生用量和冷却限制；验证通过后自动采用。", theme))
-                    .child(df_button("df-learning-choose-retry", "刷新原创建作业", unavailable, false, theme, cx,
+                history = history.child(df_label(crate::i18n::label("deerflow.learning.manual_retry"),
+                    crate::i18n::label("deerflow.learning.manual_hint"), theme))
+                    .child(df_button("df-learning-choose-retry", crate::i18n::label("deerflow.learning.refresh_original"), unavailable, false, theme, cx,
                         |this, _, cx| {
                             this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::History;
                             this.deerflow_settings.show_more = true;
@@ -551,11 +636,15 @@ impl Waku {
                 if let Some((previous, caption)) =
                     state.skill_browser.generation.creation_retry_previous()
                 {
-                    history = history.child(df_label("待核对原作业", caption, theme));
+                    history = history.child(df_label(
+                        crate::i18n::label("deerflow.learning.check_original"),
+                        caption,
+                        theme,
+                    ));
                     let request = browser.creation_retry_prepare_request(&previous);
                     history = history.child(df_button(
                         "df-learning-retry-prepare",
-                        "核对当前来源和完整重试条件",
+                        crate::i18n::label("deerflow.learning.check_eligibility"),
                         unavailable || mutation_disabled || request.is_none(),
                         false,
                         theme,
@@ -568,14 +657,18 @@ impl Waku {
                     ));
                 }
                 if let Some(caption) = browser.creation_retry_caption() {
-                    history = history.child(df_label("已核对人工重试条件", caption, theme));
+                    history = history.child(df_label(
+                        crate::i18n::label("deerflow.learning.eligible"),
+                        caption,
+                        theme,
+                    ));
                     let request = browser.creation_retry_request();
                     let allowed = request
                         .as_ref()
                         .is_some_and(|request| state.skill_browser.can_begin(request));
                     history = history.child(df_button(
                         "df-learning-retry-enqueue",
-                        "确认授权一次新技能创建重试",
+                        crate::i18n::label("deerflow.learning.authorize"),
                         mutation_disabled || !allowed,
                         false,
                         theme,
@@ -588,42 +681,68 @@ impl Waku {
                         },
                     ));
                 }
-                history = history.child(df_label("人工重新裁决已有技能目标",
-                    "先在技能目录选择并刷新一个已启用技能，再回到本归并结果。系统会核对当前版本和全部学习来源；选择目标不会扩大访问权限。本操作只纠正匹配目标，不代表质量验证通过；新候选仍须验证后自动采用。", theme))
-                    .child(df_button("df-learning-choose-target", "去技能目录选择 / 刷新目标", unavailable, false, theme, cx,
+                history = history
+                    .child(df_label(
+                        crate::i18n::label("deerflow.learning.adjudicate"),
+                        crate::i18n::label("deerflow.learning.adjudicate_hint"),
+                        theme,
+                    ))
+                    .child(df_button(
+                        "df-learning-choose-target",
+                        crate::i18n::label("deerflow.learning.select_target"),
+                        unavailable,
+                        false,
+                        theme,
+                        cx,
                         |this, _, cx| {
                             this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::Catalog;
                             this.deerflow_settings.confirm_manage = None;
                             this.deerflow_request("manage", json!({"operation":"skill.list", "limit":skills::PAGE_SIZE}), cx);
                         }));
                 if let Some(caption) = state.skill_browser.learning_target_caption() {
-                    history = history.child(df_label("已缓存待裁决目标", caption, theme));
+                    history = history.child(df_label(
+                        crate::i18n::label("deerflow.learning.cached_target"),
+                        caption,
+                        theme,
+                    ));
                     let mut actions = div().flex().flex_wrap().gap(px(6.0));
                     for (relation, label) in [
-                        ("body_gap", "裁决为正文缺口"),
-                        ("trigger_mismatch", "裁决为触发不匹配"),
-                        ("already_covered", "裁决为已覆盖，不提案"),
+                        ("body_gap", crate::i18n::label("deerflow.learning.body_gap")),
+                        (
+                            "trigger_mismatch",
+                            crate::i18n::label("deerflow.learning.trigger_mismatch"),
+                        ),
+                        (
+                            "already_covered",
+                            crate::i18n::label("deerflow.learning.covered"),
+                        ),
                     ] {
                         let request = state.skill_browser.learning_adjudication_request(relation);
                         actions = actions.child(df_button(SharedString::from(format!("df-learning-adjudicate-{relation}")), label,
                             mutation_disabled || request.is_none(), false, theme, cx, move |this, _, cx| {
                                 if let Some(request) = &request {
                                     this.deerflow_settings.confirm_manage = Some((
-                                        "纠正当前归并目标，取消并清理旧的未发布候选，保留原始证据、匹配历史和已发生用量。当前来源或技能版本变化时将拒绝操作；新候选仍须重新验证后自动采用。".into(), request.clone()));
+                                        crate::i18n::label("deerflow.learning.correct_hint").into(),
+                                        request.clone(),
+                                    ));
                                     cx.notify();
                                 }
                             }));
                     }
                     history = history.child(actions);
                 } else {
-                    history = history.child(df_label("尚无新鲜目标缓存", "先在技能目录选择一个目标并读取详情；历史匹配中的旧 head 不作为新裁决目标。", theme));
+                    history = history.child(df_label(
+                        crate::i18n::label("deerflow.learning.no_target"),
+                        crate::i18n::label("deerflow.learning.choose_target"),
+                        theme,
+                    ));
                 }
             }
             if let Some(request) = &row.cancel {
                 let request = request.clone();
                 history = history.child(df_button(
                     "df-learning-job-cancel",
-                    "取消此学习作业",
+                    crate::i18n::label("deerflow.learning.cancel"),
                     mutation_disabled,
                     false,
                     theme,
@@ -634,22 +753,22 @@ impl Waku {
                     },
                 ));
                 history = history.child(df_label(
-                    "取消说明",
-                    "停止当前学习作业，晚到输出不再写回；已发生用量、已保存历史和正式技能保留。",
+                    crate::i18n::label("deerflow.generation.cancel_title"),
+                    crate::i18n::label("deerflow.learning.cancel_hint"),
                     theme,
                 ));
             }
         }
-        body = body.child(history).child(df_group(theme).child(df_label("候选验证与采用",
-            "系统自动生成并验证候选。可查看发现来源、版本差异和验证结果；证据或运行条件不足时展示等待原因，通过验证后自动采用。", theme))
+        body = body.child(history).child(df_group(theme).child(df_label(crate::i18n::label("deerflow.learning.adoption"),
+            crate::i18n::label("deerflow.learning.adoption_hint"), theme))
             .child(div().flex().flex_wrap().gap(px(6.0))
-                .child(df_button("df-learning-discovery", "查看自动发现来源", unavailable, false, theme, cx, |this, _, cx| {
+                .child(df_button("df-learning-discovery", crate::i18n::label("deerflow.learning.view_sources"), unavailable, false, theme, cx, |this, _, cx| {
                     this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::History;
                     this.deerflow_settings.show_more = true;
                     this.deerflow_settings.confirm_manage = None;
                     this.deerflow_request("manage", json!({"operation":"skill.discovery.list", "limit":skills::PAGE_SIZE}), cx);
                 }))
-                .child(df_button("df-learning-review", "查看候选与验证结果", unavailable, false, theme, cx, |this, _, cx| {
+                .child(df_button("df-learning-review", crate::i18n::label("deerflow.learning.view_candidates"), unavailable, false, theme, cx, |this, _, cx| {
                     this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::Review;
                     this.deerflow_settings.show_more = true;
                     this.deerflow_settings.confirm_manage = None;

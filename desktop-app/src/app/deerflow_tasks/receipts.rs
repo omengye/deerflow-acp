@@ -33,46 +33,40 @@ pub(super) struct ReceiptBrowser {
 
 fn receipt_summary(receipt: &ToolReceipt) -> String {
     let operation = match receipt.tool_name.as_str() {
-        "delete_path" => "删除文件或目录",
-        "write_file" => "写入文件",
-        "str_replace" => "修改文件",
-        "move_path" => "移动文件或目录",
-        "execute" => "执行命令",
+        "delete_path" => crate::i18n::label("deerflow.receipts.delete"),
+        "write_file" => crate::i18n::label("deerflow.receipts.write"),
+        "str_replace" => crate::i18n::label("deerflow.receipts.edit"),
+        "move_path" => crate::i18n::label("deerflow.receipts.move"),
+        "execute" => crate::i18n::label("deerflow.receipts.run"),
         _ => &receipt.tool_name,
     };
     let state = match receipt.state.as_str() {
-        "uncertain" => "结果尚不确定",
-        "completed" => "已完成",
-        "failed" => "执行失败",
-        "no_effect" => "未产生效果",
-        "not_executed" => "未执行",
-        "pending" => "等待执行",
-        "started" => "已开始执行",
-        _ => "未知状态",
+        "uncertain" => crate::i18n::label("deerflow.receipts.uncertain"),
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "failed" => crate::i18n::label("deerflow.external_tasks.failed"),
+        "no_effect" => crate::i18n::label("deerflow.receipts.no_effect"),
+        "not_executed" => crate::i18n::label("deerflow.receipts.not_executed"),
+        "pending" => crate::i18n::label("deerflow.external_tasks.pending"),
+        "started" => crate::i18n::label("deerflow.receipts.started"),
+        _ => crate::i18n::label("deerflow.receipts.unknown"),
     };
     let permission_error = receipt.error.contains("Access is denied")
         || receipt.error.to_lowercase().contains("permission denied");
     let cause = if permission_error {
-        "访问被拒绝，可能没有所需权限。报错本身不能证明操作完全没有产生效果。".to_owned()
+        crate::i18n::label("deerflow.receipts.denied").to_owned()
     } else if receipt.error.contains("context canceled") {
-        "操作被中断，可能已经完成了部分工作。".to_owned()
+        crate::i18n::label("deerflow.receipts.interrupted").to_owned()
     } else if receipt.error.is_empty() {
         if receipt.state == "uncertain" {
-            "现有执行记录不足以确定实际结果。".to_owned()
+            crate::i18n::label("deerflow.receipts.insufficient").to_owned()
         } else {
             String::new()
         }
     } else {
-        format!(
-            "工具报告：{}",
-            receipt.error.chars().take(400).collect::<String>()
-        )
+        tr!("deerflow.receipts.reported", message = receipt.error.chars().take(400).collect::<String>())
     };
     let detail = if permission_error {
-        format!(
-            "\n原始错误：{}",
-            receipt.error.chars().take(400).collect::<String>()
-        )
+        tr!("deerflow.receipts.raw", error = receipt.error.chars().take(400).collect::<String>())
     } else {
         String::new()
     };
@@ -104,10 +98,10 @@ fn validate(receipt: &ToolReceipt, session: &str) -> anyhow::Result<SharedString
                     | "no_effect"
                     | "uncertain"
             ),
-        "工具执行记录身份或状态无效"
+        crate::i18n::label("deerflow.receipts.invalid")
     );
     let evidence = serde_json::to_string_pretty(receipt)?;
-    anyhow::ensure!(evidence.len() <= 1024 * 1024, "工具执行证据超过显示上限");
+    anyhow::ensure!(evidence.len() <= 1024 * 1024, crate::i18n::label("deerflow.receipts.limit"));
     Ok(evidence.into())
 }
 
@@ -118,12 +112,19 @@ fn evidence_preview(evidence: &str) -> SharedString {
         .take(EVIDENCE_PREVIEW_CHARS)
         .collect::<String>();
     if chars.next().is_some() {
-        preview.push_str("\n…内容较长，复制技术详情可获取完整记录。");
+        preview.push_str(crate::i18n::label("deerflow.receipts.truncated"));
     }
     preview.into()
 }
 
 impl ReceiptBrowser {
+    pub(super) fn refresh_localized_text(&mut self) {
+        for row in &mut self.rows {
+            row.summary = receipt_summary(&row.receipt).into();
+            row.preview = evidence_preview(&row.evidence);
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.fresh = false;
     }
@@ -153,7 +154,7 @@ impl ReceiptBrowser {
                             .page
                             .as_ref()
                             .is_some_and(|p| p.has_more && p.next_cursor == c)),
-            "工具执行记录分页已变化，请刷新"
+            crate::i18n::label("deerflow.receipts.changed")
         );
         let mut rows = Vec::with_capacity(page.receipts.len());
         let mut previous = if cursor.filter(|c| !c.is_empty()).is_some() {
@@ -168,7 +169,7 @@ impl ReceiptBrowser {
             anyhow::ensure!(
                 previous.is_none_or(|p| p < id)
                     && (!uncertain_only || receipt.state == "uncertain"),
-                "工具执行记录顺序或筛选无效"
+                crate::i18n::label("deerflow.receipts.invalid_filter")
             );
             let evidence = validate(receipt, session)?;
             rows.push(CachedReceipt {
@@ -212,7 +213,7 @@ impl Waku {
     pub(super) fn render_deerflow_receipt_history(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let Some(session) = self.selected_session() else {
-            return task_text("请选择对话以查看执行记录", theme).into_any_element();
+            return task_text(crate::i18n::label("deerflow.receipts.select_chat"), theme).into_any_element();
         };
         let id = session.id;
         let mut panel = div()
@@ -226,7 +227,7 @@ impl Waku {
             .p(px(12.0))
             .child(task_button(
                 "df-receipt-back",
-                "返回运行状态",
+                crate::i18n::label("deerflow.tasks.back"),
                 false,
                 cx,
                 |this, _, cx| this.open_deerflow_tasks(cx),
@@ -235,12 +236,12 @@ impl Waku {
             if browser.connection.is_empty() {
                 panel = panel
                     .child(task_text(
-                        "需要连接原对话才能读取执行记录。新对话请先发送第一条消息。",
+                        crate::i18n::label("deerflow.receipts.connect_hint"),
                         theme,
                     ))
                     .child(task_button(
                         "df-receipt-connect",
-                        "连接原对话",
+                        crate::i18n::label("deerflow.receipts.connect"),
                         self.idle_runtime_starts.contains(&id) || session.provider_cursor.is_none(),
                         cx,
                         |this, _, cx| this.open_deerflow_receipts(cx),
@@ -273,9 +274,9 @@ impl Waku {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(task_text("工具执行记录", theme))
+            .child(task_text(crate::i18n::label("deerflow.receipts.title"), theme))
             .child(task_text(
-                "工具失败由代理处理。需要补充信息或确认时，代理会在对话中提问，请在主输入框回复。",
+                crate::i18n::label("deerflow.receipts.help"),
                 theme,
             ))
             .child(
@@ -285,7 +286,7 @@ impl Waku {
                     .gap(px(6.0))
                     .child(task_button(
                         "df-receipts-load",
-                        "刷新执行记录",
+                        crate::i18n::label("deerflow.receipts.refresh"),
                         disabled,
                         cx,
                         move |this, _, cx| {
@@ -294,7 +295,7 @@ impl Waku {
                     ))
                     .child(task_button(
                         "df-receipts-uncertain",
-                        "仅看结果不确定",
+                        crate::i18n::label("deerflow.receipts.uncertain_only"),
                         disabled,
                         cx,
                         move |this, _, cx| {
@@ -307,24 +308,24 @@ impl Waku {
                 && !browser.connection.is_empty()
                 && browser.capabilities.tool_receipts
         {
-            panel = panel.child(task_text("正在读取执行记录…", theme));
+            panel = panel.child(task_text(crate::i18n::label("deerflow.receipts.loading"), theme));
         }
         if !browser.capabilities.tool_receipts && !browser.connection.is_empty() {
-            panel = panel.child(task_text("当前服务未提供工具执行记录。", theme));
+            panel = panel.child(task_text(crate::i18n::label("deerflow.receipts.unsupported"), theme));
         }
         if let Some(page) = &browser.receipts.page {
             if !browser.receipts.fresh {
                 panel = panel.child(task_text(
-                    "以下为上次读取的记录，可刷新获取最新状态。",
+                    crate::i18n::label("deerflow.receipts.stale"),
                     theme,
                 ));
             }
             if page.receipts.is_empty() {
                 panel = panel.child(task_text(
                     if browser.receipts.uncertain_only {
-                        "本页没有结果不确定的执行记录。"
+                        crate::i18n::label("deerflow.receipts.no_uncertain")
                     } else {
-                        "本页没有执行记录。"
+                        crate::i18n::label("deerflow.receipts.empty")
                     },
                     theme,
                 ));
@@ -350,9 +351,9 @@ impl Waku {
                     .child(task_button(
                         SharedString::from(format!("df-receipt-details-{index}")),
                         if row.expanded {
-                            "收起技术详情"
+                            crate::i18n::label("deerflow.receipts.collapse")
                         } else {
-                            "展开技术详情"
+                            crate::i18n::label("deerflow.receipts.expand")
                         },
                         false,
                         cx,
@@ -383,7 +384,7 @@ impl Waku {
                 }
                 item = item.child(task_button(
                     SharedString::from(format!("df-receipt-copy-{index}")),
-                    "复制技术详情",
+                    crate::i18n::label("deerflow.receipts.copy"),
                     false,
                     cx,
                     move |_, _, cx| {
@@ -399,7 +400,7 @@ impl Waku {
                 );
                 panel = panel.child(task_button(
                     "df-receipts-next",
-                    "下一页记录",
+                    crate::i18n::label("deerflow.receipts.next"),
                     disabled,
                     cx,
                     move |this, _, cx| this.request_deerflow_task(session, action.clone(), cx),
@@ -439,8 +440,8 @@ mod history_tests {
             .unwrap();
         let row = &browser.rows[0];
         assert_eq!(row.receipt.state, "uncertain");
-        assert!(row.summary.contains("结果尚不确定"));
-        assert!(row.summary.contains("不能证明"));
+        assert!(row.summary.contains("Outcome uncertain"));
+        assert!(row.summary.contains("cannot rule out partial changes"));
         assert!(row.summary.contains("server_key"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&row.evidence).unwrap(),
@@ -455,9 +456,9 @@ mod history_tests {
         let mut receipt = receipt();
         receipt.state = "completed".into();
         receipt.error.clear();
-        assert_eq!(receipt_summary(&receipt), "删除文件或目录 · 已完成");
+        assert_eq!(receipt_summary(&receipt), "Delete file or directory · Completed");
         receipt.state = "uncertain".into();
-        assert!(receipt_summary(&receipt).contains("不足以确定实际结果"));
+        assert!(receipt_summary(&receipt).contains("cannot establish the actual outcome"));
     }
     #[test]
     fn receipt_history_rejects_foreign_or_invalid_pages_without_replacing_evidence() {
@@ -544,7 +545,7 @@ mod history_tests {
             .unwrap();
         let row = &browser.rows[0];
         assert!(row.preview.chars().count() < EVIDENCE_PREVIEW_CHARS + 50);
-        assert!(row.preview.contains("复制技术详情"));
+        assert!(row.preview.contains("Copy technical details"));
         assert!(row.evidence.contains(&"核".repeat(20_000)));
     }
 }

@@ -14,6 +14,12 @@ pub(super) struct ForegroundRecovery {
 }
 
 impl ForegroundRecovery {
+    pub(super) fn refresh_localized_text(&mut self) {
+        for text in [&mut self.lookup_error, &mut self.cancel_error].into_iter().flatten() {
+            waku_client::Diagnostic::refresh_cached(text);
+        }
+    }
+
     pub(super) fn connected(executions: bool) -> Self {
         Self {
             refresh_needed: executions,
@@ -49,7 +55,7 @@ impl ForegroundRecovery {
                 && version(state.version)
                 && bounded(&state.status, 64)
                 && state.blocked_reason.len() <= 4096,
-            "当前执行的身份或状态无效"
+            crate::i18n::label("deerflow.foreground.invalid_execution")
         );
         if self
             .waiting

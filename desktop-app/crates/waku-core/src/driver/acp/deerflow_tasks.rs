@@ -133,7 +133,7 @@ pub(super) fn receive_update(
                     } else if params["update"]["state"] != "idle" {
                         let _ = events.send(DriverEvent::TurnFinished {
                             success: false,
-                            summary: Some("无法确认远端任务的最终状态。".into()),
+                            summary: Some(Diagnostic::UnknownOutcome.to_string()),
                         });
                     } else {
                         finish_prompt(v2::foreground_result(&params["update"]), stream, events);
@@ -259,9 +259,9 @@ impl NotificationState {
                     serde_json::from_value::<agent_client_protocol::Error>(params["error"].clone())
                         .ok()
                         .as_ref()
-                        .and_then(super::deerflow_failure_message)
-                        .unwrap_or("自动执行已停止，已保存的执行记录会保留。")
-                        .into()
+                        .and_then(super::deerflow_failure_diagnostic)
+                        .unwrap_or(Diagnostic::AutoStopped)
+                        .to_string()
                 }
             }),
         });
@@ -469,11 +469,12 @@ fn capabilities(value: &Value) -> Capabilities {
     }
 }
 
-pub(super) fn failed(events: &DriverEventSender, command: Command, code: &str, message: &str) {
+pub(super) fn failed(events: &DriverEventSender, command: Command, code: &str, diagnostic: Diagnostic) {
     let _ = events.send(DriverEvent::DeerFlowTasks(Event::Failed {
         command,
         code: code.into(),
-        message: message.into(),
+        message: diagnostic.to_string(),
+        diagnostic: Some(diagnostic),
     }));
 }
 
@@ -482,14 +483,14 @@ fn failed_resume(
     stream: &mut AcpStreamState,
     command: Command,
     code: &str,
-    message: &str,
+    diagnostic: Diagnostic,
 ) {
-    failed(events, command, code, message);
+    failed(events, command, code, diagnostic.clone());
     if let Some(tasks) = &mut stream.deerflow_tasks {
         tasks.parked = None;
     }
     deerflow_steering::publish_target(stream, events);
-    let _ = events.send(DriverEvent::Error(message.into()));
+    let _ = events.send(DriverEvent::Diagnostic(diagnostic));
     let _ = events.send(DriverEvent::TurnFinished {
         success: false,
         summary: None,
@@ -534,7 +535,7 @@ impl TaskConnection {
             command.connection_id == self.id
                 && command.session_id == self.session
                 && uuid::Uuid::parse_str(&command.request_id).is_ok(),
-            "任务连接已变化，请刷新"
+            Diagnostic::TaskConnection
         );
         anyhow::ensure!(
             match command.action {
@@ -545,7 +546,7 @@ impl TaskConnection {
                 Action::ExecutionCancel { .. } => self.capabilities.execution_cancel,
                 _ => self.capabilities.tree,
             },
-            "当前服务未声明所需控制能力"
+            Diagnostic::TaskCapability
         );
         let (method, mut params) = match &command.action {
             Action::BudgetGet => ("_deerflow/session/budget/get", json!({})),
@@ -561,7 +562,7 @@ impl TaskConnection {
                         && limits.max_tokens <= i64::MAX as u64
                         && limits.max_model_calls <= i32::MAX as u64
                         && limits.max_tool_calls <= i32::MAX as u64,
-                    "任务预算参数无效"
+                    Diagnostic::TaskBudget
                 );
                 (
                     "_deerflow/session/budget/set",
@@ -575,7 +576,7 @@ impl TaskConnection {
             } => {
                 anyhow::ensure!(
                     (1..=20).contains(limit) && cursor.as_ref().is_none_or(|c| c.len() <= 8192),
-                    "回执分页参数无效"
+                    Diagnostic::ReceiptPage
                 );
                 let mut params = json!({"limit":limit,"uncertainOnly":uncertain_only});
                 if let Some(cursor) = cursor {
@@ -594,7 +595,7 @@ impl TaskConnection {
                             .as_ref()
                             .is_none_or(|id| !id.is_empty() && id.len() <= 4096)
                         && cursor.as_ref().is_none_or(|c| c.len() <= 16384),
-                    "任务分页参数无效"
+                    Diagnostic::TaskPage
                 );
                 let mut value = json!({"limit":limit});
                 if let Some(root) = root_id {
@@ -617,12 +618,12 @@ impl TaskConnection {
             } => {
                 anyhow::ensure!(
                     self.capabilities.cancel && *expected_version > 0,
-                    "此节点暂不可取消"
+                    Diagnostic::CancelUnavailable
                 );
                 anyhow::ensure!(
                     (matches!(scope, waku_protocol::deerflow_tasks::CancelScope::Root))
                         == (*node_id == format!("root/{root_id}")),
-                    "取消范围与节点不一致"
+                    Diagnostic::CancelScope
                 );
                 (
                     "_deerflow/tasks/tree/cancel",
@@ -638,7 +639,7 @@ impl TaskConnection {
             } => {
                 anyhow::ensure!(
                     self.capabilities.permission && *task_version > 0,
-                    "当前服务未提供工具审批详情"
+                    Diagnostic::ApprovalDetails
                 );
                 (
                     "_deerflow/tasks/permission/get",
@@ -656,7 +657,7 @@ impl TaskConnection {
                         && *task_version > 0
                         && !decisions.is_empty()
                         && decisions.len() <= 128,
-                    "工具审批参数无效"
+                    Diagnostic::ApprovalParameters
                 );
                 (
                     "_deerflow/tasks/approve",
@@ -666,7 +667,7 @@ impl TaskConnection {
             Action::Resume { task_id, version } => {
                 anyhow::ensure!(
                     self.capabilities.resume && *version > 0,
-                    "当前任务暂不可恢复"
+                    Diagnostic::ResumeUnavailable
                 );
                 (
                     "_deerflow/tasks/resume",
@@ -682,7 +683,7 @@ impl TaskConnection {
                     self.capabilities.resource_authorize
                         && *task_version > 0
                         && *resource_version > 0,
-                    "当前任务资源暂不可重新授权"
+                    Diagnostic::AuthorizationUnavailable
                 );
                 (
                     "_deerflow/tasks/resources/authorize",
@@ -690,7 +691,7 @@ impl TaskConnection {
                 )
             }
             Action::ExecutionGet { run_id } => {
-                anyhow::ensure!(run_id.len() <= 256, "执行标识过长");
+                anyhow::ensure!(run_id.len() <= 256, Diagnostic::RunIdLength);
                 let params = if run_id.is_empty() {
                     json!({})
                 } else {
@@ -712,7 +713,7 @@ impl TaskConnection {
                         && node_id.len() <= 4096
                         && cursor.as_ref().is_none_or(|c| c.len() <= 16384)
                         && (1..=100).contains(limit),
-                    "产物分页参数无效"
+                    Diagnostic::ArtifactPage
                 );
                 let mut params = json!({"rootId":root_id,"nodeId":node_id,"limit":limit});
                 if let Some(cursor) = cursor {
@@ -743,7 +744,7 @@ impl TaskConnection {
                             && hash
                                 .bytes()
                                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
-                    "产物读取请求无效"
+                    Diagnostic::ArtifactRequest
                 );
                 let mut params = json!({"rootId":root_id,"nodeId":node_id,"artifactId":artifact_id,"offset":offset,"limit":limit});
                 if let Some(hash) = expected_sha256 {
@@ -764,7 +765,7 @@ impl TaskConnection {
                         && run_id.len() <= 256
                         && *expected_version > 0
                         && *expected_version <= i64::MAX as u64,
-                    "无效的执行标识或版本"
+                    Diagnostic::RunVersion
                 );
                 let method = if matches!(command.action, Action::ExecutionResume { .. }) {
                     "_deerflow/executions/resume"
@@ -780,7 +781,7 @@ impl TaskConnection {
         params["sessionId"] = json!(self.session);
         anyhow::ensure!(
             serde_json::to_vec(&params)?.len() <= 128 * 1024,
-            "任务请求超过大小限制"
+            Diagnostic::RequestSize
         );
         Ok((method, params))
     }
@@ -796,14 +797,15 @@ impl TaskConnection {
                 events,
                 command,
                 "invalid_request",
-                "恢复执行必须通过会话执行通道。",
+                Diagnostic::ResumeChannel,
             );
             return;
         }
         let (method, params) = match self.request(&command) {
             Ok(request) => request,
             Err(error) => {
-                failed(events, command, "invalid_request", &error.to_string());
+                let diagnostic = error.downcast::<Diagnostic>().unwrap_or(Diagnostic::RequestEncoding);
+                failed(events, command, "invalid_request", diagnostic);
                 return;
             }
         };
@@ -812,7 +814,7 @@ impl TaskConnection {
                 events,
                 command,
                 "busy",
-                "已有任务操作正在处理，请稍后刷新。",
+                Diagnostic::Busy,
             );
             return;
         }
@@ -820,7 +822,7 @@ impl TaskConnection {
             Ok(request) => request,
             Err(_) => {
                 self.pending.store(false, Ordering::Release);
-                failed(events, command, "invalid_request", "任务请求无法编码。");
+                failed(events, command, "invalid_request", Diagnostic::RequestEncoding);
                 return;
             }
         };
@@ -849,7 +851,7 @@ impl TaskConnection {
                             &callback_events,
                             callback_command,
                             "invalid_response",
-                            "任务响应无效，请刷新当前任务。",
+                            Diagnostic::InvalidResponse,
                         ),
                     },
                     Err(error) => {
@@ -869,8 +871,8 @@ impl TaskConnection {
                             &callback_events,
                             callback_command,
                             &code,
-                            super::deerflow_failure_message(&error)
-                                .unwrap_or("任务操作未完成，请刷新状态后重试。"),
+                            super::deerflow_failure_diagnostic(&error)
+                                .unwrap_or(Diagnostic::Retry),
                         );
                     }
                 }
@@ -883,7 +885,7 @@ impl TaskConnection {
                 events,
                 command,
                 "connection_closed",
-                "任务连接已断开，请重新连接后刷新。",
+                Diagnostic::TaskDisconnected,
             );
             return;
         }
@@ -897,7 +899,7 @@ impl TaskConnection {
                     &events,
                     command,
                     "timeout",
-                    "任务操作等待超时，实际结果尚未确认。请刷新状态后再操作。",
+                    Diagnostic::Timeout,
                 );
             }
         })
@@ -922,7 +924,8 @@ impl TaskConnection {
         let request = match request {
             Ok(request) => request,
             Err(error) => {
-                failed(events, command, "invalid_request", &error.to_string());
+                let diagnostic = error.downcast::<Diagnostic>().unwrap_or(Diagnostic::RequestEncoding);
+                failed(events, command, "invalid_request", diagnostic);
                 return;
             }
         };
@@ -931,7 +934,7 @@ impl TaskConnection {
                 events,
                 command,
                 "busy",
-                "当前会话仍在执行，请先处理已有审批或等待执行结束。",
+                Diagnostic::ChatBusy,
             );
             return;
         }
@@ -974,8 +977,8 @@ impl TaskConnection {
                                 &mut stream,
                                 callback_command,
                                 &error.code.to_string(),
-                                super::deerflow_failure_message(&error)
-                                    .unwrap_or("执行未能恢复，请查看此对话中的最新执行状态。"),
+                                super::deerflow_failure_diagnostic(&error)
+                                    .unwrap_or(Diagnostic::ResumeFailed),
                             );
                         }
                     }
@@ -993,8 +996,8 @@ impl TaskConnection {
                                 &callback_events,
                                 callback_command,
                                 &error.code.to_string(),
-                                super::deerflow_failure_message(&error)
-                                    .unwrap_or("执行未能恢复，请查看此对话中的最新执行状态。"),
+                                super::deerflow_failure_diagnostic(&error)
+                                    .unwrap_or(Diagnostic::ResumeFailed),
                             );
                         }
                     }
@@ -1010,7 +1013,7 @@ impl TaskConnection {
                 &mut stream_state.lock(),
                 command,
                 "connection_closed",
-                "恢复执行时连接已断开。请重新连接此对话，查看最新执行状态。",
+                Diagnostic::ResumeConnection,
             );
         }
     }
@@ -1120,15 +1123,15 @@ mod tests {
                 expected_version: 4,
             },
         };
-        failed_resume(&events, &mut stream, command, "-32014", "搜索配置校验失败");
+        failed_resume(&events, &mut stream, command, "-32014", Diagnostic::SearchInvalid);
         assert!(stream.deerflow_tasks.as_ref().unwrap().parked.is_none());
         let events: Vec<_> = received.try_iter().collect();
         assert!(matches!(events.as_slice(), [
             DriverEvent::DeerFlowTasks(Event::Failed { .. }),
-            DriverEvent::Error(message),
+            DriverEvent::Diagnostic(Diagnostic::SearchInvalid),
             DriverEvent::TurnFinished { success: false, .. },
             DriverEvent::DeerFlowTasks(Event::Invalidated { connection_id, session_id, status: None }),
-        ] if message == "搜索配置校验失败" && connection_id == "connection" && session_id == "session"));
+        ] if connection_id == "connection" && session_id == "session"));
     }
 
     #[test]
@@ -1271,7 +1274,6 @@ mod tests {
                         &SessionId::new("session"),
                         "old prompt".into(),
                         &[],
-                        false,
                         &requests,
                         &events,
                         "session",

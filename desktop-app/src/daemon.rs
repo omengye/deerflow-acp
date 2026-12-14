@@ -1,7 +1,7 @@
 //! Desktop ownership of the Waku daemon process.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, anyhow, bail};
 
@@ -10,7 +10,50 @@ pub mod connection;
 #[derive(Clone, Default)]
 pub struct StartupConnection {
     pub settings: connection::ConnectionSettings,
-    pub error: Option<String>,
+    pub error: Option<StartupError>,
+}
+
+/// The connection attempt runs once, before the UI has loaded its language.
+/// Share the original causes across windows without capturing translated text.
+#[derive(Clone)]
+pub enum StartupError {
+    Settings(Arc<anyhow::Error>),
+    AddressTokenMissing,
+    Remote(Arc<anyhow::Error>),
+}
+
+impl StartupError {
+    pub fn localized_message(&self) -> String {
+        match self {
+            Self::Settings(cause) => format!("{cause:#}"),
+            Self::AddressTokenMissing => tr!("deerflow.connection.address_token"),
+            Self::Remote(cause) => tr!(
+                "deerflow.connection.remote_failed",
+                error = localized_connection_error(cause)
+            ),
+        }
+    }
+}
+
+/// The client classifies transport failures before presentation. Keep raw
+/// handshake rejections (which can contain peer-controlled text) out of the UI.
+pub(crate) fn localized_connection_error(error: &anyhow::Error) -> String {
+    if error.is::<connection::ConnectionIssue>() {
+        return format!("{error:#}");
+    }
+    match waku_client::DaemonClient::connection_error_category(error) {
+        "protocol_mismatch" => tr!("deerflow.connection.incompatible"),
+        "authentication_rejected" => tr!("deerflow.connection.authentication_rejected"),
+        "handshake_rejected" => tr!("deerflow.connection.handshake_rejected"),
+        "resolve_failed" => tr!("deerflow.connection.resolve_failed"),
+        "connect_timeout" => tr!("deerflow.connection.connect_timeout"),
+        "connect_refused" => tr!("deerflow.connection.connect_refused"),
+        "connect_failed" => tr!("deerflow.connection.connect_failed"),
+        "websocket_upgrade_failed" => tr!("deerflow.connection.websocket_upgrade_failed"),
+        "hello_write_failed" | "hello_read_failed" => tr!("deerflow.connection.hello_failed"),
+        "connection_lost" => tr!("deerflow.connection.connection_lost"),
+        _ => format!("{error:#}"),
+    }
 }
 
 static STARTUP_CONNECTION: OnceLock<StartupConnection> = OnceLock::new();
@@ -24,7 +67,7 @@ pub fn start_process() -> anyhow::Result<waku_client::DaemonSupervisor> {
     let saved = connection::ConnectionSettings::default_path().is_file();
     match connection::ConnectionSettings::load() {
         Ok(settings) => startup.settings = settings,
-        Err(error) => startup.error = Some(format!("{error:#}")),
+        Err(error) => startup.error = Some(StartupError::Settings(Arc::new(error))),
     }
     // Saved UI preferences supersede the legacy environment-only launcher.
     // This also lets Save and Restart leave an old SSH-tunnel launch behind.
@@ -44,7 +87,7 @@ pub fn start_process() -> anyhow::Result<waku_client::DaemonSupervisor> {
                 };
             }
             (Some(_), None) | (None, Some(_)) => {
-                startup.error = Some("服务器地址和 Token 必须同时设置".into());
+                startup.error = Some(StartupError::AddressTokenMissing);
             }
             (None, None) => {}
         }
@@ -59,7 +102,7 @@ pub fn start_process() -> anyhow::Result<waku_client::DaemonSupervisor> {
                 return Ok(daemon);
             }
             Err(error) => {
-                startup.error = Some(format!("远程连接失败，已进入本地设置以便修复：{error:#}"))
+                startup.error = Some(StartupError::Remote(Arc::new(error)))
             }
         }
     }
@@ -87,7 +130,7 @@ pub fn test_connection(settings: &connection::ConnectionSettings) -> anyhow::Res
     client.disconnect();
     match result? {
         waku_client::ResponsePayload::Settings { .. } => Ok(()),
-        _ => Err(anyhow!("服务器返回了不兼容的设置响应")),
+        _ => Err(anyhow!(connection::ConnectionIssue("deerflow.connection.incompatible"))),
     }
 }
 

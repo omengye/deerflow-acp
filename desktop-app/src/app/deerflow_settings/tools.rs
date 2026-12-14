@@ -26,17 +26,17 @@ pub(super) fn index(document: &Value, selected: usize) -> Option<usize> {
 }
 
 pub(super) fn change_membership(document: &mut Value, selected: usize) -> Result<(), String> {
-    let name = *NAMES.get(selected).ok_or("未知工具")?;
+    let name = *NAMES.get(selected).ok_or(crate::i18n::label("deerflow.tools.unknown"))?;
     if let Some(index) = index(document, selected) {
         document["tools"]
             .as_array_mut()
-            .ok_or("工具列表格式无效")?
+            .ok_or(crate::i18n::label("deerflow.tools.invalid_list"))?
             .remove(index);
         return Ok(());
     }
     let descriptors = document["config_schema"]["fields"]
         .as_array()
-        .ok_or("缺少工具字段定义")?;
+        .ok_or(crate::i18n::label("deerflow.tools.no_fields"))?;
     let mut tool = serde_json::Map::new();
     for field in descriptors {
         let Some(key) = field["path"]
@@ -53,14 +53,14 @@ pub(super) fn change_membership(document: &mut Value, selected: usize) -> Result
         }
     }
     if !tool.contains_key("name") {
-        return Err("当前后端没有该工具的配置定义".into());
+        return Err(crate::i18n::label("deerflow.tools.unsupported").into());
     }
     tool.insert("name".into(), json!(name));
     // A re-added entry is a fresh configuration and never borrows hidden keys.
     tool.insert("original_name".into(), json!(""));
     document["tools"]
         .as_array_mut()
-        .ok_or("工具列表格式无效")?
+        .ok_or(crate::i18n::label("deerflow.tools.invalid_list"))?
         .push(Value::Object(tool));
     Ok(())
 }
@@ -76,49 +76,49 @@ pub(super) fn fields(document: &Value, selected: usize) -> Vec<Field> {
     for (key, label, hint, kind) in [
         (
             "https_proxy",
-            "请求代理",
-            "http / https / socks5 / socks5h；支持 $变量名；留空保留已有值",
+            crate::i18n::label("deerflow.search.proxy"),
+            crate::i18n::label("deerflow.tools.proxy_hint"),
             Kind::Text,
         ),
         (
             "clear_https_proxy",
-            "清除已保存代理",
-            "保存时移除代理地址及其中的凭据",
+            crate::i18n::label("deerflow.search.clear_proxy"),
+            crate::i18n::label("deerflow.tools.clear_proxy_hint"),
             Kind::Bool,
         ),
         (
             "executable",
-            "OpenCLI 可执行文件",
-            "留空按默认路径查找；支持 .cmd、绝对路径和环境变量引用",
+            crate::i18n::label("deerflow.tools.opencli"),
+            crate::i18n::label("deerflow.tools.opencli_hint"),
             Kind::Text,
         ),
         (
             "timeout",
-            "调用超时（秒）",
-            "0–120；0 使用默认值：OpenCLI 120，网页抓取 10，搜索 30",
+            crate::i18n::label("deerflow.tools.timeout"),
+            crate::i18n::label("deerflow.tools.timeout_hint"),
             Kind::Integer,
         ),
         (
             "max_results",
-            "最多返回结果",
+            crate::i18n::label("deerflow.tools.max_results"),
             match name {
-                "glob" => "0–1000；0 使用 200",
-                "grep" => "0–500；0 使用 100",
-                "image_search" => "0–50；0 使用 5",
-                _ => "0–20；0 使用 5",
+                "glob" => crate::i18n::label("deerflow.tools.range_1000"),
+                "grep" => crate::i18n::label("deerflow.tools.range_500"),
+                "image_search" => crate::i18n::label("deerflow.tools.range_50"),
+                _ => crate::i18n::label("deerflow.tools.range_20"),
             },
             Kind::Integer,
         ),
         (
             "max_output_chars",
-            "网页正文字符上限",
-            "0–50000；0 使用 4096",
+            crate::i18n::label("deerflow.tools.web_limit"),
+            crate::i18n::label("deerflow.tools.range_50000"),
             Kind::Integer,
         ),
         (
             "allowed_sites",
-            "OpenCLI 站点允许列表",
-            "每行一个站点名；留空使用内置站点列表；[] 表示空列表",
+            crate::i18n::label("deerflow.tools.sites"),
+            crate::i18n::label("deerflow.tools.sites_hint"),
             Kind::Names,
         ),
     ] {
@@ -147,10 +147,10 @@ impl Waku {
             .gap(px(5.0));
         for (index, name) in NAMES.iter().enumerate() {
             if let Some(label) = match index {
-                0 => Some("网页"),
+                0 => Some(crate::i18n::label("deerflow.tools.web")),
                 3 => Some("OpenCLI"),
-                4 => Some("文件"),
-                12 => Some("命令"),
+                4 => Some(crate::i18n::label("deerflow.tools.files")),
+                12 => Some(crate::i18n::label("deerflow.tools.command")),
                 _ => None,
             } {
                 picker = picker.child(
@@ -168,14 +168,14 @@ impl Waku {
                     if index == 0 {
                         format!("{name} · {}", self.current_search_provider_label())
                     } else if configured {
-                        format!("{name} · 已配置参数")
+                        tr!("deerflow.tools.configured", name = name)
                     } else {
                         format!(
                             "{name} · {}",
                             if index <= 3 {
-                                "未配置"
+                                crate::i18n::label("common.unconfigured")
                             } else {
-                                "默认参数"
+                                crate::i18n::label("deerflow.tools.default")
                             }
                         )
                     },
@@ -206,9 +206,9 @@ impl Waku {
         detail = detail.child(df_button(
             "df-tool-membership",
             if configured {
-                "移除所选工具配置"
+                crate::i18n::label("deerflow.tools.remove")
             } else {
-                "添加所选工具配置"
+                crate::i18n::label("deerflow.tools.add")
             },
             !state.can_edit_field("/tools") || !state.errors.is_empty(),
             false,
@@ -244,7 +244,7 @@ impl Waku {
                             .as_str()
                             .is_some_and(|value| !value.is_empty()));
                 detail = detail.child(df_label(
-                    "本地请求代理",
+                    crate::i18n::label("deerflow.tools.local_proxy"),
                     self.deerflow_proxy_source(independent),
                     theme,
                 ));
@@ -255,8 +255,8 @@ impl Waku {
                 .collect::<Vec<_>>();
             if !keys.is_empty() {
                 detail = detail.child(df_label(
-                    "已有凭据或代理",
-                    format!("{} 已配置；留空会保留。", keys.join("、")),
+                    crate::i18n::label("deerflow.tools.stored"),
+                    tr!("deerflow.tools.stored_hint", name = keys.join("、")),
                     theme,
                 ));
             }
@@ -273,8 +273,8 @@ impl Waku {
             .any(|key| tool.get(*key).is_some())
             {
                 detail = detail.child(df_label(
-                    "无额外参数",
-                    "该工具通过下方允许/拒绝列表控制使用权限。",
+                    crate::i18n::label("deerflow.tools.no_options"),
+                    crate::i18n::label("deerflow.tools.list_hint"),
                     theme,
                 ));
             }
@@ -283,7 +283,7 @@ impl Waku {
             for (index, diagnostic) in diagnostics.iter().enumerate() {
                 if let Some(message) = diagnostic.as_str() {
                     detail = detail.child(df_label(
-                        format!("保留的旧配置 {}", index + 1),
+                        tr!("deerflow.tools.legacy", name = index + 1),
                         message.to_owned(),
                         theme,
                     ));
@@ -292,8 +292,8 @@ impl Waku {
         }
         df_group(theme)
             .child(df_label(
-                "工具设置",
-                "选择工具查看配置。搜索服务的切换和凭据保存即时生效。",
+                crate::i18n::label("deerflow.tools.title"),
+                crate::i18n::label("deerflow.tools.hint"),
                 theme,
             ))
             .child(

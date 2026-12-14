@@ -817,6 +817,10 @@ impl ProviderSessionSummary {
 pub struct ProviderSessionHistory {
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// Byte positions of provider-generated media blocks inside imported
+    /// user prompts. Never infer these from the user's own words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub media_offsets: std::collections::BTreeMap<Uuid, Vec<usize>>,
     #[serde(default)]
     pub turns: Vec<AgentTurn>,
 }
@@ -906,6 +910,10 @@ pub struct AgentSession {
     /// table, reattached when the session is hydrated.
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// Byte positions of provider-generated media blocks inside imported
+    /// user prompts. Never infer these from the user's own words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub media_offsets: std::collections::BTreeMap<Uuid, Vec<usize>>,
     #[serde(default)]
     pub transcript_blocks: Vec<TranscriptBlock>,
     #[serde(default)]
@@ -962,6 +970,7 @@ impl AgentSession {
             runtime_event_cursor: None,
             provider_session_id: None,
             messages: Vec::new(),
+            media_offsets: Default::default(),
             transcript_blocks: Vec::new(),
             turns: Vec::new(),
             queued_messages: Vec::new(),
@@ -1002,6 +1011,7 @@ impl AgentSession {
             runtime_event_cursor: None,
             provider_session_id: None,
             messages: Vec::new(),
+            media_offsets: Default::default(),
             transcript_blocks: Vec::new(),
             turns: Vec::new(),
             queued_messages: Vec::new(),
@@ -1050,6 +1060,7 @@ impl AgentSession {
     /// touches those columns, never the untouched detail row.
     pub fn release_transcript(&mut self) {
         self.messages = Vec::new();
+        self.media_offsets.clear();
         self.transcript_blocks = Vec::new();
         self.turns = Vec::new();
         self.queued_messages = Vec::new();
@@ -1534,6 +1545,10 @@ impl AgentSession {
                 .turn_id
                 .is_none_or(|turn_id| retained.contains(&turn_id))
         });
+        if !self.media_offsets.is_empty() {
+            let ids = self.messages.iter().map(|m| m.id).collect::<std::collections::HashSet<_>>();
+            self.media_offsets.retain(|id, _| ids.contains(id));
+        }
         self.transcript_blocks.retain(|block| {
             block
                 .turn_id
@@ -1568,8 +1583,13 @@ impl AgentSession {
         for turn in &mut fork.turns {
             turn.id = turn_ids[&turn.id];
         }
+        let mut media = std::mem::take(&mut fork.media_offsets);
         for message in &mut fork.messages {
+            let original = message.id;
             message.id = Uuid::new_v4();
+            if let Some(offsets) = media.remove(&original) {
+                fork.media_offsets.insert(message.id, offsets);
+            }
             if let Some(turn_id) = message.turn_id {
                 message.turn_id = turn_ids.get(&turn_id).copied();
             }
@@ -1981,6 +2001,8 @@ pub enum DriverEvent {
         success: bool,
         summary: Option<String>,
     },
+    /// A localizable daemon failure. External provider errors keep their original text.
+    Diagnostic(crate::Diagnostic),
     Error(String),
     ProcessExited,
 }

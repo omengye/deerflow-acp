@@ -107,10 +107,153 @@ struct Receipt {
 
 struct Detail {
     evaluation: Evaluation,
+    results: Vec<ResultRow>,
     title: String,
     identity: String,
     progress: String,
     rows: Vec<(String, String)>,
+}
+
+impl Detail {
+    fn new(evaluation: Evaluation, results: Vec<ResultRow>) -> Self {
+        let rows = Self::result_labels(&results);
+        let (title, identity, progress) = Self::headers(&evaluation, rows.len());
+        Self {
+            evaluation,
+            results,
+            title,
+            identity,
+            progress,
+            rows,
+        }
+    }
+
+    fn result_labels(results: &[ResultRow]) -> Vec<(String, String)> {
+        let mut rows = Vec::with_capacity(results.len());
+        for result in results {
+            let checks = result
+                .checks
+                .iter()
+                .map(|check| {
+                    format!(
+                        "{} · {}",
+                        check.id,
+                        if check.passed {
+                            crate::i18n::label("deerflow.probe.passed")
+                        } else {
+                            crate::i18n::label("deerflow.probe.failed")
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            rows.push((
+                tr!(
+                    "deerflow.inspector.case",
+                    case_id = result.case_id,
+                    version = if result.variant == "base" {
+                        crate::i18n::label("deerflow.inspector.base")
+                    } else {
+                        crate::i18n::label("deerflow.inspector.candidate")
+                    },
+                    run = result.repetition,
+                    status = if result.passed {
+                        crate::i18n::label("deerflow.probe.passed")
+                    } else {
+                        crate::i18n::label("deerflow.probe.failed")
+                    }
+                ),
+                tr!(
+                    "deerflow.inspector.details",
+                    status = result.stop_reason,
+                    error = if result.error_code.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", result.error_code)
+                    },
+                    checks = checks,
+                    models = result.model_calls,
+                    tools = result.tool_calls,
+                    input = result.input_tokens,
+                    output = result.output_tokens,
+                    estimate = if result.usage_estimated {
+                        crate::i18n::label("deerflow.tasks.estimated")
+                    } else {
+                        ""
+                    },
+                    elapsed = result.elapsed_millis,
+                    output_hash = &result.output_digest[..16],
+                    trace_hash = &result.trace_digest[..16],
+                    selection =
+                        result
+                            .selection
+                            .as_ref()
+                            .map_or(String::new(), |selection| format!(
+                                "\n{}",
+                                selection.detail()
+                            ))
+                ),
+            ));
+        }
+        rows
+    }
+
+    fn headers(evaluation: &Evaluation, count: usize) -> (String, String, String) {
+        let title = tr!(
+            "deerflow.inspector.job",
+            job = match evaluation.state.as_str() {
+                "queued" => crate::i18n::label("deerflow.inspector.pending"),
+                "running" => crate::i18n::label("deerflow.tasks.running"),
+                "retry" => crate::i18n::label("deerflow.inspector.retry"),
+                "waiting" => crate::i18n::label("deerflow.inspector.blocked"),
+                "completed" => crate::i18n::label("deerflow.tasks.completed"),
+                "failed" => crate::i18n::label("team.status.failed"),
+                "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+                _ => unreachable!(),
+            },
+            attempt = evaluation.attempts,
+            version = evaluation.state_version
+        );
+        let identity = tr!(
+            "deerflow.inspector.identity",
+            evaluation = evaluation.id,
+            job = evaluation.job_id,
+            suite = if evaluation.suite_id.is_empty() {
+                crate::i18n::label("deerflow.inspector.no_suite")
+            } else {
+                &evaluation.suite_id
+            },
+            runner = evaluation.evaluator_identity
+        );
+        let progress = tr!(
+            "deerflow.inspector.summary",
+            status = if evaluation.content_reviewed {
+                crate::i18n::label("deerflow.tasks.completed")
+            } else {
+                crate::i18n::label("deerflow.inspector.incomplete")
+            },
+            count = evaluation.total_results.max(count as u64),
+            result = if evaluation.report.is_null() {
+                crate::i18n::label("deerflow.inspector.partial")
+            } else {
+                crate::i18n::label("deerflow.inspector.complete")
+            },
+            outcome = if evaluation.error_code.is_empty() {
+                String::new()
+            } else {
+                tr!(
+                    "deerflow.inspector.outcome",
+                    outcome = evaluation.error_code
+                )
+            },
+            next = if evaluation.state == "retry" {
+                tr!("deerflow.inspector.next", time = evaluation.retry_at)
+            } else {
+                String::new()
+            }
+        );
+        (title, identity, progress)
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +266,7 @@ pub(super) struct BehaviorInspector {
     result_page: usize,
     result_after: u64,
     result_previous: Vec<u64>,
+    receipts: Vec<Receipt>,
     receipt_rows: Vec<(String, String)>,
     receipts_loaded: bool,
     receipt_after: u64,
@@ -131,6 +275,53 @@ pub(super) struct BehaviorInspector {
 }
 
 impl BehaviorInspector {
+    pub(super) fn refresh_localized_text(&mut self) {
+        if let Some(detail) = &mut self.detail {
+            detail.rows = Detail::result_labels(&detail.results);
+            (detail.title, detail.identity, detail.progress) =
+                Detail::headers(&detail.evaluation, detail.rows.len());
+        }
+        self.receipt_rows = Self::receipt_labels(&self.receipts);
+    }
+
+    fn receipt_labels(receipts: &[Receipt]) -> Vec<(String, String)> {
+        let mut rows = Vec::with_capacity(receipts.len());
+        for receipt in receipts {
+            rows.push((
+                tr!(
+                    "deerflow.inspector.receipt",
+                    sequence = receipt.sequence,
+                    stage = match receipt.stage.as_str() {
+                        "generation" => crate::i18n::label("deerflow.inspector.generation"),
+                        "security" => crate::i18n::label("deerflow.skill_center.safety"),
+                        "quality" => crate::i18n::label("deerflow.inspector.review"),
+                        _ => crate::i18n::label("deerflow.inspector.evaluation"),
+                    },
+                    attempt = receipt.attempt,
+                    status = receipt.day
+                ),
+                tr!(
+                    "deerflow.inspector.usage",
+                    charged = receipt.actual_tokens,
+                    estimate = receipt.estimated_tokens,
+                    input = receipt.input_tokens,
+                    output = receipt.output_tokens,
+                    status = if receipt.state == "reserved" {
+                        crate::i18n::label("deerflow.inspector.estimated")
+                    } else {
+                        crate::i18n::label("deerflow.inspector.settled")
+                    },
+                    source = if receipt.estimated {
+                        crate::i18n::label("deerflow.inspector.conservative")
+                    } else {
+                        crate::i18n::label("deerflow.inspector.provider")
+                    }
+                ),
+            ));
+        }
+        rows
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.pending = None;
@@ -174,7 +365,7 @@ impl BehaviorInspector {
         let proposal = self
             .proposal
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("提案已变化，请刷新"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.inspector.changed")))?;
         anyhow::ensure!(
             self.pending
                 .as_ref()
@@ -182,7 +373,7 @@ impl BehaviorInspector {
                     |(generation, pending)| *generation == self.generation && pending == request
                 )
                 && proposal["id"] == request["proposal_id"],
-            "行为详情请求已过期"
+            crate::i18n::label("deerflow.inspector.expired")
         );
         Ok(proposal)
     }
@@ -191,7 +382,7 @@ impl BehaviorInspector {
         self.check_pending(request)?;
         anyhow::ensure!(
             request["operation"] == "proposal.behavior",
-            "无效的详情操作"
+            crate::i18n::label("deerflow.inspector.invalid_action")
         );
         self.pending = None;
         self.detail = None;
@@ -201,6 +392,7 @@ impl BehaviorInspector {
     }
 
     fn clear_receipts(&mut self) {
+        self.receipts.clear();
         self.receipt_rows.clear();
         self.receipts_loaded = false;
         self.receipt_after = 0;
@@ -213,7 +405,7 @@ impl BehaviorInspector {
         match request["operation"].as_str() {
             Some("proposal.behavior") => self.accept_detail(request, data)?,
             Some("proposal.behavior.receipts") => self.accept_receipts(request, data)?,
-            _ => anyhow::bail!("未知行为详情操作"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.inspector.unknown_action")),
         }
         self.pending = None;
         Ok(())
@@ -222,7 +414,7 @@ impl BehaviorInspector {
     fn accept_detail(&mut self, request: &Value, data: Value) -> anyhow::Result<()> {
         anyhow::ensure!(
             serde_json::to_vec(&data)?.len() <= 1 << 20,
-            "行为详情超过大小限制"
+            crate::i18n::label("deerflow.inspector.oversize")
         );
         let evaluation: Evaluation = serde_json::from_value(data.clone())?;
         let proposal = self.proposal.as_ref().unwrap();
@@ -264,14 +456,14 @@ impl BehaviorInspector {
                 && !evaluation.evaluator_identity.chars().any(char::is_control)
                 && ((evaluation.suite_id.is_empty() && evaluation.suite_digest.is_empty())
                     || (id(&evaluation.suite_id) && digest(&evaluation.suite_digest))),
-            "行为详情身份或状态无效"
+            crate::i18n::label("deerflow.inspector.invalid_identity")
         );
         if let Some(prior) = &self.detail {
             anyhow::ensure!(
                 prior.evaluation.id == evaluation.id
                     && prior.evaluation.job_id == evaluation.job_id
                     && prior.evaluation.state_version <= evaluation.state_version,
-                "行为作业身份变化或状态倒退"
+                crate::i18n::label("deerflow.inspector.job_changed")
             );
         }
         let results: Vec<ResultRow> = if data["results"].is_null() {
@@ -279,15 +471,17 @@ impl BehaviorInspector {
         } else {
             serde_json::from_value(data["results"].clone())?
         };
-        anyhow::ensure!(results.len() <= 100, "行为样例超过数量限制");
+        anyhow::ensure!(
+            results.len() <= 100,
+            crate::i18n::label("deerflow.inspector.limit")
+        );
         let mut unique = HashSet::new();
         let mut cases = HashSet::new();
-        let mut rows = Vec::with_capacity(results.len());
-        for result in results {
+        for result in &results {
             let expected_version = match result.variant.as_str() {
                 "base" => &evaluation.base.version,
                 "candidate" => &evaluation.candidate_version,
-                _ => anyhow::bail!("行为样例版本类型无效"),
+                _ => anyhow::bail!(crate::i18n::label("deerflow.inspector.invalid_variant")),
             };
             anyhow::ensure!(
                 id(&result.case_id)
@@ -328,7 +522,7 @@ impl BehaviorInspector {
                         result.variant.clone(),
                         result.repetition
                     )),
-                "行为样例结果无效或重复"
+                crate::i18n::label("deerflow.inspector.invalid_result")
             );
             cases.insert(result.case_id.clone());
             if let Some(selection) = &result.selection {
@@ -339,26 +533,9 @@ impl BehaviorInspector {
                         && result.model_calls > 0
                         && result.stop_reason == "completed"
                         && matches!(result.error_code.as_str(), "" | "assertion_failed"),
-                    "元数据触发证据不得宣称工具执行或伪造目标"
+                    crate::i18n::label("deerflow.inspector.metadata")
                 );
             }
-            let checks = result
-                .checks
-                .iter()
-                .map(|check| {
-                    format!(
-                        "{}：{}",
-                        check.id,
-                        if check.passed { "通过" } else { "未通过" }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            rows.push((format!("{} · {} · 第 {} 次 · {}",result.case_id,if result.variant == "base" {"基础版本"} else {"候选版本"},result.repetition,if result.passed {"通过"} else {"未通过"}),
-                format!("结束状态 {}{}\n断言：{}\n模型 {} 次 · fixture 工具 {} 次 · 输入 {} / 输出 {} tokens{} · {} ms\n输出摘要 {} · 轨迹摘要 {}（SHA-256 前 16 位）{}",
-                result.stop_reason,if result.error_code.is_empty() {String::new()} else {format!(" · {}",result.error_code)},checks,result.model_calls,result.tool_calls,result.input_tokens,result.output_tokens,
-                if result.usage_estimated {"（估算）"} else {""},result.elapsed_millis,&result.output_digest[..16],&result.trace_digest[..16],
-                result.selection.as_ref().map_or(String::new(), |selection| format!("\n{}", selection.detail())))));
         }
 
         if !evaluation.report.is_null() {
@@ -371,59 +548,9 @@ impl BehaviorInspector {
                     && evaluation.report["evaluator_identity"] == evaluation.evaluator_identity
                     && evaluation.report["suite_id"] == evaluation.suite_id
                     && evaluation.report["suite_digest"] == evaluation.suite_digest,
-                "行为报告与作业身份不一致"
+                crate::i18n::label("deerflow.inspector.mismatch")
             );
         }
-        let title = format!(
-            "行为维护作业 · {} · 尝试 {} · 状态版本 {}",
-            match evaluation.state.as_str() {
-                "queued" => "等待执行",
-                "running" => "执行中",
-                "retry" => "等待重试",
-                "waiting" => "等待条件变化",
-                "completed" => "已完成",
-                "failed" => "失败",
-                "cancelled" => "已取消",
-                _ => unreachable!(),
-            },
-            evaluation.attempts,
-            evaluation.state_version
-        );
-        let identity = format!(
-            "评测 {}\n维护作业 {}\n套件 {}\n执行器身份 {}",
-            evaluation.id,
-            evaluation.job_id,
-            if evaluation.suite_id.is_empty() {
-                "当前目标没有绑定样例套件"
-            } else {
-                &evaluation.suite_id
-            },
-            evaluation.evaluator_identity
-        );
-        let progress = format!(
-            "内容审查{} · 已保存 {} 个版本样例结果。{}{}{}",
-            if evaluation.content_reviewed {
-                "已完成"
-            } else {
-                "尚未完成"
-            },
-            evaluation.total_results.max(rows.len() as u64),
-            if evaluation.report.is_null() {
-                "完整行为报告尚未生成；部分结果不代表评测通过。"
-            } else {
-                "完整报告已生成；刷新提案查看最新审核状态。"
-            },
-            if evaluation.error_code.is_empty() {
-                String::new()
-            } else {
-                format!("\n处理结果：{}", evaluation.error_code)
-            },
-            if evaluation.state == "retry" {
-                format!("\n下次尝试：{}", evaluation.retry_at)
-            } else {
-                String::new()
-            }
-        );
         let after = request["after_result"].as_u64().unwrap_or(0);
         if after == 0 {
             self.result_previous.clear();
@@ -433,13 +560,7 @@ impl BehaviorInspector {
             self.result_previous.push(self.result_after);
         }
         self.result_after = after;
-        self.detail = Some(Detail {
-            evaluation,
-            title,
-            identity,
-            progress,
-            rows,
-        });
+        self.detail = Some(Detail::new(evaluation, results));
         self.absent = false;
         self.result_page = 0;
         self.clear_receipts();
@@ -447,13 +568,12 @@ impl BehaviorInspector {
     }
 
     fn accept_receipts(&mut self, request: &Value, data: Value) -> anyhow::Result<()> {
-        let detail = self
-            .detail
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("请先刷新行为详情"))?;
+        let detail = self.detail.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(crate::i18n::label("deerflow.inspector.refresh_first"))
+        })?;
         anyhow::ensure!(
             data["proposal_id"] == detail.evaluation.proposal_id && data.get("receipts").is_some(),
-            "回执提案身份不一致"
+            crate::i18n::label("deerflow.inspector.receipt_mismatch")
         );
         let receipts: Vec<Receipt> = if data["receipts"].is_null() {
             Vec::new()
@@ -462,11 +582,10 @@ impl BehaviorInspector {
         };
         anyhow::ensure!(
             request["limit"].as_u64() == Some(PAGE_SIZE as u64) && receipts.len() <= PAGE_SIZE,
-            "回执超过分页限制"
+            crate::i18n::label("deerflow.inspector.receipt_limit")
         );
         let after = request["after_sequence"].as_u64().unwrap_or(0);
         let mut last = after;
-        let mut rows = Vec::with_capacity(receipts.len());
         let mut ids = HashSet::new();
         for receipt in &receipts {
             anyhow::ensure!(
@@ -494,58 +613,34 @@ impl BehaviorInspector {
                     ]
                     .iter()
                     .all(|v| *v <= i64::MAX as u64),
-                "维护回执身份或用量无效"
+                crate::i18n::label("deerflow.inspector.invalid_receipt")
             );
             last = receipt.sequence;
-            rows.push((
-                format!(
-                    "#{} · {} · 尝试 {} · {}",
-                    receipt.sequence,
-                    match receipt.stage.as_str() {
-                        "generation" => "生成",
-                        "security" => "安全审查",
-                        "quality" => "质量审查",
-                        _ => "行为评测",
-                    },
-                    receipt.attempt,
-                    receipt.day
-                ),
-                format!(
-                    "计入 {} tokens · 估计 {} · 输入 {} / 输出 {} · {}{}",
-                    receipt.actual_tokens,
-                    receipt.estimated_tokens,
-                    receipt.input_tokens,
-                    receipt.output_tokens,
-                    if receipt.state == "reserved" {
-                        "已估计"
-                    } else {
-                        "已结算"
-                    },
-                    if receipt.estimated {
-                        "（保守估算）"
-                    } else {
-                        "（提供方用量）"
-                    }
-                ),
-            ));
         }
         anyhow::ensure!(
             data["last_sequence"].as_u64() == Some(last),
-            "维护回执游标不一致"
+            crate::i18n::label("deerflow.inspector.cursor_mismatch")
         );
         if after == 0 {
             self.receipt_previous.clear();
         } else if self.receipt_next == Some(after) && after != self.receipt_after {
-            anyhow::ensure!(self.receipt_previous.len() < 1000, "维护回执页数达到上限");
+            anyhow::ensure!(
+                self.receipt_previous.len() < 1000,
+                crate::i18n::label("deerflow.inspector.page_limit")
+            );
             self.receipt_previous.push(self.receipt_after);
         } else if self.receipt_previous.last() == Some(&after) {
             self.receipt_previous.pop();
         } else {
-            anyhow::ensure!(after == self.receipt_after, "维护回执游标已变化，请刷新");
+            anyhow::ensure!(
+                after == self.receipt_after,
+                crate::i18n::label("deerflow.inspector.cursor_changed")
+            );
         }
         self.receipt_after = after;
         self.receipt_next = (receipts.len() == PAGE_SIZE).then_some(last);
-        self.receipt_rows = rows;
+        self.receipt_rows = Self::receipt_labels(&receipts);
+        self.receipts = receipts;
         self.receipts_loaded = true;
         Ok(())
     }
@@ -564,8 +659,16 @@ impl Waku {
         let unavailable = state.busy() || state.applying() || state.status["running"] != true;
         let mut group = div().flex().flex_col().gap(px(6.0));
         for (key, label, operation) in [
-            ("detail", "刷新行为评测详情", "proposal.behavior"),
-            ("proposal", "刷新提案验证状态", "proposal.get"),
+            (
+                "detail",
+                crate::i18n::label("deerflow.inspector.refresh"),
+                "proposal.behavior",
+            ),
+            (
+                "proposal",
+                crate::i18n::label("deerflow.inspector.refresh_proposal"),
+                "proposal.get",
+            ),
         ] {
             let id = proposal["id"].clone();
             group = group.child(df_button(
@@ -591,8 +694,8 @@ impl Waku {
         }
         if browser.absent {
             group = group.child(df_label(
-                "没有行为评测记录",
-                "此提案未建立行为评测作业；已完成的内容审查仍可在上方查看。",
+                crate::i18n::label("deerflow.inspector.no_record"),
+                crate::i18n::label("deerflow.inspector.absent"),
                 theme,
             ));
         }
@@ -603,19 +706,23 @@ impl Waku {
                     detail.progress.clone(),
                     theme,
                 ))
-                .child(df_label("评测作业身份", detail.identity.clone(), theme));
+                .child(df_label(
+                    crate::i18n::label("deerflow.inspector.job_identity"),
+                    detail.identity.clone(),
+                    theme,
+                ));
             for (title, text) in &detail.rows {
                 group = group.child(df_label(title.clone(), text.clone(), theme));
             }
             for (key, label, after) in [
                 (
                     "previous",
-                    "样例上一页",
+                    crate::i18n::label("deerflow.inspector.previous_case"),
                     browser.result_previous.last().copied(),
                 ),
                 (
                     "next",
-                    "样例下一页",
+                    crate::i18n::label("deerflow.inspector.next_case"),
                     detail
                         .evaluation
                         .has_more_results
@@ -628,18 +735,26 @@ impl Waku {
                 }));
             }
             group = group.child(df_label(
-                "维护作业用量回执",
-                "同一作业可能包含生成、内容审查与行为评测调用，分别记录实际用量。",
+                crate::i18n::label("deerflow.inspector.receipts"),
+                crate::i18n::label("deerflow.inspector.receipt_hint"),
                 theme,
             ));
             for (key, label, after) in [
-                ("refresh", "刷新用量回执", Some(0)),
+                (
+                    "refresh",
+                    crate::i18n::label("deerflow.inspector.refresh_receipts"),
+                    Some(0),
+                ),
                 (
                     "previous",
-                    "回执上一页",
+                    crate::i18n::label("deerflow.inspector.previous_receipt"),
                     browser.receipt_previous.last().copied(),
                 ),
-                ("next", "回执下一页", browser.receipt_next),
+                (
+                    "next",
+                    crate::i18n::label("deerflow.inspector.next_receipt"),
+                    browser.receipt_next,
+                ),
             ] {
                 let id = proposal["id"].clone();
                 group = group.child(df_button(SharedString::from(format!("df-behavior-receipts-{key}")),label,unavailable || after.is_none() || state.skill_browser.review_stale,false,theme,cx,move |this,_,cx| {
@@ -648,8 +763,8 @@ impl Waku {
             }
             if browser.receipts_loaded && browser.receipt_rows.is_empty() {
                 group = group.child(df_label(
-                    "本页没有维护回执",
-                    "可能尚未调用模型，或已到达回执末页。",
+                    crate::i18n::label("deerflow.inspector.no_receipts"),
+                    crate::i18n::label("deerflow.inspector.last_page"),
                     theme,
                 ));
             }
@@ -705,17 +820,53 @@ mod tests {
     }
 
     #[test]
+    fn deerflow_inspector_language_switch_keeps_evidence_and_receipt_cursor() {
+        use crate::i18n::{AppLanguage, set_language};
+        if !crate::app::tests::locale_test_child() {
+            return;
+        }
+        let (mut browser, proposal) = loaded();
+        let (request, data) = receipts(&proposal, 1, PAGE_SIZE);
+        browser.begin(&request);
+        browser.accept(&request, data).unwrap();
+        let (request, data) = receipts(&proposal, PAGE_SIZE as u64 + 1, 1);
+        browser.begin(&request);
+        browser.accept(&request, data).unwrap();
+        for (language, case, label) in [
+            (AppLanguage::SimplifiedChinese, "候选版本", "行为评测"),
+            (
+                AppLanguage::English,
+                "Candidate version",
+                "Behavior evaluation",
+            ),
+        ] {
+            set_language(language);
+            browser.refresh_localized_text();
+            assert!(browser.matches(&proposal));
+            assert!(browser.detail.as_ref().unwrap().rows[0].0.contains(case));
+            assert!(browser.receipt_rows[0].0.contains(label));
+            assert_eq!(browser.receipt_after, PAGE_SIZE as u64);
+            assert_eq!(browser.receipt_previous, vec![0]);
+            assert_eq!(browser.receipt_next, None);
+        }
+    }
+
+    #[test]
     fn deerflow_behavior_inspector_partial_failure_keeps_evidence_without_passing_review() {
         let (browser, proposal) = loaded();
         let detail = browser.detail.as_ref().unwrap();
         assert!(browser.matches(&proposal));
-        assert!(detail.title.contains("失败"));
-        assert!(detail.progress.contains("部分结果不代表评测通过"));
+        assert!(detail.title.contains("Failed"));
+        assert!(
+            detail
+                .progress
+                .contains("Partial results cannot establish a pass")
+        );
         assert!(detail.progress.contains("deferred_capacity"));
         assert_eq!(detail.rows.len(), 1);
-        assert!(detail.rows[0].0.contains("候选版本"));
-        assert!(detail.rows[0].1.contains("references：未通过"));
-        assert!(detail.rows[0].1.contains("（估算）"));
+        assert!(detail.rows[0].0.contains("Candidate version"));
+        assert!(detail.rows[0].1.contains("references · Failed"));
+        assert!(detail.rows[0].1.contains("(estimated)"));
         assert!(browser.proposal.as_ref().unwrap()["evaluation"].is_null());
     }
 
@@ -751,8 +902,12 @@ mod tests {
             assert_eq!(outcome.is_ok(), mode == "valid", "{mode}");
             if mode == "valid" {
                 let detail = browser.detail.as_ref().unwrap();
-                assert!(detail.rows[0].1.contains("未加载正文、未执行工具"));
-                assert!(detail.rows[0].1.contains("不是质量确认"));
+                assert!(
+                    detail.rows[0]
+                        .1
+                        .contains("No skill content was loaded or tools run")
+                );
+                assert!(detail.rows[0].1.contains("Quality is unconfirmed"));
             }
         }
     }

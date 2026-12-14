@@ -45,7 +45,7 @@ fn supplier_groups(document: &Value) -> Vec<(String, Vec<Choice<'_>>)> {
     for model in configured_models(document) {
         let models = groups.entry(model.provider_id).or_insert_with(|| {
             let name = if model.provider_id.is_empty() {
-                "独立模型"
+                crate::i18n::label("deerflow.default_model.standalone")
             } else {
                 model.provider_name
             };
@@ -97,9 +97,9 @@ impl RenderOnce for DefaultModelPicker {
                     let key = model.key.to_owned();
                     let selected = model.key == current;
                     let detail = if model.model_id.is_empty() {
-                        format!("本地名称　{}", model.key)
+                        tr!("deerflow.default_model.local_name", name = model.key)
                     } else {
-                        format!("模型 ID　{}", model.model_id)
+                        tr!("deerflow.default_model.model_id", model = model.model_id)
                     };
                     let focus = window.use_keyed_state(
                         SharedString::from(format!("df-default-focus-{key}")),
@@ -156,7 +156,7 @@ impl RenderOnce for DefaultModelPicker {
             }
             let clear = df_button(
                 "df-default-clear",
-                "不指定默认模型",
+                crate::i18n::label("deerflow.default_model.none"),
                 disabled,
                 current.is_empty(),
                 theme,
@@ -165,7 +165,7 @@ impl RenderOnce for DefaultModelPicker {
             )
             .debug_selector(|| "df-default-clear".into())
             .role(gpui::Role::RadioButton)
-            .aria_label("不指定默认模型")
+            .aria_label(crate::i18n::label("deerflow.default_model.none"))
             .aria_toggled(current.is_empty().into());
             rows.child(
                 div()
@@ -189,7 +189,7 @@ impl RenderOnce for DefaultModelPicker {
             )
             .id("df-default-picker")
             .role(gpui::Role::RadioGroup)
-            .aria_label("默认聊天模型")
+            .aria_label(crate::i18n::label("deerflow.essentials.default_model"))
         })
     }
 }
@@ -237,7 +237,7 @@ mod tests {
                 ),
                 ("Relay (a)", vec![("a1", "Chat")]),
                 ("missing", vec![("old", "local")]),
-                ("独立模型", vec![("legacy", "legacy")]),
+                (crate::i18n::label("deerflow.default_model.standalone"), vec![("legacy", "legacy")]),
             ]
         );
         assert!(supplier_groups(&json!({"models":[]})).is_empty());

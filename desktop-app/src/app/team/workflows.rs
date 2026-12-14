@@ -40,8 +40,14 @@ impl Workflows {
             cursor: 0,
             detail: None,
             dialog: None,
-            title: cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("任务名称")),
-            reply_input: cx.new(|cx| TextInput::new(window, cx).placeholder("输入你的回答")),
+            title: cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .tab_stop(0)
+                    .localized_placeholder("deerflow.team.task_hint")
+            }),
+            reply_input: cx.new(|cx| {
+                TextInput::new(window, cx).localized_placeholder("deerflow.team.reply_hint")
+            }),
             pending_reply: None,
             reply_drafts: HashMap::new(),
             drafts: HashMap::new(),
@@ -62,7 +68,7 @@ impl Workflows {
                 id.clone(),
                 vec![UserInputQuestion {
                     id: id.clone(),
-                    header: "需要补充信息".into(),
+                    header: crate::i18n::label("deerflow.team.more").into(),
                     question: text.to_owned(),
                     options: Vec::new(),
                     multi_select: false,
@@ -100,7 +106,7 @@ impl TeamWorkbench {
             &self.active_members(),
         )?;
         if ids.is_empty() && self.needs_reselection() {
-            return Err("原参与成员已离开，请重新选择本轮成员".to_owned());
+            return Err(crate::i18n::label("deerflow.team.choose_again").to_owned());
         }
         Ok(ids)
     }
@@ -322,12 +328,12 @@ impl Waku {
             return;
         }
         if tw.profiles.is_empty() {
-            tw.error = Some("请先在团队设置中配置运行节点".to_owned());
+            tw.error = Some(crate::i18n::label("deerflow.team.setup_first").to_owned());
             cx.notify();
             return;
         }
         if replying && tw.needs_reselection() {
-            tw.error = Some("原参与成员已离开，请重新选择成员并发送新消息".to_owned());
+            tw.error = Some(crate::i18n::label("deerflow.team.send_again").to_owned());
             cx.notify();
             return;
         }
@@ -376,9 +382,9 @@ impl Waku {
             let result: anyhow::Result<client::SubmittedPlan> = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team"))?;
+                    let bin = paths.agent_team_bin.ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.not_found"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     if matches!(
                         supervisor.snapshot().0,
@@ -425,7 +431,7 @@ impl Waku {
                         if let Some(reply) = &mut tw.work.pending_reply {
                             reply.delivery = AnswerDelivery::Editing;
                         }
-                        tw.error = Some(format!("发送失败：{e}"));
+                        tw.error = Some(tr!("deerflow.team.send_failed", e = e));
                         cx.notify();
                     }
                 }
@@ -526,7 +532,7 @@ impl Waku {
                 "completed" | "failed" | "cancelled" | "needs_reply"
             )
         {
-            self.show_toast("请先取消任务，等待所有步骤结束后再删除");
+            self.show_toast(crate::i18n::label("deerflow.team.cancel_first"));
             cx.notify();
             return;
         }
@@ -553,7 +559,7 @@ impl Waku {
             .trim()
             .to_owned();
         if !delete && (title.is_empty() || title.chars().count() > 80) {
-            self.show_toast("请输入 1 至 80 个字符的任务名称");
+            self.show_toast(crate::i18n::label("deerflow.team.name_length"));
             cx.notify();
             return;
         }
@@ -588,27 +594,28 @@ impl Waku {
         let profile = profile.to_owned();
         let run = run.to_owned();
         tw.error = None;
-        tw.notice = Some("正在重新连接本地后台…".into());
+        tw.notice = Some(crate::i18n::label("deerflow.team.reconnecting").into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result: anyhow::Result<()> = cx
                 .background_executor()
                 .spawn(async move {
                     let doc = TeamConfigDoc::load(&config)?;
-                    let member = doc
-                        .profiles
-                        .get(&profile)
-                        .ok_or_else(|| anyhow::anyhow!("成员配置已更改，请刷新团队"))?;
+                    let member = doc.profiles.get(&profile).ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.member_changed"))
+                    })?;
                     let configured = config
                         .parent()
-                        .ok_or_else(|| anyhow::anyhow!("团队配置路径无效"))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(crate::i18n::label("deerflow.team.config_path"))
+                        })?
                         .join(&member.desktop_root);
                     if member.desktop_root.is_empty()
                         || !member.remote_url.is_empty()
                         || configured.canonicalize()?
                             != waku_protocol::identity::portable_root().canonicalize()?
                     {
-                        anyhow::bail!("该成员使用其他后台，请在对应节点重新加载工具授权");
+                        anyhow::bail!(crate::i18n::label("deerflow.team.other_service"));
                     }
                     let request = |operation: &str| -> anyhow::Result<serde_json::Value> {
                         match daemon.request(
@@ -620,12 +627,12 @@ impl Waku {
                             },
                         )? {
                             waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                            _ => anyhow::bail!("本地后台响应异常"),
+                            _ => anyhow::bail!(crate::i18n::label("deerflow.team.bad_response")),
                         }
                     };
                     let status = request("status")?;
                     if status["applying"] == true {
-                        anyhow::bail!("正在应用本地配置，请在完成后重试");
+                        anyhow::bail!(crate::i18n::label("deerflow.team.applying"));
                     }
                     if status["running"] == true {
                         request("stop")?;
@@ -636,14 +643,14 @@ impl Waku {
                         std::thread::sleep(Duration::from_millis(300));
                         status = request("status")?;
                     }
-                    if let Some(error) = status["apply_error"].as_str().filter(|e| !e.is_empty()) {
-                        anyhow::bail!("本地后台启动失败：{error}");
+                    if let Some(error) = crate::app::deerflow_settings::localized_apply_error(&status).filter(|e| !e.is_empty()) {
+                        anyhow::bail!(tr!("deerflow.team.startup_failed", error = error));
                     }
                     if status["running"] != true
                         || status["draining"] == true
                         || status["applying"] == true
                     {
-                        anyhow::bail!("后台尚未就绪，请检查服务状态后重试");
+                        anyhow::bail!(crate::i18n::label("deerflow.team.not_ready"));
                     }
                     Ok(())
                 })
@@ -655,7 +662,7 @@ impl Waku {
                 }
                 tw.notice = None;
                 match result {
-                    Err(err) => tw.error = Some(format!("重新连接失败：{err}")),
+                    Err(err) => tw.error = Some(tr!("deerflow.team.reconnect_failed", err = err)),
                     Ok(()) if tw.selected_task_root == root => {
                         this.control_team_turn("retry", run, index, attempt, cx);
                     }
@@ -728,9 +735,9 @@ impl Waku {
                 .background_executor()
                 .spawn(async move {
                     let cli = TeamCliClient::new(
-                        paths
-                            .agent_team_bin
-                            .ok_or_else(|| anyhow::anyhow!("未找到 agent-team"))?,
+                        paths.agent_team_bin.ok_or_else(|| {
+                            anyhow::anyhow!(crate::i18n::label("deerflow.team.not_found"))
+                        })?,
                         paths.config_path,
                         load_tokens(&paths.tokens_path).unwrap_or_default(),
                     );
@@ -745,7 +752,7 @@ impl Waku {
                 if let Err(e) = result {
                     tw.work.dialog = None;
                     tw.error = Some(e.to_string());
-                    this.show_toast(format!("团队任务操作失败：{e}"));
+                    this.show_toast(tr!("deerflow.team.task_failed", e = e));
                     cx.notify();
                     return;
                 }

@@ -40,20 +40,34 @@ struct StoredCredential {
     value: String,
 }
 
+// Configuration can be read before the window restores its locale. Keep the
+// key in the error chain so both startup and interactive validation use the
+// language that is active when the diagnostic is displayed.
+#[derive(Debug)]
+pub(super) struct ConnectionIssue(pub(super) &'static str);
+
+impl fmt::Display for ConnectionIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(crate::i18n::label(self.0))
+    }
+}
+
+impl std::error::Error for ConnectionIssue {}
+
 pub fn normalize_address(address: &str) -> anyhow::Result<String> {
-    let mut url = url::Url::parse(address.trim()).context("服务器地址格式无效")?;
+    let mut url = url::Url::parse(address.trim()).context(ConnectionIssue("deerflow.connection.invalid_address"))?;
     if !matches!(url.scheme(), "ws" | "wss") || url.host().is_none() {
-        bail!("服务器地址必须以 ws:// 或 wss:// 开头，并包含主机地址");
+        bail!(ConnectionIssue("deerflow.connection.scheme"));
     }
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("请在 Token 输入框填写凭据，服务器地址不能包含凭据、查询参数或片段");
+        bail!(ConnectionIssue("deerflow.connection.no_credentials"));
     }
     if !matches!(url.path(), "" | "/" | "/v1" | "/v1/") || url.port() == Some(0) {
-        bail!("服务器地址只支持主机、端口及 /v1 路径");
+        bail!(ConnectionIssue("deerflow.connection.path"));
     }
     url.set_path("/v1");
     Ok(url.to_string())
@@ -68,7 +82,7 @@ impl ConnectionSettings {
                 || self.token.len() > 4096
                 || self.token.chars().any(char::is_whitespace)
             {
-                bail!("请填写有效的服务器 Token，Token 不能包含空白字符");
+                bail!(ConnectionIssue("deerflow.connection.invalid_token"));
             }
         }
         Ok(settings)
@@ -88,13 +102,13 @@ impl ConnectionSettings {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
             }
-            Err(error) => return Err(error).context("无法读取服务器连接设置"),
+            Err(error) => return Err(error).context(ConnectionIssue("deerflow.connection.read_failed")),
         };
         if bytes.len() > 64 * 1024 {
-            bail!("服务器连接设置文件过大");
+            bail!(ConnectionIssue("deerflow.connection.oversize"));
         }
         let stored: StoredSettings =
-            serde_json::from_slice(&bytes).context("服务器连接设置损坏")?;
+            serde_json::from_slice(&bytes).context(ConnectionIssue("deerflow.connection.corrupt"))?;
         let token = stored
             .credential
             .map(unprotect)
@@ -121,7 +135,7 @@ impl ConnectionSettings {
                 .then(|| protect(settings.token.as_bytes()))
                 .transpose()?,
         };
-        let directory = path.parent().context("服务器连接设置目录无效")?;
+        let directory = path.parent().context(ConnectionIssue("deerflow.connection.invalid_directory"))?;
         std::fs::create_dir_all(directory)?;
         let temporary = directory.join(format!(".server-connection-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> anyhow::Result<()> {
@@ -143,7 +157,7 @@ impl ConnectionSettings {
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        result.context("无法保存服务器连接设置")
+        result.context(ConnectionIssue("deerflow.connection.save_failed"))
     }
 }
 
@@ -161,19 +175,19 @@ fn protect(bytes: &[u8]) -> anyhow::Result<StoredCredential> {
 fn unprotect(credential: StoredCredential) -> anyhow::Result<String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(credential.value)
-        .context("保存的 Token 已损坏")?;
+        .context(ConnectionIssue("deerflow.connection.corrupt_token"))?;
     #[cfg(windows)]
     let bytes = {
         if credential.protection != "windows-dpapi" {
-            bail!("保存的 Token 不适用于当前系统，请重新填写");
+            bail!(ConnectionIssue("deerflow.connection.incompatible_token"));
         }
         dpapi(&bytes, false)?
     };
     #[cfg(not(windows))]
     if credential.protection != "owner-only-file" {
-        bail!("保存的 Token 不适用于当前系统，请重新填写");
+        bail!(ConnectionIssue("deerflow.connection.incompatible_token"));
     }
-    String::from_utf8(bytes).context("保存的 Token 编码无效")
+    String::from_utf8(bytes).context(ConnectionIssue("deerflow.connection.token_encoding"))
 }
 
 #[cfg(windows)]
@@ -215,7 +229,7 @@ fn dpapi(bytes: &[u8], encrypt: bool) -> anyhow::Result<Vec<u8>> {
     };
     if success == 0 {
         return Err(std::io::Error::last_os_error())
-            .context("无法访问当前 Windows 用户的 Token 加密凭据");
+            .context(ConnectionIssue("deerflow.connection.windows_credentials"));
     }
     let result =
         unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };

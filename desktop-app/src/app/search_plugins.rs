@@ -33,19 +33,19 @@ impl SearchPlugins {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         let inputs = [
             cx.new(|cx| {
-                TextInput::new(window, cx).placeholder("实例地址，例如 https://search.example.com")
+                TextInput::new(window, cx).localized_placeholder("deerflow.search.endpoint_placeholder")
             }),
             cx.new(|cx| {
-                let mut input = TextInput::new(window, cx).placeholder("API Key；留空保留已有值");
+                let mut input = TextInput::new(window, cx).localized_placeholder("deerflow.search.key_placeholder");
                 input.set_masked(true, cx);
                 input
             }),
             cx.new(|cx| {
-                let mut input = TextInput::new(window, cx).placeholder("代理地址；留空保留已有值");
+                let mut input = TextInput::new(window, cx).localized_placeholder("deerflow.search.proxy_placeholder");
                 input.set_masked(true, cx);
                 input
             }),
-            cx.new(|cx| TextInput::new(window, cx).placeholder("超时秒数，默认 30")),
+            cx.new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.search.timeout_placeholder")),
         ];
         Self {
             value: Value::Null,
@@ -75,9 +75,9 @@ impl SearchPlugins {
 
 fn state_label(value: &Value) -> &'static str {
     match value["state"].as_str() {
-        Some("verified") => "搜索成功",
-        Some("configured") => "已配置",
-        _ => "待配置",
+        Some("verified") => crate::i18n::label("deerflow.search.verified"),
+        Some("configured") => crate::i18n::label("common.configured"),
+        _ => crate::i18n::label("deerflow.search.pending"),
     }
 }
 
@@ -92,10 +92,10 @@ fn configuration_request(
     let key = key.trim();
     let base_url = base_url.trim();
     if provider == "searxng" && base_url.is_empty() {
-        return Err("请填写 SearXNG 实例地址；Key 可以留空。");
+        return Err(crate::i18n::label("deerflow.search.instance_required"));
     }
     if provider != "searxng" && key.is_empty() && !key_configured {
-        return Err("请填写 API Key。");
+        return Err(crate::i18n::label("deerflow.search.key_required"));
     }
     Ok(
         json!({"provider":provider,"expected_revision":revision,"make_default":make_default,"api_key":key,"base_url":base_url}),
@@ -135,7 +135,7 @@ impl Waku {
                         waku_client::Command::DeerFlow { operation, input },
                     )? {
                         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("无法读取搜索服务配置"),
+                        _ => anyhow::bail!(crate::i18n::label("deerflow.search.load_failed")),
                     }
                 })
                 .await;
@@ -272,7 +272,7 @@ impl Waku {
                 .content()
                 .parse::<u64>();
             let Ok(timeout @ 1..=120) = timeout else {
-                self.search_plugins.error = Some("超时必须为 1–120 的整数。".into());
+                self.search_plugins.error = Some(crate::i18n::label("deerflow.search.invalid_timeout").into());
                 self.search_plugins.error_slot = Some(3);
                 cx.notify();
                 return;
@@ -298,7 +298,7 @@ impl Waku {
             .iter()
             .find(|(name, _)| Some(*name) == current)
             .map(|(_, label)| *label)
-            .unwrap_or("未配置")
+            .unwrap_or(crate::i18n::label("common.unconfigured"))
     }
 
     pub(super) fn select_search_plugin(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -350,8 +350,8 @@ impl Waku {
         let disabled = self.search_plugins.requests.mutating();
         let mut panel = div().flex().flex_col().gap(px(12.0)).min_w_0();
         panel = panel.child(df_label(
-            format!("当前使用：{}", self.current_search_provider_label()),
-            "选择已配置的服务立即生效；首次配置后保存并启用。无需重启。",
+            tr!("deerflow.search.current", provider = self.current_search_provider_label()),
+            crate::i18n::label("deerflow.search.selection_hint"),
             theme,
         ));
         panel = panel.child(div().flex().flex_wrap().gap(px(6.0)).children(
@@ -371,7 +371,7 @@ impl Waku {
         if let Some(provider) = &self.search_plugins.configuring {
             let configured = self.search_plugins.provider(provider)["api_key_configured"] == true;
             panel = panel.child(df_label(
-                "代理配置",
+                crate::i18n::label("deerflow.search.proxy_settings"),
                 self.deerflow_proxy_source(
                     self.search_plugins.provider(provider)["https_proxy_configured"] == true,
                 ),
@@ -380,8 +380,8 @@ impl Waku {
             if provider == "searxng" {
                 panel = panel
                     .child(df_label(
-                        "实例地址",
-                        "必填，例如 https://search.example.com",
+                        crate::i18n::label("deerflow.search.instance"),
+                        crate::i18n::label("deerflow.search.instance_hint"),
                         theme,
                     ))
                     .child(self.search_plugins.inputs[0].clone())
@@ -390,16 +390,16 @@ impl Waku {
             panel = panel
                 .child(df_label(
                     if provider == "searxng" {
-                        "Key（选填）"
+                        crate::i18n::label("deerflow.search.optional_key")
                     } else {
                         "API Key"
                     },
                     if configured {
-                        "已保存；留空保留已有密钥。"
+                        crate::i18n::label("deerflow.search.key_saved")
                     } else if provider == "searxng" {
-                        "实例无需认证时留空。"
+                        crate::i18n::label("deerflow.search.no_auth")
                     } else {
-                        "必填。"
+                        crate::i18n::label("common.required")
                     },
                     theme,
                 ))
@@ -407,7 +407,7 @@ impl Waku {
                 .children(self.render_search_field_error(1, theme));
             panel = panel.child(df_button(
                 "search-advanced",
-                "高级设置",
+                crate::i18n::label("deerflow.search.advanced"),
                 disabled,
                 self.search_plugins.advanced,
                 theme,
@@ -420,23 +420,23 @@ impl Waku {
             if self.search_plugins.advanced {
                 if provider != "searxng" {
                     panel = panel
-                        .child(df_label("服务地址", "默认使用官方服务地址。", theme))
+                        .child(df_label(crate::i18n::label("deerflow.search.endpoint"), crate::i18n::label("deerflow.search.endpoint_hint"), theme))
                         .child(self.search_plugins.inputs[0].clone())
                         .children(self.render_search_field_error(0, theme));
                 }
                 panel = panel
                     .child(df_label(
-                        "请求代理",
-                        "留空保留已有代理；支持 http、https、socks5 和 socks5h。",
+                        crate::i18n::label("deerflow.search.proxy"),
+                        crate::i18n::label("deerflow.search.proxy_hint"),
                         theme,
                     ))
                     .child(self.search_plugins.inputs[2].clone())
-                    .child(df_label("超时（秒）", "1–120，默认 30。", theme))
+                    .child(df_label(crate::i18n::label("deerflow.search.timeout"), crate::i18n::label("deerflow.search.timeout_hint"), theme))
                     .child(self.search_plugins.inputs[3].clone())
                     .children(self.render_search_field_error(3, theme))
                     .child(df_button(
                         "search-clear-proxy",
-                        "清除已保存代理",
+                        crate::i18n::label("deerflow.search.clear_proxy"),
                         disabled,
                         self.search_plugins.clear_proxy,
                         theme,
@@ -448,7 +448,7 @@ impl Waku {
                     ));
                 if provider == "searxng" {
                     panel = panel
-                        .child(df_label("认证方式", "填写 Key 后使用所选请求头。", theme))
+                        .child(df_label(crate::i18n::label("deerflow.search.authentication"), crate::i18n::label("deerflow.search.authentication_hint"), theme))
                         .child(
                             div().flex().flex_wrap().gap(px(6.0)).children(
                                 [("Authorization", "Bearer Key"), ("X-API-Key", "X-API-Key")]
@@ -471,7 +471,7 @@ impl Waku {
                         )
                         .child(df_button(
                             "search-clear-key",
-                            "清除已保存 Key",
+                            crate::i18n::label("deerflow.search.clear_key"),
                             disabled,
                             self.search_plugins.clear_key,
                             theme,
@@ -486,9 +486,9 @@ impl Waku {
             panel = panel.child(df_button(
                 "search-save",
                 if disabled {
-                    "正在保存…"
+                    crate::i18n::label("common.saving")
                 } else {
-                    "保存并启用"
+                    crate::i18n::label("deerflow.search.enable")
                 },
                 disabled,
                 false,
@@ -497,7 +497,7 @@ impl Waku {
                 |this, _, cx| this.save_search_plugin(cx),
             ));
         } else {
-            panel = panel.child(df_label("搜索服务", "正在读取配置…", theme));
+            panel = panel.child(df_label(crate::i18n::label("deerflow.search.title"), crate::i18n::label("deerflow.search.loading"), theme));
         }
         if let Some(error) = &self.search_plugins.error
             && self.search_plugins.error_slot.is_none()
@@ -512,7 +512,7 @@ impl Waku {
         panel
             .child(df_button(
                 "search-refresh",
-                "重新读取",
+                crate::i18n::label("deerflow.search.reload"),
                 self.search_plugins.requests.refresh_disabled(),
                 false,
                 theme,
@@ -528,11 +528,11 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut panel = div().flex().flex_col().gap(px(10.0)).child(df_label(
-            "网页抓取服务",
-            "与搜索服务分别保存，选择后立即生效。DeepSeek Fetch 使用 DeepSeek 搜索服务的代理配置；本地抓取使用下方的请求代理或统一代理。",
+            crate::i18n::label("deerflow.search.fetch_title"),
+            crate::i18n::label("deerflow.search.fetch_hint"),
             theme,
         ));
-        for (provider, label) in [("local", "本地抓取"), ("deepseek", "DeepSeek Fetch")] {
+        for (provider, label) in [("local", crate::i18n::label("deerflow.search.local_fetch")), ("deepseek", "DeepSeek Fetch")] {
             panel = panel.child(df_button(SharedString::from(format!("search-fetch-{provider}")), label,
                 self.search_plugins.requests.mutating() || !self.search_plugins.loaded,
                 self.search_plugins.value["fetch_provider"] == provider, theme, cx,
@@ -578,11 +578,11 @@ impl Waku {
                     div()
                         .text_size(sp(12.5))
                         .text_color(theme.text_secondary)
-                        .child("搜索服务尚未配置"),
+                        .child(crate::i18n::label("deerflow.search.unconfigured")),
                 )
                 .child(df_button(
                     "search-open-settings",
-                    "前往设置",
+                    crate::i18n::label("deerflow.search.open"),
                     false,
                     false,
                     theme,

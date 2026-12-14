@@ -73,28 +73,29 @@ pub(super) fn evidence(model: &Value) -> Support {
 pub(super) fn setting_hint(model: &Value) -> String {
     if !protocol_eligible(model) {
         return if model["supports_image_generation"] == true {
-            "当前配置冲突：请选择 OpenAI 兼容提供商和 Responses 接口，或关闭图片生成后保存。".into()
+            crate::i18n::label("deerflow.images.conflict").into()
         } else {
-            "此功能需要 OpenAI 兼容提供商和 Responses 接口；自动协议不会启用 Responses。".into()
+            crate::i18n::label("deerflow.images.requires").into()
         };
     }
     let description = match evidence(model) {
-        Support::Supported => format!(
-            "OpenAI 官方工具文档已确认此模型支持（核验于 {REVIEWED}，{}）；当前账号权限仍以服务商为准。",
-            SOURCE
+        Support::Supported => tr!(
+                "deerflow.images.supported",
+                REVIEWED = REVIEWED,
+                source = SOURCE
                 .trim_start_matches("https://")
                 .split('/')
                 .next()
                 .unwrap_or_default()
-        ),
+            ),
         Support::Unsupported => {
-            "这是专用图片模型，请在模型 ID 中选择支持图片生成工具的聊天模型。".into()
+            crate::i18n::label("deerflow.images.image_only").into()
         }
         Support::Unknown => {
-            "无法自动确认当前端点和模型的图片生成能力；可按服务商说明手动开启。".into()
+            crate::i18n::label("deerflow.images.unknown").into()
         }
     };
-    format!("{description} 开启后可生成和修改图片，按服务商规则计费。")
+    tr!("deerflow.images.hint", description = description)
 }
 
 #[cfg(test)]

@@ -2468,39 +2468,39 @@ impl Waku {
         let phase = self.deerflow_settings.service_phase();
         let (label, icon_path, icon_color) = match phase {
             deerflow_settings::DeerFlowServicePhase::Unknown => {
-                ("ACP 检测中", "icons/loader-circle.svg", theme.text_tertiary)
+                (crate::i18n::label("deerflow.acp.detecting"), "icons/loader-circle.svg", theme.text_tertiary)
             }
             deerflow_settings::DeerFlowServicePhase::Starting => (
-                "ACP 启动中",
+                crate::i18n::label("deerflow.acp.starting"),
                 "icons/loader-circle.svg",
                 theme.text_secondary,
             ),
             deerflow_settings::DeerFlowServicePhase::Warming => {
-                ("ACP 预热中", "icons/loader-circle.svg", theme.warning)
+                (crate::i18n::label("deerflow.acp.warming"), "icons/loader-circle.svg", theme.warning)
             }
             deerflow_settings::DeerFlowServicePhase::Ready => {
-                ("ACP 已就绪", "icons/check.svg", theme.success)
+                (crate::i18n::label("deerflow.acp.ready"), "icons/check.svg", theme.success)
             }
             deerflow_settings::DeerFlowServicePhase::Applying => (
-                "ACP 应用中",
+                crate::i18n::label("deerflow.acp.applying"),
                 "icons/loader-circle.svg",
                 theme.text_secondary,
             ),
             deerflow_settings::DeerFlowServicePhase::Stopping => (
-                "ACP 停止中",
+                crate::i18n::label("deerflow.acp.stopping"),
                 "icons/loader-circle.svg",
                 theme.text_secondary,
             ),
             deerflow_settings::DeerFlowServicePhase::Failed => {
                 let label = if self.deerflow_settings.startup_failed() {
-                    "ACP 启动失败"
+                    crate::i18n::label("deerflow.acp.start_failed")
                 } else {
-                    "ACP 操作失败"
+                    crate::i18n::label("deerflow.acp.failed")
                 };
                 (label, "icons/alert.svg", theme.danger)
             }
             deerflow_settings::DeerFlowServicePhase::Stopped => {
-                ("ACP 未启动", "icons/alert.svg", theme.text_tertiary)
+                (crate::i18n::label("deerflow.acp.stopped"), "icons/alert.svg", theme.text_tertiary)
             }
         };
         let indicator = if matches!(
@@ -2537,7 +2537,7 @@ impl Waku {
                 .focus_visible(|style| style.border_1().border_color(theme.accent))
                 .hover(|style| style.bg(theme.overlay_strong))
                 .active(|style| style.bg(theme.overlay_strong))
-                .tooltip(Tooltip::text("点击打开 DeerFlow 设置"))
+                .tooltip(Tooltip::text(crate::i18n::label("deerflow.acp.open_settings")))
                 .child(indicator)
                 .child(label)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2568,7 +2568,7 @@ impl Waku {
             .and_then(|chat| {
                 self.deerflow_tasks.get(&chat.id).and_then(|b| b.external_activity_label())
                     .or_else(|| matches!(chat.status, SessionStatus::Working | SessionStatus::Connecting)
-                        .then(|| "工作中".to_owned()))
+                        .then(|| crate::i18n::label("deerflow.acp.working").to_owned()))
             });
         let left_window_controls = (!self.sidebar_visible)
             .then(|| {

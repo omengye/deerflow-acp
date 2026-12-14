@@ -306,7 +306,7 @@ pub(super) fn render_message_footer(
                 .tooltip(Tooltip::text(if action.preparing {
                     tr_cow!("session.forking_task")
                 } else if !action.enabled {
-                    std::borrow::Cow::Borrowed("请先连接运行时确认分叉/回退能力；当前尚未确认支持")
+                    std::borrow::Cow::Borrowed(crate::i18n::label("deerflow.composer.history_capability"))
                 } else {
                     tr_cow!("session.fork_task")
                 }));
@@ -368,7 +368,7 @@ pub(super) fn render_message_footer(
                 .tooltip(Tooltip::text(if action.enabled {
                     tr_cow!("session.revert_to_here")
                 } else {
-                    std::borrow::Cow::Borrowed("请先连接运行时确认分叉/回退能力；当前尚未确认支持")
+                    std::borrow::Cow::Borrowed(crate::i18n::label("deerflow.composer.history_capability"))
                 }))
                 .when(action.enabled, |element| {
                     element

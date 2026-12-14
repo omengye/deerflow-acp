@@ -10,15 +10,15 @@ fn identity(value: &str) -> bool {
 
 fn status_label(status: &str) -> Option<&'static str> {
     Some(match status {
-        "pending" => "等待执行",
-        "running" => "执行中",
-        "suspending" => "暂停中",
-        "waiting_input" => "等待输入",
-        "resuming" => "恢复中",
-        "completed" => "已完成",
-        "failed" => "失败",
-        "cancelled" => "已取消",
-        "needs_reconciliation" => "已中断 · 结果尚不确定",
+        "pending" => crate::i18n::label("deerflow.inspector.pending"),
+        "running" => crate::i18n::label("deerflow.tasks.running"),
+        "suspending" => crate::i18n::label("deerflow.missing.pausing"),
+        "waiting_input" => crate::i18n::label("deerflow.channels.waiting_input"),
+        "resuming" => crate::i18n::label("deerflow.missing.resuming"),
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "failed" => crate::i18n::label("team.status.failed"),
+        "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+        "needs_reconciliation" => crate::i18n::label("deerflow.tasks.interrupted"),
         _ => return None,
     })
 }
@@ -43,7 +43,7 @@ impl TaskTarget {
                 && self.report_revision <= 1000
                 && chrono::DateTime::parse_from_rfc3339(&self.created_at).is_ok()
                 && status_label(&self.status).is_some(),
-            "缺失能力报告的任务身份、状态或时间无效"
+            crate::i18n::label("deerflow.missing.invalid_task")
         );
         Ok(())
     }
@@ -99,7 +99,7 @@ impl MissingReport {
                     _ => false,
                 }
                 && chrono::DateTime::parse_from_rfc3339(&self.created_at).is_ok(),
-            "缺失能力报告的身份、修订或内容无效"
+            crate::i18n::label("deerflow.missing.invalid_report")
         );
         Ok(())
     }
@@ -260,12 +260,12 @@ impl MissingBrowser {
         let target = self
             .selected
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("请先选择真实任务"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.missing.select")))?;
         anyhow::ensure!(
             target.matches(request)
                 && self.session_id.as_deref() == Some(&target.root_session_id)
                 && self.requested_generation == Some(self.selection_generation),
-            "会话或任务已变化，请重新选择并刷新"
+            crate::i18n::label("deerflow.missing.changed")
         );
         Ok(target)
     }
@@ -279,17 +279,19 @@ impl MissingBrowser {
                     #[serde(default)]
                     next_cursor: String,
                 }
-                let session = self
-                    .session_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("请选择 DeerFlow 会话"))?;
+                let session = self.session_id.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.tasks.select_chat"))
+                })?;
                 anyhow::ensure!(
                     request["session_id"] == session
                         && self.requested_generation == Some(self.selection_generation),
-                    "任务列表所属会话已变化"
+                    crate::i18n::label("deerflow.missing.session_changed")
                 );
                 let page: Page = serde_json::from_value(data)?;
-                anyhow::ensure!(page.targets.len() <= PAGE_SIZE, "任务列表超过分页限制");
+                anyhow::ensure!(
+                    page.targets.len() <= PAGE_SIZE,
+                    crate::i18n::label("deerflow.missing.limit")
+                );
                 for target in &page.targets {
                     target.validate(session)?;
                 }
@@ -303,7 +305,7 @@ impl MissingBrowser {
                             chrono::DateTime::parse_from_rfc3339(&rows[1].created_at).unwrap();
                         left > right || (left == right && rows[0].root_id > rows[1].root_id)
                     }),
-                    "任务列表顺序无效"
+                    crate::i18n::label("deerflow.missing.order")
                 );
                 let selected_update = if let Some(selected) = &self.selected {
                     if let Some(updated) = page
@@ -314,7 +316,7 @@ impl MissingBrowser {
                         anyhow::ensure!(
                             selected.same_identity(updated)
                                 && updated.report_revision >= selected.report_revision,
-                            "任务身份或报告修订已变化"
+                            crate::i18n::label("deerflow.missing.revision_changed")
                         );
                         Some(updated.clone())
                     } else {
@@ -351,7 +353,7 @@ impl MissingBrowser {
                 anyhow::ensure!(
                     snapshot.root_id == target.root_id
                         && snapshot.root_session_id == target.root_session_id,
-                    "当前报告不属于所选任务"
+                    crate::i18n::label("deerflow.missing.wrong_task")
                 );
                 let revision = if let Some(report) = &snapshot.report {
                     report.validate(target)?;
@@ -361,7 +363,7 @@ impl MissingBrowser {
                 };
                 anyhow::ensure!(
                     revision >= target.report_revision,
-                    "报告修订已变化，请刷新任务列表"
+                    crate::i18n::label("deerflow.missing.refresh_tasks")
                 );
                 if revision != target.report_revision {
                     self.history.clear();
@@ -386,20 +388,20 @@ impl MissingBrowser {
                     page.revisions.len() <= PAGE_SIZE
                         && page.current_revision <= 1000
                         && page.current_revision >= target.report_revision,
-                    "报告历史修订无效"
+                    crate::i18n::label("deerflow.missing.invalid_revision")
                 );
                 for report in &page.revisions {
                     report.validate(target)?;
                     anyhow::ensure!(
                         report.revision <= page.current_revision,
-                        "报告修订超出当前版本"
+                        crate::i18n::label("deerflow.missing.newer_revision")
                     );
                 }
                 anyhow::ensure!(
                     page.revisions
                         .windows(2)
                         .all(|rows| rows[0].revision < rows[1].revision),
-                    "报告历史顺序无效"
+                    crate::i18n::label("deerflow.missing.history_order")
                 );
                 let changed = page.current_revision != target.report_revision;
                 self.history_nav
@@ -420,10 +422,9 @@ impl MissingBrowser {
                     replayed: bool,
                 }
                 let receipt: Receipt = serde_json::from_value(data)?;
-                let pending = self
-                    .pending_submit
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("报告回执缺少原请求身份"))?;
+                let pending = self.pending_submit.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.missing.missing_request"))
+                })?;
                 receipt.report.validate(&pending.target)?;
                 anyhow::ensure!(
                     pending.request == *request
@@ -440,27 +441,27 @@ impl MissingBrowser {
                         && receipt.current_revision <= 1000
                         && (receipt.replayed
                             || receipt.current_revision == receipt.report.revision),
-                    "报告回执与原请求不一致"
+                    crate::i18n::label("deerflow.missing.receipt_mismatch")
                 );
-                self.last_result = Some(format!(
-                    "{}修订 {} 已确认；服务当前修订 {}。\n会话 {} · 任务 {} · 运行 {}。刷新任务及当前报告后继续。",
-                    if receipt.replayed {
-                        "原请求重放："
+                self.last_result = Some(tr!(
+                    "deerflow.missing.confirmed",
+                    label = if receipt.replayed {
+                        crate::i18n::label("deerflow.feedback.replayed")
                     } else {
-                        "报告"
+                        crate::i18n::label("deerflow.missing.report")
                     },
-                    receipt.report.revision,
-                    receipt.current_revision,
-                    receipt.report.root_session_id,
-                    receipt.report.root_id,
-                    receipt.report.run_id
+                    revision = receipt.report.revision,
+                    current = receipt.current_revision,
+                    chat = receipt.report.root_session_id,
+                    task = receipt.report.root_id,
+                    run = receipt.report.run_id
                 ));
                 self.pending_submit = None;
                 // A replay can return an older revision. It is a receipt, never
                 // the current report, even if the same task is still selected.
                 self.invalidate();
             }
-            _ => anyhow::bail!("无法识别缺失能力报告操作"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.missing.invalid_action")),
         }
         Ok(())
     }
@@ -504,12 +505,19 @@ impl Waku {
         let browser = &state.skill_browser.missing;
         let unavailable = state.busy() || state.applying() || state.status["running"] != true;
         let editable = state.missing_editable();
-        let mut group = df_group(theme).child(df_label("报告缺失的技能能力",
-            "针对真实任务记录缺少的可复用能力，无需该任务读取过技能。报告尚未评估归因，提交后不会自动生成或发布技能。", theme));
+        let mut group = df_group(theme).child(df_label(
+            crate::i18n::label("deerflow.missing.title"),
+            crate::i18n::label("deerflow.missing.hint"),
+            theme,
+        ));
         if let Some(result) = &browser.last_result {
-            group = group.child(df_label("提交回执", result.clone(), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.feedback.receipt"),
+                result.clone(),
+                theme,
+            ));
         }
-        group = group.child(df_button("df-missing-targets-refresh", "刷新当前聊天的任务", unavailable, false, theme, cx,
+        group = group.child(df_button("df-missing-targets-refresh", crate::i18n::label("deerflow.missing.refresh"), unavailable, false, theme, cx,
             |this, _, cx| {
                 this.deerflow_sync_missing_session(cx);
                 if let Some(session_id) = this.deerflow_settings.skills_session_id.clone() {
@@ -523,29 +531,29 @@ impl Waku {
         else {
             return group
                 .child(df_label(
-                    "尚未选定 DeerFlow 会话",
-                    "打开一个已建立 DeerFlow 原生会话的聊天，再刷新任务。草稿会保留。",
+                    crate::i18n::label("deerflow.missing.no_chat"),
+                    crate::i18n::label("deerflow.missing.open_hint"),
                     theme,
                 ))
                 .into_any_element();
         };
         group = group.child(df_label(
-            format!("报告所属聊天：{}", state.skills_session_title),
-            format!("原生会话 {session_id}"),
+            tr!("deerflow.missing.chat", name = state.skills_session_title),
+            tr!("deerflow.missing.native", session_id = session_id),
             theme,
         ));
         if browser.targets_stale {
             group = group.child(df_label(
-                "任务列表需要刷新",
-                "会话或服务已变化，已撤销原任务的提交条件；说明草稿保留。",
+                crate::i18n::label("deerflow.missing.refresh_needed"),
+                crate::i18n::label("deerflow.missing.stale"),
                 theme,
             ));
         }
         if browser.targets_loaded {
             if browser.targets.is_empty() {
                 group = group.child(df_label(
-                    "暂无可报告任务",
-                    "此会话尚无已被服务接受的任务；执行任务后刷新。",
+                    crate::i18n::label("deerflow.missing.no_tasks"),
+                    crate::i18n::label("deerflow.missing.empty_hint"),
                     theme,
                 ));
             }
@@ -556,7 +564,8 @@ impl Waku {
                     format!(
                         "{} · {} · {}",
                         target.created_at,
-                        status_label(&target.status).unwrap_or("未知"),
+                        status_label(&target.status)
+                            .unwrap_or(crate::i18n::label("common.unknown_value")),
                         target.root_id
                     ),
                     unavailable || browser.targets_stale,
@@ -585,8 +594,8 @@ impl Waku {
                 cx,
             ));
             group = group.child(df_label(
-                "按任务创建时间显示",
-                "状态指原始根任务，不代表全部子任务结果。新任务请从第一页刷新。",
+                crate::i18n::label("deerflow.missing.order_time"),
+                crate::i18n::label("deerflow.missing.status_hint"),
                 theme,
             ));
         }
@@ -594,21 +603,30 @@ impl Waku {
             return group.into_any_element();
         };
         group = group.child(df_label(
-            "当前报告对应的任务",
-            format!(
-                "{} · {}\n任务 {} · 运行 {}\n已观察报告修订 {} · 尚未评估归因",
-                target.created_at,
-                status_label(&target.status).unwrap_or("未知"),
-                target.root_id,
-                target.root_run_id,
-                target.report_revision
+            crate::i18n::label("deerflow.missing.target"),
+            tr!(
+                "deerflow.missing.task",
+                time = target.created_at,
+                status = status_label(&target.status)
+                    .unwrap_or(crate::i18n::label("common.unknown_value")),
+                task = target.root_id,
+                run = target.root_run_id,
+                revision = target.report_revision
             ),
             theme,
         ));
         let mut actions = div().flex().flex_wrap().gap(px(6.0));
         for (suffix, label, operation) in [
-            ("current", "刷新当前报告", "skill.missing.get"),
-            ("history", "刷新报告历史", "skill.missing.history"),
+            (
+                "current",
+                crate::i18n::label("deerflow.missing.refresh_current"),
+                "skill.missing.get",
+            ),
+            (
+                "history",
+                crate::i18n::label("deerflow.missing.refresh_history"),
+                "skill.missing.history",
+            ),
         ] {
             let mut request = target.request(operation);
             if operation == "skill.missing.history" {
@@ -627,25 +645,29 @@ impl Waku {
         group = group.child(actions);
         if browser.snapshot_ready {
             if let Some(report) = &browser.current {
-                group = group.child(render_report(report, "当前报告", theme));
+                group = group.child(render_report(
+                    report,
+                    crate::i18n::label("deerflow.missing.current"),
+                    theme,
+                ));
             } else {
                 group = group.child(df_label(
-                    "此任务尚无报告",
-                    "提交后记录第一版缺失能力说明。",
+                    crate::i18n::label("deerflow.missing.no_report"),
+                    crate::i18n::label("deerflow.missing.first_hint"),
                     theme,
                 ));
             }
         } else {
             group = group.child(df_label(
-                "提交前刷新当前报告",
-                "核对服务上的当前修订后再提交；说明草稿已保留。",
+                crate::i18n::label("deerflow.missing.refresh_before"),
+                crate::i18n::label("deerflow.missing.check_hint"),
                 theme,
             ));
         }
         group = group
             .child(df_label(
-                "缺失能力说明",
-                "最多 2000 UTF-8 字节。描述任务中缺少的可复用方法、知识或工具用法。",
+                crate::i18n::label("deerflow.missing.description"),
+                crate::i18n::label("deerflow.missing.instructions"),
                 theme,
             ))
             .child(
@@ -662,8 +684,10 @@ impl Waku {
                     .bg(theme.inset)
                     .child(state.missing_input.clone()),
             );
-        for (withdrawn, label) in [(false, "提交缺失能力报告"), (true, "撤回当前报告")]
-        {
+        for (withdrawn, label) in [
+            (false, crate::i18n::label("deerflow.missing.submit")),
+            (true, crate::i18n::label("deerflow.missing.withdraw")),
+        ] {
             group = group.child(df_button(
                 SharedString::from(format!("df-missing-submit-{withdrawn}")),
                 label,
@@ -688,35 +712,40 @@ impl Waku {
         }
         if browser.summary.len() > 2000 {
             group = group.child(df_label(
-                "说明过长",
-                format!(
-                    "当前 {} UTF-8 字节，上限 2000。草稿已保留。",
-                    browser.summary.len()
-                ),
+                crate::i18n::label("deerflow.missing.too_long"),
+                tr!("deerflow.feedback.length", bytes = browser.summary.len()),
                 theme,
             ));
         }
         if target.report_revision >= 999 {
             group = group.child(df_label(
-                "已达到报告修订上限",
-                "最后一条修订仅用于撤回；全部历史仍可查看。",
+                crate::i18n::label("deerflow.missing.revision_limit"),
+                crate::i18n::label("deerflow.missing.last_revision"),
                 theme,
             ));
         }
         if browser.history_loaded {
             group = group.child(df_label(
-                "报告历史",
-                format!(
-                    "查询时当前修订 {}；同一任务的修订替换原判断。",
-                    browser.history_revision
+                crate::i18n::label("deerflow.missing.history"),
+                tr!(
+                    "deerflow.missing.history_hint",
+                    revision = browser.history_revision
                 ),
                 theme,
             ));
             if browser.history.is_empty() {
-                group = group.child(df_label("暂无报告历史", "此任务还没有提交过报告。", theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.missing.no_history"),
+                    crate::i18n::label("deerflow.missing.none"),
+                    theme,
+                ));
             }
             for report in &browser.history {
-                group = group.child(render_report(report, "历史报告", theme));
+                group = group.child(render_report(
+                    report,
+                    crate::i18n::label("deerflow.missing.past"),
+                    theme,
+                ));
             }
             group = group.child(self.render_skill_page_nav(
                 "missing-history",
@@ -732,21 +761,22 @@ impl Waku {
 
 fn render_report(report: &MissingReport, title: &str, theme: Theme) -> AnyElement {
     df_label(
-        format!(
-            "{title} · 修订 {} · {}",
-            report.revision,
-            if report.kind == "withdrawn" {
-                "已撤回"
+        tr!(
+            "deerflow.feedback.revision",
+            title = title,
+            revision = report.revision,
+            time = if report.kind == "withdrawn" {
+                crate::i18n::label("deerflow.feedback.withdrawn")
             } else {
-                "能力缺失"
+                crate::i18n::label("deerflow.missing.capability")
             }
         ),
-        format!(
-            "{}\n{} · 操作者报告 · 尚未评估归因{}",
-            report.summary,
-            report.created_at,
-            if report.summary_redacted {
-                " · 敏感内容已脱敏"
+        tr!(
+            "deerflow.missing.detail",
+            summary = report.summary,
+            status = report.created_at,
+            redacted = if report.summary_redacted {
+                crate::i18n::label("deerflow.feedback.redacted")
             } else {
                 ""
             }
@@ -846,7 +876,13 @@ mod tests {
         browser.accept(&original, replay).unwrap();
         assert!(browser.current.is_none());
         assert!(!browser.snapshot_ready);
-        assert!(browser.last_result.as_ref().unwrap().contains("原请求重放"));
+        assert!(
+            browser
+                .last_result
+                .as_ref()
+                .unwrap()
+                .contains("Replayed request")
+        );
         assert_eq!(browser.session_id.as_deref(), Some("session-two"));
         assert!(browser.pending_submit.is_none());
         assert!(!browser.can_begin(&original));

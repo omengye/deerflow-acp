@@ -1578,7 +1578,7 @@ fn render_image(url: &str, alt: &str, ctx: &Ctx) -> AnyElement {
             .items_center()
             .justify_center()
             .text_color(ctx.palette.ghost)
-            .child("图片加载中…")
+            .child(crate::i18n::label("deerflow.preview.image_loading"))
             .into_any_element();
     }
     let image = match ctx

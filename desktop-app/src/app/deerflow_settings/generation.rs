@@ -81,7 +81,7 @@ impl Job {
                 && timestamp(&self.created_at)
                 && (self.deadline.is_empty() || timestamp(&self.deadline))
                 && (self.retry_at.is_empty() || timestamp(&self.retry_at)),
-            "生成作业响应缺少有效身份、版本或状态"
+            crate::i18n::label("deerflow.generation.invalid_job")
         );
         Ok(())
     }
@@ -187,10 +187,17 @@ fn valid_head(head: &Head) -> bool {
 
 impl GenerationBrowser {
     pub(super) fn status_summary(&self) -> Option<String> {
-        self.status.as_ref().map(|status| format!(
-            "草稿生成{} · 可授权目标来源 {} 个。生成产出请展开学习与生成详情查看作业；正式采用还需审核或满足自动补丁条件。",
-            if status.enabled { "已启用" } else { "关闭" }, status.sources.len()
-        ))
+        self.status.as_ref().map(|status| {
+            tr!(
+                "deerflow.generation.summary",
+                state = if status.enabled {
+                    crate::i18n::label("deerflow.schedules.enabled")
+                } else {
+                    crate::i18n::label("deerflow.team.close")
+                },
+                count = status.sources.len()
+            )
+        })
     }
 
     pub(super) fn creation_retry_previous(&self) -> Option<(String, String)> {
@@ -201,9 +208,12 @@ impl GenerationBrowser {
         .then(|| {
             (
                 job.id.clone(),
-                format!(
-                    "{} / {} · 作业 {} · {}",
-                    job.target.source_id, job.target.name, job.id, job.state
+                tr!(
+                    "deerflow.generation.job",
+                    source = job.target.source_id,
+                    name = job.target.name,
+                    job = job.id,
+                    state = job.state
                 ),
             )
         })
@@ -309,23 +319,22 @@ impl GenerationBrowser {
                             .collect::<HashSet<_>>()
                             .len()
                             == status.sources.len(),
-                    "生成能力响应无效"
+                    crate::i18n::label("deerflow.generation.invalid_capability")
                 );
                 if status.enabled {
-                    let b = status
-                        .policy
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("缺少维护策略"))?;
+                    let b = status.policy.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.generation.missing_policy"))
+                    })?;
                     anyhow::ensure!(
                         !status.sources.is_empty()
                             && (1..=3600).contains(&b.max_job_seconds)
                             && (1..=16).contains(&b.workers),
-                        "维护策略无效"
+                        crate::i18n::label("deerflow.generation.invalid_policy")
                     );
                 } else {
                     anyhow::ensure!(
                         status.sources.is_empty() && status.policy.is_none(),
-                        "关闭的生成能力仍声明授权"
+                        crate::i18n::label("deerflow.generation.invalid_grants")
                     );
                 }
                 if self
@@ -348,7 +357,7 @@ impl GenerationBrowser {
                     prepared.target == requested
                         && valid_target(&prepared.target, true)
                         && valid_head(&prepared.base),
-                    "准备结果与目标不一致"
+                    crate::i18n::label("deerflow.generation.target_mismatch")
                 );
                 if !prepared.overlay_base.is_null() {
                     let overlay = &prepared.overlay_base;
@@ -358,14 +367,14 @@ impl GenerationBrowser {
                             && overlay["name"] == prepared.target.name
                             && overlay["version"].as_str().is_some_and(digest)
                             && overlay["hash"] == overlay["version"],
-                        "内置技能基础版本无效"
+                        crate::i18n::label("deerflow.generation.invalid_base")
                     );
                 }
                 // A service or editor change must not authorize a different draft.
                 anyhow::ensure!(
                     self.target().as_ref() == Some(&requested)
                         && self.preparing_generation == Some(self.edit_generation),
-                    "目标已变化，请重新检查"
+                    crate::i18n::label("deerflow.generation.changed")
                 );
                 self.prepared = Some(prepared);
                 self.preparing_generation = None;
@@ -387,7 +396,7 @@ impl GenerationBrowser {
                             .collect::<HashSet<_>>()
                             .len()
                             == page.jobs.len(),
-                    "作业列表超出限制或重复"
+                    crate::i18n::label("deerflow.generation.invalid_jobs")
                 );
                 for job in &page.jobs {
                     job.validate()?;
@@ -399,7 +408,7 @@ impl GenerationBrowser {
                             request[key]
                                 .as_str()
                                 .is_none_or(|expected| expected == actual),
-                            "作业列表不符合筛选条件"
+                            crate::i18n::label("deerflow.generation.filter_mismatch")
                         );
                     }
                 }
@@ -412,13 +421,16 @@ impl GenerationBrowser {
                 let job: Job = serde_json::from_value(data)?;
                 job.validate()?;
                 if request["operation"] == "skill.generation.get" {
-                    anyhow::ensure!(request["job_id"] == job.id, "作业响应与请求不一致");
+                    anyhow::ensure!(
+                        request["job_id"] == job.id,
+                        crate::i18n::label("deerflow.generation.request_mismatch")
+                    );
                 } else {
                     let target: Target = serde_json::from_value(request["target"].clone())?;
                     let base: Head = serde_json::from_value(request["expected_head"].clone())?;
                     anyhow::ensure!(
                         job.target == target && job.base == base,
-                        "入队响应与原请求不一致"
+                        crate::i18n::label("deerflow.generation.queue_mismatch")
                     );
                     self.prepared = None;
                     self.jobs_stale = true;
@@ -429,7 +441,7 @@ impl GenerationBrowser {
                             prior.target == job.target
                                 && prior.base == job.base
                                 && prior.state_version <= job.state_version,
-                            "作业来源或版本倒退"
+                            crate::i18n::label("deerflow.generation.outdated")
                         );
                     }
                 }
@@ -438,14 +450,17 @@ impl GenerationBrowser {
                 self.selected_stale = false;
             }
             "skill.generation.cancel" => {
-                anyhow::ensure!(data["cancelled"] == true, "取消结果缺少确认");
+                anyhow::ensure!(
+                    data["cancelled"] == true,
+                    crate::i18n::label("deerflow.generation.unconfirmed")
+                );
                 self.selected_stale = true;
                 self.jobs_stale = true;
                 self.prepared = None;
                 self.clear_receipts();
             }
             "skill.generation.receipts" => self.accept_receipts(request, data)?,
-            _ => anyhow::bail!("未知生成操作"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.generation.unknown_action")),
         }
         Ok(())
     }
@@ -454,20 +469,26 @@ impl GenerationBrowser {
         let job = self
             .selected
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("请重新选择作业"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.generation.reselect")))?;
         anyhow::ensure!(
             !self.selected_stale && request["job_id"] == job.id,
-            "回执作业已变化"
+            crate::i18n::label("deerflow.generation.receipt_changed")
         );
         let after = request["after_sequence"].as_u64().unwrap_or(0);
-        anyhow::ensure!(data.get("receipts").is_some(), "响应缺少回执集合");
+        anyhow::ensure!(
+            data.get("receipts").is_some(),
+            crate::i18n::label("deerflow.generation.missing_receipts")
+        );
         // Older hosts serialize an empty slice as null.
         let receipts: Vec<Receipt> = if data["receipts"].is_null() {
             Vec::new()
         } else {
             serde_json::from_value(data["receipts"].clone())?
         };
-        anyhow::ensure!(receipts.len() <= PAGE_SIZE, "回执页面超出限制");
+        anyhow::ensure!(
+            receipts.len() <= PAGE_SIZE,
+            crate::i18n::label("deerflow.generation.receipt_limit")
+        );
         let mut last = after;
         for receipt in &receipts {
             anyhow::ensure!(
@@ -493,23 +514,29 @@ impl GenerationBrowser {
                     ]
                     .iter()
                     .all(|value| *value <= i64::MAX as u64),
-                "回执身份、阶段或序号无效"
+                crate::i18n::label("deerflow.generation.invalid_receipt")
             );
             last = receipt.sequence;
         }
         anyhow::ensure!(
             data["last_sequence"].as_u64() == Some(last),
-            "回执游标不一致"
+            crate::i18n::label("deerflow.generation.invalid_cursor")
         );
         if after == 0 {
             self.receipt_previous.clear();
         } else if self.receipt_next == Some(after) && after != self.receipt_after {
-            anyhow::ensure!(self.receipt_previous.len() < 1000, "分页数量达到上限");
+            anyhow::ensure!(
+                self.receipt_previous.len() < 1000,
+                crate::i18n::label("deerflow.generation.page_limit")
+            );
             self.receipt_previous.push(self.receipt_after);
         } else if self.receipt_previous.last() == Some(&after) {
             self.receipt_previous.pop();
         } else {
-            anyhow::ensure!(after == self.receipt_after, "回执游标已变化，请刷新");
+            anyhow::ensure!(
+                after == self.receipt_after,
+                crate::i18n::label("deerflow.generation.cursor_changed")
+            );
         }
         self.receipt_after = after;
         self.receipt_next = (receipts.len() == PAGE_SIZE).then_some(last);
@@ -567,13 +594,13 @@ impl Waku {
         let unavailable = state.busy() || state.applying() || state.status["running"] != true;
         let editable = state.generation_editable();
         let mut group = df_group(theme).child(df_label(
-            "后台生成技能候选",
-            "生成请求继承主模型并记录使用量。新技能和更新均由宿主验证后自动采用。",
+            crate::i18n::label("deerflow.generation.title"),
+            crate::i18n::label("deerflow.generation.hint"),
             theme,
         ));
         group = group.child(df_button(
             "df-generation-status",
-            "刷新生成能力",
+            crate::i18n::label("deerflow.generation.refresh"),
             unavailable,
             false,
             theme,
@@ -585,25 +612,26 @@ impl Waku {
         let Some(status) = &browser.status else {
             return group
                 .child(df_label(
-                    "尚未确认当前服务能力",
-                    "启动服务并刷新后，可提交请求和查询已有作业。输入草稿会保留。",
+                    crate::i18n::label("deerflow.generation.unconfirmed_service"),
+                    crate::i18n::label("deerflow.generation.start_hint"),
                     theme,
                 ))
                 .into_any_element();
         };
         if let Some(b) = &status.policy {
             group = group.child(df_label(
-                "后台执行策略",
-                format!(
-                    "每批作业 {} 秒 · 并发 {}。调用和 Token 作为使用量统计，无累计额度闸门。",
-                    b.max_job_seconds, b.workers
+                crate::i18n::label("deerflow.generation.execution"),
+                tr!(
+                    "deerflow.generation.policy",
+                    seconds = b.max_job_seconds,
+                    concurrency = b.workers
                 ),
                 theme,
             ));
         } else {
             group = group.child(df_label(
-                "生成已关闭",
-                "仍可查询历史作业；启用需保存并应用生成设置。",
+                crate::i18n::label("deerflow.generation.disabled"),
+                crate::i18n::label("deerflow.generation.enable_hint"),
                 theme,
             ));
         }
@@ -633,14 +661,14 @@ impl Waku {
             }
             group = group
                 .child(df_label(
-                    "目标来源",
-                    "选择当前服务授予生成权限的来源；同名技能按来源区分。",
+                    crate::i18n::label("deerflow.generation.source"),
+                    crate::i18n::label("deerflow.generation.source_hint"),
                     theme,
                 ))
                 .child(sources)
                 .child(df_label(
-                    "技能名称",
-                    "新建或改进现有技能；1–64 位小写字母、数字、单个连字符。",
+                    crate::i18n::label("deerflow.generation.skill"),
+                    crate::i18n::label("deerflow.generation.name_hint"),
                     theme,
                 ))
                 .child(
@@ -648,8 +676,8 @@ impl Waku {
                         .w(px(300.0)),
                 )
                 .child(df_label(
-                    "改进要求",
-                    "说明需要解决的问题和预期行为，最多 4000 UTF-8 字节。",
+                    crate::i18n::label("deerflow.generation.requirements"),
+                    crate::i18n::label("deerflow.generation.requirements_hint"),
                     theme,
                 ))
                 .child(
@@ -669,7 +697,7 @@ impl Waku {
             let prepare = browser.prepare_request();
             group = group.child(df_button(
                 "df-generation-prepare",
-                "检查目标版本",
+                crate::i18n::label("deerflow.generation.check"),
                 !editable || prepare.is_none(),
                 false,
                 theme,
@@ -690,30 +718,30 @@ impl Waku {
             if let Some(prepared) = &browser.prepared {
                 group = group.child(df_label(
                     format!("{} / {}", prepared.target.source_id, prepared.target.name),
-                    format!(
-                        "{} · 状态版本 {} · {}{}",
-                        if prepared.base.exists {
-                            "改进现有技能"
+                    tr!(
+                        "deerflow.skill_center.metadata",
+                        name = if prepared.base.exists {
+                            crate::i18n::label("deerflow.generation.improve")
                         } else {
-                            "创建技能"
+                            crate::i18n::label("deerflow.generation.create")
                         },
-                        prepared.base.state_version,
-                        if prepared.base.version.is_empty() {
-                            "无已发布内容"
+                        version = prepared.base.state_version,
+                        kind = if prepared.base.version.is_empty() {
+                            crate::i18n::label("deerflow.generation.unpublished")
                         } else {
                             &prepared.base.version
                         },
-                        if prepared.overlay_base.is_null() {
+                        source = if prepared.overlay_base.is_null() {
                             ""
                         } else {
-                            " · 内置覆盖"
+                            crate::i18n::label("deerflow.generation.override")
                         }
                     ),
                     theme,
                 ));
                 group = group.child(df_button(
                     "df-generation-enqueue",
-                    "提交候选生成",
+                    crate::i18n::label("deerflow.generation.submit"),
                     !editable,
                     false,
                     theme,
@@ -736,23 +764,23 @@ impl Waku {
                 || !browser.reason.is_empty() && !browser.valid_reason()
             {
                 group = group.child(df_label(
-                    "输入尚不完整",
-                    "检查技能名称和改进要求的格式与长度；草稿仍保留。",
+                    crate::i18n::label("deerflow.generation.incomplete"),
+                    crate::i18n::label("deerflow.generation.input_hint"),
                     theme,
                 ));
             }
             if state.dirty || state.needs_apply {
                 group = group.child(df_label(
-                    "配置尚未应用",
-                    "先保存并应用配置，或重新加载放弃草稿，再提交生成请求。",
+                    crate::i18n::label("deerflow.generation.unapplied"),
+                    crate::i18n::label("deerflow.generation.save_hint"),
                     theme,
                 ));
             }
         }
         let mut filters = div().flex().flex_wrap().gap(px(6.0));
         for (suffix,label,query) in [
-            ("all","刷新全部作业",Some(json!({"operation":"skill.generation.list","limit":PAGE_SIZE}))),
-            ("target","查看此技能作业",browser.target().map(|t|json!({"operation":"skill.generation.list","source_id":t.source_id,"name":t.name,"limit":PAGE_SIZE}))),
+            ("all",crate::i18n::label("deerflow.generation.all"),Some(json!({"operation":"skill.generation.list","limit":PAGE_SIZE}))),
+            ("target",crate::i18n::label("deerflow.generation.for_skill"),browser.target().map(|t|json!({"operation":"skill.generation.list","source_id":t.source_id,"name":t.name,"limit":PAGE_SIZE}))),
         ] {
             filters = filters.child(df_button(SharedString::from(format!("df-generation-list-{suffix}")),label,unavailable || query.is_none(),false,theme,cx,move |this,_,cx|{
                 if let Some(query) = &query { this.deerflow_request("manage",query.clone(),cx); }
@@ -761,14 +789,18 @@ impl Waku {
         group = group.child(filters);
         if browser.jobs_stale {
             group = group.child(df_label(
-                "作业列表需要刷新",
-                "后台进度、服务或来源已变化；刷新后再继续翻页。",
+                crate::i18n::label("deerflow.generation.refresh_jobs"),
+                crate::i18n::label("deerflow.generation.jobs_changed"),
                 theme,
             ));
         }
         if browser.jobs_loaded {
             if browser.jobs.is_empty() {
-                group = group.child(df_label("暂无生成作业", "当前查询没有匹配记录。", theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.generation.empty"),
+                    crate::i18n::label("deerflow.generation.no_matches"),
+                    theme,
+                ));
             }
             for job in &browser.jobs {
                 let id = job.id.clone();
@@ -810,44 +842,56 @@ impl Waku {
                     job.target.name,
                     job_state(&job.state)
                 ),
-                format!(
-                    "作业 {} · 状态版本 {} · 尝试 {} 次 · {}",
-                    job.id,
-                    job.state_version,
-                    job.attempts,
-                    phase_label(&job.phase)
+                tr!(
+                    "deerflow.generation.job_detail",
+                    id = job.id,
+                    version = job.state_version,
+                    attempts = job.attempts,
+                    status = phase_label(&job.phase)
                 ),
                 theme,
             ));
             if !job.error_code.is_empty() {
                 // Error details remain a bounded code; provider text is never
                 // copied into this cached settings projection.
-                group = group.child(df_label("作业结果", error_label(&job.error_code), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.generation.result"),
+                    error_label(&job.error_code),
+                    theme,
+                ));
             }
             if !job.discovery_id.is_empty() {
                 group = group.child(df_label(
-                    "自动选择来源",
-                    format!("自动发现记录 {}。可在自动发现列表查看触发类型及证据；发布遵循审核和自动补丁规则。", job.discovery_id),
+                    crate::i18n::label("deerflow.generation.auto_source"),
+                    tr!("deerflow.generation.discovery", id = job.discovery_id),
                     theme,
                 ));
             }
             if job.deadline != "0001-01-01T00:00:00Z" && !job.deadline.is_empty() {
-                group = group.child(df_label("作业截止时间", job.deadline.clone(), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.generation.deadline"),
+                    job.deadline.clone(),
+                    theme,
+                ));
             }
             if job.state == "retry" {
-                group = group.child(df_label("下次尝试时间", job.retry_at.clone(), theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.generation.next_attempt"),
+                    job.retry_at.clone(),
+                    theme,
+                ));
             }
             if browser.selected_stale {
                 group = group.child(df_label(
-                    "详情需要刷新",
-                    "取消或服务变化后需重新读取作业，旧状态不用于操作。",
+                    crate::i18n::label("deerflow.generation.refresh_required"),
+                    crate::i18n::label("deerflow.generation.reload_hint"),
                     theme,
                 ));
             }
             let id = job.id.clone();
             group = group.child(df_button(
                 "df-generation-get",
-                "刷新作业详情",
+                crate::i18n::label("deerflow.generation.refresh_job"),
                 unavailable,
                 false,
                 theme,
@@ -863,13 +907,13 @@ impl Waku {
             if job.cancellable() {
                 let id = job.id.clone();
                 let version = job.state_version;
-                group = group.child(df_button("df-generation-cancel","取消生成作业",unavailable || browser.selected_stale || state.dirty || state.skill_browser.mutations_pending(),false,theme,cx,move |this,_,cx| {
+                group = group.child(df_button("df-generation-cancel",crate::i18n::label("deerflow.generation.cancel"),unavailable || browser.selected_stale || state.dirty || state.skill_browser.mutations_pending(),false,theme,cx,move |this,_,cx| {
                     this.deerflow_settings.confirm_manage = None;
                     this.deerflow_request("manage", json!({"operation":"skill.generation.cancel","job_id":id,"expected_state_version":version}), cx);
                 }));
                 group = group.child(df_label(
-                    "取消说明",
-                    "停止该作业及尚未完成的候选审核；已发生的维护用量和已发布版本保留。",
+                    crate::i18n::label("deerflow.generation.cancel_title"),
+                    crate::i18n::label("deerflow.generation.cancel_hint"),
                     theme,
                 ));
             }
@@ -877,7 +921,7 @@ impl Waku {
                 let id = job.proposal_id.clone();
                 group = group.child(df_button(
                     "df-generation-proposal",
-                    "查看候选与审核",
+                    crate::i18n::label("deerflow.generation.review"),
                     unavailable || browser.selected_stale,
                     false,
                     theme,
@@ -892,13 +936,21 @@ impl Waku {
                 ));
             }
             for (key, label, after) in [
-                ("refresh", "刷新用量回执", Some(0)),
+                (
+                    "refresh",
+                    crate::i18n::label("deerflow.inspector.refresh_receipts"),
+                    Some(0),
+                ),
                 (
                     "previous",
-                    "回执上一页",
+                    crate::i18n::label("deerflow.inspector.previous_receipt"),
                     browser.receipt_previous.last().copied(),
                 ),
-                ("next", "回执下一页", browser.receipt_next),
+                (
+                    "next",
+                    crate::i18n::label("deerflow.inspector.next_receipt"),
+                    browser.receipt_next,
+                ),
             ] {
                 let id = job.id.clone();
                 group = group.child(df_button(SharedString::from(format!("df-generation-receipts-{key}")),label,unavailable || browser.selected_stale || after.is_none(),false,theme,cx,move |this,_,cx| {
@@ -911,35 +963,35 @@ impl Waku {
             }
             if browser.receipts_loaded && browser.receipts.is_empty() {
                 group = group.child(df_label(
-                    "本页没有调用回执",
-                    "可能尚未调用模型，或已到达回执末页。",
+                    crate::i18n::label("deerflow.generation.empty_receipts"),
+                    crate::i18n::label("deerflow.inspector.last_page"),
                     theme,
                 ));
             }
             for receipt in &browser.receipts {
                 group = group.child(df_label(
-                    format!(
-                        "#{} · {} · 尝试 {} · {}",
-                        receipt.sequence,
-                        stage_label(&receipt.stage),
-                        receipt.attempt,
-                        receipt.day
+                    tr!(
+                        "deerflow.inspector.receipt",
+                        sequence = receipt.sequence,
+                        stage = stage_label(&receipt.stage),
+                        attempt = receipt.attempt,
+                        status = receipt.day
                     ),
-                    format!(
-                        "计入 {} Token · 估计 {} · 输入 {} / 输出 {} · {}{}",
-                        receipt.actual_tokens,
-                        receipt.estimated_tokens,
-                        receipt.input_tokens,
-                        receipt.output_tokens,
-                        if receipt.state == "reserved" {
-                            "已估计"
+                    tr!(
+                        "deerflow.generation.usage",
+                        charged = receipt.actual_tokens,
+                        estimate = receipt.estimated_tokens,
+                        input = receipt.input_tokens,
+                        output = receipt.output_tokens,
+                        status = if receipt.state == "reserved" {
+                            crate::i18n::label("deerflow.inspector.estimated")
                         } else {
-                            "已结算"
+                            crate::i18n::label("deerflow.inspector.settled")
                         },
-                        if receipt.estimated {
-                            "（保守估算）"
+                        source = if receipt.estimated {
+                            crate::i18n::label("deerflow.inspector.conservative")
                         } else {
-                            "（提供方用量）"
+                            crate::i18n::label("deerflow.inspector.provider")
                         }
                     ),
                     theme,
@@ -952,46 +1004,46 @@ impl Waku {
 
 fn job_state(state: &str) -> &'static str {
     match state {
-        "queued" => "等待执行",
-        "running" => "执行中",
-        "retry" => "等待重试",
-        "waiting" => "等待条件变化",
-        "completed" => "审核已完成",
-        "failed" => "失败",
-        "cancelled" => "已取消",
-        _ => "未知",
+        "queued" => crate::i18n::label("deerflow.inspector.pending"),
+        "running" => crate::i18n::label("deerflow.tasks.running"),
+        "retry" => crate::i18n::label("deerflow.inspector.retry"),
+        "waiting" => crate::i18n::label("deerflow.inspector.blocked"),
+        "completed" => crate::i18n::label("deerflow.generation.reviewed"),
+        "failed" => crate::i18n::label("team.status.failed"),
+        "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+        _ => crate::i18n::label("common.unknown_value"),
     }
 }
 fn phase_label(phase: &str) -> &'static str {
     match phase {
-        "generating" => "生成阶段",
-        "validating" => "审查阶段",
-        "review_complete" => "已交给提案流程",
-        _ => "未知阶段",
+        "generating" => crate::i18n::label("deerflow.generation.generating"),
+        "validating" => crate::i18n::label("deerflow.generation.reviewing"),
+        "review_complete" => crate::i18n::label("deerflow.generation.submitted"),
+        _ => crate::i18n::label("deerflow.generation.unknown_stage"),
     }
 }
 fn stage_label(stage: &str) -> &'static str {
     match stage {
-        "generation" => "生成",
-        "security" => "安全审查",
-        "quality" => "质量审查",
-        "behavior" => "行为评测",
-        _ => "未知阶段",
+        "generation" => crate::i18n::label("deerflow.inspector.generation"),
+        "security" => crate::i18n::label("deerflow.skill_center.safety"),
+        "quality" => crate::i18n::label("deerflow.inspector.review"),
+        "behavior" => crate::i18n::label("deerflow.inspector.evaluation"),
+        _ => crate::i18n::label("deerflow.generation.unknown_stage"),
     }
 }
 fn error_label(code: &str) -> &'static str {
     match code {
-        "deferred_capacity" => "等待维护资源恢复。",
-        "base_changed" => "技能基础版本已变化，需要重新检查并提交。",
-        "evidence_changed" => "自动选择依据已撤回、更新或不再可用，后续生成及审查已停止。",
-        "configuration_changed" => "生成或审查模型配置已变化，旧作业不会自动切换模型。",
-        "source_unavailable" => "技能源已不可用或授权已撤销。",
-        "invalid_candidate" => "候选内容无效或未通过审查。",
-        "model_failed" => "模型生成或审查失败，重试已结束。",
-        "job_deadline" => "作业时限已到。",
-        "cancelled" => "作业已请求取消。",
-        "worker_interrupted" => "执行曾被中断，请查看当前状态。",
-        _ => "作业暂时不可用，请查看状态或日志。",
+        "deferred_capacity" => crate::i18n::label("deerflow.generation.waiting"),
+        "base_changed" => crate::i18n::label("deerflow.generation.base_changed"),
+        "evidence_changed" => crate::i18n::label("deerflow.generation.source_withdrawn"),
+        "configuration_changed" => crate::i18n::label("deerflow.generation.model_changed"),
+        "source_unavailable" => crate::i18n::label("deerflow.generation.unavailable"),
+        "invalid_candidate" => crate::i18n::label("deerflow.generation.rejected"),
+        "model_failed" => crate::i18n::label("deerflow.generation.failed"),
+        "job_deadline" => crate::i18n::label("deerflow.generation.expired"),
+        "cancelled" => crate::i18n::label("deerflow.generation.cancelling"),
+        "worker_interrupted" => crate::i18n::label("deerflow.generation.interrupted"),
+        _ => crate::i18n::label("deerflow.generation.job_unavailable"),
     }
 }
 

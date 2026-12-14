@@ -82,9 +82,7 @@ impl TaskBrowser {
         } else if matches!(self.queued_action, Some(Action::BudgetSet { .. })) {
             // A failed poll discards the serial queue. Make the unsent save
             // visible and keep its draft and idempotency key for manual retry.
-            self.budget_state = BudgetLoadState::Error(format!(
-                "前序请求失败，资源上限尚未保存，请重试保存：{message}"
-            ));
+            self.budget_state = BudgetLoadState::Error(tr!("deerflow.budget.previous_failed", message = message));
         }
     }
 
@@ -106,9 +104,9 @@ impl TaskBrowser {
         self.fail_budget_request(
             &action,
             if matches!(action, Action::BudgetSet { .. }) {
-                "保存响应超时，结果尚未确认。可重试保存，或重新读取资源上限确认结果。"
+                crate::i18n::label("deerflow.budget.save_timeout")
             } else {
-                "读取资源上限超时，请重试读取。"
+                crate::i18n::label("deerflow.budget.read_timeout")
             }
             .into(),
         );
@@ -121,7 +119,7 @@ impl TaskBrowser {
         {
             self.budget_open_requested = false;
             self.budget_state =
-                BudgetLoadState::Error("连接等待超时，尚未读取资源上限。请重试。".into());
+                BudgetLoadState::Error(crate::i18n::label("deerflow.budget.connection_timeout").into());
             true
         } else {
             false
@@ -131,7 +129,7 @@ impl TaskBrowser {
 
 fn quota(value: u64) -> String {
     if value == 0 {
-        "不限".into()
+        crate::i18n::label("deerflow.budget.unlimited").into()
     } else {
         value.to_string()
     }
@@ -144,11 +142,11 @@ fn parse_limits(values: [&str; 3], host: &TaskBudget) -> anyhow::Result<TaskBudg
         let value = value.trim();
         anyhow::ensure!(
             !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
-            "请输入非负整数；0 表示继承宿主限额"
+            crate::i18n::label("deerflow.budget.invalid")
         );
         parsed[index] = value
             .parse::<u64>()
-            .map_err(|_| anyhow::anyhow!("预算数值过大"))?;
+            .map_err(|_| anyhow::anyhow!(crate::i18n::label("deerflow.budget.too_large")))?;
         anyhow::ensure!(
             parsed[index]
                 <= if index == 0 {
@@ -156,11 +154,11 @@ fn parse_limits(values: [&str; 3], host: &TaskBudget) -> anyhow::Result<TaskBudg
                 } else {
                     i32::MAX as u64
                 },
-            "预算数值过大"
+            crate::i18n::label("deerflow.budget.too_large")
         );
         anyhow::ensure!(
             caps[index] == 0 || parsed[index] <= caps[index],
-            "任务预算不能超过宿主限额"
+            crate::i18n::label("deerflow.budget.over_limit")
         );
     }
     Ok(TaskBudget {
@@ -182,10 +180,7 @@ impl Waku {
             }
             if matches!(browser.budget_state, BudgetLoadState::Connecting(_)) {
                 browser.budget_open_requested = false;
-                browser.budget_state = BudgetLoadState::Error(format!(
-                    "连接失败，尚未读取资源上限：{}",
-                    message.chars().take(2000).collect::<String>()
-                ));
+                browser.budget_state = BudgetLoadState::Error(tr!("deerflow.budget.connection_failed", error = message.chars().take(2000).collect::<String>()));
             }
         }
     }
@@ -225,16 +220,16 @@ impl Waku {
             .p(px(12.0))
             .child(task_text(
                 if session.conversation_capability == Some(false) {
-                    "当前运行时不支持会话分叉/回退"
+                    crate::i18n::label("deerflow.budget.history_unsupported")
                 } else {
-                    "连接运行时后确认会话分叉/回退能力"
+                    crate::i18n::label("deerflow.budget.check_history")
                 },
                 theme,
             ));
         if session.conversation_capability.is_none() {
             row = row.child(task_button(
                 "df-history-connect",
-                "连接并确认",
+                crate::i18n::label("deerflow.budget.connect"),
                 self.idle_runtime_starts.contains(&id),
                 cx,
                 move |this, _, cx| this.start_idle_runtime(id, cx),
@@ -287,7 +282,7 @@ impl Waku {
                 limits: previous, ..
             }) if previous == &limits => browser.budget_retry.clone().unwrap(),
             Some(_) => {
-                self.show_toast("请先重新加载预算确认上次保存结果，再修改额度");
+                self.show_toast(crate::i18n::label("deerflow.budget.reload_first"));
                 cx.notify();
                 return;
             }
@@ -334,27 +329,27 @@ impl Waku {
             .p(px(12.0))
             .border_b_1()
             .border_color(theme.border);
-        section = section.child(task_text("后续任务资源上限", theme));
+        section = section.child(task_text(crate::i18n::label("deerflow.budget.title"), theme));
         let status = match &browser.budget_state {
             BudgetLoadState::Idle if !can_connect => {
-                Some("尚未开始会话，发送消息后将自动读取资源上限。".to_string())
+                Some(crate::i18n::label("deerflow.budget.no_chat").to_string())
             }
             BudgetLoadState::Connecting(_) => {
-                Some("正在连接会话，连接成功后自动读取资源上限…".to_string())
+                Some(crate::i18n::label("deerflow.budget.connecting").to_string())
             }
             BudgetLoadState::Queued => {
                 Some(if browser.transfer.is_some() || browser.save_selecting {
-                    "等待产物操作完成后读取资源上限…".to_string()
+                    crate::i18n::label("deerflow.budget.waiting_artifact").to_string()
                 } else {
-                    "等待当前请求完成后读取资源上限…".to_string()
+                    crate::i18n::label("deerflow.budget.waiting_read").to_string()
                 })
             }
-            BudgetLoadState::QueuedSave => Some("等待当前请求完成后保存资源上限…".to_string()),
-            BudgetLoadState::Loading => Some("正在读取资源上限…".to_string()),
-            BudgetLoadState::Saving => Some("正在保存后续任务资源上限…".to_string()),
+            BudgetLoadState::QueuedSave => Some(crate::i18n::label("deerflow.budget.waiting_save").to_string()),
+            BudgetLoadState::Loading => Some(crate::i18n::label("deerflow.budget.loading").to_string()),
+            BudgetLoadState::Saving => Some(crate::i18n::label("deerflow.budget.saving").to_string()),
             BudgetLoadState::Error(message) => Some(message.clone()),
             BudgetLoadState::Unsupported => {
-                Some("当前运行时不支持读取或调整会话资源上限。".to_string())
+                Some(crate::i18n::label("deerflow.budget.unsupported").to_string())
             }
             _ => None,
         };
@@ -363,7 +358,7 @@ impl Waku {
         }
         if let Some(snapshot) = &browser.budget {
             if let Some(inputs) = &browser.budget_inputs {
-                for (index, label) in ["累计 Token", "模型调用次数", "工具调用次数"]
+                for (index, label) in [crate::i18n::label("deerflow.budget.tokens"), crate::i18n::label("deerflow.budget.models"), crate::i18n::label("deerflow.budget.tools")]
                     .into_iter()
                     .enumerate()
                 {
@@ -389,51 +384,51 @@ impl Waku {
                     );
                 }
                 section = section.child(task_text(
-                    format!(
-                        "宿主上限：Token {} · 模型 {} · 工具 {}。0 继承宿主；宿主 0 表示不限。",
-                        quota(snapshot.host.max_tokens),
-                        quota(snapshot.host.max_model_calls),
-                        quota(snapshot.host.max_tool_calls)
-                    ),
+                    tr!(
+                            "deerflow.budget.host",
+                            tokens = quota(snapshot.host.max_tokens),
+                            models = quota(snapshot.host.max_model_calls),
+                            tools = quota(snapshot.host.max_tool_calls)
+                        ),
                     theme,
                 ));
                 if snapshot.version != browser.budget_edit_version {
                     section = section
-                        .child(task_text("编辑期间生效上限已更新。可载入新值后继续调整。", theme))
-                        .child(task_button("df-budget-reedit", "按最新值编辑", busy, cx,
+                        .child(task_text(crate::i18n::label("deerflow.budget.updated"), theme))
+                        .child(task_button("df-budget-reedit", crate::i18n::label("deerflow.budget.reload"), busy, cx,
                             move |this, window, cx| this.edit_session_budget(id, window, cx)));
                 } else {
                     section = section.child(task_button(
                         "df-budget-save",
-                        if browser.budget_retry.is_some() { "重试保存" } else { "保存资源上限" },
+                        if browser.budget_retry.is_some() { crate::i18n::label("deerflow.budget.retry") } else { crate::i18n::label("deerflow.budget.save") },
                         busy, cx, move |this, _, cx| this.save_session_budget(id, cx),
                     ));
                 }
             } else {
                 section = section.child(task_text(
-                    format!(
-                        "{}：Token {} · 模型 {} 次 · 工具 {} 次",
-                        if matches!(browser.budget_state, BudgetLoadState::Ready) {
-                            "生效上限"
+                    tr!(
+                            "deerflow.budget.summary",
+                            label = if matches!(browser.budget_state, BudgetLoadState::Ready) {
+                            crate::i18n::label("deerflow.budget.active")
                         } else {
-                            "上次读取"
+                            crate::i18n::label("deerflow.budget.last")
                         },
-                        quota(snapshot.effective.max_tokens),
-                        quota(snapshot.effective.max_model_calls),
-                        quota(snapshot.effective.max_tool_calls)
-                    ),
+                            tokens = quota(snapshot.effective.max_tokens),
+                            models = quota(snapshot.effective.max_model_calls),
+                            tools = quota(snapshot.effective.max_tool_calls)
+                        ),
                     theme,
                 ));
                 section = section.child(task_button(
                     "df-budget-edit",
-                    "调整上限",
+                    crate::i18n::label("deerflow.budget.edit"),
                     busy,
                     cx,
                     move |this, window, cx| this.edit_session_budget(id, window, cx),
                 ));
             }
             section = section.child(task_text(
-                "仅用于之后新建的任务及其子代理；已创建任务的额度和已用量保持不变。",
+                crate::i18n::label("deerflow.budget.hint"),
                 theme,
             ));
         }
@@ -664,12 +659,12 @@ mod tests {
         browser.queued_action = None;
         assert!(
             matches!(&browser.budget_state, BudgetLoadState::Error(message)
-            if message.contains("尚未保存"))
+            if message.contains("were not saved"))
         );
         super::super::tests::load(&mut browser, vec![]);
         assert!(
             matches!(&browser.budget_state, BudgetLoadState::Error(message)
-            if message.contains("尚未保存"))
+            if message.contains("were not saved"))
         );
         assert_eq!(browser.budget_retry.as_ref(), Some(&save));
         let retry = browser

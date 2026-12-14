@@ -920,7 +920,7 @@ impl RightPanelSurface {
 
     fn label(&self) -> String {
         match self {
-            Self::DeerFlowTasks => "DeerFlow 运行状态".into(),
+            Self::DeerFlowTasks => crate::i18n::label("deerflow.runtime.title").into(),
             Self::Browser(_) => tr!("right_panel.browser"),
             Self::Terminal(_) => tr!("right_panel.terminal"),
             Self::BackgroundWork { key, title } => {

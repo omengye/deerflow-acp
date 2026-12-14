@@ -288,15 +288,15 @@ impl Waku {
             };
             let mut summary = vec![];
             if let Some(count) = report.change_count {
-                summary.push(format!("{count} 个文件变更"));
+                summary.push(tr!("deerflow.results.file_count", count = count));
             }
             summary.push(
                 match report.test_outcome.as_deref() {
-                    Some("passed") => "测试通过",
-                    Some("failed") => "测试失败",
-                    Some("") => "未记录测试结果",
-                    Some(_) => "测试结果待核实",
-                    None => "交付记录见详情",
+                    Some("passed") => crate::i18n::label("deerflow.results.passed"),
+                    Some("failed") => crate::i18n::label("deerflow.results.failed"),
+                    Some("") => crate::i18n::label("deerflow.results.missing"),
+                    Some(_) => crate::i18n::label("deerflow.results.unconfirmed"),
+                    None => crate::i18n::label("deerflow.results.details"),
                 }
                 .to_owned(),
             );
@@ -338,7 +338,7 @@ impl Waku {
                         session,
                         &key.0,
                         &key.1,
-                        "查看详情",
+                        crate::i18n::label("deerflow.external_tasks.details"),
                         cx,
                     )),
             );

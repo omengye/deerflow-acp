@@ -3,7 +3,7 @@ use super::*;
 
 const MAX_SERVERS: usize = 8;
 const TRANSPORTS: [(&str, &str); 3] = [
-    ("stdio", "本地程序（stdio）"),
+    ("stdio", "deerflow.mcp.stdio"),
     ("http", "Streamable HTTP"),
     ("sse", "SSE"),
 ];
@@ -37,8 +37,8 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
     if state.advanced {
         return vec![Field::new(
             "/client_mcp_servers",
-            "MCP 原始配置",
-            "保留脱敏标记可沿用已保存的值。更换服务器名称、启动命令、参数、传输方式或端点后，请重新填写对应凭据。",
+            crate::i18n::label("deerflow.mcp.raw"),
+            crate::i18n::label("deerflow.mcp.credentials_hint"),
             Kind::Json,
         )];
     }
@@ -53,8 +53,8 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
     let server = &servers[index];
     let mut fields = vec![Field::new(
         format!("{root}/name"),
-        "服务器名称",
-        "使用唯一名称",
+        crate::i18n::label("deerflow.mcp.name"),
+        crate::i18n::label("deerflow.mcp.name_hint"),
         Kind::Text,
     )];
     let local = transport(server) == "stdio";
@@ -62,22 +62,22 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
         fields.extend([
             Field::new(
                 format!("{root}/command"),
-                "程序路径",
-                "选择本机程序，或输入可执行文件的绝对路径",
+                crate::i18n::label("deerflow.mcp.path"),
+                crate::i18n::label("deerflow.mcp.path_hint"),
                 Kind::Text,
             ),
             Field::new(
                 format!("{root}/args"),
-                "启动参数",
-                "每行一个参数，行内空格保留；留空表示无参数",
+                crate::i18n::label("deerflow.mcp.args"),
+                crate::i18n::label("deerflow.mcp.args_hint"),
                 Kind::Arguments,
             ),
         ]);
     } else {
         fields.push(Field::new(
             format!("{root}/url"),
-            "服务端点 URL",
-            "填写完整的 HTTP 或 HTTPS 地址。保留脱敏标记可沿用含查询参数的已保存地址。",
+            crate::i18n::label("deerflow.mcp.endpoint"),
+            crate::i18n::label("deerflow.mcp.endpoint_hint"),
             Kind::Text,
         ));
     }
@@ -88,25 +88,25 @@ pub(super) fn fields(state: &DeerFlowSettings, doc: &Value) -> Vec<Field> {
             Field::new(
                 format!("{root}/{key}/{i}/name"),
                 if local {
-                    "环境变量名称"
+                    crate::i18n::label("deerflow.mcp.env_name")
                 } else {
-                    "请求头名称"
+                    crate::i18n::label("deerflow.mcp.header_name")
                 },
                 if local {
-                    "仅传入此 MCP 服务器"
+                    crate::i18n::label("deerflow.mcp.env_hint")
                 } else {
-                    "例如 Authorization"
+                    crate::i18n::label("deerflow.mcp.header_hint")
                 },
                 Kind::Text,
             ),
             Field::new(
                 format!("{root}/{key}/{i}/value"),
                 if local {
-                    "环境变量值"
+                    crate::i18n::label("deerflow.mcp.env_value")
                 } else {
-                    "请求头值"
+                    crate::i18n::label("deerflow.mcp.header_value")
                 },
-                "保留脱敏标记以沿用已保存的值",
+                crate::i18n::label("deerflow.mcp.keep_hint"),
                 Kind::Text,
             ),
         ]);
@@ -129,8 +129,8 @@ impl Waku {
         let editable = state.can_edit_field("/client_mcp_servers") && state.errors.is_empty();
         let mut group = df_group(theme)
             .child(df_label(
-                "MCP 服务器",
-                "保存后，聊天将在下一条消息使用所配置的本地程序或远程 MCP 服务。",
+                crate::i18n::label("deerflow.search_fields.mcp"),
+                crate::i18n::label("deerflow.mcp.activation"),
                 theme,
             ))
             .child(
@@ -140,7 +140,7 @@ impl Waku {
                     .gap(px(6.0))
                     .child(df_button(
                         "df-mcp-back",
-                        "返回工具",
+                        crate::i18n::label("deerflow.mcp.back"),
                         state.busy(),
                         false,
                         theme,
@@ -149,7 +149,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "df-mcp-add",
-                        "添加服务器",
+                        crate::i18n::label("deerflow.mcp.add"),
                         !editable || servers.is_some_and(|items| items.len() >= MAX_SERVERS),
                         false,
                         theme,
@@ -158,7 +158,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "df-mcp-remove",
-                        "移除所选服务器",
+                        crate::i18n::label("deerflow.mcp.remove"),
                         !editable || servers.is_none_or(|items| items.is_empty()),
                         false,
                         theme,
@@ -171,7 +171,7 @@ impl Waku {
                 let name = server["name"]
                     .as_str()
                     .filter(|name| !name.is_empty())
-                    .unwrap_or("未命名服务器");
+                    .unwrap_or(crate::i18n::label("deerflow.mcp.untitled"));
                 group = group.child(
                     df_button(
                         SharedString::from(format!("df-mcp-{index}")),
@@ -197,7 +197,7 @@ impl Waku {
                 for (value, title) in TRANSPORTS {
                     kinds = kinds.child(df_button(
                         SharedString::from(format!("df-mcp-type-{value}")),
-                        title,
+                        if value == "stdio" { crate::i18n::label(title) } else { title },
                         !editable,
                         kind == value,
                         theme,
@@ -208,15 +208,15 @@ impl Waku {
                 let local = kind == "stdio";
                 group = group
                     .child(df_label(
-                        "传输方式",
-                        "切换方式会清除原连接的程序参数和凭据。",
+                        crate::i18n::label("deerflow.mcp.transport"),
+                        crate::i18n::label("deerflow.mcp.switch_hint"),
                         theme,
                     ))
                     .child(kinds);
                 if local {
                     group = group.child(df_button(
                         "df-mcp-pick",
-                        "选择程序…",
+                        crate::i18n::label("deerflow.mcp.choose"),
                         !editable,
                         false,
                         theme,
@@ -234,9 +234,9 @@ impl Waku {
                         .as_str()
                         .filter(|name| !name.is_empty())
                         .unwrap_or(if local {
-                            "未命名变量"
+                            crate::i18n::label("deerflow.mcp.unnamed_variable")
                         } else {
-                            "未命名请求头"
+                            crate::i18n::label("deerflow.mcp.unnamed_header")
                         });
                     choices = choices.child(df_button(
                         SharedString::from(format!("df-mcp-pair-{index}")),
@@ -254,11 +254,11 @@ impl Waku {
                 }
                 group = group
                     .child(df_label(
-                        if local { "环境变量" } else { "请求头" },
+                        if local { crate::i18n::label("deerflow.mcp.variables") } else { crate::i18n::label("deerflow.mcp.headers") },
                         if local {
-                            "仅传给所选程序。"
+                            crate::i18n::label("deerflow.mcp.variables_hint")
                         } else {
-                            "随请求发送至所选端点，可用于身份验证。"
+                            crate::i18n::label("deerflow.mcp.headers_hint")
                         },
                         theme,
                     ))
@@ -270,9 +270,9 @@ impl Waku {
                             .child(df_button(
                                 "df-mcp-pair-add",
                                 if local {
-                                    "添加变量"
+                                    crate::i18n::label("deerflow.mcp.add_variable")
                                 } else {
-                                    "添加请求头"
+                                    crate::i18n::label("deerflow.mcp.add_header")
                                 },
                                 !editable || entries.len() >= if local { 128 } else { 64 },
                                 false,
@@ -283,9 +283,9 @@ impl Waku {
                             .child(df_button(
                                 "df-mcp-pair-remove",
                                 if local {
-                                    "移除所选变量"
+                                    crate::i18n::label("deerflow.mcp.remove_variable")
                                 } else {
-                                    "移除所选请求头"
+                                    crate::i18n::label("deerflow.mcp.remove_header")
                                 },
                                 !editable || entries.is_empty(),
                                 false,
@@ -301,9 +301,9 @@ impl Waku {
 
     pub(super) fn deerflow_pick_program(&mut self, section: Section, cx: &mut Context<Self>) {
         let (selected, path, title) = if section == Section::Agents {
-            (self.deerflow_settings.selected_external_agent, "/external_agents", "选择外部 ACP 程序")
+            (self.deerflow_settings.selected_external_agent, "/external_agents", crate::i18n::label("deerflow.mcp.select_agent"))
         } else {
-            (self.deerflow_settings.selected_mcp, "/client_mcp_servers", "选择 MCP 服务器程序")
+            (self.deerflow_settings.selected_mcp, "/client_mcp_servers", crate::i18n::label("deerflow.mcp.select_server"))
         };
         let generation = self.deerflow_settings.edit_generation;
         let receiver = cx.prompt_for_paths(PathPromptOptions {

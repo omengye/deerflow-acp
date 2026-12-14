@@ -8,8 +8,8 @@ fn auto_patch_readiness_explains_actionable_and_unknown_reasons() {
         "new_skills_require_review":true,"reasons":["trusted_suite_missing","no_eligible_targets","future_reason"]});
     let parsed: Readiness = serde_json::from_value(readiness.clone()).unwrap();
     let summary = parsed.summary().unwrap();
-    assert!(summary.contains("缺少可信评测覆盖"));
-    assert!(summary.contains("尚无符合条件的安装目标"));
+    assert!(summary.contains("Trusted evaluation coverage is missing"));
+    assert!(summary.contains("No eligible installed targets"));
     assert!(summary.contains("future_reason"));
     let mut invalid = readiness;
     invalid["reasons"] = json!(["bad\nreason"]);
@@ -61,7 +61,7 @@ fn auto_patch_learning_status_has_no_separate_grant() {
             .as_ref()
             .unwrap()
             .1
-            .contains("累计 2 个独立任务质量失败撤回")
+            .contains("Revert after quality failures in 2 independent tasks")
     );
     browser
         .accept(
@@ -76,7 +76,7 @@ fn auto_patch_learning_status_has_no_separate_grant() {
             .as_ref()
             .unwrap()
             .1
-            .contains("累计 2 个独立任务质量失败撤回")
+            .contains("Revert after quality failures in 2 independent tasks")
     );
 }
 
@@ -85,9 +85,12 @@ fn auto_patch_learning_observation_is_historical_and_keeps_withdrawal_distinct()
     let request = json!({"operation":"skill.auto_patch.list", "limit":PAGE_SIZE});
     let mut browser = AutoPatchBrowser::default();
     for (state, phrase) in [
-        ("valid_at_publication", "不是当前来源授权"),
-        ("withdrawn", "等待撤回处理"),
-        ("unavailable", "不作为质量判断"),
+        (
+            "valid_at_publication",
+            "Current authorization is unconfirmed",
+        ),
+        ("withdrawn", "Awaiting withdrawal"),
+        ("unavailable", "Excluded from quality assessment"),
     ] {
         let mut item = observation();
         item["learning_source"]["source_state"] = json!(state);
@@ -95,7 +98,11 @@ fn auto_patch_learning_observation_is_historical_and_keeps_withdrawal_distinct()
             .accept(&request, json!({"observations":[item]}))
             .unwrap();
         assert!(browser.rows[0].1.contains(phrase));
-        assert!(browser.rows[0].1.contains("不把经验摘要当质量票"));
+        assert!(
+            browser.rows[0]
+                .1
+                .contains("Experience summaries do not count as quality votes")
+        );
     }
 }
 
@@ -138,9 +145,12 @@ fn automatic_verification_environment_is_visible() {
     let request = json!({"operation":"skill.auto_patch.list", "limit":PAGE_SIZE});
     let mut browser = AutoPatchBrowser::default();
     for (state, phrase) in [
-        ("current", "当前环境验证有效"),
-        ("rechecking", "正在按当前环境重新验证"),
-        ("blocked_evidence", "等待可信验证证据"),
+        ("current", "Validation is current for this environment"),
+        ("rechecking", "Revalidating in the current environment"),
+        (
+            "blocked_evidence",
+            "Waiting for trusted validation evidence",
+        ),
     ] {
         let mut item = observation();
         item["verification_state"] = json!(state);
@@ -164,7 +174,14 @@ fn security_publication_status_needs_no_observation_options() {
         .unwrap();
     assert_eq!(
         browser.readiness_label.as_deref(),
-        Some("安全审查后自动发布")
+        Some("Publish automatically after safety review")
     );
-    assert!(browser.status.as_ref().unwrap().1.contains("已发布 2 次"));
+    assert!(
+        browser
+            .status
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("Published 2 times")
+    );
 }

@@ -54,9 +54,9 @@ fn first_page() -> Value {
 
 fn category_label(category: &str) -> &str {
     match category {
-        "preference" => "个人偏好",
-        "profile" => "个人资料",
-        "project" => "项目资料",
+        "preference" => crate::i18n::label("deerflow.global_memory.preference"),
+        "profile" => crate::i18n::label("deerflow.global_memory.profile"),
+        "project" => crate::i18n::label("deerflow.global_memory.project"),
         other => other,
     }
 }
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(previous.get("cursor"), None);
         assert_eq!(previous["review_fact_id"], "z");
         assert!(state.conflict && state.reviewed.is_none());
-        assert!(state.message.as_deref().unwrap().contains("已删除"));
+        assert!(state.message.as_deref().unwrap().contains("deleted"));
         assert!(matches!(&state.form, Some(Form::Edit(f)) if f.id == "z"));
         let mut first = page("p", json!([fact("a", 1)]), "");
         first["reviewed_fact"] = Value::Null;
@@ -250,7 +250,7 @@ impl GlobalMemory {
         let reviewed = if let Some(id) = &target {
             let field = data
                 .get("reviewed_fact")
-                .ok_or_else(|| anyhow::anyhow!("缺少指定记忆"))?;
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.global_memory.missing")))?;
             let fact: Option<Fact> = serde_json::from_value(field.clone())?;
             anyhow::ensure!(
                 fact.as_ref()
@@ -277,7 +277,7 @@ impl GlobalMemory {
             self.navigation = Default::default();
             self.facts.clear();
             self.profile.clear();
-            anyhow::ensure!(request.get("cursor").is_none(), "数据目录已变化，请刷新。");
+            anyhow::ensure!(request.get("cursor").is_none(), crate::i18n::label("deerflow.global_memory.directory_changed"));
         }
         self.navigation
             .accept(&page_request, &page.next_cursor, "cursor")?;
@@ -288,9 +288,9 @@ impl GlobalMemory {
                 self.conflict = true;
                 self.message = Some(
                     if matches!(self.form, Some(Form::Delete(_))) {
-                        "这条记忆已删除。请取消确认以返回列表。"
+                        crate::i18n::label("deerflow.global_memory.gone")
                     } else {
-                        "这条记忆已删除。草稿已保留，可复制正文后取消编辑。"
+                        crate::i18n::label("deerflow.global_memory.gone_draft")
                     }
                     .into(),
                 );
@@ -311,7 +311,7 @@ impl GlobalMemory {
         {
             self.added = data_for_focus.filter(|f| f.id == id);
             if self.added.is_none() {
-                self.message = Some("该记忆已删除或当前账户无法访问。".into());
+                self.message = Some(crate::i18n::label("deerflow.global_memory.inaccessible").into());
             }
         }
         self.profile = page.profile_id;
@@ -322,19 +322,19 @@ impl GlobalMemory {
 
     fn submit_request(&self, content: &str) -> Result<Value, &'static str> {
         if self.locked() || self.conflict || !self.connected {
-            return Err("请先刷新并核对当前记忆。");
+            return Err(crate::i18n::label("deerflow.global_memory.verify"));
         }
-        let form = self.form.as_ref().ok_or("请选择一条记忆。")?;
+        let form = self.form.as_ref().ok_or(crate::i18n::label("deerflow.global_memory.choose"))?;
         let content = content.trim();
         if !matches!(form, Form::Delete(_)) {
             if content.is_empty() {
-                return Err("请输入记忆内容。");
+                return Err(crate::i18n::label("deerflow.global_memory.enter"));
             }
             if matches!(form, Form::Add(_)) && content.len() > MAX_CONTENT_BYTES {
-                return Err("记忆内容超过 2048 个 UTF-8 字节，请缩短后保存。");
+                return Err(crate::i18n::label("deerflow.global_memory.limit_short"));
             }
             if content.len() > 8192 {
-                return Err("记忆内容超过 8192 个 UTF-8 字节，请缩短后保存。");
+                return Err(crate::i18n::label("deerflow.global_memory.limit_long"));
             }
         }
         let operation_id = Uuid::new_v4().to_string();
@@ -360,7 +360,7 @@ impl GlobalMemory {
         let request = self
             .unresolved
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("缺少待核对的修改。"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.global_memory.no_mutation")))?;
         let status = receipt["status"].as_str().unwrap_or("");
         let action = request["action"].as_str().unwrap_or("");
         let id = receipt["fact_id"].as_str().unwrap_or("");
@@ -386,7 +386,7 @@ impl GlobalMemory {
                     source: json!({"kind":"operator"}),
                     revision,
                 });
-                "已添加全局记忆。"
+                crate::i18n::label("deerflow.global_memory.added")
             }
             ("edit", "updated" | "unchanged") => {
                 if let Some(fact) = &mut self.added
@@ -396,7 +396,7 @@ impl GlobalMemory {
                     fact.revision = revision;
                     fact.updated_at = serde_json::from_value(receipt["updated_at"].clone())?;
                 }
-                "已保存修改。"
+                crate::i18n::label("deerflow.global_memory.saved")
             }
             ("forget", "forgotten" | "already_forgotten" | "not_found") => {
                 if self.added.as_ref().is_some_and(|f| f.id == id) {
@@ -404,16 +404,16 @@ impl GlobalMemory {
                 }
                 self.facts
                     .retain(|f| Some(f.id.as_str()) != request["fact_id"].as_str());
-                "这条全局记忆已移除。"
+                crate::i18n::label("deerflow.global_memory.removed")
             }
             ("edit", "not_found") => {
                 self.conflict = true;
                 self.added = None;
                 self.unresolved = None;
-                self.message = Some("这条记忆已被删除。当前草稿已保留，可复制正文。".into());
+                self.message = Some(crate::i18n::label("deerflow.global_memory.removed_draft").into());
                 return Ok(());
             }
-            _ => anyhow::bail!("服务返回了未知的修改结果。"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.global_memory.unknown")),
         };
         self.form = None;
         self.conflict = false;
@@ -429,7 +429,7 @@ impl Waku {
         let state = &mut self.deerflow_settings.global_memory;
         if state.locked() || state.form.is_some() {
             if let Some(chat) = self.deerflow_settings.chat_memory.as_mut() {
-                chat.message = Some("请先完成全局记忆页面中未结束的操作。".into());
+                chat.message = Some(crate::i18n::label("deerflow.global_memory.finish_first").into());
             }
             cx.notify();
             return;
@@ -562,9 +562,9 @@ impl GlobalMemory {
                 }
                 self.message = Some(
                     if self.unresolved.is_some() {
-                        "服务未确认操作结果。重新连接后可核对本次操作。"
+                        crate::i18n::label("deerflow.global_memory.unconfirmed")
                     } else {
-                        "无法读取全局记忆，请确认后台服务已启动，然后刷新。"
+                        crate::i18n::label("deerflow.global_memory.load_global")
                     }
                     .into(),
                 );
@@ -583,14 +583,14 @@ impl GlobalMemory {
                         self.conflict = true;
                         self.reviewed = None;
                         self.added = None;
-                        "记忆已发生变化，草稿已保留。请核对最新正文。"
+                        crate::i18n::label("deerflow.global_memory.changed")
                     }
                     (MUTATE, "invalid_request") => {
                         self.unresolved = None;
-                        "服务拒绝了修改。请刷新确认当前用户，检查正文长度及是否含有密钥。"
+                        crate::i18n::label("deerflow.global_memory.rejected")
                     }
-                    _ if self.unresolved.is_some() => "未能确认操作结果，请核对本次操作。",
-                    _ => "无法读取记忆，请确认后台服务已启动并刷新。",
+                    _ if self.unresolved.is_some() => crate::i18n::label("deerflow.global_memory.verify_result"),
+                    _ => crate::i18n::label("deerflow.global_memory.load_failed"),
                 }
                 .into(),
             );
@@ -603,7 +603,7 @@ impl GlobalMemory {
         if op == LIST {
             if self.accept_page(sent, data.clone()).is_err() {
                 self.connected = false;
-                self.message = Some("记忆列表发生变化或响应无效，请刷新。".into());
+                self.message = Some(crate::i18n::label("deerflow.global_memory.list_changed").into());
             } else if self.facts.is_empty()
                 && let Some(previous) = self.navigation.request(false)
             {
@@ -622,7 +622,7 @@ impl GlobalMemory {
             data
         };
         if self.accept_receipt(receipt).is_err() {
-            self.message = Some("服务未返回可核对的回执，请重新核对本次操作。".into());
+            self.message = Some(crate::i18n::label("deerflow.global_memory.no_receipt").into());
             return None;
         }
         Some(self.current_page())
@@ -639,8 +639,8 @@ impl Waku {
         let locked = state.locked();
         let editing = state.form.is_some();
         let mut header = df_group(theme).child(df_label(
-            "全局记忆",
-            "当前用户保存的记忆可在不同项目中使用。",
+            crate::i18n::label("deerflow.chat_memory.global"),
+            crate::i18n::label("deerflow.global_memory.hint"),
             theme,
         ));
         let actions = div()
@@ -649,7 +649,7 @@ impl Waku {
             .gap(px(8.0))
             .child(df_button(
                 "global-memory-add",
-                "添加记忆",
+                crate::i18n::label("deerflow.global_memory.add"),
                 locked || editing || !state.connected,
                 true,
                 theme,
@@ -658,7 +658,7 @@ impl Waku {
             ))
             .child(df_button(
                 "global-memory-refresh",
-                "刷新",
+                crate::i18n::label("common.refresh"),
                 locked,
                 false,
                 theme,
@@ -674,7 +674,7 @@ impl Waku {
         let actions = if missing_session_context(self.selected_session()).is_some() {
             actions.child(df_button(
                 "current-chat-memory",
-                "本聊天与项目记忆",
+                crate::i18n::label("deerflow.chat_memory.title"),
                 locked || editing,
                 false,
                 theme,
@@ -698,13 +698,13 @@ impl Waku {
                 div()
                     .text_size(sp(12.5))
                     .text_color(theme.text_secondary)
-                    .child("正在处理…"),
+                    .child(crate::i18n::label("common.processing")),
             );
         } else if let Some(request) = &state.unresolved {
             let check = json!({"operation":RECEIPT, "operation_id":request["operation_id"]});
             header = header.child(df_button(
                 "global-memory-check",
-                "核对操作结果",
+                crate::i18n::label("deerflow.global_memory.check"),
                 false,
                 true,
                 theme,
@@ -738,22 +738,22 @@ impl Waku {
                         ));
                     }
                     form_view = form_view
-                        .child(df_label("添加记忆", "分类", theme))
+                        .child(df_label(crate::i18n::label("deerflow.global_memory.add"), crate::i18n::label("deerflow.global_memory.category"), theme))
                         .child(categories);
                 }
                 Form::Edit(fact) => {
                     form_view = form_view.child(df_label(
-                        "编辑记忆",
+                        crate::i18n::label("deerflow.global_memory.edit"),
                         category_label(&fact.category).to_owned(),
                         theme,
                     ))
                 }
                 Form::Delete(fact) => {
                     form_view = form_view
-                        .child(df_label("删除这条全局记忆？", fact.content.clone(), theme))
+                        .child(df_label(crate::i18n::label("deerflow.global_memory.delete"), fact.content.clone(), theme))
                         .child(df_label(
-                            "遗忘范围",
-                            memory_management::FORGET_NOTICE,
+                            crate::i18n::label("deerflow.chat_memory.forget_scope"),
+                            crate::i18n::label(memory_management::FORGET_NOTICE),
                             theme,
                         ));
                 }
@@ -797,10 +797,10 @@ impl Waku {
             if let Some(latest) = latest {
                 let latest = latest.clone();
                 form_view = form_view
-                    .child(df_label("最新保存的正文", latest.content.clone(), theme))
+                    .child(df_label(crate::i18n::label("deerflow.global_memory.latest"), latest.content.clone(), theme))
                     .child(df_button(
                         "global-memory-review",
-                        "已核对，使用此版本继续",
+                        crate::i18n::label("deerflow.global_memory.use_version"),
                         locked || !state.connected,
                         false,
                         theme,
@@ -825,7 +825,7 @@ impl Waku {
                     .gap(px(8.0))
                     .child(df_button(
                         "global-memory-save",
-                        if deleting { "确认删除" } else { "保存" },
+                        if deleting { crate::i18n::label("common.confirm_delete") } else { crate::i18n::label("common.save_action") },
                         locked || !state.connected || state.conflict || latest.is_some(),
                         true,
                         theme,
@@ -834,7 +834,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "global-memory-cancel",
-                        "取消",
+                        crate::i18n::label("common.cancel"),
                         locked,
                         false,
                         theme,
@@ -858,8 +858,8 @@ impl Waku {
             && state.added.is_none()
         {
             body = body.child(df_group(theme).child(df_label(
-                "暂无全局记忆",
-                "点击「添加记忆」保存一条个人偏好或资料。",
+                crate::i18n::label("deerflow.global_memory.empty"),
+                crate::i18n::label("deerflow.global_memory.empty_hint"),
                 theme,
             )));
         }
@@ -871,14 +871,14 @@ impl Waku {
         ) {
             let edit = fact.clone();
             let delete = fact.clone();
-            let meta = format!(
-                "全局 · {} · {} · 更新于 {}",
-                category_label(&fact.category),
-                memory_management::source_label(&fact.source),
-                fact.updated_at
+            let meta = tr!(
+                    "deerflow.global_memory.updated",
+                    category = category_label(&fact.category),
+                    source = memory_management::source_label(&fact.source),
+                    time = fact.updated_at
                     .with_timezone(&Local)
                     .format("%Y-%m-%d %H:%M")
-            );
+                );
             let disabled = locked || editing || !state.connected;
             body = body.child(
                 df_group(theme)
@@ -889,7 +889,7 @@ impl Waku {
                             .gap(px(8.0))
                             .child(df_button(
                                 SharedString::from(format!("global-memory-edit-{}", fact.id)),
-                                "编辑",
+                                crate::i18n::label("common.edit_action"),
                                 disabled,
                                 false,
                                 theme,
@@ -900,7 +900,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 SharedString::from(format!("global-memory-delete-{}", fact.id)),
-                                "删除…",
+                                crate::i18n::label("common.delete_prompt"),
                                 disabled,
                                 false,
                                 theme,
@@ -930,10 +930,10 @@ impl Waku {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(format!("第 {} 页", state.navigation.page_number()));
+                .child(tr!("common.page_number", page = state.navigation.page_number()));
             for (id, label, request) in [
-                ("global-memory-prev", "上一页", prev),
-                ("global-memory-next", "下一页", next),
+                ("global-memory-prev", crate::i18n::label("common.previous_page"), prev),
+                ("global-memory-next", crate::i18n::label("common.next_page"), next),
             ] {
                 pages = pages.child(df_button(
                     id,

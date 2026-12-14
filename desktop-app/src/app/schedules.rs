@@ -97,48 +97,75 @@ fn schedule_delivery_message_id(occurrence_id: &str) -> Uuid {
 
 fn notify_channel_label(channel: &str) -> &str {
     match channel {
-        "desktop" => "桌面会话",
+        "desktop" => crate::i18n::label("deerflow.schedules.desktop"),
         other => other,
     }
 }
 
 fn delivery_status_word(status: &str) -> &'static str {
     match status {
-        "completed" => "已完成",
-        "needs_attention" => "需要处理",
-        "skipped" => "已跳过",
-        "unknown" => "结果未知",
-        _ => "已执行",
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "needs_attention" => crate::i18n::label("deerflow.skills.action_required"),
+        "skipped" => crate::i18n::label("team.status.skipped"),
+        "unknown" => crate::i18n::label("deerflow.schedules.unknown"),
+        _ => crate::i18n::label("deerflow.schedules.ran"),
     }
 }
 
 fn schedule_notification_title(delivery: &DesktopScheduleDelivery) -> String {
     let prefix = if delivery.trigger == "manual" {
-        "定时任务（手动运行）"
+        crate::i18n::label("deerflow.schedules.manual")
     } else {
-        "定时任务"
+        crate::i18n::label("deerflow.schedules.task")
     };
+    let status = delivery_status_word(&delivery.status);
     let name = delivery.schedule_name.trim();
     if name.is_empty() {
-        format!("{prefix}{}", delivery_status_word(&delivery.status))
+        tr!("deerflow.schedules.title", prefix = prefix, status = status)
     } else {
-        format!("{prefix}「{name}」{}", delivery_status_word(&delivery.status))
+        tr!(
+            "deerflow.schedules.named_title",
+            prefix = prefix,
+            name = name,
+            status = status
+        )
     }
 }
 
-fn schedule_delivery_body(delivery: &DesktopScheduleDelivery) -> &str {
-    let trimmed = delivery.text.trim();
-    if trimmed.is_empty() {
-        return "";
+// The service currently sends a preformatted envelope (automation/notification.go).
+// Recognize its own header and footer independently of the UI language. Leave
+// the actual result, including any user-authored Chinese text, untouched.
+fn schedule_delivery_body(delivery: &DesktopScheduleDelivery) -> std::borrow::Cow<'_, str> {
+    let text = delivery.text.trim();
+    let prefix = if delivery.trigger == "manual" { "定时任务（手动运行）" } else { "定时任务" };
+    let status = match delivery.status.as_str() {
+        "completed" => "已完成",
+        "needs_attention" => "需要处理",
+        "skipped" => "已跳过",
+        "unknown" => "结果未知",
+        status => status,
+    };
+    let header = format!("{prefix}「{}」{status}", delivery.schedule_name);
+    let Some(body) = text.strip_prefix(&header) else {
+        return text.into();
+    };
+    if !body.is_empty() && !body.starts_with(['\r', '\n']) {
+        return text.into();
     }
-    if let Some((first_line, rest)) = trimmed.split_once('\n') {
-        if first_line.trim_start().starts_with("定时任务") {
-            return rest.trim();
+    let body = body.trim();
+    if delivery.status == "completed" && body == "（本次执行没有文字结果）" {
+        return crate::i18n::label("deerflow.schedules.no_text").into();
+    }
+    if delivery.status != "completed" && !delivery.run_session_id.is_empty() {
+        let footer = format!("会话：{}", delivery.run_session_id);
+        if let Some(result) = body.strip_suffix(&footer)
+            && (result.is_empty() || result.ends_with('\n'))
+        {
+            let session = tr!("deerflow.schedules.session_ref", session = delivery.run_session_id);
+            return format!("{result}{session}").into();
         }
-    } else if trimmed.starts_with("定时任务") {
-        return "";
     }
-    trimmed
+    body.into()
 }
 
 fn schedule_notification_preview(delivery: &DesktopScheduleDelivery) -> String {
@@ -149,9 +176,9 @@ fn schedule_notification_preview(delivery: &DesktopScheduleDelivery) -> String {
         .join(" ");
     if compact.is_empty() {
         return match delivery.status.as_str() {
-            "completed" => "本次定时任务已完成，可查看会话结果。".into(),
-            "needs_attention" => "本次定时任务需要处理，请查看结果或打开执行会话。".into(),
-            _ => "定时任务已产生新的执行记录。".into(),
+            "completed" => crate::i18n::label("deerflow.schedules.completed_preview").into(),
+            "needs_attention" => crate::i18n::label("deerflow.schedules.attention_preview").into(),
+            _ => crate::i18n::label("deerflow.schedules.new_run").into(),
         };
     }
     const MAX_PREVIEW_CHARS: usize = 140;
@@ -270,6 +297,7 @@ pub(super) struct ScheduleSettings {
     requests: Requests,
     polling: bool,
     error: Option<String>,
+    connection_error: Option<String>,
     notice: Option<String>,
     needs_review: bool,
     draft: Option<Draft>,
@@ -294,6 +322,7 @@ impl ScheduleSettings {
             requests: Requests::default(),
             polling: false,
             error: None,
+            connection_error: None,
             notice: None,
             needs_review: false,
             draft: None,
@@ -322,7 +351,7 @@ impl ScheduleSettings {
         self.items.iter().find(|item| item["spec"]["id"] == id)
     }
     fn timing(&self, cx: &App) -> Result<Value, String> {
-        let draft = self.draft.as_ref().ok_or("请先选择要修改的任务")?;
+        let draft = self.draft.as_ref().ok_or(crate::i18n::label("deerflow.schedules.select_first"))?;
         timing_payload(
             &draft.kind,
             self.value.read(cx).content(),
@@ -339,13 +368,13 @@ fn timing_payload(kind: &str, value: &str, timezone: &str) -> Result<Value, Stri
     let value = value.trim();
     let timezone = timezone.trim();
     if timezone.is_empty() {
-        return Err("请填写 IANA 时区，例如 Asia/Shanghai".into());
+        return Err(crate::i18n::label("deerflow.schedules.timezone_required").into());
     }
     let mut timing = json!({"kind":kind,"timezone":timezone});
     match kind {
         "once" => {
             chrono::DateTime::parse_from_rfc3339(value)
-                .map_err(|_| "单次时间须含时区偏移，例如 2026-12-01T09:00:00+08:00".to_owned())?;
+                .map_err(|_| crate::i18n::label("deerflow.schedules.offset_required").to_owned())?;
             timing["at"] = json!(value);
         }
         "interval" => {
@@ -353,16 +382,16 @@ fn timing_payload(kind: &str, value: &str, timezone: &str) -> Result<Value, Stri
                 .parse::<u64>()
                 .ok()
                 .filter(|v| (60..=31_536_000).contains(v))
-                .ok_or("间隔须为 60 到 31536000 之间的整数秒")?;
+                .ok_or(crate::i18n::label("deerflow.schedules.interval_invalid"))?;
             timing["every_seconds"] = json!(seconds);
         }
         "cron" => {
             if value.len() > 128 || value.contains("TZ=") || value.split_whitespace().count() != 5 {
-                return Err("Cron 须为五段表达式，时区请单独填写".into());
+                return Err(crate::i18n::label("deerflow.schedules.cron_invalid").into());
             }
             timing["cron"] = json!(value);
         }
-        _ => return Err("无法识别的定时类型".into()),
+        _ => return Err(crate::i18n::label("deerflow.schedules.invalid_type").into()),
     }
     Ok(timing)
 }
@@ -370,34 +399,34 @@ fn timing_payload(kind: &str, value: &str, timezone: &str) -> Result<Value, Stri
 fn permission_label(approval: &str) -> &'static str {
     match approval {
         "allow_always" => "Full Access",
-        "ask" => "询问（无人值守时可能暂停等待处理）",
-        "read_only" | "" => "只读",
-        _ => "未知权限（未更改）",
+        "ask" => crate::i18n::label("deerflow.schedules.ask"),
+        "read_only" | "" => crate::i18n::label("deerflow.channels.read_only"),
+        _ => crate::i18n::label("deerflow.schedules.permission_unknown"),
     }
 }
 
 fn plan_label(item: &Value) -> &'static str {
     if item["paused"] != true {
-        return "已启用";
+        return crate::i18n::label("deerflow.schedules.enabled");
     }
     match text(item, "pause_reason") {
-        "exhausted" if item["active"] == true => "单次已触发，不再重复",
-        "exhausted" => "单次已结束",
-        "interrupted" => "执行中断，需检查会话",
-        "needs_attention" => "已暂停，需处理执行问题",
-        "invalid_spec" => "已暂停，任务定义无法读取，请删除后重建",
-        _ => "已暂停",
+        "exhausted" if item["active"] == true => crate::i18n::label("deerflow.schedules.once_triggered"),
+        "exhausted" => crate::i18n::label("deerflow.schedules.once_ended"),
+        "interrupted" => crate::i18n::label("deerflow.schedules.interrupted"),
+        "needs_attention" => crate::i18n::label("deerflow.schedules.attention"),
+        "invalid_spec" => crate::i18n::label("deerflow.schedules.unreadable"),
+        _ => crate::i18n::label("deerflow.tasks.paused"),
     }
 }
 
 fn outcome_label(status: &str) -> &'static str {
     match status {
-        "running" => "执行中",
-        "completed" => "已完成",
-        "needs_attention" => "需处理",
-        "unknown" => "结果未知，请检查会话",
-        "skipped" => "已跳过（错过计划时间过久，未补跑）",
-        _ => "暂无执行结果",
+        "running" => crate::i18n::label("deerflow.tasks.running"),
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "needs_attention" => crate::i18n::label("deerflow.schedules.needs_action"),
+        "unknown" => crate::i18n::label("deerflow.schedules.check_chat"),
+        "skipped" => crate::i18n::label("deerflow.schedules.missed"),
+        _ => crate::i18n::label("deerflow.schedules.no_result"),
     }
 }
 
@@ -405,7 +434,7 @@ fn outcome_label(status: &str) -> &'static str {
 fn occurrence_label(occurrence: &Value) -> String {
     let label = outcome_label(text(&occurrence["outcome"], "status"));
     if text(occurrence, "trigger") == "manual" {
-        format!("{label}（手动运行）")
+        tr!("deerflow.schedules.manual_label", label = label)
     } else {
         label.to_owned()
     }
@@ -414,44 +443,44 @@ fn occurrence_label(occurrence: &Value) -> String {
 /// Which outcomes the task pushes; absent means every outcome.
 fn notify_when_label(notify: &Value) -> &'static str {
     match text(notify, "when") {
-        "failure" => "仅失败时推送",
-        "changed" => "失败或结果变化时推送",
-        _ => "每次推送",
+        "failure" => crate::i18n::label("deerflow.schedules.failures_only"),
+        "changed" => crate::i18n::label("deerflow.schedules.changes"),
+        _ => crate::i18n::label("deerflow.schedules.always"),
     }
 }
 
 fn notification_label(status: &str) -> &'static str {
     match status {
-        "ready" => "等待发送",
-        "sending" => "发送中",
-        "sent" | "delivered" => "已送达",
-        "blocked" | "ignored" => "授权或渠道状态变化，未发送",
-        "unknown" => "送达结果未知，不自动重发",
-        "reviewed" => "已人工核对",
+        "ready" => crate::i18n::label("deerflow.schedules.pending"),
+        "sending" => crate::i18n::label("deerflow.schedules.sending"),
+        "sent" | "delivered" => crate::i18n::label("deerflow.schedules.delivered"),
+        "blocked" | "ignored" => crate::i18n::label("deerflow.schedules.permission_changed"),
+        "unknown" => crate::i18n::label("deerflow.schedules.delivery_unknown"),
+        "reviewed" => crate::i18n::label("deerflow.schedules.reviewed"),
         // Scheduler-side decisions and the shared outbox's terminal states
         // apply to every channel, so they are not channel-specific wording.
-        "suppressed" => "按通知条件未推送",
-        "enqueue_failed" => "通知未能入队，执行结果已保存",
-        "rate_limited" => "发送频率受限，自动重试后仍未送达",
-        "send_failed" => "多次发送失败，未送达",
-        "reply_unavailable" => "缺少可回复的会话上下文，未发送",
-        _ => super::channels::delivery_status_label(status).unwrap_or("无渠道通知记录"),
+        "suppressed" => crate::i18n::label("deerflow.schedules.conditions_unmet"),
+        "enqueue_failed" => crate::i18n::label("deerflow.schedules.not_queued"),
+        "rate_limited" => crate::i18n::label("deerflow.schedules.rate_limited"),
+        "send_failed" => crate::i18n::label("deerflow.schedules.undelivered"),
+        "reply_unavailable" => crate::i18n::label("deerflow.schedules.context_missing"),
+        _ => super::channels::delivery_status_label(status).unwrap_or(crate::i18n::label("deerflow.schedules.no_record")),
     }
 }
 
 /// Consecutive unsuccessful scheduled runs; the daemon pauses at its limit.
 fn failure_streak(item: &Value) -> Option<String> {
     let failures = item["consecutive_failures"].as_i64().unwrap_or(0);
-    (failures > 0).then(|| format!("连续失败：{failures} 次（达到上限后自动暂停）"))
+    (failures > 0).then(|| tr!("deerflow.schedules.failures", failures = failures))
 }
 
 fn schedule_rule(item: &Value) -> String {
     let spec = &item["spec"];
     match text(spec, "kind") {
-        "once" => format!("单次 · {}", text(spec, "at")),
-        "interval" => format!("每 {} 秒", spec["every_seconds"].as_i64().unwrap_or(0)),
+        "once" => tr!("deerflow.schedules.once_at", time = text(spec, "at")),
+        "interval" => tr!("deerflow.schedules.every", seconds = spec["every_seconds"].as_i64().unwrap_or(0)),
         "cron" => format!("Cron · {}", text(spec, "cron")),
-        _ => "无法识别的定时规则".into(),
+        _ => crate::i18n::label("deerflow.schedules.invalid_rule").into(),
     }
 }
 
@@ -461,12 +490,12 @@ fn ended_once(item: &Value) -> bool {
 
 fn management_message(envelope: &Value) -> String {
     let hint = match text(envelope, "code") {
-        "conflict" => "任务已被修改或触发，请核对刷新后的状态，再重新编辑。",
-        "busy" => "任务正在执行，不能修改时间或删除。可暂停后续执行，等待当前执行结束。",
-        "not_found" => "任务已不存在，请刷新列表。",
-        "instance_mismatch" => "后台服务已更换，请刷新并重新编辑。此次修改未提交。",
-        "invalid_request" => "定时参数无效，请检查时间、时区和 Cron 表达式。",
-        _ => "请求未成功，请检查服务状态。",
+        "conflict" => crate::i18n::label("deerflow.schedules.conflict"),
+        "busy" => crate::i18n::label("deerflow.schedules.active_warning"),
+        "not_found" => crate::i18n::label("deerflow.schedules.gone"),
+        "instance_mismatch" => crate::i18n::label("deerflow.schedules.restarted"),
+        "invalid_request" => crate::i18n::label("deerflow.schedules.invalid"),
+        _ => crate::i18n::label("deerflow.schedules.request_failed"),
     };
     format!("{hint} {}", text(envelope, "error"))
 }
@@ -535,7 +564,7 @@ impl Waku {
                         },
                     )? {
                         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("无法识别定时任务通知响应"),
+                        _ => anyhow::bail!(crate::i18n::label("deerflow.schedules.notification_invalid")),
                     }
                 })
                 .await;
@@ -635,9 +664,9 @@ impl Waku {
                         || self.team_page_open
                     {
                         if delivery.status == "completed" {
-                            self.show_success_toast(format!("{title}，结果将在本轮结束后推送到原会话"));
+                            self.show_success_toast(tr!("deerflow.schedules.will_deliver", title = title));
                         } else {
-                            self.show_toast(format!("{title}，结果将在本轮结束后推送到原会话"));
+                            self.show_toast(tr!("deerflow.schedules.will_deliver", title = title));
                         }
                     }
                     changed = true;
@@ -719,9 +748,9 @@ impl Waku {
                     );
                 } else if !actively_viewing {
                     if delivery.status == "completed" {
-                        self.show_success_toast(format!("{title}，结果已推送到原会话"));
+                        self.show_success_toast(tr!("deerflow.schedules.sent", title = title));
                     } else {
-                        self.show_toast(format!("{title}，结果已推送到原会话"));
+                        self.show_toast(tr!("deerflow.schedules.sent", title = title));
                     }
                     changed = true;
                 }
@@ -754,11 +783,9 @@ impl Waku {
                             cx,
                         );
                     } else if delivery.status == "completed" {
-                        self.show_success_toast(format!(
-                            "{title}，请在「设置 → 定时任务」查看结果"
-                        ));
+                        self.show_success_toast(tr!("deerflow.schedules.see_results", title = title));
                     } else {
-                        self.show_toast(format!("{title}，请在「设置 → 定时任务」查看结果"));
+                        self.show_toast(tr!("deerflow.schedules.see_results", title = title));
                     }
                 }
             }
@@ -816,7 +843,7 @@ impl Waku {
                         },
                     )? {
                         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("无法识别定时任务确认响应"),
+                        _ => anyhow::bail!(crate::i18n::label("deerflow.schedules.ack_invalid")),
                     }
                 })
                 .await;
@@ -859,6 +886,7 @@ impl Waku {
         );
         if !poll {
             self.schedule_settings.error = None;
+            self.schedule_settings.connection_error = None;
             self.schedule_settings.notice = None;
             self.schedule_settings
                 .value
@@ -876,7 +904,7 @@ impl Waku {
                     operation: "manage-envelope".into(), input: request,
                 })? {
                     waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                    _ => anyhow::bail!("无法识别定时任务响应"),
+                    _ => anyhow::bail!(crate::i18n::label("deerflow.schedules.response_invalid")),
                 }
             }).await;
             let _ = this.update(cx, |this, cx| {
@@ -903,12 +931,10 @@ impl Waku {
                                     s.history_page = s.history_page.min(s.history.len().saturating_sub(1) / PAGE_SIZE);
                                 }
                                 // A poll never overwrites a draft or hides an actionable error.
-                                if poll && s.error.as_deref().is_some_and(|e| e.starts_with("连接不可用")) {
-                                    s.error = None;
-                                }
+                                s.connection_error = None;
                             } else {
                                 s.connected = false;
-                                s.error = Some("服务返回的任务列表无效，请升级服务后刷新。".into());
+                                s.error = Some(crate::i18n::label("deerflow.schedules.list_invalid").into());
                             }
                         } else if sent["operation"] == "schedule.preview" {
                             s.preview = Some((sent["timing"].clone(), text(data, "next_local").into()));
@@ -918,18 +944,18 @@ impl Waku {
                             s.delete = None;
                             s.preview = None;
                             s.notice = Some(if sent["operation"] == "schedule.delete" {
-                                "任务已删除，执行历史和会话保留。"
-                            } else { "已保存并立即生效，无需再次确认或应用配置。" }.into());
+                                crate::i18n::label("deerflow.schedules.deleted")
+                            } else { crate::i18n::label("deerflow.schedules.saved") }.into());
                         }
                     }
                     Ok(envelope) => {
                         if snapshot {
                             s.connected = false;
-                            s.error = Some(format!("无法读取定时任务，请确认后台服务已启动且已升级为支持定时任务页面的版本。{}", text(&envelope, "error")));
+                            s.error = Some(tr!("deerflow.schedules.read_failed", error = text(&envelope, "error")));
                         } else if mutation && !known_rejection(&envelope) {
                             s.needs_review = true;
                             s.connected = false;
-                            s.error = Some(format!("服务未确认修改结果，请刷新并核对状态；不会自动重试。{}", text(&envelope, "error")));
+                            s.error = Some(tr!("deerflow.schedules.unconfirmed", error = text(&envelope, "error")));
                         } else {
                             s.error = Some(management_message(&envelope));
                         }
@@ -938,9 +964,9 @@ impl Waku {
                         s.connected = false;
                         if mutation {
                             s.needs_review = true;
-                            s.error = Some(format!("修改结果未知，已停止自动重试。请刷新并核对最新状态后再操作，避免重复重置时间。{error}"));
+                            s.error = Some(tr!("deerflow.schedules.mutation_unknown", error = error));
                         } else {
-                            s.error = Some(format!("连接不可用，保留上次读取的数据；这不表示任务为空。{error}"));
+                            s.connection_error = Some(error.to_string());
                         }
                     }
                 }
@@ -1044,7 +1070,7 @@ impl Waku {
     fn schedule_mutate(&mut self, guard: Guard, paused: Option<bool>, cx: &mut Context<Self>) {
         let s = &self.schedule_settings;
         if s.busy() || !s.ready() || !guard.matches(&s.items, &s.instance) {
-            self.schedule_settings.error = Some("任务状态已变化，请刷新并重新操作。".into());
+            self.schedule_settings.error = Some(crate::i18n::label("deerflow.schedules.stale").into());
             cx.notify();
             return;
         }
@@ -1071,7 +1097,7 @@ impl Waku {
         }
         if entry["outcome"]["status"] == "running" {
             self.schedule_settings.error = Some(
-                "执行会话仍由后台持有；结束或进入待处理状态后再打开，不会抢占当前执行。".into(),
+                crate::i18n::label("deerflow.schedules.session_busy").into(),
             );
             cx.notify();
             return;
@@ -1088,7 +1114,7 @@ impl Waku {
             cursor: ProviderResumeCursor::DeerFlow {
                 session_id: id.into(),
             },
-            title: format!("定时任务 · {}", text(&item["spec"], "name")),
+            title: tr!("deerflow.schedules.chat", name = text(&item["spec"], "name")),
             cwd: PathBuf::from(text(&item["spec"], "workspace")),
             created_at: timestamp,
             updated_at: timestamp,
@@ -1144,9 +1170,7 @@ impl Waku {
                             this.open_deerflow_tasks(cx);
                         }
                         Err(error) => {
-                            this.schedule_settings.error = Some(format!(
-                                "无法打开执行会话（可能仍被占用或已被清理），不会重新执行任务。{error}"
-                            ));
+                            this.schedule_settings.error = Some(tr!("deerflow.schedules.open_failed", error = error));
                             cx.notify();
                         }
                     }
@@ -1162,32 +1186,32 @@ impl Waku {
         let busy = s.busy();
         let locked = busy || !s.ready() || s.draft.is_some() || s.delete.is_some();
         let mut body = div().mt(px(16.0)).flex().flex_col().gap(px(16.0))
-            .child(div().text_color(theme.text_secondary).child("管理已存在的任务。新建任务默认 Full Access；旧任务权限不变。普通工具无需逐次审批，但专门的安全审核仍然有效。"))
-            .child(div().text_color(theme.text_secondary).child("仅在后台服务运行时触发；电脑休眠或关机时不会唤醒。恢复后合并错过的触发，不重放中断的执行。"))
-            .child(df_button("schedule-refresh", "刷新状态", busy, false, theme, cx,
+            .child(div().text_color(theme.text_secondary).child(crate::i18n::label("deerflow.schedules.management")))
+            .child(div().text_color(theme.text_secondary).child(crate::i18n::label("deerflow.schedules.timing")))
+            .child(df_button("schedule-refresh", crate::i18n::label("deerflow.settings.refresh_status"), busy, false, theme, cx,
                 |this, _, cx| this.schedule_refresh(false, cx)));
         if !s.loaded {
             body = body.child(if busy {
-                "正在读取定时任务…"
+                crate::i18n::label("deerflow.schedules.loading")
             } else {
-                "尚未读取任务，请确认后台服务已启动后刷新。"
+                crate::i18n::label("deerflow.schedules.load_first")
             });
         } else if !s.connected {
-            body = body.child("服务连接不可用，以下为上次读取的状态，暂不可修改。");
+            body = body.child(crate::i18n::label("deerflow.schedules.disconnected"));
         } else if s.status["reschedule_version"] != 1 {
-            body = body.child("后台版本不支持修改定时时间，请升级并重启后台服务。");
+            body = body.child(crate::i18n::label("deerflow.schedules.unsupported"));
         } else if s.status["running"] != true {
-            body = body.child(format!(
-                "调度器未运行，暂不可修改。{}",
-                text(&s.status, "error")
-            ));
+            body = body.child(tr!("deerflow.schedules.inactive", reason = text(&s.status, "error")));
         } else if s.items.is_empty() {
             body = body.child(
-                "当前没有定时任务。可在对话中让 Agent 创建；已授权的微信和 Buzz 渠道也支持。",
+                crate::i18n::label("deerflow.schedules.empty"),
             );
         }
         if let Some(error) = &s.error {
             body = body.child(div().text_color(theme.text).child(error.clone()));
+        }
+        if let Some(error) = &s.connection_error {
+            body = body.child(tr!("deerflow.schedules.offline", error = error));
         }
         if let Some(notice) = &s.notice {
             body = body.child(notice.clone());
@@ -1195,11 +1219,11 @@ impl Waku {
         if s.needs_review {
             body = body
                 .child(
-                    "上次修改未收到可靠回执。请核对卡片的定时规则、状态与执行历史；不会自动重发。",
+                    crate::i18n::label("deerflow.schedules.review"),
                 )
                 .child(df_button(
                     "schedule-reviewed",
-                    "已核对最新状态，放弃旧草稿",
+                    crate::i18n::label("deerflow.schedules.discard"),
                     busy || !s.connected,
                     false,
                     theme,
@@ -1228,19 +1252,19 @@ impl Waku {
                 .child(format!(
                     "{} · {}",
                     if draft.rearm {
-                        "重新安排单次任务"
+                        crate::i18n::label("deerflow.schedules.rearm")
                     } else {
-                        "修改定时时间"
+                        crate::i18n::label("deerflow.schedules.edit")
                     },
                     draft.guard.id
                 ));
             if stale {
                 editor = editor.child(
-                    "任务已变化或服务已重启。草稿保留但不能保存，请取消后重新编辑最新版本。",
+                    crate::i18n::label("deerflow.schedules.draft_stale"),
                 );
             }
             let mut kinds = div().flex().flex_wrap().gap(px(8.0));
-            for (kind, label) in [("once", "单次"), ("interval", "固定间隔"), ("cron", "Cron")]
+            for (kind, label) in [("once", crate::i18n::label("deerflow.schedules.once")), ("interval", crate::i18n::label("deerflow.schedules.interval")), ("cron", "Cron")]
             {
                 kinds = kinds.child(df_button(
                     SharedString::from(format!("schedule-kind-{kind}")),
@@ -1255,26 +1279,24 @@ impl Waku {
             editor = editor
                 .child(kinds)
                 .child(match draft.kind.as_str() {
-                    "once" => "执行时间（含偏移，例如 2026-12-01T09:00:00+08:00）",
-                    "interval" => "间隔秒数（60–31536000；保存或恢复时从当前时间重新计时）",
-                    _ => "五段 Cron（分 时 日 月 周，例如 0 9 * * 1-5）",
+                    "once" => crate::i18n::label("deerflow.schedules.run_at"),
+                    "interval" => crate::i18n::label("deerflow.schedules.seconds"),
+                    _ => crate::i18n::label("deerflow.schedules.cron"),
                 })
                 .child(s.value.clone())
-                .child("IANA 时区，例如 Asia/Shanghai 或 America/New_York")
+                .child(crate::i18n::label("deerflow.schedules.timezone"))
                 .child(s.timezone.clone())
                 .child(if draft.rearm {
-                    "保存后重新启用此单次任务，历史执行记录保留。"
+                    crate::i18n::label("deerflow.schedules.once_hint")
                 } else {
-                    "只修改时间和时区；已暂停的任务仍保持暂停，任务内容、权限和历史不变。"
+                    crate::i18n::label("deerflow.schedules.edit_hint")
                 });
             let timing = s.timing(cx).ok();
             if let Some((payload, next)) = &s.preview
                 && timing.as_ref() == Some(payload)
                 && !stale
             {
-                editor = editor.child(format!(
-                    "下次计划执行预览：{next}（以保存时服务端重新计算为准）"
-                ));
+                editor = editor.child(tr!("deerflow.schedules.preview", next = next));
             }
             editor = editor.child(
                 div()
@@ -1283,7 +1305,7 @@ impl Waku {
                     .gap(px(8.0))
                     .child(df_button(
                         "schedule-preview",
-                        "预览时间（可选）",
+                        crate::i18n::label("deerflow.schedules.preview_time"),
                         disabled,
                         false,
                         theme,
@@ -1292,7 +1314,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "schedule-save",
-                        "保存时间",
+                        crate::i18n::label("deerflow.schedules.save_time"),
                         disabled,
                         true,
                         theme,
@@ -1301,7 +1323,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "schedule-cancel",
-                        "取消编辑",
+                        crate::i18n::label("deerflow.schedules.cancel_edit"),
                         busy,
                         false,
                         theme,
@@ -1329,13 +1351,11 @@ impl Waku {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(format!(
-                        "删除任务「{name}」？此操作取消未来触发，不删除历史和会话。"
-                    ))
-                    .when(!valid, |el| el.child("任务状态已变化，请取消并重新选择。"))
+                    .child(tr!("deerflow.schedules.delete_prompt", name = name))
+                    .when(!valid, |el| el.child(crate::i18n::label("deerflow.schedules.reselect")))
                     .child(df_button(
                         "schedule-delete-confirm",
-                        "确认删除",
+                        crate::i18n::label("common.confirm_delete"),
                         busy || !s.ready() || !valid,
                         false,
                         theme,
@@ -1347,7 +1367,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "schedule-delete-cancel",
-                        "取消",
+                        crate::i18n::label("common.cancel"),
                         busy,
                         false,
                         theme,
@@ -1377,81 +1397,67 @@ impl Waku {
                         .font_weight(FontWeight::MEDIUM)
                         .child(text(spec, "name").to_owned()),
                 )
-                .child(format!(
-                    "计划：{}{}",
-                    plan_label(item),
-                    if active { " · 当前执行中" } else { "" }
-                ))
-                .child(format!(
-                    "{} · 时区 {}",
-                    schedule_rule(item),
-                    text(spec, "timezone")
-                ))
-                .child(format!(
-                    "下次计划执行：{}{}",
-                    if text(item, "next_local").is_empty() {
-                        "无"
+                .child(tr!(
+                        "deerflow.schedules.plan",
+                        plan = plan_label(item),
+                        active = if active { crate::i18n::label("deerflow.schedules.running_suffix") } else { "" }
+                    ))
+                .child(tr!("deerflow.schedules.rule", rule = schedule_rule(item), timezone = text(spec, "timezone")))
+                .child(tr!(
+                        "deerflow.schedules.next",
+                        time = if text(item, "next_local").is_empty() {
+                        crate::i18n::label("file_picker.none")
                     } else {
                         text(item, "next_local")
                     },
-                    if paused && !ended {
-                        "（已暂停，不会触发）"
+                        paused = if paused && !ended {
+                        crate::i18n::label("deerflow.schedules.paused_suffix")
                     } else {
                         ""
                     }
-                ))
-                .child(format!(
-                    "工具权限：{}",
-                    permission_label(text(spec, "approval"))
-                ))
-                .child(format!(
-                    "来源：{} · 通知：{}",
-                    if text(&spec["source"], "kind").is_empty() {
-                        "本机"
+                    ))
+                .child(tr!("deerflow.channels.permissions", policy = permission_label(text(spec, "approval"))))
+                .child(tr!(
+                        "deerflow.schedules.source",
+                        source = if text(&spec["source"], "kind").is_empty() {
+                        crate::i18n::label("deerflow.schedules.local")
                     } else {
                         text(&spec["source"], "kind")
                     },
-                    if spec["notify"].is_object() {
-                        format!(
-                            "{}（{}）",
-                            notify_channel_label(text(&spec["notify"], "channel")),
-                            notify_when_label(&spec["notify"])
+                        notification = if spec["notify"].is_object() {
+                        tr!(
+                            "deerflow.schedules.notify_rule",
+                            channel = notify_channel_label(text(&spec["notify"], "channel")),
+                            when = notify_when_label(&spec["notify"])
                         )
                     } else if !text(spec, "notify_wechat").is_empty() {
                         "wechat".to_owned()
                     } else {
-                        "仅保留执行记录".to_owned()
+                        crate::i18n::label("deerflow.schedules.history_only").to_owned()
                     }
-                ))
+                    ))
                 .child(
                     div()
                         .text_color(theme.text_secondary)
-                        .child(format!("工作目录：{}", text(spec, "workspace"))),
+                        .child(tr!("deerflow.schedules.workspace", path = text(spec, "workspace"))),
                 )
                 .child(
                     div()
                         .text_color(theme.text_secondary)
-                        .child(format!("任务内容（摘要）：{}", text(spec, "prompt"))),
+                        .child(tr!("deerflow.schedules.summary", summary = text(spec, "prompt"))),
                 )
                 .child(
                     div()
                         .text_color(theme.text_secondary)
-                        .child(format!("任务 ID：{id} · 版本 {}", item["revision"])),
+                        .child(tr!("deerflow.schedules.identity", id = id, version = item["revision"])),
                 );
             if let Some(failures) = failure_streak(item) {
                 card = card.child(failures);
             }
             if !item["last"].is_null() {
-                card = card.child(format!(
-                    "最近执行：{} · {}",
-                    text(&item["last"], "due"),
-                    occurrence_label(&item["last"])
-                ));
+                card = card.child(tr!("deerflow.schedules.latest", status = text(&item["last"], "due"), time = occurrence_label(&item["last"])));
                 if !text(&item["last"], "notification").is_empty() {
-                    card = card.child(format!(
-                        "结果通知：{}",
-                        notification_label(text(&item["last"], "notification"))
-                    ));
+                    card = card.child(tr!("deerflow.schedules.delivery", status = notification_label(text(&item["last"], "notification"))));
                 }
                 if !text(&item["last"]["outcome"], "text").is_empty() {
                     card = card.child(
@@ -1464,7 +1470,7 @@ impl Waku {
                     let item = item.clone();
                     card = card.child(df_button(
                         SharedString::from(format!("schedule-open-{id}")),
-                        "打开最近执行会话",
+                        crate::i18n::label("deerflow.schedules.open_latest"),
                         busy || item["last"]["outcome"]["status"] == "running",
                         false,
                         theme,
@@ -1480,7 +1486,7 @@ impl Waku {
                     ));
                 }
             } else {
-                card = card.child("最近执行：尚未执行");
+                card = card.child(crate::i18n::label("deerflow.schedules.no_runs"));
             }
             let edit_id = id.to_owned();
             let guard = Guard::from_item(item, &s.instance);
@@ -1494,9 +1500,9 @@ impl Waku {
                     .child(df_button(
                         SharedString::from(format!("schedule-edit-{id}")),
                         if ended {
-                            "重新安排单次任务"
+                            crate::i18n::label("deerflow.schedules.rearm")
                         } else {
-                            "修改时间"
+                            crate::i18n::label("deerflow.schedules.reschedule")
                         },
                         locked || active,
                         false,
@@ -1507,9 +1513,9 @@ impl Waku {
                     .child(df_button(
                         SharedString::from(format!("schedule-pause-{id}")),
                         if paused {
-                            "恢复后续执行"
+                            crate::i18n::label("deerflow.schedules.resume")
                         } else {
-                            "暂停后续执行"
+                            crate::i18n::label("deerflow.schedules.pause")
                         },
                         locked || (paused && (active || ended)),
                         false,
@@ -1519,7 +1525,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         SharedString::from(format!("schedule-delete-{id}")),
-                        "删除",
+                        crate::i18n::label("deerflow.channels.delete"),
                         locked || active,
                         false,
                         theme,
@@ -1532,7 +1538,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         SharedString::from(format!("schedule-history-{id}")),
-                        "执行历史",
+                        crate::i18n::label("deerflow.schedules.history"),
                         busy,
                         s.history_id == id,
                         theme,
@@ -1551,17 +1557,17 @@ impl Waku {
                     )),
             );
             if active {
-                card = card.child("执行中不能改时间或删除；暂停仅阻止后续触发。会话由后台持有，结束或进入待处理状态后可打开，不会抢占执行。");
+                card = card.child(crate::i18n::label("deerflow.schedules.running_hint"));
             }
             if s.history_id == id {
-                card = card.child("执行历史摘要（最近 100 次；时间含偏移；完整结果请打开会话）");
+                card = card.child(crate::i18n::label("deerflow.schedules.history_hint"));
                 if s.history.is_empty() {
                     card = card.child(if !s.connected {
-                        "执行历史暂不可用，请恢复连接后刷新。"
+                        crate::i18n::label("deerflow.schedules.history_unavailable")
                     } else if busy {
-                        "正在读取…"
+                        crate::i18n::label("deerflow.schedules.reading")
                     } else {
-                        "暂无执行记录"
+                        crate::i18n::label("deerflow.schedules.history_empty")
                     });
                 }
                 for entry in s
@@ -1582,10 +1588,7 @@ impl Waku {
                                 .child(text(&entry["outcome"], "text").to_owned()),
                         );
                     if !text(entry, "notification").is_empty() {
-                        card = card.child(format!(
-                            "结果通知：{}",
-                            notification_label(text(entry, "notification"))
-                        ));
+                        card = card.child(tr!("deerflow.schedules.delivery", status = notification_label(text(entry, "notification"))));
                     }
                     if !text(&entry["outcome"], "session_id").is_empty() {
                         let item = item.clone();
@@ -1595,7 +1598,7 @@ impl Waku {
                                 "schedule-history-open-{}",
                                 text(&entry, "id")
                             )),
-                            "打开会话",
+                            crate::i18n::label("deerflow.schedules.open"),
                             busy || entry["outcome"]["status"] == "running",
                             false,
                             theme,
@@ -1613,7 +1616,7 @@ impl Waku {
                             .gap(px(8.0))
                             .child(df_button(
                                 "schedule-history-prev",
-                                "上一页历史",
+                                crate::i18n::label("deerflow.schedules.previous"),
                                 busy || s.history_page == 0,
                                 false,
                                 theme,
@@ -1626,7 +1629,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "schedule-history-next",
-                                "下一页历史",
+                                crate::i18n::label("deerflow.schedules.next_page"),
                                 busy || (s.history_page + 1) * PAGE_SIZE >= s.history.len(),
                                 false,
                                 theme,
@@ -1647,15 +1650,15 @@ impl Waku {
                     .flex()
                     .flex_wrap()
                     .gap(px(8.0))
-                    .child(format!(
-                        "第 {} / {} 页 · 共 {} 项",
-                        s.page + 1,
-                        s.items.len().div_ceil(PAGE_SIZE),
-                        s.items.len()
-                    ))
+                    .child(tr!(
+                            "deerflow.schedules.page",
+                            page = s.page + 1,
+                            pages = s.items.len().div_ceil(PAGE_SIZE),
+                            count = s.items.len()
+                        ))
                     .child(df_button(
                         "schedule-prev",
-                        "上一页",
+                        crate::i18n::label("common.previous_page"),
                         busy || s.page == 0,
                         false,
                         theme,
@@ -1669,7 +1672,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "schedule-next",
-                        "下一页",
+                        crate::i18n::label("common.next_page"),
                         busy || (s.page + 1) * PAGE_SIZE >= s.items.len(),
                         false,
                         theme,
@@ -1692,10 +1695,10 @@ mod tests {
 
     #[test]
     fn deerflow_schedule_notification_is_separate_from_execution() {
-        assert_eq!(notification_label("unknown"), "送达结果未知，不自动重发");
-        assert_eq!(notification_label("delivered"), "已送达");
-        assert_eq!(notification_label("sent"), "已送达");
-        assert_eq!(notification_label("blocked"), "授权或渠道状态变化，未发送");
+        assert_eq!(notification_label("unknown"), crate::i18n::label("deerflow.schedules.delivery_unknown"));
+        assert_eq!(notification_label("delivered"), crate::i18n::label("deerflow.schedules.delivered"));
+        assert_eq!(notification_label("sent"), crate::i18n::label("deerflow.schedules.delivered"));
+        assert_eq!(notification_label("blocked"), crate::i18n::label("deerflow.schedules.permission_changed"));
         for status in [
             "permission_denied",
             "reply_unavailable",
@@ -1703,9 +1706,9 @@ mod tests {
             "invalid_credentials",
             "send_rejected",
         ] {
-            assert_ne!(notification_label(status), "无渠道通知记录", "{status}");
+            assert_ne!(notification_label(status), crate::i18n::label("deerflow.schedules.no_record"), "{status}");
         }
-        assert_eq!(outcome_label("completed"), "已完成");
+        assert_eq!(outcome_label("completed"), crate::i18n::label("deerflow.tasks.completed"));
     }
 
     #[test]
@@ -1717,39 +1720,39 @@ mod tests {
             "send_failed",
             "reply_unavailable",
         ] {
-            assert_ne!(notification_label(status), "无渠道通知记录", "{status}");
-            assert!(!notification_label(status).contains("飞书"), "{status}");
+            assert_ne!(notification_label(status), crate::i18n::label("deerflow.schedules.no_record"), "{status}");
+            assert!(!notification_label(status).contains(crate::i18n::label("deerflow.channels.feishu")), "{status}");
         }
         assert_eq!(
             outcome_label("skipped"),
-            "已跳过（错过计划时间过久，未补跑）"
+            crate::i18n::label("deerflow.schedules.missed")
         );
         assert_eq!(
             occurrence_label(&json!({"trigger":"manual","outcome":{"status":"completed"}})),
-            "已完成（手动运行）"
+            "Completed (manual run)"
         );
         assert_eq!(
             occurrence_label(&json!({"outcome":{"status":"needs_attention"}})),
-            "需处理"
+            crate::i18n::label("deerflow.schedules.needs_action")
         );
         assert_eq!(
             plan_label(&json!({"paused":true,"pause_reason":"invalid_spec"})),
-            "已暂停，任务定义无法读取，请删除后重建"
+            crate::i18n::label("deerflow.schedules.unreadable")
         );
-        assert_eq!(notify_when_label(&json!({"channel":"feishu"})), "每次推送");
+        assert_eq!(notify_when_label(&json!({"channel":"feishu"})), crate::i18n::label("deerflow.schedules.always"));
         assert_eq!(
             notify_when_label(&json!({"when":"failure"})),
-            "仅失败时推送"
+            crate::i18n::label("deerflow.schedules.failures_only")
         );
         assert_eq!(
             notify_when_label(&json!({"when":"changed"})),
-            "失败或结果变化时推送"
+            crate::i18n::label("deerflow.schedules.changes")
         );
         assert_eq!(failure_streak(&json!({"consecutive_failures":0})), None);
         assert_eq!(failure_streak(&json!({})), None);
         assert_eq!(
             failure_streak(&json!({"consecutive_failures":2})).as_deref(),
-            Some("连续失败：2 次（达到上限后自动暂停）")
+            Some("Consecutive failures · 2 (pauses automatically at the limit)")
         );
     }
 
@@ -1808,14 +1811,14 @@ mod tests {
     fn deerflow_schedule_labels_do_not_confuse_plan_and_execution() {
         let item =
             json!({"spec":{"kind":"interval"},"paused":true,"pause_reason":"manual","active":true});
-        assert_eq!(plan_label(&item), "已暂停");
-        assert_eq!(outcome_label("running"), "执行中");
+        assert_eq!(plan_label(&item), crate::i18n::label("deerflow.tasks.paused"));
+        assert_eq!(outcome_label("running"), crate::i18n::label("deerflow.tasks.running"));
         assert!(!ended_once(&item));
-        assert_eq!(permission_label(""), "只读");
+        assert_eq!(permission_label(""), "Read only");
         assert_eq!(permission_label("allow_always"), "Full Access");
         assert_eq!(
             plan_label(&json!({"paused":true,"pause_reason":"exhausted","active":true})),
-            "单次已触发，不再重复"
+            crate::i18n::label("deerflow.schedules.once_triggered")
         );
     }
 
@@ -1828,13 +1831,38 @@ mod tests {
     }
 
     #[test]
+    fn deerflow_schedule_localizes_only_the_service_envelope() {
+        use crate::i18n::{AppLanguage, set_language};
+        if !crate::app::tests::locale_test_child() {
+            return;
+        }
+        let mut delivery: DesktopScheduleDelivery = serde_json::from_value(json!({
+            "id":"one", "schedule_name":"构建巡检", "run_session_id":"run-1",
+            "status":"needs_attention", "trigger":"manual",
+            "text":"定时任务（手动运行）「构建巡检」需要处理\n\n用户结果 / user output\n\n会话：run-1"
+        })).unwrap();
+        for (language, title, footer, team, channel) in [
+            (AppLanguage::SimplifiedChinese, "定时任务（手动运行）「构建巡检」需要处理", "会话：run-1", "等待审批", "飞书发送频率受限，回复未送达"),
+            (AppLanguage::English, "Scheduled task (manual run) “构建巡检” · Needs attention", "Chat · run-1", "Waiting for approval", "Feishu rate limit reached. Reply not delivered."),
+        ] {
+            set_language(language);
+            assert_eq!(schedule_notification_title(&delivery), title);
+            assert_eq!(schedule_delivery_body(&delivery), format!("用户结果 / user output\n\n{footer}"));
+            assert_eq!(crate::app::team::view::job_status_label("waiting_approval"), team);
+            assert_eq!(crate::app::channels::delivery_status_label("rate_limited"), Some(channel));
+        }
+        delivery.text = "定时任务是用户输入的一部分\n\nkeep me".into();
+        assert_eq!(schedule_delivery_body(&delivery), delivery.text);
+    }
+
+    #[test]
     fn desktop_schedule_delivery_id_formatting_and_preview() {
         let id_a1 = schedule_delivery_message_id("occ-123");
         let id_a2 = schedule_delivery_message_id("occ-123");
         let id_b = schedule_delivery_message_id("occ-456");
         assert_eq!(id_a1, id_a2);
         assert_ne!(id_a1, id_b);
-        assert_eq!(notify_channel_label("desktop"), "桌面会话");
+        assert_eq!(notify_channel_label("desktop"), crate::i18n::label("deerflow.schedules.desktop"));
         assert_eq!(notify_channel_label("wechat"), "wechat");
 
         let delivery = DesktopScheduleDelivery {
@@ -1852,12 +1880,12 @@ mod tests {
         };
         assert_eq!(
             schedule_notification_title(&delivery),
-            "定时任务「构建巡检」已完成"
+            "Scheduled task “构建巡检” · Completed"
         );
         let formatted = format_desktop_schedule_message(&delivery);
-        assert!(formatted.starts_with("**定时任务「构建巡检」已完成** · "));
+        assert!(formatted.starts_with("**Scheduled task “构建巡检” · Completed** · "));
         assert!(formatted.contains("- 单元测试通过\n- 无新增警告"));
-        assert_eq!(formatted.matches("定时任务「构建巡检」已完成").count(), 1);
+        assert_eq!(formatted.matches("Scheduled task “构建巡检” · Completed").count(), 1);
         assert_eq!(
             schedule_notification_preview(&delivery),
             "- 单元测试通过 - 无新增警告"
@@ -1871,10 +1899,10 @@ mod tests {
         };
         assert_eq!(
             schedule_notification_title(&manual_attention),
-            "定时任务（手动运行）「构建巡检」需要处理"
+            "Scheduled task (manual run) “构建巡检” · Needs attention"
         );
         assert!(
-            schedule_notification_preview(&manual_attention).contains("需要处理")
+            schedule_notification_preview(&manual_attention).contains("needs attention")
         );
 
         let long_delivery = DesktopScheduleDelivery {

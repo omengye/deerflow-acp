@@ -135,10 +135,12 @@ impl Waku {
         let team_title = tw
             .selected_team()
             .map(|t| t.name.clone())
-            .unwrap_or_else(|| "尚未创建团队".to_owned());
+            .unwrap_or_else(|| crate::i18n::label("deerflow.team.empty").to_owned());
         let team_goal = match tw.selected_team() {
-            None => "点击“+ 新建团队”开始协作".to_owned(),
-            Some(team) if team.goal.trim().is_empty() => "可在团队菜单中设置协作目标".to_owned(),
+            None => crate::i18n::label("deerflow.team.start_hint").to_owned(),
+            Some(team) if team.goal.trim().is_empty() => {
+                crate::i18n::label("deerflow.team.set_goal").to_owned()
+            }
             Some(team) => team
                 .goal
                 .trim()
@@ -151,16 +153,31 @@ impl Waku {
         let (dot_color, serve_label) = match &tw.serve_state {
             ServeState::RunningManaged { .. } => {
                 let listen = if tw.config_doc.mcp_listen.trim().is_empty() {
-                    "协调器运行中".to_owned()
+                    crate::i18n::label("deerflow.team.running").to_owned()
                 } else {
-                    format!("协调器运行中 · {}", tw.config_doc.mcp_listen.trim())
+                    tr!(
+                        "deerflow.team.running_at",
+                        address = tw.config_doc.mcp_listen.trim()
+                    )
                 };
                 (theme.success, listen)
             }
-            ServeState::RunningExternal => (theme.success, "外部协调器运行中".to_owned()),
-            ServeState::Starting => (theme.warning, "协调器启动中…".to_owned()),
-            ServeState::Failed(_) => (theme.danger, "协调器异常 (点击重试)".to_owned()),
-            ServeState::Stopped => (theme.text_tertiary, "协调器未启动 (点击启动)".to_owned()),
+            ServeState::RunningExternal => (
+                theme.success,
+                crate::i18n::label("deerflow.team.external_running").to_owned(),
+            ),
+            ServeState::Starting => (
+                theme.warning,
+                crate::i18n::label("deerflow.team.starting").to_owned(),
+            ),
+            ServeState::Failed(_) => (
+                theme.danger,
+                crate::i18n::label("deerflow.team.retry_coordinator").to_owned(),
+            ),
+            ServeState::Stopped => (
+                theme.text_tertiary,
+                crate::i18n::label("deerflow.team.start_coordinator").to_owned(),
+            ),
         };
 
         let left_window_controls = (!self.sidebar_visible)
@@ -238,7 +255,7 @@ impl Waku {
             .child(self.render_team_selector(team_title, theme, busy, cx))
             .child(df_button(
                 "team-header-create",
-                "+ 新建团队",
+                crate::i18n::label("deerflow.team.new"),
                 busy,
                 false,
                 *theme,
@@ -329,7 +346,7 @@ impl Waku {
                     )
                     .child(df_button(
                         "team-dismiss-error",
-                        "关闭",
+                        crate::i18n::label("deerflow.team.close"),
                         false,
                         false,
                         *theme,
@@ -362,7 +379,7 @@ impl Waku {
                     )
                     .child(df_button(
                         "team-dismiss-notice",
-                        "知道了",
+                        crate::i18n::label("deerflow.team.dismiss"),
                         false,
                         false,
                         *theme,
@@ -398,14 +415,14 @@ impl Waku {
                     .min_w_0()
                     .text_size(sp(12.5))
                     .text_color(theme.text_secondary)
-                    .child(format!(
-                        "未检测到 agent-team 可执行文件，当前仅可编辑节点配置（{}）。请先构建 integrations/agent-team 或通过环境变量 AGENT_TEAM_BIN 指定路径。",
-                        self.team_workbench.paths.config_path.display()
+                    .child(tr!(
+                        "deerflow.team.missing_hint",
+                        path = self.team_workbench.paths.config_path.display()
                     )),
             )
             .child(df_button(
                 "team-missing-bin-refresh",
-                "重新检测",
+                crate::i18n::label("deerflow.team.detect"),
                 false,
                 false,
                 *theme,
@@ -438,11 +455,11 @@ impl Waku {
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
                     .child(if has_team && tw.profiles.is_empty() {
-                        "请先配置运行节点，再添加成员"
+                        crate::i18n::label("deerflow.team.configure_first")
                     } else if has_team {
-                        "暂无成员，点击“+ 添加”添加第一位成员"
+                        crate::i18n::label("deerflow.team.no_members")
                     } else {
-                        "新建团队后将在此展示成员与节点"
+                        crate::i18n::label("deerflow.team.roster_hint")
                     }),
             );
         } else {
@@ -542,9 +559,15 @@ impl Waku {
                                                     theme.text_tertiary
                                                 })
                                                 .child(if is_remote {
-                                                    format!("远程 · {}", member.profile)
+                                                    tr!(
+                                                        "deerflow.team.remote_at",
+                                                        node = member.profile
+                                                    )
                                                 } else {
-                                                    format!("本地 · {}", member.profile)
+                                                    tr!(
+                                                        "deerflow.team.local_at",
+                                                        node = member.profile
+                                                    )
                                                 }),
                                         ),
                                 )
@@ -584,7 +607,9 @@ impl Waku {
                                 .hover(|el| el.bg(theme.overlay_strong))
                                 .tab_index(0)
                                 .focus_visible(|el| el.border_color(theme.accent))
-                                .tooltip(Tooltip::text("移除成员"))
+                                .tooltip(Tooltip::text(crate::i18n::label(
+                                    "deerflow.team.remove_member",
+                                )))
                                 .child(icon("icons/x.svg", 12.0, theme.text_secondary))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_activation(cx, move |this, window, cx| {
@@ -622,7 +647,7 @@ impl Waku {
                             .text_size(sp(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_tertiary)
-                            .child(format!("成员名册 ({})", members.len())),
+                            .child(tr!("deerflow.team.roster", count = members.len())),
                     )
                     .child(
                         div()
@@ -645,9 +670,9 @@ impl Waku {
                                         .tab_index(0)
                                         .focus_visible(|el| el.border_color(theme.accent))
                                         .child(if tw.profiles.is_empty() {
-                                            "配置节点"
+                                            crate::i18n::label("deerflow.team.configure")
                                         } else {
-                                            "+ 添加"
+                                            crate::i18n::label("deerflow.team.add")
                                         })
                                         .on_activation(cx, |this, window, cx| {
                                             this.team_open_add_member_modal(None, window, cx);
@@ -669,7 +694,9 @@ impl Waku {
                                     .active(|el| el.bg(theme.overlay_strong))
                                     .tab_index(0)
                                     .focus_visible(|el| el.border_color(theme.accent))
-                                    .tooltip(Tooltip::text("收起成员名册"))
+                                    .tooltip(Tooltip::text(crate::i18n::label(
+                                        "deerflow.team.collapse_members",
+                                    )))
                                     .child(icon("icons/panel-left.svg", 14.0, theme.text_tertiary))
                                     .on_activation(cx, |this, _, cx| {
                                         this.set_team_roster_collapsed(true, cx);
@@ -728,9 +755,9 @@ impl Waku {
                         .active(|el| el.bg(theme.overlay_strong))
                         .tab_index(0)
                         .focus_visible(|el| el.border_color(theme.accent))
-                        .tooltip(Tooltip::text(format!(
-                            "展开成员名册 ({})",
-                            tw.active_members().len()
+                        .tooltip(Tooltip::text(tr!(
+                            "deerflow.team.expand_members",
+                            count = tw.active_members().len()
                         )))
                         .child(icon("icons/panel-left.svg", 14.0, theme.text_secondary))
                         .on_activation(cx, |this, _, cx| {
@@ -746,11 +773,14 @@ impl Waku {
                     .text_size(sp(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(thread.map_or_else(|| "新团队任务".to_owned(), |t| t.title.clone())),
+                    .child(thread.map_or_else(
+                        || crate::i18n::label("deerflow.team.new_task").to_owned(),
+                        |t| t.title.clone(),
+                    )),
             );
         header = header.child(df_button(
             "team-new-turn",
-            "＋ 新任务",
+            crate::i18n::label("deerflow.team.add_task"),
             busy,
             false,
             *theme,
@@ -780,11 +810,11 @@ impl Waku {
                     .text_color(theme.text_secondary)
                     .child(icon("icons/users.svg", 28., theme.text_ghost))
                     .child(if tw.selected_team_id.is_none() {
-                        "新建团队，添加本地或远程成员"
+                        crate::i18n::label("deerflow.team.create_hint")
                     } else if busy && tw.selected_task_root.is_some() {
-                        "读取会话中…"
+                        crate::i18n::label("deerflow.team.loading")
                     } else {
-                        "描述希望团队完成的任务，也可以用 @ 指定成员"
+                        crate::i18n::label("deerflow.team.prompt")
                     })
                     .when(tw.active_members().len() >= 2, |el| {
                         let members = tw.active_members();
@@ -792,9 +822,10 @@ impl Waku {
                             div()
                                 .text_size(sp(12.))
                                 .text_color(theme.text_tertiary)
-                                .child(format!(
-                                    "@{} 先检查问题，之后 @{} 根据结果提出建议",
-                                    members[0].name, members[1].name
+                                .child(tr!(
+                                    "deerflow.team.example",
+                                    first = members[0].name,
+                                    second = members[1].name
                                 )),
                         )
                     }),
@@ -953,7 +984,10 @@ impl Waku {
         for step in &turn.steps {
             let step_index = step.index;
             let author = if step.coordinating {
-                format!("协调器 · @{}", tw.member_name(&step.member_id))
+                tr!(
+                    "deerflow.team.coordinator",
+                    name = tw.member_name(&step.member_id)
+                )
             } else {
                 format!("@{}", tw.member_name(&step.member_id))
             };
@@ -986,9 +1020,9 @@ impl Waku {
                     df_button(
                         SharedString::from(format!("{key}-detail")),
                         if expanded {
-                            "收起过程"
+                            crate::i18n::label("deerflow.team.hide_steps")
                         } else {
-                            "查看过程"
+                            crate::i18n::label("deerflow.team.show_steps")
                         },
                         false,
                         expanded,
@@ -1015,9 +1049,9 @@ impl Waku {
                 heading = heading.child(df_button(
                     SharedString::from(format!("{key}-coordination-detail")),
                     if expanded {
-                        "收起详情"
+                        crate::i18n::label("deerflow.team.hide_details")
                     } else {
-                        "查看详情"
+                        crate::i18n::label("deerflow.team.details")
                     },
                     false,
                     expanded,
@@ -1032,15 +1066,19 @@ impl Waku {
                 ));
                 if expanded {
                     let reason = if step.restart_profile.is_empty() {
-                        "检查成员节点的连接状态、配置和服务日志。"
+                        crate::i18n::label("deerflow.team.check_node")
                     } else {
-                        "MCP 启动授权不匹配（mcp_launch_denied）。请核对本地后台的团队工具授权，更新程序后需重新加载授权。"
+                        crate::i18n::label("deerflow.team.mcp_denied")
                     };
                     details = Some(
                         div()
                             .text_size(sp(12.))
                             .text_color(theme.text_secondary)
-                            .child(format!("第 {} 次尝试 · {reason}", step.attempt)),
+                            .child(tr!(
+                                "deerflow.team.attempt",
+                                attempt = step.attempt,
+                                reason = reason
+                            )),
                     );
                 }
             }
@@ -1051,7 +1089,7 @@ impl Waku {
                     let profile = step.restart_profile.clone();
                     heading = heading.child(df_button(
                         SharedString::from(format!("{key}-reconnect")),
-                        "重启本地后台并重试",
+                        crate::i18n::label("deerflow.team.restart_retry"),
                         busy,
                         false,
                         theme,
@@ -1061,7 +1099,10 @@ impl Waku {
                         },
                     ));
                 }
-                for (op, label) in [("retry", "重试"), ("skip", "跳过")] {
+                for (op, label) in [
+                    ("retry", crate::i18n::label("common.retry")),
+                    ("skip", crate::i18n::label("deerflow.team.skip")),
+                ] {
                     if op == "skip" && !step.can_skip {
                         continue;
                     }
@@ -1161,16 +1202,16 @@ impl Waku {
             let mut status = if waiting {
                 turn.wait_reason.clone()
             } else if turn.steps.is_empty() {
-                "正在安排团队成员…".to_owned()
+                crate::i18n::label("deerflow.team.planning").to_owned()
             } else {
-                "正在核对结果，安排下一步…".to_owned()
+                crate::i18n::label("deerflow.team.next").to_owned()
             };
             if let Ok(start) = chrono::DateTime::parse_from_rfc3339(&turn.planning_since) {
                 let seconds = chrono::Utc::now()
                     .timestamp()
                     .saturating_sub(start.timestamp());
                 if seconds >= 5 {
-                    status.push_str(&format!(" · 已等待 {seconds} 秒"));
+                    status.push_str(&tr!("deerflow.team.waiting_suffix", seconds = seconds));
                 }
             }
             inner = inner.child(
@@ -1239,15 +1280,18 @@ impl Waku {
             return div().into_any_element();
         };
         let author = if stage.coordinating {
-            format!("协调器 · @{}", tw.member_name(&stage.member_id))
+            tr!(
+                "deerflow.team.coordinator",
+                name = tw.member_name(&stage.member_id)
+            )
         } else {
             format!("@{}", tw.member_name(&stage.member_id))
         };
         let (access_label, writable) = match task.policy.access.as_str() {
-            "tools" => ("全部工具自动允许", true),
-            "gateway" => ("网关工作区可写", true),
-            "edit" => ("授权写入 (edit)", true),
-            _ => ("只读审查 (review)", false),
+            "tools" => (crate::i18n::label("deerflow.team.auto_allow"), true),
+            "gateway" => (crate::i18n::label("deerflow.team.writable"), true),
+            "edit" => (crate::i18n::label("deerflow.team.edit_access"), true),
+            _ => (crate::i18n::label("deerflow.team.review_access"), false),
         };
         let step_count = task.steps.len().max(task.jobs);
         let target = task.policy.target.trim();
@@ -1309,7 +1353,7 @@ impl Waku {
                                     .text_size(sp(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text)
-                                    .child("协作链路"),
+                                    .child(crate::i18n::label("deerflow.team.workflow")),
                             )
                             .child(
                                 div()
@@ -1336,7 +1380,7 @@ impl Waku {
                             .active(|el| el.bg(theme.overlay_strong))
                             .tab_index(0)
                             .focus_visible(|el| el.border_color(theme.accent))
-                            .tooltip(Tooltip::text("关闭"))
+                            .tooltip(Tooltip::text(crate::i18n::label("deerflow.team.close")))
                             .child(icon("icons/x.svg", 13.0, theme.text_secondary))
                             .on_activation(cx, |this, _, cx| {
                                 this.team_close_detail_drawer(cx);
@@ -1380,7 +1424,7 @@ impl Waku {
                                 div()
                                     .text_size(sp(11.5))
                                     .text_color(theme.text_tertiary)
-                                    .child(format!("{step_count} 步")),
+                                    .child(tr!("deerflow.team.steps", step_count = step_count)),
                             )
                             .when(!target.is_empty(), |row| {
                                 row.child(
@@ -1396,7 +1440,7 @@ impl Waku {
                     .when(task.unfinished > 0, |row| {
                         row.child(df_button(
                             "team-task-cancel",
-                            "取消任务",
+                            crate::i18n::label("deerflow.team.cancel_task"),
                             busy,
                             false,
                             *theme,
@@ -1444,7 +1488,7 @@ impl Waku {
                 .as_ref()
                 .map(|p| p.title.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("成员请求高危操作授权");
+                .unwrap_or(crate::i18n::label("deerflow.team.risk"));
             let desc = prompt
                 .as_ref()
                 .map(|p| p.description.as_str())
@@ -1494,7 +1538,7 @@ impl Waku {
                 let jid = waiting_job.id.clone();
                 buttons = buttons.child(df_button(
                     SharedString::from(format!("team-approve-default-{idx}-{}", task.root)),
-                    "允许本次",
+                    crate::i18n::label("deerflow.team.allow_once"),
                     busy,
                     true,
                     *theme,
@@ -1512,7 +1556,7 @@ impl Waku {
             }
             buttons = buttons.child(df_button(
                 SharedString::from(format!("team-reject-{idx}-{}", task.root)),
-                "拒绝",
+                crate::i18n::label("common.deny"),
                 busy,
                 false,
                 *theme,
@@ -1544,7 +1588,11 @@ impl Waku {
                                     .text_size(sp(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.warning)
-                                    .child(format!("待审批 · @{member} · {title}")),
+                                    .child(tr!(
+                                        "deerflow.team.approval",
+                                        member = member,
+                                        title = title
+                                    )),
                             )
                             .child(
                                 div()
@@ -1586,7 +1634,7 @@ impl Waku {
             return div()
                 .text_size(sp(12.5))
                 .text_color(theme.text_tertiary)
-                .child("暂无步骤记录")
+                .child(crate::i18n::label("deerflow.team.no_steps"))
                 .into_any_element();
         }
 
@@ -1717,16 +1765,16 @@ impl Waku {
                                         div()
                                             .text_size(sp(11.0))
                                             .text_color(theme.accent)
-                                            .child("已调用工具"),
+                                            .child(crate::i18n::label("deerflow.team.tools_used")),
                                     )
                                 }),
                         )
                         .child(df_button(
                             SharedString::from(format!("team-step-output-btn-{idx}")),
                             if expanded {
-                                "收起输出"
+                                crate::i18n::label("deerflow.team.hide_output")
                             } else {
-                                "查看输出"
+                                crate::i18n::label("deerflow.team.show_output")
                             },
                             false,
                             expanded,
@@ -1739,7 +1787,7 @@ impl Waku {
                 );
 
             if !step.reason.trim().is_empty() {
-                let reason_text = format!("说明：{}", step.reason.trim());
+                let reason_text = tr!("deerflow.team.reason", reason = step.reason.trim());
                 let reason_copy = reason_text.clone();
                 let reason_selection = tw.drawer_selection.clone();
                 let reason_menu = self.team_menu_handle(format!("team-step-reason-menu-{}", step.id), cx);
@@ -1773,7 +1821,7 @@ impl Waku {
                     tw.drawer_selection.clone(),
                 );
                 let (output_copy, output_content) = if loading {
-                    let msg = "正在加载输出…".to_owned();
+                    let msg = crate::i18n::label("deerflow.team.loading_output").to_owned();
                     let el = md::render::plain_text(
                         msg.clone(),
                         md::render::SANS_FAMILY,
@@ -1785,9 +1833,13 @@ impl Waku {
                 } else if let Some(d) = detail {
                     if !d.error.trim().is_empty() {
                         let body = if d.output.trim().is_empty() {
-                            format!("错误：{}", d.error)
+                            tr!("deerflow.team.error", error = d.error)
                         } else {
-                            format!("错误：{}\n\n{}", d.error, d.output)
+                            tr!(
+                                "deerflow.team.error_output",
+                                error = d.error,
+                                output = d.output
+                            )
                         };
                         let el = self.render_team_markdown(
                             &format!("team-step-output-{}", step.id),
@@ -1798,7 +1850,7 @@ impl Waku {
                         );
                         (body, el)
                     } else if d.output.trim().is_empty() {
-                        let msg = "(该步骤无文本输出)".to_owned();
+                        let msg = crate::i18n::label("deerflow.team.no_output").to_owned();
                         let el = md::render::plain_text(
                             msg.clone(),
                             md::render::SANS_FAMILY,
@@ -1818,7 +1870,7 @@ impl Waku {
                         (d.output.clone(), el)
                     }
                 } else {
-                    let msg = "点击重新加载".to_owned();
+                    let msg = crate::i18n::label("deerflow.team.reload_hint").to_owned();
                     let el = md::render::plain_text(
                         msg.clone(),
                         md::render::SANS_FAMILY,
@@ -1877,20 +1929,26 @@ impl Waku {
         let escape_stop_armed = tw
             .escape_stop_target()
             .is_some_and(|target| tw.escape_stop.is_armed_for(&target, Instant::now()));
-        let team_name = tw.selected_team().map_or("团队", |team| team.name.as_str());
+        let team_name = tw
+            .selected_team()
+            .map_or(crate::i18n::label("settings.team"), |team| {
+                team.name.as_str()
+            });
         let picking = !tw.work.picker.is_empty();
         let hint = match &parsed {
-            _ if needs_nodes => "先配置运行节点".to_owned(),
-            _ if needs_members => "先添加成员后再发起任务".to_owned(),
+            _ if needs_nodes => crate::i18n::label("deerflow.team.configure_node").to_owned(),
+            _ if needs_members => crate::i18n::label("deerflow.team.members_required").to_owned(),
             Ok(ids) if !ids.is_empty() => ids
                 .iter()
                 .map(|id| tw.member_name(id))
                 .collect::<Vec<_>>()
-                .join("、"),
-            Err(_) if picking => "选择成员".to_owned(),
-            Err(_) if reselect && body.trim().is_empty() => "原参与成员已离开".to_owned(),
+                .join(crate::i18n::label("deerflow.list_separator")),
+            Err(_) if picking => crate::i18n::label("deerflow.team.select_members").to_owned(),
+            Err(_) if reselect && body.trim().is_empty() => {
+                crate::i18n::label("deerflow.team.members_left").to_owned()
+            }
             Err(message) if !body.trim().is_empty() => message.clone(),
-            _ => "自动选择成员".to_owned(),
+            _ => crate::i18n::label("deerflow.team.auto_select").to_owned(),
         };
         let tools = composer_controls([
             div()
@@ -1925,7 +1983,7 @@ impl Waku {
         .when(reselect && parsed.is_err(), |row| {
             row.child(df_button(
                 "team-reselect-members",
-                "重新选择成员",
+                crate::i18n::label("deerflow.team.reselect"),
                 busy,
                 false,
                 *theme,
@@ -1939,9 +1997,9 @@ impl Waku {
                 row.child(df_button(
                     "team-history-add-member",
                     if needs_nodes {
-                        "配置节点"
+                        crate::i18n::label("deerflow.team.configure")
                     } else {
-                        "添加成员"
+                        crate::i18n::label("deerflow.team.add_member")
                     },
                     busy,
                     false,
@@ -1954,20 +2012,20 @@ impl Waku {
         let action = match action_state {
             TeamComposerAction::Preparing => {
                 composer_spinner_button("team-composer-preparing", theme)
-                    .tooltip(Tooltip::text("正在发送任务…"))
+                    .tooltip(Tooltip::text(crate::i18n::label("deerflow.team.sending")))
                     .into_any_element()
             }
             TeamComposerAction::Stopping => {
                 composer_spinner_button("team-composer-stopping", theme)
-                    .tooltip(Tooltip::text("正在停止任务…"))
+                    .tooltip(Tooltip::text(crate::i18n::label("deerflow.team.stopping")))
                     .into_any_element()
             }
             TeamComposerAction::Stop => {
                 composer_stop_button("team-composer-stop", theme, escape_stop_armed)
                     .tooltip(Tooltip::text(if escape_stop_armed {
-                        "再按一次 Esc 停止任务"
+                        crate::i18n::label("deerflow.team.esc")
                     } else {
-                        "停止任务"
+                        crate::i18n::label("deerflow.team.stop")
                     }))
                     .when(can_stop, |button| {
                         button
@@ -1984,7 +2042,7 @@ impl Waku {
                     .into_any_element()
             }
             TeamComposerAction::Send => composer_send_button("team-composer-send", theme, can_send)
-                .tooltip(Tooltip::text("发送"))
+                .tooltip(Tooltip::text(crate::i18n::label("common.send")))
                 .when(can_send, |button| {
                     button
                         .tab_index(0)
@@ -2135,19 +2193,16 @@ impl Waku {
             .text_color(theme.text)
             .text_size(sp(14.))
             .child(if *delete {
-                "删除团队任务？"
+                crate::i18n::label("deerflow.team.delete_task")
             } else {
-                "重命名团队任务"
+                crate::i18n::label("deerflow.team.rename_task")
             });
         if *delete {
             card = card.child(
                 div()
                     .text_color(theme.text_secondary)
                     .text_size(sp(13.))
-                    .child(format!(
-                        "将永久删除「{}」的全部对话、执行步骤和输出记录。",
-                        thread.title
-                    )),
+                    .child(tr!("deerflow.team.delete_task_hint", name = thread.title)),
             );
         } else {
             card = card.child(render_input_frame(tw.work.title.clone(), &theme));
@@ -2160,7 +2215,7 @@ impl Waku {
                 .child(
                     df_button(
                         "team-dialog-cancel",
-                        "取消",
+                        crate::i18n::label("common.cancel"),
                         tw.busy(),
                         false,
                         theme,
@@ -2172,7 +2227,11 @@ impl Waku {
                 .child(
                     df_button(
                         "team-dialog-confirm",
-                        if *delete { "确认删除" } else { "保存" },
+                        if *delete {
+                            crate::i18n::label("common.confirm_delete")
+                        } else {
+                            crate::i18n::label("common.save_action")
+                        },
                         tw.busy(),
                         true,
                         theme,
@@ -2246,7 +2305,10 @@ impl Waku {
             move |_| {
                 let mut items = Vec::with_capacity(teams.len() + 4);
                 if teams.is_empty() {
-                    items.push(MenuItem::new("暂无团队", |_, _| {}).disabled(true));
+                    items.push(
+                        MenuItem::new(crate::i18n::label("deerflow.team.no_teams"), |_, _| {})
+                            .disabled(true),
+                    );
                 }
                 for (id, name) in &teams {
                     let weak = weak.clone();
@@ -2263,27 +2325,37 @@ impl Waku {
                 items.push(MenuItem::Separator);
                 let create = weak.clone();
                 items.push(
-                    MenuItem::new("新建团队", move |window, cx| {
-                        let _ =
-                            create.update(cx, |this, cx| this.team_open_create_modal(window, cx));
-                    })
+                    MenuItem::new(
+                        crate::i18n::label("deerflow.team.create"),
+                        move |window, cx| {
+                            let _ = create
+                                .update(cx, |this, cx| this.team_open_create_modal(window, cx));
+                        },
+                    )
                     .disabled(busy),
                 );
                 if selected_id.is_some() {
                     let edit = weak.clone();
                     items.push(
-                        MenuItem::new("编辑名称与目标…", move |window, cx| {
-                            let _ =
-                                edit.update(cx, |this, cx| this.team_open_edit_modal(window, cx));
-                        })
+                        MenuItem::new(
+                            crate::i18n::label("deerflow.team.edit_goal"),
+                            move |window, cx| {
+                                let _ = edit
+                                    .update(cx, |this, cx| this.team_open_edit_modal(window, cx));
+                            },
+                        )
                         .disabled(busy),
                     );
                     let delete = weak.clone();
                     items.push(
-                        MenuItem::new("删除当前团队…", move |window, cx| {
-                            let _ = delete
-                                .update(cx, |this, cx| this.team_request_delete_team(window, cx));
-                        })
+                        MenuItem::new(
+                            crate::i18n::label("deerflow.team.delete_current"),
+                            move |window, cx| {
+                                let _ = delete.update(cx, |this, cx| {
+                                    this.team_request_delete_team(window, cx)
+                                });
+                            },
+                        )
                         .disabled(busy),
                     );
                 }
@@ -2326,22 +2398,18 @@ impl Waku {
         let confirm = tw.confirm.as_ref()?;
         let (title, detail, action) = match confirm {
             TeamConfirm::DeleteTeam { name, .. } => (
-                "删除团队？",
-                format!(
-                    "将永久删除团队「{name}」及其成员配置、历史任务、执行步骤、工具调用和输出记录。此操作无法撤销。"
-                ),
-                "确认删除",
+                crate::i18n::label("deerflow.team.delete_team"),
+                tr!("deerflow.team.delete_hint", name = name),
+                crate::i18n::label("common.confirm_delete"),
             ),
             TeamConfirm::RemoveMember { name, .. } => (
-                "移除成员？",
+                crate::i18n::label("deerflow.team.remove_prompt"),
                 if tw.active_members().len() <= 1 {
-                    format!(
-                        "将从当前团队中移除成员「{name}」。移除后团队将没有成员，暂时无法发起任务。"
-                    )
+                    tr!("deerflow.team.remove_last", name = name)
                 } else {
-                    format!("将从当前团队中移除成员「{name}」。")
+                    tr!("deerflow.team.remove_hint", name = name)
                 },
-                "确认移除",
+                crate::i18n::label("deerflow.team.confirm_remove"),
             ),
         };
         let card = div()
@@ -2372,7 +2440,7 @@ impl Waku {
                     .child(
                         df_button(
                             "team-confirm-cancel",
-                            "取消",
+                            crate::i18n::label("common.cancel"),
                             false,
                             false,
                             *theme,
@@ -2427,20 +2495,22 @@ impl Waku {
                     .flex_col()
                     .items_start()
                     .gap(px(12.0))
-                    .child(div().text_color(theme.danger).child(format!(
-                        "无法读取团队配置，已禁止保存。请修正文件后重新加载。{err}"
-                    )))
+                    .child(
+                        div()
+                            .text_color(theme.danger)
+                            .child(tr!("deerflow.team.config_error", err = err)),
+                    )
                     .child(df_button(
                         "team-cfg-retry",
-                        "重新加载",
+                        crate::i18n::label("deerflow.team.reload"),
                         false,
                         false,
                         theme,
                         cx,
                         |this, _, cx| this.team_load_config_editor(cx),
                     )),
-                ConfigEditor::Saving => status.child("正在校验并保存团队配置…"),
-                _ => status.child("正在加载团队配置…"),
+                ConfigEditor::Saving => status.child(crate::i18n::label("deerflow.team.saving")),
+                _ => status.child(crate::i18n::label("deerflow.team.loading_config")),
             }
             .into_any_element();
         }
@@ -2448,16 +2518,31 @@ impl Waku {
         let (dot_color, serve_label) = match &tw.serve_state {
             ServeState::RunningManaged { .. } => {
                 let listen = if tw.config_doc.mcp_listen.trim().is_empty() {
-                    "协调器运行中".to_owned()
+                    crate::i18n::label("deerflow.team.running").to_owned()
                 } else {
-                    format!("协调器运行中 · {}", tw.config_doc.mcp_listen.trim())
+                    tr!(
+                        "deerflow.team.running_at",
+                        address = tw.config_doc.mcp_listen.trim()
+                    )
                 };
                 (theme.success, listen)
             }
-            ServeState::RunningExternal => (theme.success, "外部协调器运行中".to_owned()),
-            ServeState::Starting => (theme.warning, "协调器启动中…".to_owned()),
-            ServeState::Failed(_) => (theme.danger, "协调器异常 (点击重试)".to_owned()),
-            ServeState::Stopped => (theme.text_tertiary, "协调器未启动 (点击启动)".to_owned()),
+            ServeState::RunningExternal => (
+                theme.success,
+                crate::i18n::label("deerflow.team.external_running").to_owned(),
+            ),
+            ServeState::Starting => (
+                theme.warning,
+                crate::i18n::label("deerflow.team.starting").to_owned(),
+            ),
+            ServeState::Failed(_) => (
+                theme.danger,
+                crate::i18n::label("deerflow.team.retry_coordinator").to_owned(),
+            ),
+            ServeState::Stopped => (
+                theme.text_tertiary,
+                crate::i18n::label("deerflow.team.start_coordinator").to_owned(),
+            ),
         };
 
         let mut profile_tabs = div().flex().flex_wrap().gap(px(6.0));
@@ -2472,9 +2557,9 @@ impl Waku {
             profile_tabs = profile_tabs.child(df_button(
                 SharedString::from(format!("team-cfg-profile-tab-{idx}")),
                 if is_remote {
-                    format!("{name} (远程)")
+                    tr!("deerflow.team.named_remote", name = name)
                 } else {
-                    format!("{name} (本地)")
+                    tr!("deerflow.team.named_local", name = name)
                 },
                 false,
                 selected,
@@ -2522,10 +2607,10 @@ impl Waku {
                             .min_w_0()
                             .text_size(sp(12.0))
                             .text_color(theme.text_tertiary)
-                            .child(format!(
-                                "节点与远程主机配置 · {} · Token 存于 {}",
-                                tw.paths.config_path.display(),
-                                tw.paths.tokens_path.display()
+                            .child(tr!(
+                                "deerflow.team.config_paths",
+                                path = tw.paths.config_path.display(),
+                                token_path = tw.paths.tokens_path.display()
                             )),
                     )
                     .child(
@@ -2561,13 +2646,28 @@ impl Waku {
                 col.child(self.render_missing_binary_banner(&theme, true, cx))
             })
             .child(
-                section_card(&theme, "全局协调器与 MCP 回调监听")
-                    .child(labeled_field("HTTP MCP 监听地址 (mcp_listen)", tw.cfg_mcp_listen.clone(), &theme))
-                    .child(labeled_field("跨主机回调地址 (mcp_url，远程主机可访问)", tw.cfg_mcp_url.clone(), &theme))
-                    .child(labeled_field("最大并行成员作业数 (max_active)", tw.cfg_max_active.clone(), &theme)),
+                section_card(
+                    &theme,
+                    crate::i18n::label("deerflow.team.coordinator_settings"),
+                )
+                .child(labeled_field(
+                    crate::i18n::label("deerflow.team.listen"),
+                    tw.cfg_mcp_listen.clone(),
+                    &theme,
+                ))
+                .child(labeled_field(
+                    crate::i18n::label("deerflow.team.callback"),
+                    tw.cfg_mcp_url.clone(),
+                    &theme,
+                ))
+                .child(labeled_field(
+                    crate::i18n::label("deerflow.team.max_active"),
+                    tw.cfg_max_active.clone(),
+                    &theme,
+                )),
             )
             .child(
-                section_card(&theme, "节点列表 (Profiles)")
+                section_card(&theme, crate::i18n::label("deerflow.team.profiles"))
                     .child(profile_tabs)
                     .child(
                         div()
@@ -2576,7 +2676,7 @@ impl Waku {
                             .gap(px(6.0))
                             .child(df_button(
                                 "team-cfg-new-local",
-                                "+ 新增本地节点",
+                                crate::i18n::label("deerflow.team.add_local"),
                                 false,
                                 false,
                                 theme,
@@ -2585,7 +2685,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "team-cfg-new-remote",
-                                "+ 新增远程节点",
+                                crate::i18n::label("deerflow.team.add_remote"),
                                 false,
                                 false,
                                 theme,
@@ -2595,7 +2695,7 @@ impl Waku {
                             .when_some(tw.selected_profile_name.clone(), |row, sel| {
                                 row.child(df_button(
                                     "team-cfg-delete-profile",
-                                    "删除所选节点",
+                                    crate::i18n::label("deerflow.team.remove_node"),
                                     busy,
                                     false,
                                     theme,
@@ -2606,7 +2706,7 @@ impl Waku {
                     ),
             )
             .child(
-                section_card(&theme, "当前节点详情")
+                section_card(&theme, crate::i18n::label("deerflow.team.node_details"))
                     .child(
                         div()
                             .flex()
@@ -2614,7 +2714,7 @@ impl Waku {
                             .gap(px(6.0))
                             .child(df_button(
                                 "team-cfg-mode-local",
-                                "本地 Daemon",
+                                crate::i18n::label("deerflow.team.daemon"),
                                 false,
                                 !tw.profile_mode_remote,
                                 theme,
@@ -2626,7 +2726,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "team-cfg-mode-remote",
-                                "远程 Gateway",
+                                crate::i18n::label("deerflow.team.gateway"),
                                 false,
                                 tw.profile_mode_remote,
                                 theme,
@@ -2637,128 +2737,179 @@ impl Waku {
                                 },
                             )),
                     )
-                    .child(labeled_field("节点名称 (profile key)", tw.prof_name.clone(), &theme))
-                    .child(labeled_field("节点描述", tw.prof_desc.clone(), &theme))
+                    .child(labeled_field(
+                        crate::i18n::label("deerflow.team.node_name"),
+                        tw.prof_name.clone(),
+                        &theme,
+                    ))
+                    .child(labeled_field(
+                        crate::i18n::label("deerflow.team.node_description"),
+                        tw.prof_desc.clone(),
+                        &theme,
+                    ))
                     .when(!tw.profile_mode_remote, |card| {
-                        card.child(labeled_field("工作目录 (workspace)", tw.prof_workspace.clone(), &theme))
-                            .child(labeled_field("desktop_root (可选)", tw.prof_desktop_root.clone(), &theme))
-                            .child(labeled_field("bridge 路径 (可选)", tw.prof_bridge.clone(), &theme))
+                        card.child(labeled_field(
+                            crate::i18n::label("deerflow.team.workspace"),
+                            tw.prof_workspace.clone(),
+                            &theme,
+                        ))
+                        .child(labeled_field(
+                            crate::i18n::label("deerflow.team.root"),
+                            tw.prof_desktop_root.clone(),
+                            &theme,
+                        ))
+                        .child(labeled_field(
+                            crate::i18n::label("deerflow.team.bridge"),
+                            tw.prof_bridge.clone(),
+                            &theme,
+                        ))
                     })
                     .when(tw.profile_mode_remote, |card| {
-                        card.child(labeled_field("远程 Gateway URL (remote_url)", tw.prof_remote_url.clone(), &theme))
-                            .child(labeled_field("本机 Bridge 路径（留空自动查找）", tw.prof_bridge.clone(), &theme))
-                            .child(labeled_field("Token 环境变量名 (token_env)", tw.prof_token_env.clone(), &theme))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(sp(12.0))
-                                                    .text_color(theme.text_secondary)
-                                                    .child("Bearer Token 值（加密/分离保存于 tokens.json）"),
-                                            )
-                                            .child(df_button(
-                                                "team-cfg-toggle-token",
-                                                if tw.token_revealed { "隐藏" } else { "显示" },
-                                                false,
-                                                false,
-                                                theme,
-                                                cx,
-                                                |this, _, cx| {
-                                                    let next = !this.team_workbench.token_revealed;
-                                                    this.team_workbench.token_revealed = next;
-                                                    this.team_workbench
-                                                        .prof_token_value
-                                                        .update(cx, |i, cx| i.set_masked(!next, cx));
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .child(render_input_frame(tw.prof_token_value.clone(), &theme)),
-                            )
-                            .child(labeled_field("覆盖节点回调 mcp_url (可选)", tw.prof_mcp_url.clone(), &theme))
-                            .child(
-                                div()
-                                    .p(px(10.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.inset)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(sp(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.text)
-                                                    .child("远端主机启动命令（含 MCP 白名单前缀）"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(df_button(
-                                                        "team-cfg-shell-ps",
-                                                        "PowerShell",
-                                                        false,
-                                                        tw.command_shell == CommandShell::PowerShell,
-                                                        theme,
-                                                        cx,
-                                                        |this, _, cx| {
-                                                            this.team_workbench.command_shell =
-                                                                CommandShell::PowerShell;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(df_button(
-                                                        "team-cfg-shell-bash",
-                                                        "Bash",
-                                                        false,
-                                                        tw.command_shell == CommandShell::Bash,
-                                                        theme,
-                                                        cx,
-                                                        |this, _, cx| {
-                                                            this.team_workbench.command_shell =
-                                                                CommandShell::Bash;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(df_button(
-                                                        "team-cfg-copy-cmd",
-                                                        "复制",
-                                                        false,
-                                                        false,
-                                                        theme,
-                                                        cx,
-                                                        move |this, _, cx| {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
-                                                            this.show_toast("已复制远程启动命令".to_owned());
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(sp(11.5))
-                                            .line_height(sp(17.0))
-                                            .text_color(theme.code_text)
-                                            .child(cmd_preview),
-                                    ),
-                            )
+                        card.child(labeled_field(
+                            crate::i18n::label("deerflow.team.remote_url"),
+                            tw.prof_remote_url.clone(),
+                            &theme,
+                        ))
+                        .child(labeled_field(
+                            crate::i18n::label("deerflow.team.local_bridge"),
+                            tw.prof_bridge.clone(),
+                            &theme,
+                        ))
+                        .child(labeled_field(
+                            crate::i18n::label("deerflow.team.token_env"),
+                            tw.prof_token_env.clone(),
+                            &theme,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(sp(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(crate::i18n::label("deerflow.team.token")),
+                                        )
+                                        .child(df_button(
+                                            "team-cfg-toggle-token",
+                                            if tw.token_revealed {
+                                                crate::i18n::label("deerflow.team.hide")
+                                            } else {
+                                                crate::i18n::label("deerflow.team.show")
+                                            },
+                                            false,
+                                            false,
+                                            theme,
+                                            cx,
+                                            |this, _, cx| {
+                                                let next = !this.team_workbench.token_revealed;
+                                                this.team_workbench.token_revealed = next;
+                                                this.team_workbench
+                                                    .prof_token_value
+                                                    .update(cx, |i, cx| i.set_masked(!next, cx));
+                                                cx.notify();
+                                            },
+                                        )),
+                                )
+                                .child(render_input_frame(tw.prof_token_value.clone(), &theme)),
+                        )
+                        .child(labeled_field(
+                            crate::i18n::label("deerflow.team.override"),
+                            tw.prof_mcp_url.clone(),
+                            &theme,
+                        ))
+                        .child(
+                            div()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme.inset)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(sp(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.text)
+                                                .child(crate::i18n::label(
+                                                    "deerflow.team.launch_command",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(df_button(
+                                                    "team-cfg-shell-ps",
+                                                    "PowerShell",
+                                                    false,
+                                                    tw.command_shell == CommandShell::PowerShell,
+                                                    theme,
+                                                    cx,
+                                                    |this, _, cx| {
+                                                        this.team_workbench.command_shell =
+                                                            CommandShell::PowerShell;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(df_button(
+                                                    "team-cfg-shell-bash",
+                                                    "Bash",
+                                                    false,
+                                                    tw.command_shell == CommandShell::Bash,
+                                                    theme,
+                                                    cx,
+                                                    |this, _, cx| {
+                                                        this.team_workbench.command_shell =
+                                                            CommandShell::Bash;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(df_button(
+                                                    "team-cfg-copy-cmd",
+                                                    crate::i18n::label("common.copy"),
+                                                    false,
+                                                    false,
+                                                    theme,
+                                                    cx,
+                                                    move |this, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_cmd.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            crate::i18n::label(
+                                                                "deerflow.team.copied",
+                                                            )
+                                                            .to_owned(),
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(11.5))
+                                        .line_height(sp(17.0))
+                                        .text_color(theme.code_text)
+                                        .child(cmd_preview),
+                                ),
+                        )
                     })
                     .child(
                         div()
@@ -2769,37 +2920,37 @@ impl Waku {
                                 div()
                                     .text_size(sp(12.0))
                                     .text_color(theme.text_secondary)
-                                    .child("默认权限："),
+                                    .child(crate::i18n::label("deerflow.team.default_permissions")),
                             )
                             .flex_wrap()
-                            .children(["ask", "allow_always", "deny"].into_iter().map(
-                                |perm| {
-                                    let selected = tw.prof_permission == perm;
-                                    df_button(
-                                        SharedString::from(format!("team-cfg-perm-{perm}")),
-                                        match perm {
-                                            "ask" => "每次询问 · ask",
-                                            "allow_always" => "始终允许 · allow_always",
-                                            _ => "禁止 · deny",
-                                        },
-                                        false,
-                                        selected,
-                                        theme,
-                                        cx,
-                                        move |this, _, cx| {
-                                            this.team_workbench.prof_permission = perm.to_owned();
-                                            cx.notify();
-                                        },
-                                    )
-                                },
-                            )),
+                            .children(["ask", "allow_always", "deny"].into_iter().map(|perm| {
+                                let selected = tw.prof_permission == perm;
+                                df_button(
+                                    SharedString::from(format!("team-cfg-perm-{perm}")),
+                                    match perm {
+                                        "ask" => crate::i18n::label("deerflow.team.ask"),
+                                        "allow_always" => {
+                                            crate::i18n::label("deerflow.team.always")
+                                        }
+                                        _ => crate::i18n::label("deerflow.team.deny"),
+                                    },
+                                    false,
+                                    selected,
+                                    theme,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.team_workbench.prof_permission = perm.to_owned();
+                                        cx.notify();
+                                    },
+                                )
+                            })),
                     ),
             )
             .child(
                 div()
                     .text_size(sp(11.5))
                     .text_color(theme.text_tertiary)
-                    .child("“始终允许”会自动批准该节点的所有可用工具调用，包括执行命令、文件操作和 MCP 工具。"),
+                    .child(crate::i18n::label("deerflow.team.always_warning")),
             )
             .when(!tw.serve_logs.is_empty(), |col| {
                 let recent_logs = tw
@@ -2814,7 +2965,7 @@ impl Waku {
                     .collect::<Vec<_>>()
                     .join("\n");
                 col.child(
-                    section_card(&theme, "最近协调器日志").child(
+                    section_card(&theme, crate::i18n::label("deerflow.team.logs")).child(
                         div()
                             .p(px(8.0))
                             .rounded(px(6.0))
@@ -2836,7 +2987,7 @@ impl Waku {
                     .when(tw.error.is_some(), |row| {
                         row.child(df_button(
                             "team-cfg-reload",
-                            "放弃修改并重新加载",
+                            crate::i18n::label("deerflow.team.discard"),
                             busy,
                             false,
                             theme,
@@ -2846,7 +2997,7 @@ impl Waku {
                     })
                     .child(df_button(
                         "team-cfg-save",
-                        "仅保存并校验",
+                        crate::i18n::label("deerflow.team.save_only"),
                         busy,
                         false,
                         theme,
@@ -2855,7 +3006,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "team-cfg-save-restart",
-                        "保存并重启协调器",
+                        crate::i18n::label("deerflow.team.save_restart"),
                         busy,
                         true,
                         theme,
@@ -2899,7 +3050,7 @@ impl Waku {
                     .text_size(sp(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(format!("团队「{team_name}」还没有成员")),
+                    .child(tr!("deerflow.team.empty_team", team_name = team_name)),
             );
         if tw.profiles.is_empty() {
             card = card
@@ -2907,11 +3058,11 @@ impl Waku {
                     div()
                         .text_size(sp(12.5))
                         .text_color(theme.text_secondary)
-                        .child("成员需要绑定一个运行节点，请先在团队设置中配置本地或远程节点。"),
+                        .child(crate::i18n::label("deerflow.team.bind_hint")),
                 )
                 .child(div().flex().child(df_button(
                     "team-onboarding-settings",
-                    "先配置节点",
+                    crate::i18n::label("deerflow.team.setup"),
                     false,
                     true,
                     *theme,
@@ -2923,9 +3074,9 @@ impl Waku {
             for (idx, prof) in tw.profiles.iter().enumerate() {
                 let pname = prof.name.clone();
                 let kind = if prof.remote_url.is_empty() {
-                    "本地"
+                    crate::i18n::label("workspace.local")
                 } else {
-                    "远程"
+                    crate::i18n::label("deerflow.team.remote")
                 };
                 nodes = nodes.child(df_button(
                     SharedString::from(format!("team-onboarding-node-{idx}")),
@@ -2941,7 +3092,7 @@ impl Waku {
             }
             nodes = nodes.child(df_button(
                 "team-onboarding-custom",
-                "+ 自定义成员…",
+                crate::i18n::label("deerflow.team.custom"),
                 busy,
                 false,
                 *theme,
@@ -2953,8 +3104,9 @@ impl Waku {
                     div()
                         .text_size(sp(12.5))
                         .text_color(theme.text_secondary)
-                        .child(format!(
-                            "选择一个节点添加成员，名称和职责可在弹窗中修改。添加至少 1 名成员后即可发起任务，最多 {MAX_TEAM_MEMBERS} 名。"
+                        .child(tr!(
+                            "deerflow.team.choose_hint",
+                            MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
                         )),
                 )
                 .child(nodes);
@@ -2997,12 +3149,16 @@ impl Waku {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
                     .child(if editing {
-                        "编辑团队"
+                        crate::i18n::label("deerflow.team.edit")
                     } else {
-                        "新建协同团队"
+                        crate::i18n::label("deerflow.team.new_dialog")
                     }),
             )
-            .child(labeled_field("团队名称", tw.modal_team_name.clone(), theme))
+            .child(labeled_field(
+                crate::i18n::label("deerflow.team.name"),
+                tw.modal_team_name.clone(),
+                theme,
+            ))
             .when(editing, |card| {
                 card.child(
                     div()
@@ -3013,7 +3169,7 @@ impl Waku {
                             div()
                                 .text_size(sp(12.0))
                                 .text_color(theme.text_secondary)
-                                .child("协作目标（可选）"),
+                                .child(crate::i18n::label("deerflow.team.goal")),
                         )
                         .child(render_input_frame(tw.modal_team_goal.clone(), theme).h(px(96.0))),
                 )
@@ -3023,9 +3179,12 @@ impl Waku {
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
                     .child(if editing {
-                        "目标变更从下一次任务开始生效，历史会话保持不变".to_owned()
+                        crate::i18n::label("deerflow.team.goal_hint_edit").to_owned()
                     } else {
-                        format!("创建后可在团队页添加成员，最多 {MAX_TEAM_MEMBERS} 名")
+                        tr!(
+                            "deerflow.team.create_limit",
+                            MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
+                        )
                     }),
             )
             .children(modal_error_line(tw.modal_error.as_deref(), theme))
@@ -3038,7 +3197,7 @@ impl Waku {
                     .child(
                         df_button(
                             "team-create-cancel",
-                            "取消",
+                            crate::i18n::label("common.cancel"),
                             false,
                             false,
                             *theme,
@@ -3051,9 +3210,9 @@ impl Waku {
                         df_button(
                             "team-create-submit",
                             if editing {
-                                "保存更改"
+                                crate::i18n::label("deerflow.save.save")
                             } else {
-                                "创建团队"
+                                crate::i18n::label("deerflow.team.create_action")
                             },
                             busy,
                             true,
@@ -3089,9 +3248,9 @@ impl Waku {
             profile_buttons = profile_buttons.child(df_button(
                 SharedString::from(format!("team-add-member-prof-{idx}")),
                 if prof.remote_url.is_empty() {
-                    format!("{} (本地)", prof.name)
+                    tr!("deerflow.team.local_profile", name = prof.name)
                 } else {
-                    format!("{} (远程)", prof.name)
+                    tr!("deerflow.team.remote_profile", name = prof.name)
                 },
                 false,
                 selected,
@@ -3121,13 +3280,14 @@ impl Waku {
                     .text_size(sp(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(format!(
-                        "添加团队成员（{}/{MAX_TEAM_MEMBERS}）",
-                        tw.active_members().len()
+                    .child(tr!(
+                        "deerflow.team.add_count",
+                        count = tw.active_members().len(),
+                        MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
                     )),
             )
             .child(labeled_field(
-                "成员名称",
+                crate::i18n::label("deerflow.team.member_name"),
                 tw.modal_member_name.clone(),
                 theme,
             ))
@@ -3140,12 +3300,12 @@ impl Waku {
                         div()
                             .text_size(sp(12.0))
                             .text_color(theme.text_secondary)
-                            .child("绑定运行节点 (Profile)"),
+                            .child(crate::i18n::label("deerflow.team.profile")),
                     )
                     .child(profile_buttons),
             )
             .child(labeled_field(
-                "职责说明 (可选)",
+                crate::i18n::label("deerflow.team.responsibility"),
                 tw.modal_member_desc.clone(),
                 theme,
             ))
@@ -3153,7 +3313,7 @@ impl Waku {
                 div()
                     .text_size(sp(12.0))
                     .text_color(theme.text_tertiary)
-                    .child("留空时使用节点的描述"),
+                    .child(crate::i18n::label("deerflow.team.default_role")),
             )
             .children(modal_error_line(tw.modal_error.as_deref(), theme))
             .child(
@@ -3165,7 +3325,7 @@ impl Waku {
                     .child(
                         df_button(
                             "team-add-member-cancel",
-                            "取消",
+                            crate::i18n::label("common.cancel"),
                             false,
                             false,
                             *theme,
@@ -3177,7 +3337,7 @@ impl Waku {
                     .child(
                         df_button(
                             "team-add-member-submit",
-                            "确认添加",
+                            crate::i18n::label("deerflow.team.confirm_add"),
                             busy,
                             true,
                             *theme,
@@ -3280,19 +3440,19 @@ fn render_input_frame(input: Entity<TextInput>, theme: &Theme) -> Div {
 
 pub(in super::super) fn job_status_label(status: &str) -> &'static str {
     match status {
-        "completed" => "已完成",
-        "running" | "in_progress" => "执行中",
-        "pending" => "等待上一步",
-        "queued" => "排队中",
-        "skipped" => "已跳过",
-        "paused" => "已暂停",
-        "cancelling" => "取消中",
-        "needs_reply" => "等待回复",
-        "waiting_input" | "waiting_approval" => "等待审批",
-        "blocked" => "受阻",
-        "failed" => "失败",
-        "cancelled" => "已取消",
-        _ => "进行中",
+        "completed" => crate::i18n::label("deerflow.tasks.completed"),
+        "running" | "in_progress" => crate::i18n::label("deerflow.tasks.running"),
+        "pending" => crate::i18n::label("team.status.pending"),
+        "queued" => crate::i18n::label("team.status.queued"),
+        "skipped" => crate::i18n::label("team.status.skipped"),
+        "paused" => crate::i18n::label("deerflow.tasks.paused"),
+        "cancelling" => crate::i18n::label("team.status.cancelling"),
+        "needs_reply" => crate::i18n::label("team.status.needs_reply"),
+        "waiting_input" | "waiting_approval" => crate::i18n::label("team.status.waiting_approval"),
+        "blocked" => crate::i18n::label("team.status.blocked"),
+        "failed" => crate::i18n::label("team.status.failed"),
+        "cancelled" => crate::i18n::label("deerflow.tasks.cancelled"),
+        _ => crate::i18n::label("team.status.active"),
     }
 }
 
@@ -3310,15 +3470,15 @@ pub(in super::super) fn job_status_color(theme: &Theme, status: &str) -> Hsla {
 
 pub(super) fn tool_call_status_label(status: &str, receipt_state: &str) -> &'static str {
     match status {
-        "completed" => "成功",
-        "in_progress" => "执行中",
-        "pending" => "等待中",
+        "completed" => crate::i18n::label("deerflow.team.success"),
+        "in_progress" => crate::i18n::label("deerflow.tasks.running"),
+        "pending" => crate::i18n::label("deerflow.team.waiting"),
         "failed" => match receipt_state {
-            "not_executed" => "未执行",
-            "uncertain" => "待核对",
-            _ => "失败",
+            "not_executed" => crate::i18n::label("deerflow.receipts.not_executed"),
+            "uncertain" => crate::i18n::label("deerflow.channels.needs_review"),
+            _ => crate::i18n::label("team.status.failed"),
         },
-        _ => "进行中",
+        _ => crate::i18n::label("team.status.active"),
     }
 }
 
@@ -3365,11 +3525,15 @@ pub(super) fn tool_calls_summary_label(calls: &[super::client::ToolCallInfo]) ->
         .filter(|c| matches!(c.status.as_str(), "in_progress" | "pending"))
         .count();
     if active > 0 {
-        Some(format!("工具 {total} · 执行中"))
+        Some(tr!("deerflow.team.tools_running", total = total))
     } else if failed > 0 {
-        Some(format!("工具 {total} · {failed} 失败"))
+        Some(tr!(
+            "deerflow.team.tools_failed",
+            total = total,
+            failed = failed
+        ))
     } else {
-        Some(format!("工具 {total}"))
+        Some(tr!("deerflow.team.tools", total = total))
     }
 }
 

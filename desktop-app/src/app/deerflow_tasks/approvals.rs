@@ -11,13 +11,13 @@ pub(super) fn needs_approval(node: &Node) -> bool {
 
 fn permission_label(option: &PermissionOption) -> &str {
     if option.credential_form.is_some() {
-        return "录入凭据";
+        return crate::i18n::label("deerflow.approvals.credentials");
     }
     match (option.id.as_str(), option.allow) {
-        ("allow_once", true) => "确认执行",
-        ("reject_once", false) => "取消本次操作",
-        ("allow_always", true) => "本会话允许相同操作",
-        ("reject_always", false) => "本会话拒绝相同操作",
+        ("allow_once", true) => crate::i18n::label("deerflow.approvals.run"),
+        ("reject_once", false) => crate::i18n::label("deerflow.approvals.cancel"),
+        ("allow_always", true) => crate::i18n::label("deerflow.approvals.allow_session"),
+        ("reject_always", false) => crate::i18n::label("deerflow.approvals.deny_session"),
         _ => &option.label,
     }
 }
@@ -102,6 +102,7 @@ pub(super) fn decision_button(
 
 fn operation_detail(
     id: &'static str,
+    header: Option<String>,
     text: impl Into<SharedString>,
     theme: Theme,
 ) -> Stateful<Div> {
@@ -112,6 +113,7 @@ fn operation_detail(
         .p(px(8.0))
         .rounded(px(6.0))
         .bg(theme.inset)
+        .when_some(header, |div, header| div.child(task_text(header, theme).whitespace_normal()))
         .child(task_text(text, theme).whitespace_normal())
 }
 
@@ -207,7 +209,7 @@ impl Waku {
                 respond,
             ));
         }
-        let mut card = approval_card("需要你确认 · 工具执行请求", theme)
+        let mut card = approval_card(crate::i18n::label("deerflow.approvals.request"), theme)
             .child(
                 task_text(permission.title.clone(), theme)
                     .text_color(theme.text)
@@ -219,12 +221,13 @@ impl Waku {
                 } else {
                     "df-composer-operation"
                 },
+                None,
                 permission.detail.clone(),
                 theme,
             ))
             .child(actions)
             .child(task_text(
-                "仅处理本次工具调用；取消不会撤销已完成的操作。",
+                crate::i18n::label("deerflow.approvals.single"),
                 theme,
             ));
         let policies: Vec<_> = permission
@@ -240,14 +243,14 @@ impl Waku {
             let request = permission.request_id.clone();
             card = card.child(dropdown_menu(
                 MenuChip::new(id)
-                    .label("更多权限选项")
+                    .label(crate::i18n::label("deerflow.approvals.more"))
                     .selected(handle.is_open()),
                 SharedString::from(format!("df-{location}-permission-policy-menu")),
                 &handle,
                 MenuAlign::AboveLeft,
                 move |_| {
                     let mut items =
-                        vec![MenuItem::Header("以下选项会影响本会话后续相同操作".into())];
+                        vec![MenuItem::Header(crate::i18n::label("deerflow.approvals.scope").into())];
                     for option in &policies {
                         let weak = weak.clone();
                         let request = request.clone();
@@ -294,13 +297,13 @@ impl Waku {
             return Some(
                 approval_card(
                     if cancel {
-                        "确认停止任务？"
+                        crate::i18n::label("deerflow.approvals.stop_title")
                     } else {
-                        "确认任务操作"
+                        crate::i18n::label("deerflow.approvals.title")
                     },
                     theme,
                 )
-                .child(task_text(message.clone(), theme))
+                .child(task_text(crate::i18n::label(message), theme))
                 .child(
                     div()
                         .flex()
@@ -310,9 +313,9 @@ impl Waku {
                             self,
                             "df-attention-confirm".into(),
                             if cancel {
-                                "确认停止"
+                                crate::i18n::label("deerflow.approvals.stop")
                             } else {
-                                "确认执行"
+                                crate::i18n::label("deerflow.approvals.run")
                             },
                             true,
                             unavailable,
@@ -324,7 +327,7 @@ impl Waku {
                         .child(decision_button(
                             self,
                             "df-attention-dismiss".into(),
-                            "返回，不执行",
+                            crate::i18n::label("deerflow.approvals.back"),
                             false,
                             false,
                             cx,
@@ -363,22 +366,23 @@ impl Waku {
                 .is_some_and(|command| matches!(command.action, Action::Approve { .. }));
             let mut card = approval_card(
                 if submitting {
-                    "正在提交你的决定…".to_owned()
+                    crate::i18n::label("deerflow.approvals.submitting").to_owned()
                 } else {
-                    format!(
-                        "需要你确认 · 操作 {}/{}",
-                        browser.intent_index + 1,
-                        interaction.inputs().len()
-                    )
+                    tr!("deerflow.approvals.step", current = browser.intent_index + 1, total = interaction.inputs().len())
                 },
                 theme,
             )
-            .child(task_text(format!("工具 · {}", intent.tool_name), theme).text_color(theme.text))
+            .child(task_text(tr!("deerflow.approvals.tool", tool = intent.tool_name), theme).text_color(theme.text))
             .child(operation_detail(
                 "df-background-operation",
+                preview.map(|_| tr!(
+                    "deerflow.tasks.tool_preview",
+                    call = intent.tool_call_id,
+                    digest = intent.arguments_digest
+                )),
                 preview.map_or_else(
                     || SharedString::from(intent.arguments_summary.clone()),
-                    |preview| preview.text.clone(),
+                    |preview| preview.arguments.clone(),
                 ),
                 theme,
             ));
@@ -387,9 +391,9 @@ impl Waku {
                 card = card.child(task_button(
                     "df-attention-preview",
                     if browser.pending.is_some() {
-                        "正在读取完整参数…"
+                        crate::i18n::label("deerflow.approvals.loading")
                     } else {
-                        "读取完整参数后确认"
+                        crate::i18n::label("deerflow.approvals.read_first")
                     },
                     unavailable || action.is_none(),
                     cx,
@@ -402,8 +406,8 @@ impl Waku {
             }
             let mut actions = div().flex().flex_wrap().gap(px(8.0));
             for (label, decision) in [
-                ("确认执行", Decision::AllowOnce),
-                ("取消本次操作", Decision::RejectOnce),
+                (crate::i18n::label("deerflow.approvals.run"), Decision::AllowOnce),
+                (crate::i18n::label("deerflow.approvals.cancel"), Decision::RejectOnce),
             ] {
                 let expected = browser.current_permission_action();
                 let allow = decision == Decision::AllowOnce;
@@ -427,11 +431,11 @@ impl Waku {
             }
             card = card.child(actions).child(task_text(
                 if submitting {
-                    "正在等待服务确认，请勿重复提交。"
+                    crate::i18n::label("deerflow.approvals.waiting")
                 } else if interaction.inputs().len() > 1 {
-                    "逐项核对参数；最后一项选择后统一提交，不会自动同意其他操作。"
+                    crate::i18n::label("deerflow.approvals.review")
                 } else {
-                    "选择后立即提交，仅对本次工具调用生效。"
+                    crate::i18n::label("deerflow.approvals.immediate")
                 },
                 theme,
             ));
@@ -439,18 +443,18 @@ impl Waku {
                 card = card.child(task_text(error.clone(), theme).text_color(theme.danger));
             }
             if browser.stale {
-                card = card.child(task_text("任务状态已变化，请先刷新任务树。", theme));
+                card = card.child(task_text(crate::i18n::label("deerflow.approvals.stale"), theme));
             }
             return Some(card.into_any_element());
         }
         let node = &browser.attention_node()?.node;
-        let mut card = approval_card("需要你确认 · 待审批任务", theme).child(
+        let mut card = approval_card(crate::i18n::label("deerflow.approvals.pending"), theme).child(
             task_text(
-                format!(
-                    "{} · 等待 {} 项工具审批",
-                    node.role,
-                    node.waiting.as_ref().map_or(0, |w| w.intent_count)
-                ),
+                tr!(
+                        "deerflow.approvals.pending_count",
+                        name = node.role,
+                        count = node.waiting.as_ref().map_or(0, |w| w.intent_count)
+                    ),
                 theme,
             )
             .text_color(theme.text),
@@ -467,9 +471,9 @@ impl Waku {
         });
         card = card.child(task_text(
             if restore.is_some() {
-                "审批请求尚未显示。恢复后会在这里展示原始操作，再由你确认或取消。"
+                crate::i18n::label("deerflow.approvals.not_visible")
             } else {
-                "请先加载待审批操作及参数，不会直接执行工具。"
+                crate::i18n::label("deerflow.approvals.load_hint")
             },
             theme,
         ));
@@ -477,11 +481,11 @@ impl Waku {
             self,
             "df-attention-load".into(),
             if browser.controls_busy() {
-                "正在同步…"
+                crate::i18n::label("deerflow.approvals.syncing")
             } else if restore.is_some() {
-                "恢复审批"
+                crate::i18n::label("deerflow.approvals.resume")
             } else {
-                "加载审批操作"
+                crate::i18n::label("deerflow.approvals.load")
             },
             true,
             unavailable,
@@ -498,7 +502,7 @@ impl Waku {
         if browser.connection.is_empty() || browser.stale {
             card = card.child(task_button(
                 "df-attention-reconnect",
-                "重新连接 / 刷新审批状态",
+                crate::i18n::label("deerflow.approvals.reconnect"),
                 browser.pending.is_some() || self.idle_runtime_starts.contains(&session),
                 cx,
                 |this, _, cx| this.open_deerflow_tasks(cx),
@@ -533,10 +537,10 @@ mod tests {
     #[test]
     fn approval_labels_distinguish_once_from_session_policy() {
         for (id, allow, label) in [
-            ("allow_once", true, "确认执行"),
-            ("reject_once", false, "取消本次操作"),
-            ("allow_always", true, "本会话允许相同操作"),
-            ("reject_always", false, "本会话拒绝相同操作"),
+            ("allow_once", true, crate::i18n::label("deerflow.approvals.run")),
+            ("reject_once", false, crate::i18n::label("deerflow.approvals.cancel")),
+            ("allow_always", true, crate::i18n::label("deerflow.approvals.allow_session")),
+            ("reject_always", false, crate::i18n::label("deerflow.approvals.deny_session")),
             ("custom", true, "Provider label"),
         ] {
             assert_eq!(

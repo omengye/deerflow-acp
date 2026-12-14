@@ -44,11 +44,11 @@ impl Transfer {
                 && chunk.root_id == self.binding.root
                 && chunk.node_id == self.binding.node
                 && chunk.artifact.id == self.binding.artifact.id,
-            "产物响应与当前保存请求不一致"
+            crate::i18n::label("deerflow.artifacts.request_mismatch")
         );
         self.input
             .try_send(Ok(chunk))
-            .map_err(|_| anyhow::anyhow!("产物保存已结束或取消"))
+            .map_err(|_| anyhow::anyhow!(crate::i18n::label("deerflow.artifacts.ended")))
     }
     pub(super) fn fail(&self, message: String) {
         let _ = self.input.try_send(Err(message));
@@ -108,7 +108,7 @@ impl ChunkVerifier {
                 && self.hash.as_ref().is_none_or(|hash| hash == &chunk.sha256)
                 && chunk.offset == self.offset
                 && chunk.data.len() <= (CHUNK_BYTES as usize).div_ceil(3) * 4,
-            "产物内容身份、摘要或分块范围已变化"
+            crate::i18n::label("deerflow.artifacts.changed")
         );
         let bytes = base64::engine::general_purpose::STANDARD.decode(&chunk.data)?;
         anyhow::ensure!(
@@ -117,7 +117,7 @@ impl ChunkVerifier {
                 && chunk.next_offset <= expected.size
                 && chunk.eof == (chunk.next_offset == expected.size)
                 && (chunk.eof || !bytes.is_empty()),
-            "产物分块大小或完成标记无效"
+            crate::i18n::label("deerflow.artifacts.invalid_chunk")
         );
         self.digest.update(&bytes);
         self.offset = chunk.next_offset;
@@ -125,7 +125,7 @@ impl ChunkVerifier {
         if chunk.eof {
             anyhow::ensure!(
                 format!("{:x}", self.digest.clone().finalize()) == *self.hash.as_ref().unwrap(),
-                "产物完整 SHA256 校验失败"
+                crate::i18n::label("deerflow.artifacts.checksum")
             );
         }
         Ok((bytes, chunk.eof))
@@ -141,11 +141,11 @@ async fn save_file(
 ) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
         destination.is_absolute() && destination.file_name().is_some(),
-        "保存路径或产物大小无效"
+        crate::i18n::label("deerflow.artifacts.invalid_path")
     );
     let directory = destination
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("请选择完整保存路径"))?;
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.artifacts.path_required")))?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".waku-artifact-")
         .suffix(".part")
@@ -157,19 +157,19 @@ async fn save_file(
         digest: Sha256::new(),
     };
     loop {
-        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "产物保存已取消");
+        anyhow::ensure!(!cancelled.load(Ordering::Acquire), crate::i18n::label("deerflow.tasks.save_cancelled"));
         progress.send(Progress::Read(verifier.action())).await?;
         let chunk = smol::future::or(
             async { Ok::<_, anyhow::Error>(input.recv().await?) },
             async {
                 smol::Timer::after(Duration::from_secs(30)).await;
-                Err(anyhow::anyhow!("等待产物分块超时，请重新保存"))
+                Err(anyhow::anyhow!(crate::i18n::label("deerflow.artifacts.timeout")))
             },
         )
         .await?
         .map_err(anyhow::Error::msg)?;
         let (bytes, eof) = verifier.accept(chunk)?;
-        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "产物保存已取消");
+        anyhow::ensure!(!cancelled.load(Ordering::Acquire), crate::i18n::label("deerflow.tasks.save_cancelled"));
         temporary.write_all(&bytes)?;
         progress.send(Progress::Written(verifier.offset)).await?;
         if eof {
@@ -177,7 +177,7 @@ async fn save_file(
         }
     }
     temporary.as_file_mut().sync_all()?;
-    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "产物保存已取消");
+    anyhow::ensure!(!cancelled.load(Ordering::Acquire), crate::i18n::label("deerflow.tasks.save_cancelled"));
     temporary
         .persist(&destination)
         .map_err(|error| error.error)?;
@@ -200,7 +200,7 @@ impl Waku {
         browser.artifact_preview_generation += 1;
         let generation = browser.artifact_preview_generation;
         let connection = browser.connection.clone();
-        browser.artifact_preview = Some("正在读取纯文本预览…".into());
+        browser.artifact_preview = Some(crate::i18n::label("deerflow.artifacts.preview_loading").into());
         let task = cx
             .background_executor()
             .spawn(async move { passive_preview(&path) });
@@ -217,7 +217,7 @@ impl Waku {
                 }
                 browser.artifact_preview = Some(match result {
                     Ok(text) => text.into(),
-                    Err(error) => format!("无法预览：{error}").into(),
+                    Err(error) => tr!("deerflow.artifacts.preview_failed", error = error).into(),
                 });
                 cx.notify();
             });
@@ -274,7 +274,7 @@ impl Waku {
                     }
                     Ok(Ok(None)) => cx.notify(),
                     _ => {
-                        browser.artifact_notice = Some("无法打开保存文件对话框。".into());
+                        browser.artifact_notice = Some(crate::i18n::label("deerflow.artifacts.dialog_failed").into());
                         cx.notify();
                     }
                 }
@@ -312,7 +312,7 @@ impl Waku {
                 })
             || !self.runtimes.contains_key(&session)
         {
-            browser.artifact_notice = Some("任务连接或产物已变化，请刷新后重新保存。".into());
+            browser.artifact_notice = Some(crate::i18n::label("deerflow.artifacts.refresh").into());
             cx.notify();
             return;
         }
@@ -326,7 +326,7 @@ impl Waku {
             input,
             cancelled: cancelled.clone(),
         });
-        browser.artifact_notice = Some("正在读取产物…".into());
+        browser.artifact_notice = Some(crate::i18n::label("deerflow.artifacts.loading").into());
         browser.saved_artifact = None;
         browser.artifact_preview = None;
         browser.artifact_preview_generation += 1;
@@ -354,7 +354,7 @@ impl Waku {
                         Progress::Read(action) => this.request_deerflow_task(session, action, cx),
                         Progress::Written(bytes) => {
                             browser.artifact_notice =
-                                Some(format!("已校验并写入 {} 字节…", bytes).into());
+                                Some(tr!("deerflow.artifacts.written", bytes = bytes).into());
                             cx.notify();
                         }
                         Progress::Finished(result) => {
@@ -366,18 +366,15 @@ impl Waku {
                             match result {
                                 Ok(path) => {
                                     browser.artifact_notice =
-                                        Some(format!("产物已完整保存：{}", path.display()).into());
+                                        Some(tr!("deerflow.artifacts.saved", path = path.display()).into());
                                     browser.saved_artifact = Some(path);
                                 }
                                 Err(error) => {
                                     if cancelled {
-                                        browser.artifact_notice = Some("产物保存已取消。".into());
+                                        browser.artifact_notice = Some(crate::i18n::label("deerflow.artifacts.cancelled").into());
                                     } else {
                                         browser.artifact_notice = Some(
-                                            format!(
-                                                "保存未完成：{}",
-                                                error.chars().take(1000).collect::<String>()
-                                            )
+                                            tr!("deerflow.artifacts.incomplete", error = error.chars().take(1000).collect::<String>())
                                             .into(),
                                         );
                                     }
@@ -430,18 +427,18 @@ fn passive_preview(path: &std::path::Path) -> anyhow::Result<String> {
                 .take(1000)
                 .collect::<String>()
         );
-        anyhow::ensure!(output.stdout.len() <= 64 * 1024, "预览响应超过限制");
+        anyhow::ensure!(output.stdout.len() <= 64 * 1024, crate::i18n::label("deerflow.artifacts.preview_oversize"));
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
         let text = value["text"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("预览响应无效"))?;
-        anyhow::ensure!(text.len() <= 8192, "预览内容超过限制");
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.artifacts.invalid_preview")))?;
+        anyhow::ensure!(text.len() <= 8192, crate::i18n::label("deerflow.artifacts.content_oversize"));
         let mut text = text
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
             .collect::<String>();
         if value["truncated"].as_bool() == Some(true) {
-            text.push_str("\n[仅预览前 8 KiB；完整内容请打开已保存文件]");
+            text.push_str(crate::i18n::label("deerflow.artifacts.truncated"));
         }
         return Ok(text);
     }
@@ -450,10 +447,10 @@ fn passive_preview(path: &std::path::Path) -> anyhow::Result<String> {
             extension.as_str(),
             "txt" | "md" | "markdown" | "csv" | "tsv" | "json" | "yaml" | "yml" | "log"
         ),
-        "此格式不支持纯文本预览"
+        crate::i18n::label("deerflow.artifacts.unsupported")
     );
     let file = std::fs::File::open(path)?;
-    anyhow::ensure!(file.metadata()?.is_file(), "预览目标必须是文件");
+    anyhow::ensure!(file.metadata()?.is_file(), crate::i18n::label("deerflow.artifacts.file_required"));
     let mut bytes = Vec::new();
     file.take(8193).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > 8192;
@@ -463,7 +460,7 @@ fn passive_preview(path: &std::path::Path) -> anyhow::Result<String> {
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect::<String>();
     if truncated {
-        text.push_str("\n[仅预览前 8 KiB；完整内容请打开已保存文件]");
+        text.push_str(crate::i18n::label("deerflow.artifacts.truncated"));
     }
     Ok(text)
 }
@@ -477,7 +474,7 @@ mod tests {
         let path = dir.path().join("report.md");
         std::fs::write(&path, "<script>not executed</script>\n".repeat(2000)).unwrap();
         let text = passive_preview(&path).unwrap();
-        assert!(text.contains("仅预览前 8 KiB"));
+        assert!(text.contains("Preview limited to 8 KiB"));
         assert!(text.len() < 8500);
         let html = dir.path().join("active.html");
         std::fs::write(&html, "<script>bad()</script>").unwrap();

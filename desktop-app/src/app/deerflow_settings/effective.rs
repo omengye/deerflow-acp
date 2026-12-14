@@ -21,175 +21,175 @@ pub(super) fn read(status: &Value) -> Vec<Row> {
     }
     let mut rows = Vec::new();
     for (path, label, section, overview) in [
-        ("/runtime/model_name", "会话默认模型", Section::Models, true),
+        ("/runtime/model_name", crate::i18n::label("deerflow.effective.model"), Section::Models, true),
         (
             "/runtime/provider",
-            "默认模型提供方",
+            crate::i18n::label("deerflow.effective.provider"),
             Section::Models,
             false,
         ),
         (
             "/runtime/max_active_connections",
-            "连接上限",
+            crate::i18n::label("deerflow.effective.connections"),
             Section::Runtime,
             false,
         ),
         (
             "/runtime/max_active_runs",
-            "前台并发上限",
+            crate::i18n::label("deerflow.effective.foreground"),
             Section::Runtime,
             true,
         ),
         (
             "/runtime/run_timeout_seconds",
-            "任务总执行时限（秒）",
+            crate::i18n::label("deerflow.runtime.timeout"),
             Section::Runtime,
             true,
         ),
         (
             "/runtime/queue_timeout_seconds",
-            "排队超时（秒）",
+            crate::i18n::label("deerflow.runtime.queue_timeout"),
             Section::Runtime,
             false,
         ),
         (
             "/runtime/permission_mode",
-            "工具审批模式",
+            crate::i18n::label("deerflow.effective.approval"),
             Section::Tools,
             true,
         ),
         (
             "/runtime/tool_allowlist",
-            "工具允许列表",
+            crate::i18n::label("deerflow.tools.allowlist"),
             Section::Tools,
             false,
         ),
         (
             "/runtime/tool_denylist",
-            "工具拒绝列表",
+            crate::i18n::label("deerflow.tools.denylist"),
             Section::Tools,
             false,
         ),
         (
             "/runtime/max_run_tokens",
-            "任务累计 Token 上限（0 不限）",
+            crate::i18n::label("deerflow.effective.tokens"),
             Section::Runtime,
             false,
         ),
         (
             "/runtime/max_model_calls",
-            "任务模型调用上限（0 不限）",
+            crate::i18n::label("deerflow.effective.model_calls"),
             Section::Runtime,
             false,
         ),
         (
             "/runtime/max_tool_calls",
-            "任务工具调用上限（0 不限）",
+            crate::i18n::label("deerflow.effective.tool_calls"),
             Section::Runtime,
             false,
         ),
-        ("/memory/enabled", "记忆访问", Section::Memory, true),
+        ("/memory/enabled", crate::i18n::label("deerflow.effective.memory"), Section::Memory, true),
         (
             "/memory/extraction_enabled",
-            "自动提取记忆",
+            crate::i18n::label("deerflow.effective.extraction"),
             Section::Memory,
             false,
         ),
-        ("/memory/mode", "记忆模式", Section::Memory, false),
+        ("/memory/mode", crate::i18n::label("deerflow.effective.mode"), Section::Memory, false),
         (
             "/memory/injection_enabled",
-            "记忆注入",
+            crate::i18n::label("deerflow.effective.injection"),
             Section::Memory,
             false,
         ),
         (
             "/memory/retrieval_enabled",
-            "记忆检索",
+            crate::i18n::label("deerflow.search_fields.retrieval"),
             Section::Memory,
             false,
         ),
         (
             "/runtime/memory_scope",
-            "记忆作用域",
+            crate::i18n::label("deerflow.memory.scope"),
             Section::Memory,
             false,
         ),
         (
             "/sandbox/provider",
-            "命令工具运行环境",
+            crate::i18n::label("deerflow.effective.environment"),
             Section::Tools,
             true,
         ),
         (
             "/sandbox/enabled",
-            "命令工具环境已启用",
+            crate::i18n::label("deerflow.effective.environment_enabled"),
             Section::Tools,
             false,
         ),
         (
             "/sandbox/allow_shell",
-            "允许脚本命令",
+            crate::i18n::label("deerflow.effective.scripts"),
             Section::Tools,
             false,
         ),
         (
             "/sandbox/allow_host_tools",
-            "宿主工具访问",
+            crate::i18n::label("deerflow.effective.host"),
             Section::Tools,
             false,
         ),
         (
             "/mcp/allowed_command_count",
-            "MCP 允许的命令数量",
+            crate::i18n::label("deerflow.effective.mcp_commands"),
             Section::Tools,
             false,
         ),
         (
             "/mcp/allow_http",
-            "ACP 客户端全局授权（MCP Streamable HTTP）",
+            crate::i18n::label("deerflow.effective.http"),
             Section::Tools,
             false,
         ),
         (
             "/mcp/allow_sse",
-            "ACP 客户端全局授权（MCP SSE）",
+            crate::i18n::label("deerflow.effective.sse"),
             Section::Tools,
             false,
         ),
         (
             "/skills/include_global",
-            "加载全局技能",
+            crate::i18n::label("deerflow.effective.global_skills"),
             Section::SkillCenter,
             false,
         ),
         (
             "/skills/source_count",
-            "技能来源数量",
+            crate::i18n::label("deerflow.effective.sources"),
             Section::SkillCenter,
             false,
         ),
         (
             "/skills/managed_source_count",
-            "托管技能来源数量",
+            crate::i18n::label("deerflow.effective.managed"),
             Section::SkillCenter,
             false,
         ),
         (
             "/skills/model_submission_enabled",
-            "模型提交技能候选",
+            crate::i18n::label("deerflow.effective.candidates"),
             Section::SkillCenter,
             false,
         ),
-        ("/subagents/enabled", "子代理", Section::Agents, true),
+        ("/subagents/enabled", crate::i18n::label("deerflow.effective.subagents"), Section::Agents, true),
         (
             "/subagents/max_concurrent",
-            "根任务子代理并发",
+            crate::i18n::label("deerflow.effective.concurrency"),
             Section::Agents,
             false,
         ),
         (
             "/subagents/background_workers",
-            "后台执行并发",
+            crate::i18n::label("deerflow.effective.background"),
             Section::Agents,
             false,
         ),
@@ -219,24 +219,24 @@ fn read_groups(rows: &mut Vec<Row>, value: &Value, roles: bool) {
         return;
     };
     let role_fields = [
-        ("model", "模型"),
-        ("reasoning_effort", "推理强度"),
-        ("timeout_seconds", "超时（秒）"),
-        ("model_settings/temperature", "温度"),
-        ("model_settings/max_tokens", "输出 Token 上限"),
-        ("tools", "工具允许列表"),
-        ("disallowed_tools", "工具拒绝列表"),
-        ("skills", "技能列表"),
-        ("delegate_to", "可委派角色"),
-        ("system_prompt_sha256", "指令摘要"),
-        ("description_sha256", "说明摘要"),
+        ("model", crate::i18n::label("deerflow.settings.model")),
+        ("reasoning_effort", crate::i18n::label("deerflow.search_fields.effort")),
+        ("timeout_seconds", crate::i18n::label("deerflow.search.timeout")),
+        ("model_settings/temperature", crate::i18n::label("deerflow.effective.temperature")),
+        ("model_settings/max_tokens", crate::i18n::label("deerflow.effective.output")),
+        ("tools", crate::i18n::label("deerflow.tools.allowlist")),
+        ("disallowed_tools", crate::i18n::label("deerflow.tools.denylist")),
+        ("skills", crate::i18n::label("deerflow.effective.skills")),
+        ("delegate_to", crate::i18n::label("deerflow.effective.roles")),
+        ("system_prompt_sha256", crate::i18n::label("deerflow.effective.instructions")),
+        ("description_sha256", crate::i18n::label("deerflow.effective.description")),
     ];
     let tool_fields = [
-        ("timeout", "超时（秒）"),
-        ("max_results", "默认结果数（无调用覆盖时）"),
-        ("max_output_chars", "输出字符上限"),
-        ("allowed_sites", "允许站点"),
-        ("executable_sha256", "配置命令入口摘要"),
+        ("timeout", crate::i18n::label("deerflow.search.timeout")),
+        ("max_results", crate::i18n::label("deerflow.effective.results")),
+        ("max_output_chars", crate::i18n::label("deerflow.effective.characters")),
+        ("allowed_sites", crate::i18n::label("deerflow.effective.sites")),
+        ("executable_sha256", crate::i18n::label("deerflow.effective.entrypoint")),
     ];
     for group in groups {
         let Some(name) = group["name"].as_str().filter(|name| {
@@ -256,8 +256,8 @@ fn read_groups(rows: &mut Vec<Row>, value: &Value, roles: bool) {
         }
         let (prefix, section, fields): (String, Section, &[(&str, &str)]) = if roles {
             let kind = match group["kind"].as_str() {
-                Some("agents") => "内置角色覆盖",
-                Some("custom_agents") => "自定义角色",
+                Some("agents") => crate::i18n::label("deerflow.effective.builtins"),
+                Some("custom_agents") => crate::i18n::label("deerflow.effective.custom"),
                 _ => continue,
             };
             (format!("{kind} {name}"), Section::Agents, &role_fields)
@@ -280,7 +280,7 @@ fn read_groups(rows: &mut Vec<Row>, value: &Value, roles: bool) {
             ) {
                 continue;
             }
-            (format!("工具 {name}"), Section::Tools, &tool_fields)
+            (tr!("deerflow.effective.tool", name = name), Section::Tools, &tool_fields)
         };
         for (key, label) in fields {
             push_row(
@@ -307,19 +307,19 @@ fn push_row(
         return;
     };
     let source = match field["source"].as_str() {
-        Some("yaml") => "已加载配置",
-        Some("cli") => "启动参数覆盖",
-        Some("default") => "宿主默认",
-        Some("legacy") => "兼容配置",
-        Some("legacy_host_gate") => "旧宿主限制",
-        Some("yaml_and_cli") => "配置与启动限制",
+        Some("yaml") => crate::i18n::label("deerflow.effective.loaded"),
+        Some("cli") => crate::i18n::label("deerflow.effective.override"),
+        Some("default") => crate::i18n::label("deerflow.effective.default"),
+        Some("legacy") => crate::i18n::label("deerflow.effective.compatibility"),
+        Some("legacy_host_gate") => crate::i18n::label("deerflow.effective.legacy"),
+        Some("yaml_and_cli") => crate::i18n::label("deerflow.effective.limits"),
         _ => return,
     };
     let display = match value {
-        Value::Bool(true) => "开启".to_owned(),
-        Value::Bool(false) => "关闭".to_owned(),
-        Value::Null => "继承".to_owned(),
-        Value::String(text) if text.is_empty() => "宿主默认".to_owned(),
+        Value::Bool(true) => crate::i18n::label("common.enabled_option").to_owned(),
+        Value::Bool(false) => crate::i18n::label("common.disabled_option").to_owned(),
+        Value::Null => crate::i18n::label("common.inherit").to_owned(),
+        Value::String(text) if text.is_empty() => crate::i18n::label("deerflow.effective.default").to_owned(),
         Value::String(text) if text.len() <= 512 => text.clone(),
         Value::Number(number)
             if number.as_f64() == Some(0.0)
@@ -330,7 +330,7 @@ fn push_row(
                         | "/subagents/timeout_seconds"
                 ) =>
         {
-            "不限时（0）".to_owned()
+            crate::i18n::label("deerflow.effective.unlimited").to_owned()
         }
         Value::Number(number) => number.to_string(),
         Value::Array(items) if items.len() <= 128 => {
@@ -342,7 +342,7 @@ fn push_row(
                 return;
             }
             if items.is_empty() {
-                "空列表".into()
+                crate::i18n::label("deerflow.effective.empty").into()
             } else {
                 display
             }

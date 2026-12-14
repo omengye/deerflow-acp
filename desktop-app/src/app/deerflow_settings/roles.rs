@@ -70,9 +70,7 @@ impl RoleEditor {
         self.diagnostics.clear();
         for collection in ["agents", "custom_agents"] {
             let Some(roles) = document["subagents"][collection].as_object() else {
-                self.diagnostics.push(format!(
-                    "subagents.{collection} 不是角色对象；原值已保留，请先迁移配置。"
-                ));
+                self.diagnostics.push(tr!("deerflow.roles.collection_invalid", collection = collection));
                 continue;
             };
             for (name, role) in roles {
@@ -84,19 +82,15 @@ impl RoleEditor {
                     self.choices.push(key.clone());
                 }
                 if !key.supported() {
-                    self.diagnostics.push(format!(
-                        "subagents.{collection}.{name} 不是有效的原生角色名；请迁移或从草稿移除。"
-                    ));
+                    self.diagnostics.push(tr!("deerflow.roles.name_invalid", collection = collection, name = name));
                 }
                 let Some(fields) = role.as_object() else {
-                    self.diagnostics.push(format!(
-                        "subagents.{collection}.{name} 不是角色对象；原值已保留。"
-                    ));
+                    self.diagnostics.push(tr!("deerflow.roles.role_invalid", collection = collection, name = name));
                     continue;
                 };
                 for (field, value) in fields {
                     if !KEYS.contains(&field.as_str()) {
-                        self.diagnostics.push(format!("subagents.{collection}.{name}.{field} 尚未支持；原值已保留，需显式迁移。"));
+                        self.diagnostics.push(tr!("deerflow.roles.unsupported_field", collection = collection, name = name, field = field));
                     }
                     if field == "model_settings" && !value.is_null() {
                         if let Some(options) = value.as_object() {
@@ -104,11 +98,11 @@ impl RoleEditor {
                                 if !["temperature", "max_tokens"]
                                     .contains(&option.as_str())
                                 {
-                                    self.diagnostics.push(format!("subagents.{collection}.{name}.model_settings.{option} 尚未支持；原值已保留。"));
+                                    self.diagnostics.push(tr!("deerflow.roles.unsupported_option", collection = collection, name = name, option = option));
                                 }
                             }
                         } else {
-                            self.diagnostics.push(format!("subagents.{collection}.{name}.model_settings 必须为对象或 null；原值已保留。"));
+                            self.diagnostics.push(tr!("deerflow.roles.invalid_options", collection = collection, name = name));
                         }
                     }
                 }
@@ -138,7 +132,7 @@ impl RoleEditor {
         }
         let mut fields = Vec::new();
         if key.custom() {
-            fields.push(Field::new(NAME_PATH, "角色名称", "1–64 个英文、数字、下划线或连字符，首字符为英文或数字；切换角色或保存时自动更新草稿中的委派引用", Kind::Text));
+            fields.push(Field::new(NAME_PATH, crate::i18n::label("deerflow.roles.name"), crate::i18n::label("deerflow.roles.name_hint"), Kind::Text));
         }
         let mut add = |path: &str, label: &str, hint: &str, kind| {
             fields.push(Field::new(
@@ -150,86 +144,86 @@ impl RoleEditor {
         };
         add(
             "description",
-            "角色描述",
+            crate::i18n::label("deerflow.roles.description"),
             if key.custom() {
-                "必填；说明何时委派给此角色，最多 4096 UTF-8 字节"
+                crate::i18n::label("deerflow.roles.description_required")
             } else {
-                "留空使用内置描述，最多 4096 UTF-8 字节"
+                crate::i18n::label("deerflow.roles.description_default")
             },
             Kind::Text,
         );
         add(
             "system_prompt",
-            "角色指令",
+            crate::i18n::label("deerflow.search_fields.role_prompt"),
             if key.custom() {
-                "必填；最多 65536 UTF-8 字节"
+                crate::i18n::label("deerflow.roles.instructions_required")
             } else {
-                "留空使用内置指令，最多 65536 UTF-8 字节"
+                crate::i18n::label("deerflow.roles.instructions_default")
             },
             Kind::Multiline,
         );
         add(
             "model",
-            "角色模型",
-            "继承创建任务时的父模型，或选择一个已配置模型",
+            crate::i18n::label("deerflow.roles.model"),
+            crate::i18n::label("deerflow.roles.model_hint"),
             Kind::ModelReference,
         );
         add(
             "model_settings/temperature",
             "Temperature",
-            "留空继承，可设为 0–2",
+            crate::i18n::label("deerflow.roles.temperature_hint"),
             Kind::OptionalNumber,
         );
         add(
             "model_settings/max_tokens",
-            "输出 Token 上限",
-            "留空继承；1–1073741824，实际仍受宿主和根任务预算限制",
+            crate::i18n::label("deerflow.effective.output"),
+            crate::i18n::label("deerflow.roles.tokens_hint"),
             Kind::OptionalInteger,
         );
         add(
             "reasoning_effort",
-            "推理强度",
-            "继承或显式指定；按角色模型校验支持范围",
+            crate::i18n::label("deerflow.search_fields.effort"),
+            crate::i18n::label("deerflow.roles.effort_hint"),
             Kind::OptionalChoice(&[
-                ("", "继承"),
-                ("low", "低"),
-                ("medium", "中"),
-                ("high", "高"),
-                ("xhigh", "最高"),
+                ("", "common.inherit"),
+                ("low", "deerflow.roles.low"),
+                ("medium", "deerflow.roles.medium"),
+                ("high", "deerflow.roles.high"),
+                ("xhigh", "deerflow.roles.highest"),
             ]),
         );
         add(
             "tools",
-            "允许的工具",
+            crate::i18n::label("deerflow.roles.allowed"),
             if key.name == "bash" && !key.custom() {
-                "留空使用内置 bash 工具集合；[] 不授予；每行一个名称。仍受父级权限限制"
+                crate::i18n::label("deerflow.roles.bash_hint")
             } else {
-                "留空继承父级；[] 不授予；每行一个名称"
+                crate::i18n::label("deerflow.roles.inherit_hint")
             },
             Kind::Names,
         );
         add(
             "disallowed_tools",
-            "拒绝的工具",
-            "每行一个名称；留空或 [] 不额外拒绝，父级拒绝仍有效",
+            crate::i18n::label("deerflow.roles.denied"),
+            crate::i18n::label("deerflow.roles.denied_hint"),
             Kind::Names,
         );
         add(
             "skills",
-            "可用技能",
-            "留空继承父级；[] 不授予；每行一个名称",
+            crate::i18n::label("deerflow.roles.skills"),
+            crate::i18n::label("deerflow.roles.inherit_hint"),
             Kind::Names,
         );
         add(
             "delegate_to",
-            "可委派角色",
-            "每行一个角色名；留空或 [] 禁止继续委派；循环和超深度由后端拒绝",
+            crate::i18n::label("deerflow.effective.roles"),
+            crate::i18n::label("deerflow.roles.delegates_hint"),
             Kind::Names,
         );
         add(
             "timeout_seconds",
-            "角色超时（秒）",
-            "留空继承全局设置，0 不单独限时；支持跨天，不能扩大父预算",
+            crate::i18n::label("deerflow.roles.timeout"),
+            crate::i18n::label("deerflow.roles.timeout_hint"),
             Kind::OptionalNumber,
         );
         fields
@@ -255,44 +249,44 @@ fn applied_settings_summary(status: &Value) -> Option<String> {
         .as_u64()
         .filter(|value| (1..=64).contains(value))?;
     let source = |value: &Value| match value.as_str() {
-        Some("yaml") => "配置文件",
-        Some("cli") => "显式命令行参数",
-        Some("legacy") => "旧版配置",
-        Some("legacy_host_gate") => "旧版角色硬限制",
-        Some("default") => "默认值",
-        _ => "来源未知",
+        Some("yaml") => crate::i18n::label("deerflow.roles.source_file"),
+        Some("cli") => crate::i18n::label("deerflow.roles.source_cli"),
+        Some("legacy") => crate::i18n::label("deerflow.roles.source_legacy"),
+        Some("legacy_host_gate") => crate::i18n::label("deerflow.roles.source_limit"),
+        Some("default") => crate::i18n::label("deerflow.roles.source_default"),
+        _ => crate::i18n::label("deerflow.roles.source_unknown"),
     };
     let restriction = if settings["tool_policy_allows_task"] == false {
-        "；工具策略禁止 task"
+        crate::i18n::label("deerflow.roles.task_denied")
     } else {
         ""
     };
-    Some(format!(
-        "允许子代理：{}（{}{}）；根任务并发：{}（{}）。对新任务生效，已有任务保留原限制。",
-        if enabled { "开启" } else { "关闭" },
-        source(&settings["enabled_source"]),
-        restriction,
-        concurrent,
-        source(&settings["concurrency_source"])
-    ))
+    Some(tr!(
+            "deerflow.roles.active",
+            enabled = if enabled { crate::i18n::label("common.enabled_option") } else { crate::i18n::label("common.disabled_option") },
+            source = source(&settings["enabled_source"]),
+            policy = restriction,
+            count = concurrent,
+            origin = source(&settings["concurrency_source"])
+        ))
 }
 
 fn rename(document: &Value, key: &RoleKey, name: &str) -> Result<Value, String> {
     let name = name.trim();
     if !key.custom() {
-        return Err("内置角色不能重命名。".into());
+        return Err(crate::i18n::label("deerflow.roles.builtin_rename").into());
     }
     if !valid_name(name) || BUILTINS.contains(&name) {
-        return Err("角色名称无效或与内置角色重名。".into());
+        return Err(crate::i18n::label("deerflow.roles.invalid_name").into());
     }
     let roles = document["subagents"]["custom_agents"]
         .as_object()
-        .ok_or("自定义角色列表格式错误。")?;
+        .ok_or(crate::i18n::label("deerflow.roles.invalid_custom"))?;
     if !roles.contains_key(&key.name) {
-        return Err("角色已变化，请重新加载。".into());
+        return Err(crate::i18n::label("deerflow.roles.changed").into());
     }
     if name != key.name && roles.contains_key(name) {
-        return Err("角色名称已存在。".into());
+        return Err(crate::i18n::label("deerflow.roles.duplicate").into());
     }
     let mut updated = document.clone();
     let roles = updated["subagents"]["custom_agents"]
@@ -325,7 +319,7 @@ pub(super) fn set_field(document: &mut Value, path: &str, value: Value) -> Resul
         || parts[1] != "subagents"
         || !["agents", "custom_agents"].contains(&parts[2])
     {
-        return Err("无效角色字段。".into());
+        return Err(crate::i18n::label("deerflow.roles.invalid_field").into());
     }
     let mut updated = document.clone();
     let mut cursor = &mut updated;
@@ -333,7 +327,7 @@ pub(super) fn set_field(document: &mut Value, path: &str, value: Value) -> Resul
         let name = part.replace("~1", "/").replace("~0", "~");
         let object = cursor
             .as_object_mut()
-            .ok_or("旧角色字段格式不兼容，请先迁移。")?;
+            .ok_or(crate::i18n::label("deerflow.roles.incompatible"))?;
         cursor = object.entry(name).or_insert_with(|| json!({}));
         if cursor.is_null() && *part == "model_settings" {
             *cursor = json!({});
@@ -341,7 +335,7 @@ pub(super) fn set_field(document: &mut Value, path: &str, value: Value) -> Resul
     }
     let parent = cursor
         .as_object_mut()
-        .ok_or("旧角色字段格式不兼容，请先迁移。")?;
+        .ok_or(crate::i18n::label("deerflow.roles.incompatible"))?;
     parent.insert(parts.last().unwrap().to_string(), value);
     *document = updated;
     Ok(())
@@ -361,15 +355,15 @@ fn remove_role(document: &Value, key: &RoleKey) -> Result<Value, String> {
                     })
                 })
             {
-                return Err("该角色仍被其他角色委派；先删除相应的可委派角色引用。".into());
+                return Err(crate::i18n::label("deerflow.roles.referenced").into());
             }
         }
     }
     let mut updated = document.clone();
     let roles = updated["subagents"][key.collection]
         .as_object_mut()
-        .ok_or("角色列表格式错误。")?;
-    roles.remove(&key.name).ok_or("角色已变化，请重新加载。")?;
+        .ok_or(crate::i18n::label("deerflow.roles.invalid_list"))?;
+    roles.remove(&key.name).ok_or(crate::i18n::label("deerflow.roles.changed"))?;
     Ok(updated)
 }
 
@@ -383,12 +377,12 @@ fn create_role(document: &Value) -> Result<(Value, RoleKey), String> {
         })
         .sum();
     if count >= 64 {
-        return Err("最多支持 64 个角色配置（含内置覆盖）。".into());
+        return Err(crate::i18n::label("deerflow.roles.max").into());
     }
     let mut updated = document.clone();
     let roles = updated["subagents"]["custom_agents"]
         .as_object_mut()
-        .ok_or("自定义角色列表格式错误。")?;
+        .ok_or(crate::i18n::label("deerflow.roles.invalid_custom"))?;
     let mut index = roles.len() + 1;
     while roles.contains_key(&format!("role-{index}")) {
         index += 1;
@@ -458,7 +452,7 @@ impl Waku {
             let label = format!(
                 "{} · {}",
                 key.name,
-                if key.custom() { "自定义" } else { "内置" }
+                if key.custom() { crate::i18n::label("deerflow.roles.custom") } else { crate::i18n::label("deerflow.roles.builtin") }
             );
             let key = key.clone();
             picker = picker.child(
@@ -494,7 +488,7 @@ impl Waku {
                 .gap(px(6.0))
                 .child(df_button(
                     "df-role-add",
-                    "添加角色",
+                    crate::i18n::label("deerflow.roles.add"),
                     !state.can_edit_field(NAME_PATH) || invalid,
                     false,
                     theme,
@@ -504,9 +498,9 @@ impl Waku {
                 .child(df_button(
                     "df-role-remove",
                     if key.custom() {
-                        "从草稿移除角色"
+                        crate::i18n::label("deerflow.roles.remove")
                     } else {
-                        "恢复内置配置"
+                        crate::i18n::label("deerflow.roles.reset")
                     },
                     !state.can_edit_field(&format!("/subagents/{}", key.collection))
                         || invalid
@@ -520,9 +514,9 @@ impl Waku {
                     |this, _, cx| this.deerflow_role_mutation(true, cx),
                 )),
         );
-        group = group.child(df_label("角色配置", "选择角色只查看草稿；修改内置角色会创建覆盖配置。保存并应用后对新任务生效，已有任务保持原角色快照。", theme));
+        group = group.child(df_label(crate::i18n::label("deerflow.roles.title"), crate::i18n::label("deerflow.roles.hint"), theme));
         for diagnostic in &state.roles.diagnostics {
-            group = group.child(df_label("迁移提示", diagnostic.clone(), theme));
+            group = group.child(df_label(crate::i18n::label("deerflow.roles.migration"), diagnostic.clone(), theme));
         }
         group.into_any_element()
     }
@@ -537,9 +531,9 @@ mod tests {
         let mut status = json!({"running":true,"subagent_settings":{"version":"deerflow-subagent-settings-v1","enabled":false,"max_concurrent":3,"enabled_source":"cli","concurrency_source":"yaml","tool_policy_allows_task":false}});
         let summary = applied_settings_summary(&status).unwrap();
         assert!(
-            summary.contains("显式命令行参数")
-                && summary.contains("工具策略禁止 task")
-                && summary.contains("根任务并发：3")
+            summary.contains("Explicit CLI arguments")
+                && summary.contains("task blocked by tool policy")
+                && summary.contains("Root task concurrency · 3")
         );
         status["running"] = json!(false);
         assert!(applied_settings_summary(&status).is_none());

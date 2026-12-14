@@ -10,36 +10,36 @@ pub(super) fn envelope(client: waku_client::DaemonClient, request: Value) -> any
         },
     )? {
         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-        _ => anyhow::bail!("服务响应无效"),
+        _ => anyhow::bail!(crate::i18n::label("deerflow.memory.invalid_response")),
     }
 }
 
 pub(super) fn source_label(source: &Value) -> &str {
     let policy = source["policy"].as_str().unwrap_or_default();
     match (source["kind"].as_str(), policy) {
-        (Some("model"), _) => "自动提取",
-        (_, policy) if policy.contains("legacy") => "历史导入",
+        (Some("model"), _) => crate::i18n::label("deerflow.memory.extracted"),
+        (_, policy) if policy.contains("legacy") => crate::i18n::label("deerflow.memory.legacy"),
         (_, policy)
             if policy.contains("explicit")
                 && source["run_id"].as_str().is_some_and(|id| !id.is_empty()) =>
         {
-            "聊天中保存"
+            crate::i18n::label("deerflow.memory.chat_saved")
         }
-        (Some("operator"), _) => "用户操作",
+        (Some("operator"), _) => crate::i18n::label("deerflow.memory.user"),
         (Some(other), _) => other,
-        _ => "来源未记录",
+        _ => crate::i18n::label("deerflow.memory.no_source"),
     }
 }
 
 pub(super) const FORGET_NOTICE: &str =
-    "删除后，这条记忆将退出后续召回。原始聊天记录、已生成的回答和其他范围的副本仍会保留。";
+    "deerflow.memory.forget_hint";
 
 pub(super) fn scope_label(scope: &str) -> &str {
     match scope {
-        "global" => "全局",
-        "workspace" => "项目",
-        "session" => "会话",
-        "user" => "旧版用户（项目内）",
+        "global" => crate::i18n::label("deerflow.history.global"),
+        "workspace" => crate::i18n::label("deerflow.memory.project"),
+        "session" => crate::i18n::label("deerflow.history.chat_scope"),
+        "user" => crate::i18n::label("deerflow.memory.legacy_user"),
         _ => scope,
     }
 }

@@ -1,6 +1,7 @@
 //! Host-side adapter for the Go DeerFlow configuration JSON service.
 //! No YAML or credentials are interpreted by the GPUI client.
 
+use waku_protocol::Diagnostic;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -66,45 +67,38 @@ fn runtime_data_directory(user_data: &Path) -> Result<PathBuf> {
             binding = std::fs::File::open(&binding_path);
         }
         if binding.as_ref().is_err_and(missing) {
-            bail!(
-                "DeerFlow 数据目录绑定缺失，但历史数据库仍存在；为保护历史会话，已停止启动，请恢复 runtime-data.json"
-            );
+            bail!(Diagnostic::BindingMissing);
         }
     }
-    let file = binding.context("无法读取 DeerFlow 数据目录绑定")?;
+    let file = binding.context(Diagnostic::BindingRead)?;
     let mut bytes = Vec::new();
     file.take(8193).read_to_end(&mut bytes)?;
     if bytes.len() > 8192 {
-        bail!("DeerFlow 数据目录绑定超过大小限制");
+        bail!(Diagnostic::BindingSize);
     }
     let binding: DataDirectoryBinding =
-        serde_json::from_slice(&bytes).context("DeerFlow 数据目录绑定格式无效")?;
+        serde_json::from_slice(&bytes).context(Diagnostic::BindingInvalid)?;
     if binding.data_dir.as_os_str().is_empty()
         || binding
             .data_dir
             .components()
             .any(|part| !matches!(part, std::path::Component::Normal(_)))
     {
-        bail!("DeerFlow 数据目录必须是 user-data 内的相对路径");
+        bail!(Diagnostic::BindingRelative);
     }
     let data_dir = user_data.join(&binding.data_dir);
     if !data_dir.join("harness.db").is_file() {
-        bail!(
-            "绑定的 DeerFlow 数据库不存在：{}；为保护历史会话，已停止启动",
-            data_dir.display()
-        );
+        bail!(Diagnostic::DatabaseMissing { path: data_dir.display().to_string() });
     }
     if !std::fs::canonicalize(&data_dir)?.starts_with(std::fs::canonicalize(user_data)?) {
-        bail!("绑定的 DeerFlow 数据目录不能指向 user-data 之外");
+        bail!(Diagnostic::BindingOutside);
     }
     for relative in ["config/go-harness-state", "data/go-harness"] {
         let other = user_data.join(relative);
         if other.join("harness.db").is_file()
             && std::fs::canonicalize(&other)? != std::fs::canonicalize(&data_dir)?
         {
-            bail!(
-                "发现第二份运行数据库；请先将非活动库归档到运行目录之外，再启动并使用归档恢复技能登记"
-            );
+            bail!(Diagnostic::DatabaseConflict);
         }
     }
     Ok(data_dir)
@@ -173,17 +167,17 @@ fn read_client_mcp_config(path: &Path) -> Result<(Vec<ClientMcpServer>, String)>
             file.take(MAX_CLIENT_MCP_CONFIG + 1)
                 .read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_CLIENT_MCP_CONFIG {
-                bail!("桌面 MCP 服务器配置超过大小限制");
+                bail!(Diagnostic::McpSize);
             }
             bytes
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((vec![], String::new()));
         }
-        Err(error) => return Err(error).context("无法读取桌面 MCP 服务器配置"),
+        Err(error) => return Err(error).context(Diagnostic::McpRead),
     };
     let servers = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow!("桌面 MCP 服务器配置不是有效的 JSON 数组"))?;
+        .map_err(|_| anyhow!(Diagnostic::McpJson))?;
     Ok((servers, mcp_config_revision(&bytes)))
 }
 
@@ -192,7 +186,7 @@ fn parse_client_mcp_config(
     previous: &[ClientMcpServer],
 ) -> Result<Vec<ClientMcpServer>> {
     let mut servers: Vec<ClientMcpServer> = serde_json::from_value(value.clone())
-        .map_err(|_| anyhow!("会话 MCP 服务器字段结构无效，请检查传输类型及其对应字段"))?;
+        .map_err(|_| anyhow!(Diagnostic::McpFields))?;
     restore_client_mcp_secrets(&mut servers, previous)?;
     validate_client_mcp_servers(&servers)?;
     Ok(servers)
@@ -200,7 +194,7 @@ fn parse_client_mcp_config(
 
 fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
     if servers.len() > 8 {
-        bail!("会话 MCP 服务器最多配置 8 个");
+        bail!(Diagnostic::McpCount);
     }
     let mut names = HashSet::new();
     for server in servers {
@@ -213,7 +207,7 @@ fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
             || name.chars().any(char::is_control)
             || !names.insert(name)
         {
-            bail!("会话 MCP 服务器名称为空、重复或无效");
+            bail!(Diagnostic::McpName);
         }
         match server {
             ClientMcpServer::Remote(s) => s.validate()?,
@@ -226,10 +220,7 @@ fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
 impl StdioMcpServer {
     fn validate(&self) -> Result<()> {
         if !self.command.is_absolute() {
-            bail!(
-                "会话 MCP 服务器 {} 的 command 必须是绝对文件路径",
-                self.name
-            );
+            bail!(Diagnostic::McpCommand { server: self.name.to_string() });
         }
         if self.args.len() > 256
             || self.env.len() > 128
@@ -238,7 +229,7 @@ impl StdioMcpServer {
                 .iter()
                 .any(|arg| arg.len() > 64 * 1024 || arg.contains('\0'))
         {
-            bail!("会话 MCP 服务器 {} 的参数超过限制", self.name);
+            bail!(Diagnostic::McpArgs { server: self.name.to_string() });
         }
         let mut env_names = HashSet::new();
         for env in &self.env {
@@ -254,7 +245,7 @@ impl StdioMcpServer {
                 || env.value.contains('\0')
                 || !env_names.insert(key)
             {
-                bail!("会话 MCP 服务器 {} 的环境变量名称或值无效", self.name);
+                bail!(Diagnostic::McpEnv { server: self.name.to_string() });
             }
         }
         Ok(())
@@ -265,8 +256,7 @@ impl RemoteMcpServer {
     fn validate(&self) -> Result<()> {
         let invalid_url = || {
             anyhow!(
-                "会话 MCP 服务器 {} 需要不含用户信息或片段的 HTTP(S) 绝对地址",
-                self.name
+                Diagnostic::McpUrl { server: self.name.to_string() }
             )
         };
         let (scheme, remainder) = self.url.split_once("://").ok_or_else(invalid_url)?;
@@ -286,7 +276,7 @@ impl RemoteMcpServer {
             return Err(invalid_url());
         }
         if self.headers.len() > 64 {
-            bail!("会话 MCP 服务器 {} 最多配置 64 个请求头", self.name);
+            bail!(Diagnostic::McpHeaderCount { server: self.name.to_string() });
         }
         let mut names = HashSet::new();
         for entry in &self.headers {
@@ -307,10 +297,7 @@ impl RemoteMcpServer {
                 )
                 || !names.insert(name)
             {
-                bail!(
-                    "会话 MCP 服务器 {} 的请求头重复、被协议保留或格式无效",
-                    self.name
-                );
+                bail!(Diagnostic::McpHeaders { server: self.name.to_string() });
             }
         }
         Ok(())
@@ -366,7 +353,7 @@ fn restore_client_mcp_secrets(
                 });
                 if s.url == REDACTED_VALUE {
                     let old = saved.filter(|old| old.url.contains('?')).ok_or_else(|| {
-                        anyhow!("会话 MCP 服务器 {} 的身份已变化，请重新输入地址", s.name)
+                        anyhow!(Diagnostic::McpIdentity { server: s.name.to_string() })
                     })?;
                     s.url.clone_from(&old.url);
                 }
@@ -393,8 +380,7 @@ fn restore_client_mcp_secrets(
                 .filter(|old| !old.value.is_empty())
                 .ok_or_else(|| {
                     anyhow!(
-                        "会话 MCP 服务器 {} 的连接或凭据名称已变化，请重新输入值",
-                        name
+                        Diagnostic::McpCredentials { server: name.to_string() }
                     )
                 })?;
             entry.value.clone_from(&old.value);
@@ -436,7 +422,7 @@ impl ClientMcpServer {
 fn write_client_mcp_config(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| anyhow!("桌面 MCP 服务器配置路径无效"))?;
+        .ok_or_else(|| anyhow!(Diagnostic::McpPath))?;
     std::fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(".client-mcp-servers-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
@@ -456,7 +442,7 @@ fn write_client_mcp_config(path: &Path, bytes: &[u8]) -> Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result.context("无法保存桌面 MCP 服务器配置")
+    result.context(Diagnostic::McpSave)
 }
 
 fn mcp_bridge_arguments(policy: &Value) -> Result<Vec<String>> {
@@ -530,7 +516,7 @@ impl Paths {
     fn bootstrap(&self) -> Result<()> {
         let _guard = BOOTSTRAP.get_or_init(|| Mutex::new(())).lock();
         if !self.config_cli.is_file() {
-            bail!("找不到 DeerFlow Go 配置服务：{}", self.config_cli.display());
+            bail!(Diagnostic::ConfigMissing { path: self.config_cli.display().to_string() });
         }
         let template = self.resources.join("default-config.yaml");
         if !template.is_file() {
@@ -579,7 +565,7 @@ impl Paths {
         if let Some(file) = policy["acp_agents_config"].as_str() {
             let expected = self.user_data.join("config/acp-agents.json");
             if Path::new(file) != expected || !expected.is_file() {
-                bail!("外部 ACP 配置文件与当前桌面配置目录不匹配");
+                bail!(Diagnostic::AcpConfig);
             }
             args.extend(["--acp-agents-config".to_owned(), file.to_owned()]);
         }
@@ -612,7 +598,7 @@ impl Paths {
             };
         }
         if !has_servers || !has_revision {
-            bail!("桌面 MCP 服务器配置缺少列表或版本，请重新加载");
+            bail!(Diagnostic::McpRevisionMissing);
         }
         // Share the revision check and commit across desktop hosts using this profile.
         let _lock = if operation != "validate" {
@@ -625,7 +611,7 @@ impl Paths {
         };
         let (previous, revision) = read_client_mcp_config(&self.client_mcp_config)?;
         if input["client_mcp_servers_revision"].as_str() != Some(revision.as_str()) {
-            bail!("桌面 MCP 服务器配置已变化，请重新加载后保存");
+            bail!(Diagnostic::McpConflict);
         }
         let servers = parse_client_mcp_config(&input["client_mcp_servers"], &previous)?;
         for server in &servers {
@@ -634,14 +620,14 @@ impl Paths {
                     matches!(old, ClientMcpServer::Stdio(old) if old.name == s.name && old.command == s.command)
                 );
                 if !already_saved && !s.command.is_file() {
-                    bail!("会话 MCP 服务器 {} 的程序文件不存在", s.name);
+                    bail!(Diagnostic::McpExecutable { server: s.name.to_string() });
                 }
             }
         }
         let mut serialized = serde_json::to_vec_pretty(&servers)?;
         serialized.push(b'\n');
         if serialized.len() as u64 > MAX_CLIENT_MCP_CONFIG {
-            bail!("桌面 MCP 服务器配置超过大小限制");
+            bail!(Diagnostic::McpSize);
         }
         if operation == "save-mcp" {
             let saved = json!({
@@ -663,7 +649,7 @@ impl Paths {
             return Ok(document);
         }
         write_client_mcp_config(&self.client_mcp_config, &serialized)
-            .context("主配置已保存，但桌面 MCP 服务器配置写入失败")?;
+            .context(Diagnostic::McpPartialSave)?;
         self.with_client_mcp_document(document)
     }
 
@@ -695,7 +681,7 @@ impl Paths {
 
     fn bridge_command(&self, mode: &str, input: Option<&Value>) -> Result<String> {
         if !self.bridge.is_file() {
-            bail!("找不到 ACP Bridge：{}", self.bridge.display());
+            bail!(Diagnostic::BridgeMissing { path: self.bridge.display().to_string() });
         }
         let mcp_arguments = if mode == "--start-daemon" {
             self.verify_running_data_directory(false)?;
@@ -724,7 +710,7 @@ impl Paths {
         let actual = envelope["runtime"]["data_dir"]
             .as_str()
             .filter(|path| !path.is_empty())
-            .ok_or_else(|| anyhow!("DeerFlow 未返回正在使用的数据目录"))?;
+            .ok_or_else(|| anyhow!(Diagnostic::DataDirMissing))?;
         let expected_path = std::fs::canonicalize(&self.data_dir)?;
         let actual_path = std::fs::canonicalize(actual)?;
         let matches = if cfg!(windows) {
@@ -736,9 +722,7 @@ impl Paths {
         };
         if !matches {
             bail!(
-                "DeerFlow 数据目录不一致：正在使用 {}，桌面绑定 {}。请核对历史数据库后重启服务",
-                actual,
-                self.data_dir.display()
+                Diagnostic::DataDirMismatch { actual: actual.to_owned(), expected: self.data_dir.display().to_string() }
             );
         }
         Ok(())
@@ -753,7 +737,7 @@ impl Paths {
         };
         let envelope: Value = serde_json::from_str(output.trim())?;
         if envelope["ok"] != true {
-            bail!("无法确认 DeerFlow 正在使用的数据目录");
+            bail!(Diagnostic::DataDirUnknown);
         }
         self.validate_runtime_data_directory(&envelope)
     }
@@ -770,41 +754,41 @@ impl Paths {
         let file = match std::fs::File::open(&endpoint_path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("无法读取 DeerFlow 运行端点"),
+            Err(error) => return Err(error).context(Diagnostic::EndpointRead),
         };
         let mut raw = Vec::new();
         file.take((MAX_ENDPOINT_BYTES + 1) as u64)
             .read_to_end(&mut raw)?;
         if raw.len() > MAX_ENDPOINT_BYTES {
-            bail!("DeerFlow 运行端点文件超过大小限制");
+            bail!(Diagnostic::EndpointSize);
         }
         let endpoint: DaemonEndpoint =
-            serde_json::from_slice(&raw).context("DeerFlow 运行端点格式无效")?;
+            serde_json::from_slice(&raw).context(Diagnostic::EndpointFormat)?;
         let ip: IpAddr = match endpoint.host.as_str() {
             "127.0.0.1" => "127.0.0.1".parse()?,
             "::1" => "::1".parse()?,
-            _ => bail!("DeerFlow 运行端点仅允许本机回环地址"),
+            _ => bail!(Diagnostic::EndpointLoopback),
         };
         if endpoint.port == 0
             || endpoint.token.len() < 32
             || endpoint.token.len() > 256
             || endpoint.token.chars().any(char::is_whitespace)
         {
-            bail!("DeerFlow 运行端点参数无效");
+            bail!(Diagnostic::EndpointParameters);
         }
         if !endpoint.config_path.is_empty()
             && !same_local_path(Path::new(&endpoint.config_path), &self.config)
         {
-            bail!("DeerFlow 运行配置路径不一致");
+            bail!(Diagnostic::RuntimeConfig);
         }
         if !endpoint.data_dir.is_empty()
             && !same_local_path(Path::new(&endpoint.data_dir), &self.data_dir)
         {
-            bail!("DeerFlow 运行数据目录不一致");
+            bail!(Diagnostic::RuntimeDirectory);
         }
         let mut request = input.clone();
         let Some(object) = request.as_object_mut() else {
-            bail!("DeerFlow 管理请求必须是 JSON 对象");
+            bail!(Diagnostic::ManageJson);
         };
         if !endpoint.instance_id.is_empty() {
             if let Some(expected) = object.get("expected_instance_id")
@@ -819,13 +803,13 @@ impl Paths {
         }
         let mut encoded = serde_json::to_vec(&request)?;
         if encoded.len() > MAX_REQUEST_BYTES {
-            bail!("DeerFlow 管理请求超过 64 KiB 限制");
+            bail!(Diagnostic::ManageSize);
         }
         encoded.push(b'\n');
 
         let addr = SocketAddr::new(ip, endpoint.port);
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .context("无法连接本机 DeerFlow 后台服务")?;
+            .context(Diagnostic::ManageConnect)?;
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         stream.set_write_timeout(Some(Duration::from_secs(15)))?;
         write!(stream, "DFACP/1 {} MANAGE\n", endpoint.token)?;
@@ -834,14 +818,14 @@ impl Paths {
         let mut reader = BufReader::new(stream.try_clone()?);
         let handshake = read_bounded_line(&mut reader, 4096)?;
         if handshake != "OK" {
-            bail!("DeerFlow 后台服务拒绝本地管理握手");
+            bail!(Diagnostic::ManageHandshake);
         }
         stream.write_all(&encoded)?;
         stream.flush()?;
 
         let response = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)?;
         let envelope: Value =
-            serde_json::from_str(&response).context("DeerFlow 返回了无效 JSON")?;
+            serde_json::from_str(&response).context(Diagnostic::InvalidJson)?;
         if !endpoint.instance_id.is_empty()
             && envelope["runtime"]["instance_id"].as_str() != Some(endpoint.instance_id.as_str())
         {
@@ -862,7 +846,7 @@ impl Paths {
         }
         let output = self.bridge_command("--manage", Some(input))?;
         let envelope: Value =
-            serde_json::from_str(output.trim()).context("DeerFlow 返回了无效 JSON")?;
+            serde_json::from_str(output.trim()).context(Diagnostic::InvalidJson)?;
         validate_management_envelope(envelope)
     }
 
@@ -911,7 +895,7 @@ pub(crate) fn client_mcp_servers() -> (Vec<McpServer>, String) {
         validate_client_mcp_servers(&servers)?;
         Ok((servers.into_iter().map(ClientMcpServer::into_acp).collect(), revision))
     }).unwrap_or_else(|error| {
-        eprintln!("DeerFlow 会话 MCP 暂不可用：{error}");
+        eprintln!("{}", Diagnostic::McpUnavailable { error: error.to_string() });
         Default::default()
     })
 }
@@ -923,7 +907,7 @@ struct ServiceState {
     pending_restart: AtomicBool,
     applied_generation: AtomicU64,
     cancel: AtomicBool,
-    apply_error: Mutex<Option<String>>,
+    apply_error: Mutex<Option<waku_protocol::RpcError>>,
     // Serializes config writes against the final restart, not against polling.
     mutation: Mutex<()>,
 }
@@ -978,7 +962,7 @@ impl DeerFlowService {
                 if self.state.applying.load(Ordering::Acquire)
                     && !self.state.starting.load(Ordering::Acquire)
                 {
-                    bail!("正在应用配置，请先等待或取消应用");
+                    bail!(Diagnostic::Applying);
                 }
                 if operation == "save-and-apply" {
                     save_and_apply(
@@ -1026,12 +1010,12 @@ impl DeerFlowService {
             "stop" => {
                 let _guard = self.state.mutation.lock();
                 if self.state.applying.load(Ordering::Acquire) {
-                    bail!("请先取消正在进行的配置应用");
+                    bail!(Diagnostic::CancelApply);
                 }
                 let value = paths.manage(&json!({"operation":"daemon.drain"}))?;
                 if value["active_operations"].as_u64().unwrap_or(1) != 0 {
                     let _ = paths.manage(&json!({"operation":"daemon.resume"}));
-                    bail!("仍有正在运行或排队的任务，请先停止任务再关闭服务");
+                    bail!(Diagnostic::StopTasks);
                 }
                 if let Err(error) = paths.bridge_command("--stop-daemon", None) {
                     let _ = paths.manage(&json!({"operation":"daemon.resume"}));
@@ -1049,7 +1033,11 @@ impl DeerFlowService {
         value["applying"] = json!(self.state.applying.load(Ordering::Acquire));
         value["starting"] = json!(self.state.starting.load(Ordering::Acquire));
         value["applied_generation"] = json!(self.state.applied_generation.load(Ordering::Acquire));
-        value["apply_error"] = json!(*self.state.apply_error.lock());
+        let failure = self.state.apply_error.lock().clone();
+        value["apply_error"] = json!(failure.as_ref().map(|error| &error.message));
+        if let Some(diagnostic) = failure.and_then(|error| error.diagnostic) {
+            value["apply_diagnostic"] = json!(diagnostic);
+        }
         value["acp_backend"] = json!("go");
         value["config_path"] = json!(paths.config);
         value["user_data"] = json!(paths.user_data);
@@ -1083,7 +1071,7 @@ impl DeerFlowService {
                 loop {
                     if let Err(error) = service.apply(&worker_paths, intent) {
                         let _ = worker_paths.manage(&json!({"operation":"daemon.resume"}));
-                        *service.state.apply_error.lock() = Some(error.to_string());
+                        *service.state.apply_error.lock() = Some(error.into());
                     }
                     // begin_apply is called under mutation. Holding it here makes
                     // checking the queued restart and clearing applying atomic
@@ -1103,7 +1091,9 @@ impl DeerFlowService {
                 }
             })
         {
-            *self.state.apply_error.lock() = Some(error.to_string());
+            *self.state.apply_error.lock() = Some(waku_protocol::RpcError {
+                message: error.to_string(), diagnostic: None,
+            });
             self.state.starting.store(false, Ordering::Release);
             self.state.applying.store(false, Ordering::Release);
             return Err(error.into());
@@ -1200,10 +1190,10 @@ fn classify_models_reload_envelope(envelope: &Value) -> Result<bool> {
     ) {
         return Ok(false);
     }
-    bail!(
-        "{}",
-        envelope["error"].as_str().unwrap_or("模型热更新失败")
-    );
+    if let Some(error) = envelope["error"].as_str() {
+        bail!("{error}");
+    }
+    bail!(Diagnostic::ReloadFailed);
 }
 
 fn save_and_apply(
@@ -1214,7 +1204,10 @@ fn save_and_apply(
     // A failed restart must never disguise a successful save. Return the new
     // revision so the user can retry application without resaving a stale draft.
     let status = apply(&document)
-        .unwrap_or_else(|error| json!({"applying":false,"apply_error":error.to_string()}));
+        .unwrap_or_else(|error| {
+            let error = waku_protocol::RpcError::from(error);
+            json!({"applying":false, "apply_error":error.message, "apply_diagnostic":error.diagnostic})
+        });
     Ok(json!({"document":document,"status":status}))
 }
 
@@ -1243,24 +1236,24 @@ fn ensure_operation(operation: &str) -> Result<()> {
             | "apply"
             | "cancel-apply"
     ) {
-        bail!("不支持的 DeerFlow 操作：{operation}");
+        bail!(Diagnostic::UnsupportedOperation { operation: operation.to_owned() });
     }
     Ok(())
 }
 
 fn decode_envelope(output: &str) -> Result<Value> {
     let mut envelope: Value =
-        serde_json::from_str(output.trim()).context("DeerFlow 返回了无效 JSON")?;
+        serde_json::from_str(output.trim()).context(Diagnostic::InvalidJson)?;
     if envelope["ok"] != true {
-        bail!(
-            "{}",
-            envelope["error"].as_str().unwrap_or("DeerFlow 操作失败")
-        );
+        if let Some(error) = envelope["error"].as_str() {
+            bail!("{error}");
+        }
+        bail!(Diagnostic::OperationFailed);
     }
     envelope
         .get_mut("data")
         .map(Value::take)
-        .ok_or_else(|| anyhow!("DeerFlow 响应缺少数据"))
+        .ok_or_else(|| anyhow!(Diagnostic::ResponseEmpty))
 }
 
 // Preserve structured MANAGE errors for clients that must distinguish stale
@@ -1273,7 +1266,7 @@ fn validate_management_envelope(envelope: Value) -> Result<Value> {
         {
             Ok(envelope)
         }
-        _ => bail!("DeerFlow 管理响应格式无效"),
+        _ => bail!(Diagnostic::ManageResponse),
     }
 }
 
@@ -1306,10 +1299,10 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<Stri
     let mut limited = reader.take((max_bytes + 1) as u64);
     let read = limited.read_until(b'\n', &mut bytes)?;
     if read == 0 {
-        bail!("DeerFlow 后台服务提前关闭了管理连接");
+        bail!(Diagnostic::ManageClosed);
     }
     if bytes.len() > max_bytes {
-        bail!("DeerFlow 管理响应超过大小限制");
+        bail!(Diagnostic::ManageLimit);
     }
     while bytes
         .last()
@@ -1317,7 +1310,7 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> Result<Stri
     {
         bytes.pop();
     }
-    String::from_utf8(bytes).context("DeerFlow 管理响应不是有效的 UTF-8")
+    String::from_utf8(bytes).context(Diagnostic::ManageEncoding)
 }
 
 fn bridge_command_timeout(mode: &str) -> Duration {
@@ -1358,7 +1351,7 @@ fn run(
     timeout: Duration,
     stdout_limit: u64,
 ) -> Result<String> {
-    let mut child = command.spawn().context("无法启动 DeerFlow 服务进程")?;
+    let mut child = command.spawn().context(Diagnostic::StartFailed)?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let out = std::thread::spawn(move || {
@@ -1392,20 +1385,20 @@ fn run(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("DeerFlow 操作超时，请稍后重试");
+            bail!(Diagnostic::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(25));
     };
     let output = out
         .join()
-        .map_err(|_| anyhow!("读取 DeerFlow 输出失败"))??;
+        .map_err(|_| anyhow!(Diagnostic::OutputRead))??;
     let errors = err
         .join()
-        .map_err(|_| anyhow!("读取 DeerFlow 错误输出失败"))??;
+        .map_err(|_| anyhow!(Diagnostic::StderrRead))??;
     if output.len() as u64 > stdout_limit || errors.len() as u64 > MAX_OUTPUT {
-        bail!("DeerFlow 响应超过大小限制");
+        bail!(Diagnostic::OutputSize);
     }
-    let output = String::from_utf8(output).context("DeerFlow 输出不是 UTF-8")?;
+    let output = String::from_utf8(output).context(Diagnostic::OutputEncoding)?;
     if !status.success() {
         if let Ok(envelope) = serde_json::from_str::<Value>(&output) {
             if let Some(error) = envelope["error"].as_str() {
@@ -1413,14 +1406,10 @@ fn run(
             }
         }
         let error = String::from_utf8_lossy(&errors);
-        bail!(
-            "{}",
-            if error.trim().is_empty() {
-                "DeerFlow 服务操作失败"
-            } else {
-                error.trim()
-            }
-        );
+        if error.trim().is_empty() {
+            bail!(Diagnostic::ServiceFailed);
+        }
+        bail!("{}", error.trim());
     }
     Ok(output)
 }
@@ -1470,7 +1459,8 @@ mod tests {
         let (saved, revision) = read_client_mcp_config(path).unwrap();
         assert!(!revision.is_empty());
         assert_eq!(result["client_mcp_servers_revision"], revision);
-        assert!(paths.save_config_document("save-mcp", &draft).is_err());
+        let error = paths.save_config_document("save-mcp", &draft).unwrap_err();
+        assert_eq!(waku_protocol::RpcError::from(error).diagnostic, Some(Diagnostic::McpConflict));
         assert!(!paths.config.exists());
         let visible = redacted_client_mcp_config(&saved).unwrap();
         assert_eq!(visible[0]["env"][0]["value"], REDACTED_VALUE);

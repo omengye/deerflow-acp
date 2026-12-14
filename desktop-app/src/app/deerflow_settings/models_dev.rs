@@ -177,7 +177,7 @@ impl CatalogService {
             return state
                 .snapshot
                 .clone()
-                .ok_or_else(|| "模型目录尚未就绪".into());
+                .ok_or_else(|| crate::i18n::label("deerflow.catalog.not_ready").into());
         }
         if let Some((attempt, error)) = &state.last_failure
             && attempt.elapsed() < FAILURE_COOLDOWN
@@ -215,7 +215,7 @@ impl CatalogService {
                 }
                 Download::Unchanged(current) => {
                     let Some(previous) = previous else {
-                        return Err("模型目录返回 304，但本地没有可用的目录".into());
+                        return Err(crate::i18n::label("deerflow.catalog.missing_cache").into());
                     };
                     let updated = validators.updated_by(current);
                     let written = self.path.as_deref().map(|path| {
@@ -239,7 +239,7 @@ impl CatalogService {
                 validators
             };
             let warning = written
-                .unwrap_or_else(|| Err("无法定位本地缓存目录；本次目录仅保存在内存中".into()))
+                .unwrap_or_else(|| Err(crate::i18n::label("deerflow.catalog.no_directory").into()))
                 .err();
             Ok((
                 CatalogSnapshot {
@@ -279,12 +279,12 @@ fn stale_or_error(
     snapshot: &Option<CatalogSnapshot>,
     error: String,
 ) -> Result<CatalogSnapshot, String> {
-    let warning = format!("{error}；10 分钟内暂停重试");
+    let warning = tr!("deerflow.catalog.cooldown", error = error);
     match snapshot {
         Some(snapshot) => {
             let mut snapshot = snapshot.clone();
             snapshot.stale = true;
-            snapshot.warning = Some(format!("{warning}，正在使用上次成功下载的目录"));
+            snapshot.warning = Some(tr!("deerflow.catalog.previous", warning = warning));
             Ok(snapshot)
         }
         None => Err(warning),
@@ -350,36 +350,36 @@ fn download(
         )
         .map_err(|error| error.to_string())?;
     let waku_client::ResponsePayload::DeerFlow { data } = response else {
-        return Err("目录下载服务返回了无法识别的响应".into());
+        return Err(crate::i18n::label("deerflow.catalog.invalid_response").into());
     };
     decode_download(data, validators)
 }
 
 fn decode_download(data: Value, requested: &Validators) -> Result<Download, String> {
     let new_validators = serde_json::from_value(data["validators"].clone())
-        .map_err(|_| "目录下载服务返回了无效的缓存标记".to_string())?;
+        .map_err(|_| crate::i18n::label("deerflow.catalog.invalid_tag").to_string())?;
     if data["unchanged"] == true {
         if requested.etag.is_none() && requested.last_modified.is_none() {
-            return Err("模型目录返回了意外的 HTTP 304".into());
+            return Err(crate::i18n::label("deerflow.catalog.unexpected_status").into());
         }
         return Ok(Download::Unchanged(new_validators));
     }
-    let body = data["body"].as_str().ok_or("模型目录响应为空")?;
+    let body = data["body"].as_str().ok_or(crate::i18n::label("deerflow.catalog.empty_response"))?;
     if body.len() > MAX_BYTES.div_ceil(3) * 4 {
-        return Err("模型目录超过 20 MiB 大小限制".into());
+        return Err(crate::i18n::label("deerflow.catalog.oversize").into());
     }
     let mut bytes = base64::engine::general_purpose::STANDARD
         .decode(body)
-        .map_err(|_| "模型目录响应编码无效".to_string())?;
+        .map_err(|_| crate::i18n::label("deerflow.catalog.encoding").to_string())?;
     if bytes.len() > MAX_BYTES {
-        return Err("模型目录超过 20 MiB 大小限制".into());
+        return Err(crate::i18n::label("deerflow.catalog.oversize").into());
     }
     if data["gzip"] == true {
         bytes = read_bounded(flate2::read::MultiGzDecoder::new(bytes.as_slice()))
-            .map_err(|_| "模型目录读取失败或超过 20 MiB 大小限制".to_string())?;
+            .map_err(|_| crate::i18n::label("deerflow.catalog.read_failed").to_string())?;
     }
     let source: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "模型目录不是有效的 JSON".to_string())?;
+        serde_json::from_slice(&bytes).map_err(|_| crate::i18n::label("deerflow.catalog.invalid_json").to_string())?;
     let catalog = parse_catalog(&source)?;
     Ok(Download::Updated(catalog, source, new_validators))
 }
@@ -396,7 +396,7 @@ fn read_bounded(reader: impl Read) -> std::io::Result<Vec<u8>> {
 fn parse_catalog(source: &Value) -> Result<Catalog, String> {
     let providers = source
         .as_object()
-        .ok_or_else(|| "模型目录结构不兼容".to_string())?;
+        .ok_or_else(|| crate::i18n::label("deerflow.catalog.incompatible").to_string())?;
     let mut catalog = Catalog::default();
     for (provider_id, provider) in providers {
         if !valid_identifier(provider_id) {
@@ -486,7 +486,7 @@ fn parse_catalog(source: &Value) -> Result<Catalog, String> {
         }
     }
     if catalog.entries.is_empty() {
-        return Err("模型目录没有可用的模型条目".into());
+        return Err(crate::i18n::label("deerflow.catalog.empty").into());
     }
     catalog.entries.sort_by(|a, b| a.model_id.cmp(&b.model_id));
     Ok(catalog)
@@ -566,7 +566,7 @@ fn update_cache_validation(
 ) -> Result<(), String> {
     let mut cache = read_cache_file(path)
         .filter(|cache| cache.fetched_at == previous_time && &cache.validators == previous)
-        .ok_or_else(|| "模型目录校验成功，但本地缓存已更改".to_string())?;
+        .ok_or_else(|| crate::i18n::label("deerflow.catalog.cache_changed").to_string())?;
     cache.fetched_at = fetched_at;
     cache.validators = current.clone();
     write_cache(path, &cache)
@@ -588,7 +588,7 @@ fn write_cache(path: &Path, cache: &CacheFile) -> Result<(), String> {
         temporary.persist(path)?;
         Ok(())
     };
-    persist().map_err(|_| "模型目录已下载，但无法写入本地缓存；本次目录仅保存在内存中".into())
+    persist().map_err(|_| crate::i18n::label("deerflow.catalog.write_failed").into())
 }
 
 #[cfg(test)]
@@ -971,7 +971,7 @@ mod tests {
         let service = server.service(blocked.join("catalog.json"));
         let result = service.refresh(false).unwrap();
         assert!(!result.stale);
-        assert!(result.warning.unwrap().contains("缓存"));
+        assert!(result.warning.unwrap().contains("cache"));
         assert_eq!(result.catalog.entries.len(), 2);
         assert!(service.refresh(false).is_ok());
         assert_eq!(server.received.lock().unwrap().len(), 1);

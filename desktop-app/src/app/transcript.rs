@@ -499,7 +499,7 @@ pub(super) fn transcript_navigation_turns(
                         candidate.role == MessageRole::Assistant
                             && !candidate.content.trim().is_empty()
                     })
-                    .map(|candidate| navigation_preview_snippet(&candidate.content, 240))
+                    .map(|candidate| navigation_preview_snippet(&transcript_text(session, candidate), 240))
                     .unwrap_or_default()
             })
             .unwrap_or_default();
@@ -515,7 +515,7 @@ pub(super) fn transcript_navigation_turns(
                     .collect::<Vec<_>>()
                     .join(", ")
             } else {
-                navigation_preview_snippet(message.visible_content(), 100)
+                navigation_preview_snippet(&transcript_text(session, message), 100)
             },
             response,
         });
@@ -632,7 +632,7 @@ pub(super) fn assistant_response_footer(
     }
     let message = &session.messages[message_index];
     let Some(turn_id) = message.turn_id else {
-        return Some(message.content.clone());
+        return Some(transcript_text(session, message).into_owned());
     };
     let rows = turn_rows(session, turn_id);
     Some(
@@ -648,7 +648,7 @@ pub(super) fn assistant_response_footer(
                 | TranscriptRowKind::WorkingIndicator => None,
             })
             .filter(|part| !part.content.trim().is_empty())
-            .map(|part| part.content.as_str())
+            .map(|part| transcript_text(session, part))
             .collect::<Vec<_>>()
             .join("\n\n"),
     )

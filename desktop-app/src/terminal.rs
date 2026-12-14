@@ -688,7 +688,8 @@ impl TerminalView {
             session: None,
             error: None,
             focus_handle: cx.focus_handle(),
-            title: tr!("right_panel.terminal"),
+            // An empty title uses the current locale. Preserve titles set by the shell.
+            title: String::new(),
             working_directory,
             exited: false,
             scroll_accumulator: 0.0,
@@ -713,13 +714,6 @@ impl TerminalView {
         self.panel_width = width;
     }
 
-    pub fn refresh_localized_text(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.title.as_str(), "Terminal" | "终端") {
-            self.title = tr!("right_panel.terminal");
-            cx.notify();
-        }
-    }
-
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(session) = &self.session else {
             return false;
@@ -729,7 +723,7 @@ impl TerminalView {
             changed = true;
             match event {
                 TerminalUiEvent::Title(title) => self.title = title,
-                TerminalUiEvent::ResetTitle => self.title = tr!("right_panel.terminal"),
+                TerminalUiEvent::ResetTitle => self.title.clear(),
                 TerminalUiEvent::ClipboardStore(text) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }

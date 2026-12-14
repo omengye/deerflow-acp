@@ -5,20 +5,20 @@ pub(super) fn fields(document: &Value, selected: usize) -> Vec<Field> {
     let mut fields = vec![
         Field::new(
             "/skill_sources/import_path",
-            "技能导入目录",
-            "可选；读取该目录下 public/custom。相对路径以配置文件目录为基准",
+            crate::i18n::label("deerflow.sources.import_path"),
+            crate::i18n::label("deerflow.sources.import_hint"),
             Kind::Text,
         ),
         Field::new(
             "/skill_sources/export_root",
-            "托管技能导出目录",
-            "必须是已存在的目录；生成可重建的文件视图，托管来源需要配置",
+            crate::i18n::label("deerflow.sources.export_path"),
+            crate::i18n::label("deerflow.sources.export_hint"),
             Kind::Text,
         ),
         Field::new(
             "/skill_sources/include_global",
-            "使用全局技能",
-            "继承默认：配置导入目录时开启；仅托管来源时关闭。工作区技能不受此项影响",
+            crate::i18n::label("deerflow.sources.use_global"),
+            crate::i18n::label("deerflow.sources.use_hint"),
             Kind::OptionalBool,
         ),
     ];
@@ -28,26 +28,26 @@ pub(super) fn fields(document: &Value, selected: usize) -> Vec<Field> {
             for (key, label, hint, kind) in [
                 (
                     "id",
-                    "托管来源标识",
-                    "1–64 位小写字母、数字或单个连字符；已有来源应保持标识不变",
+                    crate::i18n::label("deerflow.sources.id"),
+                    crate::i18n::label("deerflow.sources.id_hint"),
                     Kind::Text,
                 ),
                 (
                     "root",
-                    "托管来源目录",
-                    "已存在的目录；绑定来源身份，目录中的文件不会自动导入",
+                    crate::i18n::label("deerflow.sources.folder"),
+                    crate::i18n::label("deerflow.sources.folder_hint"),
                     Kind::Text,
                 ),
                 (
                     "scope",
-                    "来源作用域",
-                    "工作区来源仅在指定工作区可见；全局来源还需开启使用全局技能",
-                    Kind::Choice(&[("workspace", "工作区"), ("global", "全局")]),
+                    crate::i18n::label("deerflow.sources.scope"),
+                    crate::i18n::label("deerflow.sources.scope_hint"),
+                    Kind::Choice(&[("workspace", "deerflow.sources.workspace"), ("global", "deerflow.history.global")]),
                 ),
                 (
                     "workspace",
-                    "所属工作区目录",
-                    "工作区来源必填，来源目录须在其内部；全局来源应清空此项",
+                    crate::i18n::label("deerflow.sources.workspace_directory"),
+                    crate::i18n::label("deerflow.sources.workspace_hint"),
                     Kind::Text,
                 ),
             ] {
@@ -66,10 +66,10 @@ pub(super) fn fields(document: &Value, selected: usize) -> Vec<Field> {
 fn change_sources(document: &mut Value, selected: usize, add: bool) -> Result<usize, String> {
     let items = document["skill_sources"]["managed"]
         .as_array_mut()
-        .ok_or("技能来源格式无效，请重新加载")?;
+        .ok_or(crate::i18n::label("deerflow.sources.invalid"))?;
     if add {
         if items.len() >= 32 {
-            return Err("最多配置 32 个来源；导入目录中的 public/custom 也计入运行上限".into());
+            return Err(crate::i18n::label("deerflow.sources.limit").into());
         }
         let name = (1..)
             .map(|i| format!("managed-{i}"))
@@ -79,7 +79,7 @@ fn change_sources(document: &mut Value, selected: usize, add: bool) -> Result<us
         Ok(items.len() - 1)
     } else {
         if selected >= items.len() {
-            return Err("所选来源已变化，请重新选择".into());
+            return Err(crate::i18n::label("deerflow.sources.changed").into());
         }
         items.remove(selected);
         Ok(selected.min(items.len().saturating_sub(1)))
@@ -135,7 +135,7 @@ impl Waku {
                 item["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
-                    .unwrap_or("未命名来源")
+                    .unwrap_or(crate::i18n::label("deerflow.sources.unnamed"))
                     .to_owned(),
                 state.busy() || !state.errors.is_empty(),
                 index == selected,
@@ -153,14 +153,14 @@ impl Waku {
         }
         let editable = state.can_edit_field("/skill_sources/managed") && state.errors.is_empty();
         let mut group = df_group(theme)
-            .child(df_label("技能来源", "在下方填写目录和来源配置。目录必须已存在，保存设置不会创建目录或导入托管文件。修改后需要保存并应用。", theme))
+            .child(df_label(crate::i18n::label("deerflow.groups.sources"), crate::i18n::label("deerflow.sources.hint"), theme))
             .child(picker)
             .child(div().flex().flex_wrap().gap(px(6.0))
-                .child(df_button("df-source-add", "添加托管来源", !editable || items.len() >= 32, false, theme, cx,
+                .child(df_button("df-source-add", crate::i18n::label("deerflow.sources.add"), !editable || items.len() >= 32, false, theme, cx,
                     |this, _, cx| this.deerflow_change_skill_sources(true, cx)))
-                .child(df_button("df-source-remove", "从草稿移除所选来源", !editable || items.is_empty(), false, theme, cx,
+                .child(df_button("df-source-remove", crate::i18n::label("deerflow.sources.remove"), !editable || items.is_empty(), false, theme, cx,
                     |this, _, cx| this.deerflow_change_skill_sources(false, cx))))
-            .child(df_label("来源与已发布技能", "标识、目录和作用域共同确定来源。修改这些值或移除来源会改变技能可见范围，并可能使旧任务无法恢复；数据库历史和磁盘文件仍保留。", theme));
+            .child(df_label(crate::i18n::label("deerflow.sources.published"), crate::i18n::label("deerflow.sources.published_hint"), theme));
         let source = &document["skill_sources"];
         let global = source["include_global"].as_bool().unwrap_or_else(|| {
             source["import_path"]
@@ -168,11 +168,11 @@ impl Waku {
                 .is_some_and(|path| !path.is_empty())
         });
         group = group.child(df_label(
-            "草稿中的全局技能选择",
+            crate::i18n::label("deerflow.sources.draft"),
             if global {
-                "开启：可使用已启用的全局来源技能"
+                crate::i18n::label("deerflow.sources.on")
             } else {
-                "关闭：只选择当前工作区可见技能"
+                crate::i18n::label("deerflow.sources.off")
             },
             theme,
         ));
@@ -182,7 +182,7 @@ impl Waku {
             .flatten()
             .filter_map(Value::as_str)
         {
-            group = group.child(df_label("技能来源诊断（原文件与配置已保留）", path, theme));
+            group = group.child(df_label(crate::i18n::label("deerflow.sources.diagnostics"), path, theme));
         }
         group.into_any_element()
     }

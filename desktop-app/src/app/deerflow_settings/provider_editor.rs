@@ -131,7 +131,7 @@ impl Editor {
             manual: cx.new(|cx| {
                 TextInput::new(window, cx)
                     .multi_line()
-                    .placeholder("输入模型 ID，用逗号或换行分隔")
+                    .localized_placeholder("deerflow.provider.ids_placeholder")
             }),
             manual_open: false,
             discovered: BTreeMap::new(),
@@ -351,17 +351,17 @@ impl Editor {
             )
         });
         for (key, label, hint) in [
-            ("name", "名称", "供应商名称"),
+            ("name", crate::i18n::label("deerflow.provider.name"), crate::i18n::label("deerflow.provider.provider_name")),
             ("base_url", "Base URL", "https://api.example.com/v1"),
             (
                 "api_key",
                 "API Key",
-                "填写新密钥或 $环境变量；留空保留已保存的密钥",
+                crate::i18n::label("deerflow.provider.key_hint"),
             ),
             (
                 "catalog",
-                "标准模型目录",
-                "可选，填写 models.dev 供应商 ID，例如 openai",
+                crate::i18n::label("deerflow.provider.catalog"),
+                crate::i18n::label("deerflow.provider.catalog_hint"),
             ),
         ] {
             fields.push(Field::new(
@@ -373,8 +373,8 @@ impl Editor {
         }
         if owner(selected_model) == self.selected.as_deref() {
             for (key, label, hint) in [
-                ("catalog_model", "标准模型 ID", "例如 gpt-4.1-mini"),
-                ("catalog_provider", "目录供应商 ID", "可选，例如 openai"),
+                ("catalog_model", crate::i18n::label("deerflow.provider.standard_id"), crate::i18n::label("deerflow.provider.id_hint")),
+                ("catalog_provider", crate::i18n::label("deerflow.provider.catalog_id"), crate::i18n::label("deerflow.provider.optional_hint")),
             ] {
                 fields.push(Field::new(
                     format!("/models/{}/{key}", state.selected_model),
@@ -449,14 +449,14 @@ fn parse_ids(text: &str) -> Result<Vec<String>, String> {
         .filter(|id| !id.is_empty())
     {
         if id.chars().count() > 256 || id.chars().any(char::is_control) {
-            return Err("模型 ID 最多 256 个字符，不能包含控制字符。".into());
+            return Err(crate::i18n::label("deerflow.provider.invalid_id").into());
         }
         if seen.insert(id) {
             ids.push(id.to_owned());
         }
     }
     if ids.is_empty() {
-        return Err("请先填写模型 ID。".into());
+        return Err(crate::i18n::label("deerflow.provider.id_required").into());
     }
     Ok(ids)
 }
@@ -491,10 +491,10 @@ fn remote_index(data: &Value) -> BTreeMap<String, Value> {
 fn model_removal_guard(doc: &Value, model: &Value) -> Option<&'static str> {
     let name = model["name"].as_str()?;
     if doc["default_model"] == name {
-        return Some("默认模型");
+        return Some(crate::i18n::label("deerflow.provider.default"));
     }
     if doc["runtime"]["model_name"] == name {
-        return Some("运行配置引用中");
+        return Some(crate::i18n::label("deerflow.provider.in_runtime"));
     }
     if name != "inherit"
         && ["agents", "custom_agents"].iter().any(|key| {
@@ -505,9 +505,9 @@ fn model_removal_guard(doc: &Value, model: &Value) -> Option<&'static str> {
                 .any(|role| role["model"] == name)
         })
     {
-        return Some("角色引用中");
+        return Some(crate::i18n::label("deerflow.provider.in_role"));
     }
-    (doc["models"].as_array()?.len() <= 1).then_some("至少保留一个模型")
+    (doc["models"].as_array()?.len() <= 1).then_some(crate::i18n::label("deerflow.provider.keep_one"))
 }
 
 // Follow configuration order so removing all eligible rows always keeps the
@@ -649,10 +649,10 @@ mod tests {
             "subagents":{"agents":{"lead":{"model":"lead-model"}},"custom_agents":{"author":{"model":"writer"}}}
         });
         for (name, expected) in [
-            ("main", Some("默认模型")),
-            ("fast", Some("运行配置引用中")),
-            ("lead-model", Some("角色引用中")),
-            ("writer", Some("角色引用中")),
+            ("main", Some(crate::i18n::label("deerflow.provider.default"))),
+            ("fast", Some(crate::i18n::label("deerflow.provider.in_runtime"))),
+            ("lead-model", Some(crate::i18n::label("deerflow.provider.in_role"))),
+            ("writer", Some(crate::i18n::label("deerflow.provider.in_role"))),
             ("other", None),
         ] {
             assert_eq!(model_removal_guard(&doc, &json!({"name":name})), expected);
@@ -661,12 +661,12 @@ mod tests {
         assert_eq!(model_removal_guard(&doc, &doc["models"][0]), None);
         assert_eq!(
             model_removal_guard(&doc, &doc["models"][1]),
-            Some("默认模型")
+            Some(crate::i18n::label("deerflow.provider.default"))
         );
         doc["models"] = json!([{"name":"last"}]);
         assert_eq!(
             model_removal_guard(&doc, &doc["models"][0]),
-            Some("至少保留一个模型")
+            Some(crate::i18n::label("deerflow.provider.keep_one"))
         );
     }
 
@@ -897,7 +897,7 @@ impl Waku {
             return;
         };
         let id = Uuid::new_v4().to_string();
-        items.push(json!({"id":id, "name":"新供应商", "provider":"openai", "api":"auto",
+        items.push(json!({"id":id, "name":crate::i18n::label("deerflow.provider.new"), "provider":"openai", "api":"auto",
             "base_url":"", "api_key":"", "clear_api_key":false,"api_key_configured":false,"catalog":""}));
         self.select_provider(Some(id), cx);
         self.provider_changed(cx);
@@ -939,15 +939,12 @@ impl Waku {
         state.providers.discovered = remote_index(&data);
         state.providers.refresh_view();
         state.providers.page = 0;
-        state.providers.notice = format!(
-            "获取到 {} 个模型。点击“选择”即可加入草稿。",
-            state.providers.discovered.len()
-        );
+        state.providers.notice = tr!("deerflow.provider.fetched", count = state.providers.discovered.len());
         if data["truncated"] == true {
             state
                 .providers
                 .notice
-                .push_str(" 列表已截断，可手动补充模型 ID。");
+                .push_str(crate::i18n::label("deerflow.provider.truncated"));
         }
         self.enrich_provider_models(cx);
     }
@@ -994,7 +991,7 @@ impl Waku {
                     state.providers.catalog = Some(snapshot);
                 } else if requested && state.providers.catalog.is_none() {
                     state.providers.notice =
-                        "标准模型目录暂不可用，可继续使用供应商返回的参数或手动填写。".into();
+                        crate::i18n::label("deerflow.provider.unavailable").into();
                 }
                 if requested && state.can_edit_field("/model_providers") {
                     this.apply_provider_metadata(cx);
@@ -1144,7 +1141,7 @@ impl Waku {
         };
         let indices = removable_model_indices(doc, provider_id, ids);
         if indices.len() < ids.len() {
-            state.providers.notice = "已保留最后一个模型以及默认模型或角色引用的模型。".into();
+            state.providers.notice = crate::i18n::label("deerflow.provider.retained").into();
         }
         if indices.is_empty() {
             cx.notify();
@@ -1212,7 +1209,7 @@ impl Waku {
             .w(px(150.0))
             .flex_none()
             .px(px(8.0))
-            .child(section_title("供应商", theme));
+            .child(section_title(crate::i18n::label("deerflow.provider.title"), theme));
         for provider in doc["model_providers"].as_array().into_iter().flatten() {
             let Some(id) = provider["id"].as_str() else {
                 continue;
@@ -1226,7 +1223,7 @@ impl Waku {
                     provider["name"]
                         .as_str()
                         .filter(|n| !n.is_empty())
-                        .unwrap_or("未命名供应商")
+                        .unwrap_or(crate::i18n::label("deerflow.provider.untitled"))
                         .to_owned(),
                     state.busy(),
                     SettingsButtonStyle::ModelNavigation { selected },
@@ -1243,7 +1240,7 @@ impl Waku {
             rail = rail.child(
                 df_button(
                     "df-provider-standalone",
-                    "独立模型",
+                    crate::i18n::label("deerflow.default_model.standalone"),
                     state.busy(),
                     SettingsButtonStyle::ModelNavigation {
                         selected: state.providers.selected.is_none(),
@@ -1259,7 +1256,7 @@ impl Waku {
         rail.child(
             df_button(
                 "df-provider-add",
-                "＋ 添加供应商",
+                crate::i18n::label("deerflow.provider.add"),
                 !can_edit || !state.errors.is_empty(),
                 SettingsButtonStyle::ModelAction,
                 theme,
@@ -1327,8 +1324,8 @@ impl Waku {
             return controls;
         }
         controls = controls.child(df_label(
-            "归入供应商",
-            "使用所选供应商的连接和密钥，保留本地配置名称及引用。",
+            crate::i18n::label("deerflow.provider.assign"),
+            crate::i18n::label("deerflow.provider.assign_hint"),
             theme,
         ));
         for (index, provider) in providers.iter().enumerate() {
@@ -1337,7 +1334,7 @@ impl Waku {
             };
             controls = controls.child(df_button(
                 SharedString::from(format!("df-model-transfer-{index}")),
-                provider["name"].as_str().unwrap_or("供应商").to_owned(),
+                provider["name"].as_str().unwrap_or(crate::i18n::label("deerflow.provider.title")).to_owned(),
                 !state.can_edit_field("/model_providers")
                     || !state.can_edit_field("/models")
                     || !state.errors.is_empty(),
@@ -1374,7 +1371,7 @@ impl Waku {
             return;
         };
         if row["model"].as_str().is_none_or(|m| m.trim().is_empty()) {
-            state.error = Some("请先填写模型 ID。".into());
+            state.error = Some(crate::i18n::label("deerflow.provider.id_required").into());
             cx.notify();
             return;
         }
@@ -1382,7 +1379,7 @@ impl Waku {
             .iter()
             .any(|m| m["provider_id"] == id && m["model"] == row["model"])
         {
-            state.error = Some("该供应商已配置相同模型 ID，请先核对已有模型。".into());
+            state.error = Some(crate::i18n::label("deerflow.provider.duplicate").into());
             cx.notify();
             return;
         }
@@ -1428,7 +1425,7 @@ impl Waku {
             .flatten()
             .any(|row| row["provider_id"] == provider["id"])
         {
-            state.providers.notice = "请先移除该供应商下的已选模型，再移除供应商。".into();
+            state.providers.notice = crate::i18n::label("deerflow.provider.remove_models").into();
             cx.notify();
             return;
         }
@@ -1446,7 +1443,7 @@ impl Waku {
         let invalid = !state.errors.is_empty();
         let prefix = format!("/model_providers/{index}");
         let mut protocols = div().flex().flex_wrap().gap(px(4.0));
-        for (label, api) in [("OpenAI 兼容", "chat_completions"), ("Responses", "responses")] {
+        for (label, api) in [(crate::i18n::label("deerflow.models.compatible"), "chat_completions"), ("Responses", "responses")] {
             let selected = provider["api"] == api || (api == "chat_completions" && provider["api"] == "auto");
             let button = model_action_button(df_button(
                 SharedString::from(format!("df-provider-proto-{api}")),
@@ -1470,18 +1467,18 @@ impl Waku {
                 old["provider"] == provider["provider"] && old["base_url"] == provider["base_url"]
             });
         let key_label = if provider["clear_api_key"] == true {
-            "API Key · 待清除"
+            crate::i18n::label("deerflow.provider.key_pending")
         } else if provider["api_key_configured"] == true && !retained {
-            "API Key · 新地址需重新填写"
+            crate::i18n::label("deerflow.provider.key_changed")
         } else if provider["api_key_configured"] == true {
-            "API Key · 已配置"
+            crate::i18n::label("deerflow.provider.key_configured")
         } else {
             "API Key"
         };
         let (key_icon, key_tooltip) = if state.providers.show_key {
-            ("icons/eye-off.svg", "隐藏 API Key")
+            ("icons/eye-off.svg", crate::i18n::label("deerflow.provider.hide_key"))
         } else {
-            ("icons/eye.svg", "显示 API Key")
+            ("icons/eye.svg", crate::i18n::label("deerflow.provider.show_key"))
         };
         let reveal_key = if busy {
             div()
@@ -1507,18 +1504,18 @@ impl Waku {
         .flex_none();
         let mut group = df_group(theme)
             .child(section_title(
-                provider["name"].as_str().unwrap_or("供应商").to_owned(),
+                provider["name"].as_str().unwrap_or(crate::i18n::label("deerflow.provider.title")).to_owned(),
                 theme,
             ))
             .child(provider_field_row(
-                self.provider_input(format!("{prefix}/name"), "供应商名称", theme),
+                self.provider_input(format!("{prefix}/name"), crate::i18n::label("deerflow.provider.provider_name"), theme),
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
                     .text_size(sp(12.5))
                     .text_color(theme.text_secondary)
-                    .child("协议")
+                    .child(crate::i18n::label("deerflow.provider.protocol"))
                     .child(protocols),
             ))
             .child(provider_field_row(
@@ -1533,9 +1530,9 @@ impl Waku {
             .child(df_button(
                 "df-provider-advanced",
                 if state.providers.advanced {
-                    "▾ 高级设置"
+                    crate::i18n::label("deerflow.provider.collapse")
                 } else {
-                    "▸ 高级设置"
+                    crate::i18n::label("deerflow.provider.expand")
                 },
                 state.busy(),
                 SettingsButtonStyle::ModelAction,
@@ -1550,7 +1547,7 @@ impl Waku {
         if state.providers.advanced {
             group = group.child(df_button(
                 "df-provider-remove",
-                "从草稿移除供应商",
+                crate::i18n::label("deerflow.provider.remove"),
                 busy || invalid,
                 SettingsButtonStyle::ModelAction,
                 theme,
@@ -1561,15 +1558,15 @@ impl Waku {
             group = group
                 .child(self.provider_input(
                     format!("{prefix}/catalog"),
-                    "models.dev 目录供应商 ID（可选）",
+                    crate::i18n::label("deerflow.provider.catalog_optional"),
                     theme,
                 ))
                 .child(df_button(
                     "df-provider-clear-key",
                     if clearing {
-                        "取消清除密钥"
+                        crate::i18n::label("deerflow.provider.keep_key")
                     } else {
-                        "清除供应商密钥"
+                        crate::i18n::label("deerflow.provider.clear_key")
                     },
                     busy,
                     SettingsButtonStyle::model_choice(clearing),
@@ -1591,11 +1588,11 @@ impl Waku {
                 .items_center()
                 .gap(px(6.0))
                 .pr(px(MODEL_TABLE_PADDING + 1.0))
-                .child(div().flex_1().child(section_title("模型", theme)))
+                .child(div().flex_1().child(section_title(crate::i18n::label("deerflow.settings.model"), theme)))
                 .child(
                     model_action_button(df_button(
                         "df-provider-manual",
-                        "手动添加",
+                        crate::i18n::label("deerflow.provider.manual"),
                         busy || invalid,
                         SettingsButtonStyle::model_choice(state.providers.manual_open),
                         theme,
@@ -1612,9 +1609,9 @@ impl Waku {
                     model_action_button(df_button(
                         "df-provider-fetch",
                         if state.pending.as_deref() == Some("list-provider-models") {
-                            "获取中…"
+                            crate::i18n::label("deerflow.provider.fetching")
                         } else {
-                            "获取模型"
+                            crate::i18n::label("deerflow.provider.fetch")
                         },
                         busy || invalid,
                         SettingsButtonStyle::ModelAction,
@@ -1640,7 +1637,7 @@ impl Waku {
                 )
                 .child(df_button(
                     "df-provider-add-ids",
-                    "添加到模型列表",
+                    crate::i18n::label("deerflow.provider.add_models"),
                     busy || invalid,
                     SettingsButtonStyle::ModelAction,
                     theme,
@@ -1653,7 +1650,7 @@ impl Waku {
                 "{}{}",
                 state.providers.notice,
                 if state.providers.loading {
-                    " 正在匹配标准模型目录…"
+                    crate::i18n::label("deerflow.provider.matching")
                 } else {
                     ""
                 }
@@ -1676,7 +1673,7 @@ impl Waku {
                         snapshot
                             .warning
                             .clone()
-                            .unwrap_or_else(|| "当前使用本机缓存的标准模型目录。".into()),
+                            .unwrap_or_else(|| crate::i18n::label("deerflow.provider.cached").into()),
                     ),
             );
         }
@@ -1709,7 +1706,7 @@ impl Waku {
             .batch_menu
             .get_or_init(|| ContextMenuHandle::new(cx));
         let chip = MenuChip::new("df-provider-batch")
-            .label("批量操作")
+            .label(crate::i18n::label("deerflow.provider.bulk"))
             .height(px(MODEL_ACTION_HEIGHT))
             .w(px(MODEL_ACTION_WIDTH))
             .flex_none()
@@ -1728,8 +1725,8 @@ impl Waku {
                 MenuAlign::BelowRight,
                 move |_| {
                     [
-                        (true, "选择全部筛选结果", &selectable),
-                        (false, "移除筛选结果中可移除的模型", &removable),
+                        (true, crate::i18n::label("deerflow.provider.select_all"), &selectable),
+                        (false, crate::i18n::label("deerflow.provider.remove_filtered"), &removable),
                     ]
                     .into_iter()
                     .map(|(select, label, ids)| {
@@ -1792,7 +1789,7 @@ impl Waku {
         {
             group = group.child(df_button(
                 "df-provider-locate-error",
-                format!("返回出错模型 · {id}"),
+                tr!("deerflow.provider.back_to_error", id = id),
                 false,
                 SettingsButtonStyle::ModelAction,
                 theme,
@@ -1836,13 +1833,13 @@ impl Waku {
         };
         table = table.child(
             header
-                .child(div().flex_1().min_w_0().child("模型"))
-                .child(div().w(px(100.0)).flex_none().child("上下文窗口"))
-                .child(div().w(px(100.0)).flex_none().child("最大输出"))
+                .child(div().flex_1().min_w_0().child(crate::i18n::label("deerflow.settings.model")))
+                .child(div().w(px(100.0)).flex_none().child(crate::i18n::label("deerflow.models.context")))
+                .child(div().w(px(100.0)).flex_none().child(crate::i18n::label("deerflow.provider.output")))
                 .child(
                     action_cell()
                         .debug_selector(|| "df-provider-action-heading".into())
-                        .child("操作"),
+                        .child(crate::i18n::label("deerflow.provider.actions")),
                 ),
         );
         if ids.is_empty() {
@@ -1852,9 +1849,9 @@ impl Waku {
                     .text_size(sp(12.5))
                     .text_color(theme.text_secondary)
                     .child(if filter.is_empty() {
-                        "获取供应商模型列表，或手动填写模型 ID。"
+                        crate::i18n::label("deerflow.provider.empty")
                     } else {
-                        "没有匹配的模型。"
+                        crate::i18n::label("deerflow.provider.no_results")
                     }),
             );
         }
@@ -1936,7 +1933,7 @@ impl Waku {
                     .collect::<Vec<_>>()
                     .join("、");
                 let efforts = if efforts.is_empty() {
-                    "未配置"
+                    crate::i18n::label("common.unconfigured")
                 } else {
                     &efforts
                 };
@@ -1944,7 +1941,7 @@ impl Waku {
                     div()
                         .text_size(sp(11.0))
                         .text_color(theme.text_secondary)
-                        .child(format!("推理强度 · {efforts}")),
+                        .child(tr!("deerflow.provider.efforts", efforts = efforts)),
                 );
             }
             let mut row = div()
@@ -2021,7 +2018,7 @@ impl Waku {
                 row.child(
                     model_action_button(df_button(
                         SharedString::from(format!("df-provider-action-{id}")),
-                        if checked { "移除" } else { "选择" },
+                        if checked { crate::i18n::label("common.remove") } else { crate::i18n::label("deerflow.provider.select") },
                         !editable,
                         SettingsButtonStyle::ModelAction,
                         theme,
@@ -2042,7 +2039,7 @@ impl Waku {
                 let protocol = match provider["api"].as_str() {
                     Some("responses") => "Responses",
                     Some("chat_completions") => "Chat Completions",
-                    _ => "OpenAI 兼容",
+                    _ => crate::i18n::label("deerflow.models.compatible"),
                 };
                 let provider_name = provider["name"].as_str().unwrap_or_default();
                 table = table.child(
@@ -2051,7 +2048,7 @@ impl Waku {
                         .pb(px(9.0))
                         .text_size(sp(12.0))
                         .text_color(theme.text_secondary)
-                        .child(format!("供应商 · {provider_name}　协议 · {protocol}")),
+                        .child(tr!("deerflow.provider.summary", provider_name = provider_name, protocol = protocol)),
                 );
             }
             if expanded {
@@ -2065,7 +2062,7 @@ impl Waku {
                     test_buttons
                         .child(df_button(
                             "df-provider-test",
-                            "测试连接",
+                            crate::i18n::label("deerflow.settings.test_connection"),
                             !editable,
                             SettingsButtonStyle::ModelAction,
                             theme,
@@ -2074,7 +2071,7 @@ impl Waku {
                         ))
                         .child(df_button(
                             "df-provider-test-agent",
-                            "测试 Agent 能力",
+                            crate::i18n::label("deerflow.settings.test_agent"),
                             !editable,
                             SettingsButtonStyle::ModelAction,
                             theme,
@@ -2093,7 +2090,7 @@ impl Waku {
                     .gap(px(6.0))
                     .child(df_button(
                         "df-provider-prev",
-                        "上一页",
+                        crate::i18n::label("common.previous_page"),
                         page == 0,
                         SettingsButtonStyle::ModelAction,
                         theme,
@@ -2105,7 +2102,7 @@ impl Waku {
                     .child(format!("{} / {pages}", page + 1))
                     .child(df_button(
                         "df-provider-next",
-                        "下一页",
+                        crate::i18n::label("common.next_page"),
                         page + 1 >= pages,
                         SettingsButtonStyle::ModelAction,
                         theme,
@@ -2147,9 +2144,9 @@ impl Waku {
         let mut panel = div().child(df_button(
             "df-provider-model-advanced",
             if expanded {
-                "▾ 模型高级设置"
+                crate::i18n::label("deerflow.provider.model_collapse")
             } else {
-                "▸ 模型高级设置"
+                crate::i18n::label("deerflow.provider.model_expand")
             },
             state.busy(),
             SettingsButtonStyle::model_choice(expanded),
@@ -2210,12 +2207,12 @@ impl Waku {
                     .gap(px(8.0))
                     .child(self.provider_input(
                         format!("/models/{index}/catalog_model"),
-                        "标准模型 ID",
+                        crate::i18n::label("deerflow.provider.standard_id"),
                         theme,
                     ))
                     .child(self.provider_input(
                         format!("/models/{index}/catalog_provider"),
-                        "目录供应商 ID（可选）",
+                        crate::i18n::label("deerflow.provider.catalog_id_optional"),
                         theme,
                     )),
             );
@@ -2264,7 +2261,7 @@ impl Waku {
         }
         panel.child(df_button(
             "df-provider-resolve-alias",
-            "应用目录关联",
+            crate::i18n::label("deerflow.provider.link"),
             busy,
             SettingsButtonStyle::ModelAction,
             theme,

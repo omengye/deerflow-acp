@@ -1286,8 +1286,14 @@ impl Waku {
         let inner = match kind {
             TranscriptRowKind::Message(message_index) => self
                 .selected_session()
-                .and_then(|session| session.messages.get(message_index))
-                .cloned()
+                .and_then(|session| {
+                    let source = session.messages.get(message_index)?;
+                    let mut message = source.clone();
+                    if let std::borrow::Cow::Owned(text) = transcript_text(session, source) {
+                        message.display_content = Some(text);
+                    }
+                    Some(message)
+                })
                 .map(|message| {
                     let copied = self.copied_message_feedback.contains_key(&message.id);
                     let (assistant_footer_copy_content, assistant_footer_time) =
@@ -2123,7 +2129,7 @@ impl Waku {
                 && self.selected_session().is_some_and(|s| s.provider == ProviderKind::DeerFlow))
                 .then(|| {
                     deerflow_settings::df_button(SharedString::from(format!("activity-memory-{id}")),
-                        "管理记忆", false, false, *theme, cx, move |this: &mut Waku, _, cx| {
+                        crate::i18n::label("deerflow.session.manage_memory"), false, false, *theme, cx, move |this: &mut Waku, _, cx| {
                             let raw = this.selected_transcript_blocks().get(block_index)
                                 .and_then(|block| block.activities.iter().find(|item| item.id == id))
                                 .and_then(|item| item.output.as_deref().or(item.detail.as_deref()))

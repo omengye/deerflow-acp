@@ -345,15 +345,34 @@ fn branch_picker_pins_selection_and_filters_by_name() {
     );
 }
 
+/// rust-i18n has a process-wide locale. Run just the calling test in its own
+/// process so parallel tests never observe an intermediate language.
+pub(super) fn locale_test_child() -> bool {
+    const CHILD: &str = "DEERFLOW_LOCALE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let test = std::thread::current().name().unwrap().to_owned();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    false
+}
+
 #[test]
 fn obsolete_receipt_review_error_becomes_a_normal_conversation_interruption() {
     let raw = "Uncertain tool effects require review.: {\n\"automaticReplay\": false,\n\"kind\": \"reconciliation_required\",\n\"listMethod\": \"_deerflow/tool_receipts/list\",\n\"reconcileMethod\": \"_deerflow/tool_receipts/reconcile\"\n}\nmore diagnostics";
     let message = compact_driver_error(raw);
-    assert!(message.contains("上次运行已中断"));
-    assert!(message.contains("结果尚不确定"));
-    assert!(message.contains("在对话中发送消息"));
-    assert!(!message.contains("确认工具结果"));
-    assert!(!message.contains("核对"));
+    assert_eq!(message, crate::i18n::label("deerflow.session.interrupted"));
+    assert!(!message.contains("reconciliation_required"));
     assert!(!message.contains("listMethod"));
     assert_eq!(compact_driver_error(&message), message);
 }
@@ -2414,4 +2433,43 @@ fn the_rail_draws_only_installed_providers_the_settings_left_on() {
     assert!(picker_rail_probe(&probes, &[], Some(retired), retired).is_none());
     assert!(picker_rail_probe(&probes, &[active], None, active).is_none());
     assert!(picker_rail_probe(&probes, &[active], Some(active), active).is_some());
+}
+
+#[test]
+fn startup_and_replayed_diagnostics_follow_live_language_changes() {
+    if !locale_test_child() {
+        return;
+    }
+    use crate::daemon::{StartupError, connection::normalize_address};
+    use crate::i18n::{AppLanguage, set_language};
+    use waku_client::{Diagnostic, RpcError};
+
+    // Construct these once, while the process still uses the library default.
+    let saved = StartupError::Settings(normalize_address("http://localhost").unwrap_err().into());
+    let remote = StartupError::Remote(normalize_address("http://localhost").unwrap_err().into());
+    let missing = StartupError::AddressTokenMissing;
+    let rejected = StartupError::Remote(anyhow::anyhow!("daemon rejected connection: private detail").into());
+    let session = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+    let failure = Diagnostic::McpExecutable { server: "示例 A".into() };
+    let history = Message::new(MessageRole::Assistant, failure.to_string());
+    let user = Message::new(MessageRole::User, failure.to_string());
+    let rpc = RpcError { message: "old fallback".into(), diagnostic: Some(failure.clone()) };
+    let old = RpcError { message: failure.to_string(), diagnostic: None };
+    let status = serde_json::json!({"apply_error": "legacy", "apply_diagnostic": failure});
+    for language in [AppLanguage::SimplifiedChinese, AppLanguage::English, AppLanguage::SimplifiedChinese] {
+        set_language(language);
+        let scheme = crate::i18n::label("deerflow.connection.scheme");
+        assert_eq!(saved.localized_message(), scheme);
+        assert_eq!(remote.localized_message(), tr!("deerflow.connection.remote_failed", error = scheme));
+        assert_eq!(missing.localized_message(), tr!("deerflow.connection.address_token"));
+        assert!(rejected.localized_message().contains(crate::i18n::label("deerflow.connection.handshake_rejected")));
+        assert!(!rejected.localized_message().contains("private detail"));
+        let expected = failure.render(language.locale());
+        assert!(expected.contains("示例 A"));
+        assert_eq!(rpc.to_string(), expected);
+        assert_eq!(old.to_string(), expected);
+        assert_eq!(super::deerflow_settings::localized_apply_error(&status).unwrap(), expected);
+        assert_eq!(super::transcript_text(&session, &history), expected);
+        assert_eq!(super::transcript_text(&session, &user), user.content);
+    }
 }

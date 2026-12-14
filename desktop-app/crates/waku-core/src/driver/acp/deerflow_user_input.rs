@@ -411,7 +411,6 @@ mod tests {
                         &SessionId::new("session"),
                         "ask".into(),
                         &[],
-                        false,
                         &prompts,
                         &events,
                         "session",

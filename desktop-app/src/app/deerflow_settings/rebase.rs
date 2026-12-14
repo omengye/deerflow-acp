@@ -28,7 +28,7 @@ pub(super) fn rebase_document(
     if draft.get("config_schema") != base.get("config_schema")
         || latest.get("config_schema") != base.get("config_schema")
     {
-        return Err("配置字段定义已变化；草稿已保留，请重新加载后核对。".into());
+        return Err(crate::i18n::label("deerflow.rebase.schema_changed").into());
     }
     for (acknowledgment, migration) in [
         ("config_migration_ack", "config_migration"),
@@ -250,7 +250,7 @@ fn pointer(parent: &str, key: &str) -> String {
 }
 
 fn conflict(path: &str) -> String {
-    format!("配置字段 {path} 与外部修改冲突；草稿已保留，请重新加载后核对。")
+    tr!("deerflow.rebase.conflict", path = path)
 }
 
 #[cfg(test)]

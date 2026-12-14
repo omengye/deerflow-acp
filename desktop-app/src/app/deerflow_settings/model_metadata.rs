@@ -65,13 +65,13 @@ impl MetadataState {
     ) -> Option<(usize, bool)> {
         self.notice = Some(
             if indices.is_empty() {
-                "未找到精确匹配，可搜索并选择目录中的模型。"
+                crate::i18n::label("deerflow.metadata.no_match")
             } else if matched.is_none() {
-                "请核对供应商并选择目录模型；自定义接口的能力可能不同。"
+                crate::i18n::label("deerflow.metadata.verify_provider")
             } else if snapshot.stale {
-                "已匹配本地缓存的模型信息，可核对能力参数。"
+                crate::i18n::label("deerflow.metadata.cached")
             } else {
-                "已匹配模型信息。选择需要填入的字段，保存后生效。"
+                crate::i18n::label("deerflow.metadata.matched")
             }
             .into(),
         );
@@ -256,7 +256,7 @@ impl Waku {
             .model_metadata_search
             .update(cx, |input, cx| input.set_content(String::new(), cx));
         state.model_metadata.pending = true;
-        state.model_metadata.notice = Some("正在查询模型信息，可继续编辑或保存。".into());
+        state.model_metadata.notice = Some(crate::i18n::label("deerflow.metadata.loading").into());
         let generation = state.model_metadata.generation;
         let guard = RequestGuard::capture(&model, state.model_metadata.revision);
         state.model_metadata.guard = Some(guard.clone());
@@ -313,7 +313,7 @@ impl Waku {
         match result {
             Err(error) => {
                 state.model_metadata.notice =
-                    Some(format!("模型信息暂不可用，可继续手动配置。{error}"))
+                    Some(tr!("deerflow.metadata.unavailable", error = error))
             }
             Ok((snapshot, (indices, matched))) => {
                 // Do not auto-select an unknown host, even with only one candidate.
@@ -443,7 +443,7 @@ impl Waku {
         state.confirm_reload = false;
         state.model_metadata.invalidate();
         state.model_metadata.notice =
-            Some("模型信息已填入草稿，可继续修改；保存并应用后生效。".into());
+            Some(crate::i18n::label("deerflow.metadata.filled").into());
         self.deerflow_rebind(cx);
         cx.notify();
     }
@@ -490,7 +490,7 @@ impl Waku {
                 }
                 state.model_metadata.replace_catalog(snapshot, found.0);
                 state.model_metadata.notice = Some(
-                    "请选择实际使用的供应商和模型；选择目录条目不会更改接口地址或模型 ID。".into(),
+                    crate::i18n::label("deerflow.metadata.choose").into(),
                 );
                 cx.notify();
             });
@@ -504,8 +504,8 @@ impl Waku {
         let metadata = &state.model_metadata;
         let mut group = df_group(theme)
             .child(df_label(
-                "模型信息补全",
-                "models.dev 提供上下文、服务支持的最大输出、图片输入和推理强度。Responses 图片生成另按官方工具文档匹配。所有补全先写入草稿。",
+                crate::i18n::label("deerflow.metadata.title"),
+                crate::i18n::label("deerflow.metadata.hint"),
                 theme,
             ))
             .child(
@@ -516,9 +516,9 @@ impl Waku {
                     .child(df_button(
                         "df-metadata-lookup",
                         if metadata.pending {
-                            "正在查询…"
+                            crate::i18n::label("deerflow.metadata.querying")
                         } else {
-                            "补全模型信息"
+                            crate::i18n::label("deerflow.metadata.fill")
                         },
                         metadata.pending || !state.can_edit(),
                         false,
@@ -528,7 +528,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "df-metadata-refresh",
-                        "刷新目录",
+                        crate::i18n::label("deerflow.metadata.refresh"),
                         metadata.pending || !state.can_edit(),
                         false,
                         theme,
@@ -550,7 +550,7 @@ impl Waku {
             .and_then(|doc| doc["models"].get(state.selected_model))
         {
             group = group.child(df_label(
-                "Responses 图片生成依据",
+                crate::i18n::label("deerflow.metadata.source"),
                 image_generation_capability::setting_hint(model),
                 theme,
             ));
@@ -562,12 +562,13 @@ impl Waku {
                         .format("%Y-%m-%d %H:%M")
                         .to_string()
                 })
-                .unwrap_or_else(|| "未知".into());
+                .unwrap_or_else(|| crate::i18n::label("common.unknown_value").into());
             group = group.child(df_label(
-                format!(
-                    "目录更新时间：{fetched}{}",
-                    if snapshot.stale { "（缓存）" } else { "" }
-                ),
+                tr!(
+                        "deerflow.metadata.updated",
+                        fetched = fetched,
+                        suffix = if snapshot.stale { crate::i18n::label("deerflow.metadata.cache_suffix") } else { "" }
+                    ),
                 snapshot.warning.clone().unwrap_or_default(),
                 theme,
             ));
@@ -609,7 +610,7 @@ impl Waku {
                         .gap(px(6.0))
                         .child(df_button(
                             "df-metadata-previous",
-                            "上一页",
+                            crate::i18n::label("common.previous_page"),
                             metadata.page == 0,
                             false,
                             theme,
@@ -622,7 +623,7 @@ impl Waku {
                         ))
                         .child(df_button(
                             "df-metadata-next",
-                            format!("下一页（共 {count} 项）"),
+                            tr!("deerflow.metadata.next", count = count),
                             (metadata.page + 1) * PAGE_SIZE >= count,
                             false,
                             theme,
@@ -638,19 +639,19 @@ impl Waku {
         if metadata.selected.is_some() {
             if metadata.changes.is_empty() {
                 group = group.child(df_label(
-                    "没有可补全的差异",
-                    "当前配置已一致，或目录未提供本应用支持的字段。",
+                    crate::i18n::label("deerflow.metadata.no_diff"),
+                    crate::i18n::label("deerflow.metadata.no_diff_hint"),
                     theme,
                 ));
             }
             for change in &metadata.changes {
                 let field = change.field;
                 let label = match field {
-                    "context_window" => "上下文窗口",
-                    "max_supported_output_tokens" => "服务支持的最大输出",
-                    "supports_vision" => "支持图片输入",
-                    "supports_image_generation" => "启用 Responses 图片生成（官方工具文档）",
-                    _ => "推理强度",
+                    "context_window" => crate::i18n::label("deerflow.models.context"),
+                    "max_supported_output_tokens" => crate::i18n::label("deerflow.models.service_limit"),
+                    "supports_vision" => crate::i18n::label("deerflow.models.vision"),
+                    "supports_image_generation" => crate::i18n::label("deerflow.metadata.enable_generation"),
+                    _ => crate::i18n::label("deerflow.search_fields.effort"),
                 };
                 group = group.child(df_button(
                     SharedString::from(format!("df-metadata-field-{field}")),
@@ -685,7 +686,7 @@ impl Waku {
             if !metadata.changes.is_empty() {
                 group = group.child(df_button(
                     "df-metadata-apply",
-                    "填入选中字段",
+                    crate::i18n::label("deerflow.metadata.fill_selected"),
                     metadata.checked.is_empty() || !state.can_edit(),
                     false,
                     theme,
@@ -700,8 +701,8 @@ impl Waku {
 
 fn display_value(value: &Value) -> String {
     match value {
-        Value::Null => "未设置".into(),
-        Value::Bool(value) => if *value { "是" } else { "否" }.into(),
+        Value::Null => crate::i18n::label("common.unset_value").into(),
+        Value::Bool(value) => if *value { crate::i18n::label("common.affirmative") } else { crate::i18n::label("common.negative") }.into(),
         Value::Array(values) => values
             .iter()
             .filter_map(Value::as_str)

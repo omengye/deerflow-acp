@@ -12,7 +12,9 @@ use super::paths::TeamPaths;
 /// Keep relative paths valid during CLI validation and stage on the same
 /// filesystem as the destination so readers never see a partial document.
 pub(super) fn stage_file(path: &Path, text: &str) -> Result<NamedTempFile> {
-    let dir = path.parent().context("缺少配置文件目录")?;
+    let dir = path
+        .parent()
+        .context(crate::i18n::label("deerflow.team.directory_missing"))?;
     let mut file = tempfile::Builder::new()
         .prefix(".agent-team-")
         .suffix(".toml")
@@ -27,7 +29,7 @@ fn check_revision(path: &Path, expected: Option<&str>) -> Result<()> {
         Ok(bytes) if Some(bytes.as_slice()) == expected.map(str::as_bytes) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound && expected.is_none() => Ok(()),
         Err(err) if err.kind() != ErrorKind::NotFound => Err(err.into()),
-        _ => bail!("{} 已被外部修改或删除，请重新加载后再保存", path.display()),
+        _ => bail!(tr!("deerflow.team.external_change", path = path.display())),
     }
 }
 
@@ -68,13 +70,14 @@ pub(super) fn save_checked<T: PartialEq>(
     let path = &paths.config_path;
     let original = doc
         .original_text()
-        .context("配置尚未加载，请重新打开设置")?;
+        .context(crate::i18n::label("deerflow.team.not_loaded"))?;
     let text = doc.to_toml_string();
     // A second save must compare against the just-saved bytes and use the
     // edited table names, not the document originally opened in the editor.
     let saved = TeamConfigDoc::parse(&text)?;
     let candidate = stage_file(path, &text)?;
-    let validated = validate(candidate.path()).context("配置校验失败")?;
+    let validated = validate(candidate.path())
+        .context(crate::i18n::label("deerflow.team.validation_failed"))?;
 
     // Serialize desktop writers across windows and processes. External editors
     // do not take this lock, so compare actual contents after CLI validation.
@@ -84,11 +87,11 @@ pub(super) fn save_checked<T: PartialEq>(
         .write(true)
         .open(path.with_added_extension("lock"))?;
     lock.try_lock()
-        .context("其他窗口正在保存团队配置，请稍后重试")?;
+        .context(crate::i18n::label("deerflow.team.save_busy"))?;
     check_revision(path, Some(original))?;
     let (old_token_text, current_tokens) = load_token_file(&paths.tokens_path)?;
     if &current_tokens != original_tokens {
-        bail!("节点 Token 已被外部修改，请重新加载后再保存");
+        bail!(crate::i18n::label("deerflow.team.tokens_changed"));
     }
     let token_text = (tokens != original_tokens)
         .then(|| serde_json::to_string_pretty(tokens))
@@ -107,7 +110,7 @@ pub(super) fn save_checked<T: PartialEq>(
             wrote_config = true;
         }
         if validate(path)? != validated {
-            bail!("配置回读结果不一致");
+            bail!(crate::i18n::label("deerflow.team.readback_mismatch"));
         }
         check_revision(path, Some(&text))?;
         check_revision(
@@ -129,7 +132,7 @@ pub(super) fn save_checked<T: PartialEq>(
         };
         config_rollback
             .and(token_rollback)
-            .with_context(|| format!("保存失败（{err:#}），未能完整回滚"))?;
+            .with_context(|| tr!("deerflow.team.rollback_failed", err = format!("{:#}", err)))?;
         return Err(err);
     }
     Ok((saved, validated))
@@ -200,7 +203,12 @@ mod tests {
                 },
                 || panic!("must not restart"),
             );
-            assert!(result.unwrap_err().to_string().contains("重新加载"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Reload before saving")
+            );
             assert_eq!(
                 fs::read_to_string(&paths.config_path).ok().as_deref(),
                 external
@@ -263,7 +271,10 @@ mod tests {
                 TeamConfigDoc::load,
                 || panic!("must not restart twice"),
             );
-            assert!(result.unwrap_err().to_string().contains("其他窗口"));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                crate::i18n::label("deerflow.team.save_busy")
+            );
             Ok(())
         })
         .unwrap();

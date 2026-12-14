@@ -9,14 +9,14 @@ impl Waku {
     ) -> AnyElement {
         let state = &self.deerflow_settings;
         let mut group = df_group(theme)
-            .child(df_label("能力就绪检查", "只检查已保存配置和本地依赖，不执行工具、不访问网络、不调用付费模型。此结果不证明运行服务已应用配置。", theme))
-            .child(df_button("df-readiness-refresh", "检查已保存配置", state.busy(), false, theme, cx, |this, _, cx| {
+            .child(df_label(crate::i18n::label("deerflow.readiness.title"), crate::i18n::label("deerflow.readiness.hint"), theme))
+            .child(df_button("df-readiness-refresh", crate::i18n::label("deerflow.readiness.check"), state.busy(), false, theme, cx, |this, _, cx| {
                 this.deerflow_request("check-readiness", json!({}), cx);
             }));
         if state.dirty || state.needs_apply {
             group = group.child(df_label(
-                "草稿或应用状态尚未同步",
-                "当前草稿不参与检查；保存并应用后再检查。",
+                crate::i18n::label("deerflow.readiness.pending"),
+                crate::i18n::label("deerflow.readiness.pending_hint"),
                 theme,
             ));
         }
@@ -25,30 +25,30 @@ impl Waku {
                 != Some(&report["config_revision"])
             {
                 group = group.child(df_label(
-                    "检查结果已过期",
-                    "配置版本已变化，请重新加载配置并检查。",
+                    crate::i18n::label("deerflow.readiness.expired"),
+                    crate::i18n::label("deerflow.readiness.expired_hint"),
                     theme,
                 ));
             } else {
                 for item in report["items"].as_array().into_iter().flatten().take(8) {
                     let name = match item["id"].as_str() {
-                        Some("model") => "默认模型",
-                        Some("web_search") => "网页搜索",
-                        Some("host_opencli") => "OpenCLI / 浏览器",
-                        Some("commands") => "命令执行",
+                        Some("model") => crate::i18n::label("deerflow.provider.default"),
+                        Some("web_search") => crate::i18n::label("deerflow.readiness.search"),
+                        Some("host_opencli") => crate::i18n::label("deerflow.readiness.browser"),
+                        Some("commands") => crate::i18n::label("deerflow.readiness.command"),
                         _ => continue,
                     };
                     let status = match item["state"].as_str() {
-                        Some("ready") => "本地检查通过",
-                        Some("not_authorized") => "未授权",
-                        Some("missing_credential") => "缺少凭据",
-                        Some("missing_dependency") => "缺少依赖",
-                        Some("not_configured") => "未配置",
-                        _ => "尚未验证",
+                        Some("ready") => crate::i18n::label("deerflow.readiness.passed"),
+                        Some("not_authorized") => crate::i18n::label("deerflow.readiness.unauthorized"),
+                        Some("missing_credential") => crate::i18n::label("deerflow.readiness.credentials"),
+                        Some("missing_dependency") => crate::i18n::label("deerflow.readiness.dependencies"),
+                        Some("not_configured") => crate::i18n::label("common.unconfigured"),
+                        _ => crate::i18n::label("deerflow.readiness.unverified"),
                     };
                     group = group.child(df_label(
                         format!("{name} · {status}"),
-                        item["reason"].as_str().unwrap_or("请重新检查").to_owned(),
+                        item["reason"].as_str().unwrap_or(crate::i18n::label("deerflow.readiness.repeat")).to_owned(),
                         theme,
                     ));
                 }
@@ -56,8 +56,8 @@ impl Waku {
         }
         let mut links = div().flex().gap(px(6.0));
         for (section, label) in [
-            (Section::Models, "模型设置与测试"),
-            (Section::Tools, "工具与授权设置"),
+            (Section::Models, crate::i18n::label("deerflow.readiness.models")),
+            (Section::Tools, crate::i18n::label("deerflow.readiness.tools")),
         ] {
             links = links.child(df_button(
                 SharedString::from(format!("df-readiness-{label}")),

@@ -106,7 +106,8 @@ impl TeamPaths {
         out.push_str("max_active = 4\n");
         out.push_str("mcp_listen = \"127.0.0.1:19830\"\n\n");
         out.push_str("[profiles.desktop]\n");
-        out.push_str("description = \"本地桌面默认节点\"\n");
+        let description = toml_edit::Value::from(crate::i18n::label("deerflow.team.default_node"));
+        out.push_str(&format!("description = {description}\n"));
         if let Some(root) = &self.portable_root {
             out.push_str(&format!("desktop_root = {}\n", quote_toml_path(root)));
         } else if let Some(acp) = &self.deerflow_acp_bin {

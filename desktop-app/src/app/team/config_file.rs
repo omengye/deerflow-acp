@@ -101,10 +101,11 @@ impl ProfileDoc {
         default_bridge: Option<&Path>,
     ) -> anyhow::Result<()> {
         if url.trim().is_empty() {
-            bail!("请填写远程 Gateway URL");
+            bail!(crate::i18n::label("deerflow.team.gateway_required"));
         }
         if self.bridge.trim().is_empty() {
-            let bridge = default_bridge.context("未找到本机 deerflow-acp，请填写 Bridge 路径")?;
+            let bridge =
+                default_bridge.context(crate::i18n::label("deerflow.team.bridge_required"))?;
             self.bridge = bridge.to_string_lossy().replace('\\', "/");
         }
         if !self.is_remote() {
@@ -122,16 +123,16 @@ impl ProfileDoc {
     pub fn validate(&self) -> anyhow::Result<()> {
         let name = self.name.trim();
         if name.is_empty() {
-            bail!("节点名称不能为空");
+            bail!(crate::i18n::label("deerflow.team.node_required"));
         }
         if name.contains(['=', '[', ']', '\n', '\r']) {
-            bail!("节点名称不能包含 =、[、] 或换行符");
+            bail!(crate::i18n::label("deerflow.team.node_invalid"));
         }
         if !matches!(
             self.permission.trim(),
             "" | "ask" | "allow_always" | "deny"
         ) {
-            bail!("权限策略必须为 ask / allow_always / deny 之一");
+            bail!(crate::i18n::label("deerflow.team.policy_invalid"));
         }
         if self.is_remote() {
             let url = self.remote_url.trim();
@@ -140,7 +141,7 @@ impl ProfileDoc {
                 && !url.starts_with("ws://")
                 && !url.starts_with("wss://")
             {
-                bail!("远程节点地址 remote_url 必须以 http://、https://、ws:// 或 wss:// 开头");
+                bail!(crate::i18n::label("deerflow.team.url_invalid"));
             }
             if !self.token_env.trim().is_empty()
                 && !self
@@ -149,7 +150,7 @@ impl ProfileDoc {
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
-                bail!("token_env 只能包含字母、数字和下划线");
+                bail!(crate::i18n::label("deerflow.team.env_invalid"));
             }
         }
         Ok(())
@@ -159,8 +160,8 @@ impl ProfileDoc {
 impl TeamConfigDoc {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
-            .with_context(|| format!("读取配置失败: {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("解析配置失败: {}", path.display()))
+            .with_context(|| tr!("deerflow.team.read_config", path = path.display()))?;
+        Self::parse(&text).with_context(|| tr!("deerflow.team.parse_config", path = path.display()))
     }
 
     /// Loads the config for editing. A missing file is an empty config, but an
@@ -198,7 +199,7 @@ impl TeamConfigDoc {
     pub fn parse(input: &str) -> anyhow::Result<Self> {
         let source: DocumentMut = input
             .parse()
-            .map_err(|err| anyhow!("TOML 格式无效: {err}"))?;
+            .map_err(|err| anyhow!(tr!("deerflow.team.toml_invalid", err = err)))?;
         let top = source.as_table();
         let mut doc = Self {
             database: read_string(top, "database")?,
@@ -216,13 +217,13 @@ impl TeamConfigDoc {
         if let Some(item) = top.get("profiles") {
             let profiles = item
                 .as_table_like()
-                .ok_or_else(|| anyhow!("profiles 必须是表"))?;
+                .ok_or_else(|| anyhow!(crate::i18n::label("deerflow.team.profiles_table")))?;
             for (name, item) in profiles.iter() {
                 let table = item
                     .as_table_like()
-                    .ok_or_else(|| anyhow!("节点 {name} 必须是表"))?;
+                    .ok_or_else(|| anyhow!(tr!("deerflow.team.node_table", name = name)))?;
                 let profile = parse_profile(name, table)
-                    .with_context(|| format!("节点 {name} 配置无效"))?;
+                    .with_context(|| tr!("deerflow.team.node_config", name = name))?;
                 doc.profiles.insert(name.to_owned(), profile);
             }
         }
@@ -247,7 +248,7 @@ impl TeamConfigDoc {
         profile.validate()?;
         let name = profile.name.as_str();
         if previous != Some(name) && self.profiles.contains_key(name) {
-            bail!("节点名称 {name} 已存在，请使用其他名称");
+            bail!(tr!("deerflow.team.node_duplicate", name = name));
         }
         if let Some(old) = previous.filter(|old| *old != name) {
             self.profiles.remove(old);
@@ -395,7 +396,7 @@ fn read_string(table: &dyn TableLike, key: &str) -> anyhow::Result<String> {
         Some(item) => item
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| anyhow!("{key} 必须是字符串")),
+            .ok_or_else(|| anyhow!(tr!("deerflow.team.string_required", key = key))),
     }
 }
 
@@ -405,7 +406,7 @@ fn read_int(table: &dyn TableLike, key: &str) -> anyhow::Result<Option<i64>> {
         Some(item) => item
             .as_integer()
             .map(Some)
-            .ok_or_else(|| anyhow!("{key} 必须是整数")),
+            .ok_or_else(|| anyhow!(tr!("deerflow.team.integer_required", key = key))),
     }
 }
 
@@ -415,14 +416,14 @@ fn read_string_array(table: &dyn TableLike, key: &str) -> anyhow::Result<Vec<Str
     };
     let array = item
         .as_array()
-        .ok_or_else(|| anyhow!("{key} 必须是字符串数组"))?;
+        .ok_or_else(|| anyhow!(tr!("deerflow.team.array_required", key = key)))?;
     array
         .iter()
         .map(|value| {
             value
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| anyhow!("{key} 必须是字符串数组"))
+                .ok_or_else(|| anyhow!(tr!("deerflow.team.array_required", key = key)))
         })
         .collect()
 }
@@ -492,14 +493,15 @@ pub(super) fn load_token_file(
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, BTreeMap::new())),
         Err(err) => {
-            return Err(err).with_context(|| format!("读取节点 Token 存储失败: {}", path.display()));
+            return Err(err)
+                .with_context(|| tr!("deerflow.team.read_tokens", path = path.display()));
         }
     };
     let tokens = if raw.trim().is_empty() {
         BTreeMap::new()
     } else {
         serde_json::from_str(&raw)
-            .with_context(|| format!("解析节点 Token 存储失败: {}", path.display()))?
+            .with_context(|| tr!("deerflow.team.parse_tokens", path = path.display()))?
     };
     Ok((Some(raw), tokens))
 }

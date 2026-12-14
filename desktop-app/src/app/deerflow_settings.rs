@@ -168,6 +168,16 @@ fn deerflow_service_phase(
     }
 }
 
+// Apply can fail asynchronously after a successful save. Older daemons
+// report the same failures without the optional diagnostic.
+pub(super) fn localized_apply_error(status: &Value) -> Option<String> {
+    let message = status["apply_error"].as_str()?;
+    Some(status.get("apply_diagnostic")
+        .and_then(|value| serde_json::from_value::<waku_client::Diagnostic>(value.clone()).ok())
+        .map(|diagnostic| diagnostic.localized())
+        .unwrap_or_else(|| waku_client::Diagnostic::localize_legacy(message).into_owned()))
+}
+
 fn deerflow_editing_locked(status: &Value, pending_operation: Option<&str>) -> bool {
     pending_operation == Some("apply") || (status["applying"] == true && status["starting"] != true)
 }
@@ -337,7 +347,7 @@ impl DeerFlowSettings {
         let feedback_input = cx.new(|cx| TextInput::new(window, cx).multi_line().read_only(true));
         let missing_input = cx.new(|cx| TextInput::new(window, cx).multi_line().read_only(true));
         let model_metadata_search =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("搜索供应商、模型名称或 ID"));
+            cx.new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.settings.search_catalog"));
         let generation_inputs = [
             cx.new(|cx| TextInput::new(window, cx).read_only(true)),
             cx.new(|cx| TextInput::new(window, cx).multi_line().read_only(true)),
@@ -348,7 +358,7 @@ impl DeerFlowSettings {
             feedback_input,
             missing_input,
             model_metadata_search,
-            provider_model_filter: cx.new(|cx| TextInput::new(window, cx).placeholder("搜索模型 ID 或显示名称")),
+            provider_model_filter: cx.new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.settings.search_models")),
             model_metadata: model_metadata::MetadataState::default(),
             providers: provider_editor::Editor::new(window, cx),
             skills_session_id: None,
@@ -413,8 +423,8 @@ impl DeerFlowSettings {
             memory_data: Value::Null,
             global_memory: Default::default(),
             chat_memory: None,
-            chat_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().placeholder("输入更正后的项目记忆")),
-            global_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().placeholder("输入要保存的内容")),
+            chat_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().localized_placeholder("deerflow.settings.correct_memory")),
+            global_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().localized_placeholder("deerflow.settings.save_memory")),
             diagnostic_data: Value::Null,
             proposals: Vec::new(),
             proposal: None,
@@ -438,6 +448,44 @@ impl DeerFlowSettings {
 
     fn editing_locked(&self) -> bool {
         deerflow_editing_locked(&self.status, self.pending.as_deref())
+    }
+
+    /// Recreate only the presentation of the draft. A full rebind calls
+    /// set_content, which resets selections and can emit an edit event.
+    pub(super) fn refresh_localized_text(&mut self, cx: &mut Context<Waku>) {
+        for text in [&mut self.error, &mut self.startup_error, &mut self.network_probe].into_iter().flatten() {
+            waku_client::Diagnostic::refresh_cached(text);
+        }
+        let localized: HashMap<_, _> = fields_for(self)
+            .into_iter()
+            .map(|field| (field.path, (field.label, field.hint)))
+            .collect();
+        for field in &mut self.fields {
+            let Some((label, hint)) = localized.get(&field.path) else { continue };
+            field.label.clone_from(label);
+            field.hint.clone_from(hint);
+            if let Some(slot) = field.slot {
+                self.inputs[slot].update(cx, |input, cx| input.set_placeholder(hint.clone(), cx));
+            }
+            if let Some(invalid) = self.invalid_text.get(&field.path)
+                && let Err(message) = parse_field(invalid, field.kind)
+            {
+                self.errors.insert(field.path.clone(), message);
+            }
+        }
+        self.search_catalogue = presentation::search_catalogue(self);
+        self.applied_values = effective::read(&self.status);
+        let skills = &mut self.skill_browser;
+        skills.auto_patch.refresh_localized_text();
+        skills.discovery.refresh_localized_text();
+        skills.learning.refresh_localized_text();
+        skills.behavior_inspector.refresh_localized_text();
+        if let Some(proposal) = &self.proposal
+            && skills.behavior.as_ref().is_some_and(|view| view.matches(proposal))
+            && let Ok(view) = behavior::BehaviorView::parse(proposal)
+        {
+            skills.behavior = view;
+        }
     }
 
     fn can_edit_field(&self, path: &str) -> bool {
@@ -515,15 +563,15 @@ fn parse_field(text: &str, kind: Kind) -> Result<Value, String> {
             .trim()
             .parse::<i64>()
             .map(Value::from)
-            .map_err(|_| "请输入整数".into()),
+            .map_err(|_| crate::i18n::label("deerflow.validation.integer").into()),
         Kind::Number => text
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite())
             .map(Value::from)
-            .ok_or_else(|| "请输入有效数字".into()),
-        Kind::Json => serde_json::from_str(text).map_err(|e| format!("JSON 格式错误：{e}")),
+            .ok_or_else(|| crate::i18n::label("deerflow.validation.number").into()),
+        Kind::Json => serde_json::from_str(text).map_err(|e| tr!("deerflow.validation.json", e = e)),
         Kind::Arguments => Ok(json!(if text.is_empty() {
             vec![]
         } else {
@@ -547,7 +595,7 @@ fn parse_field(text: &str, kind: Kind) -> Result<Value, String> {
                 )
             })
         }
-        _ => Err("该字段不接受文本输入".into()),
+        _ => Err(crate::i18n::label("deerflow.validation.text_unsupported").into()),
     }
 }
 fn migration_acknowledged(document: &Value) -> bool {
@@ -616,9 +664,9 @@ fn document_with_model_names(
     document: &Value,
     pending: &HashMap<usize, String>,
 ) -> Result<Value, String> {
-    let models = document["models"].as_array().ok_or("模型列表格式错误")?;
+    let models = document["models"].as_array().ok_or(crate::i18n::label("deerflow.validation.invalid_models"))?;
     if pending.keys().any(|index| *index >= models.len()) {
-        return Err("模型列表已变化，请重新加载。".into());
+        return Err(crate::i18n::label("deerflow.validation.models_changed").into());
     }
     let mut unique = HashSet::new();
     let mut names = Vec::new();
@@ -631,10 +679,10 @@ fn document_with_model_names(
             .unwrap_or(old)
             .trim();
         if new.is_empty() {
-            return Err("模型配置名称不能为空。".into());
+            return Err(crate::i18n::label("deerflow.validation.empty_model_name").into());
         }
         if !unique.insert(new.to_owned()) {
-            return Err(format!("模型配置名称“{new}”重复，请使用唯一名称。"));
+            return Err(tr!("deerflow.validation.duplicate_model_name", new = new));
         }
         names.push(new.to_owned());
         if old != new {
@@ -658,7 +706,7 @@ fn request_deerflow_with_draft(
 ) -> anyhow::Result<Value> {
     if matches!(operation, "validate" | "save" | "save-and-apply") {
         let base =
-            base.ok_or_else(|| anyhow::anyhow!("配置原始快照缺失，请重新加载；草稿已保留。"))?;
+            base.ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.validation.missing_snapshot")))?;
         let mut latest = request("snapshot", json!({}))?;
         input = rebase::rebase_document(base, &input, &latest).map_err(anyhow::Error::msg)?;
         if operation == "save-and-apply" && input["client_mcp_servers"] != latest["client_mcp_servers"] {
@@ -734,7 +782,7 @@ impl Waku {
                         },
                     )? {
                         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("DeerFlow 返回了无法识别的响应"),
+                        _ => anyhow::bail!(crate::i18n::label("deerflow.settings.invalid_response")),
                     }
                 })
                 .await;
@@ -754,13 +802,13 @@ impl Waku {
                     }
                     Err(error) => {
                         let message = redact_deerflow_message(
-                            &format!("自动启动 DeerFlow 服务失败：{error}"),
+                            &tr!("deerflow.settings.auto_start_failed", error = error),
                             this.deerflow_settings.draft.as_ref(),
                         );
                         this.deerflow_settings.startup_completion_pending = false;
                         this.deerflow_settings.startup_error = Some(message.clone());
                         this.deerflow_settings.error = Some(message);
-                        this.show_toast("DeerFlow ACP 启动失败，请在设置中查看详情");
+                        this.show_toast(crate::i18n::label("deerflow.settings.startup_failed"));
                     }
                 }
                 cx.notify();
@@ -911,7 +959,7 @@ impl Waku {
                     .is_reconciliation(&input)
             {
                 self.deerflow_settings.error =
-                    Some("会话已变化，请刷新当前会话的任务或学习来源后继续。草稿已保留。".into());
+                    Some(crate::i18n::label("deerflow.settings.session_changed").into());
                 cx.notify();
                 return;
             }
@@ -924,7 +972,7 @@ impl Waku {
                 .can_begin_at(&input, &self.deerflow_settings.status)
         {
             self.deerflow_settings.error =
-                Some("先核对或结束上一次技能操作的重试，再提交新的修改；原请求只能在原服务数据目录重试。".into());
+                Some(crate::i18n::label("deerflow.settings.skill_retry").into());
             cx.notify();
             return;
         }
@@ -1019,7 +1067,7 @@ impl Waku {
                             },
                         )? {
                             waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                            _ => anyhow::bail!("DeerFlow 返回了无法识别的响应"),
+                            _ => anyhow::bail!(crate::i18n::label("deerflow.settings.invalid_response")),
                         },
                     )
                 })
@@ -1034,7 +1082,7 @@ impl Waku {
                         || this.deerflow_settings.status["applied_generation"].as_u64() != service_generation)
                 {
                     this.deerflow_settings.readiness = None;
-                    this.deerflow_settings.notice = Some("服务已变化，请重新检查本地配置。".into());
+                    this.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.service_changed").into());
                     this.deerflow_freeze_inputs(cx);
                     cx.notify();
                     return;
@@ -1058,7 +1106,7 @@ impl Waku {
                         .skill_browser
                         .transport_failed(&management_request);
                     this.deerflow_service_error(
-                        "服务已变化，请刷新相关状态。已发送的修改可在原服务数据目录使用原请求核对。",
+                        crate::i18n::label("deerflow.settings.service_refresh"),
                         cx,
                     );
                     this.deerflow_freeze_inputs(cx);
@@ -1091,7 +1139,7 @@ impl Waku {
                         }
                         let message = if operation == "apply" && this.deerflow_settings.needs_apply
                         {
-                            format!("配置已保存，但应用失败：{error}。可点击“重试应用”。")
+                            tr!("deerflow.settings.apply_failed", error = error)
                         } else {
                             error.to_string()
                         };
@@ -1140,22 +1188,22 @@ impl Waku {
                                 this.deerflow_settings.confirm_reload = false;
                                 this.deerflow_rebind(cx);
                                 if mcp_applied {
-                                    this.deerflow_settings.notice = Some("MCP 配置已保存，将在每个聊天的下一条消息生效。".into());
+                                    this.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.mcp_saved").into());
                                 } else if hot_reloaded {
                                     this.deerflow_settings.needs_apply = false;
                                     this.deerflow_settings.observe_saved_revision();
                                     this.deerflow_settings.notice =
-                                        Some("模型配置已保存并热更新生效，无需重启服务。".into());
+                                        Some(crate::i18n::label("deerflow.settings.models_saved").into());
                                 } else if matches!(operation.as_str(), "save" | "save-and-apply") {
                                     this.deerflow_settings.needs_apply = true;
                                     this.deerflow_settings.notice =
-                                        Some("配置已保存，正在等待任务完成并应用…".into());
+                                        Some(crate::i18n::label("deerflow.settings.apply_pending").into());
                                 } else {
-                                    this.deerflow_settings.notice = Some("配置已加载。".into());
+                                    this.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.loaded").into());
                                 }
                             } else {
                                 this.deerflow_settings.notice = Some(
-                                    "请求已完成；保留了请求期间的新草稿，请重新加载核对。".into(),
+                                    crate::i18n::label("deerflow.settings.new_draft").into(),
                                 );
                             }
                             if let Some(status) = application {
@@ -1191,15 +1239,17 @@ impl Waku {
                         }
                         "check-readiness" => {
                             this.deerflow_settings.readiness = Some(data);
-                            this.deerflow_settings.notice = Some("本地检查完成；网络和实际模型能力未验证。".into());
+                            this.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.local_checked").into());
                         }
-                        "validate" => this.deerflow_settings.notice = Some("配置校验通过。".into()),
+                        "validate" => this.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.valid").into()),
                         "test-acp-agent" => {
-                            this.deerflow_settings.notice = Some(format!("ACP 握手成功 · {} {} · ACP v{} · {}",
-                                data["agentInfo"]["name"].as_str().unwrap_or("Agent"),
-                                data["agentInfo"]["version"].as_str().unwrap_or(""),
-                                data["protocolVersion"],
-                                if data["agentCapabilities"]["loadSession"] == true { "支持续接会话" } else { "仅支持单轮" }));
+                            this.deerflow_settings.notice = Some(tr!(
+                                "deerflow.settings.handshake",
+                                server = data["agentInfo"]["name"].as_str().unwrap_or("Agent"),
+                                version = data["agentInfo"]["version"].as_str().unwrap_or(""),
+                                protocol = data["protocolVersion"],
+                                capabilities = if data["agentCapabilities"]["loadSession"] == true { crate::i18n::label("deerflow.settings.resume_supported") } else { crate::i18n::label("deerflow.settings.single_turn") }
+                            ));
                         }
                         "list-provider-models" => {
                             if this.deerflow_settings.edit_generation == edits {
@@ -1216,14 +1266,14 @@ impl Waku {
                                 this.deerflow_settings.notice = Some(capability_probe::capability_notice(&data));
                             } else if data["ok"].as_bool() == Some(true) {
                                 this.deerflow_settings.notice =
-                                    Some(format!("模型连接成功，耗时 {} ms。", data["latency_ms"]));
+                                    Some(tr!("deerflow.settings.connection_ok", ms = data["latency_ms"]));
                             } else {
-                                this.deerflow_settings.error = Some(format!(
-                                    "模型连接失败：{}",
-                                    data["error_type"]
+                                this.deerflow_settings.error = Some(tr!(
+                                        "deerflow.settings.connection_failed",
+                                        reason = data["error_type"]
                                         .as_str()
-                                        .unwrap_or("请检查模型地址和密钥")
-                                ));
+                                        .unwrap_or(crate::i18n::label("deerflow.settings.check_endpoint"))
+                                    ));
                             }
                         }
                         "apply" | "start" | "stop" | "cancel-apply" => {
@@ -1240,7 +1290,7 @@ impl Waku {
                                 );
                                 this.deerflow_settings.diagnostic_data = Value::Null;
                                 this.deerflow_settings.notice =
-                                    Some("模型配置已热更新生效，无需重启服务。".into());
+                                    Some(crate::i18n::label("deerflow.settings.hot_reload").into());
                                 this.deerflow_settings.model_refresh_queued = true;
                                 this.deerflow_flush_model_refresh(cx);
                             } else {
@@ -1249,10 +1299,10 @@ impl Waku {
                                 }
                                 this.deerflow_settings.notice = Some(
                                     match operation.as_str() {
-                                        "apply" => "配置已保存，正在等待任务完成并应用…",
-                                        "cancel-apply" => "已请求取消等待；保存的配置会保留。",
-                                        "start" => "已请求启动服务。",
-                                        _ => "已请求停止服务。",
+                                        "apply" => crate::i18n::label("deerflow.settings.apply_pending"),
+                                        "cancel-apply" => crate::i18n::label("deerflow.settings.wait_cancelled"),
+                                        "start" => crate::i18n::label("deerflow.settings.start_requested"),
+                                        _ => crate::i18n::label("deerflow.settings.stop_requested"),
                                     }
                                     .into(),
                                 );
@@ -1302,7 +1352,7 @@ impl Waku {
                         },
                     )? {
                         waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
-                        _ => anyhow::bail!("无法读取服务状态"),
+                        _ => anyhow::bail!(crate::i18n::label("deerflow.settings.status_failed")),
                     }
                 })
                 .await;
@@ -1340,9 +1390,9 @@ impl Waku {
                         {
                             this.deerflow_settings.error = None;
                         }
-                        if let Some(error) = this.deerflow_settings.status["apply_error"].as_str() {
+                        if let Some(error) = localized_apply_error(&this.deerflow_settings.status) {
                             let message = if this.deerflow_settings.needs_apply {
-                                format!("配置已保存，但应用失败：{error}。可点击“重试应用”。")
+                                tr!("deerflow.settings.apply_failed", error = error)
                             } else {
                                 error.to_owned()
                             };
@@ -1359,13 +1409,13 @@ impl Waku {
                             this.deerflow_settings.refresh_after_start = false;
                             this.deerflow_settings.notice = Some(
                                 if this.deerflow_settings.needs_apply {
-                                    "服务已连接，运行配置与已保存版本不一致，请重试应用。"
+                                    crate::i18n::label("deerflow.settings.apply_mismatch")
                                 } else if applied {
-                                    "配置已保存并应用。模型列表已请求刷新。"
+                                    crate::i18n::label("deerflow.settings.applied")
                                 } else if this.deerflow_settings.status["warmup"] == "warming" {
-                                    "ACP 已连接，正在预热 Agent。"
+                                    crate::i18n::label("deerflow.settings.connected")
                                 } else {
-                                    "服务已启动。"
+                                    crate::i18n::label("deerflow.settings.started")
                                 }
                                 .into(),
                             );
@@ -1377,7 +1427,7 @@ impl Waku {
                             && this.deerflow_settings.status["apply_error"].is_null()
                         {
                             this.deerflow_settings.notice =
-                                Some("配置已保存，尚未应用。可点击“重试应用”。".into());
+                                Some(crate::i18n::label("deerflow.settings.not_applied").into());
                         }
                         if !this.deerflow_settings.applying() {
                             if this.deerflow_settings.observed_applied_generation
@@ -1394,18 +1444,18 @@ impl Waku {
                                 DeerFlowServicePhase::Ready => {
                                     this.deerflow_settings.startup_completion_pending = false;
                                     this.deerflow_settings.notice =
-                                        Some("DeerFlow ACP 已就绪。".into());
-                                    this.show_success_toast("DeerFlow ACP 已就绪");
+                                        Some(crate::i18n::label("deerflow.settings.ready_notice").into());
+                                    this.show_success_toast(crate::i18n::label("deerflow.settings.ready"));
                                 }
                                 DeerFlowServicePhase::Failed => {
                                     this.deerflow_settings.startup_completion_pending = false;
                                     if this.deerflow_settings.error.is_none() {
                                         this.deerflow_settings.error =
-                                            Some("DeerFlow ACP 启动失败，请检查服务日志。".into());
+                                            Some(crate::i18n::label("deerflow.settings.startup_log").into());
                                     }
                                     this.deerflow_settings.startup_error =
                                         this.deerflow_settings.error.clone();
-                                    this.show_toast("DeerFlow ACP 启动失败，请在设置中查看详情");
+                                    this.show_toast(crate::i18n::label("deerflow.settings.startup_failed"));
                                 }
                                 _ => {}
                             }
@@ -1428,7 +1478,7 @@ impl Waku {
                         {
                             this.deerflow_settings.startup_completion_pending = false;
                             this.deerflow_settings.startup_error = Some(message);
-                            this.show_toast("DeerFlow ACP 状态查询失败，请在设置中查看详情");
+                            this.show_toast(crate::i18n::label("deerflow.settings.status_request_failed"));
                         } else if this.deerflow_settings.applying() {
                             this.deerflow_poll_status(cx);
                         }
@@ -1742,7 +1792,7 @@ impl Waku {
     fn deerflow_save_or_validate(&mut self, operation: &str, cx: &mut Context<Self>) {
         self.finish_provider_catalog_edits(cx);
         if self.deerflow_settings.providers.wait_to_save(operation, self.deerflow_settings.edit_generation) {
-            self.deerflow_settings.notice = Some("正在完成模型目录匹配，随后将提交当前草稿。".into());
+            self.deerflow_settings.notice = Some(crate::i18n::label("deerflow.settings.matching").into());
             cx.notify();
             return;
         }
@@ -1754,7 +1804,7 @@ impl Waku {
                 .is_some_and(|doc| !migration_acknowledged(doc))
         {
             self.deerflow_settings.error =
-                Some("先查看并确认上方的子代理配置迁移说明；原文件尚未修改。".into());
+                Some(crate::i18n::label("deerflow.settings.review_migration").into());
             cx.notify();
             return;
         }
@@ -1762,14 +1812,14 @@ impl Waku {
             && !self.deerflow_settings.can_edit_field(roles::NAME_PATH)
         {
             self.deerflow_settings.error =
-                Some("角色名称或委派字段暂不可编辑；草稿已保留。".into());
+                Some(crate::i18n::label("deerflow.settings.roles_locked").into());
             cx.notify();
             return;
         }
         if let Some(document) = &self.deerflow_settings.draft {
             if !self.deerflow_settings.settings_contract.can_save(document) {
                 self.deerflow_settings.error =
-                    Some("部分字段定义尚未匹配，请更新配套服务后重新加载；草稿已保留。".into());
+                    Some(crate::i18n::label("deerflow.settings.fields_unmatched").into());
                 cx.notify();
                 return;
             }
@@ -1785,7 +1835,7 @@ impl Waku {
             return;
         }
         if !self.deerflow_settings.errors.is_empty() {
-            self.deerflow_settings.error = Some("请先修正页面中的字段错误。".into());
+            self.deerflow_settings.error = Some(crate::i18n::label("deerflow.settings.fix_errors").into());
             cx.notify();
             return;
         }
@@ -1888,154 +1938,154 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
         Section::Models if doc["models"].as_array().is_some_and(|a| !a.is_empty()) => {
             let root = format!("/models/{}", state.selected_model);
             for (key, label, hint) in [
-                ("name", "配置名称", "供默认模型、智能体和会话选择引用"),
-                ("display_name", "显示名称", "在模型列表中显示"),
-                ("description", "模型说明", "可选说明"),
-                ("model", "模型 ID", "服务商提供的模型标识"),
-                ("base_url", "API 地址", "例如 https://api.example.com/v1"),
+                ("name", crate::i18n::label("deerflow.models.config_name"), crate::i18n::label("deerflow.models.config_name_hint")),
+                ("display_name", crate::i18n::label("deerflow.models.display_name"), crate::i18n::label("deerflow.models.display_name_hint")),
+                ("description", crate::i18n::label("deerflow.models.description"), crate::i18n::label("deerflow.models.description_hint")),
+                ("model", crate::i18n::label("deerflow.models.id"), crate::i18n::label("deerflow.models.id_hint")),
+                ("base_url", crate::i18n::label("deerflow.models.api_url"), crate::i18n::label("deerflow.models.api_url_hint")),
                 (
                     "api_key",
                     "API Key",
-                    "留空保留已保存的密钥；也可填写 $环境变量名",
+                    crate::i18n::label("deerflow.models.key_hint"),
                 ),
             ] {
                 add(format!("{root}/{key}"), label, hint, Kind::Text);
             }
             add(
                 format!("{root}/clear_api_key"),
-                "清除已保存的密钥",
-                "清除操作加入草稿，保存后生效；输入新密钥会取消清除",
+                crate::i18n::label("deerflow.models.clear_saved_key"),
+                crate::i18n::label("deerflow.models.clear_key_hint"),
                 Kind::Bool,
             );
             add(
                 format!("{root}/provider"),
-                "模型提供商",
-                "使用已接入的 Go 模型适配器",
-                Kind::Choice(&[("openai", "OpenAI 兼容")]),
+                crate::i18n::label("deerflow.models.provider"),
+                crate::i18n::label("deerflow.models.provider_hint"),
+                Kind::Choice(&[("openai", "deerflow.models.compatible")]),
             );
             add(
                 format!("{root}/api"),
-                "接口协议",
-                "自动使用 Chat Completions；支持 Responses 的服务也可显式选择该接口。",
+                crate::i18n::label("deerflow.models.protocol"),
+                crate::i18n::label("deerflow.models.protocol_hint"),
                 Kind::Choice(&[
-                    ("auto", "自动（沿用提供商默认）"),
-                    ("chat_completions", "Chat Completions"),
-                    ("responses", "Responses"),
+                    ("auto", "deerflow.models.protocol_auto"),
+                    ("chat_completions", "deerflow.models.api_chat_completions"),
+                    ("responses", "deerflow.models.api_responses"),
                 ]),
             );
             add(
                 format!("{root}/supports_vision"),
-                "支持图片输入",
-                "请按服务商实际能力设置",
+                crate::i18n::label("deerflow.models.vision"),
+                crate::i18n::label("deerflow.models.provider_capability_hint"),
                 Kind::Bool,
             );
             add(
                 format!("{root}/supports_audio"),
-                "支持音频输入",
-                "通过兼容 OpenAI Chat Completions 的音频模型发送 WAV 或 MP3",
+                crate::i18n::label("deerflow.models.audio"),
+                crate::i18n::label("deerflow.models.audio_hint"),
                 Kind::Bool,
             );
             add(
                 format!("{root}/supports_image_generation"),
-                "启用 Responses 图片生成",
+                crate::i18n::label("deerflow.models.image_generation"),
                 &image_generation_capability::setting_hint(&doc["models"][state.selected_model]),
                 Kind::Bool,
             );
             add(
                 format!("{root}/context_window"),
-                "上下文窗口",
-                "Token 数；0 使用模型/宿主默认",
+                crate::i18n::label("deerflow.models.context"),
+                crate::i18n::label("deerflow.models.context_hint"),
                 Kind::Integer,
             );
             add(
                 format!("{root}/max_output_tokens"),
-                "本模型单次输出额度",
-                "0 使用此模型的服务输出上限。可以指定更小的额度，包含服务计入输出的推理 tokens。保存并重启后生效。",
+                crate::i18n::label("deerflow.models.output_limit"),
+                crate::i18n::label("deerflow.models.output_limit_hint"),
                 Kind::Integer,
             );
             add(
                 format!("{root}/max_supported_output_tokens"),
-                "服务支持的最大输出",
-                "来自当前供应商的模型信息，也可按服务文档填写。0 表示未知，此时可填写本模型的输出额度或使用服务默认值。",
+                crate::i18n::label("deerflow.models.service_limit"),
+                crate::i18n::label("deerflow.models.service_limit_hint"),
                 Kind::Integer,
             );
             add(
                 format!("{root}/reasoning_efforts"),
-                "支持的推理强度",
-                "每行填写一个该模型支持的档位，可用值为 low、medium、high、xhigh、max。保存并应用后可在会话中选择。留空隐藏选择器。此设置适用于 OpenAI 兼容接口。",
+                crate::i18n::label("deerflow.models.effort"),
+                crate::i18n::label("deerflow.models.effort_hint"),
                 Kind::Names,
             );
             add(
                 format!("{root}/thinking_parameter"),
-                "思考模式接口（高级）",
-                "独立于推理强度。仅声明实际支持开关的接口；共用 reasoning_effort 的接口关闭发送 none，开启前须明确选择强度，不能将默认或低档当成关闭。",
+                crate::i18n::label("deerflow.models.thinking_api"),
+                crate::i18n::label("deerflow.models.thinking_api_hint"),
                 Kind::Choice(&[
-                    ("", "未配置能力"),
-                    ("unsupported", "已确认不支持切换"),
-                    ("enable_thinking", "enable_thinking 布尔值"),
-                    ("thinking_type", "thinking.type enabled / disabled"),
-                    ("reasoning_effort", "reasoning_effort 档位 / none"),
+                    ("", "deerflow.models.capability_unset"),
+                    ("unsupported", "deerflow.models.capability_unsupported"),
+                    ("enable_thinking", "deerflow.models.boolean"),
+                    ("thinking_type", "deerflow.models.api_thinking_type"),
+                    ("reasoning_effort", "deerflow.models.effort_none"),
                 ]),
             );
             add(
                 format!("{root}/output_token_parameter"),
-                "输出上限参数（高级）",
-                "Responses 必须选自动，使用 max_output_tokens。Chat Completions 通常选自动；腾讯 Copilot 使用 max_tokens，其余默认 max_completion_tokens。未知网关按实测覆盖，与推理强度无关。",
+                crate::i18n::label("deerflow.models.limit_parameter"),
+                crate::i18n::label("deerflow.models.limit_parameter_hint"),
                 Kind::Choice(&[
-                    ("auto", "自动选择"),
-                    ("max_tokens", "max_tokens"),
-                    ("max_completion_tokens", "max_completion_tokens"),
+                    ("auto", "deerflow.models.automatic"),
+                    ("max_tokens", "deerflow.models.api_max_tokens"),
+                    ("max_completion_tokens", "deerflow.models.api_max_completion_tokens"),
                 ]),
             );
         }
         Section::Agents => {
             add(
                 "/subagents/enabled".into(),
-                "允许子代理",
-                "主机默认开关；显式 CLI 参数优先。主机实际关闭后，会话无法开启",
+                crate::i18n::label("deerflow.agents.enabled"),
+                crate::i18n::label("deerflow.agents.enabled_hint"),
                 Kind::Bool,
             );
             add(
                 "/subagents/max_concurrent".into(),
-                "每根任务子代理并发数",
-                "1–64；前后台与各层共享",
+                crate::i18n::label("deerflow.agents.concurrency"),
+                crate::i18n::label("deerflow.agents.concurrency_hint"),
                 Kind::Integer,
             );
             for (key, label, hint, kind) in [
                 (
                     "timeout_seconds",
-                    "默认角色执行时限（秒）",
-                    "留空或 0 默认不限时，支持跨天；正数显式限时，仍受父任务剩余预算限制",
+                    crate::i18n::label("deerflow.agents.role_timeout"),
+                    crate::i18n::label("deerflow.agents.role_timeout_hint"),
                     Kind::OptionalNumber,
                 ),
                 (
                     "max_depth",
-                    "委派层数",
-                    "留空使用 1；支持 1–3 层",
+                    crate::i18n::label("deerflow.agents.depth"),
+                    crate::i18n::label("deerflow.agents.depth_hint"),
                     Kind::OptionalInteger,
                 ),
                 (
                     "background_workers",
-                    "后台执行槽数",
-                    "留空使用宿主默认；1–64",
+                    crate::i18n::label("deerflow.agents.slots"),
+                    crate::i18n::label("deerflow.agents.slots_hint"),
                     Kind::OptionalInteger,
                 ),
                 (
                     "max_tasks_per_root",
-                    "每根任务子任务数上限",
-                    "留空继承宿主默认；1–10000",
+                    crate::i18n::label("deerflow.agents.child_limit"),
+                    crate::i18n::label("deerflow.agents.child_limit_hint"),
                     Kind::OptionalInteger,
                 ),
                 (
                     "auto_continue",
-                    "自动处理子任务结果",
-                    "有当前授权连接且父会话空闲时继续；不能自动批准工具",
+                    crate::i18n::label("deerflow.agents.auto_continue"),
+                    crate::i18n::label("deerflow.agents.auto_continue_hint"),
                     Kind::Bool,
                 ),
                 (
                     "max_auto_continuations",
-                    "最多自动续跑次数",
-                    "留空使用 10；0–1000，0 表示不创建自动新运行",
+                    crate::i18n::label("deerflow.agents.resume_limit"),
+                    crate::i18n::label("deerflow.agents.resume_limit_hint"),
                     Kind::OptionalInteger,
                 ),
             ] {
@@ -2047,44 +2097,44 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
         Section::Memory => {
             add(
                 "/runtime/memory_scope".into(),
-                "记忆作用域",
-                "自动提取写入此本地范围；读取时可附加全局记忆",
+                crate::i18n::label("deerflow.memory.scope"),
+                crate::i18n::label("deerflow.memory.scope_hint"),
                 Kind::Choice(&[
-                    ("workspace", "项目"),
-                    ("session", "单个会话"),
-                    ("global", "全局与项目"),
+                    ("workspace", "deerflow.memory.project"),
+                    ("session", "deerflow.memory.chat"),
+                    ("global", "deerflow.memory.global_project"),
                 ]),
             );
             for (key, label, hint, kind) in [
                 (
                     "enabled",
-                    "启用长期记忆",
-                    "使用 Go Harness 的本地记忆存储",
+                    crate::i18n::label("deerflow.memory.enable"),
+                    crate::i18n::label("deerflow.memory.enable_hint"),
                     Kind::Bool,
                 ),
                 (
                     "include_global",
-                    "读取全局记忆",
-                    "跨项目、会话和模型共享；自动提取仍写入本地范围",
+                    crate::i18n::label("deerflow.memory.read_global"),
+                    crate::i18n::label("deerflow.memory.read_global_hint"),
                     Kind::Bool,
                 ),
                 (
                     "injection_enabled",
-                    "自动注入记忆",
-                    "在会话上下文中使用已有记忆",
+                    crate::i18n::label("deerflow.memory.inject"),
+                    crate::i18n::label("deerflow.memory.inject_hint"),
                     Kind::Bool,
                 ),
                 (
                     "retrieval_enabled",
-                    "检索记忆",
-                    "按相关度检索；关闭后仍可注入有界的已有记忆",
+                    crate::i18n::label("deerflow.memory.retrieve"),
+                    crate::i18n::label("deerflow.memory.retrieve_hint"),
                     Kind::Bool,
                 ),
                 (
                     "mode",
-                    "记忆接入方式",
-                    "工具模式要求启用检索",
-                    Kind::Choice(&[("middleware", "自动中间件"), ("tool", "工具调用")]),
+                    crate::i18n::label("deerflow.memory.mode"),
+                    crate::i18n::label("deerflow.memory.mode_hint"),
+                    Kind::Choice(&[("middleware", "deerflow.memory.middleware"), ("tool", "deerflow.memory.tool")]),
                 ),
             ] {
                 add(format!("/memory/{key}"), label, hint, kind);
@@ -2093,29 +2143,29 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
         Section::Tools => {
             add(
                 "/runtime/permission_mode".into(),
-                "工具审批",
-                "选择需要请求用户批准的范围",
+                crate::i18n::label("deerflow.tools.approval"),
+                crate::i18n::label("deerflow.tools.approval_hint"),
                 Kind::Choice(&[
-                    ("all", "每次调用"),
-                    ("dangerous", "危险操作"),
-                    ("off", "不请求审批"),
+                    ("all", "deerflow.tools.always"),
+                    ("dangerous", "deerflow.tools.dangerous"),
+                    ("off", "deerflow.tools.never"),
                 ]),
             );
             for (path, label, hint) in [
                 (
                     "/runtime/enable_bash",
-                    "启用命令工具",
-                    "允许智能体调用命令工具；Go 后端在 Windows 使用 PowerShell",
+                    crate::i18n::label("deerflow.tools.commands"),
+                    crate::i18n::label("deerflow.tools.commands_hint"),
                 ),
                 (
                     "/sandbox/allow_host_bash",
-                    "允许主机命令",
-                    "允许在本机运行命令",
+                    crate::i18n::label("deerflow.tools.host_commands"),
+                    crate::i18n::label("deerflow.tools.host_commands_hint"),
                 ),
                 (
                     "/sandbox/allow_host_tools",
-                    "允许主机工具",
-                    "允许访问本机工具能力",
+                    crate::i18n::label("deerflow.tools.host_tools"),
+                    crate::i18n::label("deerflow.tools.host_tools_hint"),
                 ),
             ] {
                 add(path.into(), label, hint, Kind::Bool);
@@ -2123,14 +2173,14 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
 
             add(
                 "/runtime/tool_allowlist".into(),
-                "工具允许列表",
-                "每行一个名称；留空表示不限制，[] 表示不允许任何工具",
+                crate::i18n::label("deerflow.tools.allowlist"),
+                crate::i18n::label("deerflow.tools.allowlist_hint"),
                 Kind::Names,
             );
             add(
                 "/runtime/tool_denylist".into(),
-                "工具拒绝列表",
-                "每行一个名称；留空或 [] 表示不额外拒绝",
+                crate::i18n::label("deerflow.tools.denylist"),
+                crate::i18n::label("deerflow.tools.denylist_hint"),
                 Kind::Names,
             );
             fields.extend(tools::fields(doc, state.selected_tool));
@@ -2139,45 +2189,45 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
             for (key, label, hint, kind) in [
                 (
                     "model_name",
-                    "覆盖默认聊天模型",
-                    "默认继承常用页的默认模型，也可单独指定；显式值优先",
+                    crate::i18n::label("deerflow.runtime.override_model"),
+                    crate::i18n::label("deerflow.runtime.override_model_hint"),
                     Kind::InheritableConfiguredModelReference,
                 ),
                 (
                     "max_active_connections",
-                    "最大连接数",
+                    crate::i18n::label("deerflow.runtime.max_connections"),
                     "1–128",
                     Kind::Integer,
                 ),
-                ("max_active_runs", "同时运行任务数", "1–128", Kind::Integer),
+                ("max_active_runs", crate::i18n::label("deerflow.runtime.max_tasks"), "1–128", Kind::Integer),
                 (
                     "max_run_tokens",
-                    "任务累计 Token 上限",
-                    "主任务与子代理共享；0 不设累计限额。重启后用于新任务，已有任务保留原预算与用量。",
+                    crate::i18n::label("deerflow.runtime.token_limit"),
+                    crate::i18n::label("deerflow.runtime.token_hint"),
                     Kind::Integer,
                 ),
                 (
                     "max_model_calls",
-                    "任务模型调用上限",
-                    "主任务与子代理共享；0 不限次数。重启后用于新任务。",
+                    crate::i18n::label("deerflow.runtime.model_limit"),
+                    crate::i18n::label("deerflow.runtime.model_hint"),
                     Kind::Integer,
                 ),
                 (
                     "max_tool_calls",
-                    "任务工具调用上限",
-                    "主任务与子代理共享，失败调用也计入；0 不限次数。重启后用于新任务。",
+                    crate::i18n::label("deerflow.runtime.tool_limit"),
+                    crate::i18n::label("deerflow.runtime.tool_hint"),
                     Kind::Integer,
                 ),
                 (
                     "run_timeout_seconds",
-                    "任务总执行时限（秒）",
-                    "0 默认不限时，支持跨天；正数显式限时，最多 315360000 秒。保留手动停止、工具与连接超时。",
+                    crate::i18n::label("deerflow.runtime.timeout"),
+                    crate::i18n::label("deerflow.runtime.timeout_hint"),
                     Kind::Number,
                 ),
                 (
                     "queue_timeout_seconds",
-                    "排队超时（秒）",
-                    "0 默认不限时；正数显式限制等待，最多 315360000 秒",
+                    crate::i18n::label("deerflow.runtime.queue_timeout"),
+                    crate::i18n::label("deerflow.runtime.queue_timeout_hint"),
                     Kind::Number,
                 ),
             ] {
@@ -2186,8 +2236,8 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
             {
                 add(
                     "/runtime/prompt_overlay".into(),
-                    "附加系统指令",
-                    "在默认指令上追加，最多 65536 个字符",
+                    crate::i18n::label("deerflow.runtime.extra_instructions"),
+                    crate::i18n::label("deerflow.runtime.extra_instructions_hint"),
                     Kind::Multiline,
                 );
             }
@@ -2340,37 +2390,37 @@ impl Waku {
         let invalid = !state.errors.is_empty();
         let loaded = state.draft.is_some();
         let running_text = match state.service_phase() {
-            DeerFlowServicePhase::Unknown => "正在读取服务状态",
-            DeerFlowServicePhase::Starting => "正在启动 ACP 服务",
-            DeerFlowServicePhase::Warming => "ACP 已连接，正在预热 Agent",
-            DeerFlowServicePhase::Ready => "ACP 服务已就绪",
-            DeerFlowServicePhase::Applying => "等待任务完成后应用配置",
-            DeerFlowServicePhase::Stopping => "正在停止 ACP 服务",
+            DeerFlowServicePhase::Unknown => crate::i18n::label("deerflow.settings.loading_status"),
+            DeerFlowServicePhase::Starting => crate::i18n::label("deerflow.settings.starting_acp"),
+            DeerFlowServicePhase::Warming => crate::i18n::label("deerflow.settings.warming_agent"),
+            DeerFlowServicePhase::Ready => crate::i18n::label("deerflow.settings.service_ready"),
+            DeerFlowServicePhase::Applying => crate::i18n::label("deerflow.settings.waiting_to_apply"),
+            DeerFlowServicePhase::Stopping => crate::i18n::label("deerflow.settings.stopping_acp"),
             DeerFlowServicePhase::Failed => {
                 if state.startup_failed() {
-                    "ACP 服务启动失败"
+                    crate::i18n::label("deerflow.settings.service_failed")
                 } else {
-                    "ACP 配置应用失败"
+                    crate::i18n::label("deerflow.settings.apply_acp_failed")
                 }
             }
-            DeerFlowServicePhase::Stopped => "服务未启动",
+            DeerFlowServicePhase::Stopped => crate::i18n::label("deerflow.settings.service_stopped"),
         };
         let edit_text = if let Some(operation) = state.pending.as_deref() {
             match operation {
-                "save" | "save-and-apply" => "正在保存…",
-                "snapshot" => "正在加载…",
-                "validate" => "正在校验…",
-                "test-model" => "正在测试模型…",
-                "test-acp-agent" => "正在测试外部 ACP 连接…",
-                "test-network" => "正在测试代理连接…",
-                _ => "正在处理…",
+                "save" | "save-and-apply" => crate::i18n::label("common.saving"),
+                "snapshot" => crate::i18n::label("common.loading_data"),
+                "validate" => crate::i18n::label("deerflow.settings.validating"),
+                "test-model" => crate::i18n::label("deerflow.settings.testing_model"),
+                "test-acp-agent" => crate::i18n::label("deerflow.settings.testing_acp"),
+                "test-network" => crate::i18n::label("deerflow.settings.testing_proxy"),
+                _ => crate::i18n::label("common.processing"),
             }
         } else if state.dirty {
-            "有未保存的更改"
+            crate::i18n::label("deerflow.settings.unsaved")
         } else if state.needs_apply {
-            "配置已保存，尚未应用"
+            crate::i18n::label("deerflow.settings.pending_apply")
         } else {
-            "更改已保存"
+            crate::i18n::label("deerflow.settings.saved")
         };
         let mut body = div().child(
             div()
@@ -2389,9 +2439,9 @@ impl Waku {
                     bar.child(df_button(
                         "df-settings-more",
                         if state.show_more {
-                            "收起更多操作"
+                            crate::i18n::label("deerflow.settings.less")
                         } else {
-                            "更多操作"
+                            crate::i18n::label("deerflow.settings.more")
                         },
                         busy,
                         state.show_more,
@@ -2413,7 +2463,7 @@ impl Waku {
                         .gap(px(6.0))
                         .child(df_button(
                             "df-validate",
-                            "校验草稿",
+                            crate::i18n::label("deerflow.settings.validate"),
                             !editable || invalid,
                             false,
                             theme,
@@ -2422,7 +2472,7 @@ impl Waku {
                         ))
                         .child(df_button(
                             "df-reload",
-                            "重新读取配置",
+                            crate::i18n::label("deerflow.settings.reload"),
                             busy || state.editing_locked(),
                             false,
                             theme,
@@ -2439,7 +2489,7 @@ impl Waku {
                         .when(state.applying(), |actions| {
                             actions.child(df_button(
                                 "df-cancel-apply",
-                                "取消等待",
+                                crate::i18n::label("deerflow.settings.cancel_wait"),
                                 busy,
                                 false,
                                 theme,
@@ -2452,7 +2502,7 @@ impl Waku {
         }
         if let Some(issue) = &state.settings_contract.issue {
             body = body.child(df_group(theme).child(df_label(
-                "部分配置暂为只读",
+                crate::i18n::label("deerflow.settings.read_only"),
                 issue.clone(),
                 theme,
             )));
@@ -2468,29 +2518,29 @@ impl Waku {
                 .as_str()
                 .unwrap_or("")
                 .to_owned();
-            let summary = format!(
-                "原 ACP 开关：{}，原角色开关：{}；合并后的启用值：{}，并发上限：{}。保存时备份原配置，写入 eino-harness-v1 并删除两个旧 ACP 字段。下方草稿可继续调整。",
-                migration["legacy_local_enabled"],
-                migration["legacy_role_enabled"],
-                migration["enabled"],
-                migration["max_concurrent"]
-            );
+            let summary = tr!(
+                    "deerflow.settings.migration_summary",
+                    acp = migration["legacy_local_enabled"],
+                    roles = migration["legacy_role_enabled"],
+                    enabled = migration["enabled"],
+                    limit = migration["max_concurrent"]
+                );
             body = body.child(
                 df_group(theme)
-                    .child(df_label("子代理配置格式迁移", summary, theme))
+                    .child(df_label(crate::i18n::label("deerflow.settings.migration_title"), summary, theme))
                     .child(df_label(
-                        "命令行优先级",
+                        crate::i18n::label("deerflow.settings.cli_priority"),
                         migration["cli_note"]
                             .as_str()
-                            .unwrap_or("请检查自定义启动参数。"),
+                            .unwrap_or(crate::i18n::label("deerflow.settings.check_arguments")),
                         theme,
                     ))
                     .child(df_button(
                         "df-config-migration-ack",
                         if confirmed {
-                            "已确认，保存时执行迁移"
+                            crate::i18n::label("deerflow.settings.migration_confirmed")
                         } else {
-                            "确认转换及 CLI 优先级变化"
+                            crate::i18n::label("deerflow.settings.confirm_migration")
                         },
                         !state.can_edit_field("/config_migration_ack")
                             || confirmed
@@ -2506,10 +2556,10 @@ impl Waku {
         }
         if let Some(issue) = state.draft.as_ref().and_then(portable_issue) {
             let mut migration = df_group(theme)
-                .child(df_label("已有配置需要确认迁移", issue, theme))
+                .child(df_label(crate::i18n::label("deerflow.settings.migration_required"), issue, theme))
                 .child(df_label(
-                    "原配置尚未修改",
-                    "转换会在草稿中固定本地执行环境，并移除非本地沙箱参数；检查后再保存。",
+                    crate::i18n::label("deerflow.settings.original_unchanged"),
+                    crate::i18n::label("deerflow.settings.convert_hint"),
                     theme,
                 ));
             if state.confirm_portable {
@@ -2519,7 +2569,7 @@ impl Waku {
                         .gap(px(6.0))
                         .child(df_button(
                             "df-portable-confirm",
-                            "确认转换草稿",
+                            crate::i18n::label("deerflow.settings.convert_confirm"),
                             busy,
                             false,
                             theme,
@@ -2538,7 +2588,7 @@ impl Waku {
                         ))
                         .child(df_button(
                             "df-portable-cancel",
-                            "取消",
+                            crate::i18n::label("common.cancel"),
                             busy,
                             false,
                             theme,
@@ -2552,7 +2602,7 @@ impl Waku {
             } else {
                 migration = migration.child(df_button(
                     "df-portable-review",
-                    "转换为本地便携配置…",
+                    crate::i18n::label("deerflow.settings.convert"),
                     busy,
                     false,
                     theme,
@@ -2569,8 +2619,8 @@ impl Waku {
             body = body.child(
                 df_group(theme)
                     .child(df_label(
-                        "放弃未保存的更改？",
-                        "重新加载会以磁盘配置替换当前草稿。",
+                        crate::i18n::label("deerflow.settings.discard_title"),
+                        crate::i18n::label("deerflow.settings.discard_hint"),
                         theme,
                     ))
                     .child(
@@ -2579,7 +2629,7 @@ impl Waku {
                             .gap(px(8.0))
                             .child(df_button(
                                 "df-discard-confirm",
-                                "放弃并重新加载",
+                                crate::i18n::label("deerflow.settings.discard_reload"),
                                 busy,
                                 false,
                                 theme,
@@ -2588,7 +2638,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "df-discard-cancel",
-                                "继续编辑",
+                                crate::i18n::label("common.keep_editing"),
                                 busy,
                                 false,
                                 theme,
@@ -2616,14 +2666,14 @@ impl Waku {
             let request = request.clone();
             body = body.child(
                 df_group(theme)
-                    .child(df_label("确认执行操作？", description.clone(), theme))
+                    .child(df_label(crate::i18n::label("deerflow.settings.confirm_title"), description.clone(), theme))
                     .child(
                         div()
                             .flex()
                             .gap(px(6.0))
                             .child(df_button(
                                 "df-manage-confirm",
-                                "确认",
+                                crate::i18n::label("common.confirm_action"),
                                 busy || state.applying(),
                                 false,
                                 theme,
@@ -2641,7 +2691,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "df-manage-cancel",
-                                "取消",
+                                crate::i18n::label("common.cancel"),
                                 busy,
                                 false,
                                 theme,
@@ -2688,8 +2738,8 @@ impl Waku {
             && !state.providers.has_standalone_models;
         if state.section == Section::Overview && !state.applied_values.is_empty() {
             let mut effective = df_group(theme).child(df_label(
-                "当前运行值",
-                "由运行服务报告；已有任务保留创建时快照。",
+                crate::i18n::label("deerflow.settings.active_values"),
+                crate::i18n::label("deerflow.settings.active_hint"),
                 theme,
             ));
             for row in &state.applied_values {
@@ -2709,8 +2759,8 @@ impl Waku {
             Section::Overview => {
                 let mut group = df_group(theme)
                     .child(df_label(
-                        "运行服务",
-                        "打开桌面程序时会自动启动；也可在这里手动停止或重试。",
+                        crate::i18n::label("deerflow.settings.service"),
+                        crate::i18n::label("deerflow.settings.service_hint"),
                         theme,
                     ))
                     .child(
@@ -2720,7 +2770,7 @@ impl Waku {
                             .gap(px(6.0))
                             .child(df_button(
                                 "df-start",
-                                "启动服务",
+                                crate::i18n::label("deerflow.settings.start"),
                                 busy || state.applying()
                                     || state.status["running"].as_bool() == Some(true),
                                 false,
@@ -2730,7 +2780,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "df-stop",
-                                "停止服务",
+                                crate::i18n::label("deerflow.settings.stop"),
                                 busy || state.applying()
                                     || state.status["running"].as_bool() != Some(true)
                                     || state.status["active_operations"].as_u64().unwrap_or(0) > 0,
@@ -2741,7 +2791,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "df-status",
-                                "刷新状态",
+                                crate::i18n::label("deerflow.settings.refresh_status"),
                                 state.status_pending,
                                 false,
                                 theme,
@@ -2751,37 +2801,37 @@ impl Waku {
                     );
                 for (label, value) in [
                     (
-                        "服务诊断日志（启动后生成）",
+                        crate::i18n::label("deerflow.settings.logs"),
                         state.status["diagnostics_log"]["path"]
                             .as_str()
                             .or_else(|| state.status["diagnostics_directory"].as_str())
-                            .unwrap_or("尚未取得目录")
+                            .unwrap_or(crate::i18n::label("deerflow.settings.folder_unknown"))
                             .to_owned(),
                     ),
                     (
-                        "当前配置的默认模型",
+                        crate::i18n::label("deerflow.settings.default_model"),
                         evolution::default_model_label(doc),
                     ),
                     (
-                        "模型",
+                        crate::i18n::label("deerflow.settings.model"),
                         doc["models"].as_array().map_or(0, Vec::len).to_string(),
                     ),
                     (
-                        "子代理角色",
+                        crate::i18n::label("deerflow.settings.roles"),
                         doc["subagents"]["custom_agents"]
                             .as_object()
                             .map_or(2, |roles| 2 + roles.len())
                             .to_string(),
                     ),
                     (
-                        "活跃任务",
+                        crate::i18n::label("deerflow.settings.active"),
                         state.status["active_runs"]
                             .as_u64()
                             .unwrap_or(0)
                             .to_string(),
                     ),
                     (
-                        "等待任务",
+                        crate::i18n::label("deerflow.settings.waiting"),
                         state.status["queued_runs"]
                             .as_u64()
                             .unwrap_or(0)
@@ -2792,8 +2842,8 @@ impl Waku {
                 }
                 content = content.child(group);
                 let mut paths = df_group(theme).child(df_label(
-                    "便携数据",
-                    "配置、历史、记忆与产物保存在用户数据目录。",
+                    crate::i18n::label("deerflow.settings.portable"),
+                    crate::i18n::label("deerflow.settings.portable_hint"),
                     theme,
                 ));
                 if let Some(map) = doc["paths"].as_object() {
@@ -2810,8 +2860,8 @@ impl Waku {
             }
             Section::Models if empty_model_page => {
                 content = content.child(df_group(theme).child(df_label(
-                    "尚未添加供应商",
-                    "在左侧添加供应商，然后选择要使用的模型。",
+                    crate::i18n::label("deerflow.settings.no_provider"),
+                    crate::i18n::label("deerflow.settings.add_provider_hint"),
                     theme,
                 )));
             }
@@ -2822,7 +2872,7 @@ impl Waku {
                 let mut picker = div().flex().flex_col().gap(px(6.0));
                 for (index, item) in items.iter().enumerate() {
                     if provider_editor::linked(item) { continue; }
-                    let name = item["name"].as_str().unwrap_or("未命名");
+                    let name = item["name"].as_str().unwrap_or(crate::i18n::label("common.unnamed"));
                     let label = format!(
                         "{}{} · {} · {}",
                         item["display_name"]
@@ -2830,7 +2880,7 @@ impl Waku {
                             .filter(|value| !value.is_empty())
                             .unwrap_or(name),
                         if doc["default_model"].as_str() == Some(name) {
-                            " · 默认"
+                            crate::i18n::label("deerflow.settings.default_suffix")
                         } else {
                             ""
                         },
@@ -2865,7 +2915,7 @@ impl Waku {
                     .gap(px(6.0))
                     .child(df_button(
                         "df-add-item",
-                        "添加模型",
+                        crate::i18n::label("deerflow.settings.add_model"),
                         !state.can_edit_field("/models") || invalid,
                         false,
                         theme,
@@ -2874,7 +2924,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "df-remove-item",
-                        "从草稿移除",
+                        crate::i18n::label("deerflow.settings.remove_draft"),
                         !state.can_edit_field("/models") || invalid || items.len() <= 1 || items.get(selected).is_none_or(provider_editor::linked),
                         false,
                         theme,
@@ -2885,7 +2935,7 @@ impl Waku {
                     actions = actions
                         .child(df_button(
                             "df-model-default",
-                            "修改默认模型",
+                            crate::i18n::label("deerflow.settings.change_default"),
                             !state.can_edit_field("/default_model") || invalid,
                             false,
                             theme,
@@ -2894,7 +2944,7 @@ impl Waku {
                         ))
                         .child(df_button(
                             "df-model-test",
-                            "测试连接",
+                            crate::i18n::label("deerflow.settings.test_connection"),
                             !state.can_edit_field("/models") || invalid,
                             false,
                             theme,
@@ -2923,7 +2973,7 @@ impl Waku {
                             },
                         ));
                     actions = actions.child(df_button(
-                        "df-model-agent-test", "测试 Agent 能力", !state.can_edit_field("/models") || invalid, false, theme, cx,
+                        "df-model-agent-test", crate::i18n::label("deerflow.settings.test_agent"), !state.can_edit_field("/models") || invalid, false, theme, cx,
                         |this, _, cx| {
                             let index = this.deerflow_settings.selected_model;
                             if let Some(document) = &this.deerflow_settings.draft {
@@ -2940,7 +2990,7 @@ impl Waku {
                         div()
                             .text_size(sp(12.5))
                             .text_color(theme.text_tertiary)
-                            .child("名称在切换模型或保存时自动更新草稿引用，无需单独确认；密钥留空保留已有值。更换 provider 或 API 地址会清除旧凭据及原 provider 扩展。测试连接发送一次文本请求；Agent 能力测试最多两次请求，检查流式、工具调用及 usage，不执行工具。"),
+                            .child(crate::i18n::label("deerflow.settings.credentials_hint")),
                     ),
                 );
                 if items.get(selected).is_some_and(|model| !provider_editor::linked(model)) {
@@ -2954,8 +3004,8 @@ impl Waku {
             }
             Section::Memory => {
                 content = content.child(df_group(theme).child(df_label(
-                    "本地 DeerMem",
-                    "记忆管理器固定为 DeerMem，不依赖外部记忆服务。",
+                    crate::i18n::label("deerflow.settings.local_memory"),
+                    crate::i18n::label("deerflow.settings.local_hint"),
                     theme,
                 )));
                 content = content.child(self.render_deerflow_data(theme, cx));
@@ -2965,7 +3015,7 @@ impl Waku {
                     .child(self.render_deerflow_tools(theme, cx))
                     .child(df_button(
                         "df-tools-mcp",
-                        "管理 MCP 服务器",
+                        crate::i18n::label("deerflow.settings.manage_mcp"),
                         busy,
                         false,
                         theme,
@@ -3007,13 +3057,13 @@ impl Waku {
                 .rsplit_once('/')
                 .and_then(|(root, _)| state.draft.as_ref().and_then(|doc| doc.pointer(root)));
             let credential_state = if model.is_some_and(|model| model["clear_api_key"] == true) {
-                "待清除"
+                crate::i18n::label("deerflow.settings.pending_clear")
             } else if current.as_str().is_some_and(|key| !key.is_empty()) {
-                "已填写"
+                crate::i18n::label("deerflow.settings.filled")
             } else if model.is_some_and(|model| model["api_key_configured"] == true) {
-                "已配置"
+                crate::i18n::label("common.configured")
             } else {
-                "未配置"
+                crate::i18n::label("common.unconfigured")
             };
             format!("{} · {credential_state}", field.label)
         } else {
@@ -3028,9 +3078,9 @@ impl Waku {
                 row = row.items_center().child(label).child(df_button(
                     SharedString::from(format!("df-clear-key-{path}")),
                     if clearing {
-                        "取消清除"
+                        crate::i18n::label("deerflow.settings.cancel_clear")
                     } else {
-                        "清除密钥"
+                        crate::i18n::label("deerflow.settings.clear_key")
                     },
                     !state.can_edit_field(&path),
                     clearing,
@@ -3043,7 +3093,7 @@ impl Waku {
                         div()
                             .text_size(sp(12.0))
                             .text_color(theme.text_secondary)
-                            .child("保存后清除"),
+                            .child(crate::i18n::label("deerflow.settings.clear_on_save")),
                     );
                 }
             }
@@ -3076,7 +3126,7 @@ impl Waku {
                     let value = *value;
                     options = options.child(df_button(
                         SharedString::from(format!("df-choice-{path}-{value}")),
-                        *caption,
+                        crate::i18n::label(caption),
                         !state.can_edit_field(&path),
                         selected,
                         theme,
@@ -3106,14 +3156,14 @@ impl Waku {
             Kind::OptionalBool | Kind::ModelReference | Kind::InheritableConfiguredModelReference => {
                 let options: Vec<(Value, String)> = if matches!(field.kind, Kind::OptionalBool) {
                     vec![
-                        (Value::Null, "继承".into()),
-                        (json!(true), "开启".into()),
-                        (json!(false), "关闭".into()),
+                        (Value::Null, crate::i18n::label("common.inherit").into()),
+                        (json!(true), crate::i18n::label("common.enabled_option").into()),
+                        (json!(false), crate::i18n::label("common.disabled_option").into()),
                     ]
                 } else {
                     let first = match field.kind {
-                        Kind::InheritableConfiguredModelReference => (Value::Null, "继承默认模型"),
-                        _ => (Value::Null, "继承父模型"),
+                        Kind::InheritableConfiguredModelReference => (Value::Null, crate::i18n::label("deerflow.settings.inherit_default")),
+                        _ => (Value::Null, crate::i18n::label("deerflow.settings.inherit_parent")),
                     };
                     evolution::model_options(state.draft.as_ref().unwrap_or(&Value::Null), first)
                 };
@@ -3314,13 +3364,13 @@ fn delete_deerflow_history(
             },
         )? {
             ResponsePayload::DeerFlow { data } => Ok(data),
-            _ => anyhow::bail!("会话管理返回了无法识别的响应"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.history.invalid_response")),
         }
     };
     let phase = |data: &Value| -> anyhow::Result<Value> {
         let sessions = data["sessions"]
             .as_array()
-            .ok_or_else(|| anyhow::anyhow!("会话列表响应不完整，请重试"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.history.incomplete_list")))?;
         Ok(sessions
             .iter()
             .find(|session| session["session_id"] == native_id)
@@ -3329,11 +3379,11 @@ fn delete_deerflow_history(
     };
     let current = phase(&manage(&mut request, json!({"operation":"session.list"}))?)?;
     if !deletable_phase(&current) {
-        anyhow::bail!("会话正在执行或切换连接，请先停止任务后再删除");
+        anyhow::bail!(crate::i18n::label("deerflow.history.busy_stop"));
     }
     if !current.is_null() {
         if !owns_connection {
-            anyhow::bail!("会话仍连接其他客户端，请先在该客户端关闭会话后重试");
+            anyhow::bail!(crate::i18n::label("deerflow.history.other_client"));
         }
         close();
         let mut released = false;
@@ -3344,12 +3394,12 @@ fn delete_deerflow_history(
                 break;
             }
             if !matches!(current.as_str(), Some("idle" | "disconnecting")) {
-                anyhow::bail!("会话状态已变化，请刷新列表后重试");
+                anyhow::bail!(crate::i18n::label("deerflow.history.state_changed"));
             }
             wait();
         }
         if !released {
-            anyhow::bail!("会话连接尚未释放，历史记录已保留，请稍后重试");
+            anyhow::bail!(crate::i18n::label("deerflow.history.not_released"));
         }
     }
     let deleted = manage(
@@ -3360,13 +3410,13 @@ fn delete_deerflow_history(
         .as_array()
         .is_some_and(|ids| ids.iter().any(|id| id == native_id))
     {
-        anyhow::bail!("服务未确认删除该会话，列表记录已保留，请重试");
+        anyhow::bail!(crate::i18n::label("deerflow.history.delete_unconfirmed"));
     }
     for id in local_ids {
         match request(*id, Command::RemoveSession) {
             Ok(ResponsePayload::Ack) => {}
-            Ok(_) => anyhow::bail!("历史已删除，但桌面列表清理未确认，请重试"),
-            Err(error) => anyhow::bail!("历史已删除，但桌面列表清理失败，请重试：{error}"),
+            Ok(_) => anyhow::bail!(crate::i18n::label("deerflow.history.cleanup_unconfirmed")),
+            Err(error) => anyhow::bail!(tr!("deerflow.history.cleanup_failed", error = error)),
         }
     }
     Ok(())
@@ -3484,7 +3534,7 @@ mod deletion_tests {
             || closes += 1,
             || *waits.borrow_mut() += 1,
         );
-        assert!(result.unwrap_err().to_string().contains("尚未释放"));
+        assert!(result.unwrap_err().to_string().contains("connection is still active"));
         assert_eq!(closes, 1);
         assert_eq!(*waits.borrow(), 40);
     }
@@ -3509,7 +3559,7 @@ mod deletion_tests {
             || panic!("must not wait"),
         );
         let error = result.unwrap_err().to_string();
-        assert!(error.contains("桌面列表清理失败"));
+        assert!(error.contains("Could not update the desktop list"));
         assert!(error.contains("disk full"));
     }
 }
@@ -3536,7 +3586,7 @@ impl Waku {
                 || self.idle_runtime_starts.contains(&session.id)
                 || self.response_fork_preparations.contains_key(&session.id)
         }) {
-            return Err("会话正在执行或有排队任务，请先停止任务后再删除。");
+            return Err(crate::i18n::label("deerflow.history.busy_queue"));
         }
         Ok(sessions.iter().map(|session| session.id).collect())
     }
@@ -3560,7 +3610,7 @@ impl Waku {
         self.deerflow_settings.pending = Some("delete-session".into());
         self.deerflow_settings.confirm_manage = None;
         self.deerflow_settings.error = None;
-        self.deerflow_settings.notice = Some("正在释放会话连接并删除历史…".into());
+        self.deerflow_settings.notice = Some(crate::i18n::label("deerflow.history.deleting").into());
         self.deerflow_freeze_inputs(cx);
         let daemon = self.daemon.client();
         cx.spawn(async move |this, cx| {
@@ -3595,7 +3645,7 @@ impl Waku {
                         this.deerflow_settings.memory_data = Value::Null;
                         this.deerflow_request("manage", json!({"operation":"session.list"}), cx);
                         this.deerflow_settings.notice =
-                            Some("会话及历史已删除，产物文件保留。".into());
+                            Some(crate::i18n::label("deerflow.history.deleted").into());
                     }
                     Err(error) => {
                         this.deerflow_settings.notice = None;
@@ -3618,7 +3668,7 @@ impl Waku {
                 if data["session_id"] == request["session_id"] {
                     self.deerflow_settings.diagnostic_data = data;
                 } else {
-                    self.deerflow_settings.error = Some("诊断会话发生变化，请重新查询。".into());
+                    self.deerflow_settings.error = Some(crate::i18n::label("deerflow.history.diagnostic_changed").into());
                 }
             }
             "session.list" => {
@@ -3635,10 +3685,10 @@ impl Waku {
                 self.deerflow_settings.memory_data = data;
                 self.deerflow_settings.memory_page = 0;
                 if operation == "memory.delete" {
-                    self.deerflow_settings.notice = Some("所选记忆事实已删除。".into());
+                    self.deerflow_settings.notice = Some(crate::i18n::label("deerflow.history.fact_deleted").into());
                 } else if operation == "memory.promote" {
                     self.deerflow_settings.notice =
-                        Some("已复制到全局记忆，原事实保留。切换到全局可查看。".into());
+                        Some(crate::i18n::label("deerflow.history.promoted").into());
                 }
             }
             "proposal.list" | "proposal.history" => {
@@ -3675,7 +3725,7 @@ impl Waku {
                         return;
                     }
                 };
-                let diff = data["diff"].as_str().unwrap_or("暂无差异").to_owned();
+                let diff = data["diff"].as_str().unwrap_or(crate::i18n::label("deerflow.settings.no_diff")).to_owned();
                 self.deerflow_settings
                     .proposal_diff
                     .update(cx, |input, cx| input.set_content(diff, cx));
@@ -3705,8 +3755,8 @@ impl Waku {
                     cx,
                 );
                 self.deerflow_settings.notice = Some(if operation == "proposal.review_retry" {
-                    "已为原始内容创建验证重试候选；旧失败记录保留，可在技能管理中查看验证结果和处理状态。"
-                } else { "已基于当前目录提交新的候选；请查看新的验证结果和处理状态，旧验证结果不会转移。" }.into());
+                    crate::i18n::label("deerflow.settings.skill_retry_created")
+                } else { crate::i18n::label("deerflow.settings.skill_resubmitted") }.into());
             }
             "proposal.approve"
             | "proposal.publish_retry"
@@ -3734,13 +3784,13 @@ impl Waku {
                         "proposal.approve" | "proposal.publish_retry" => {
                             publication_state::notice(&data["proposal"])
                         }
-                        "proposal.reject" => "提案已拒绝。",
-                        _ => "技能版本已回滚，并创建了新修订记录。",
+                        "proposal.reject" => crate::i18n::label("deerflow.settings.skill_rejected"),
+                        _ => crate::i18n::label("deerflow.settings.skill_rolled_back"),
                     }
                     .into(),
                 );
             }
-            _ => self.deerflow_settings.notice = Some("操作已完成。".into()),
+            _ => self.deerflow_settings.notice = Some(crate::i18n::label("common.completed_action").into()),
         }
     }
 
@@ -3758,7 +3808,7 @@ impl Waku {
             self.deerflow_request("manage", request, cx);
         } else {
             self.deerflow_settings.notice =
-                Some("请选择一个历史会话，以确定项目或会话范围。".into());
+                Some(crate::i18n::label("deerflow.history.select_history").into());
             cx.notify();
         }
     }
@@ -3788,13 +3838,13 @@ impl Waku {
             state.busy() || state.applying() || state.status["running"].as_bool() != Some(true);
         let mut group = df_group(theme)
             .child(df_label(
-                "会话与记忆数据",
-                "全局记忆跨项目共享；项目和会话记忆通过下方历史会话定位。",
+                crate::i18n::label("deerflow.history.history_title"),
+                crate::i18n::label("deerflow.history.history_hint"),
                 theme,
             ))
             .child(div().flex().flex_wrap().gap(px(6.0)).child(df_button(
                 "df-sessions-load",
-                "加载会话列表",
+                crate::i18n::label("deerflow.history.load_chats"),
                 unavailable,
                 false,
                 theme,
@@ -3805,9 +3855,9 @@ impl Waku {
             )));
         let mut scope_controls = div().flex().flex_wrap().gap(px(6.0));
         for (scope, label) in [
-            ("global", "全局"),
-            ("workspace", "项目"),
-            ("session", "会话"),
+            ("global", crate::i18n::label("deerflow.history.global")),
+            ("workspace", crate::i18n::label("deerflow.memory.project")),
+            ("session", crate::i18n::label("deerflow.history.chat_scope")),
         ] {
             scope_controls = scope_controls.child(df_button(
                 SharedString::from(format!("df-memory-scope-{scope}")),
@@ -3821,7 +3871,7 @@ impl Waku {
         }
         scope_controls = scope_controls.child(df_button(
             "df-memory-refresh",
-            "刷新记忆",
+            crate::i18n::label("deerflow.history.refresh"),
             unavailable,
             false,
             theme,
@@ -3837,22 +3887,22 @@ impl Waku {
         let offset = state.session_page * page_size;
         if count > 0 {
             group = group.child(df_label(
-                "历史会话",
-                format!("共 {count} 个 · 第 {} 页", state.session_page + 1),
+                crate::i18n::label("deerflow.history.history"),
+                tr!("deerflow.history.page_count", count = count, page = state.session_page + 1),
                 theme,
             ));
             for session in state.sessions.iter().skip(offset).take(page_size) {
                 let id = session["session_id"].as_str().unwrap_or("").to_owned();
-                let title = session["title"].as_str().unwrap_or("未命名会话");
+                let title = session["title"].as_str().unwrap_or(crate::i18n::label("deerflow.history.untitled"));
                 let cwd = session["cwd"].as_str().unwrap_or("");
                 let status = if session["cleanup_eligible"].as_bool() == Some(true) {
-                    "符合过期清理条件"
+                    crate::i18n::label("deerflow.history.expired")
                 } else if session["phase"] == "idle" {
-                    "空闲，可删除；本桌面的连接会自动释放"
+                    crate::i18n::label("deerflow.history.idle")
                 } else if !session["phase"].is_null() {
-                    "正在执行或切换连接，请结束任务后再删除"
+                    crate::i18n::label("deerflow.history.busy")
                 } else {
-                    "保留"
+                    crate::i18n::label("deerflow.history.keep")
                 };
                 let memory_id = id.clone();
                 let diagnostic_id = id.clone();
@@ -3860,15 +3910,15 @@ impl Waku {
                 group = group.child(div().flex().flex_col().gap(px(8.0))
                     .child(df_label(title.to_owned(), format!("{cwd}\n{status}"), theme))
                     .child(div().flex().flex_wrap().gap(px(6.0))
-                        .child(df_button(SharedString::from(format!("df-memory-{id}")), "查看记忆", unavailable,
+                        .child(df_button(SharedString::from(format!("df-memory-{id}")), crate::i18n::label("deerflow.history.view"), unavailable,
                             state.selected_session.as_deref() == Some(id.as_str()), theme, cx,
                             move |this, _, cx| this.deerflow_select_memory(memory_id.clone(), cx)))
-                        .child(df_button(SharedString::from(format!("df-diagnostics-{id}")), "查看诊断", unavailable, false, theme, cx,
+                        .child(df_button(SharedString::from(format!("df-diagnostics-{id}")), crate::i18n::label("deerflow.history.view_diagnostics"), unavailable, false, theme, cx,
                             move |this, _, cx| this.deerflow_request("manage", json!({"operation":"session.diagnostics","session_id":diagnostic_id}), cx)))
-                        .child(df_button(SharedString::from(format!("df-session-delete-{id}")), "删除会话…", unavailable || !deletable_phase(&session["phase"]), false, theme, cx,
+                        .child(df_button(SharedString::from(format!("df-session-delete-{id}")), crate::i18n::label("deerflow.history.delete_chat"), unavailable || !deletable_phase(&session["phase"]), false, theme, cx,
                             move |this, _, cx| {
                                 this.deerflow_settings.confirm_manage = Some((
-                                    format!("永久删除会话 {delete_id} 及其历史。本桌面的空闲连接会自动释放，产物文件保留。"),
+                                    tr!("deerflow.history.confirm_delete_chat", delete_id = delete_id),
                                     json!({"operation":"session.delete","session_id":delete_id}),
                                 ));
                                 this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -3881,7 +3931,7 @@ impl Waku {
                     .gap(px(6.0))
                     .child(df_button(
                         "df-session-prev",
-                        "上一页",
+                        crate::i18n::label("common.previous_page"),
                         state.session_page == 0 || state.busy(),
                         false,
                         theme,
@@ -3894,7 +3944,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "df-session-next",
-                        "下一页",
+                        crate::i18n::label("common.next_page"),
                         offset + page_size >= count || state.busy(),
                         false,
                         theme,
@@ -3908,7 +3958,7 @@ impl Waku {
         }
         if !state.memory_data.is_null() {
             group = group.child(df_label(
-                "所选作用域的记忆",
+                crate::i18n::label("deerflow.history.selected_scope"),
                 format!(
                     "{} · {}",
                     state.memory_data["workspace"].as_str().unwrap_or(""),
@@ -3921,7 +3971,7 @@ impl Waku {
             if let Some(facts) = state.memory_data["memory"]["facts"].as_array() {
                 let offset = state.memory_page * page_size;
                 if facts.is_empty() {
-                    group = group.child(df_label("暂无记忆事实", "此作用域尚未保存事实。", theme));
+                    group = group.child(df_label(crate::i18n::label("deerflow.history.empty"), crate::i18n::label("deerflow.history.empty_hint"), theme));
                 }
                 for fact in facts.iter().skip(offset).take(page_size) {
                     let id = fact["id"].as_str().unwrap_or("").to_owned();
@@ -3938,15 +3988,13 @@ impl Waku {
                         revision,
                     ) {
                         let confirmation = if scope == "global" {
-                            format!(
-                                "删除全局记忆事实 {id}。所有项目后续读取都将不再使用此事实，已有项目副本保留。"
-                            )
+                            tr!("deerflow.history.confirm_global_delete", id = id)
                         } else {
-                            format!("删除当前范围中的记忆事实 {id}。其他范围的事实保留。")
+                            tr!("deerflow.history.confirm_scope_delete", id = id)
                         };
                         actions = actions.child(df_button(
                             SharedString::from(format!("df-fact-delete-{id}")),
-                            "删除…",
+                            crate::i18n::label("common.delete_prompt"),
                             disabled,
                             false,
                             theme,
@@ -3966,10 +4014,10 @@ impl Waku {
                         revision,
                     ) {
                         actions = actions.child(df_button(
-                            SharedString::from(format!("df-fact-promote-{id}")), "提升为全局…", disabled, false, theme, cx,
+                            SharedString::from(format!("df-fact-promote-{id}")), crate::i18n::label("deerflow.history.promote"), disabled, false, theme, cx,
                             move |this, _, cx| {
                                 this.deerflow_settings.confirm_manage = Some((
-                                    "将这条记忆复制到全局，其他项目和模型将能读取。原事实保留，相同全局事实不会重复创建。".into(), request.clone(),
+                                    crate::i18n::label("deerflow.history.promote_hint").into(), request.clone(),
                                 ));
                                 cx.notify();
                             },
@@ -3998,7 +4046,7 @@ impl Waku {
                             .gap(px(6.0))
                             .child(df_button(
                                 "df-memory-prev",
-                                "上一页记忆",
+                                crate::i18n::label("deerflow.history.previous"),
                                 state.memory_page == 0 || state.busy(),
                                 false,
                                 theme,
@@ -4011,7 +4059,7 @@ impl Waku {
                             ))
                             .child(df_button(
                                 "df-memory-next",
-                                "下一页记忆",
+                                crate::i18n::label("deerflow.history.next"),
                                 offset + page_size >= facts.len() || state.busy(),
                                 false,
                                 theme,
@@ -4035,14 +4083,14 @@ impl Waku {
         let history_only = state.skill_center_tab == presentation::SkillCenterTab::History;
         let mut group = df_group(theme).child(df_label(
             if history_only {
-                "发布历史"
+                crate::i18n::label("deerflow.review.history")
             } else {
-                "需要处理的候选"
+                crate::i18n::label("deerflow.review.needs_action")
             },
             if history_only {
-                "查看已发布修订，核对后可恢复历史版本。"
+                crate::i18n::label("deerflow.review.history_hint")
             } else {
-                "默认展示需要纠正来源或处理失败的候选。等待证据、观察期或后台检查不计入角标；可展开查看全部候选和验证结果。"
+                crate::i18n::label("deerflow.review.filter_hint")
             },
             theme,
         ));
@@ -4057,7 +4105,7 @@ impl Waku {
         };
         group = group.child(df_button(
             "df-review-refresh",
-            "刷新列表",
+            crate::i18n::label("deerflow.review.refresh"),
             unavailable,
             false,
             theme,
@@ -4065,7 +4113,7 @@ impl Waku {
             move |this, _, cx| this.deerflow_request("manage", query.clone(), cx),
         ));
         if !history_only {
-            group = group.child(df_button("df-review-waiting", if state.show_more { "仅查看需要处理的候选" } else { "查看全部候选与发布失败" }, unavailable, state.show_more, theme, cx, |this, _, cx| {
+            group = group.child(df_button("df-review-waiting", if state.show_more { crate::i18n::label("deerflow.review.action_only") } else { crate::i18n::label("deerflow.review.show_all") }, unavailable, state.show_more, theme, cx, |this, _, cx| {
                 this.deerflow_settings.show_more = !this.deerflow_settings.show_more;
                 let query = if this.deerflow_settings.show_more { json!({"operation":"proposal.list","limit":20}) }
                     else { json!({"operation":"proposal.list","status":"pending_review","needs_attention":true,"limit":20}) };
@@ -4083,8 +4131,8 @@ impl Waku {
                     "{} / {} · {} · {}",
                     proposal["target"]["source_id"]
                         .as_str()
-                        .unwrap_or("未知来源"),
-                    proposal["skill_name"].as_str().unwrap_or("技能"),
+                        .unwrap_or(crate::i18n::label("deerflow.review.unknown_source")),
+                    proposal["skill_name"].as_str().unwrap_or(crate::i18n::label("deerflow.review.skill")),
                     proposal["action"].as_str().unwrap_or(""),
                     skills::proposal_disposition_label(proposal)
                 );
@@ -4111,8 +4159,8 @@ impl Waku {
             }
             if visible == 0 {
                 group = group.child(df_label(
-                    if state.skill_browser.auto_patch.needs_attention.is_none() { "处理状态尚未确认" } else { "本页没有需要决策的候选" },
-                    "后台等待不占用你的处理清单。未加载、服务不可达或旧服务缺少分类时，不能将未知数量视为零；总数以宿主角标为准。", theme));
+                    if state.skill_browser.auto_patch.needs_attention.is_none() { crate::i18n::label("deerflow.review.status_unknown") } else { crate::i18n::label("deerflow.review.empty") },
+                    crate::i18n::label("deerflow.review.empty_hint"), theme));
             }
             group = group.child(self.render_skill_page_nav(
                 "proposals",
@@ -4128,7 +4176,7 @@ impl Waku {
                 let approval = publication_state::approval_action(proposal);
                 group = group
                     .child(df_label(
-                        proposal["skill_name"].as_str().unwrap_or("提案").to_owned(),
+                        proposal["skill_name"].as_str().unwrap_or(crate::i18n::label("deerflow.review.proposal")).to_owned(),
                         proposal["reason"].as_str().unwrap_or("").to_owned(),
                         theme,
                     ))
@@ -4164,19 +4212,23 @@ impl Waku {
                 let (_, can_reject) = publication_state::review_actions(proposal);
                 let reject_disabled = disabled || !can_reject;
                 group = group.child(df_label(
-                    "当前提案状态",
+                    crate::i18n::label("deerflow.review.current"),
                     publication_state::review_hint(proposal),
                     theme,
                 ));
-                if let Some((feedback_id, message)) = &state.skill_browser.source_review_feedback {
+                if let Some((feedback_id, code)) = &state.skill_browser.source_review_feedback {
                     if feedback_id == &id {
-                        group = group.child(df_label("本次目录审核未完成", message.clone(), theme));
+                        group = group.child(df_label(
+                            crate::i18n::label("deerflow.review.incomplete"),
+                            publication_state::source_review_error(code),
+                            theme,
+                        ));
                     }
                 }
                 let refresh_id = id.clone();
                 group = group.child(df_button(
                     "df-proposal-refresh-detail",
-                    "刷新此提案",
+                    crate::i18n::label("deerflow.review.refresh_proposal"),
                     unavailable,
                     false,
                     theme,
@@ -4191,7 +4243,7 @@ impl Waku {
                 ));
                 if !proposal["approval"].is_null() {
                     group = group.child(df_label(
-                        "批准与发布",
+                        crate::i18n::label("deerflow.review.approve"),
                         publication_state::notice(proposal),
                         theme,
                     ));
@@ -4199,7 +4251,7 @@ impl Waku {
                 if let Some(retry) = publication_state::retry_request(proposal) {
                     group = group.child(df_button(
                         "df-proposal-resume",
-                        "重试原发布",
+                        crate::i18n::label("deerflow.review.retry"),
                         disabled,
                         false,
                         theme,
@@ -4211,9 +4263,9 @@ impl Waku {
                 }
                 if proposal["review_retry_available"] == true {
                     let retry_review = json!({"operation":"proposal.review_retry","proposal_id":proposal["id"],"expected_state_version":observed_state});
-                    group = group.child(df_button("df-proposal-review-retry", "重新审核原始内容…", disabled, false, theme, cx,
+                    group = group.child(df_button("df-proposal-review-retry", crate::i18n::label("deerflow.review.review_original"), disabled, false, theme, cx,
                         move |this, _, cx| {
-                            this.deerflow_settings.confirm_manage = Some(("重新验证原始候选内容，保留旧失败记录。使用主模型并记录实际用量；重复点击不会重复创建。".into(), retry_review.clone()));
+                            this.deerflow_settings.confirm_manage = Some((crate::i18n::label("deerflow.review.review_hint").into(), retry_review.clone()));
                             this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
                             cx.notify();
                         }));
@@ -4221,9 +4273,9 @@ impl Waku {
                 if publication_state::can_review_source(proposal) {
                     let source_review = json!({"operation":"proposal.source_review","proposal_id":proposal["id"],
                         "expected_state_version":observed_state,"request_key":Uuid::new_v4().to_string()});
-                    group = group.child(df_button("df-proposal-source-review", "审核当前目录版本…", disabled, false, theme, cx,
+                    group = group.child(df_button("df-proposal-source-review", crate::i18n::label("deerflow.review.review_folder"), disabled, false, theme, cx,
                         move |this, _, cx| {
-                            this.deerflow_settings.confirm_manage = Some(("读取当前完整技能目录并创建新候选，重新执行内容检查，可能使用审核模型额度；不会覆盖文件或转移旧批准。".into(), source_review.clone()));
+                            this.deerflow_settings.confirm_manage = Some((crate::i18n::label("deerflow.review.folder_hint").into(), source_review.clone()));
                             cx.notify();
                         }));
                 }
@@ -4235,10 +4287,10 @@ impl Waku {
                     let request = request.clone();
                     group = group.child(
                         df_group(theme)
-                            .child(df_label("创建新的审核候选？", description.clone(), theme))
+                            .child(df_label(crate::i18n::label("deerflow.review.create"), description.clone(), theme))
                             .child(df_label(
-                                "送审当前目录",
-                                "提交后可在新提案中查看安全审查和发布结果。",
+                                crate::i18n::label("deerflow.review.submit"),
+                                crate::i18n::label("deerflow.review.submit_hint"),
                                 theme,
                             ))
                             .child(
@@ -4248,7 +4300,7 @@ impl Waku {
                                     .gap(px(6.0))
                                     .child(df_button(
                                         "df-source-review-confirm",
-                                        "确认读取并送审",
+                                        crate::i18n::label("deerflow.review.confirm"),
                                         disabled,
                                         false,
                                         theme,
@@ -4259,7 +4311,7 @@ impl Waku {
                                     ))
                                     .child(df_button(
                                         "df-source-review-cancel",
-                                        "取消本次送审",
+                                        crate::i18n::label("deerflow.review.cancel"),
                                         unavailable,
                                         false,
                                         theme,
@@ -4273,7 +4325,7 @@ impl Waku {
                     );
                 }
                 if let Some(warning) = approval.as_ref().and_then(|action| action.warning) {
-                    group = group.child(df_label("发布前请确认脚本风险", warning, theme));
+                    group = group.child(df_label(crate::i18n::label("deerflow.review.risk"), warning, theme));
                 }
                 let mut actions = div().flex().flex_none().flex_wrap().gap(px(6.0));
                 if let Some(action) = approval {
@@ -4290,16 +4342,16 @@ impl Waku {
                         },
                     ));
                 }
-                group = group.child(actions.child(df_button("df-proposal-reject", "拒绝提案…", reject_disabled, false, theme, cx,
+                group = group.child(actions.child(df_button("df-proposal-reject", crate::i18n::label("deerflow.review.reject"), reject_disabled, false, theme, cx,
                     move |this, _, cx| {
-                        this.deerflow_settings.confirm_manage = Some((format!("拒绝提案 {id}。"), json!({"operation":"proposal.reject","proposal_id":id,"expected_state_version":reject_state})));
+                        this.deerflow_settings.confirm_manage = Some((tr!("deerflow.review.reject_confirm", id = id), json!({"operation":"proposal.reject","proposal_id":id,"expected_state_version":reject_state})));
                         this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
                         cx.notify();
                     })));
                 if state.dirty {
                     group = group.child(df_label(
-                        "草稿尚未保存",
-                        "先保存或放弃草稿，再操作此提案。",
+                        crate::i18n::label("deerflow.review.unsaved"),
+                        crate::i18n::label("deerflow.review.resolve"),
                         theme,
                     ));
                 }
@@ -4311,7 +4363,7 @@ impl Waku {
                 let version = revision["version"].as_u64().unwrap_or(0);
                 let source = revision["target"]["source_id"]
                     .as_str()
-                    .unwrap_or("未知来源");
+                    .unwrap_or(crate::i18n::label("deerflow.review.unknown_source"));
                 let identity = revision["target"]["source_identity"].as_str().unwrap_or("");
                 let revision = revision.clone();
                 group = group.child(
@@ -4320,13 +4372,13 @@ impl Waku {
                         .items_center()
                         .gap(px(16.0))
                         .child(df_label(
-                            format!("{source} / {name} · 修订 {version}"),
-                            "历史技能修订；确认前重新读取当前发布状态",
+                            tr!("deerflow.review.revision", source = source, name = name, version = version),
+                            crate::i18n::label("deerflow.review.revision_hint"),
                             theme,
                         ))
                         .child(df_button(
                             SharedString::from(format!("df-revision-{identity}-{name}-{version}")),
-                            "恢复此版本…",
+                            crate::i18n::label("deerflow.review.restore"),
                             unavailable
                                 || state.dirty
                                 || state.skill_browser.mutations_pending()
@@ -4355,7 +4407,7 @@ impl Waku {
 fn portable_issue(document: &Value) -> Option<String> {
     if document["sandbox"]["provider"].as_str() != Some(LOCAL_SANDBOX) {
         return Some(
-            "此配置使用其他执行器。便携桌面仅支持 Go 本地执行器，请确认转换后再保存。".into(),
+            crate::i18n::label("deerflow.settings.unsupported_executor").into(),
         );
     }
 
@@ -4458,11 +4510,11 @@ impl Waku {
                 }
             }))
             .child(df_label(
-                "退出前处理 DeerFlow 配置",
+                crate::i18n::label("deerflow.settings.exit_title"),
                 if busy {
-                    "配置操作仍在后台进行，可以等待完成，也可以明确选择不等待并退出。"
+                    crate::i18n::label("deerflow.settings.exit_busy")
                 } else {
-                    "当前配置草稿尚未保存。保存成功后会退出；保存失败时保留窗口与草稿。"
+                    crate::i18n::label("deerflow.settings.exit_unsaved")
                 },
                 theme,
             ));
@@ -4482,7 +4534,7 @@ impl Waku {
                 .gap(px(8.0))
                 .child(df_button(
                     "df-exit-save",
-                    "保存并退出",
+                    crate::i18n::label("deerflow.settings.save_exit"),
                     busy || !state.dirty,
                     false,
                     theme,
@@ -4490,7 +4542,7 @@ impl Waku {
                     |this, _, cx| {
                         if !this.deerflow_settings.errors.is_empty() {
                             this.deerflow_settings.error =
-                                Some("请先继续编辑并修正字段错误。".into());
+                                Some(crate::i18n::label("deerflow.settings.exit_invalid").into());
                         } else if let Some(issue) = this
                             .deerflow_settings
                             .draft
@@ -4508,9 +4560,9 @@ impl Waku {
                 .child(df_button(
                     "df-exit-discard",
                     if busy {
-                        "不等待并退出"
+                        crate::i18n::label("deerflow.settings.exit_now")
                     } else {
-                        "放弃并退出"
+                        crate::i18n::label("deerflow.settings.discard_exit")
                     },
                     false,
                     false,
@@ -4524,7 +4576,7 @@ impl Waku {
                 ))
                 .child(df_button(
                     "df-exit-cancel",
-                    "继续编辑",
+                    crate::i18n::label("common.keep_editing"),
                     false,
                     false,
                     theme,
@@ -4749,7 +4801,7 @@ impl Waku {
                         .can_edit_field(&format!("/models/{index}/name"))
                 })
         {
-            self.deerflow_settings.error = Some("名称或引用字段暂不可编辑；草稿已保留。".into());
+            self.deerflow_settings.error = Some(crate::i18n::label("deerflow.settings.references_locked").into());
             cx.notify();
             return false;
         }
@@ -4938,14 +4990,28 @@ fn validation_error_items(message: &str) -> Vec<(String, String)> {
                 })
                 .collect();
             let path = format!("/{}", parts.join("/"));
-            let message = error["msg"]
-                .as_str()?
-                .to_owned()
-                .replace("Input should be less than or equal to ", "应不大于 ")
-                .replace("Input should be greater than or equal to ", "应不小于 ")
-                .replace("Input should be greater than ", "应大于 ")
-                .replace("Field required", "必填字段")
-                .replace("Value error, ", "");
+            // Prefer the validator's stable issue type and bounds. Older
+            // services provide only a message, so accept their exact prefixes.
+            let raw = error["msg"].as_str()?;
+            let message = match error["type"].as_str() {
+                Some("missing") => tr!("deerflow.validation.required"),
+                Some("less_than_equal") if error["ctx"]["le"].is_number() =>
+                    tr!("deerflow.validation.max", limit = error["ctx"]["le"]),
+                Some("greater_than_equal") if error["ctx"]["ge"].is_number() =>
+                    tr!("deerflow.validation.min", limit = error["ctx"]["ge"]),
+                Some("greater_than") if error["ctx"]["gt"].is_number() =>
+                    tr!("deerflow.validation.greater", limit = error["ctx"]["gt"]),
+                _ if raw == "Field required" => tr!("deerflow.validation.required"),
+                _ => if let Some(limit) = raw.strip_prefix("Input should be less than or equal to ") {
+                    tr!("deerflow.validation.max", limit = limit)
+                } else if let Some(limit) = raw.strip_prefix("Input should be greater than or equal to ") {
+                    tr!("deerflow.validation.min", limit = limit)
+                } else if let Some(limit) = raw.strip_prefix("Input should be greater than ") {
+                    tr!("deerflow.validation.greater", limit = limit)
+                } else {
+                    raw.strip_prefix("Value error, ").unwrap_or(raw).to_owned()
+                },
+            };
             Some((path, message))
         })
         .collect()
@@ -4958,17 +5024,17 @@ impl Waku {
             self.deerflow_settings.error = Some(safe);
             return;
         };
-        self.deerflow_settings.error = Some(format!(
-            "配置校验未通过：\n{}",
-            items
+        self.deerflow_settings.error = Some(tr!(
+                "deerflow.validation.invalid",
+                errors = items
                 .iter()
                 .map(|(path, message)| format!(
-                    "{}：{message}",
+                    "{} · {message}",
                     path.trim_start_matches('/').replace('/', " · ")
                 ))
                 .collect::<Vec<_>>()
                 .join("\n")
-        ));
+            ));
         // Focus the first editable failure. Additional failures stay in the
         // summary and are revalidated after the current field is corrected.
         let top = path.split('/').nth(1).unwrap_or("");
@@ -5085,7 +5151,7 @@ mod validation_error_tests {
         );
         assert_eq!(
             items,
-            vec![("/runtime/max_active_runs".into(), "应不大于 128".into())]
+            vec![("/runtime/max_active_runs".into(), "Must be at most 128".into())]
         );
         assert!(validation_error_items("connection closed").is_empty());
     }

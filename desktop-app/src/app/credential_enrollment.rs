@@ -46,13 +46,13 @@ impl Waku {
         if self.credential_submissions.get(&session)
             == Some(&(request.clone(), form.public_key.clone()))
         {
-            self.show_toast("已提交，正在等待服务端处理");
+            self.show_toast(crate::i18n::label("deerflow.credentials.submitted"));
             cx.notify();
             return;
         }
         let connection = self.daemon.client();
         if !connection.allows_credential_enrollment() {
-            self.show_toast("远程录入凭据需要 WSS 安全连接或本机回环连接");
+            self.show_toast(crate::i18n::label("deerflow.credentials.secure_connection"));
             cx.notify();
             return;
         }
@@ -66,13 +66,13 @@ impl Waku {
         };
         let mut input = |label: &'static str, masked: bool| {
             cx.new(|cx| {
-                let mut field = TextInput::new(window, cx).placeholder(label);
+                let mut field = TextInput::new(window, cx).localized_placeholder(label);
                 field.set_masked(masked, cx);
                 field
             })
         };
-        let username = user.then(|| input("用户名", false));
-        let key = key.then(|| input("密钥或密码", true));
+        let username = user.then(|| input("deerflow.credentials.username", false));
+        let key = key.then(|| input("deerflow.credentials.secret", true));
         let focus = username
             .as_ref()
             .or(key.as_ref())
@@ -105,7 +105,7 @@ impl Waku {
             || !editor.connection.allows_credential_enrollment()
         {
             self.credential_editor = None;
-            self.show_toast("授权或连接已变化，请重新打开当前请求");
+            self.show_toast(crate::i18n::label("deerflow.credentials.request_changed"));
             cx.notify();
             return;
         }
@@ -139,9 +139,9 @@ impl Waku {
                 if this.credential_submissions.get(&session) == Some(&identity) {
                     if result.is_err() {
                         this.credential_submissions.remove(&session);
-                        this.show_toast("未收到提交回执，请核对当前授权后重试");
+                        this.show_toast(crate::i18n::label("deerflow.credentials.unconfirmed"));
                     } else {
-                        this.show_success_toast("凭据已提交，正在等待工具结果");
+                        this.show_success_toast(crate::i18n::label("deerflow.credentials.waiting"));
                     }
                     cx.notify();
                 }
@@ -184,14 +184,14 @@ impl Waku {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("保存服务凭据"),
+                    .child(crate::i18n::label("deerflow.credentials.save")),
             )
-            .child(format!("服务　{}", editor.form.service))
-            .child(format!("调用方　{}", editor.form.consumer))
-            .child(format!("账号别名　{}", editor.form.account));
+            .child(tr!("deerflow.credentials.service", service = editor.form.service))
+            .child(tr!("deerflow.credentials.caller", caller = editor.form.consumer))
+            .child(tr!("deerflow.credentials.alias", alias = editor.form.account));
         for (field, id, label) in [
-            (&editor.username, "credential-username", "用户名"),
-            (&editor.key, "credential-key", "密钥或密码"),
+            (&editor.username, "credential-username", crate::i18n::label("deerflow.credentials.username")),
+            (&editor.key, "credential-key", crate::i18n::label("deerflow.credentials.secret")),
         ] {
             if let Some(field) = field {
                 card = card
@@ -225,14 +225,14 @@ impl Waku {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        button("cancel-credential", "取消本次", &editor.cancel_focus)
+                        button("cancel-credential", crate::i18n::label("deerflow.credentials.cancel"), &editor.cancel_focus)
                             .on_activation(cx, move |this, _, cx| {
                                 this.credential_editor = None;
                                 this.respond_permission(request.clone(), "reject_once".into(), cx);
                             }),
                     )
                     .child(
-                        button("submit-credential", "保存并允许本次", &editor.submit_focus)
+                        button("submit-credential", crate::i18n::label("deerflow.credentials.allow"), &editor.submit_focus)
                             .bg(theme.inverse)
                             .text_color(theme.on_inverse)
                             .on_activation(cx, |this, _, cx| this.submit_enrollment(cx)),

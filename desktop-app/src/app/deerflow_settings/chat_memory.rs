@@ -84,14 +84,14 @@ fn management_data(
     request: Value,
 ) -> Result<Value, &'static str> {
     let mut reply = memory_management::envelope(client.clone(), request)
-        .map_err(|_| "未收到服务响应，请重新连接并刷新核对。")?;
+        .map_err(|_| crate::i18n::label("deerflow.chat_memory.unreachable"))?;
     if reply["ok"] != true {
         return Err(match reply["code"].as_str() {
-            Some("proposal_conflict") => "这条提案已改变，可能已在其他设备处理。请刷新核对。",
-            Some("proposal_not_found") => "本聊天中找不到这条提案，请刷新核对。",
-            Some("memory_conflict") => "这条记忆已更新。请保留草稿，取消编辑后刷新并核对最新正文。",
-            Some("busy") => "后台仍有任务，请在任务结束后重试。",
-            _ => "服务未完成本次操作，请刷新核对当前状态。",
+            Some("proposal_conflict") => crate::i18n::label("deerflow.chat_memory.proposal_changed"),
+            Some("proposal_not_found") => crate::i18n::label("deerflow.chat_memory.proposal_missing"),
+            Some("memory_conflict") => crate::i18n::label("deerflow.chat_memory.conflict"),
+            Some("busy") => crate::i18n::label("deerflow.chat_memory.busy"),
+            _ => crate::i18n::label("deerflow.chat_memory.incomplete"),
         });
     }
     Ok(reply["data"].take())
@@ -100,7 +100,7 @@ fn management_data(
 fn decision_message(data: &Value, proposal_id: &str) -> Result<&'static str, &'static str> {
     let proposal = &data["proposal"];
     if proposal["proposal_id"] != proposal_id {
-        return Err("提案回执无法与本次操作对应，请刷新核对。");
+        return Err(crate::i18n::label("deerflow.chat_memory.receipt_mismatch"));
     }
     outcome_message(proposal["status"].as_str(), &proposal["receipt"])
 }
@@ -114,18 +114,18 @@ fn outcome_message(status: Option<&str>, receipt: &Value) -> Result<&'static str
                 || !receipt["fact_id"].as_str().is_some_and(|id| !id.is_empty())
                 || !receipt["revision"].as_i64().is_some_and(|rev| rev > 0) =>
         {
-            Err("未收到完整的记忆操作回执，请刷新核对。")
+            Err(crate::i18n::label("deerflow.chat_memory.receipt_incomplete"))
         }
         Some("confirmed") => match receipt["status"].as_str() {
-            Some("saved" | "updated") => Ok("已确认，记忆已保存。"),
-            Some("forgotten") => Ok("已确认，记忆已删除。"),
-            Some("unchanged") => Ok("已确认，记忆内容与现有条目一致。"),
-            _ => Err("未收到可核实的记忆写入回执，请刷新核对。"),
+            Some("saved" | "updated") => Ok(crate::i18n::label("deerflow.chat_memory.saved")),
+            Some("forgotten") => Ok(crate::i18n::label("deerflow.chat_memory.deleted")),
+            Some("unchanged") => Ok(crate::i18n::label("deerflow.chat_memory.unchanged")),
+            _ => Err(crate::i18n::label("deerflow.chat_memory.receipt_unknown")),
         },
-        Some("cancelled") => Ok("提案已取消。"),
-        Some("expired") => Ok("提案已过期，请重新提出记忆更改。"),
-        Some("conflict") => Ok("原记忆已改变，请核对最新记忆后重新提交。"),
-        _ => Err("未收到可核实的提案结果，请刷新核对。"),
+        Some("cancelled") => Ok(crate::i18n::label("deerflow.chat_memory.cancelled")),
+        Some("expired") => Ok(crate::i18n::label("deerflow.chat_memory.expired")),
+        Some("conflict") => Ok(crate::i18n::label("deerflow.chat_memory.stale")),
+        _ => Err(crate::i18n::label("deerflow.chat_memory.unconfirmed")),
     }
 }
 
@@ -136,7 +136,7 @@ fn read_snapshot(
     targets: &[(String, String)],
 ) -> Result<Snapshot, &'static str> {
     let mut snapshot: Snapshot =
-        serde_json::from_value(data).map_err(|_| "服务返回的记忆数据无法读取，请刷新核对。")?;
+        serde_json::from_value(data).map_err(|_| crate::i18n::label("deerflow.chat_memory.invalid"))?;
     snapshot.memory.facts.retain(|fact| {
         if targets.is_empty() {
             fact.scope == "workspace"
@@ -149,7 +149,7 @@ fn read_snapshot(
     if snapshot.pending_supported {
         let mut result = management_data(client, pending_list)?;
         snapshot.proposals = serde_json::from_value(result["proposals"].take())
-            .map_err(|_| "待确认提案暂时无法读取，请刷新。")?;
+            .map_err(|_| crate::i18n::label("deerflow.chat_memory.pending_failed"))?;
     }
     Ok(snapshot)
 }
@@ -309,7 +309,7 @@ impl Waku {
                 .content()
                 .trim();
             if text.is_empty() || text.len() > 8192 {
-                chat.message = Some("请输入正文，最多 8192 个 UTF-8 字节。".into());
+                chat.message = Some(crate::i18n::label("deerflow.chat_memory.content_required").into());
                 cx.notify();
                 return;
             }
@@ -346,7 +346,7 @@ impl Waku {
                             notice = Some(if let Some(id) = &proposal_id {
                                 decision_message(&data, id)?
                             } else {
-                                "更改已保存。"
+                                crate::i18n::label("deerflow.chat_memory.changes_saved")
                             });
                             if proposal_id.is_some() || !targets.is_empty() {
                                 data = management_data(&client, list)?;
@@ -386,7 +386,7 @@ impl Waku {
                             }
                         }
                         chat.message = Some(match notice {
-                            Some(known) => format!("{known} 列表尚未刷新。{message}"),
+                            Some(known) => tr!("deerflow.chat_memory.refresh_pending", known = known, message = message),
                             None => message.into(),
                         })
                     }
@@ -412,7 +412,7 @@ impl Waku {
         let editing = chat.form.is_some();
         let locked = busy || editing;
         let mut header = df_group(theme).child(df_label(
-            "本聊天与项目记忆",
+            crate::i18n::label("deerflow.chat_memory.title"),
             format!("{} · {}", chat.title, chat.snapshot.workspace),
             theme,
         ));
@@ -422,7 +422,7 @@ impl Waku {
             .gap(px(6.0))
             .child(df_button(
                 "chat-memory-refresh",
-                "刷新",
+                crate::i18n::label("common.refresh"),
                 locked,
                 false,
                 theme,
@@ -431,7 +431,7 @@ impl Waku {
             ))
             .child(df_button(
                 "chat-memory-global",
-                "全局记忆",
+                crate::i18n::label("deerflow.chat_memory.global"),
                 locked,
                 false,
                 theme,
@@ -443,7 +443,7 @@ impl Waku {
         if !chat.targets.is_empty() || !chat.proposal_ids.is_empty() {
             actions = actions.child(df_button(
                 "chat-memory-all",
-                "查看全部提案和项目记忆",
+                crate::i18n::label("deerflow.chat_memory.view_all"),
                 locked,
                 false,
                 theme,
@@ -460,21 +460,21 @@ impl Waku {
         header = header.child(actions);
         if let Some(enabled) = chat.snapshot.auto_learning {
             let session = chat.session.clone();
-            header = header.child(df_label("本聊天自动学习","设置从下一条输入起生效。你仍可召回记忆，也可以明确要求保存。",theme))
-                .child(df_button("chat-memory-learning", if enabled {"已开启 · 点击关闭"} else {"已关闭 · 点击开启"},
+            header = header.child(df_label(crate::i18n::label("deerflow.chat_memory.auto_learn"),crate::i18n::label("deerflow.chat_memory.learn_hint"),theme))
+                .child(df_button("chat-memory-learning", if enabled {crate::i18n::label("deerflow.chat_memory.on")} else {crate::i18n::label("deerflow.chat_memory.off")},
                     locked,enabled,theme,cx,move |this,_,cx| {
                         this.chat_memory_request(json!({"operation":"memory.session.learning","session_id":session,"enabled":!enabled}),cx);
                     }));
         }
         if let Some(text) = &chat.message {
-            header = header.child(df_label("操作结果", text.clone(), theme));
+            header = header.child(df_label(crate::i18n::label("deerflow.chat_memory.result"), text.clone(), theme));
         }
         if busy {
-            header = header.child(df_label("正在等待记忆服务…", "", theme));
+            header = header.child(df_label(crate::i18n::label("deerflow.chat_memory.waiting"), "", theme));
         } else if chat.snapshot.truncated {
             header = header.child(df_label(
-                "当前列表仅显示部分记忆",
-                "结果达到服务列表上限。",
+                crate::i18n::label("deerflow.chat_memory.partial"),
+                crate::i18n::label("deerflow.chat_memory.limit"),
                 theme,
             ));
         }
@@ -499,7 +499,7 @@ impl Waku {
                 matched = true;
                 if proposal.status != "pending" {
                     let result = outcome_message(Some(&proposal.status), &proposal.receipt)
-                        .unwrap_or("暂时无法核实提案结果，请刷新。");
+                        .unwrap_or(crate::i18n::label("deerflow.chat_memory.verify_failed"));
                     body = body.child(df_group(theme).child(df_label(
                         result,
                         proposal.proposal_id.clone(),
@@ -509,60 +509,62 @@ impl Waku {
                 }
                 let decision = &proposal.decision;
                 let action = match decision.action.as_str() {
-                    "create" => "新增记忆",
-                    "update" => "更正记忆",
-                    "forget" => "删除记忆",
-                    _ => "未知操作",
+                    "create" => crate::i18n::label("deerflow.chat_memory.add"),
+                    "update" => crate::i18n::label("deerflow.chat_memory.correct"),
+                    "forget" => crate::i18n::label("deerflow.chat_memory.delete"),
+                    _ => crate::i18n::label("deerflow.chat_memory.unknown"),
                 };
                 let source = match decision.source_kind.as_str() {
-                    "current_user" => "用户消息",
-                    "previous_user" => "先前的用户消息",
-                    "previous_assistant" => "先前的助手回复",
-                    _ => "外部内容",
+                    "current_user" => crate::i18n::label("deerflow.chat_memory.user"),
+                    "previous_user" => crate::i18n::label("deerflow.chat_memory.previous_user"),
+                    "previous_assistant" => crate::i18n::label("deerflow.chat_memory.assistant"),
+                    _ => crate::i18n::label("deerflow.chat_memory.external"),
                 };
                 let expires = proposal
                     .expires_at
                     .with_timezone(&Local)
                     .format("%Y-%m-%d %H:%M");
                 let mut card = df_group(theme).child(df_label(
-                    format!("待确认 · {action}"),
-                    format!(
-                        "{} · {source} · {expires} 前有效 · {}",
-                        memory_management::scope_label(&decision.scope),
-                        proposal.proposal_id
-                    ),
+                    tr!("deerflow.chat_memory.pending", action = action),
+                    tr!(
+                            "deerflow.chat_memory.proposal",
+                            scope = memory_management::scope_label(&decision.scope),
+                            source = source,
+                            expires = expires,
+                            detail = proposal.proposal_id
+                        ),
                     theme,
                 ));
                 if group_sizes.get(&proposal.input_id).copied().unwrap_or(0) > 1 {
                     card = card.child(df_label(
-                        "请选择一个方案",
-                        "确认这一项会取消同一请求的其他备选方案。",
+                        crate::i18n::label("deerflow.chat_memory.choose"),
+                        crate::i18n::label("deerflow.chat_memory.choose_hint"),
                         theme,
                     ));
                 }
                 if !decision.fact_id.is_empty() {
                     card = card.child(df_label(
-                        format!("原记忆 · 版本 {}", decision.expected_revision),
+                        tr!("deerflow.chat_memory.original", version = decision.expected_revision),
                         proposal
                             .target_content
                             .as_deref()
-                            .unwrap_or("原记忆已被更改或删除。")
+                            .unwrap_or(crate::i18n::label("deerflow.chat_memory.original_missing"))
                             .to_owned(),
                         theme,
                     ));
                 }
                 if !decision.content.is_empty() {
-                    card = card.child(df_label("提议保存的正文", decision.content.clone(), theme));
+                    card = card.child(df_label(crate::i18n::label("deerflow.chat_memory.suggested"), decision.content.clone(), theme));
                 }
                 if decision.action == "forget" {
                     card = card.child(df_label(
-                        "遗忘范围",
-                        memory_management::FORGET_NOTICE,
+                        crate::i18n::label("deerflow.chat_memory.forget_scope"),
+                        crate::i18n::label(memory_management::FORGET_NOTICE),
                         theme,
                     ));
                 }
                 let mut buttons = div().flex().gap(px(6.0));
-                for (confirm, label) in [(true, "确认"), (false, "取消提案")] {
+                for (confirm, label) in [(true, crate::i18n::label("common.confirm_action")), (false, crate::i18n::label("deerflow.chat_memory.cancel"))] {
                     let request = proposal.request(&chat.session, confirm);
                     buttons = buttons.child(df_button(
                         SharedString::from(format!(
@@ -581,8 +583,8 @@ impl Waku {
             }
             if !matched && !chat.proposal_ids.is_empty() && !busy && chat.message.is_none() {
                 body = body.child(df_group(theme).child(df_label(
-                    "本聊天中找不到这次提案",
-                    "可刷新查看本聊天的最新状态。",
+                    crate::i18n::label("deerflow.chat_memory.missing"),
+                    crate::i18n::label("deerflow.chat_memory.refresh_hint"),
                     theme,
                 )));
             }
@@ -591,17 +593,17 @@ impl Waku {
             let delete = *deleting;
             let mut form = df_group(theme).child(df_label(
                 if delete {
-                    "删除项目记忆？"
+                    crate::i18n::label("deerflow.chat_memory.delete_project")
                 } else {
-                    "更正项目记忆"
+                    crate::i18n::label("deerflow.chat_memory.edit_project")
                 },
                 fact.content.clone(),
                 theme,
             ));
             if delete {
                 form = form.child(df_label(
-                    "遗忘范围",
-                    memory_management::FORGET_NOTICE,
+                    crate::i18n::label("deerflow.chat_memory.forget_scope"),
+                    crate::i18n::label(memory_management::FORGET_NOTICE),
                     theme,
                 ));
             } else {
@@ -621,9 +623,9 @@ impl Waku {
                     .child(df_button(
                         "chat-memory-save",
                         if delete {
-                            "确认删除"
+                            crate::i18n::label("common.confirm_delete")
                         } else {
-                            "保存更正"
+                            crate::i18n::label("deerflow.chat_memory.save")
                         },
                         busy,
                         true,
@@ -633,7 +635,7 @@ impl Waku {
                     ))
                     .child(df_button(
                         "chat-memory-cancel",
-                        "取消",
+                        crate::i18n::label("common.cancel"),
                         busy,
                         false,
                         theme,
@@ -652,9 +654,9 @@ impl Waku {
         if facts.is_empty() && !busy {
             body = body.child(df_group(theme).child(df_label(
                 if chat.targets.is_empty() {
-                    "当前项目暂无可显示的记忆"
+                    crate::i18n::label("deerflow.chat_memory.empty")
                 } else {
-                    "当前列表未找到本次引用的记忆"
+                    crate::i18n::label("deerflow.chat_memory.not_listed")
                 },
                 "",
                 theme,
@@ -664,16 +666,17 @@ impl Waku {
             let when = fact
                 .updated_at
                 .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "未记录".into());
-            let meta = format!(
-                "{} · {} · 更新于 {when}",
-                memory_management::scope_label(&fact.scope),
-                memory_management::source_label(&fact.source)
-            );
+                .unwrap_or_else(|| crate::i18n::label("common.unrecorded").into());
+            let meta = tr!(
+                    "deerflow.chat_memory.updated",
+                    category = memory_management::scope_label(&fact.scope),
+                    source = memory_management::source_label(&fact.source),
+                    when = when
+                );
             let mut row = df_group(theme).child(df_label(fact.content.clone(), meta, theme));
             if fact.scope == "workspace" {
                 let mut buttons = div().flex().gap(px(6.0));
-                for (action, label, delete) in [("edit", "更正", false), ("delete", "删除…", true)]
+                for (action, label, delete) in [("edit", crate::i18n::label("deerflow.chat_memory.correct_action"), false), ("delete", crate::i18n::label("common.delete_prompt"), true)]
                 {
                     let item = fact.clone();
                     buttons = buttons.child(df_button(
@@ -707,7 +710,7 @@ impl Waku {
                 let id = fact.id.clone();
                 row = row.child(df_button(
                     SharedString::from(format!("chat-memory-open-{id}")),
-                    "管理这条全局记忆",
+                    crate::i18n::label("deerflow.chat_memory.manage_global"),
                     locked,
                     false,
                     theme,
@@ -723,11 +726,11 @@ impl Waku {
             for (id, label, disabled, page) in [
                 (
                     "chat-memory-prev",
-                    "上一页",
+                    crate::i18n::label("common.previous_page"),
                     chat.page == 0,
                     chat.page.saturating_sub(1),
                 ),
-                ("chat-memory-next", "下一页", !next, chat.page + 1),
+                ("chat-memory-next", crate::i18n::label("common.next_page"), !next, chat.page + 1),
             ] {
                 pages = pages.child(df_button(
                     id,

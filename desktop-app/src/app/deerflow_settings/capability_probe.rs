@@ -4,23 +4,23 @@ pub(super) fn capability_notice(data: &Value) -> String {
     let c = &data["capabilities"];
     let state = |key: &str| {
         if c[key]["ok"] == true {
-            "通过"
+            crate::i18n::label("deerflow.probe.passed")
         } else {
-            "未通过"
+            crate::i18n::label("deerflow.probe.failed")
         }
     };
-    format!(
-        "流式文本{} · 工具调用{} · usage {} · {} 次请求，{} ms。图片与 thinking 未测试。",
-        state("streaming"),
-        state("tools"),
-        if c["usage_reported"] == true {
-            "已报告"
+    tr!(
+            "deerflow.probe.probe",
+            stream = state("streaming"),
+            tools = state("tools"),
+            usage = if c["usage_reported"] == true {
+            crate::i18n::label("deerflow.probe.reported")
         } else {
-            "未报告，使用估算"
+            crate::i18n::label("deerflow.probe.estimated")
         },
-        c["requests"],
-        data["latency_ms"]
-    )
+            requests = c["requests"],
+            ms = data["latency_ms"]
+        )
 }
 
 #[cfg(test)]
@@ -31,8 +31,8 @@ mod tests {
         let text = capability_notice(
             &serde_json::json!({"capabilities":{"streaming":{"ok":true},"tools":{"ok":false},"usage_reported":false,"requests":2},"latency_ms":42}),
         );
-        assert!(text.contains("流式文本通过"));
-        assert!(text.contains("工具调用未通过"));
-        assert!(text.contains("使用估算"));
+        assert!(text.contains("Streaming text · Passed"));
+        assert!(text.contains("Tool calls · Failed"));
+        assert!(text.contains("Estimated (not reported)"));
     }
 }

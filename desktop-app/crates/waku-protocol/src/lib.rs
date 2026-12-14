@@ -33,6 +33,8 @@ pub mod composer;
 pub mod connection_diagnostics;
 pub mod computer_use;
 pub mod deerflow_tasks;
+mod diagnostic;
+pub use diagnostic::Diagnostic;
 mod driver_wire;
 pub mod git;
 pub mod i18n;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::Mutex;
 use tungstenite::protocol::WebSocketConfig;
@@ -499,7 +499,7 @@ fn run_client(
                         } else if let Some(pending) = inner.pending.lock().remove(&request_id) {
                             let result = match outcome {
                                 ResponseOutcome::Ok { payload } => Ok(payload),
-                                ResponseOutcome::Error { error } => Err(anyhow!(error.message)),
+                                ResponseOutcome::Error { error } => Err(error.into()),
                             };
                             let _ = pending.send(result);
                         }
@@ -704,7 +704,7 @@ mod tests {
             .unwrap_err();
         assert!(DaemonClient::definitely_not_sent(&error));
         assert_eq!(server.join().unwrap(), client.connection_id());
-        assert!(!DaemonClient::is_transport_lost(&anyhow!(
+        assert!(!DaemonClient::is_transport_lost(&anyhow::anyhow!(
             "Waku daemon disconnected"
         )));
     }

@@ -260,7 +260,7 @@ fn connect_remote(
                                 "invalid_attach_response",
                             );
                             DriverEvent::LocalSessionAttachmentFailed(
-                                "本地服务返回了无效的会话挂接响应。".into(),
+                                crate::i18n::label("deerflow.driver.attach_invalid").into(),
                             )
                         } else {
                             DriverEvent::Error(
@@ -309,7 +309,7 @@ impl RemoteDriverControl {
     fn report_admission(&self, queued: bool) {
         if !queued {
             let _ = self.events.send(DriverEvent::Error(
-                "本地连接正在恢复，本次操作未发送。".into(),
+                crate::i18n::label("deerflow.driver.operation_unsent").into(),
             ));
         }
     }
@@ -462,11 +462,11 @@ impl DriverControl for RemoteDriverControl {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.client.lock().same_connection(&client),
-            "连接已变更，请重新打开凭据表单"
+            crate::i18n::label("deerflow.driver.form_stale")
         );
         anyhow::ensure!(
             client.allows_credential_enrollment(),
-            "请通过 WSS 或本机回环连接录入凭据"
+            crate::i18n::label("deerflow.driver.secure_required")
         );
         let response = client.request(
             self.session_id,
@@ -475,7 +475,7 @@ impl DriverControl for RemoteDriverControl {
         )?;
         anyhow::ensure!(
             matches!(response, waku_client::ResponsePayload::Ack),
-            "凭据提交状态待核对"
+            crate::i18n::label("deerflow.driver.submission_pending")
         );
         Ok(())
     }
@@ -546,15 +546,16 @@ impl DriverControl for RemoteDriverControl {
         };
         if let Err(error) = sent {
             let (code, message) = if waku_client::DaemonClient::is_transport_lost(&error) {
-                ("connection_closed", "任务连接已断开，请重新连接后刷新。")
+                ("connection_closed", crate::i18n::label("deerflow.driver.task_disconnected"))
             } else {
-                ("request_unconfirmed", "状态读取请求未获确认，请刷新重试。")
+                ("request_unconfirmed", crate::i18n::label("deerflow.driver.status_unconfirmed"))
             };
             let _ = self.events.send(DriverEvent::DeerFlowTasks(
                 waku_protocol::deerflow_tasks::Event::Failed {
                     command,
                     code: code.into(),
                     message: message.into(),
+                    diagnostic: None,
                 },
             ));
         }

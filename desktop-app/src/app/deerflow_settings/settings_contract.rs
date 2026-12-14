@@ -15,14 +15,14 @@ impl Capabilities {
     pub(super) fn read(document: &Value, status: &Value) -> Self {
         let mut result = Self::default();
         let Some(local) = descriptors(&document["config_schema"]) else {
-            result.issue = Some("配置工具未提供兼容的字段定义，相关设置暂为只读。请更新配套程序后重新加载；草稿已保留。".into());
+            result.issue = Some(crate::i18n::label("deerflow.schema.tool_incompatible").into());
             return result;
         };
         let remote = if status["running"] == true {
             match descriptors(&status["config_schema"]) {
                 Some(fields) => Some(fields),
                 None => {
-                    result.issue = Some("运行服务的字段定义不可用或版本不兼容，相关设置暂为只读。请更新配套服务；草稿已保留。".into());
+                    result.issue = Some(crate::i18n::label("deerflow.schema.service_incompatible").into());
                     return result;
                 }
             }
@@ -38,7 +38,7 @@ impl Capabilities {
             }
         }
         if !result.can_save(document) {
-            result.issue = Some("配置工具与运行服务支持的部分字段不一致，相关设置暂为只读。请更新配套程序后重新加载；草稿已保留。".into());
+            result.issue = Some(crate::i18n::label("deerflow.schema.mismatch").into());
         }
         result
     }

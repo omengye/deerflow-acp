@@ -5,6 +5,7 @@
 //! reading their private stores, while typed updates let Waku discard private
 //! reasoning and provider-only tool records by construction.
 
+use waku_protocol::Diagnostic;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -279,6 +280,8 @@ fn history_from_updates_with_images(
             else {
                 continue;
             };
+            let media = matches!(update["content"]["type"].as_str(), Some("audio" | "image"));
+            let len = text.len();
             if history.turns.is_empty() || saw_agent_activity {
                 let turn_id = Uuid::new_v4();
                 history.turns.push(AgentTurn {
@@ -300,6 +303,12 @@ fn history_from_updates_with_images(
                     && message.turn_id == history.turns.last().map(|turn| turn.id)
             }) {
                 message.content.push_str(&text);
+            } else {
+                continue;
+            }
+            // Only generated media blocks may be translated inside a user prompt.
+            if media && let Some(message) = history.messages.last() {
+                history.media_offsets.entry(message.id).or_default().push(message.content.len() - len);
             }
             continue;
         }
@@ -344,11 +353,15 @@ fn history_from_updates_with_images(
 /// Preserve user-openable ACP artifact links in live replies and replay.
 pub(crate) fn content_text(content: &Value) -> Option<String> {
     match content.get("type").and_then(Value::as_str) {
-        Some("audio") => Some(format!("[音频 · {}]", match content["mimeType"].as_str() {
-            Some("audio/mpeg" | "audio/mp3") => "MP3",
-            Some("audio/wav" | "audio/x-wav") => "WAV",
-            _ => "Audio",
-        })),
+        Some("audio") => Some(Diagnostic::AudioAttachment {
+            format: match content["mimeType"].as_str() {
+                Some("audio/mpeg" | "audio/mp3") => "MP3",
+                Some("audio/wav" | "audio/x-wav") => "WAV",
+                _ => "Audio",
+            }
+            .into(),
+        }
+        .to_string()),
         Some("resource_link") => {
             let mut uri = url::Url::parse(content.get("uri")?.as_str()?).ok()?;
             if !matches!(uri.scheme(), "file" | "http" | "https") {
@@ -404,10 +417,7 @@ pub(crate) fn content_markdown(
     }
     Some(match store_image_content(content, blobs) {
         Ok(reference) => format!("\n\n![]({reference})\n\n"),
-        Err(_) => {
-            "\n\n图片无法显示：图片数据无效或本地存储失败，请检查存储空间后重新加载会话。\n\n"
-                .into()
-        }
+        Err(_) => format!("\n\n{}\n\n", Diagnostic::ImageUnavailable),
     })
 }
 
@@ -662,5 +672,16 @@ mod tests {
         assert_eq!(history.turns.len(), 1);
         assert_eq!(history.messages[0].content, "hello world");
         assert_eq!(history.messages[1].content, "part 1 + part 2");
+    }
+
+    #[test]
+    fn only_provider_media_blocks_are_marked_in_user_history() {
+        let history = history_from_updates(&[
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"[音频 · MP3]"}}),
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"audio","mimeType":"audio/mp3"}}),
+        ]);
+        let msg = &history.messages[0];
+        assert_eq!(history.media_offsets[&msg.id], vec!["[音频 · MP3]".len()]);
+        assert_eq!(msg.content, "[音频 · MP3][音频 · MP3]");
     }
 }

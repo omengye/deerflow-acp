@@ -361,51 +361,68 @@ impl TeamWorkbench {
         let composer_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .tab_stop(0)
-                .placeholder("给团队发消息，输入 @ 选择成员…")
+                .localized_placeholder("deerflow.team.message_hint")
                 .multi_line()
                 .submit_on_enter()
                 .auto_height();
             input.set_padding_x(px(14.0));
             input
         });
-        let cfg_mcp_listen =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("127.0.0.1:19830 或 0.0.0.0:19830"));
+        let cfg_mcp_listen = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.listen_hint")
+        });
         let cfg_mcp_url = cx.new(|cx| {
-            TextInput::new(window, cx).placeholder("http://192.168.1.10:19830/mcp（跨主机时必填）")
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.callback_hint")
         });
         let cfg_max_active = cx.new(|cx| TextInput::new(window, cx).placeholder("4"));
-        let prof_name =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("例如 desktop 或 worker-gpu"));
-        let prof_desc = cx.new(|cx| TextInput::new(window, cx).placeholder("节点说明"));
-        let prof_workspace = cx.new(|cx| TextInput::new(window, cx).placeholder("工作目录路径"));
-        let prof_desktop_root =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("本地 desktop_root（可选）"));
-        let prof_bridge =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("bridge 可执行文件路径（可选）"));
-        let prof_remote_url =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("例如 http://192.168.1.50:8765"));
+        let prof_name = cx
+            .new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.node_hint"));
+        let prof_desc = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.description_hint")
+        });
+        let prof_workspace = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.workspace_hint")
+        });
+        let prof_desktop_root = cx
+            .new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.root_hint"));
+        let prof_bridge = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.bridge_hint")
+        });
+        let prof_remote_url = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.remote_hint")
+        });
         let prof_token_env =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("环境变量名，例如 GPU_NODE_TOKEN"));
+            cx.new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.env_hint"));
         let prof_token_value = cx.new(|cx| {
             let mut input =
-                TextInput::new(window, cx).placeholder("输入 Bearer Token（存于 tokens.json）");
+                TextInput::new(window, cx).localized_placeholder("deerflow.team.token_hint");
             input.set_masked(true, cx);
             input
         });
-        let prof_mcp_url =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("可选：覆盖此节点的 mcp_url"));
-        let modal_team_name =
-            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("例如 架构评审组"));
+        let prof_mcp_url = cx.new(|cx| {
+            TextInput::new(window, cx).localized_placeholder("deerflow.team.override_hint")
+        });
+        let modal_team_name = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.name_hint")
+        });
         let modal_team_goal = cx.new(|cx| {
             TextInput::new(window, cx)
                 .tab_stop(0)
                 .multi_line()
-                .placeholder("描述团队的长期协作目标，留空可清除")
+                .localized_placeholder("deerflow.team.goal_hint")
         });
-        let modal_member_name =
-            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员名称，例如 docs-editor"));
-        let modal_member_desc =
-            cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("成员职责描述（可选）"));
+        let modal_member_name = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.member_hint")
+        });
+        let modal_member_desc = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.role_hint")
+        });
 
         Self {
             paths,
@@ -646,10 +663,10 @@ const MAX_TEAM_GOAL_CHARS: usize = 2000;
 pub(super) fn validate_team_name(name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("请输入团队名称".to_owned());
+        return Err(crate::i18n::label("deerflow.team.name_required").to_owned());
     }
     if name.chars().count() > MAX_TEAM_NAME_CHARS || name.len() > MAX_TEAM_NAME_CHARS * 2 {
-        return Err("团队名称过长，请缩短后再试".to_owned());
+        return Err(crate::i18n::label("deerflow.team.name_long").to_owned());
     }
     Ok(())
 }
@@ -1244,7 +1261,8 @@ impl Waku {
             ServeState::RunningManaged { .. } | ServeState::Starting
         );
         if !is_running && self.team_workbench.profiles.is_empty() {
-            self.team_workbench.error = Some("请先配置运行节点，再启动团队协调器".to_owned());
+            self.team_workbench.error =
+                Some(crate::i18n::label("deerflow.team.node_first").to_owned());
             cx.notify();
             return;
         }
@@ -1265,22 +1283,25 @@ impl Waku {
                     if is_running {
                         supervisor.stop();
                         let (state, logs) = supervisor.snapshot();
-                        Ok((state, logs, Some("已停止团队协调器".to_owned())))
+                        Ok((
+                            state,
+                            logs,
+                            Some(crate::i18n::label("deerflow.team.stopped").to_owned()),
+                        ))
                     } else {
-                        let bin = paths
-                            .agent_team_bin
-                            .clone()
-                            .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                        let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                            anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                        })?;
                         let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                         supervisor.start(&bin, &paths.config_path, &tokens)?;
                         std::thread::sleep(Duration::from_millis(350));
                         let (state, logs) = supervisor.snapshot();
                         let msg = match &state {
                             ServeState::RunningManaged { pid } => {
-                                Some(format!("团队协调器已启动 (PID {pid})"))
+                                Some(tr!("deerflow.team.started", pid = pid))
                             }
                             ServeState::RunningExternal => {
-                                Some("检测到外部协调器已在运行，已自动附着".to_owned())
+                                Some(crate::i18n::label("deerflow.team.attached").to_owned())
                             }
                             ServeState::Failed(err) => anyhow::bail!("{err}"),
                             _ => None,
@@ -1336,10 +1357,9 @@ impl Waku {
             let res: anyhow::Result<JobInfo> = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.approve_job(&job_id, version, option_id.as_deref(), reject)
@@ -1353,14 +1373,15 @@ impl Waku {
                 match res {
                     Ok(_) => {
                         this.team_workbench.notice = Some(if reject {
-                            "已拒绝该权限请求".to_owned()
+                            crate::i18n::label("deerflow.team.denied").to_owned()
                         } else {
-                            "已提交权限审批".to_owned()
+                            crate::i18n::label("deerflow.team.submitted").to_owned()
                         });
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("审批失败: {err}"));
+                        this.team_workbench.error =
+                            Some(tr!("deerflow.team.approval_failed", err = err));
                         cx.notify();
                     }
                 }
@@ -1385,10 +1406,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.cancel_task(&root_id)
@@ -1402,11 +1422,13 @@ impl Waku {
                 match res {
                     Ok(task) => {
                         this.team_workbench.task_snapshot = Some(task);
-                        this.team_workbench.notice = Some("已发送取消请求".to_owned());
+                        this.team_workbench.notice =
+                            Some(crate::i18n::label("deerflow.team.cancel_sent").to_owned());
                         this.team_refresh_all_with_op(false, TeamPendingOp::Stopping, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("取消任务失败: {err}"));
+                        this.team_workbench.error =
+                            Some(tr!("deerflow.team.cancel_failed", err = err));
                         cx.notify();
                     }
                 }
@@ -1464,10 +1486,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.job_result(&job_id_req)
@@ -1568,11 +1589,11 @@ impl Waku {
             .to_owned();
         if let TeamEditor::Edit(original) = &editor {
             let error = if self.team_workbench.selected_team() != Some(original) {
-                Some("团队资料已变更，请关闭弹窗后重新编辑")
+                Some(crate::i18n::label("deerflow.team.changed"))
             } else if goal.len() > MAX_TEAM_GOAL_CHARS * 2
                 || goal.chars().count() > MAX_TEAM_GOAL_CHARS
             {
-                Some("协作目标过长，请缩短后再试")
+                Some(crate::i18n::label("deerflow.team.goal_long"))
             } else {
                 None
             };
@@ -1594,10 +1615,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     match editor {
@@ -1617,15 +1637,15 @@ impl Waku {
                         this.team_workbench.modal_error = None;
                         let notice = if creating {
                             this.team_workbench.select_thread(team.id, None, cx);
-                            format!("已创建团队 {}，接下来添加成员", team.name)
+                            tr!("deerflow.team.created", name = team.name)
                         } else {
-                            format!("已更新团队 {}", team.name)
+                            tr!("deerflow.team.updated", name = team.name)
                         };
                         this.team_workbench.notice = Some(notice);
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        let message = format!("保存团队失败：{err}");
+                        let message = tr!("deerflow.team.save_failed", err = err);
                         if this.team_workbench.team_editor.is_some() {
                             this.team_workbench.modal_error = Some(message);
                         } else {
@@ -1711,10 +1731,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.delete_team(&team_id)
@@ -1732,11 +1751,13 @@ impl Waku {
                         this.team_workbench.team_detail = None;
                         this.team_workbench.selected_task_root = None;
                         this.team_workbench.task_snapshot = None;
-                        this.team_workbench.notice = Some("团队已删除".to_owned());
+                        this.team_workbench.notice =
+                            Some(crate::i18n::label("deerflow.team.deleted").to_owned());
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("删除团队失败: {err}"));
+                        this.team_workbench.error =
+                            Some(tr!("deerflow.team.delete_failed", err = err));
                         cx.notify();
                     }
                 }
@@ -1811,16 +1832,19 @@ impl Waku {
         let local_error = {
             let members = self.team_workbench.active_members();
             if name.is_empty() {
-                Some("请输入成员名称".to_owned())
+                Some(crate::i18n::label("deerflow.team.member_required").to_owned())
             } else if members.len() >= MAX_TEAM_MEMBERS {
-                Some(format!("团队最多 {MAX_TEAM_MEMBERS} 名成员"))
+                Some(tr!(
+                    "deerflow.team.limit",
+                    MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
+                ))
             } else if members
                 .iter()
                 .any(|m| m.name.to_lowercase() == name.to_lowercase())
             {
-                Some(format!("已有名为 {name} 的成员"))
+                Some(tr!("deerflow.team.duplicate", name = name))
             } else if self.team_workbench.modal_member_profile.is_none() {
-                Some("请选择运行节点".to_owned())
+                Some(crate::i18n::label("deerflow.team.select_node").to_owned())
             } else {
                 None
             }
@@ -1856,10 +1880,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.add_member(&team_id, &spec)
@@ -1875,12 +1898,12 @@ impl Waku {
                         this.team_workbench.add_member_team_id = None;
                         this.team_workbench.modal_error = None;
                         this.team_workbench.notice =
-                            Some(format!("已添加成员 {}", added.member.name));
+                            Some(tr!("deerflow.team.member_added", name = added.member.name));
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
                         // Only surface the error if the dialog is still up.
-                        let message = format!("添加成员失败：{err}");
+                        let message = tr!("deerflow.team.add_failed", err = err);
                         if this.team_workbench.add_member_team_id.is_some() {
                             this.team_workbench.modal_error = Some(message);
                         } else {
@@ -1906,10 +1929,9 @@ impl Waku {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("未找到 agent-team 可执行文件"))?;
+                    let bin = paths.agent_team_bin.clone().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     cli.remove_member(&team_id, &member_id)
@@ -1922,11 +1944,13 @@ impl Waku {
                 }
                 match res {
                     Ok(removed) => {
-                        this.team_workbench.notice = Some(format!("已移除成员 {}", removed.name));
+                        this.team_workbench.notice =
+                            Some(tr!("deerflow.team.member_removed", name = removed.name));
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
-                        this.team_workbench.error = Some(format!("移除成员失败: {err}"));
+                        this.team_workbench.error =
+                            Some(tr!("deerflow.team.remove_failed", err = err));
                         cx.notify();
                     }
                 }
@@ -2097,9 +2121,9 @@ impl Waku {
         self.team_workbench.prof_desc.update(cx, |i, cx| {
             i.set_content(
                 if remote {
-                    "远程跨主机节点".to_owned()
+                    crate::i18n::label("deerflow.team.remote_node").to_owned()
                 } else {
-                    "本地工作节点".to_owned()
+                    crate::i18n::label("deerflow.team.local_node").to_owned()
                 },
                 cx,
             )
@@ -2161,7 +2185,7 @@ impl Waku {
                     .prof_name
                     .update(cx, |i, cx| i.clear(cx));
                 self.team_workbench.notice =
-                    Some("保存后将没有运行节点。添加节点后才能执行任务。".to_owned());
+                    Some(crate::i18n::label("deerflow.team.no_nodes").to_owned());
             }
         }
         cx.notify();
@@ -2204,7 +2228,8 @@ impl Waku {
                 Ok(4) if matches!(doc.max_active, None | Some(0)) => {}
                 Ok(v) if v > 0 => doc.max_active = Some(v),
                 _ => {
-                    self.team_workbench.error = Some("最大并发数必须是正整数".to_owned());
+                    self.team_workbench.error =
+                        Some(crate::i18n::label("deerflow.team.concurrency").to_owned());
                     cx.notify();
                     return;
                 }
@@ -2305,7 +2330,7 @@ impl Waku {
         }
         if restart_serve && doc.profiles.is_empty() {
             self.team_workbench.error =
-                Some("启动协调器需要运行节点。请先添加节点，或选择仅保存配置。".to_owned());
+                Some(crate::i18n::label("deerflow.team.start_requires_node").to_owned());
             cx.notify();
             return;
         }
@@ -2324,10 +2349,9 @@ impl Waku {
             let res: anyhow::Result<_> = cx
                 .background_executor()
                 .spawn(async move {
-                    let bin = paths
-                        .agent_team_bin
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("找不到 agent-team，无法校验配置"))?;
+                    let bin = paths.agent_team_bin.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.cannot_validate"))
+                    })?;
                     let mut restore_service = false;
                     let saved = config_save::save_checked(
                         &paths,
@@ -2364,7 +2388,11 @@ impl Waku {
                         && load_tokens(&paths.tokens_path).is_ok_and(|t| t == original_tokens)
                         && let Err(err) = supervisor.start(bin, &paths.config_path, &original_tokens)
                     {
-                        anyhow::bail!("保存失败（{save_error:#}），恢复协调器失败（{err:#}）");
+                        anyhow::bail!(tr!(
+                            "deerflow.team.restore_failed",
+                            save_error = format!("{:#}", save_error),
+                            err = format!("{:#}", err)
+                        ));
                     }
                     let (saved_doc, profiles) = saved?;
                     Ok((saved_doc, tokens, supervisor.snapshot(), profiles))
@@ -2386,13 +2414,18 @@ impl Waku {
                         this.team_workbench.serve_state = serve_state;
                         this.team_workbench.serve_logs = serve_logs;
                         this.team_workbench.profiles = profiles;
-                        this.team_workbench.notice = Some(if matches!(this.team_workbench.serve_state,ServeState::RunningExternal) {
-                            "配置已保存。外部协调器将在下次写入时读取权限，其他连接设置需重启协调器生效。".to_owned()
-                        } else if restart_serve {
-                            "配置已保存并重启协调器".to_owned()
-                        } else {
-                            "配置已保存并通过校验".to_owned()
-                        });
+                        this.team_workbench.notice = Some(
+                            if matches!(
+                                this.team_workbench.serve_state,
+                                ServeState::RunningExternal
+                            ) {
+                                crate::i18n::label("deerflow.team.saved_external").to_owned()
+                            } else if restart_serve {
+                                crate::i18n::label("deerflow.team.restarted").to_owned()
+                            } else {
+                                crate::i18n::label("deerflow.team.validated").to_owned()
+                            },
+                        );
                         if let Some(mut old) = this.team_workbench.event_stream.take() {
                             old.stop();
                         }
@@ -2743,12 +2776,18 @@ mod tests {
 
     #[test]
     fn tool_call_view_helpers_format_status_duration_and_summary() {
-        assert_eq!(view::tool_call_status_label("completed", ""), "成功");
-        assert_eq!(view::tool_call_status_label("in_progress", ""), "执行中");
-        assert_eq!(view::tool_call_status_label("pending", ""), "等待中");
-        assert_eq!(view::tool_call_status_label("failed", ""), "失败");
-        assert_eq!(view::tool_call_status_label("failed", "not_executed"), "未执行");
-        assert_eq!(view::tool_call_status_label("failed", "uncertain"), "待核对");
+        assert_eq!(view::tool_call_status_label("completed", ""), "Succeeded");
+        assert_eq!(view::tool_call_status_label("in_progress", ""), "Running");
+        assert_eq!(view::tool_call_status_label("pending", ""), "Waiting");
+        assert_eq!(view::tool_call_status_label("failed", ""), "Failed");
+        assert_eq!(
+            view::tool_call_status_label("failed", "not_executed"),
+            crate::i18n::label("deerflow.receipts.not_executed")
+        );
+        assert_eq!(
+            view::tool_call_status_label("failed", "uncertain"),
+            crate::i18n::label("deerflow.channels.needs_review")
+        );
 
         assert_eq!(
             view::format_tool_duration("2026-12-12T00:00:00.000Z", "2026-12-12T00:00:00.250Z")
@@ -2781,7 +2820,7 @@ mod tests {
         ];
         assert_eq!(
             view::tool_calls_summary_label(&calls).as_deref(),
-            Some("工具 2 · 1 失败")
+            Some("Tools · 2 · 1 failed")
         );
         let running = vec![ToolCallInfo {
             call_id: "c1".into(),
@@ -2791,7 +2830,7 @@ mod tests {
         }];
         assert_eq!(
             view::tool_calls_summary_label(&running).as_deref(),
-            Some("工具 1 · 执行中")
+            Some("Tools · 1 · Running")
         );
     }
 

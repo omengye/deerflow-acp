@@ -62,7 +62,7 @@ impl Signal {
                 } else {
                     bounded(&self.target.workspace, 32768)
                 },
-            "技能信号身份或版本无效"
+            crate::i18n::label("deerflow.feedback.invalid_signal")
         );
         anyhow::ensure!(
             self.read_count <= i64::MAX as u64
@@ -72,7 +72,7 @@ impl Signal {
                 && self.failed_runs <= self.run_count
                 && self.cancelled_runs <= self.run_count
                 && self.uncertain_runs <= self.run_count,
-            "技能信号计数无效"
+            crate::i18n::label("deerflow.feedback.invalid_count")
         );
         if let Some(quality) = &self.quality {
             anyhow::ensure!(
@@ -89,7 +89,7 @@ impl Signal {
                         .evidence_read_ids
                         .windows(2)
                         .all(|pair| pair[0] < pair[1]),
-                "技能质量归因格式无效"
+                crate::i18n::label("deerflow.feedback.invalid_attribution")
             );
             anyhow::ensure!(
                 !quality.eligible
@@ -101,7 +101,7 @@ impl Signal {
                         && quality.feedback_revision == self.feedback_revision
                         && quality.feedback_revision > 0
                         && !quality.evidence_read_ids.is_empty()),
-                "技能质量归因缺少操作者判断或证据"
+                crate::i18n::label("deerflow.feedback.missing_evidence")
             );
         }
         Ok(())
@@ -148,7 +148,7 @@ impl Read {
                 && self.bytes <= i64::MAX as u64
                 && chrono::DateTime::parse_from_rfc3339(&self.observed_at).is_ok()
                 && matches!(self.outcome.as_str(), "completed" | "failed" | "cancelled"),
-            "技能读取证据无效"
+            crate::i18n::label("deerflow.feedback.invalid_read")
         );
         Ok(())
     }
@@ -172,24 +172,26 @@ struct Feedback {
 }
 
 const KINDS: [(&str, &str); 8] = [
-    ("helpful", "有帮助"),
-    ("correction", "需要改进"),
-    ("quality_failure", "确认技能质量导致失败"),
-    ("network", "外部：网络故障"),
-    ("quota", "外部：额度不足"),
-    ("permission", "外部：权限问题"),
-    ("cancelled", "任务被取消"),
-    ("other", "其他"),
+    ("helpful", "deerflow.feedback.helpful"),
+    ("correction", "deerflow.feedback.improve"),
+    ("quality_failure", "deerflow.feedback.quality_failure"),
+    ("network", "deerflow.feedback.network"),
+    ("quota", "deerflow.feedback.quota"),
+    ("permission", "deerflow.feedback.permissions"),
+    ("cancelled", "deerflow.feedback.cancelled"),
+    ("other", "deerflow.feedback.other"),
 ];
 
 fn kind_label(kind: &str) -> &str {
     if kind == "withdrawn" {
-        "已撤回"
+        crate::i18n::label("deerflow.feedback.withdrawn")
     } else {
         KINDS
             .iter()
             .find(|(key, _)| *key == kind)
-            .map_or("未知", |(_, label)| *label)
+            .map_or(crate::i18n::label("common.unknown_value"), |(_, key)| {
+                crate::i18n::label(key)
+            })
     }
 }
 
@@ -217,7 +219,7 @@ impl Feedback {
                         && !self.read_ids.is_empty()
                         && self.read_ids.len() <= 16
                 },
-            "反馈身份或内容无效"
+            crate::i18n::label("deerflow.feedback.invalid_feedback")
         );
         anyhow::ensure!(
             self.read_ids
@@ -225,7 +227,7 @@ impl Feedback {
                 .all(|id| *id > 0 && *id <= i64::MAX as u64)
                 && self.read_ids.windows(2).all(|pair| pair[0] < pair[1])
                 && chrono::DateTime::parse_from_rfc3339(&self.created_at).is_ok(),
-            "反馈读取引用或时间无效"
+            crate::i18n::label("deerflow.feedback.invalid_reference")
         );
         Ok(())
     }
@@ -314,13 +316,13 @@ impl FeedbackBrowser {
         let old = self
             .selected
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("请先选择技能信号"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.feedback.select_skill")))?;
         anyhow::ensure!(
             request["signal_id"] == signal.id
                 && old.same_identity(&signal)
                 && signal.state_version >= old.state_version
                 && signal.feedback_revision >= old.feedback_revision,
-            "技能信号响应与当前选择不一致"
+            crate::i18n::label("deerflow.feedback.selection_mismatch")
         );
         if old.state_version != signal.state_version
             || old.feedback_revision != signal.feedback_revision
@@ -398,14 +400,14 @@ impl FeedbackBrowser {
                 let page: Page = serde_json::from_value(data)?;
                 anyhow::ensure!(
                     page.signals.len() <= PAGE_SIZE && page.catalog_version <= i64::MAX as u64,
-                    "技能信号列表超过限制"
+                    crate::i18n::label("deerflow.feedback.signal_limit")
                 );
                 for signal in &page.signals {
                     signal.validate()?;
                 }
                 anyhow::ensure!(
                     page.signals.windows(2).all(|rows| rows[0].id < rows[1].id),
-                    "信号列表顺序无效"
+                    crate::i18n::label("deerflow.feedback.invalid_order")
                 );
                 self.signals_nav
                     .accept(request, &page.next_cursor, "cursor")?;
@@ -415,7 +417,7 @@ impl FeedbackBrowser {
                             selected.same_identity(updated)
                                 && updated.state_version >= selected.state_version
                                 && updated.feedback_revision >= selected.feedback_revision,
-                            "技能信号身份或版本已变化"
+                            crate::i18n::label("deerflow.feedback.changed")
                         );
                         if updated.state_version != selected.state_version
                             || updated.feedback_revision != selected.feedback_revision
@@ -441,14 +443,14 @@ impl FeedbackBrowser {
                 anyhow::ensure!(
                     page.reads.len() <= PAGE_SIZE
                         && page.reads.len() as u64 <= page.signal.read_count,
-                    "读取证据超过分页限制"
+                    crate::i18n::label("deerflow.feedback.read_limit")
                 );
                 for read in &page.reads {
                     read.validate()?;
                 }
                 anyhow::ensure!(
                     page.reads.windows(2).all(|rows| rows[0].id < rows[1].id),
-                    "读取证据顺序无效"
+                    crate::i18n::label("deerflow.feedback.read_order")
                 );
                 self.observe(page.signal, request)?;
                 self.reads_nav
@@ -476,12 +478,12 @@ impl FeedbackBrowser {
                                 == (feedback.kind != "withdrawn"
                                     && feedback.signal_state_version
                                         == snapshot.signal.state_version),
-                        "当前反馈与证据版本不一致"
+                        crate::i18n::label("deerflow.feedback.version_mismatch")
                     );
                 } else {
                     anyhow::ensure!(
                         snapshot.signal.feedback_revision == 0 && !snapshot.evidence_current,
-                        "当前反馈响应缺少修订"
+                        crate::i18n::label("deerflow.feedback.missing_revision")
                     );
                 }
                 self.observe(snapshot.signal, request)?;
@@ -498,28 +500,27 @@ impl FeedbackBrowser {
                     next_cursor: String,
                 }
                 let page: Page = serde_json::from_value(data)?;
-                let signal = self
-                    .selected
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("请先选择信号"))?;
+                let signal = self.selected.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.feedback.select"))
+                })?;
                 anyhow::ensure!(
                     request["signal_id"] == signal.id
                         && page.revisions.len() <= PAGE_SIZE
                         && page.current_revision <= 1000,
-                    "反馈历史响应无效"
+                    crate::i18n::label("deerflow.feedback.invalid_history")
                 );
                 for revision in &page.revisions {
                     revision.validate(signal)?;
                     anyhow::ensure!(
                         revision.revision <= page.current_revision,
-                        "反馈修订超出当前版本"
+                        crate::i18n::label("deerflow.feedback.newer_revision")
                     );
                 }
                 anyhow::ensure!(
                     page.revisions
                         .windows(2)
                         .all(|rows| rows[0].revision < rows[1].revision),
-                    "反馈修订顺序无效"
+                    crate::i18n::label("deerflow.feedback.revision_order")
                 );
                 self.history_nav
                     .accept(request, &page.next_cursor, "cursor")?;
@@ -538,10 +539,9 @@ impl FeedbackBrowser {
                     replayed: bool,
                 }
                 let result: Result = serde_json::from_value(data)?;
-                let signal = self
-                    .pending_submit
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("反馈响应缺少原请求身份"))?;
+                let signal = self.pending_submit.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(crate::i18n::label("deerflow.feedback.missing_request"))
+                })?;
                 result.feedback.validate(signal)?;
                 anyhow::ensure!(
                     request["signal_id"] == result.feedback.signal_id
@@ -558,17 +558,17 @@ impl FeedbackBrowser {
                         && result.current_revision >= result.feedback.revision
                         && result.current_revision <= 1000
                         && (result.replayed || result.current_revision == result.feedback.revision),
-                    "反馈回执与原请求不一致"
+                    crate::i18n::label("deerflow.feedback.receipt_mismatch")
                 );
-                self.last_result = Some(format!(
-                    "{}修订 {} 已确认；服务当前修订 {}。请刷新当前反馈核对。",
-                    if result.replayed {
-                        "原请求重放："
+                self.last_result = Some(tr!(
+                    "deerflow.feedback.confirmed",
+                    label = if result.replayed {
+                        crate::i18n::label("deerflow.feedback.replayed")
                     } else {
-                        "反馈"
+                        crate::i18n::label("deerflow.feedback.feedback")
                     },
-                    result.feedback.revision,
-                    result.current_revision
+                    revision = result.feedback.revision,
+                    current = result.current_revision
                 ));
                 self.pending_submit = None;
                 self.signals_stale = true;
@@ -576,7 +576,7 @@ impl FeedbackBrowser {
                 // install an authoritative current judgment.
                 self.revoke_evidence();
             }
-            _ => anyhow::bail!("无法识别技能反馈操作"),
+            _ => anyhow::bail!(crate::i18n::label("deerflow.feedback.unknown_action")),
         }
         Ok(())
     }
@@ -620,11 +620,14 @@ impl Waku {
         let browser = &state.skill_browser.feedback;
         let unavailable = state.busy() || state.applying() || state.status["running"] != true;
         let editable = state.feedback_editable();
-        let mut group = df_group(theme).child(df_label("技能使用证据与反馈",
-            "同一任务和技能版本的反馈修订替换原判断。“需要改进”可成为后台生成依据；明确的质量反馈用于发布后的质量观察。归因与证据由宿主核验。", theme));
+        let mut group = df_group(theme).child(df_label(
+            crate::i18n::label("deerflow.feedback.title"),
+            crate::i18n::label("deerflow.feedback.hint"),
+            theme,
+        ));
         group = group.child(df_button(
             "df-signals-refresh",
-            "刷新全部信号",
+            crate::i18n::label("deerflow.feedback.refresh_signals"),
             unavailable,
             false,
             theme,
@@ -639,23 +642,29 @@ impl Waku {
         ));
         if browser.signals_stale {
             group = group.child(df_label(
-                "信号列表需要刷新",
-                "服务或证据已变化，刷新后继续翻页。",
+                crate::i18n::label("deerflow.feedback.refresh_required"),
+                crate::i18n::label("deerflow.feedback.changed_hint"),
                 theme,
             ));
         }
         if browser.signals_loaded {
             if browser.signals.is_empty() {
                 group = group.child(df_label(
-                    "暂无使用信号",
-                    "当前可见来源尚无已归集的技能读取记录。",
+                    crate::i18n::label("deerflow.feedback.empty"),
+                    crate::i18n::label("deerflow.feedback.empty_hint"),
                     theme,
                 ));
             }
             for signal in &browser.signals {
                 let signal = signal.clone();
                 group = group.child(df_button(SharedString::from(format!("df-signal-{}", signal.id)),
-                    format!("{} / {} · root {} · {} 次读取", signal.target.source_id, signal.target.name, signal.root_id, signal.read_count),
+                    tr!(
+                        "deerflow.feedback.signal",
+                        source = signal.target.source_id,
+                        name = signal.target.name,
+                        root = signal.root_id,
+                        reads = signal.read_count
+                    ),
                     unavailable || browser.signals_stale, browser.selected.as_ref().is_some_and(|old| old.id == signal.id), theme, cx,
                     move |this, _, cx| {
                         if this.deerflow_settings.busy() { return; }
@@ -673,41 +682,66 @@ impl Waku {
             ));
         }
         if let Some(result) = &browser.last_result {
-            group = group.child(df_label("提交回执", result.clone(), theme));
+            group = group.child(df_label(
+                crate::i18n::label("deerflow.feedback.receipt"),
+                result.clone(),
+                theme,
+            ));
         }
         let Some(signal) = &browser.selected else {
             return group.into_any_element();
         };
         group = group.child(df_label(format!("{} / {} · {}", signal.target.source_id, signal.target.name, signal.target.scope),
-            format!("root {} · session {}\n技能版本 {}\n证据状态版本 {} · 反馈修订 {}\n读取 {} · 任务 {} · 角色 {} · 完成 {} / 失败 {} / 取消 {} / 副作用不确定 {}{}",
-                signal.root_id, signal.root_session_id, signal.version, signal.state_version, signal.feedback_revision,
-                signal.read_count, signal.run_count, signal.role_count, signal.completed_runs, signal.failed_runs, signal.cancelled_runs, signal.uncertain_runs,
-                if signal.collection_pending { " · 仍有任务或证据待归集" } else { "" }), theme));
+            tr!(
+                "deerflow.feedback.details",
+                root = signal.root_id,
+                chat = signal.root_session_id,
+                version = signal.version,
+                state = signal.state_version,
+                revision = signal.feedback_revision,
+                reads = signal.read_count,
+                tasks = signal.run_count,
+                roles = signal.role_count,
+                completed = signal.completed_runs,
+                failed = signal.failed_runs,
+                cancelled = signal.cancelled_runs,
+                uncertain = signal.uncertain_runs,
+                pending = if signal.collection_pending {
+                    crate::i18n::label("deerflow.feedback.collecting_suffix")
+                } else {
+                    ""
+                }
+            ),
+            theme,
+        ));
         if let Some(quality) = &signal.quality {
             let label = match quality.kind.as_str() {
-                "skill_quality_success" => "操作者确认技能有帮助",
-                "skill_quality_failure" => "操作者确认技能质量导致失败",
-                "pending" => "仍在归集证据",
-                "uncertain_effect" | "uncertain" => "工具执行结果不确定",
-                "cancelled" => "任务取消",
-                "budget" | "quota" => "预算或额度限制",
-                "network" => "网络故障",
-                "permission" => "权限问题",
-                "unknown_failure" => "失败原因未知",
-                _ => "尚未确认技能质量归因",
+                "skill_quality_success" => crate::i18n::label("deerflow.feedback.positive"),
+                "skill_quality_failure" => crate::i18n::label("deerflow.feedback.negative"),
+                "pending" => crate::i18n::label("deerflow.feedback.collecting"),
+                "uncertain_effect" | "uncertain" => {
+                    crate::i18n::label("deerflow.feedback.uncertain")
+                }
+                "cancelled" => crate::i18n::label("deerflow.feedback.task_cancelled"),
+                "budget" | "quota" => crate::i18n::label("deerflow.feedback.budget"),
+                "network" => crate::i18n::label("deerflow.feedback.network_failure"),
+                "permission" => crate::i18n::label("deerflow.feedback.permission"),
+                "unknown_failure" => crate::i18n::label("deerflow.feedback.unknown_failure"),
+                _ => crate::i18n::label("deerflow.feedback.unconfirmed"),
             };
             group = group.child(df_label(
-                "质量归因",
-                format!(
-                    "{label} · 置信度 {} · 来源 {}\n反馈修订 {} · 引用读取 {:?}\n{}",
-                    quality.confidence,
-                    quality.source,
-                    quality.feedback_revision,
-                    quality.evidence_read_ids,
-                    if quality.eligible {
-                        "可计入当前发布版本的质量观察；重复根任务只计一次。"
+                crate::i18n::label("deerflow.feedback.attribution"),
+                tr!(
+                    "deerflow.feedback.attribution_detail",
+                    label = label,
+                    confidence = quality.confidence,
+                    source = quality.source,
+                    revision = quality.feedback_revision,
+                    reads = format!("{:?}", quality.evidence_read_ids),
+                    detail = if quality.eligible {
+                        crate::i18n::label("deerflow.feedback.counts")
                     } else {
-                        "此信号尚不计入技能质量观察。"
+                        crate::i18n::label("deerflow.feedback.excluded")
                     }
                 ),
                 theme,
@@ -715,9 +749,21 @@ impl Waku {
         }
         let mut actions = div().flex().flex_wrap().gap(px(6.0));
         for (suffix, label, operation) in [
-            ("reads", "刷新读取证据", "skill.signals.get"),
-            ("current", "刷新当前反馈", "skill.feedback.get"),
-            ("history", "刷新反馈历史", "skill.feedback.list"),
+            (
+                "reads",
+                crate::i18n::label("deerflow.feedback.refresh_reads"),
+                "skill.signals.get",
+            ),
+            (
+                "current",
+                crate::i18n::label("deerflow.feedback.refresh_current"),
+                "skill.feedback.get",
+            ),
+            (
+                "history",
+                crate::i18n::label("deerflow.feedback.refresh_history"),
+                "skill.feedback.list",
+            ),
         ] {
             let id = signal.id.clone();
             actions = actions.child(df_button(
@@ -742,25 +788,28 @@ impl Waku {
             let selected = browser.selected_reads.contains(&id);
             group = group
                 .child(df_label(
-                    format!(
-                        "读取 #{} · {} · {} 字节 · {}",
-                        id, read.kind, read.bytes, read.path
+                    tr!(
+                        "deerflow.feedback.read",
+                        sequence = id,
+                        path = read.kind,
+                        bytes = read.bytes,
+                        time = read.path
                     ),
-                    format!(
-                        "任务 {} · session {} · attempt {} · role {}\n{} · hash {} · 原始结果 {}{}",
-                        read.run_id,
-                        read.session_id,
-                        read.attempt_id,
-                        if read.role_id.is_empty() {
-                            "主代理"
+                    tr!(
+                        "deerflow.feedback.read_detail",
+                        task = read.run_id,
+                        session = read.session_id,
+                        attempt = read.attempt_id,
+                        role = if read.role_id.is_empty() {
+                            crate::i18n::label("deerflow.feedback.main")
                         } else {
                             &read.role_id
                         },
-                        read.observed_at,
-                        read.hash,
-                        read.outcome,
-                        if read.effects_uncertain {
-                            " · 副作用不确定"
+                        details = read.observed_at,
+                        hash = read.hash,
+                        result = read.outcome,
+                        effects = if read.effects_uncertain {
+                            crate::i18n::label("deerflow.feedback.uncertain_suffix")
                         } else {
                             ""
                         }
@@ -770,9 +819,9 @@ impl Waku {
                 .child(df_button(
                     SharedString::from(format!("df-feedback-read-{id}")),
                     if selected {
-                        "取消引用此读取"
+                        crate::i18n::label("deerflow.feedback.unreference")
                     } else {
-                        "引用此读取"
+                        crate::i18n::label("deerflow.feedback.reference")
                     },
                     !editable
                         || !browser.evidence_ready
@@ -800,10 +849,13 @@ impl Waku {
             cx,
         ));
         group = group.child(df_label(
-            format!("已选择 {} / 16 条真实读取", browser.selected_reads.len()),
-            format!(
-                "可跨页选择。引用 ID：{:?}。更换信号、证据版本或服务后清空选择。",
-                browser.selected_reads
+            tr!(
+                "deerflow.feedback.selected",
+                count = browser.selected_reads.len()
+            ),
+            tr!(
+                "deerflow.feedback.selection_hint",
+                ids = format!("{:?}", browser.selected_reads)
             ),
             theme,
         ));
@@ -812,27 +864,31 @@ impl Waku {
                 group = group.child(render_feedback(
                     feedback,
                     if browser.evidence_current {
-                        "当前反馈 · 证据版本一致"
+                        crate::i18n::label("deerflow.feedback.current")
                     } else {
-                        "当前反馈 · 已撤回或证据已变化"
+                        crate::i18n::label("deerflow.feedback.outdated")
                     },
                     theme,
                 ));
             } else {
-                group = group.child(df_label("当前无反馈", "此信号尚未提交人工判断。", theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.feedback.none"),
+                    crate::i18n::label("deerflow.feedback.none_hint"),
+                    theme,
+                ));
             }
         } else {
             group = group.child(df_label(
-                "提交前刷新当前反馈",
-                "读取当前修订后，以完整证据版本和反馈版本提交。",
+                crate::i18n::label("deerflow.feedback.refresh_before"),
+                crate::i18n::label("deerflow.feedback.revision_hint"),
                 theme,
             ));
         }
         let mut kinds = div().flex().flex_wrap().gap(px(6.0));
-        for (kind, label) in KINDS {
+        for (kind, label_key) in KINDS {
             kinds = kinds.child(df_button(
                 SharedString::from(format!("df-feedback-kind-{kind}")),
-                label,
+                crate::i18n::label(label_key),
                 !editable,
                 browser.kind == kind,
                 theme,
@@ -851,8 +907,8 @@ impl Waku {
         group = group
             .child(kinds)
             .child(df_label(
-                "反馈说明",
-                "最多 2000 UTF-8 字节；引用 1–16 条实际读取。只有明确选择“确认技能质量导致失败”才提交质量失败判断；网络、额度及权限问题单独记录。",
+                crate::i18n::label("deerflow.feedback.description"),
+                crate::i18n::label("deerflow.feedback.instructions"),
                 theme,
             ))
             .child(
@@ -869,7 +925,10 @@ impl Waku {
                     .bg(theme.inset)
                     .child(state.feedback_input.clone()),
             );
-        for (withdrawn, label) in [(false, "提交反馈"), (true, "撤回当前反馈")] {
+        for (withdrawn, label) in [
+            (false, crate::i18n::label("deerflow.feedback.submit")),
+            (true, crate::i18n::label("deerflow.feedback.withdraw")),
+        ] {
             group = group.child(df_button(
                 SharedString::from(format!("df-feedback-submit-{withdrawn}")),
                 label,
@@ -894,28 +953,33 @@ impl Waku {
         }
         if browser.summary.len() > 2000 {
             group = group.child(df_label(
-                "反馈过长",
-                format!(
-                    "当前 {} UTF-8 字节，上限 2000。草稿已保留。",
-                    browser.summary.len()
-                ),
+                crate::i18n::label("deerflow.feedback.too_long"),
+                tr!("deerflow.feedback.length", bytes = browser.summary.len()),
                 theme,
             ));
         }
         if browser.history_loaded {
             group = group.child(df_label(
-                "反馈历史",
-                format!(
-                    "查询时当前修订 {}；历史修订不计为独立投票。",
-                    browser.history_revision
+                crate::i18n::label("deerflow.feedback.history"),
+                tr!(
+                    "deerflow.feedback.history_hint",
+                    revision = browser.history_revision
                 ),
                 theme,
             ));
             if browser.history.is_empty() {
-                group = group.child(df_label("暂无反馈修订", "此信号还没有历史反馈。", theme));
+                group = group.child(df_label(
+                    crate::i18n::label("deerflow.feedback.no_revisions"),
+                    crate::i18n::label("deerflow.feedback.no_history"),
+                    theme,
+                ));
             }
             for feedback in &browser.history {
-                group = group.child(render_feedback(feedback, "历史反馈", theme));
+                group = group.child(render_feedback(
+                    feedback,
+                    crate::i18n::label("deerflow.feedback.previous"),
+                    theme,
+                ));
             }
             group = group.child(self.render_skill_page_nav(
                 "feedback-history",
@@ -931,19 +995,20 @@ impl Waku {
 
 fn render_feedback(feedback: &Feedback, title: &str, theme: Theme) -> AnyElement {
     df_label(
-        format!(
-            "{title} · 修订 {} · {}",
-            feedback.revision,
-            kind_label(&feedback.kind)
+        tr!(
+            "deerflow.feedback.revision",
+            title = title,
+            revision = feedback.revision,
+            time = kind_label(&feedback.kind)
         ),
-        format!(
-            "{}\n证据版本 {} · 引用 {:?} · {}{}",
-            feedback.summary,
-            feedback.signal_state_version,
-            feedback.read_ids,
-            feedback.created_at,
-            if feedback.summary_redacted {
-                " · 敏感内容已脱敏"
+        tr!(
+            "deerflow.feedback.record",
+            details = feedback.summary,
+            version = feedback.signal_state_version,
+            reads = format!("{:?}", feedback.read_ids),
+            summary = feedback.created_at,
+            redacted = if feedback.summary_redacted {
+                crate::i18n::label("deerflow.feedback.redacted")
             } else {
                 ""
             }

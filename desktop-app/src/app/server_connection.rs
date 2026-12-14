@@ -2,13 +2,36 @@ use super::*;
 use crate::daemon::connection::ConnectionSettings;
 use crate::ui::ActivationExt;
 
+pub(super) enum ConnectionNotice {
+    StopTasks,
+    Saved,
+    Verified,
+    Invalid(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+impl ConnectionNotice {
+    fn presentation(&self) -> (bool, String) {
+        match self {
+            Self::StopTasks => (false, tr!("server.stop_tasks")),
+            Self::Saved => (true, tr!("server.saved_restart_later")),
+            Self::Verified => (true, tr!("server.test_success")),
+            Self::Invalid(error) => (false, error.to_string()),
+            Self::Failed(error) => (
+                false,
+                format!("{} {}", tr!("server.failed"), crate::daemon::localized_connection_error(error)),
+            ),
+        }
+    }
+}
+
 pub(super) struct ServerConnectionUi {
     pub address_input: Entity<TextInput>,
     pub token_input: Entity<TextInput>,
     pub remote: bool,
     pub pending: bool,
-    pub result: Option<(bool, String)>,
-    pub startup_error: Option<String>,
+    pub(super) result: Option<ConnectionNotice>,
+    pub startup_error: Option<crate::daemon::StartupError>,
     pub active_address: String,
 }
 
@@ -184,7 +207,7 @@ impl Waku {
                             .text_size(sp(12.5))
                             .text_color(theme.warning)
                             .whitespace_normal()
-                            .child(error.clone()),
+                            .child(error.localized_message()),
                     )
                 },
             )
@@ -216,17 +239,18 @@ impl Waku {
             })
             .when_some(
                 self.server_connection.result.as_ref(),
-                |column, (ok, message)| {
+                |column, notice| {
+                    let (ok, message) = notice.presentation();
                     column.child(
                         div()
                             .text_size(sp(12.5))
                             .whitespace_normal()
-                            .text_color(if *ok {
+                            .text_color(if ok {
                                 theme.text_secondary
                             } else {
                                 theme.warning
                             })
-                            .child(message.clone()),
+                            .child(message),
                     )
                 },
             )
@@ -253,14 +277,14 @@ impl Waku {
             return;
         }
         if apply && self.server_switch_blocked() {
-            self.server_connection.result = Some((false, tr!("server.stop_tasks")));
+            self.server_connection.result = Some(ConnectionNotice::StopTasks);
             cx.notify();
             return;
         }
         let settings = match self.server_connection.settings(cx).validate() {
             Ok(settings) => settings,
             Err(error) => {
-                self.server_connection.result = Some((false, error.to_string()));
+                self.server_connection.result = Some(ConnectionNotice::Invalid(error));
                 cx.notify();
                 return;
             }
@@ -296,18 +320,18 @@ impl Waku {
                     Ok(()) if apply => {
                         if this.server_switch_blocked() {
                             this.server_connection.result =
-                                Some((true, tr!("server.saved_restart_later")));
+                                Some(ConnectionNotice::Saved);
                         } else {
                             this.save();
                             cx.restart();
                         }
                     }
                     Ok(()) => {
-                        this.server_connection.result = Some((true, tr!("server.test_success")))
+                        this.server_connection.result = Some(ConnectionNotice::Verified)
                     }
                     Err(error) => {
                         this.server_connection.result =
-                            Some((false, format!("{} {error:#}", tr!("server.failed"))))
+                            Some(ConnectionNotice::Failed(error))
                     }
                 }
                 cx.notify();

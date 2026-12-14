@@ -2,6 +2,7 @@
   "name": "waku-workspace",
   "type": "module",
   "scripts": {
+    "check:i18n": "bun ./scripts/check-i18n.ts",
     "dev": "bun ./scripts/dev.ts",
     "release": "bun ./scripts/release.ts",
     "db:generate": "drizzle-kit generate",

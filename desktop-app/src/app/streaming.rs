@@ -831,8 +831,12 @@ impl Waku {
                     );
                 }
             }
-            DriverEvent::Error(error) => {
-                let error = compact_driver_error(&error);
+            failure @ (DriverEvent::Error(_) | DriverEvent::Diagnostic(_)) => {
+                let error = match failure {
+                    DriverEvent::Diagnostic(diagnostic) => compact_message(&diagnostic.localized()),
+                    DriverEvent::Error(error) => compact_driver_error(&error),
+                    _ => unreachable!(),
+                };
                 self.fail_deerflow_budget_connection(session_id, error.clone());
                 runtime.last_driver_error = Some(error.clone());
                 if self.state.selected_session == Some(session_id) {
@@ -860,7 +864,7 @@ impl Waku {
             }
             DriverEvent::LocalSessionAttachmentFailed(error) => {
                 if self.state.selected_session == Some(session_id) {
-                    self.show_toast(format!("本地会话重新连接失败：{}", compact_driver_error(&error)));
+                    self.show_toast(tr!("deerflow.session.reconnect_failed", error = compact_driver_error(&error)));
                 }
                 // Drop this adapter. An explicit session attach can query the
                 // running daemon again without resubmitting a provider command.
@@ -1152,8 +1156,12 @@ pub(super) fn compact_driver_error(error: &str) -> String {
         || error.contains("ReceiptReconciliationRequired")
         || error.contains("Uncertain tool effects require review")
     {
-        return "上次运行已中断，部分工具结果尚不确定。可在对话中发送消息，由代理根据现有记录继续处理。".to_owned();
+        return crate::i18n::label("deerflow.session.interrupted").to_owned();
     }
+    compact_message(&waku_client::Diagnostic::localize_legacy(error))
+}
+
+fn compact_message(error: &str) -> String {
     const MAX_LINES: usize = 6;
     const MAX_CHARS: usize = 800;
 
@@ -1179,7 +1187,11 @@ pub(super) fn turn_finish_summary(
     summary: Option<String>,
     driver_error: Option<String>,
 ) -> Option<String> {
-    summary.or_else(|| (!success).then_some(driver_error).flatten())
+    if success {
+        return summary;
+    }
+    summary.map(|text| waku_client::Diagnostic::localize_legacy(&text).into_owned())
+        .or(driver_error)
 }
 
 pub(super) struct TurnFailureNotice {

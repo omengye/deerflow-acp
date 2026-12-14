@@ -193,7 +193,7 @@ impl CommandPaletteItem {
         icon: &'static str,
         shortcut: Option<&'static str>,
         action: PaletteAction,
-        keywords: &'static str,
+        keywords: &str,
         order: usize,
     ) -> Self {
         let search_text = format!("{label} {keywords}");
@@ -809,112 +809,23 @@ impl Waku {
             ),
         ]);
 
-        commands.push(CommandPaletteItem::command(
-            PaletteSection::Commands,
-            crate::i18n::translate("settings.deerflow_skill_center"),
-            "icons/package.svg",
-            None,
-            PaletteAction::OpenSettings(SettingsPage::DeerFlowSkillCenter),
-            "skills center 技能 中心 审核 发布",
-            next(),
-        ));
-        for (page, label_key, icon, keywords) in [
-            (
-                SettingsPage::Schedules,
-                "settings.schedules",
-                "icons/hourglass.svg",
-                "schedule cron timer tasks 定时 任务 时间",
-            ),
-            (
-                SettingsPage::Channels,
-                "settings.channels",
-                "icons/server.svg",
-                "channels wechat plugins login 渠道 微信 插件 登录",
-            ),
-            (
-                SettingsPage::Team,
-                "settings.team",
-                "icons/users.svg",
-                "team nodes remote host coordinator gateway 团队 节点 远程 协调器 配置",
-            ),
-            (
-                SettingsPage::DeerFlow,
-                "settings.deerflow",
-                "icons/bot.svg",
-                "deerflow models agents memory skills runtime settings 配置 模型 智能体 记忆",
-            ),
-            (
-                SettingsPage::DeerFlowModels,
-                "settings.deerflow_models",
-                "icons/bot.svg",
-                "models provider api 模型 地址 密钥",
-            ),
-            (
-                SettingsPage::DeerFlowTools,
-                "settings.deerflow_tools",
-                "icons/terminal.svg",
-                "tools permissions opencli mcp 工具 权限 代理",
-            ),
-            (
-                SettingsPage::DeerFlowMemory,
-                "settings.deerflow_memory",
-                "icons/list.svg",
-                "memory memories global preferences 记忆 全局记忆 管理记忆",
-            ),
-            (
-                SettingsPage::DeerFlowAdvanced,
-                "settings.deerflow_advanced",
-                "icons/settings.svg",
-                "advanced budget runtime 高级 预算 日志",
-            ),
-            (
-                SettingsPage::General,
-                "settings.general",
-                "icons/settings.svg",
-                "settings preferences general local privacy updates",
-            ),
-            (
-                SettingsPage::Appearance,
-                "settings.appearance",
-                "icons/appearance.svg",
-                "settings preferences appearance theme language light dark",
-            ),
-            (
-                SettingsPage::Providers,
-                "settings.providers",
-                "icons/bot.svg",
-                "settings preferences providers agents models cli",
-            ),
-            (
-                SettingsPage::Skills,
-                "settings.skills",
-                "icons/package.svg",
-                "settings preferences skills library create disable agent skill",
-            ),
-            (
-                SettingsPage::Daemon,
-                "settings.daemon",
-                "icons/server.svg",
-                "settings preferences daemon server remote web network origin token port",
-            ),
-            (
-                SettingsPage::ComputerUse,
-                "settings.computer_use",
-                "icons/cursor-spark.svg",
-                "settings preferences computer use accessibility screen recording",
-            ),
-        ] {
+        for (page, label_key, icon, keywords_key) in super::settings::SETTINGS_PAGES {
             if !page.is_visible_in_navigation() {
                 continue;
             }
+            let section = if page == SettingsPage::DeerFlowSkillCenter {
+                PaletteSection::Commands
+            } else {
+                PaletteSection::Settings
+            };
             commands.push(CommandPaletteItem::command(
-                PaletteSection::Settings,
+                section,
                 crate::i18n::translate(label_key),
                 icon,
                 (page == SettingsPage::DeerFlow)
                     .then_some(crate::platform::primary_shortcut("⌘,", "Ctrl+,")),
                 PaletteAction::OpenSettings(page),
-                keywords,
+                &super::settings::settings_keywords(keywords_key),
                 next(),
             ));
         }
@@ -1506,6 +1417,7 @@ impl Waku {
         session.updated_at = updated_at;
         session.last_reply_at = has_history.then_some(updated_at);
         session.messages = history.messages;
+        session.media_offsets = history.media_offsets;
         session.turns = history.turns;
         let session_id = session.id;
         self.state.push_session(session);

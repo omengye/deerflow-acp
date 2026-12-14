@@ -1766,6 +1766,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         runtime_event_cursor: None,
         provider_session_id: None,
         messages: Vec::new(),
+        media_offsets: Default::default(),
         transcript_blocks: Vec::new(),
         turns: Vec::new(),
         queued_messages: Vec::new(),

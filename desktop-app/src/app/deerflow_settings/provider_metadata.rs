@@ -20,11 +20,11 @@ fn catalog_source(source: &str) -> bool {
 pub(super) fn source_label(model: &Value, field: &str) -> String {
     let source = model["metadata_sources"][field].as_str().unwrap_or("");
     match source {
-        "provider" => "供应商返回".into(),
-        "manual" => "手动配置".into(),
+        "provider" => crate::i18n::label("deerflow.provider.source_provider").into(),
+        "manual" => crate::i18n::label("deerflow.provider.source_manual").into(),
         "models.dev" => "models.dev".into(),
         _ if source.starts_with("models.dev:") => format!("models.dev · {}", &source[11..]),
-        _ if field_value(model, field).is_some() => "已有配置".into(),
+        _ if field_value(model, field).is_some() => crate::i18n::label("deerflow.provider.source_config").into(),
         _ => "—".into(),
     }
 }
