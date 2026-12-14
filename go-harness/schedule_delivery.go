@@ -3,46 +3,35 @@ package deerflow
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
-	"strings"
-	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
+	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
-type scheduleDelivery struct {
-	ID         string                        `json:"id"`
-	ScheduleID string                        `json:"schedule_id"`
-	Target     automation.NotificationTarget `json:"target"`
-	Text       string                        `json:"text"`
-	Status     string                        `json:"status"`
-	source     automation.Source
-}
+// scheduleDelivery is the stable Buzz adapter protocol shape of one pull row.
+type scheduleDelivery = channels.PullDelivery
 
+// buzzChannel is the outbox instance used by the external Buzz adapter.
+const buzzChannel = "buzz"
+
+// Every channel shares one scheduled-notification outbox. Plugin channels are
+// pushed by the channel worker; Buzz is pulled by its external adapter.
 func (c *Client) enqueueScheduleNotification(ctx context.Context, tx *sql.Tx, spec automation.Spec, occ automation.Occurrence) error {
-	if spec.Notify == nil || spec.Notify.Channel != "buzz" {
+	if spec.Notify == nil || spec.Notify.Channel != buzzChannel {
 		return c.channels.EnqueueNotificationTx(ctx, tx, spec, occ)
-	}
-	raw, err := json.Marshal(spec.Notify)
-	if err != nil {
-		return err
 	}
 	if spec.Source == nil {
 		return errors.New("Buzz delivery requires a trusted schedule source")
 	}
-	source, err := json.Marshal(spec.Source)
-	if err != nil {
-		return err
-	}
-	text := automation.NotificationText(spec, occ)
-	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_schedule_deliveries(id,schedule_id,target,source,account,workspace,text,status,updated_ms) VALUES(?,?,?,?,?,?,?,'ready',?)`, occ.ID, spec.ID, raw, source, spec.Notify.Account, spec.Workspace, text, time.Now().UnixMilli())
-	return err
+	return channels.EnqueuePullNotificationTx(ctx, tx, spec, occ)
 }
 
+// managementScheduleDelivery is the local-only Buzz adapter facade over the
+// shared outbox. Authorization is rechecked against the pinned source.
 func (c *Client) managementScheduleDelivery(ctx context.Context, r localhost.ManagementRequest) (any, error) {
 	var in struct {
 		Account   string `json:"account"`
@@ -58,48 +47,17 @@ func (c *Client) managementScheduleDelivery(ctx context.Context, r localhost.Man
 		return nil, managementInvalid("choose an existing workspace directory")
 	}
 	in.Workspace = workspace
-	db := c.store.DB()
 	if r.Operation == "schedule.buzz.poll" {
-		// A send whose acknowledgement was lost is quarantined, never replayed.
-		if _, err := db.ExecContext(ctx, `UPDATE harness_schedule_deliveries SET status='unknown' WHERE status='sending' AND updated_ms<?`, time.Now().Add(-5*time.Minute).UnixMilli()); err != nil {
-			return nil, err
-		}
-		rows, err := db.QueryContext(ctx, `SELECT id,schedule_id,target,source,text,status FROM harness_schedule_deliveries WHERE status='ready' AND account=? AND workspace=? ORDER BY updated_ms,id LIMIT 200`, in.Account, in.Workspace)
-		if err != nil {
-			return nil, err
-		}
-		var pending []scheduleDelivery
-		for rows.Next() {
-			var v scheduleDelivery
-			var raw, source []byte
-			if err = rows.Scan(&v.ID, &v.ScheduleID, &raw, &source, &v.Text, &v.Status); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if err = json.Unmarshal(raw, &v.Target); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if err = json.Unmarshal(source, &v.source); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if v.Target.Account == in.Account {
-				pending = append(pending, v)
-			}
-		}
-		err = errors.Join(rows.Err(), rows.Close())
+		pending, err := c.channels.PullPending(ctx, buzzChannel, in.Account, in.Workspace, 200)
 		if err != nil {
 			return nil, err
 		}
 		out := []scheduleDelivery{}
 		for _, v := range pending {
-			if c.authorizeScheduleSource(ctx, v.source, true) == nil {
+			if c.authorizeScheduleSource(ctx, v.Source, true) == nil {
 				out = append(out, v)
-			} else {
-				if _, err = db.ExecContext(ctx, `UPDATE harness_schedule_deliveries SET status='blocked' WHERE id=? AND status='ready'`, v.ID); err != nil {
-					return nil, err
-				}
+			} else if err = c.channels.PullBlock(ctx, buzzChannel, in.Account, v.ID); err != nil {
+				return nil, err
 			}
 			if len(out) >= 20 {
 				break
@@ -107,22 +65,14 @@ func (c *Client) managementScheduleDelivery(ctx context.Context, r localhost.Man
 		}
 		return out, nil
 	}
-	var v scheduleDelivery
-	var raw, source []byte
-	err = db.QueryRowContext(ctx, `SELECT id,schedule_id,target,source,text,status FROM harness_schedule_deliveries WHERE id=? AND account=? AND workspace=?`, in.ID, in.Account, in.Workspace).Scan(&v.ID, &v.ScheduleID, &raw, &source, &v.Text, &v.Status)
+	v, err := c.channels.PullGet(ctx, buzzChannel, in.Account, in.Workspace, in.ID)
 	if err != nil {
 		return nil, err
 	}
-	if err = json.Unmarshal(raw, &v.Target); err != nil {
-		return nil, err
-	}
-	if err = json.Unmarshal(source, &v.source); err != nil {
-		return nil, err
-	}
-	if v.Target.Account != in.Account || v.source.Workspace != in.Workspace {
+	if v.Target.Account != in.Account || v.Source.Workspace != in.Workspace {
 		return nil, harness.ErrPermissionDenied
 	}
-	if err = c.authorizeScheduleSource(ctx, v.source, true); err != nil {
+	if err = c.authorizeScheduleSource(ctx, v.Source, true); err != nil {
 		return nil, err
 	}
 	switch r.Operation {
@@ -130,20 +80,13 @@ func (c *Client) managementScheduleDelivery(ctx context.Context, r localhost.Man
 		if v.Status != "ready" {
 			return nil, automation.ErrConflict
 		}
-		_, err = db.ExecContext(ctx, `UPDATE harness_schedule_deliveries SET status='sending',updated_ms=? WHERE id=? AND status='ready'`, time.Now().UnixMilli(), in.ID)
+		if err = c.channels.PullClaim(ctx, buzzChannel, in.Account, in.ID); err != nil {
+			return nil, err
+		}
 		v.Status = "sending"
-		return v, err
+		return v, nil
 	case "schedule.buzz.ack":
-		if in.Status != "delivered" && in.Status != "unknown" && in.Status != "ready" {
-			return nil, automation.ErrInvalid
-		}
-		if v.Status == in.Status {
-			return map[string]any{"saved": true}, nil
-		}
-		if v.Status != "sending" {
-			return nil, automation.ErrConflict
-		}
-		_, err = db.ExecContext(ctx, `UPDATE harness_schedule_deliveries SET status=?,updated_ms=? WHERE id=? AND status='sending'`, in.Status, time.Now().UnixMilli(), in.ID)
+		err = c.channels.PullAck(ctx, buzzChannel, in.Account, in.ID, in.Status)
 		return map[string]any{"saved": err == nil}, err
 	default:
 		return nil, managementInvalid("unknown schedule source operation")
@@ -155,7 +98,7 @@ func (c *Client) scheduleNotifications(ctx context.Context, entries []*automatio
 	if len(entries) == 0 {
 		return nil
 	}
-	ids, lookup := make([]any, 0, len(entries)), map[string]*automation.Occurrence{}
+	ids, lookup := make([]string, 0, len(entries)), map[string]*automation.Occurrence{}
 	for _, entry := range entries {
 		if entry != nil {
 			ids = append(ids, entry.ID)
@@ -165,23 +108,15 @@ func (c *Client) scheduleNotifications(ctx context.Context, entries []*automatio
 	if len(ids) == 0 {
 		return nil
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := append(append([]any{}, ids...), ids...)
-	rows, err := c.store.DB().QueryContext(ctx, `SELECT id,status FROM harness_schedule_deliveries WHERE id IN (`+placeholders+`) UNION ALL SELECT occurrence_id,status FROM harness_channel_messages WHERE kind='schedule' AND occurrence_id IN (`+placeholders+`)`, args...)
+	// A recorded outbox state supersedes the scheduler-side admission note.
+	states, err := c.channels.ScheduleDeliveryStates(ctx, ids)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, status string
-		if err = rows.Scan(&id, &status); err != nil {
-			return err
-		}
-		if entry := lookup[id]; entry != nil {
-			entry.Notification = status
-		}
+	for id, status := range states {
+		lookup[id].Notification = status
 	}
-	return rows.Err()
+	return nil
 }
 
 func (c *Client) scheduleHistory(ctx context.Context, id string) ([]automation.Occurrence, error) {

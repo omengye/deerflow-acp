@@ -1155,7 +1155,8 @@ func (s *Scheduler) shouldNotify(ctx context.Context, tx *sql.Tx, c *claimed, ou
 
 // Prune bounds durable schedule history. It keeps the newest occurrence of
 // every existing task, at most occurrencesPerSchedule per task, nothing older
-// than occurrenceRetention otherwise, and never a running occurrence.
+// than occurrenceRetention otherwise, and never a running occurrence. The
+// host's Maintenance hook then prunes outbox rows of removed occurrences.
 func (s *Scheduler) Prune(ctx context.Context, now time.Time) error {
 	cutoff := now.Add(-occurrenceRetention).UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1166,10 +1167,6 @@ func (s *Scheduler) Prune(ctx context.Context, now time.Time) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_schedule_occurrences WHERE id IN (
 SELECT id FROM (SELECT id,status,due_ms,schedule_id,ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY due_ms DESC,rowid DESC) AS rn FROM harness_schedule_occurrences)
 WHERE status<>'running' AND (rn>? OR (due_ms<? AND (rn>1 OR schedule_id NOT IN (SELECT id FROM harness_schedules)))))`, occurrencesPerSchedule, cutoff); err != nil {
-		return err
-	}
-	// Terminal Buzz deliveries are audit records for their occurrence only.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_schedule_deliveries WHERE status NOT IN ('ready','sending') AND (updated_ms<? OR id NOT IN (SELECT id FROM harness_schedule_occurrences))`, cutoff); err != nil {
 		return err
 	}
 	// Deleted-task tombstones keep request_id replays from recreating work.

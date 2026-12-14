@@ -198,6 +198,7 @@ fn plan_label(item: &Value) -> &'static str {
         "exhausted" => "单次已结束",
         "interrupted" => "执行中断，需检查会话",
         "needs_attention" => "已暂停，需处理执行问题",
+        "invalid_spec" => "已暂停，任务定义无法读取，请删除后重建",
         _ => "已暂停",
     }
 }
@@ -208,7 +209,27 @@ fn outcome_label(status: &str) -> &'static str {
         "completed" => "已完成",
         "needs_attention" => "需处理",
         "unknown" => "结果未知，请检查会话",
+        "skipped" => "已跳过（错过计划时间过久，未补跑）",
         _ => "暂无执行结果",
+    }
+}
+
+/// Execution label of one occurrence, marking explicit run-now requests.
+fn occurrence_label(occurrence: &Value) -> String {
+    let label = outcome_label(text(&occurrence["outcome"], "status"));
+    if text(occurrence, "trigger") == "manual" {
+        format!("{label}（手动运行）")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Which outcomes the task pushes; absent means every outcome.
+fn notify_when_label(notify: &Value) -> &'static str {
+    match text(notify, "when") {
+        "failure" => "仅失败时推送",
+        "changed" => "失败或结果变化时推送",
+        _ => "每次推送",
     }
 }
 
@@ -220,8 +241,21 @@ fn notification_label(status: &str) -> &'static str {
         "blocked" | "ignored" => "授权或渠道状态变化，未发送",
         "unknown" => "送达结果未知，不自动重发",
         "reviewed" => "已人工核对",
+        // Scheduler-side decisions and the shared outbox's terminal states
+        // apply to every channel, so they are not channel-specific wording.
+        "suppressed" => "按通知条件未推送",
+        "enqueue_failed" => "通知未能入队，执行结果已保存",
+        "rate_limited" => "发送频率受限，自动重试后仍未送达",
+        "send_failed" => "多次发送失败，未送达",
+        "reply_unavailable" => "缺少可回复的会话上下文，未发送",
         _ => super::channels::delivery_status_label(status).unwrap_or("无渠道通知记录"),
     }
+}
+
+/// Consecutive unsuccessful scheduled runs; the daemon pauses at its limit.
+fn failure_streak(item: &Value) -> Option<String> {
+    let failures = item["consecutive_failures"].as_i64().unwrap_or(0);
+    (failures > 0).then(|| format!("连续失败：{failures} 次（达到上限后自动暂停）"))
 }
 
 fn schedule_rule(item: &Value) -> String {
@@ -861,11 +895,15 @@ impl Waku {
                         text(&spec["source"], "kind")
                     },
                     if spec["notify"].is_object() {
-                        text(&spec["notify"], "channel")
+                        format!(
+                            "{}（{}）",
+                            text(&spec["notify"], "channel"),
+                            notify_when_label(&spec["notify"])
+                        )
                     } else if !text(spec, "notify_wechat").is_empty() {
-                        "wechat"
+                        "wechat".to_owned()
                     } else {
-                        "仅保留执行记录"
+                        "仅保留执行记录".to_owned()
                     }
                 ))
                 .child(
@@ -883,11 +921,14 @@ impl Waku {
                         .text_color(theme.text_secondary)
                         .child(format!("任务 ID：{id} · 版本 {}", item["revision"])),
                 );
+            if let Some(failures) = failure_streak(item) {
+                card = card.child(failures);
+            }
             if !item["last"].is_null() {
                 card = card.child(format!(
                     "最近执行：{} · {}",
                     text(&item["last"], "due"),
-                    outcome_label(text(&item["last"]["outcome"], "status"))
+                    occurrence_label(&item["last"])
                 ));
                 if !text(&item["last"], "notification").is_empty() {
                     card = card.child(format!(
@@ -1016,7 +1057,7 @@ impl Waku {
                         .child(format!(
                             "{} · {}",
                             text(entry, "due"),
-                            outcome_label(text(&entry["outcome"], "status"))
+                            occurrence_label(entry)
                         ))
                         .child(
                             div()
@@ -1148,6 +1189,51 @@ mod tests {
             assert_ne!(notification_label(status), "无渠道通知记录", "{status}");
         }
         assert_eq!(outcome_label("completed"), "已完成");
+    }
+
+    #[test]
+    fn deerflow_schedule_reliability_states_have_labels() {
+        for status in [
+            "suppressed",
+            "enqueue_failed",
+            "rate_limited",
+            "send_failed",
+            "reply_unavailable",
+        ] {
+            assert_ne!(notification_label(status), "无渠道通知记录", "{status}");
+            assert!(!notification_label(status).contains("飞书"), "{status}");
+        }
+        assert_eq!(
+            outcome_label("skipped"),
+            "已跳过（错过计划时间过久，未补跑）"
+        );
+        assert_eq!(
+            occurrence_label(&json!({"trigger":"manual","outcome":{"status":"completed"}})),
+            "已完成（手动运行）"
+        );
+        assert_eq!(
+            occurrence_label(&json!({"outcome":{"status":"needs_attention"}})),
+            "需处理"
+        );
+        assert_eq!(
+            plan_label(&json!({"paused":true,"pause_reason":"invalid_spec"})),
+            "已暂停，任务定义无法读取，请删除后重建"
+        );
+        assert_eq!(notify_when_label(&json!({"channel":"feishu"})), "每次推送");
+        assert_eq!(
+            notify_when_label(&json!({"when":"failure"})),
+            "仅失败时推送"
+        );
+        assert_eq!(
+            notify_when_label(&json!({"when":"changed"})),
+            "失败或结果变化时推送"
+        );
+        assert_eq!(failure_streak(&json!({"consecutive_failures":0})), None);
+        assert_eq!(failure_streak(&json!({})), None);
+        assert_eq!(
+            failure_streak(&json!({"consecutive_failures":2})).as_deref(),
+            Some("连续失败：2 次（达到上限后自动暂停）")
+        );
     }
 
     #[test]

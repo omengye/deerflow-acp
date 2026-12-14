@@ -183,7 +183,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 			continue
 		}
 		var count int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_channel_messages WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, i.id).Scan(&count); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_channel_messages WHERE instance=? AND delivery_mode='' AND status IN ('queued','ready','running','sending','waiting_task')`, i.id).Scan(&count); err != nil {
 			return err
 		}
 		if count >= 1000 {
@@ -241,7 +241,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
@@ -387,8 +387,6 @@ WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, terminal, time
 	return true, errors.Join(err, saveErr)
 }
 
-const maxScheduledDeliveryRetries = 3
-
 func boundedText(text string) string {
 	if len(text) > 10000 {
 		r := []rune(text)
@@ -397,7 +395,7 @@ func boundedText(text string) string {
 	return text
 }
 func (m *Manager) History(ctx context.Context, id string) (any, error) {
-	rows, err := m.db.QueryContext(ctx, `SELECT id,account,sender,status,session_id,created_ms,workspace FROM harness_channel_messages WHERE instance=? AND history_deleted=0 ORDER BY rowid DESC LIMIT 100`, id)
+	rows, err := m.db.QueryContext(ctx, `SELECT id,account,sender,status,session_id,created_ms,workspace FROM harness_channel_messages WHERE instance=? AND delivery_mode='' AND history_deleted=0 ORDER BY rowid DESC LIMIT 100`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -424,7 +422,7 @@ func (m *Manager) Review(ctx context.Context, id, msg string) error {
 	return m.ReviewMessage(ctx, id, account, msg)
 }
 func (m *Manager) ReviewMessage(ctx context.Context, id, account, msg string) error {
-	r, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='reviewed' WHERE instance=? AND account=? AND id=? AND status='unknown'`, id, account, msg)
+	r, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='reviewed' WHERE instance=? AND account=? AND id=? AND status='unknown' AND delivery_mode=''`, id, account, msg)
 	if err != nil {
 		return err
 	}
@@ -519,14 +517,14 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 			return recordBlocked()
 		}
 		var bindingSince int64
-		err = tx.QueryRowContext(ctx, `SELECT context,binding_since_ms FROM harness_channel_messages WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=? AND id=? AND history_deleted=0`, target.Channel, target.Account, target.Conversation, target.Sender, cfg.Workspace, target.ReplyTo).Scan(&contextToken, &bindingSince)
+		err = tx.QueryRowContext(ctx, `SELECT context,binding_since_ms FROM harness_channel_messages WHERE instance=? AND delivery_mode='' AND account=? AND conversation=? AND sender=? AND workspace=? AND id=? AND history_deleted=0`, target.Channel, target.Account, target.Conversation, target.Sender, cfg.Workspace, target.ReplyTo).Scan(&contextToken, &bindingSince)
 		if err == nil && bindingSince != cfg.bindingEpoch() {
 			// Returning to a previous account/workspace must not reauthorize
 			// old replies, including when two changes share a millisecond.
 			return recordBlocked()
 		}
 	} else {
-		err = tx.QueryRowContext(ctx, `SELECT context FROM harness_channel_messages WHERE instance=? AND account=? AND conversation=? AND sender=? AND context<>'' ORDER BY rowid DESC LIMIT 1`, target.Channel, target.Account, target.Conversation, target.Sender).Scan(&contextToken)
+		err = tx.QueryRowContext(ctx, `SELECT context FROM harness_channel_messages WHERE instance=? AND delivery_mode='' AND account=? AND conversation=? AND sender=? AND context<>'' ORDER BY rowid DESC LIMIT 1`, target.Channel, target.Account, target.Conversation, target.Sender).Scan(&contextToken)
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

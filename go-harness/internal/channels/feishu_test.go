@@ -200,9 +200,14 @@ func TestFeishuScheduledReplyUsesSourceMessage(t *testing.T) {
 	if _, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1 WHERE id='deleted'`); err != nil {
 		t.Fatal(err)
 	}
+	enqueuePull(t, m, i.id, i.cfg.Workspace, "external")
+	if _, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET conversation='alice' WHERE delivery_mode='pull'`); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct{ id, context, state string }{
 		{"a", a.Context, "ready"}, {"b", b.Context, "ready"},
 		{"missing", "", "reply_unavailable"}, {"deleted", "", "reply_unavailable"},
+		{"schedule-external", "", "reply_unavailable"},
 	} {
 		tx, err := m.db.BeginTx(ctx, nil)
 		if err != nil {

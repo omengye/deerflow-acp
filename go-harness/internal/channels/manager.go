@@ -119,8 +119,6 @@ CREATE INDEX IF NOT EXISTS harness_channel_receipts_pending ON harness_channel_r
 CREATE TABLE IF NOT EXISTS harness_channel_confirmations(code TEXT PRIMARY KEY,scope TEXT NOT NULL,session_id TEXT NOT NULL,run_id TEXT NOT NULL,execution_version INTEGER NOT NULL,intent_id TEXT NOT NULL,intent_version INTEGER NOT NULL,digest TEXT NOT NULL,config_version INTEGER NOT NULL,policy_revision INTEGER NOT NULL,expires_ms INTEGER NOT NULL,decision TEXT NOT NULL DEFAULT '',used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS harness_channel_policy_audit(id INTEGER PRIMARY KEY,instance TEXT NOT NULL,account TEXT NOT NULL,owner TEXT NOT NULL,workspace TEXT NOT NULL,approval TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_channel_feishu_receivers(instance TEXT PRIMARY KEY,account TEXT NOT NULL UNIQUE);
-UPDATE harness_channel_messages AS m SET status='waiting_task' WHERE status='running' AND EXISTS(SELECT 1 FROM harness_channel_runs r WHERE r.instance=m.instance AND r.account=m.account AND r.id=m.id AND r.session_id=m.session_id);
-UPDATE harness_channel_messages SET status='unknown' WHERE status IN ('running','sending');
 UPDATE harness_channel_images SET status='unknown' WHERE status='sending';`)
 	if err != nil {
 		return nil, err
@@ -158,6 +156,15 @@ ALTER TABLE harness_channel_messages ADD COLUMN retry_at_ms INTEGER NOT NULL DEF
 		}
 	}
 	if err = migrateMessageKind(ctx, tx); err != nil {
+		return nil, err
+	}
+	if err = migrateOutbox(ctx, tx); err != nil {
+		return nil, err
+	}
+	// Worker-owned sends interrupted by shutdown are ambiguous. Pull sends are
+	// owned by an external adapter that may still acknowledge them.
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages AS m SET status='waiting_task' WHERE status='running' AND EXISTS(SELECT 1 FROM harness_channel_runs r WHERE r.instance=m.instance AND r.account=m.account AND r.id=m.id AND r.session_id=m.session_id);
+UPDATE harness_channel_messages SET status='unknown' WHERE status IN ('running','sending') AND delivery_mode=''`); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -400,7 +407,7 @@ func (m *Manager) status(ctx context.Context, i *instance) (any, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	var queued, unknown int
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status IN ('queued','ready','waiting_task') THEN 1 END),COUNT(CASE WHEN status='unknown' THEN 1 END) FROM harness_channel_messages WHERE instance=? AND account=?`, i.id, i.auth.Account).Scan(&queued, &unknown); err != nil {
+	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN status IN ('queued','ready','waiting_task') THEN 1 END),COUNT(CASE WHEN status='unknown' THEN 1 END) FROM harness_channel_messages WHERE instance=? AND account=? AND delivery_mode=''`, i.id, i.auth.Account).Scan(&queued, &unknown); err != nil {
 		return nil, err
 	}
 	phase := "disabled"
@@ -534,7 +541,7 @@ func (m *Manager) Configure(ctx context.Context, id string, revision int64, work
 	if err == nil {
 		err = m.persistWith(ctx, tx, i)
 		if err == nil && (!enabled || oldWorkspace != workspace) {
-			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
+			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND delivery_mode='' AND status IN ('queued','ready','running','sending','waiting_task')`, id)
 		}
 		if err == nil {
 			err = tx.Commit()
@@ -694,7 +701,7 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		}
 		err = m.persistWith(ctx, tx, i)
 		if err == nil {
-			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
+			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND delivery_mode='' AND status IN ('queued','ready','running','sending','waiting_task')`, id)
 		}
 		if err == nil && id == "wechat" {
 			var legacy bool
@@ -725,7 +732,7 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		i.login = ""
 		i.pairCode = ""
 		if i.manifest.ID != "feishu" {
-			_, err = m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
+			_, err = m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND delivery_mode='' AND status IN ('queued','ready','running','sending','waiting_task')`, id)
 			if err != nil {
 				return nil, err
 			}
@@ -817,7 +824,7 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		}
 		err = m.persistWith(ctx, tx, i)
 		if err == nil && !refresh {
-			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND status IN ('queued','ready','running','sending','waiting_task')`, id)
+			_, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND delivery_mode='' AND status IN ('queued','ready','running','sending','waiting_task')`, id)
 		}
 		if err == nil {
 			err = tx.Commit()

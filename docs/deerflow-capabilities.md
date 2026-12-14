@@ -127,13 +127,30 @@ promise. The model receives native capability guidance and a clock/status tool.
   expires at dispatch, the task pauses for attention. Revocation/account/workspace
   changes invalidate old grants; reauthorization does not silently upgrade old
   tasks. Existing legacy schedule permissions are preserved.
-- Notifications default to the source conversation. WeChat uses its existing
-  durable channel outbox; Buzz uses a claimed, acknowledged outbox. Unknown send
-  outcomes are quarantined rather than resent, but a quarantined scheduled push
-  never blocks the user's next message in that chat. Explicit provider rate-limit
-  refusals are known non-deliveries and are retried up to 3 times (30s, 2m, 8m).
-  Notification failure never reruns the task and never discards its result. The desktop card/history and `schedule_read` show notification state
-  separately from execution state. Delete retains already-produced results.
+- Notifications default to the source conversation. Every channel shares one
+  durable outbox (`harness_channel_messages`) and one status machine:
+  `ready` → `sending` → `sent`, or `unknown` (ambiguous, never resent), or a
+  known non-delivery retried up to 3 times with 30s/2m/8m backoff before the
+  terminal `rate_limited` (plugin channels) or `send_failed` (adapters);
+  `blocked` and `reply_unavailable` are known non-deliveries recorded at
+  admission. Plugin channels such as WeChat and Feishu are pushed by the channel
+  worker. External adapters such as Buzz pull rows through the local-only
+  `schedule.buzz.poll` / `claim` / `ack` operations (unchanged protocol; `ack`
+  accepts `delivered`, `unknown`, or `ready` for a known non-delivery); their
+  in-flight sends survive a daemon restart and are quarantined only after a
+  5-minute unacknowledged claim. Even if a plugin shares the adapter's name
+  and account, adapter deliveries do not consume plugin inbox capacity, block
+  permission changes, or supply reply context. Plugin status, history, history
+  deletion, login, logout, disabling and workspace changes exclude these rows.
+  Each notification row stores an explicit kind plus its occurrence and schedule
+  IDs, so `schedule_id` survives history retention and restarts. The former
+  Buzz-only table is migrated into the shared outbox at startup and dropped only
+  after every row is verified. A quarantined scheduled push never blocks the user's
+  next message in that chat. Notification failure never reruns the task and
+  never discards its result. The desktop card/history and `schedule_read` show
+  notification state separately from execution state, plus manual runs, skipped
+  occurrences and the consecutive-failure count. Delete retains
+  already-produced results.
 - Cross-channel identity is never inferred. A local administrator can explicitly
   link source principals using `schedule.owner.link` with `sources` (each has
   `kind`, `account`, `sender`, `workspace`) and an opaque local `owner` string.
@@ -248,8 +265,10 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   but retains history. `schedule.status` reports worker errors from the last hour;
   a failing tick is retried and never stops the worker. An hourly retention pass
   keeps at most 100 occurrences per task and nothing older than 90 days except
-  each existing task's latest result, removes terminal Buzz deliveries after 90
-  days, deleted-task `request_id` tombstones 30 days after deletion, and schedule source
+  each existing task's latest result, removes terminal scheduled-notification
+  outbox rows whose occurrence has left that history (rows proven to be
+  notifications only; inbound messages keep their deduplication records),
+  deleted-task `request_id` tombstones 30 days after deletion, and schedule source
   records whose session or run no longer exists. Sessions are never deleted.
 - Optional generic `notify` selects a bound channel account/conversation/sender;
   `notify.when` is `always` (default), `failure`, or `changed` (failures plus
