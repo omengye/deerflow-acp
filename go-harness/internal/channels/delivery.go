@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -228,7 +228,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 }
 func (m *Manager) process(ctx context.Context, i *instance, p transport, auth channelproto.Auth, cfg Config) (bool, error) {
 	var msg channelproto.Message
-	var state, reply, session, key, workspace string
+	var state, reply, session, key, workspace, kind string
 	i.mu.Lock()
 	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || cfg.Workspace != i.cfg.Workspace {
 		i.mu.Unlock()
@@ -241,12 +241,12 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending'))))`
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
 	query += ` ORDER BY CASE WHEN (` + controlSQL + `) THEN 0 ELSE 1 END,rowid LIMIT 1`
-	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace)
+	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind)
 	empty := errors.Is(err, sql.ErrNoRows)
 	if !busy && m.Continue != nil && i.manifest.supportsTaskMessages() && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
 		if handled, waitErr := m.continueWaiting(ctx, i, auth, cfg, revision); handled || waitErr != nil {
@@ -329,7 +329,8 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	if n, e := claim.RowsAffected(); e != nil || n != 1 {
 		return true, e
 	}
-	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply)
+	scheduled := kind == MessageKindSchedule
+	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply, scheduled)
 	terminal := "sent"
 	if err != nil {
 		terminal = "unknown"
@@ -350,8 +351,28 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 			}
 		}
 	}
+	if scheduled && err != nil && errors.Is(err, channelproto.ErrRateLimited) {
+		// Only the refused part is unsent. sendReply resumes from the
+		// persisted image receipts rather than replaying the whole reply.
+		terminal = "rate_limited"
+	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	if scheduled && terminal == "rate_limited" {
+		// Requeue with 30s, 2m and 8m backoff, then keep the terminal status.
+		_, saveErr := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET
+status=CASE WHEN delivery_attempts<?1 THEN 'ready' ELSE 'rate_limited' END,
+retry_at_ms=CASE WHEN delivery_attempts<?1 THEN ?2+30000*(1<<(2*delivery_attempts)) ELSE 0 END,
+delivery_attempts=delivery_attempts+1
+WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, maxScheduledDeliveryRetries, time.Now().UnixMilli(), i.id, auth.Account, msg.ID)
+		i.mu.Lock()
+		if i.proc == p {
+			i.proc.Close()
+			i.proc = nil
+		}
+		i.mu.Unlock()
+		return true, errors.Join(err, saveErr)
+	}
 	_, saveErr := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status=?1,
 confirmation_sent_ms=CASE WHEN ?1='sent' AND offered_confirmation<>'' THEN ?2 ELSE 0 END
 WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, terminal, time.Now().UnixMilli()+clockOffsetMS, i.id, auth.Account, msg.ID)
@@ -365,6 +386,9 @@ WHERE instance=?3 AND account=?4 AND id=?5 AND status='sending'`, terminal, time
 	}
 	return true, errors.Join(err, saveErr)
 }
+
+const maxScheduledDeliveryRetries = 3
+
 func boundedText(text string) string {
 	if len(text) > 10000 {
 		r := []rune(text)
@@ -435,9 +459,6 @@ func (m *Manager) LegacyTarget(sender string) *automation.NotificationTarget {
 // This callback only uses the caller's transaction, never plugin/network I/O.
 func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec automation.Spec, occ automation.Occurrence) error {
 	target := spec.Notify
-	if target == nil && spec.NotifyWeChat != "" {
-		target = &automation.NotificationTarget{Channel: "wechat", Conversation: spec.NotifyWeChat, Sender: spec.NotifyWeChat}
-	}
 	if target == nil {
 		return nil
 	}
@@ -464,7 +485,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		if manifest.ID != "feishu" {
 			return nil
 		}
-		_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,'','','blocked',?,'',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, occ.Outcome.SessionID, spec.Workspace, time.Now().UnixMilli())
+		_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,'','','blocked',?,'',?,?,'schedule',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, occ.Outcome.SessionID, spec.Workspace, time.Now().UnixMilli(), occ.ID, occ.ScheduleID)
 		return e
 	}
 	if !cfg.Enabled || len(rawAuth) == 0 {
@@ -484,7 +505,8 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		return err
 	}
 	copyTarget := *target
-	if copyTarget.Account == "" && spec.NotifyWeChat != "" {
+	if copyTarget.Account == "" && copyTarget.Channel == "wechat" {
+		// Upgraded legacy targets bind the currently logged-in WeChat account.
 		copyTarget.Account = auth.Account
 	}
 	target = &copyTarget
@@ -510,18 +532,13 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		return err
 	}
 	state := "ready"
-	if contextToken == "" {
-		switch {
-		case manifest.ID == "feishu":
-			// No provider send was attempted. Missing or deleted source
-			// messages must not fence subsequent work in the same chat.
-			state = "reply_unavailable"
-		case manifest.Descriptor.RequiresReplyContext:
-			state = "unknown"
-		}
+	if contextToken == "" && (manifest.ID == "feishu" || manifest.Descriptor.RequiresReplyContext) {
+		// No provider send was attempted, so the outcome is known: unsent. A
+		// missing reply context must not fence later work in the same chat.
+		state = "reply_unavailable"
 	}
-	reply := boundedText(fmt.Sprintf("Scheduled task: %s\nStatus: %s\nSession: %s\n%s", spec.Name, occ.Outcome.Status, occ.Outcome.SessionID, occ.Outcome.Text))
-	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli())
+	reply := boundedText(automation.NotificationText(spec, occ))
+	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?,'schedule',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli(), occ.ID, occ.ScheduleID)
 	if err != nil {
 		return err
 	}

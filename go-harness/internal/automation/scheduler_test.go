@@ -54,7 +54,9 @@ func TestScheduleDurableClaimCoalescingNotificationsAndPause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now().Add(10 * time.Hour)
+	// Within the default one-hour misfire grace, many missed intervals
+	// coalesce into one run.
+	now := time.Now().Add(50 * time.Minute)
 	if err = s.Tick(ctx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -110,42 +112,89 @@ func TestScheduleRestartDoesNotReplayUncertainEffects(t *testing.T) {
 		t.Fatal(h, err)
 	}
 }
-func TestScheduleFailurePausesRecurrence(t *testing.T) {
+func TestScheduleFailurePausesRecurrenceAfterThreshold(t *testing.T) {
+	fail := true
 	s := fixture(t, func(context.Context, Spec, func(string) error) (Outcome, error) {
-		return Outcome{SessionID: "failed"}, errors.New("needs permission")
+		if fail {
+			return Outcome{SessionID: "failed"}, errors.New("needs permission")
+		}
+		return Outcome{Status: "completed"}, nil
 	})
 	ctx := context.Background()
 	v, err := s.Create(ctx, Spec{Name: "task", Workspace: t.TempDir(), Prompt: "Task", Kind: "interval", EverySeconds: 60})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Tick(ctx, time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
+	now := time.Now()
+	tickNext := func() {
+		t.Helper()
+		now = currentSchedule(t, s, v.Spec.ID).Next
+		if err := s.Tick(ctx, now); err != nil {
+			t.Fatal(err)
+		}
 	}
-	list, err := s.List(ctx)
-	if err != nil || len(list) != 1 || !list[0].Paused {
-		t.Fatal(list, err)
+	tickNext()
+	tickNext()
+	if got := currentSchedule(t, s, v.Spec.ID); got.Paused || got.Failures != 2 {
+		t.Fatal("recurring task paused before threshold", got)
+	}
+	// A success resets the streak.
+	fail = false
+	tickNext()
+	fail = true
+	if got := currentSchedule(t, s, v.Spec.ID); got.Paused || got.Failures != 0 {
+		t.Fatal("success did not reset failures", got)
+	}
+	for range DefaultPauseAfterFailures {
+		tickNext()
+	}
+	got := currentSchedule(t, s, v.Spec.ID)
+	if !got.Paused || got.PauseReason != "needs_attention" || got.Failures != DefaultPauseAfterFailures {
+		t.Fatal(got)
 	}
 	h, err := s.History(ctx, v.Spec.ID)
 	if err != nil || h[0].Outcome.Status != "needs_attention" {
 		t.Fatal(h, err)
 	}
+	strict, err := s.Create(ctx, Spec{Name: "strict", Workspace: t.TempDir(), Prompt: "Task", Kind: "interval", EverySeconds: 60, PauseAfterFailures: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Tick(ctx, strict.Next); err != nil {
+		t.Fatal(err)
+	}
+	if got := currentSchedule(t, s, strict.Spec.ID); !got.Paused || got.PauseReason != "needs_attention" {
+		t.Fatal("pause_after_failures=1 did not pause", got)
+	}
 }
 
-func TestScheduleDeleteKeepsHistoryAndNotificationFailureStopsReplay(t *testing.T) {
+func TestScheduleNotificationFailureKeepsReceiptAndStopsReplay(t *testing.T) {
 	ctx := context.Background()
 	calls := 0
 	s := fixture(t, func(context.Context, Spec, func(string) error) (Outcome, error) {
 		calls++
-		return Outcome{Status: "completed"}, nil
+		return Outcome{Status: "completed", Text: "done"}, nil
 	})
 	v, err := s.Create(ctx, Spec{Name: "once", Workspace: t.TempDir(), Prompt: "task", Kind: "once", At: time.Now().Add(time.Minute), NotifyWeChat: "alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.NotifyTx = func(context.Context, *sql.Tx, Spec, Occurrence) error { return errors.New("outbox unavailable") }
-	if err = s.Tick(ctx, time.Now().Add(time.Hour)); err == nil {
+	if v.Spec.NotifyWeChat != "" || v.Spec.Notify == nil || v.Spec.Notify.Channel != "wechat" || v.Spec.Notify.Sender != "alice" {
+		t.Fatal("legacy target not upgraded", v.Spec)
+	}
+	s.NotifyTx = func(ctx context.Context, tx *sql.Tx, _ Spec, occ Occurrence) error {
+		// A partial outbox write must be rolled back with the failure.
+		if _, err := tx.ExecContext(ctx, `UPDATE harness_schedule_occurrences SET text='corrupted' WHERE id=?`, occ.ID); err != nil {
+			return err
+		}
+		return errors.New("outbox unavailable")
+	}
+	if err = s.Tick(ctx, time.Now().Add(2*time.Minute)); err == nil {
 		t.Fatal("lost notification failure")
+	}
+	got := currentSchedule(t, s, v.Spec.ID)
+	if got.Active {
+		t.Fatal("notification failure stranded a running occurrence", got)
 	}
 	s, err = New(ctx, s.db, s.run)
 	if err != nil {
@@ -161,7 +210,7 @@ func TestScheduleDeleteKeepsHistoryAndNotificationFailureStopsReplay(t *testing.
 		t.Fatal(err)
 	}
 	h, err := s.History(ctx, v.Spec.ID)
-	if err != nil || len(h) != 1 || h[0].Outcome.Status != "unknown" {
+	if err != nil || len(h) != 1 || h[0].Outcome.Status != "completed" || h[0].Outcome.Text != "done" || h[0].Notification != "enqueue_failed" {
 		t.Fatal(h, err)
 	}
 }
@@ -205,7 +254,7 @@ func TestScheduleCloseCancelsAndJoinsActiveDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.db.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=1 WHERE id=?`, v.Spec.ID); err != nil {
+	if _, err = s.db.ExecContext(ctx, `UPDATE harness_schedules SET next_ms=? WHERE id=?`, time.Now().UnixMilli(), v.Spec.ID); err != nil {
 		t.Fatal(err)
 	}
 	s.Start(ctx)

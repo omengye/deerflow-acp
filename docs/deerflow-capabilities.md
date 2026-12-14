@@ -105,9 +105,12 @@ timezone, next fire and notification target, not an optimistic natural-language
 promise. The model receives native capability guidance and a clock/status tool.
 
 - `schedule_read`: `list`, `get`, `history`, `status`, `preview`.
-- `schedule_manage`: `create`, `reschedule`, `pause`, `resume`, `delete`.
-  Creation requires a stable `request_id`; retries within the source message
-  reuse the task, and changing parameters under the same key is rejected.
+- `schedule_manage`: `create`, `update`, `reschedule`, `run`, `pause`, `resume`,
+  `delete`. Creation requires a stable `request_id`; retries within the source
+  message reuse the task, and changing parameters under the same key is rejected.
+  `update` edits name, prompt, `notify_when`, `reuse_session`,
+  `pause_after_failures` and `misfire_grace_seconds`; approval, workspace, source
+  and recipients stay host-bound. `run` requests one manual run.
 - Workspace, source identity, recipients and Full Access grant are host-bound,
   never model arguments. Read-only/plan mode cannot mutate schedules. Native
   scheduled work and delegated/background agents cannot create more schedules.
@@ -126,8 +129,10 @@ promise. The model receives native capability guidance and a clock/status tool.
   tasks. Existing legacy schedule permissions are preserved.
 - Notifications default to the source conversation. WeChat uses its existing
   durable channel outbox; Buzz uses a claimed, acknowledged outbox. Unknown send
-  outcomes are quarantined rather than resent. Notification failure never reruns
-  the task. The desktop card/history and `schedule_read` show notification state
+  outcomes are quarantined rather than resent, but a quarantined scheduled push
+  never blocks the user's next message in that chat. Explicit provider rate-limit
+  refusals are known non-deliveries and are retried up to 3 times (30s, 2m, 8m).
+  Notification failure never reruns the task and never discards its result. The desktop card/history and `schedule_read` show notification state
   separately from execution state. Delete retains already-produced results.
 - Cross-channel identity is never inferred. A local administrator can explicitly
   link source principals using `schedule.owner.link` with `sources` (each has
@@ -168,6 +173,8 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
 {"operation":"schedule.snapshot","id":"OPTIONAL_HISTORY_SCHEDULE_ID"}
 {"operation":"schedule.preview","timing":{"kind":"cron","cron":"0 9 * * 1-5","timezone":"Asia/Shanghai"}}
 {"operation":"schedule.reschedule","id":"SCHEDULE_ID","expected_revision":1,"timing":{"kind":"interval","every_seconds":3600,"timezone":"Asia/Shanghai"}}
+{"operation":"schedule.update","id":"SCHEDULE_ID","expected_revision":2,"patch":{"prompt":"New prompt","notify_when":"failure","reuse_session":true}}
+{"operation":"schedule.run","id":"SCHEDULE_ID","expected_revision":3}
 {"operation":"schedule.pause","id":"SCHEDULE_ID","expected_revision":2,"paused":true}
 {"operation":"schedule.pause","id":"SCHEDULE_ID","expected_revision":3,"paused":false}
 {"operation":"schedule.history","id":"SCHEDULE_ID"}
@@ -177,9 +184,14 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
 ```
 
 - Daemon must remain running; no Windows Task Scheduler or OS cron is installed.
-- Each occurrence gets an isolated normal session, saved before the first run.
-  The worker serializes dispatch and uses the normal shared run queue. A single
-  dispatch has an additional 30-minute ceiling. No desktop-owned session is stolen.
+- Each occurrence gets an isolated normal session, saved before the first run,
+  unless `reuse_session: true` continues the latest completed occurrence's session
+  (falling back to a new one if it was deleted). Up to 3 occurrences run in
+  parallel; occurrences sharing a workspace run one at a time, and a task never
+  overlaps itself. A single dispatch has an additional 30-minute ceiling. No
+  desktop-owned session is stolen.
+- `timezone` defaults to the host zone: `DEERFLOW_TIMEZONE`, then `TZ`, then
+  `/etc/localtime`, else `Asia/Shanghai`. `schedule.status` reports it.
 - Newly created schedules default to Full Access (`approval: "allow_always"`).
   Creating a schedule through the trusted host interface or an authorized Agent
   scheduling tool authorizes its enabled
@@ -195,9 +207,10 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   for confirmation. Drafts survive refresh/navigation and cannot overwrite a
   newer revision. Unavailable service is not presented as an empty task list.
 - `schedule.snapshot` returns bounded card/history summaries and scheduler
-  status (`reschedule_version: 1`). `schedule.list` retains complete specs.
-  `schedule.preview` validates without persisting; interval next-fire time is
-  recalculated at save/resume time. Paused tasks remain paused after a time edit.
+  status (`reschedule_version: 1`, `update_version: 1`). `schedule.list` retains
+  complete specs. `schedule.preview` validates without persisting; interval
+  next-fire time is recalculated at save/resume time and afterwards stays on its
+  original grid instead of drifting by dispatch latency. Paused tasks remain paused after a time edit.
 - Pause, delete and reschedule require the current `expected_revision` from a
   fresh list/snapshot. Claim, completion and mutations advance this revision.
   `conflict`, `busy`, `not_found`, and `invalid_request` distinguish failures.
@@ -208,23 +221,58 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   rearmed using `schedule.reschedule` with `rearm: true` and a future `once` time;
   this preserves its ID and history and enables that new occurrence.
 - Durable claim and next-fire advancement happen before execution. Missed fires
-  coalesce to one run, not an unbounded catch-up backlog. Pause affects future
-  fires, not the active run. An actively running session is owned by the worker;
+  coalesce to one run, not an unbounded catch-up backlog. A fire claimed later than
+  `misfire_grace_seconds` after its due time (default 3600 for recurring tasks,
+  unlimited for once; `-1` never skips) is recorded as `skipped` and not run.
+- `schedule.run` queues one manual occurrence (`trigger: "manual"`), even for
+  paused or ended tasks. It preserves the calendar, pause state and failure count.
+  If a calendar fire is also due, it runs first. The manual request keeps the next
+  available turn for this task even if another interval elapses or the daemon
+  restarts. Pausing affects future fires. An active run keeps its session lease;
   the page never steals that lease. Session links become available after the
   run completes or suspends for attention.
-- Failure, cancellation, waiting input or crash pauses the recurrence. A crash
-  without a terminal receipt is `unknown`, never replayed. Inspect the session
-  before explicitly resuming future fires. Expired once schedules cannot resume.
+- A recurring task pauses (`needs_attention`) after `pause_after_failures`
+  consecutive unsuccessful scheduled occurrences (default 3); a success resets the
+  count. Authorization failures pause immediately. A crash without a terminal
+  receipt is `unknown`, never replayed, and counts as a failure; it pauses
+  one-time tasks (`interrupted`) but keeps a recurring calendar. A task whose
+  stored definition cannot be read pauses as `invalid_spec` without stopping the
+  worker; lists still show it (`invalid_spec: true`, id/revision/pause fields
+  only) and it can be deleted with its revision, but nothing else. Model tools
+  never see it, because its source cannot be verified. Expired once schedules
+  cannot resume.
+- Up to 3 occurrences run at once, one per workspace: a due task whose workspace
+  is busy waits unclaimed and does not hold a worker slot.
 - History is the durable notification inbox (latest 100 occurrences, optionally
   filtered by schedule); `ack` marks an occurrence read. Delete removes scheduling
-  but retains history. `schedule.status` reports worker persistence failures.
+  but retains history. `schedule.status` reports worker errors from the last hour;
+  a failing tick is retried and never stops the worker. An hourly retention pass
+  keeps at most 100 occurrences per task and nothing older than 90 days except
+  each existing task's latest result, removes terminal Buzz deliveries after 90
+  days, deleted-task `request_id` tombstones 30 days after deletion, and schedule source
+  records whose session or run no longer exists. Sessions are never deleted.
 - Optional generic `notify` selects a bound channel account/conversation/sender;
-  the legacy `notify_wechat: "ILINK_USER_ID"` alias still works. For WeChat the user
+  `notify.when` is `always` (default), `failure`, or `changed` (failures plus
+  results whose text differs from the previous completed run). Filtered
+  occurrences show notification `suppressed`. The legacy
+  `notify_wechat: "ILINK_USER_ID"` input alias is converted to `notify` on create,
+  and stored legacy tasks are migrated at startup. For WeChat the user
   must match the bound owner (or preserved legacy policy) and have messaged the bot first, because iLink
   requires a conversation context token. Notification admission and terminal
-  occurrence commit share one transaction. If the channel is disabled/logged out,
-  the local history remains the delivery destination. Missing/expired context or
-  an ambiguous send is not retried automatically; inspect `wechat.history`.
+  occurrence commit share one transaction; if admission fails the occurrence is
+  still saved, with notification `enqueue_failed`. If the channel is
+  disabled/logged out, the local history remains the delivery destination.
+  Missing context is recorded as `reply_unavailable`. On explicit rate limiting,
+  retries resume at the refused text, image or image failure notice, preserving
+  earlier acknowledgements. An ambiguous send requires review in
+  `wechat.history`. Push text is localized
+  (`定时任务「name」已完成`) and includes the session only when attention is needed.
+- Upgrade note: tasks created before these settings existed use the new
+  defaults. A recurring task now skips a fire claimed more than one hour late
+  (previously any missed fires coalesced into one catch-up run), and pauses
+  after 3 consecutive failures (previously after the first). To keep the old
+  behavior for a task, `schedule.update` its patch with
+  `misfire_grace_seconds: -1` and/or `pause_after_failures: 1`.
 
 ## Channel plugins and WeChat iLink
 

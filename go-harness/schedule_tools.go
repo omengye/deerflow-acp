@@ -25,7 +25,7 @@ type scheduleReadInput struct {
 	Timing *automation.Timing `json:"timing,omitempty"`
 }
 type scheduleWriteInput struct {
-	Action           string             `json:"action" jsonschema:"required,enum=create,enum=reschedule,enum=pause,enum=resume,enum=delete"`
+	Action           string             `json:"action" jsonschema:"required,enum=create,enum=update,enum=reschedule,enum=run,enum=pause,enum=resume,enum=delete"`
 	ID               string             `json:"id,omitempty"`
 	ExpectedRevision int64              `json:"expected_revision,omitempty"`
 	RequestID        string             `json:"request_id,omitempty" jsonschema:"description=Stable short operation identifier for create; reuse for retries of the same intent"`
@@ -34,6 +34,10 @@ type scheduleWriteInput struct {
 	Timing           *automation.Timing `json:"timing,omitempty"`
 	Rearm            bool               `json:"rearm,omitempty"`
 	Notify           *bool              `json:"notify,omitempty" jsonschema:"description=Notify the trusted source conversation on completion, defaults true for channels"`
+	NotifyWhen       string             `json:"notify_when,omitempty" jsonschema:"enum=always,enum=failure,enum=changed,description=Which outcomes are pushed: always (default), failure only, or changed (failures plus results that differ from the previous run)"`
+	ReuseSession     *bool              `json:"reuse_session,omitempty" jsonschema:"description=Continue the previous completed run's session to keep context between runs"`
+	PauseAfter       *int               `json:"pause_after_failures,omitempty" jsonschema:"description=Pause a recurring task after this many consecutive failed runs (1..100, default 3)"`
+	MisfireGrace     *int64             `json:"misfire_grace_seconds,omitempty" jsonschema:"description=Skip a run that would start this many seconds after its due time (default 3600 for recurring, unlimited for once; -1 never skips)"`
 }
 type scheduleTool struct {
 	toolidentity.Native
@@ -64,7 +68,7 @@ func (c *Client) scheduleTools(ctx context.Context, req harness.RunRequest) ([]t
 	if err != nil {
 		return nil, "", err
 	}
-	write, err := utils.GoStruct2ToolInfo[scheduleWriteInput]("schedule_manage", "Manage native persistent DeerFlow schedules, shared with Settings > Scheduled tasks and authorized channels. Only on explicit user request; never substitute OS cron. create requires request_id, name, self-contained prompt and timing (kind=once with RFC3339 at including offset, interval with every_seconds >=60, or cron with 5 fields; IANA timezone defaults Asia/Shanghai). New tasks default Full Access and source-channel notification. Source, workspace, owner and grant are host-bound, not selectable. Other actions require id and latest expected_revision from schedule_read. reschedule changes timing only; paused tasks remain paused; rearm=true explicitly re-arms an ended one-time task. pause stops future fires, not the current run. Running tasks cannot be deleted/rescheduled. Do not retry ambiguous mutations blindly; read back first. Report success only from returned receipt including ID, timezone, next_local and notification. Ask only if intent/target is ambiguous, not for a redundant confirmation.")
+	write, err := utils.GoStruct2ToolInfo[scheduleWriteInput]("schedule_manage", "Manage native persistent DeerFlow schedules, shared with Settings > Scheduled tasks and authorized channels. Only on explicit user request; never substitute OS cron. create requires request_id, name, self-contained prompt and timing (kind=once with RFC3339 at including offset, interval with every_seconds >=60, or cron with 5 fields; IANA timezone defaults to the host zone reported by schedule_read status). New tasks default Full Access and source-channel notification. Source, workspace, owner and grant are host-bound, not selectable. Other actions require id and latest expected_revision from schedule_read. update changes name, prompt, notify_when, reuse_session, pause_after_failures or misfire_grace_seconds and keeps history. reschedule changes timing only; paused tasks remain paused; rearm=true explicitly re-arms an ended one-time task. run starts one manual run soon without changing the calendar, pause state or failure count. pause stops future fires, not the current run. Running tasks cannot be deleted/rescheduled. Do not retry ambiguous mutations blindly; read back first. Report success only from returned receipt including ID, timezone, next_local and notification. Ask only if intent/target is ambiguous, not for a redundant confirmation.")
 	if err != nil {
 		return nil, "", err
 	}
@@ -138,8 +142,9 @@ func (t *scheduleTool) read(ctx context.Context, in scheduleReadInput) (any, err
 	s := t.client.scheduler
 	switch in.Action {
 	case "status":
-		loc, _ := time.LoadLocation("Asia/Shanghai")
-		return map[string]any{"scheduler": s.Status(), "now": time.Now().In(loc).Format(time.RFC3339), "default_timezone": "Asia/Shanghai", "default_approval": "allow_always", "can_manage": t.authorize(ctx, true) == nil, "source": t.source.Kind}, nil
+		zone := automation.DefaultTimezone()
+		loc, _ := time.LoadLocation(zone)
+		return map[string]any{"scheduler": s.Status(), "now": time.Now().In(loc).Format(time.RFC3339), "default_timezone": zone, "default_approval": "allow_always", "can_manage": t.authorize(ctx, true) == nil, "source": t.source.Kind}, nil
 	case "preview":
 		if in.Timing == nil {
 			return nil, automation.ErrInvalid
@@ -149,7 +154,9 @@ func (t *scheduleTool) read(ctx context.Context, in scheduleReadInput) (any, err
 		items, err := t.client.scheduleList(ctx)
 		out := []automation.Schedule{}
 		for _, item := range items {
-			if t.client.ownsSchedule(ctx, t.source, item.Spec) {
+			// An unreadable definition has no verifiable source: never expose it
+			// to a model, even in a shared workspace.
+			if !item.Invalid && t.client.ownsSchedule(ctx, t.source, item.Spec) {
 				item.Spec.Prompt = scheduleSummary(item.Spec.Prompt)
 				out = append(out, item)
 			}
@@ -178,8 +185,19 @@ func (t *scheduleTool) write(ctx context.Context, in scheduleWriteInput) (any, e
 			return nil, automation.ErrInvalid
 		}
 		spec := automation.Spec{Name: in.Name, Prompt: in.Prompt, Workspace: t.source.Workspace, Source: &t.source, Approval: harness.ApprovalAllowAlways, Kind: in.Timing.Kind, At: in.Timing.At, EverySeconds: in.Timing.EverySeconds, Cron: in.Timing.Cron, Timezone: in.Timing.Timezone}
+		if in.ReuseSession != nil {
+			spec.ReuseSession = *in.ReuseSession
+		}
+		if in.PauseAfter != nil {
+			spec.PauseAfterFailures = *in.PauseAfter
+		}
+		if in.MisfireGrace != nil {
+			spec.MisfireGraceSeconds = *in.MisfireGrace
+		}
 		if t.source.Kind != "desktop" && (in.Notify == nil || *in.Notify) {
-			spec.Notify = &automation.NotificationTarget{Channel: t.source.Kind, Account: t.source.Account, Conversation: t.source.Conversation, Sender: t.source.Sender, ReplyTo: t.source.MessageID}
+			spec.Notify = &automation.NotificationTarget{Channel: t.source.Kind, Account: t.source.Account, Conversation: t.source.Conversation, Sender: t.source.Sender, ReplyTo: t.source.MessageID, When: in.NotifyWhen}
+		} else if in.NotifyWhen != "" {
+			return nil, fmt.Errorf("%w: notify_when requires source-channel notification", automation.ErrInvalid)
 		}
 		message := t.source.MessageID
 		if message == "" {
@@ -190,13 +208,30 @@ func (t *scheduleTool) write(ctx context.Context, in scheduleWriteInput) (any, e
 		}
 		return s.CreateIdempotent(ctx, spec, t.source.RequestKey(message, in.RequestID))
 	}
-	if in.Name != "" || in.Prompt != "" || in.Notify != nil || in.RequestID != "" || in.Timing != nil && in.Action != "reschedule" || in.Rearm && in.Action != "reschedule" {
+	options := in.NotifyWhen != "" || in.ReuseSession != nil || in.PauseAfter != nil || in.MisfireGrace != nil
+	if in.Notify != nil || in.RequestID != "" || in.Timing != nil && in.Action != "reschedule" || in.Rearm && in.Action != "reschedule" || (in.Name != "" || in.Prompt != "" || options) && in.Action != "update" {
 		return nil, automation.ErrInvalid
 	}
 	if _, err := t.target(ctx, in.ID); err != nil {
 		return nil, err
 	}
 	switch in.Action {
+	case "update":
+		// Approval, workspace, source and notification target stay host-bound.
+		var patch automation.Patch
+		if in.Name != "" {
+			patch.Name = &in.Name
+		}
+		if in.Prompt != "" {
+			patch.Prompt = &in.Prompt
+		}
+		if in.NotifyWhen != "" {
+			patch.NotifyWhen = &in.NotifyWhen
+		}
+		patch.ReuseSession, patch.PauseAfterFailures, patch.MisfireGraceSeconds = in.ReuseSession, in.PauseAfter, in.MisfireGrace
+		return s.Update(ctx, in.ID, in.ExpectedRevision, patch)
+	case "run":
+		return s.RunNow(ctx, in.ID, in.ExpectedRevision)
 	case "reschedule":
 		if in.Timing == nil {
 			return nil, automation.ErrInvalid

@@ -215,7 +215,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		if len(replies) != 2 || !strings.Contains(replies[1], "Scheduled task:") || !strings.Contains(replies[1], "Done.") || !scheduleHidden.Load() {
+		if len(replies) != 2 || !strings.Contains(replies[1], "定时任务「") || !strings.Contains(replies[1], "Done.") || !scheduleHidden.Load() {
 			t.Fatal(replies, scheduleHidden.Load())
 		}
 		if err := a.deliverSchedules(context.Background(), client); err != nil {
