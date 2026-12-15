@@ -695,9 +695,7 @@ impl Waku {
                         theme,
                         cx,
                         |this, _, cx| {
-                            this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::Catalog;
-                            this.deerflow_settings.confirm_manage = None;
-                            this.deerflow_request("manage", json!({"operation":"skill.list", "limit":skills::PAGE_SIZE}), cx);
+                            this.select_skill_tab(presentation::SkillCenterTab::Catalog, None, cx);
                         }));
                 if let Some(caption) = state.skill_browser.learning_target_caption() {
                     history = history.child(df_label(
@@ -759,21 +757,12 @@ impl Waku {
                 ));
             }
         }
-        body = body.child(history).child(df_group(theme).child(df_label(crate::i18n::label("deerflow.learning.adoption"),
-            crate::i18n::label("deerflow.learning.adoption_hint"), theme))
-            .child(div().flex().flex_wrap().gap(px(6.0))
-                .child(df_button("df-learning-discovery", crate::i18n::label("deerflow.learning.view_sources"), unavailable, false, theme, cx, |this, _, cx| {
-                    this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::History;
-                    this.deerflow_settings.show_more = true;
-                    this.deerflow_settings.confirm_manage = None;
-                    this.deerflow_request("manage", json!({"operation":"skill.discovery.list", "limit":skills::PAGE_SIZE}), cx);
-                }))
-                .child(df_button("df-learning-review", crate::i18n::label("deerflow.learning.view_candidates"), unavailable, false, theme, cx, |this, _, cx| {
-                    this.deerflow_settings.skill_center_tab = presentation::SkillCenterTab::Review;
-                    this.deerflow_settings.show_more = true;
-                    this.deerflow_settings.confirm_manage = None;
-                    this.deerflow_request("manage", json!({"operation":"proposal.list", "limit":skills::PAGE_SIZE}), cx);
-                }))));
+        body = body.child(history).child(df_button(
+            "df-learning-activity", crate::i18n::label("deerflow.skills.history"),
+            unavailable, false, theme, cx, |this, _, cx| {
+                this.select_skill_tab(presentation::SkillCenterTab::History, None, cx);
+            },
+        ));
         body.into_any_element()
     }
 }

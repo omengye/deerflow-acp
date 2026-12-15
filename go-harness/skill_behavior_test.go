@@ -242,8 +242,8 @@ func TestSkillBehaviorSDKManualAndGeneratedCandidates(t *testing.T) {
 					fields["after_sequence"] = 0
 				}
 				reply := wire(fields)
-				if string(reply["ok"]) != "true" {
-					t.Fatalf("management %s: %s", op, reply)
+				if string(reply["ok"]) != "false" || string(reply["code"]) != `"unsupported_operation"` {
+					t.Fatalf("retired management %s: %s", op, reply)
 				}
 				encoded, _ := json.Marshal(reply)
 				if strings.Contains(string(encoded), "oracle-secret-path") || strings.Contains(string(encoded), "input.txt") {

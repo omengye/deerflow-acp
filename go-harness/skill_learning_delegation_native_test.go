@@ -194,20 +194,7 @@ func TestSkillLearningNativeDelegatedPipelineAutomaticReviewAndPublication(t *te
 			if strings.Contains(string(encoded), "NATIVE_PRIVATE") || strings.Contains(string(encoded), "DELEGATED_ONLY_NATIVE_INPUT") {
 				t.Fatal("native source inspection leaked private child instructions")
 			}
-			if !automatic {
-				head, err := c.GetSkillHead(ctx, "project", "research")
-				if err != nil || head != base {
-					t.Fatal("delegated review draft changed the live skill before approval", head, err)
-				}
-				var approved struct {
-					Proposal harness.SkillProposal `json:"proposal"`
-				}
-				wire.wire(map[string]any{"operation": "proposal.approve", "proposal_id": proposal.ID, "expected_state_version": proposal.StateVersion, "expected_base_sha256": base.Version}, "", &approved)
-				proposal = approved.Proposal
-				if proposal.Status != "published" {
-					t.Fatal(proposal)
-				}
-			} else {
+			if automatic {
 				page, err := c.ListSkillAutoPatchObservations(ctx, harness.SkillQuery{Limit: 10})
 				if err != nil || len(page.Observations) != 1 || page.Observations[0].Status != "observing" || page.Observations[0].LearningSource == nil ||
 					page.Observations[0].LearningSource.DiscoveryID != discovery.ID || page.Observations[0].Successes != 0 || page.Observations[0].Failures != 0 {

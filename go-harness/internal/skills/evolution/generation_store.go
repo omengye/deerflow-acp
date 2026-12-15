@@ -49,7 +49,7 @@ func (s *Service) ConfigureSecurityPublication(ctx context.Context) error {
 		return invalid("security publication requires a generation host with a security validator")
 	}
 	s.generation.publicationPolicy = harness.SkillPublicationSecurityOnly
-	return s.upgradeSecurityReviews(ctx)
+	return nil
 }
 
 type generationSnapshot struct {
@@ -137,7 +137,7 @@ func (s *Service) ConfigureGeneration(ctx context.Context, generator skillmainte
 		return err
 	}
 	s.generation = g
-	return s.upgradeSecurityReviews(ctx)
+	return nil
 }
 
 func generationRequestHash(r harness.SkillGenerationRequest, t harness.SkillTarget) string {
@@ -334,6 +334,9 @@ func (s *Service) withGeneration(ctx context.Context, id string, fn func(*skills
 	r, err := readGeneration(ctx, s.db, id)
 	if err != nil {
 		return err
+	}
+	if s.securityPublicationEnabled() && r.input.PublicationPolicy != harness.SkillPublicationSecurityOnly {
+		return harness.ErrNotFound
 	}
 	return s.registry.WithPublication(ctx, r.input.Target.SourceID, r.input.Target.Name, func(tx *skills.PublicationTx) error {
 		fresh, err := readGeneration(ctx, tx.SQL(), id)

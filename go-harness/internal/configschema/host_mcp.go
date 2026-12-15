@@ -63,7 +63,7 @@ func HostMCPRecipes(document map[string]any) ([]harness.HostMCPRecipe, error) {
 	}
 	seen := map[string]bool{}
 	for _, c := range recipes {
-		if c.ID == "" || len(c.ID) > 128 || strings.TrimSpace(c.ID) != c.ID || strings.IndexFunc(c.ID, unicode.IsControl) >= 0 || seen[c.ID] || !filepath.IsAbs(c.Workspace) || len(c.Servers) < 1 || len(c.Servers) > 8 {
+		if c.ID == "" || len(c.ID) > 128 || strings.TrimSpace(c.ID) != c.ID || strings.IndexFunc(c.ID, unicode.IsControl) >= 0 || seen[c.ID] || !filepath.IsAbs(c.Workspace) || len(c.Servers) == 0 {
 			return fail()
 		}
 		seen[c.ID] = true

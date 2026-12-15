@@ -280,7 +280,17 @@ func (s *smoke) skill(session, runtime string) {
 	for _, item := range array(catalog["skills"]) {
 		need(object(object(item)["head"])["exists"] == true, "current catalog exposed a deleted skill")
 	}
-	s.log("Current skill catalog filter accepted through Waku and Go management", obj{})
+	learning := s.waku.deerflow("manage", obj{"operation": "skill.learning.status"})
+	need(learning["mode"] == "automatic" && learning["enabled"] != nil, "missing skill learning status")
+	for _, filter := range []string{"", "active", "published", "unpublished"} {
+		request := obj{"operation": "skill.activity.list", "limit": 20}
+		if filter != "" {
+			request["status"] = filter
+		}
+		page := s.waku.deerflow("manage", request)
+		need(page["items"] != nil && len(array(page["items"])) == 0, "new profile must return an empty activity page for %q", filter)
+	}
+	s.log("Current skills, learning status and all activity filters accepted through Waku and Go management", obj{})
 	marker, id := s.fake.plan("skill", obj{"skill": "bootstrap"})
 	start := s.fake.count()
 	s.prompt(session, runtime, marker+": Load the bootstrap skill then report completion.")

@@ -54,7 +54,7 @@ type preparedServers struct {
 }
 
 func (m *Manager) prepare(cwd string, servers []harness.MCPServer) (*preparedServers, string, error) {
-	if len(servers) > m.policy.MaxServers {
+	if m.policy.MaxServers > 0 && len(servers) > m.policy.MaxServers {
 		return nil, "", invalid("server count exceeds configured limit")
 	}
 	realCWD, err := session.NormalizeWorkspace(cwd)

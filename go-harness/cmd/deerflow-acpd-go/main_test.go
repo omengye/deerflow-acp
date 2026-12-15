@@ -712,7 +712,7 @@ func TestExistingRustBridge(t *testing.T) {
 	if out := invoke("--status", ""); !bytes.Contains(out, []byte(buildID)) {
 		t.Fatalf("Bridge status: %s", out)
 	}
-	if out := invoke("--manage", `{"operation":"proposal.list"}`); !bytes.Contains(out, []byte(`"proposals":[]`)) || !bytes.Contains(out, []byte(`"ok":true`)) {
+	if out := invoke("--manage", `{"operation":"skill.activity.list"}`); !bytes.Contains(out, []byte(`"items":[]`)) || !bytes.Contains(out, []byte(`"ok":true`)) {
 		t.Fatalf("Bridge management: %s", out)
 	}
 	if out := invoke("--manage", `{"operation":"daemon.status"}`); !bytes.Contains(out, []byte(`"active_operations":0`)) || !bytes.Contains(out, []byte(`"draining":false`)) {

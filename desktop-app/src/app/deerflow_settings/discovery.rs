@@ -219,9 +219,8 @@ impl DiscoveryBrowser {
             );
             let independent_count = record.evidence.len();
             anyhow::ensure!(
-                !record.review_draft
-                    || record.kind == "experience_pattern" && record.creation_retry.is_none(),
-                crate::i18n::label("deerflow.discovery.draft_invalid")
+                !record.review_draft,
+                crate::i18n::label("deerflow.discovery.invalid_record")
             );
             let mut evidence = Vec::with_capacity(
                 independent_count + usize::from(record.creation_retry.is_some()),
@@ -256,7 +255,6 @@ impl DiscoveryBrowser {
                 anyhow::ensure!(
                     bounded(&record.previous_proposal_id, 131)
                         && record.previous_proposal_id.starts_with("p_")
-                        && !record.review_draft
                         && record.base.exists,
                     crate::i18n::label("deerflow.discovery.invalid_successor")
                 );
@@ -387,11 +385,7 @@ impl DiscoveryBrowser {
                     },
                     version = record.base.state_version,
                     count = independent_count,
-                    detail = if record.review_draft {
-                        crate::i18n::label("deerflow.discovery.legacy")
-                    } else {
-                        crate::i18n::label("deerflow.discovery.automatic")
-                    }
+                    detail = crate::i18n::label("deerflow.discovery.automatic")
                 ),
                 id: record.id.clone(),
                 generation_id: record.generation_id.clone(),
@@ -606,28 +600,13 @@ mod tests {
     }
 
     #[test]
-    fn learning_review_draft_is_system_generated_and_never_displayed_as_auto_publishable() {
+    fn learning_discovery_does_not_accept_retired_drafts() {
         let mut record = retry_record();
         record.as_object_mut().unwrap().remove("creation_retry");
         record["review_draft"] = json!(true);
         record["evidence"].as_array_mut().unwrap().truncate(1);
         let mut browser = DiscoveryBrowser::default();
         let query = json!({"operation":"skill.discovery.list","limit":PAGE_SIZE});
-        browser
-            .accept(&query, json!({"discoveries":[record.clone()]}))
-            .unwrap();
-        assert!(
-            browser.rows[0]
-                .details
-                .contains("Independent task sources 1")
-        );
-        assert!(
-            browser.rows[0]
-                .details
-                .contains("Only the original drafting authorization remains")
-        );
-        assert_eq!(browser.rows[0].evidence.len(), 1);
-        record["creation_retry"] = retry_record()["creation_retry"].clone();
         assert!(
             browser
                 .accept(&query, json!({"discoveries":[record]}))

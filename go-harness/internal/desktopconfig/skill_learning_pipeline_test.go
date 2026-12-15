@@ -13,6 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/runtimepaths"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skilllearningtest"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
+	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	"net"
 	"net/http/httptest"
@@ -185,8 +186,20 @@ func TestSkillLearningSettingsNativeAutomaticPipeline(t *testing.T) {
 			if _, err = c.ApproveSkillProposal(ctx, proposal.ID, harness.SkillReview{ExpectedStateVersion: proposal.StateVersion, Actor: "desktop"}); err == nil {
 				t.Fatal("manual approval accepted for automatic candidate")
 			}
-			var observation harness.SkillAutoPatchPage
-			learningSettingsManagement(t, endpoint, map[string]any{"operation": "skill.auto_patch.list", "limit": 10}, &observation)
+			var activity evolution.ActivityPage
+			learningSettingsManagement(t, endpoint, map[string]any{"operation": "skill.activity.list", "limit": 10, "source_id": proposal.Target.SourceID, "name_contains": strings.ToUpper(proposal.Target.Name), "status": "published"}, &activity)
+			if len(activity.Items) != 1 || activity.Items[0].ID != proposal.GenerationJobID || activity.Items[0].Phase != "published" || activity.Items[0].Diff != "" {
+				t.Fatal("unexpected activity", activity)
+			}
+			var change evolution.Activity
+			learningSettingsManagement(t, endpoint, map[string]any{"operation": "skill.activity.get", "job_id": proposal.GenerationJobID}, &change)
+			if change.CanCancel || change.Target != proposal.Target || change.Security != "passed" || change.Diff == "" || change.StateVersion < 1 {
+				t.Fatal("invalid activity detail", change)
+			}
+			observation, err := c.ListSkillAutoPatchObservations(ctx, harness.SkillQuery{Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(observation.Observations) != 0 {
 				t.Fatal("offline tests fabricated online success")
 			}
@@ -215,8 +228,10 @@ func TestSkillLearningSettingsNativeAutomaticPipeline(t *testing.T) {
 					t.Fatal("incorrect next-turn visibility", receipt, probe)
 				}
 			}
-			var statusAfter harness.SkillAutoPatchStatus
-			learningSettingsManagement(t, endpoint, map[string]any{"operation": "skill.auto_patch.status"}, &statusAfter)
+			statusAfter, err := c.SkillAutoPatchStatus(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if statusAfter.PublicationPolicy != harness.SkillPublicationSecurityOnly || !statusAfter.Enabled || !statusAfter.Running || statusAfter.PublishedToday != 1 || statusAfter.Observing != 0 {
 				t.Fatal("incorrect safety publication status", statusAfter)
 			}

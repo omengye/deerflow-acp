@@ -107,23 +107,22 @@ func TestSkillEvolutionSDKAndAuthenticatedManagement(t *testing.T) {
 		}
 		return response
 	}
-	response := call(map[string]any{"operation": "proposal.get", "proposal_id": p.ID})
-	var detail map[string]any
-	if string(response["ok"]) != "true" || json.Unmarshal(response["data"], &detail) != nil || detail["base_sha256"] != p.Base.Version || !strings.Contains(detail["diff"].(string), "+Reviewed next steps") {
-		t.Fatalf("detail: %s", response)
+	response := call(map[string]any{"operation": "skill.activity.list", "limit": 1})
+	var activity struct{ Items []json.RawMessage }
+	if string(response["ok"]) != "true" || json.Unmarshal(response["data"], &activity) != nil || activity.Items == nil || len(activity.Items) != 0 {
+		t.Fatalf("a standalone SDK proposal appeared in automatic activity: %s", response)
 	}
-	var projected harness.SkillProposal
-	if json.Unmarshal(response["data"], &projected) != nil || projected.OverlayBase != nil || projected.Target != p.Target {
-		t.Fatalf("MANAGE lost file source identity: %s", response)
+	projected, err := c.GetSkillProposal(ctx, p.ID)
+	if err != nil || projected.Base != p.Base || projected.OverlayBase != nil || projected.Target != p.Target || !strings.Contains(projected.Diff, "+Reviewed next steps") {
+		t.Fatal("SDK lost file source identity or diff", err)
 	}
-	for _, operation := range []string{"proposal.approve", "proposal.submit", "proposal.review_retry", "proposal.source_review"} {
+	for _, operation := range []string{"proposal.approve", "proposal.reject", "proposal.get", "proposal.history", "proposal.rollback", "proposal.submit", "proposal.review_retry", "proposal.source_review"} {
 		response = call(map[string]any{"operation": operation, "proposal_id": p.ID, "expected_state_version": p.StateVersion})
-		if string(response["ok"]) != "false" || string(response["code"]) != `"invalid_request"` {
+		if string(response["ok"]) != "false" || string(response["code"]) != `"unsupported_operation"` {
 			t.Fatalf("retired manual operation accepted: %s %s", operation, response)
 		}
 	}
-	// Populate legacy publication history through the standalone SDK fixture;
-	// the desktop management surface may inspect and roll it back, never approve.
+	// Standalone SDK publication and rollback stay bound to the original head.
 	if _, err := c.ApproveSkillProposal(ctx, p.ID, harness.SkillReview{ExpectedStateVersion: p.StateVersion, Actor: "legacy-fixture"}); err != nil {
 		t.Fatal(err)
 	}
@@ -131,21 +130,14 @@ func TestSkillEvolutionSDKAndAuthenticatedManagement(t *testing.T) {
 	if err != nil || head.Version != p.CandidateVersion {
 		t.Fatalf("published: %+v %v", head, err)
 	}
-	response = call(map[string]any{"operation": "proposal.history"})
-	var history struct {
-		Proposals []harness.SkillProposal    `json:"proposals"`
-		Revisions []harness.SkillPublication `json:"revisions"`
+	history, err := c.ListSkillHistory(ctx, harness.SkillQuery{Limit: 10})
+	if err != nil || len(history.Publications) != 2 || history.Publications[0].OverlayBase != nil || history.Publications[1].OverlayBase != nil {
+		t.Fatal("SDK history lost source identity", history, err)
 	}
-	if string(response["ok"]) != "true" || json.Unmarshal(response["data"], &history) != nil || len(history.Revisions) != 2 || len(history.Proposals) != 1 || history.Proposals[0].Diff != "" {
-		t.Fatalf("history: %s", response)
-	}
-	if history.Revisions[0].OverlayBase != nil || history.Revisions[1].OverlayBase != nil || history.Proposals[0].Target != p.Target {
-		t.Fatalf("MANAGE history changed file source identity: %s", response)
-	}
-	rollback := map[string]any{"operation": "proposal.rollback", "source_id": "project", "name": "research", "version": 1, "expected_head": head, "request_key": "restore-original"}
+	rollback := harness.SkillRollback{SourceID: "project", Name: "research", Revision: 1, Expected: head, RequestKey: "restore-original", Actor: "operator"}
 	for range 2 {
-		if result := call(rollback); string(result["ok"]) != "true" {
-			t.Fatalf("rollback: %s", result)
+		if _, err = c.RollbackSkill(ctx, rollback); err != nil {
+			t.Fatal("rollback", err)
 		}
 	}
 	rolled, err := c.GetSkillHead(ctx, "project", "research")
@@ -153,9 +145,9 @@ func TestSkillEvolutionSDKAndAuthenticatedManagement(t *testing.T) {
 		t.Fatalf("rolled: %+v %v", rolled, err)
 	}
 	// A user action based on the pre-rollback head must not silently overwrite it.
-	rollback["request_key"] = "new-stale-request"
-	if result := call(rollback); string(result["code"]) != `"conflict"` {
-		t.Fatalf("stale rollback: %s", result)
+	rollback.RequestKey = "new-stale-request"
+	if _, err = c.RollbackSkill(ctx, rollback); !errors.Is(err, harness.ErrSkillConflict) {
+		t.Fatal("stale rollback", err)
 	}
 	if err = host.Close(); err != nil {
 		t.Fatal(err)
@@ -180,16 +172,16 @@ func TestSkillEvolutionManagementInvalidFieldsAndRejection(t *testing.T) {
 	c, _ := skillEvolutionClient(t)
 	p := submitSkillEdit(t, c, "reject", "Candidate to reject")
 	for _, fields := range []map[string]any{
-		{"operation": "proposal.approve", "proposal_id": p.ID, "actor": "model"},
-		{"operation": "proposal.approve", "proposal_id": p.ID, "expected_state_version": nil},
-		{"operation": "proposal.approve", "proposal_id": p.ID, "expected_base_sha256": "bad"},
-		{"operation": "proposal.list", "limit": 1.5},
-		{"operation": "proposal.list", "status": "anything"},
-		{"operation": "proposal.list", "status": "pending_review", "needs_attention": "true"},
-		{"operation": "proposal.list", "status": "pending_review", "needs_attention": nil},
-		{"operation": "proposal.list", "needs_attention": true},
-		{"operation": "proposal.rollback", "name": "research", "version": true},
-		{"operation": "proposal.rollback", "source_id": "project", "name": "research", "version": 1, "expected_head": nil},
+		{"operation": "skill.activity.get", "job_id": nil},
+		{"operation": "skill.activity.get", "job_id": p.ID},
+		{"operation": "skill.activity.get", "job_id": "smj_test", "proposal_id": p.ID},
+		{"operation": "skill.activity.list", "limit": 1.5},
+		{"operation": "skill.activity.list", "status": "anything"},
+		{"operation": "skill.activity.list", "status": nil},
+		{"operation": "skill.activity.list", "status": "pending_review"},
+		{"operation": "skill.activity.list", "needs_attention": true},
+		{"operation": "skill.activity.list", "name": "research", "name_contains": "res"},
+		{"operation": "skill.activity.list", "cursor": "bad"},
 	} {
 		_, err := skillManagementCall(t, c, fields)
 		var known *localhost.ManagementError
@@ -197,14 +189,8 @@ func TestSkillEvolutionManagementInvalidFieldsAndRejection(t *testing.T) {
 			t.Fatalf("request %+v: %v", fields, err)
 		}
 	}
-	for _, attention := range []bool{true, false} {
-		result, err := skillManagementCall(t, c, map[string]any{"operation": "proposal.list", "status": "pending_review", "needs_attention": attention, "limit": 1})
-		if err != nil {
-			t.Fatal("attention projection route", result, err)
-		}
-	}
 	for range 2 {
-		_, err := skillManagementCall(t, c, map[string]any{"operation": "proposal.reject", "proposal_id": p.ID, "note": "Needs clearer evidence"})
+		_, err := c.RejectSkillProposal(context.Background(), p.ID, harness.SkillReview{Actor: "operator", ExpectedStateVersion: p.StateVersion, Note: "Needs clearer evidence"})
 		if err != nil {
 			t.Fatal(err)
 		}

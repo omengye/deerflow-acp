@@ -57,19 +57,19 @@ Management is separate from standard ACP methods and model tools. Responses use
 
 | Operation | Purpose |
 | --- | --- |
-| `proposal.list`, `proposal.history`, `proposal.get` | Inspect candidates, exact source/base identities, evidence and publication history |
-| `proposal.reject` | Explicitly cancel/reject a candidate with state preconditions |
-| `proposal.rollback` | Restore an observed historical revision with current-head preconditions |
+| `skill.activity.list` | Browse automatic changes by source, skill name and status, ordered by most recent change |
+| `skill.activity.get` | Inspect one generation job, security result, available diff and cancellation eligibility |
+| `skill.generation.cancel` | Cancel a job with its observed state version before installation is authorized |
 | `skill.list`, `skill.get` | Inspect installed catalog entries and configured sources |
 | `skill.set_enabled`, `skill.delete` | Administer the exact observed catalog head |
 | `skill.imports.refresh`, `skill.export.retry` | Inspect imported source changes or recover an export view |
-| `skill.generation.*`, `skill.discovery.*`, `skill.auto_patch.*` | Inspect and manage durable background work within host authority |
+| `skill.generation.*`, `skill.discovery.*` | Inspect and manage background work within host authority |
 
-`proposal.approve`, `proposal.submit`, `proposal.review_retry`,
-`proposal.source_review` and `proposal.publish_retry` return `invalid_request`.
-They cannot approve or revive historical candidates. History capabilities report
-`review: false` and `automatic: true`. Legacy publication fields in management
-history remain decoding compatibility, not an active approval interface.
+The activity list accepts `source_id`, `name` or `name_contains`, `limit`,
+`cursor` and optional `status` (`active`, `published` or `unpublished`).
+The authenticated desktop endpoint excludes manual drafts and retired
+proposals. Old `proposal.*` and `skill.auto_patch.*` operations return
+`unsupported_operation`. The standalone SDK retains its own controls.
 
 ## YAML and Waku generation settings
 
@@ -82,4 +82,4 @@ submission. See [startup configuration](../launch/skills.md).
 
 ## Regression coverage
 
-The evolution tests cover safety rejection, exact-version publication, retries, conflicts, historical queue migration and workspace visibility. The native desktop configuration test exercises learned creates and updates against a deterministic provider and checks its call ledger.
+The evolution tests cover safety rejection, exact-version publication, retries, conflicts, isolation of earlier policies and workspace visibility. The native desktop configuration test exercises learned creates and updates against a deterministic provider and checks its call ledger.

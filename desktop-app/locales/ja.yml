@@ -252,6 +252,20 @@ session.new_task: 新規タスク
 sidebar.new_session: 新規チャット
 sidebar.today: 今日
 sidebar.search: 検索
+sidebar.schedules: 定期タスク
+sidebar.schedules_keywords: スケジュール cron タイマー タスク 定期 時間
+deerflow.schedules.running: "スケジューラー稼働中"
+deerflow.schedules.count: "%{count} 件"
+deerflow.schedules.auto_refresh: "%{seconds} 秒ごとに更新"
+deerflow.schedules.info: "動作について"
+deerflow.schedules.details: "タスクの詳細"
+deerflow.schedules.hide_details: "詳細を閉じる"
+deerflow.schedules.daily: "毎日 %{time}"
+deerflow.schedules.weekdays: "平日 %{time}"
+deerflow.schedules.next_short: "次回 %{time}"
+deerflow.schedules.paused_short: "次回以降は一時停止中"
+deerflow.schedules.last_short: "前回 %{time} · %{status}"
+deerflow.schedules.delete: "タスクを削除…"
 sidebar.team: チームタスク
 sidebar.local_sessions: ローカルチャット
 sidebar.new_team_task: 新しいチームタスク
@@ -1042,8 +1056,6 @@ settings.deerflow_models_keywords: モデル プロバイダー API エンドポ
 settings.deerflow_skill_center: スキル
 settings.deerflow_tools: ツールと権限
 settings.deerflow_tools_keywords: ツール 権限 承認 シェル powershell bash opencli mcp ウェブ プロキシ
-settings.schedules: 定期タスク
-settings.schedules_keywords: スケジュール cron タイマー タスク 定期 時間
 settings.team: チーム
 settings.team_keywords: チーム ノード リモート ホスト コーディネーター mcp gateway profile token
 server.title: DeerFlow サーバー

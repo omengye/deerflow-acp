@@ -8,6 +8,7 @@ pub(super) mod config_file;
 mod config_save;
 pub(super) mod events;
 mod modal;
+mod nodes;
 pub(super) mod paths;
 mod planner;
 pub(super) mod supervisor;
@@ -314,8 +315,7 @@ pub(super) struct TeamWorkbench {
     pub(super) config_doc: TeamConfigDoc,
     config_editor: ConfigEditor,
     pub(super) config_tokens: BTreeMap<String, String>,
-    pub(super) selected_profile_name: Option<String>,
-    pub(super) profile_mode_remote: bool,
+    nodes: nodes::Editor,
     pub(super) command_shell: CommandShell,
     pub(super) cfg_mcp_listen: Entity<TextInput>,
     pub(super) cfg_mcp_url: Entity<TextInput>,
@@ -369,38 +369,62 @@ impl TeamWorkbench {
             input
         });
         let cfg_mcp_listen = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.listen_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.listen_hint")
         });
         let cfg_mcp_url = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.callback_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.callback_hint")
         });
-        let cfg_max_active = cx.new(|cx| TextInput::new(window, cx).placeholder("4"));
-        let prof_name = cx
-            .new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.node_hint"));
+        let cfg_max_active = cx.new(|cx| TextInput::new(window, cx).tab_stop(0).placeholder("4"));
+        let prof_name = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.node_hint")
+        });
         let prof_desc = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.description_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.description_hint")
         });
         let prof_workspace = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.workspace_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.workspace_hint")
         });
-        let prof_desktop_root = cx
-            .new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.root_hint"));
+        let prof_desktop_root = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.root_hint")
+        });
         let prof_bridge = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.bridge_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.bridge_hint")
         });
         let prof_remote_url = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.remote_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.remote_hint")
         });
-        let prof_token_env =
-            cx.new(|cx| TextInput::new(window, cx).localized_placeholder("deerflow.team.env_hint"));
+        let prof_token_env = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.env_hint")
+        });
         let prof_token_value = cx.new(|cx| {
-            let mut input =
-                TextInput::new(window, cx).localized_placeholder("deerflow.team.token_hint");
+            let mut input = TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.token_hint");
             input.set_masked(true, cx);
             input
         });
         let prof_mcp_url = cx.new(|cx| {
-            TextInput::new(window, cx).localized_placeholder("deerflow.team.override_hint")
+            TextInput::new(window, cx)
+                .tab_stop(0)
+                .localized_placeholder("deerflow.team.override_hint")
         });
         let modal_team_name = cx.new(|cx| {
             TextInput::new(window, cx)
@@ -450,8 +474,7 @@ impl TeamWorkbench {
             config_doc: TeamConfigDoc::default(),
             config_editor: ConfigEditor::default(),
             config_tokens: BTreeMap::new(),
-            selected_profile_name: None,
-            profile_mode_remote: false,
+            nodes: nodes::Editor::new(window, cx),
             command_shell: if cfg!(windows) {
                 CommandShell::PowerShell
             } else {
@@ -756,7 +779,7 @@ impl Waku {
 
     pub(super) fn open_team_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_page = None;
-        self.team_page_open = true;
+        self.workspace_page = WorkspacePage::Team;
         let focus = self.team_workbench.composer_input.read(cx).focus();
         window.focus(&focus, cx);
         self.ensure_team_event_stream(cx);
@@ -765,10 +788,10 @@ impl Waku {
     }
 
     pub(super) fn close_team_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.team_page_open {
+        if self.workspace_page != WorkspacePage::Team {
             return;
         }
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         self.team_workbench.clear_page_modals();
         self.team_workbench.escape_stop.clear();
         self.team_workbench.clear_selection();
@@ -879,7 +902,7 @@ impl Waku {
     }
 
     pub(super) fn stop_team_event_stream_if_idle(&mut self) {
-        if !self.team_page_open && !self.team_workbench.has_active_threads() {
+        if self.workspace_page != WorkspacePage::Team && !self.team_workbench.has_active_threads() {
             if let Some(mut stream) = self.team_workbench.event_stream.take() {
                 stream.stop();
             }
@@ -893,7 +916,7 @@ impl Waku {
             TeamStreamSignal::Connected => {
                 self.team_workbench.event_stream_connected = true;
                 self.team_workbench.legacy_fallback_polling = false;
-                if self.team_page_open {
+                if self.workspace_page == WorkspacePage::Team {
                     self.team_refresh_all(true, cx);
                 } else {
                     self.team_index(cx);
@@ -924,7 +947,7 @@ impl Waku {
             TeamStreamSignal::StateChanged { job_id, .. } => {
                 if !job_id.is_empty() {
                     self.team_workbench.job_outputs.remove(&job_id);
-                    if self.team_page_open && self.team_workbench.expanded_steps.contains(&job_id) {
+                    if self.workspace_page == WorkspacePage::Team && self.team_workbench.expanded_steps.contains(&job_id) {
                         self.team_ensure_step_output_loaded(job_id, cx);
                     }
                 }
@@ -934,7 +957,7 @@ impl Waku {
                 self.team_workbench.event_stream_connected = false;
                 if endpoint_missing
                     && matches!(self.team_workbench.serve_state, ServeState::RunningExternal)
-                    && (self.team_page_open || self.team_workbench.has_active_threads())
+                    && (self.workspace_page == WorkspacePage::Team || self.team_workbench.has_active_threads())
                 {
                     self.start_legacy_fallback_polling(cx);
                 }
@@ -951,7 +974,7 @@ impl Waku {
             cx.background_executor().timer(STATE_REFRESH_COALESCE).await;
             let _ = this.update(cx, |this, cx| {
                 this.team_workbench.pending_state_refresh = false;
-                if this.team_page_open {
+                if this.workspace_page == WorkspacePage::Team {
                     this.team_refresh_all(true, cx);
                 } else {
                     this.team_index(cx);
@@ -982,7 +1005,7 @@ impl Waku {
                             tw.legacy_fallback_polling = false;
                             return false;
                         }
-                        if !this.team_page_open {
+                        if this.workspace_page != WorkspacePage::Team {
                             if tw.has_active_threads() {
                                 this.team_index(cx);
                                 return true;
@@ -1228,7 +1251,7 @@ impl Waku {
                         if this.settings_page != Some(SettingsPage::Team) {
                             this.team_workbench.config_doc = payload.config_doc;
                         }
-                        if this.team_page_open || this.team_workbench.has_active_threads() {
+                        if this.workspace_page == WorkspacePage::Team || this.team_workbench.has_active_threads() {
                             this.ensure_team_event_stream(cx);
                         }
                         if let Some(ans) = payload.answer_output {
@@ -1276,18 +1299,12 @@ impl Waku {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res: anyhow::Result<(ServeState, Vec<String>, Option<String>)> = cx
+            let res: anyhow::Result<(ServeState, Vec<String>)> = cx
                 .background_executor()
                 .spawn(async move {
                     paths.ensure_initialized()?;
                     if is_running {
                         supervisor.stop();
-                        let (state, logs) = supervisor.snapshot();
-                        Ok((
-                            state,
-                            logs,
-                            Some(crate::i18n::label("deerflow.team.stopped").to_owned()),
-                        ))
                     } else {
                         let bin = paths.agent_team_bin.clone().ok_or_else(|| {
                             anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
@@ -1295,19 +1312,12 @@ impl Waku {
                         let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                         supervisor.start(&bin, &paths.config_path, &tokens)?;
                         std::thread::sleep(Duration::from_millis(350));
-                        let (state, logs) = supervisor.snapshot();
-                        let msg = match &state {
-                            ServeState::RunningManaged { pid } => {
-                                Some(tr!("deerflow.team.started", pid = pid))
-                            }
-                            ServeState::RunningExternal => {
-                                Some(crate::i18n::label("deerflow.team.attached").to_owned())
-                            }
-                            ServeState::Failed(err) => anyhow::bail!("{err}"),
-                            _ => None,
-                        };
-                        Ok((state, logs, msg))
                     }
+                    let (state, logs) = supervisor.snapshot();
+                    if let ServeState::Failed(err) = &state {
+                        anyhow::bail!("{err}");
+                    }
+                    Ok((state, logs))
                 })
                 .await;
 
@@ -1316,12 +1326,9 @@ impl Waku {
                     return;
                 }
                 match res {
-                    Ok((state, logs, notice)) => {
+                    Ok((state, logs)) => {
                         this.team_workbench.serve_state = state;
                         this.team_workbench.serve_logs = logs;
-                        if let Some(msg) = notice {
-                            this.team_workbench.notice = Some(msg);
-                        }
                         if matches!(
                             this.team_workbench.serve_state,
                             ServeState::RunningManaged { .. } | ServeState::RunningExternal
@@ -1702,7 +1709,7 @@ impl Waku {
         let Some(confirm) = self.team_workbench.confirm.take() else {
             return;
         };
-        if !self.team_page_open || !confirm.is_current(&self.team_workbench) {
+        if self.workspace_page != WorkspacePage::Team || !confirm.is_current(&self.team_workbench) {
             cx.notify();
             return;
         }
@@ -1819,7 +1826,7 @@ impl Waku {
             cx.notify();
             return;
         };
-        if !self.team_page_open {
+        if self.workspace_page != WorkspacePage::Team {
             return;
         }
         let name = self
@@ -1960,13 +1967,10 @@ impl Waku {
     }
 
     pub(super) fn team_load_config_editor(&mut self, cx: &mut Context<Self>) {
-        self.team_workbench.token_revealed = false;
-        self.team_workbench
-            .prof_token_value
-            .update(cx, |i, cx| i.set_masked(true, cx));
         let Some(request) = self.team_workbench.config_editor.begin_load() else {
             return;
         };
+        self.team_workbench.reset_node_token(cx);
         self.team_workbench.error = None;
         self.team_workbench.notice = None;
         let paths = self.team_workbench.paths.clone();
@@ -1999,7 +2003,11 @@ impl Waku {
                     return;
                 }
                 let error = loaded.as_ref().err().map(|err| format!("{err:#}"));
-                if !this.team_workbench.config_editor.finish_load(request, error) {
+                if !this
+                    .team_workbench
+                    .config_editor
+                    .finish_load(request, error)
+                {
                     return;
                 }
                 if let Ok((doc, tokens, state, logs)) = loaded {
@@ -2030,165 +2038,7 @@ impl Waku {
             .cfg_max_active
             .update(cx, |i, cx| i.set_content(max_active, cx));
 
-        let first_name = doc.profiles.keys().next().cloned();
-        let selected = self
-            .team_workbench
-            .selected_profile_name
-            .clone()
-            .filter(|n| doc.profiles.contains_key(n))
-            .or(first_name);
-        if let Some(name) = selected {
-            self.load_profile_into_editor(&name, cx);
-        } else {
-            self.team_start_new_profile(false, cx);
-        }
-    }
-
-    pub(super) fn load_profile_into_editor(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(prof) = self.team_workbench.config_doc.profiles.get(name).cloned() else {
-            return;
-        };
-        self.team_workbench.selected_profile_name = Some(prof.name.clone());
-        self.team_workbench.profile_mode_remote = prof.is_remote();
-        self.team_workbench.prof_permission = if prof.permission.trim().is_empty() {
-            "ask".to_owned()
-        } else {
-            prof.permission.clone()
-        };
-        let token_secret = if prof.token_env.trim().is_empty() {
-            String::new()
-        } else {
-            self.team_workbench
-                .config_tokens
-                .get(prof.token_env.trim())
-                .cloned()
-                .unwrap_or_default()
-        };
-        self.team_workbench
-            .prof_name
-            .update(cx, |i, cx| i.set_content(prof.name, cx));
-        self.team_workbench
-            .prof_desc
-            .update(cx, |i, cx| i.set_content(prof.description, cx));
-        self.team_workbench
-            .prof_workspace
-            .update(cx, |i, cx| i.set_content(prof.workspace, cx));
-        self.team_workbench
-            .prof_desktop_root
-            .update(cx, |i, cx| i.set_content(prof.desktop_root, cx));
-        self.team_workbench
-            .prof_bridge
-            .update(cx, |i, cx| i.set_content(prof.bridge, cx));
-        self.team_workbench
-            .prof_remote_url
-            .update(cx, |i, cx| i.set_content(prof.remote_url, cx));
-        self.team_workbench
-            .prof_token_env
-            .update(cx, |i, cx| i.set_content(prof.token_env, cx));
-        self.team_workbench
-            .prof_token_value
-            .update(cx, |i, cx| i.set_content(token_secret, cx));
-        self.team_workbench
-            .prof_mcp_url
-            .update(cx, |i, cx| i.set_content(prof.mcp_url, cx));
-        cx.notify();
-    }
-
-    pub(super) fn team_start_new_profile(&mut self, remote: bool, cx: &mut Context<Self>) {
-        self.team_workbench.selected_profile_name = None;
-        self.team_workbench.profile_mode_remote = remote;
-        self.team_workbench.prof_permission = "ask".to_owned();
-        let suggest = if remote {
-            format!(
-                "worker-{}",
-                self.team_workbench.config_doc.profiles.len() + 1
-            )
-        } else {
-            format!(
-                "local-{}",
-                self.team_workbench.config_doc.profiles.len() + 1
-            )
-        };
-        let ws = self
-            .team_workbench
-            .paths
-            .default_workspace
-            .to_string_lossy()
-            .replace('\\', "/");
-        self.team_workbench
-            .prof_name
-            .update(cx, |i, cx| i.set_content(suggest, cx));
-        self.team_workbench.prof_desc.update(cx, |i, cx| {
-            i.set_content(
-                if remote {
-                    crate::i18n::label("deerflow.team.remote_node").to_owned()
-                } else {
-                    crate::i18n::label("deerflow.team.local_node").to_owned()
-                },
-                cx,
-            )
-        });
-        self.team_workbench.prof_workspace.update(cx, |i, cx| {
-            i.set_content(if remote { String::new() } else { ws }, cx)
-        });
-        self.team_workbench
-            .prof_desktop_root
-            .update(cx, |i, cx| i.clear(cx));
-        self.team_workbench
-            .prof_bridge
-            .update(cx, |i, cx| i.clear(cx));
-        self.team_workbench.prof_remote_url.update(cx, |i, cx| {
-            i.set_content(
-                if remote {
-                    "http://192.168.1.50:8765".to_owned()
-                } else {
-                    String::new()
-                },
-                cx,
-            )
-        });
-        self.team_workbench.prof_token_env.update(cx, |i, cx| {
-            i.set_content(
-                if remote {
-                    "TEAM_NODE_TOKEN".to_owned()
-                } else {
-                    String::new()
-                },
-                cx,
-            )
-        });
-        self.team_workbench
-            .prof_token_value
-            .update(cx, |i, cx| i.clear(cx));
-        self.team_workbench
-            .prof_mcp_url
-            .update(cx, |i, cx| i.clear(cx));
-        cx.notify();
-    }
-
-    pub(super) fn team_delete_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.team_workbench.config_doc.profiles.remove(name);
-        if self.team_workbench.selected_profile_name.as_deref() == Some(name) {
-            self.team_workbench.selected_profile_name = self
-                .team_workbench
-                .config_doc
-                .profiles
-                .keys()
-                .next()
-                .cloned();
-            if let Some(next) = self.team_workbench.selected_profile_name.clone() {
-                self.load_profile_into_editor(&next, cx);
-            } else {
-                // Do not add the removed profile back when saving the empty draft.
-                self.team_start_new_profile(false, cx);
-                self.team_workbench
-                    .prof_name
-                    .update(cx, |i, cx| i.clear(cx));
-                self.team_workbench.notice =
-                    Some(crate::i18n::label("deerflow.team.no_nodes").to_owned());
-            }
-        }
-        cx.notify();
+        self.team_workbench.nodes.reset(doc, cx);
     }
 
     pub(super) fn team_save_config(&mut self, restart_serve: bool, cx: &mut Context<Self>) {
@@ -2198,9 +2048,15 @@ impl Waku {
         {
             return;
         }
-        let mut doc = self.team_workbench.config_doc.clone();
+        if self.team_workbench.nodes.form.is_some() || self.team_workbench.nodes.confirm.is_some() {
+            return;
+        }
         let original_tokens = self.team_workbench.config_tokens.clone();
-        let mut tokens = original_tokens.clone();
+        let (mut doc, tokens) = self
+            .team_workbench
+            .nodes
+            .draft
+            .materialize(&original_tokens);
 
         doc.mcp_listen = self
             .team_workbench
@@ -2236,98 +2092,6 @@ impl Waku {
             }
         }
 
-        let prof_name = self
-            .team_workbench
-            .prof_name
-            .read(cx)
-            .content()
-            .trim()
-            .to_owned();
-        if !prof_name.is_empty() {
-            let mut profile = self
-                .team_workbench
-                .selected_profile_name
-                .as_ref()
-                .and_then(|old| doc.profiles.get(old))
-                .cloned()
-                .unwrap_or_default();
-            profile.name = prof_name.clone();
-            profile.description = self
-                .team_workbench
-                .prof_desc
-                .read(cx)
-                .content()
-                .trim()
-                .to_owned();
-            profile.workspace = self
-                .team_workbench
-                .prof_workspace
-                .read(cx)
-                .content()
-                .trim()
-                .to_owned();
-            profile.permission = self.team_workbench.prof_permission.clone();
-            profile.mcp_url = self
-                .team_workbench
-                .prof_mcp_url
-                .read(cx)
-                .content()
-                .trim()
-                .to_owned();
-            profile.bridge = self
-                .team_workbench
-                .prof_bridge
-                .read(cx)
-                .content()
-                .trim()
-                .to_owned();
-            if self.team_workbench.profile_mode_remote {
-                if let Err(err) = profile.configure_remote(
-                    self.team_workbench.prof_remote_url.read(cx).content(),
-                    self.team_workbench.paths.deerflow_acp_bin.as_deref(),
-                ) {
-                    self.team_workbench.error = Some(err.to_string());
-                    cx.notify();
-                    return;
-                }
-                profile.token_env = self
-                    .team_workbench
-                    .prof_token_env
-                    .read(cx)
-                    .content()
-                    .trim()
-                    .to_owned();
-                let secret = self
-                    .team_workbench
-                    .prof_token_value
-                    .read(cx)
-                    .content()
-                    .to_owned();
-                if !profile.token_env.is_empty() && !secret.is_empty() {
-                    tokens.insert(profile.token_env.clone(), secret);
-                }
-            } else {
-                profile.desktop_root = self
-                    .team_workbench
-                    .prof_desktop_root
-                    .read(cx)
-                    .content()
-                    .trim()
-                    .to_owned();
-                profile.remote_url.clear();
-                if !profile.args.iter().any(|arg| arg == "--remote") {
-                    profile.token_env.clear();
-                }
-            }
-            if let Err(err) = doc.put_profile(
-                self.team_workbench.selected_profile_name.as_deref(),
-                profile,
-            ) {
-                self.team_workbench.error = Some(err.to_string());
-                cx.notify();
-                return;
-            }
-        }
         if restart_serve && doc.profiles.is_empty() {
             self.team_workbench.error =
                 Some(crate::i18n::label("deerflow.team.start_requires_node").to_owned());
@@ -2340,6 +2104,10 @@ impl Waku {
         };
         let paths = self.team_workbench.paths.clone();
         let supervisor = self.team_workbench.supervisor.clone();
+        let was_running = matches!(
+            self.team_workbench.serve_state,
+            ServeState::RunningManaged { .. }
+        );
         self.team_workbench.config_editor = ConfigEditor::Saving;
         self.team_workbench.error = None;
         self.team_workbench.notice = None;
@@ -2386,7 +2154,8 @@ impl Waku {
                         && std::fs::read_to_string(&paths.config_path).ok().as_deref()
                             == doc.original_text()
                         && load_tokens(&paths.tokens_path).is_ok_and(|t| t == original_tokens)
-                        && let Err(err) = supervisor.start(bin, &paths.config_path, &original_tokens)
+                        && let Err(err) =
+                            supervisor.start(bin, &paths.config_path, &original_tokens)
                     {
                         anyhow::bail!(tr!(
                             "deerflow.team.restore_failed",
@@ -2408,9 +2177,7 @@ impl Waku {
                     Ok((saved_doc, saved_tokens, (serve_state, serve_logs), profiles)) => {
                         this.team_workbench.config_doc = saved_doc;
                         this.team_workbench.config_tokens = saved_tokens;
-                        if !prof_name.is_empty() {
-                            this.team_workbench.selected_profile_name = Some(prof_name);
-                        }
+                        this.sync_config_drawer_inputs(cx);
                         this.team_workbench.serve_state = serve_state;
                         this.team_workbench.serve_logs = serve_logs;
                         this.team_workbench.profiles = profiles;
@@ -2420,6 +2187,8 @@ impl Waku {
                                 ServeState::RunningExternal
                             ) {
                                 crate::i18n::label("deerflow.team.saved_external").to_owned()
+                            } else if restart_serve && !was_running {
+                                crate::i18n::label("deerflow.team.started_saved").to_owned()
                             } else if restart_serve {
                                 crate::i18n::label("deerflow.team.restarted").to_owned()
                             } else {

@@ -282,27 +282,17 @@ func nativeLearningPipeline(t *testing.T, resolution bool, historicalStatus ...s
 			if len(managedDiscoveries.Discoveries) != 1 || managedDiscoveries.Discoveries[0].ID != discovery.ID || managedDiscoveries.Discoveries[0].ReviewDraft != !automatic {
 				t.Fatal("authenticated management lost automatic draft attribution", managedDiscoveries)
 			}
-			var managedProposal harness.SkillProposal
-			wire.wire(map[string]any{"operation": "proposal.get", "proposal_id": proposal.ID}, "", &managedProposal)
+			// This fixture uses the SDK behavior evaluator, outside automatic security publication.
+			wire.wire(map[string]any{"operation": "proposal.get", "proposal_id": proposal.ID}, "unsupported_operation", nil)
+			managedProposal, err := c.GetSkillProposal(ctx, proposal.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if managedProposal.CandidateVersion != proposal.CandidateVersion || managedProposal.Base != base || managedProposal.Evaluation.Behavior != "passed" ||
 				!strings.Contains(managedProposal.Diff, "+"+nativeLearningInstruction) {
-				t.Fatal("authenticated review omitted the generated diff or pinned evidence", managedProposal)
+				t.Fatal("SDK review omitted the generated diff or pinned evidence", managedProposal)
 			}
-			if !automatic {
-				head, err := c.GetSkillHead(ctx, "project", "research")
-				if err != nil || head != base {
-					t.Fatal("review draft changed live skill before approval", head, err)
-				}
-				var approved struct {
-					Proposal harness.SkillProposal `json:"proposal"`
-				}
-				wire.wire(map[string]any{"operation": "proposal.approve", "proposal_id": proposal.ID, "expected_state_version": proposal.StateVersion,
-					"expected_base_sha256": base.Version}, "", &approved)
-				proposal = approved.Proposal
-				if proposal.Status != "published" {
-					t.Fatal("system-generated draft could not be reviewed", proposal)
-				}
-			} else {
+			if automatic {
 				page, err := c.ListSkillAutoPatchObservations(ctx, harness.SkillQuery{Limit: 10})
 				if err != nil || len(page.Observations) != 1 || page.Observations[0].Status != "observing" || page.Observations[0].LearningSource == nil ||
 					page.Observations[0].LearningSource.DiscoveryID != discovery.ID || page.Observations[0].Successes != 0 || page.Observations[0].Failures != 0 {

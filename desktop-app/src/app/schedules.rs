@@ -1,11 +1,14 @@
-//! The settings page renders bounded, cached projections; all host I/O is background work.
+//! The schedules workspace renders bounded, cached projections; all host I/O is background work.
 use super::deerflow_settings::df_button;
 use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod view;
+
 const PAGE_SIZE: usize = 10;
+const REFRESH_SECONDS: u64 = 5;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
@@ -57,8 +60,8 @@ impl ScheduleNotificationInbox {
         self.unread_sessions.remove(&session_id);
     }
 
-    pub(super) fn has_unread_fallback(&self) -> bool {
-        self.unread_fallback > 0
+    pub(super) fn unread_fallback_count(&self) -> usize {
+        self.unread_fallback
     }
 
     pub(super) fn clear_unread_fallback(&mut self) {
@@ -288,7 +291,12 @@ struct Draft {
     rearm: bool,
 }
 
-pub(super) struct ScheduleSettings {
+pub(super) struct SchedulePage {
+    pub(super) focus: FocusHandle,
+    scroll: ScrollHandle,
+    scrollbar: Rc<ScrollbarState>,
+    show_info: bool,
+    details_id: Option<String>,
     items: Vec<Value>,
     status: Value,
     instance: String,
@@ -311,9 +319,14 @@ pub(super) struct ScheduleSettings {
     history_page: usize,
     opening_session: bool,
 }
-impl ScheduleSettings {
+impl SchedulePage {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            scrollbar: ScrollbarState::new(),
+            show_info: false,
+            details_id: None,
             items: vec![],
             status: Value::Null,
             instance: String::new(),
@@ -337,6 +350,47 @@ impl ScheduleSettings {
             opening_session: false,
         }
     }
+
+    fn pending_id(&self) -> Option<&str> {
+        self.draft
+            .as_ref()
+            .map(|draft| &draft.guard)
+            .or(self.delete.as_ref())
+            .map(|guard| guard.id.as_str())
+    }
+
+    // The first scroll child is the status row. Reveal only as much of
+    // the expanded card as needed, without jumping back to the toolbar.
+    fn reveal_task(&self, id: &str) {
+        if let Some(index) = self
+            .items
+            .iter()
+            .skip(self.page * PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .position(|item| item["spec"]["id"] == id)
+        {
+            self.scroll.scroll_to_item(index + 1);
+        }
+    }
+
+    fn change_page(&mut self, page: usize) {
+        self.page = page;
+        self.details_id = None;
+        self.history_id.clear();
+        self.history.clear();
+        self.history_page = 0;
+        self.scroll.set_offset(gpui::Point::default());
+    }
+
+    fn cancel_pending(&mut self) {
+        self.draft = None;
+        self.delete = None;
+        self.preview = None;
+        if !self.needs_review {
+            self.error = None;
+        }
+    }
+
     fn busy(&self) -> bool {
         self.requests.action.is_some() || self.opening_session
     }
@@ -474,6 +528,14 @@ fn failure_streak(item: &Value) -> Option<String> {
     (failures > 0).then(|| tr!("deerflow.schedules.failures", failures = failures))
 }
 
+// A poll can reorder tasks while a form is open. Keep the form with its task.
+fn schedule_list_page(items: &[Value], page: usize, pending: Option<&str>) -> usize {
+    pending
+        .and_then(|id| items.iter().position(|item| item["spec"]["id"] == id))
+        .map(|index| index / PAGE_SIZE)
+        .unwrap_or_else(|| page.min(items.len().saturating_sub(1) / PAGE_SIZE))
+}
+
 fn schedule_rule(item: &Value) -> String {
     let spec = &item["spec"];
     match text(spec, "kind") {
@@ -509,24 +571,56 @@ fn known_rejection(envelope: &Value) -> bool {
 
 impl Waku {
     pub(super) fn schedule_input_edited(&mut self, cx: &mut Context<Self>) {
-        self.schedule_settings.preview = None;
+        self.schedule_page.preview = None;
         cx.notify();
     }
 
-    pub(super) fn enter_schedules(&mut self, cx: &mut Context<Self>) {
+    fn viewing_schedules(&self) -> bool {
+        self.workspace_page == WorkspacePage::Schedules && self.settings_page.is_none()
+    }
+
+    pub(super) fn schedule_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.schedule_page;
+        if s.pending_id().is_some() {
+            if s.busy() {
+                return;
+            }
+            s.cancel_pending();
+        } else if !s.history_id.is_empty() {
+            s.history_id.clear();
+            s.history.clear();
+            s.history_page = 0;
+        } else if s.details_id.take().is_none() {
+            if !s.show_info {
+                self.focus_composer_action(&FocusComposer, window, cx);
+                return;
+            }
+            s.show_info = false;
+        }
+        window.focus(&s.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_schedules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_team_page(window, cx);
+        self.pending_session_activation = None;
+        self.settings_page = None;
+        self.workspace_page = WorkspacePage::Schedules;
+        window.focus(&self.schedule_page.focus, cx);
+        cx.notify();
         self.schedule_inbox.clear_unread_fallback();
         self.schedule_refresh(false, cx);
-        if self.schedule_settings.polling {
+        if self.schedule_page.polling {
             return;
         }
-        self.schedule_settings.polling = true;
+        self.schedule_page.polling = true;
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(5)).await;
+                cx.background_executor().timer(Duration::from_secs(REFRESH_SECONDS)).await;
                 let keep = this
                     .update(cx, |this, cx| {
-                        if this.settings_page != Some(SettingsPage::Schedules) {
-                            this.schedule_settings.polling = false;
+                        if !this.viewing_schedules() {
+                            this.schedule_page.polling = false;
                             return false;
                         }
                         this.schedule_refresh(true, cx);
@@ -661,7 +755,7 @@ impl Waku {
                         );
                     } else if self.state.selected_session != Some(target_id)
                         || self.settings_page.is_some()
-                        || self.team_page_open
+                        || self.workspace_page != WorkspacePage::Chat
                     {
                         if delivery.status == "completed" {
                             self.show_success_toast(tr!("deerflow.schedules.will_deliver", title = title));
@@ -723,7 +817,7 @@ impl Waku {
             }
             let actively_viewing = cx.active_window().is_some()
                 && self.settings_page.is_none()
-                && !self.team_page_open
+                && self.workspace_page == WorkspacePage::Chat
                 && self.state.selected_session == Some(target_id);
             if !actively_viewing {
                 self.schedule_inbox.unread_sessions.insert(target_id);
@@ -760,7 +854,7 @@ impl Waku {
         let mut refresh_schedule_page = false;
         for delivery in fallback_deliveries {
             let viewing_schedules =
-                cx.active_window().is_some() && self.settings_page == Some(SettingsPage::Schedules);
+                cx.active_window().is_some() && self.viewing_schedules();
             self.schedule_inbox
                 .queue_ack(delivery.id.clone(), viewing_schedules);
             if self
@@ -870,14 +964,14 @@ impl Waku {
 
     fn schedule_refresh(&mut self, poll: bool, cx: &mut Context<Self>) {
         self.schedule_dispatch(
-            json!({"operation":"schedule.snapshot", "id":self.schedule_settings.history_id}),
+            json!({"operation":"schedule.snapshot", "id":self.schedule_page.history_id}),
             poll,
             cx,
         );
     }
 
     fn schedule_dispatch(&mut self, request: Value, poll: bool, cx: &mut Context<Self>) {
-        let Some(generation) = self.schedule_settings.requests.begin(poll) else {
+        let Some(generation) = self.schedule_page.requests.begin(poll) else {
             return;
         };
         let mutation = matches!(
@@ -885,13 +979,13 @@ impl Waku {
             Some("schedule.reschedule" | "schedule.delete" | "schedule.pause")
         );
         if !poll {
-            self.schedule_settings.error = None;
-            self.schedule_settings.connection_error = None;
-            self.schedule_settings.notice = None;
-            self.schedule_settings
+            self.schedule_page.error = None;
+            self.schedule_page.connection_error = None;
+            self.schedule_page.notice = None;
+            self.schedule_page
                 .value
                 .update(cx, |input, _| input.set_read_only(true));
-            self.schedule_settings
+            self.schedule_page
                 .timezone
                 .update(cx, |input, _| input.set_read_only(true));
             cx.notify();
@@ -908,7 +1002,7 @@ impl Waku {
                 }
             }).await;
             let _ = this.update(cx, |this, cx| {
-                let s = &mut this.schedule_settings;
+                let s = &mut this.schedule_page;
                 if !s.requests.finish(poll, generation) { return; }
                 if !poll {
                     s.value.update(cx, |input, _| input.set_read_only(false));
@@ -920,12 +1014,32 @@ impl Waku {
                         let data = &envelope["data"];
                         if snapshot {
                             if let Some(items) = data["items"].as_array() {
+                                let pending = s.pending_id().map(str::to_owned);
+                                let before = pending.as_deref().and_then(|id| s.items.iter().position(|v| v["spec"]["id"] == id));
                                 s.items = items.clone();
                                 s.status = data["status"].clone();
                                 s.instance = text(&envelope["runtime"], "instance_id").into();
                                 s.loaded = true;
                                 s.connected = true;
-                                s.page = s.page.min(s.items.len().saturating_sub(1) / PAGE_SIZE);
+                                s.page = schedule_list_page(&s.items, s.page, pending.as_deref());
+                                if let Some(id) = pending {
+                                    let after = s.items.iter().position(|v| v["spec"]["id"] == id);
+                                    if before != after {
+                                        if after.is_some() {
+                                            s.reveal_task(&id);
+                                        } else {
+                                            s.scroll.scroll_to_item(0);
+                                        }
+                                    }
+                                }
+                                if s.details_id.as_deref().is_some_and(|id| s.item(id).is_none()) {
+                                    s.details_id = None;
+                                }
+                                if !s.history_id.is_empty() && s.item(&s.history_id).is_none() {
+                                    s.history_id.clear();
+                                    s.history.clear();
+                                    s.history_page = 0;
+                                }
                                 if sent["id"] == s.history_id {
                                     s.history = data["history"].as_array().cloned().unwrap_or_default();
                                     s.history_page = s.history_page.min(s.history.len().saturating_sub(1) / PAGE_SIZE);
@@ -980,8 +1094,8 @@ impl Waku {
     }
 
     fn schedule_edit(&mut self, id: &str, rearm: bool, cx: &mut Context<Self>) {
-        let s = &mut self.schedule_settings;
-        if s.busy() || !s.ready() || s.draft.is_some() {
+        let s = &mut self.schedule_page;
+        if s.busy() || !s.ready() || s.pending_id().is_some() {
             return;
         }
         let Some(item) = s.item(id).cloned() else {
@@ -1011,12 +1125,12 @@ impl Waku {
         s.delete = None;
         s.error = None;
         s.notice = None;
-        self.settings_scroll.set_offset(gpui::Point::default());
+        s.reveal_task(id);
         cx.notify();
     }
 
     fn schedule_change_kind(&mut self, kind: &str, cx: &mut Context<Self>) {
-        let s = &mut self.schedule_settings;
+        let s = &mut self.schedule_page;
         if s.busy() {
             return;
         }
@@ -1041,7 +1155,7 @@ impl Waku {
     }
 
     fn schedule_save(&mut self, preview: bool, cx: &mut Context<Self>) {
-        let s = &self.schedule_settings;
+        let s = &self.schedule_page;
         let Some(draft) = &s.draft else {
             return;
         };
@@ -1051,7 +1165,7 @@ impl Waku {
         let timing = match s.timing(cx) {
             Ok(timing) => timing,
             Err(error) => {
-                self.schedule_settings.error = Some(error);
+                self.schedule_page.error = Some(error);
                 cx.notify();
                 return;
             }
@@ -1068,9 +1182,9 @@ impl Waku {
     }
 
     fn schedule_mutate(&mut self, guard: Guard, paused: Option<bool>, cx: &mut Context<Self>) {
-        let s = &self.schedule_settings;
+        let s = &self.schedule_page;
         if s.busy() || !s.ready() || !guard.matches(&s.items, &s.instance) {
-            self.schedule_settings.error = Some(crate::i18n::label("deerflow.schedules.stale").into());
+            self.schedule_page.error = Some(crate::i18n::label("deerflow.schedules.stale").into());
             cx.notify();
             return;
         }
@@ -1087,16 +1201,29 @@ impl Waku {
 
     fn schedule_open_session(
         &mut self,
-        item: Value,
-        entry: Value,
+        task_id: &str,
+        entry_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.schedule_settings.busy() {
+        if self.schedule_page.busy() {
             return;
         }
+        let s = &self.schedule_page;
+        let Some(item) = s.item(task_id) else {
+            return;
+        };
+        let entry = if text(&item["last"], "id") == entry_id {
+            &item["last"]
+        } else if s.history_id == task_id
+            && let Some(entry) = s.history.iter().find(|entry| text(entry, "id") == entry_id)
+        {
+            entry
+        } else {
+            return;
+        };
         if entry["outcome"]["status"] == "running" {
-            self.schedule_settings.error = Some(
+            self.schedule_page.error = Some(
                 crate::i18n::label("deerflow.schedules.session_busy").into(),
             );
             cx.notify();
@@ -1106,7 +1233,7 @@ impl Waku {
         if id.is_empty() {
             return;
         }
-        let timestamp = chrono::DateTime::parse_from_rfc3339(text(&entry, "due"))
+        let timestamp = chrono::DateTime::parse_from_rfc3339(text(entry, "due"))
             .ok()
             .map(|v| v.timestamp().max(0) as u64)
             .unwrap_or(0);
@@ -1126,15 +1253,15 @@ impl Waku {
             .find(|session| session.provider_cursor.as_ref() == Some(&summary.cursor))
             .map(|s| s.id)
         {
-            self.settings_page = None;
             self.select_session(id, cx);
+            window.focus(&self.composer_focus(cx), cx);
             self.open_deerflow_tasks(cx);
             return;
         }
-        self.schedule_settings.opening_session = true;
-        let instance = self.schedule_settings.instance.clone();
-        let history_id = self.schedule_settings.history_id.clone();
         let full_access = item["spec"]["approval"] == "allow_always";
+        self.schedule_page.opening_session = true;
+        let instance = self.schedule_page.instance.clone();
+        let history_id = self.schedule_page.history_id.clone();
         let fetch = self
             .store
             .provider_session_history(summary.cursor.clone(), summary.cwd.clone());
@@ -1144,11 +1271,11 @@ impl Waku {
             let result = cx.background_executor().spawn(async move { fetch() }).await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.schedule_settings.opening_session = false;
+                    this.schedule_page.opening_session = false;
                     cx.notify();
-                    if this.settings_page != Some(SettingsPage::Schedules)
-                        || this.schedule_settings.instance != instance
-                        || this.schedule_settings.history_id != history_id
+                    if !this.viewing_schedules()
+                        || this.schedule_page.instance != instance
+                        || this.schedule_page.history_id != history_id
                     {
                         return;
                     }
@@ -1170,7 +1297,7 @@ impl Waku {
                             this.open_deerflow_tasks(cx);
                         }
                         Err(error) => {
-                            this.schedule_settings.error = Some(tr!("deerflow.schedules.open_failed", error = error));
+                            this.schedule_page.error = Some(tr!("deerflow.schedules.open_failed", error = error));
                             cx.notify();
                         }
                     }
@@ -1179,519 +1306,24 @@ impl Waku {
         })
         .detach();
     }
-
-    pub(super) fn render_schedules(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::current(cx);
-        let s = &self.schedule_settings;
-        let busy = s.busy();
-        let locked = busy || !s.ready() || s.draft.is_some() || s.delete.is_some();
-        let mut body = div().mt(px(16.0)).flex().flex_col().gap(px(16.0))
-            .child(div().text_color(theme.text_secondary).child(crate::i18n::label("deerflow.schedules.management")))
-            .child(div().text_color(theme.text_secondary).child(crate::i18n::label("deerflow.schedules.timing")))
-            .child(df_button("schedule-refresh", crate::i18n::label("deerflow.settings.refresh_status"), busy, false, theme, cx,
-                |this, _, cx| this.schedule_refresh(false, cx)));
-        if !s.loaded {
-            body = body.child(if busy {
-                crate::i18n::label("deerflow.schedules.loading")
-            } else {
-                crate::i18n::label("deerflow.schedules.load_first")
-            });
-        } else if !s.connected {
-            body = body.child(crate::i18n::label("deerflow.schedules.disconnected"));
-        } else if s.status["reschedule_version"] != 1 {
-            body = body.child(crate::i18n::label("deerflow.schedules.unsupported"));
-        } else if s.status["running"] != true {
-            body = body.child(tr!("deerflow.schedules.inactive", reason = text(&s.status, "error")));
-        } else if s.items.is_empty() {
-            body = body.child(
-                crate::i18n::label("deerflow.schedules.empty"),
-            );
-        }
-        if let Some(error) = &s.error {
-            body = body.child(div().text_color(theme.text).child(error.clone()));
-        }
-        if let Some(error) = &s.connection_error {
-            body = body.child(tr!("deerflow.schedules.offline", error = error));
-        }
-        if let Some(notice) = &s.notice {
-            body = body.child(notice.clone());
-        }
-        if s.needs_review {
-            body = body
-                .child(
-                    crate::i18n::label("deerflow.schedules.review"),
-                )
-                .child(df_button(
-                    "schedule-reviewed",
-                    crate::i18n::label("deerflow.schedules.discard"),
-                    busy || !s.connected,
-                    false,
-                    theme,
-                    cx,
-                    |this, _, cx| {
-                        let s = &mut this.schedule_settings;
-                        s.needs_review = false;
-                        s.draft = None;
-                        s.delete = None;
-                        s.preview = None;
-                        s.error = None;
-                        cx.notify();
-                    },
-                ));
-        }
-        if let Some(draft) = &s.draft {
-            let stale = !draft.guard.matches(&s.items, &s.instance);
-            let disabled = busy || !s.ready() || stale;
-            let mut editor = div()
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme.raised)
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(format!(
-                    "{} · {}",
-                    if draft.rearm {
-                        crate::i18n::label("deerflow.schedules.rearm")
-                    } else {
-                        crate::i18n::label("deerflow.schedules.edit")
-                    },
-                    draft.guard.id
-                ));
-            if stale {
-                editor = editor.child(
-                    crate::i18n::label("deerflow.schedules.draft_stale"),
-                );
-            }
-            let mut kinds = div().flex().flex_wrap().gap(px(8.0));
-            for (kind, label) in [("once", crate::i18n::label("deerflow.schedules.once")), ("interval", crate::i18n::label("deerflow.schedules.interval")), ("cron", "Cron")]
-            {
-                kinds = kinds.child(df_button(
-                    SharedString::from(format!("schedule-kind-{kind}")),
-                    label,
-                    disabled || draft.rearm,
-                    draft.kind == kind,
-                    theme,
-                    cx,
-                    move |this, _, cx| this.schedule_change_kind(kind, cx),
-                ));
-            }
-            editor = editor
-                .child(kinds)
-                .child(match draft.kind.as_str() {
-                    "once" => crate::i18n::label("deerflow.schedules.run_at"),
-                    "interval" => crate::i18n::label("deerflow.schedules.seconds"),
-                    _ => crate::i18n::label("deerflow.schedules.cron"),
-                })
-                .child(s.value.clone())
-                .child(crate::i18n::label("deerflow.schedules.timezone"))
-                .child(s.timezone.clone())
-                .child(if draft.rearm {
-                    crate::i18n::label("deerflow.schedules.once_hint")
-                } else {
-                    crate::i18n::label("deerflow.schedules.edit_hint")
-                });
-            let timing = s.timing(cx).ok();
-            if let Some((payload, next)) = &s.preview
-                && timing.as_ref() == Some(payload)
-                && !stale
-            {
-                editor = editor.child(tr!("deerflow.schedules.preview", next = next));
-            }
-            editor = editor.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(df_button(
-                        "schedule-preview",
-                        crate::i18n::label("deerflow.schedules.preview_time"),
-                        disabled,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| this.schedule_save(true, cx),
-                    ))
-                    .child(df_button(
-                        "schedule-save",
-                        crate::i18n::label("deerflow.schedules.save_time"),
-                        disabled,
-                        true,
-                        theme,
-                        cx,
-                        |this, _, cx| this.schedule_save(false, cx),
-                    ))
-                    .child(df_button(
-                        "schedule-cancel",
-                        crate::i18n::label("deerflow.schedules.cancel_edit"),
-                        busy,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.schedule_settings.draft = None;
-                            this.schedule_settings.preview = None;
-                            cx.notify();
-                        },
-                    )),
-            );
-            body = body.child(editor);
-        }
-        if let Some(guard) = &s.delete {
-            let valid = guard.matches(&s.items, &s.instance);
-            let name = s
-                .item(&guard.id)
-                .map(|item| text(&item["spec"], "name"))
-                .unwrap_or(&guard.id);
-            body = body.child(
-                div()
-                    .p(px(18.0))
-                    .rounded(px(12.0))
-                    .bg(theme.raised)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(tr!("deerflow.schedules.delete_prompt", name = name))
-                    .when(!valid, |el| el.child(crate::i18n::label("deerflow.schedules.reselect")))
-                    .child(df_button(
-                        "schedule-delete-confirm",
-                        crate::i18n::label("common.confirm_delete"),
-                        busy || !s.ready() || !valid,
-                        false,
-                        theme,
-                        cx,
-                        {
-                            let guard = guard.clone();
-                            move |this, _, cx| this.schedule_mutate(guard.clone(), None, cx)
-                        },
-                    ))
-                    .child(df_button(
-                        "schedule-delete-cancel",
-                        crate::i18n::label("common.cancel"),
-                        busy,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.schedule_settings.delete = None;
-                            cx.notify();
-                        },
-                    )),
-            );
-        }
-        for item in s.items.iter().skip(s.page * PAGE_SIZE).take(PAGE_SIZE) {
-            let spec = &item["spec"];
-            let id = text(spec, "id");
-            let active = item["active"] == true;
-            let paused = item["paused"] == true;
-            let ended = ended_once(item);
-            let mut card = div()
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme.raised)
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(text(spec, "name").to_owned()),
-                )
-                .child(tr!(
-                        "deerflow.schedules.plan",
-                        plan = plan_label(item),
-                        active = if active { crate::i18n::label("deerflow.schedules.running_suffix") } else { "" }
-                    ))
-                .child(tr!("deerflow.schedules.rule", rule = schedule_rule(item), timezone = text(spec, "timezone")))
-                .child(tr!(
-                        "deerflow.schedules.next",
-                        time = if text(item, "next_local").is_empty() {
-                        crate::i18n::label("file_picker.none")
-                    } else {
-                        text(item, "next_local")
-                    },
-                        paused = if paused && !ended {
-                        crate::i18n::label("deerflow.schedules.paused_suffix")
-                    } else {
-                        ""
-                    }
-                    ))
-                .child(tr!("deerflow.channels.permissions", policy = permission_label(text(spec, "approval"))))
-                .child(tr!(
-                        "deerflow.schedules.source",
-                        source = if text(&spec["source"], "kind").is_empty() {
-                        crate::i18n::label("deerflow.schedules.local")
-                    } else {
-                        text(&spec["source"], "kind")
-                    },
-                        notification = if spec["notify"].is_object() {
-                        tr!(
-                            "deerflow.schedules.notify_rule",
-                            channel = notify_channel_label(text(&spec["notify"], "channel")),
-                            when = notify_when_label(&spec["notify"])
-                        )
-                    } else if !text(spec, "notify_wechat").is_empty() {
-                        "wechat".to_owned()
-                    } else {
-                        crate::i18n::label("deerflow.schedules.history_only").to_owned()
-                    }
-                    ))
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(tr!("deerflow.schedules.workspace", path = text(spec, "workspace"))),
-                )
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(tr!("deerflow.schedules.summary", summary = text(spec, "prompt"))),
-                )
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(tr!("deerflow.schedules.identity", id = id, version = item["revision"])),
-                );
-            if let Some(failures) = failure_streak(item) {
-                card = card.child(failures);
-            }
-            if !item["last"].is_null() {
-                card = card.child(tr!("deerflow.schedules.latest", status = text(&item["last"], "due"), time = occurrence_label(&item["last"])));
-                if !text(&item["last"], "notification").is_empty() {
-                    card = card.child(tr!("deerflow.schedules.delivery", status = notification_label(text(&item["last"], "notification"))));
-                }
-                if !text(&item["last"]["outcome"], "text").is_empty() {
-                    card = card.child(
-                        div()
-                            .text_color(theme.text_secondary)
-                            .child(text(&item["last"]["outcome"], "text").to_owned()),
-                    );
-                }
-                if !text(&item["last"]["outcome"], "session_id").is_empty() {
-                    let item = item.clone();
-                    card = card.child(df_button(
-                        SharedString::from(format!("schedule-open-{id}")),
-                        crate::i18n::label("deerflow.schedules.open_latest"),
-                        busy || item["last"]["outcome"]["status"] == "running",
-                        false,
-                        theme,
-                        cx,
-                        move |this, window, cx| {
-                            this.schedule_open_session(
-                                item.clone(),
-                                item["last"].clone(),
-                                window,
-                                cx,
-                            )
-                        },
-                    ));
-                }
-            } else {
-                card = card.child(crate::i18n::label("deerflow.schedules.no_runs"));
-            }
-            let edit_id = id.to_owned();
-            let guard = Guard::from_item(item, &s.instance);
-            let delete_guard = guard.clone();
-            let history_id = id.to_owned();
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(df_button(
-                        SharedString::from(format!("schedule-edit-{id}")),
-                        if ended {
-                            crate::i18n::label("deerflow.schedules.rearm")
-                        } else {
-                            crate::i18n::label("deerflow.schedules.reschedule")
-                        },
-                        locked || active,
-                        false,
-                        theme,
-                        cx,
-                        move |this, _, cx| this.schedule_edit(&edit_id, ended, cx),
-                    ))
-                    .child(df_button(
-                        SharedString::from(format!("schedule-pause-{id}")),
-                        if paused {
-                            crate::i18n::label("deerflow.schedules.resume")
-                        } else {
-                            crate::i18n::label("deerflow.schedules.pause")
-                        },
-                        locked || (paused && (active || ended)),
-                        false,
-                        theme,
-                        cx,
-                        move |this, _, cx| this.schedule_mutate(guard.clone(), Some(!paused), cx),
-                    ))
-                    .child(df_button(
-                        SharedString::from(format!("schedule-delete-{id}")),
-                        crate::i18n::label("deerflow.channels.delete"),
-                        locked || active,
-                        false,
-                        theme,
-                        cx,
-                        move |this, _, cx| {
-                            this.schedule_settings.delete = Some(delete_guard.clone());
-                            this.settings_scroll.set_offset(gpui::Point::default());
-                            cx.notify();
-                        },
-                    ))
-                    .child(df_button(
-                        SharedString::from(format!("schedule-history-{id}")),
-                        crate::i18n::label("deerflow.schedules.history"),
-                        busy,
-                        s.history_id == id,
-                        theme,
-                        cx,
-                        move |this, _, cx| {
-                            let s = &mut this.schedule_settings;
-                            s.history_id = if s.history_id == history_id {
-                                String::new()
-                            } else {
-                                history_id.clone()
-                            };
-                            s.history.clear();
-                            s.history_page = 0;
-                            this.schedule_refresh(false, cx);
-                        },
-                    )),
-            );
-            if active {
-                card = card.child(crate::i18n::label("deerflow.schedules.running_hint"));
-            }
-            if s.history_id == id {
-                card = card.child(crate::i18n::label("deerflow.schedules.history_hint"));
-                if s.history.is_empty() {
-                    card = card.child(if !s.connected {
-                        crate::i18n::label("deerflow.schedules.history_unavailable")
-                    } else if busy {
-                        crate::i18n::label("deerflow.schedules.reading")
-                    } else {
-                        crate::i18n::label("deerflow.schedules.history_empty")
-                    });
-                }
-                for entry in s
-                    .history
-                    .iter()
-                    .skip(s.history_page * PAGE_SIZE)
-                    .take(PAGE_SIZE)
-                {
-                    card = card
-                        .child(format!(
-                            "{} · {}",
-                            text(entry, "due"),
-                            occurrence_label(entry)
-                        ))
-                        .child(
-                            div()
-                                .text_color(theme.text_secondary)
-                                .child(text(&entry["outcome"], "text").to_owned()),
-                        );
-                    if !text(entry, "notification").is_empty() {
-                        card = card.child(tr!("deerflow.schedules.delivery", status = notification_label(text(entry, "notification"))));
-                    }
-                    if !text(&entry["outcome"], "session_id").is_empty() {
-                        let item = item.clone();
-                        let entry = entry.clone();
-                        card = card.child(df_button(
-                            SharedString::from(format!(
-                                "schedule-history-open-{}",
-                                text(&entry, "id")
-                            )),
-                            crate::i18n::label("deerflow.schedules.open"),
-                            busy || entry["outcome"]["status"] == "running",
-                            false,
-                            theme,
-                            cx,
-                            move |this, window, cx| {
-                                this.schedule_open_session(item.clone(), entry.clone(), window, cx)
-                            },
-                        ));
-                    }
-                }
-                if s.history.len() > PAGE_SIZE {
-                    card = card.child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(df_button(
-                                "schedule-history-prev",
-                                crate::i18n::label("deerflow.schedules.previous"),
-                                busy || s.history_page == 0,
-                                false,
-                                theme,
-                                cx,
-                                |this, _, cx| {
-                                    this.schedule_settings.history_page =
-                                        this.schedule_settings.history_page.saturating_sub(1);
-                                    cx.notify();
-                                },
-                            ))
-                            .child(df_button(
-                                "schedule-history-next",
-                                crate::i18n::label("deerflow.schedules.next_page"),
-                                busy || (s.history_page + 1) * PAGE_SIZE >= s.history.len(),
-                                false,
-                                theme,
-                                cx,
-                                |this, _, cx| {
-                                    this.schedule_settings.history_page += 1;
-                                    cx.notify();
-                                },
-                            )),
-                    );
-                }
-            }
-            body = body.child(card);
-        }
-        if s.items.len() > PAGE_SIZE {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(tr!(
-                            "deerflow.schedules.page",
-                            page = s.page + 1,
-                            pages = s.items.len().div_ceil(PAGE_SIZE),
-                            count = s.items.len()
-                        ))
-                    .child(df_button(
-                        "schedule-prev",
-                        crate::i18n::label("common.previous_page"),
-                        busy || s.page == 0,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.schedule_settings.page =
-                                this.schedule_settings.page.saturating_sub(1);
-                            this.settings_scroll.set_offset(gpui::Point::default());
-                            cx.notify();
-                        },
-                    ))
-                    .child(df_button(
-                        "schedule-next",
-                        crate::i18n::label("common.next_page"),
-                        busy || (s.page + 1) * PAGE_SIZE >= s.items.len(),
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.schedule_settings.page += 1;
-                            this.settings_scroll.set_offset(gpui::Point::default());
-                            cx.notify();
-                        },
-                    )),
-            );
-        }
-        body.into_any_element()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_list_tracks_a_moved_draft_and_clamps_after_deletion() {
+        let mut items = vec![json!({"spec":{"id":"other"}}); PAGE_SIZE];
+        items.push(json!({"spec":{"id":"editing"}}));
+        assert_eq!(schedule_list_page(&items, 0, Some("editing")), 1);
+        assert_eq!(schedule_list_page(&items, 0, None), 0);
+        items.rotate_right(1);
+        assert_eq!(schedule_list_page(&items, 1, Some("editing")), 0);
+        items.remove(0);
+        assert_eq!(schedule_list_page(&items, 1, Some("editing")), 0);
+        assert_eq!(schedule_list_page(&[], 1, None), 0);
+    }
 
     #[test]
     fn deerflow_schedule_notification_is_separate_from_execution() {

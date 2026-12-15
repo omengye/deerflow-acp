@@ -111,13 +111,6 @@ func TestSkillGenerationSDKWorkerAndAuthenticatedManagement(t *testing.T) {
 				}
 				return result
 			}
-			history := wire(map[string]any{"operation": "proposal.history"})
-			var advertised struct {
-				Capabilities map[string]bool `json:"capabilities"`
-			}
-			if string(history["ok"]) != "true" || json.Unmarshal(history["data"], &advertised) != nil || !advertised.Capabilities["generation"] || advertised.Capabilities["discovery"] || advertised.Capabilities["probation"] {
-				t.Fatalf("configured generation capabilities: %s", history)
-			}
 			target, head, _, e := c.evolution.Head(ctx, "project", "research")
 			if e != nil {
 				t.Fatal(e)
@@ -228,12 +221,13 @@ func TestSkillGenerationSDKWorkerAndAuthenticatedManagement(t *testing.T) {
 			if _, e := reopened.PrepareSkillGeneration(ctx, target); e == nil {
 				t.Fatal("disabled generation prepared a target")
 			}
-			disabledHistory, e := skillManagementCall(t, reopened, map[string]any{"operation": "proposal.history"})
+			disabledStatus, e := skillManagementCall(t, reopened, map[string]any{"operation": "skill.generation.status"})
 			if e != nil {
 				t.Fatal(e)
 			}
-			disabledJSON, e := json.Marshal(disabledHistory)
-			if e != nil || json.Unmarshal(disabledJSON, &advertised) != nil || advertised.Capabilities["generation"] || advertised.Capabilities["discovery"] || advertised.Capabilities["probation"] {
+			var advertised harness.SkillGenerationStatus
+			disabledJSON, e := json.Marshal(disabledStatus)
+			if e != nil || json.Unmarshal(disabledJSON, &advertised) != nil || advertised.Enabled {
 				t.Fatalf("disabled generation capabilities: %s %v", disabledJSON, e)
 			}
 			loaded, e := reopened.GetSkillGeneration(ctx, queued.ID)

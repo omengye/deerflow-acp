@@ -30,8 +30,9 @@ func TestOperatorDraftManualReviewIsRetired(t *testing.T) {
 }
 
 func TestOperatorDraftRejectsAmbiguousFiles(t *testing.T) {
+	c, _ := skillEvolutionClient(t)
 	for _, raw := range []string{`{}`, `null`, `{"SKILL.md":null}`, `{"SKILL.md":"first","SKILL.md":"second"}`, `{"SKILL.md":{}}`, `{"SKILL.md":"a"} {}`} {
-		if _, err := managementDraftFiles([]byte(raw)); err == nil {
+		if _, err := skillManagementCall(t, c, map[string]any{"operation": "proposal.submit", "files": raw}); err == nil {
 			t.Fatal(raw)
 		}
 	}
@@ -51,16 +52,11 @@ func TestOperatorNewPythonSkillCannotBypassExecutionWithNullBase(t *testing.T) {
 	if err != nil || p.Status != "pending_review" || !p.ScriptReviewRequired {
 		t.Fatalf("new candidate: %+v %v", p, err)
 	}
-	value, err := skillManagementCall(t, c, map[string]any{"operation": "proposal.get", "proposal_id": p.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	projection := value.(map[string]any)
-	if base, exists := projection["base_sha256"]; !exists || base != nil {
-		t.Fatalf("new-skill base projection changed: %v", base)
+	if p.Base.Exists || p.Base.Version != "" {
+		t.Fatal("created with unexpected base", p.Base)
 	}
 	request := map[string]any{"operation": "proposal.approve", "proposal_id": p.ID,
-		"expected_state_version": p.StateVersion, "expected_base_sha256": projection["base_sha256"]}
+		"expected_state_version": p.StateVersion, "expected_base_sha256": nil}
 	if _, err = skillManagementCall(t, c, request); err == nil {
 		t.Fatal("new script skill published without risk acknowledgment")
 	}

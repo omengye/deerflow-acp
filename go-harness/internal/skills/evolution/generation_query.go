@@ -70,6 +70,9 @@ func (s *Service) QueryGeneration(ctx context.Context, q harness.SkillQuery) (ha
 	if q.Cursor != "" && cursor.Revision != revision {
 		return page, harness.ErrSkillConflict
 	}
+	if s.securityPublicationEnabled() {
+		where += " AND " + currentGenerationPolicy
+	}
 	cursor.Revision = revision
 	args = append(args, cursor.Key, q.Limit+1)
 	rows, err := tx.QueryContext(ctx, `SELECT job_id FROM df_skill_generation_inputs WHERE `+where+` AND job_id>? ORDER BY job_id LIMIT ?`, args...)
@@ -128,7 +131,9 @@ func (s *Service) CancelGeneration(ctx context.Context, id string, version int64
 			if err != nil {
 				return err
 			}
-			if p.Status == "published" {
+			// The approval and the job version have independent lifetimes.
+			// Never cancel a publication once the host has admitted it.
+			if p.Approval != nil || p.Status == "publishing" || p.Status == "published" {
 				return harness.ErrSkillConflict
 			}
 		}

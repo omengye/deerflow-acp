@@ -2,6 +2,10 @@ use chrono::{DateTime, Datelike, Days, Local, NaiveDate, Utc};
 use gpui::{KeyBinding, actions};
 
 use super::*;
+use crate::ui::ActivationExt;
+
+#[cfg(test)]
+mod scroll_tests;
 
 actions!(waku_sidebar, [CancelSessionRename]);
 
@@ -208,8 +212,12 @@ fn updater_button_available_content(
 const SIDEBAR_SESSION_CARD_HEIGHT: f32 = 51.0;
 const SIDEBAR_SESSION_ROW_GAP: f32 = 1.0;
 const SIDEBAR_SESSION_ROW_HEIGHT: f32 = SIDEBAR_SESSION_CARD_HEIGHT + SIDEBAR_SESSION_ROW_GAP;
+const SIDEBAR_TITLEBAR_HEIGHT: f32 = 48.0;
+const SIDEBAR_FOOTER_HEIGHT: f32 = 40.0;
 const SIDEBAR_ACTION_ROW_HEIGHT: f32 = 32.0;
-const SIDEBAR_SEARCH_BOTTOM_GAP: f32 = 10.0;
+const SIDEBAR_SECTION_GAP: f32 = 10.0;
+const SIDEBAR_SECTION_HEIGHT: f32 = SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SECTION_GAP;
+const SIDEBAR_TEAM_SHARE: f32 = 0.4;
 const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 28.0;
 const SIDEBAR_GROUP_HEADER_BOTTOM_GAP: f32 = 2.0;
 const SIDEBAR_SHOW_MORE_ROW_HEIGHT: f32 = 30.0;
@@ -416,13 +424,9 @@ pub(super) enum SidebarSection {
     Local,
 }
 
-/// One row of the virtualized sidebar session history.
+/// Only local history scrolls past the local section's controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SidebarRow {
-    /// Opens the window-wide command palette and scrolls with history.
-    Search,
-    Section(SidebarSection),
-    TeamTask(usize),
+enum SidebarRow {
     /// Date or project within local chats.
     Header(SidebarGroup),
     /// A started session.
@@ -433,6 +437,151 @@ pub(super) enum SidebarRow {
     GroupSpacer,
 }
 
+#[derive(Default)]
+struct LocalHistory {
+    rows: Vec<SidebarRow>,
+    height: Pixels,
+}
+
+#[derive(Default)]
+pub(super) struct SidebarLists {
+    team: SidebarList,
+    local: SidebarList,
+    fingerprint: Cell<Option<u64>>,
+    history: RefCell<Rc<LocalHistory>>,
+    pending_team_reveal: RefCell<Option<String>>,
+}
+
+impl SidebarLists {
+    /// Update GPUI and the cached height together, only when local rows change.
+    fn sync_history(&self, rows: Vec<SidebarRow>) {
+        let mut cached = self.history.borrow_mut();
+        if rows == cached.rows {
+            return;
+        }
+        let prefix = cached
+            .rows
+            .iter()
+            .zip(&rows)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let top = self.local.state.logical_scroll_top();
+        self.local.replace_tail(prefix, rows.len());
+        // Splicing across the viewport resets GPUI to the splice point. Keep
+        // the same session in view if a newer one arrived while browsing.
+        if top.item_ix >= prefix
+            && top.item_ix > 0
+            && let Some(SidebarRow::Session(id)) = cached.rows.get(top.item_ix)
+            && let Some(item_ix) = sidebar_session_row_index(&rows, *id)
+        {
+            self.local.state.scroll_to(ListOffset { item_ix, ..top });
+        }
+        let height = rows.iter().copied().map(sidebar_row_height).sum();
+        *cached = Rc::new(LocalHistory { rows, height });
+    }
+}
+
+struct SidebarList {
+    state: ListState,
+    scrollbar: Rc<ScrollbarState>,
+}
+
+impl Default for SidebarList {
+    fn default() -> Self {
+        Self {
+            state: ListState::new(0, ListAlignment::Top, px(256.0)),
+            scrollbar: ScrollbarState::new(),
+        }
+    }
+}
+
+impl SidebarList {
+    // Team tasks have a uniform height, including when navigating to a row
+    // before the first layout or immediately after expanding the section.
+    fn reveal_task(&self, index: usize, height: Pixels) {
+        let top = self.state.logical_scroll_top();
+        let y = px((index as f32 - top.item_ix as f32) * SIDEBAR_SESSION_ROW_HEIGHT)
+            - top.offset_in_item;
+        self.state.scroll_by(if y < Pixels::ZERO {
+            y
+        } else {
+            (y + px(SIDEBAR_SESSION_ROW_HEIGHT) - height).max(Pixels::ZERO)
+        });
+    }
+
+    fn replace_tail(&self, prefix: usize, count: usize) {
+        let old_count = self.state.item_count();
+        if prefix == old_count && prefix == count {
+            return;
+        }
+        self.state.splice(prefix..old_count, count - prefix);
+        if count > prefix {
+            self.state
+                .clone()
+                .with_uniform_item_height(px(SIDEBAR_SESSION_ROW_HEIGHT));
+        }
+    }
+
+    fn render(
+        &self,
+        id: &'static str,
+        render_row: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+        theme: &Theme,
+    ) -> Stateful<Div> {
+        let scrolled = self.state.scroll_px_offset_for_scrollbar().y < px(-0.5);
+        let state = self.state.clone();
+        let previous_width = state.viewport_bounds().size.width;
+        div()
+            .id(id)
+            .relative()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .px(px(10.0))
+                    .size_full()
+                    .child(list(state.clone(), render_row).size_full())
+                    .on_children_prepainted(move |_, _, _| {
+                        // GPUI drops height hints on first layout and width changes.
+                        // Restore them before the scrollbar reads the total extent.
+                        if state.viewport_bounds().size.width != previous_width {
+                            state
+                                .clone()
+                                .with_uniform_item_height(px(SIDEBAR_SESSION_ROW_HEIGHT));
+                        }
+                    }),
+            )
+            .child(scrollbar::vertical(&self.state, &self.scrollbar))
+            .when(scrolled, |container| {
+                container.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(theme.border),
+                )
+            })
+    }
+}
+
+/// Reserve room for both headers, the three actions and the window chrome.
+/// Give a short list only the space it needs. When both overflow, end the
+/// team viewport on a whole task and leave the remainder to local history.
+fn sidebar_team_height(height: Pixels, team_count: usize, local_height: Pixels) -> Pixels {
+    let fixed = SIDEBAR_TITLEBAR_HEIGHT
+        + SIDEBAR_FOOTER_HEIGHT
+        + SIDEBAR_ACTION_ROW_HEIGHT * 3.0
+        + SIDEBAR_SECTION_HEIGHT * 2.0;
+    let available = (f32::from(height) - fixed).max(0.0);
+    let rows = (available * SIDEBAR_TEAM_SHARE / SIDEBAR_SESSION_ROW_HEIGHT).floor();
+    let team_limit =
+        (rows * SIDEBAR_SESSION_ROW_HEIGHT).max(SIDEBAR_SESSION_ROW_HEIGHT.min(available / 2.0));
+    let unused = available - f32::from(local_height);
+    px((team_count as f32 * SIDEBAR_SESSION_ROW_HEIGHT).min(team_limit.max(unused)))
+}
+
 fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<usize> {
     rows.iter()
         .position(|row| *row == SidebarRow::Session(session_id))
@@ -440,10 +589,8 @@ fn sidebar_session_row_index(rows: &[SidebarRow], session_id: Uuid) -> Option<us
 
 fn sidebar_row_height(row: SidebarRow) -> Pixels {
     px(match row {
-        SidebarRow::Search => SIDEBAR_ACTION_ROW_HEIGHT,
-        SidebarRow::Section(_) => SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP,
         SidebarRow::Header(_) => SIDEBAR_GROUP_HEADER_HEIGHT + SIDEBAR_GROUP_HEADER_BOTTOM_GAP,
-        SidebarRow::Session(_) | SidebarRow::TeamTask(_) => SIDEBAR_SESSION_ROW_HEIGHT,
+        SidebarRow::Session(_) => SIDEBAR_SESSION_ROW_HEIGHT,
         SidebarRow::ShowMore(_) => SIDEBAR_SHOW_MORE_ROW_HEIGHT,
         SidebarRow::GroupSpacer => SIDEBAR_GROUP_SPACER_HEIGHT,
     })
@@ -631,7 +778,7 @@ impl Waku {
     fn render_sidebar_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("sidebar-titlebar")
-            .h(px(48.0))
+            .h(px(SIDEBAR_TITLEBAR_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -660,14 +807,14 @@ impl Waku {
                     .child(self.render_history_button(
                         "navigate-back",
                         "icons/arrow-left.svg",
-                        !self.session_navigation.back.is_empty() || self.team_page_open,
+                        !self.session_navigation.back.is_empty() || self.workspace_page != WorkspacePage::Chat,
                         true,
                         cx,
                     ))
                     .child(self.render_history_button(
                         "navigate-forward",
                         "icons/arrow-right.svg",
-                        !self.session_navigation.forward.is_empty(),
+                        self.workspace_page == WorkspacePage::Chat && !self.session_navigation.forward.is_empty(),
                         false,
                         cx,
                     )),
@@ -874,6 +1021,33 @@ impl Waku {
             .child(search)
     }
 
+    fn render_sidebar_schedules(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let unread = self.schedule_inbox.unread_fallback_count();
+        self.render_sidebar_action_row(
+            "sidebar-schedules",
+            "icons/hourglass.svg",
+            tr!("sidebar.schedules"),
+            cx,
+        )
+        .when(self.workspace_page == WorkspacePage::Schedules, |row| {
+            row.bg(theme.sidebar_item_background)
+        })
+        .when(unread > 0, |row| {
+            row.child(div().flex_1()).child(
+                div()
+                    .flex_none()
+                    .rounded_full()
+                    .px(px(6.0))
+                    .bg(theme.accent)
+                    .text_size(sp(11.0))
+                    .text_color(theme.on_inverse)
+                    .child(unread.to_string()),
+            )
+        })
+        .on_activation(cx, Self::open_schedules)
+    }
+
     fn sidebar_group_chevron(
         collapsed: bool,
         group_name: SharedString,
@@ -903,7 +1077,6 @@ impl Waku {
         };
         if *value != collapsed {
             *value = collapsed;
-            self.sidebar_rows_fingerprint.set(None);
             self.save();
             cx.notify();
         }
@@ -949,14 +1122,14 @@ impl Waku {
                 })),
         );
         let active =
-            is_team && self.team_page_open && self.team_workbench.selected_task_root.is_none();
+            is_team && self.workspace_page == WorkspacePage::Team && self.team_workbench.selected_task_root.is_none();
         let pending = if is_team {
             self.team_pending_approvals_count()
         } else {
             0
         };
         let activate = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            if is_team && !this.team_page_open {
+            if is_team && this.workspace_page != WorkspacePage::Team {
                 this.set_section_collapsed(section, false, cx);
                 this.open_team_page(window, cx);
             } else {
@@ -1020,10 +1193,10 @@ impl Waku {
             }));
         div()
             .w_full()
-            .h(px(SIDEBAR_ACTION_ROW_HEIGHT + SIDEBAR_SEARCH_BOTTOM_GAP))
+            .h(px(SIDEBAR_SECTION_HEIGHT))
             .flex_none()
             .when(!is_team, |el| {
-                el.pt(px(SIDEBAR_SEARCH_BOTTOM_GAP))
+                el.pt(px(SIDEBAR_SECTION_GAP))
                     .border_t_1()
                     .border_color(theme.border)
             })
@@ -1050,7 +1223,7 @@ impl Waku {
             return div().into_any_element();
         };
         let theme = Theme::current(cx);
-        let selected = self.team_page_open && tw.selected_task_root.as_ref() == Some(&thread.root);
+        let selected = self.workspace_page == WorkspacePage::Team && tw.selected_task_root.as_ref() == Some(&thread.root);
         let team_name = tw
             .teams
             .iter()
@@ -1319,10 +1492,9 @@ impl Waku {
 
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
-        let has_unread_schedule_fallback = self.schedule_inbox.has_unread_fallback();
         div()
             .flex_none()
-            .h(px(40.0))
+            .h(px(SIDEBAR_FOOTER_HEIGHT))
             .px(px(10.0))
             .flex()
             .items_center()
@@ -1344,25 +1516,9 @@ impl Waku {
                     .active(|element| element.bg(theme.overlay_strong))
                     .tooltip(Tooltip::text(tr_cow!("common.settings")))
                     .child(icon("icons/settings.svg", 14.0, theme.text_tertiary))
-                    .when(has_unread_schedule_fallback, |element| {
-                        element.child(
-                            div()
-                                .absolute()
-                                .top(px(3.0))
-                                .right(px(3.0))
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.accent),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.schedule_inbox.has_unread_fallback() {
-                            this.open_settings_page(SettingsPage::Schedules, cx);
-                            window.focus(&this.settings_focus, cx);
-                        } else {
-                            this.open_settings_action(&OpenSettings, window, cx);
-                        }
-                    })),
+                    .on_activation(cx, |this, window, cx| {
+                        this.open_settings_action(&OpenSettings, window, cx);
+                    }),
             )
             .child(div().flex_1())
             .when_some(self.render_updater_button(cx), |footer, button| {
@@ -1470,16 +1626,40 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        self.ensure_sidebar_branch_labels(cx);
         let is_resizing = self
             .panel_resize_drag
             .is_some_and(|drag| drag.target == PanelResizeTarget::Sidebar);
 
-        let rows = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
-        self.sync_sidebar_rows(&rows);
+        // Unmount a collapsed list without clearing its rows or scroll offset.
+        let history = (!self.state.sidebar_local_collapsed)
+            .then(|| {
+                self.ensure_sidebar_branch_labels(cx);
+                self.sidebar_rows_cached(Local::now().date_naive(), unix_time())
+            })
+            .filter(|history| !history.rows.is_empty());
+        let team = &self.sidebar_lists.team;
+        let local = &self.sidebar_lists.local;
+        let team_count = self.team_workbench.work.threads.len();
+        let team_height = sidebar_team_height(
+            window.viewport_size().height,
+            team_count,
+            history
+                .as_ref()
+                .map_or(Pixels::ZERO, |history| history.height),
+        );
+        let show_team = !self.state.sidebar_team_collapsed && team_height > Pixels::ZERO;
+        if !self.state.sidebar_team_collapsed {
+            // Task rows all have the same height and read the live index directly.
+            team.replace_tail(team.state.item_count().min(team_count), team_count);
+        }
+        if show_team {
+            self.apply_sidebar_team_reveal(team_height);
+        }
+
         // Restored selection exists before ListState knows the viewport size.
         // Retry after the first layout so nearest-edge alignment has a height.
-        if self.sidebar_list_state.viewport_bounds().size.height <= Pixels::ZERO
+        if history.is_some()
+            && local.state.viewport_bounds().size.height <= Pixels::ZERO
             && let Some(session_id) = self
                 .pending_session_activation
                 .map(|pending| pending.session_id)
@@ -1492,16 +1672,17 @@ impl Waku {
                         .pending_session_activation
                         .map(|pending| pending.session_id)
                         .or(this.state.selected_session);
-                    if selected_session == Some(session_id) {
+                    if selected_session == Some(session_id)
+                        && this.sidebar_lists.local.state.viewport_bounds().size.height
+                            > Pixels::ZERO
+                    {
                         this.reveal_sidebar_session(session_id);
                         cx.notify();
                     }
                 });
             });
         }
-        let history_scrolled =
-            self.sidebar_list_state.scroll_px_offset_for_scrollbar().y < px(-0.5);
-        let entity = cx.entity().downgrade();
+        let controls = || div().flex_none().flex().flex_col().px(px(10.0));
 
         div()
             .w(px(width))
@@ -1516,61 +1697,91 @@ impl Waku {
             })
             .child(self.render_sidebar_titlebar(window, cx))
             .child(
-                div()
-                    .flex_none()
-                    .px(px(10.0))
-                    .child(self.render_sidebar_new_session(cx)),
+                controls()
+                    .child(self.render_sidebar_new_session(cx))
+                    .child(self.render_sidebar_search(cx))
+                    .child(self.render_sidebar_section(SidebarSection::Team, cx)),
             )
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        div().px(px(10.0)).size_full().child(
-                            list(
-                                self.sidebar_list_state.clone(),
-                                move |index, _window, cx| {
-                                    entity
-                                        .upgrade()
-                                        .map(|entity| {
-                                            entity.update(cx, |this, cx| {
-                                                this.sidebar_row(index, &rows, cx)
-                                            })
-                                        })
-                                        .unwrap_or_else(|| div().into_any_element())
-                                },
-                            )
-                            .size_full(),
-                        ),
+            .when(show_team, |sidebar| {
+                let entity = cx.entity().downgrade();
+                sidebar.child(
+                    team.render(
+                        "sidebar-team-scroll",
+                        move |index, _, cx| {
+                            entity
+                                .update(cx, |this, cx| this.render_sidebar_team_task(index, cx))
+                                .unwrap_or_else(|_| div().into_any_element())
+                        },
+                        &theme,
                     )
-                    .child(scrollbar::vertical(
-                        &self.sidebar_list_state,
-                        &self.sidebar_scrollbar,
-                    ))
-                    .when(history_scrolled, |scroll| {
-                        scroll.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .w_full()
-                                .h(px(1.0))
-                                .bg(theme.border),
-                        )
-                    }),
+                    .h(team_height),
+                )
+            })
+            .child(
+                controls()
+                    .child(self.render_sidebar_schedules(cx))
+                    .child(self.render_sidebar_section(SidebarSection::Local, cx)),
             )
+            .when(history.is_none(), |sidebar| sidebar.child(div().flex_1()))
+            .when_some(history, |sidebar, history| {
+                let entity = cx.entity().downgrade();
+                sidebar.child(
+                    local
+                        .render(
+                            "sidebar-local-scroll",
+                            move |index, _, cx| {
+                                entity
+                                    .update(cx, |this, cx| {
+                                        this.sidebar_row(index, &history.rows, cx)
+                                    })
+                                    .unwrap_or_else(|_| div().into_any_element())
+                            },
+                            &theme,
+                        )
+                        .flex_1(),
+                )
+            })
             .child(self.render_sidebar_footer(cx))
     }
 
-    /// Keep a newly selected task visible without disturbing the sidebar when
+    /// A submitted task can be selected before its refreshed index arrives.
+    /// Only explicit navigation should move the viewport, never a background poll.
+    pub(super) fn request_sidebar_team_reveal(&self) {
+        self.sidebar_lists
+            .pending_team_reveal
+            .replace(self.team_workbench.selected_task_root.clone());
+    }
+
+    fn apply_sidebar_team_reveal(&self, height: Pixels) {
+        let mut pending = self.sidebar_lists.pending_team_reveal.borrow_mut();
+        let Some(root) = pending.as_ref() else {
+            return;
+        };
+        if self.team_workbench.selected_task_root.as_ref() != Some(root) {
+            *pending = None;
+            return;
+        }
+        if let Some(index) = self
+            .team_workbench
+            .work
+            .threads
+            .iter()
+            .position(|thread| &thread.root == root)
+        {
+            self.sidebar_lists.team.reveal_task(index, height);
+            *pending = None;
+        }
+    }
+
+    /// Keep a newly selected session visible without disturbing local history when
     /// its row is already fully inside the viewport.
     pub(super) fn reveal_sidebar_session(&self, session_id: Uuid) {
-        let rows = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
-        self.sync_sidebar_rows(&rows);
-        if let Some(index) = sidebar_session_row_index(&rows, session_id) {
-            reveal_sidebar_list_row(&self.sidebar_list_state, &rows, index);
+        if self.state.sidebar_local_collapsed {
+            return;
+        }
+        let history = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
+        if let Some(index) = sidebar_session_row_index(&history.rows, session_id) {
+            reveal_sidebar_list_row(&self.sidebar_lists.local.state, &history.rows, index);
         }
     }
 
@@ -1584,12 +1795,8 @@ impl Waku {
     /// [`Self::sidebar_rows`] reads: started sessions with their project and
     /// recency, the presentation preferences, the collapsed-group set, and
     /// today's date and the moving project-recency boundary.
-    fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<Vec<SidebarRow>> {
+    fn sidebar_rows_cached(&self, today: NaiveDate, now: u64) -> Rc<LocalHistory> {
         let mut fingerprint = mix(0x51de_ba5e_5eed_c0de, today.num_days_from_ce() as u64);
-        let work = &self.team_workbench.work;
-        fingerprint = mix(fingerprint, work.threads.len() as u64);
-        fingerprint = mix(fingerprint, self.state.sidebar_team_collapsed as u64);
-        fingerprint = mix(fingerprint, self.state.sidebar_local_collapsed as u64);
         fingerprint = mix(
             fingerprint,
             match self.state.sidebar_grouping {
@@ -1648,24 +1855,18 @@ impl Waku {
             mix(fingerprint, self.sidebar_collapsed_groups.len() as u64),
             collapsed,
         );
-        if self.sidebar_rows_fingerprint.get() != Some(fingerprint) {
-            *self.sidebar_rows_snapshot.borrow_mut() = Rc::new(self.sidebar_rows(today, now));
-            self.sidebar_rows_fingerprint.set(Some(fingerprint));
+        let lists = &self.sidebar_lists;
+        if lists.fingerprint.get() != Some(fingerprint) {
+            lists.sync_history(self.sidebar_rows(today, now));
+            lists.fingerprint.set(Some(fingerprint));
         }
-        self.sidebar_rows_snapshot.borrow().clone()
+        lists.history.borrow().clone()
     }
 
     /// Snapshot the session history as a flat list of lightweight rows under
     /// the current grouping and ordering preferences.
     fn sidebar_rows(&self, today: NaiveDate, now: u64) -> Vec<SidebarRow> {
-        let mut rows = vec![SidebarRow::Search, SidebarRow::Section(SidebarSection::Team)];
-        if !self.state.sidebar_team_collapsed {
-            rows.extend((0..self.team_workbench.work.threads.len()).map(SidebarRow::TeamTask));
-        }
-        rows.push(SidebarRow::Section(SidebarSection::Local));
-        if self.state.sidebar_local_collapsed {
-            return rows;
-        }
+        let mut rows = Vec::new();
         let mut sorted_sessions = self
             .state
             .sessions
@@ -1739,46 +1940,11 @@ impl Waku {
         rows
     }
 
-    /// Keep the virtualized list in sync with the current row snapshot.
-    /// Rows are cheap values, so only the minimal changed suffix is spliced,
-    /// preserving scroll position and measured heights across unrelated churn
-    /// (e.g. the active session's `updated_at` bumping on every stream tick).
-    fn sync_sidebar_rows(&self, rows: &[SidebarRow]) {
-        let mut cached = self.sidebar_row_cache.borrow_mut();
-        if cached.as_slice() == rows {
-            return;
-        }
-        let prefix = cached
-            .iter()
-            .zip(rows.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let old_count = cached.len();
-        *cached = rows.to_vec();
-        if old_count == 0 {
-            self.sidebar_list_state
-                .reset_with_uniform_height(rows.len(), px(SIDEBAR_SESSION_ROW_HEIGHT));
-        } else {
-            self.sidebar_list_state
-                .splice(prefix..old_count, rows.len() - prefix);
-            // Newly inserted rows have no measured height yet; give them the
-            // uniform hint so the scrollbar keeps a correct total height.
-            self.sidebar_list_state
-                .clone()
-                .with_uniform_item_height(px(SIDEBAR_SESSION_ROW_HEIGHT));
-        }
-    }
-
     fn sidebar_row(&self, index: usize, rows: &[SidebarRow], cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = rows.get(index) else {
             return div().into_any_element();
         };
         match *row {
-            SidebarRow::Search => self.render_sidebar_search(cx).into_any_element(),
-            SidebarRow::Section(section) => {
-                self.render_sidebar_section(section, cx).into_any_element()
-            }
-            SidebarRow::TeamTask(index) => self.render_sidebar_team_task(index, cx),
             SidebarRow::Header(group) => {
                 let has_expanded_children = rows.get(index + 1).is_some_and(|row| {
                     matches!(row, SidebarRow::Session(_) | SidebarRow::ShowMore(_))
@@ -1976,7 +2142,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         match group {
             SidebarGroup::Project(project_id) => self.select_project(project_id, cx),
             SidebarGroup::Projectless => self.create_projectless_session(cx),
@@ -2044,7 +2210,7 @@ impl Waku {
     fn show_more_project_sessions(&mut self, group: SidebarGroup, cx: &mut Context<Self>) {
         let revealed = self.sidebar_project_reveal_counts.entry(group).or_default();
         *revealed = revealed.saturating_add(SIDEBAR_PROJECT_REVEAL_BATCH);
-        self.sidebar_rows_fingerprint.set(None);
+        self.sidebar_lists.fingerprint.set(None);
         cx.notify();
     }
 
@@ -2056,6 +2222,7 @@ impl Waku {
     pub(super) fn collapse_all_sidebar_groups(&mut self, cx: &mut Context<Self>) {
         let groups = self
             .sidebar_rows_cached(Local::now().date_naive(), unix_time())
+            .rows
             .iter()
             .filter_map(|row| match row {
                 SidebarRow::Header(group) => Some(*group),
@@ -2068,7 +2235,7 @@ impl Waku {
             changed |= self.sidebar_project_reveal_counts.remove(&group).is_some();
         }
         if changed {
-            self.sidebar_rows_fingerprint.set(None);
+            self.sidebar_lists.fingerprint.set(None);
             cx.notify();
         }
     }
@@ -2086,7 +2253,7 @@ impl Waku {
         };
         let reveal_reset = collapsed && self.sidebar_project_reveal_counts.remove(&group).is_some();
         if collapse_changed || reveal_reset {
-            self.sidebar_rows_fingerprint.set(None);
+            self.sidebar_lists.fingerprint.set(None);
             cx.notify();
         }
     }
@@ -2096,14 +2263,14 @@ impl Waku {
             return;
         }
         self.state.sidebar_grouping = grouping;
-        self.sidebar_rows_fingerprint.set(None);
+        self.sidebar_lists.fingerprint.set(None);
         self.sidebar_branch_scan_fingerprint.set(None);
         self.sidebar_branch_scan_generation
             .set(self.sidebar_branch_scan_generation.get().wrapping_add(1));
-        self.sidebar_list_state.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: Pixels::ZERO,
-        });
+        self.sidebar_lists
+            .local
+            .state
+            .scroll_to(ListOffset::default());
         self.save();
         cx.notify();
     }
@@ -2113,11 +2280,11 @@ impl Waku {
             return;
         }
         self.state.sidebar_ordering = ordering;
-        self.sidebar_rows_fingerprint.set(None);
-        self.sidebar_list_state.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: Pixels::ZERO,
-        });
+        self.sidebar_lists.fingerprint.set(None);
+        self.sidebar_lists
+            .local
+            .state
+            .scroll_to(ListOffset::default());
         self.save();
         cx.notify();
     }
@@ -2195,7 +2362,7 @@ impl Waku {
         else {
             return div().into_any_element();
         };
-        let selected = !self.team_page_open
+        let selected = self.workspace_page == WorkspacePage::Chat
             && sidebar_session_selected(
                 self.state.selected_session,
                 self.pending_session_activation
@@ -2925,6 +3092,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sidebar_height_fits_short_lists_and_caps_long_team_lists() {
+        let long = px(2000.0);
+        assert_eq!(sidebar_team_height(px(680.0), 0, long), px(0.0));
+        assert_eq!(sidebar_team_height(px(680.0), 2, long), px(104.0));
+        assert_eq!(sidebar_team_height(px(680.0), 12, long), px(156.0));
+        assert_eq!(sidebar_team_height(px(880.0), 12, long), px(208.0));
+        assert_eq!(sidebar_team_height(px(680.0), 12, px(174.0)), px(238.0));
+        assert_eq!(sidebar_team_height(px(680.0), 12, px(0.0)), px(412.0));
+        assert_eq!(sidebar_team_height(px(200.0), 12, long), px(0.0));
+    }
+
+    #[test]
     fn groups_sessions_by_calendar_period() {
         let today = NaiveDate::from_ymd_opt(2026, 8, 12).unwrap();
         let cases = [
@@ -3175,15 +3354,15 @@ mod tests {
     fn selected_session_uses_nearest_bottom_edge_for_an_unmeasured_lower_row() {
         let target = Uuid::from_u128(31);
         let group = SidebarGroup::Updated(SessionDateGroup::Today);
-        let mut rows = vec![SidebarRow::Search, SidebarRow::Header(group)];
+        let mut rows = vec![SidebarRow::Header(group)];
         rows.extend((1..=40).map(|id| SidebarRow::Session(Uuid::from_u128(id))));
         rows.push(SidebarRow::GroupSpacer);
 
         let index = sidebar_session_row_index(&rows, target).unwrap();
         let offset = sidebar_bottom_aligned_offset(&rows, index, px(400.0));
 
-        assert_eq!(index, 32);
-        assert_eq!(offset.item_ix, 25);
+        assert_eq!(index, 31);
+        assert_eq!(offset.item_ix, 24);
         assert_eq!(offset.offset_in_item, px(16.0));
         let visible_height = rows[offset.item_ix..=index]
             .iter()

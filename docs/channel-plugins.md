@@ -8,14 +8,18 @@ trusted binaries. There is no plugin marketplace or automatic download.
 
 ## Desktop
 
-Settings > Channels lists installed instances. The bundled WeChat plugin needs
-only an existing workspace directory: enable it and scan the QR. Verification
-codes are shown only when requested by the provider. Binding and connection are
-separate states. Connected means a successful provider poll, not merely a stored
-token. Desktop status polling stops when the page is closed; the host worker stays
-running. The host must remain running to receive messages.
+Settings > Channels lists installed instances, including disabled ones. Search
+by channel or working directory. Each row shows the account link, connection
+and tool access separately. **Configure** opens one channel's setup.
+For WeChat, choose an existing working directory, enable the channel and scan
+the QR code. Enter a verification code only if asked. The list refreshes all
+instances together. Setup follows the selected channel and its sign-in attempt.
+Connected means a successful provider poll. Leaving settings stops desktop
+polling while the host worker continues to receive messages.
 
-Recent conversations shows the title, task state, message count and last activity
+Choose **Chats** on a channel row to open its recent conversations. A pending
+review count on a Feishu row opens the first matching delivery for that account,
+even if it is on another page. The list shows the title, task state, message count and last activity
 for each channel account and session. **Open task** opens the linked desktop
 session and its task panel. Rows with only channel records show their status.
 Messages without a session have a separate entry.
@@ -73,7 +77,8 @@ events among the app's connections. [Feishu Go SDK guide](https://open.feishu.cn
    Enable the bot and request `im:message.p2p_msg:readonly` and
    `im:message:send_as_bot`. Include the intended owner in the app's availability
    range. [Receive messages](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [Reply to messages](https://open.feishu.cn/document/server-docs/im-v1/message/reply.md)
-2. Under **Settings → Channels → 飞书**, choose an existing workspace and enter
+2. Under **Settings → Channels**, choose **Configure** on the Feishu row.
+   Choose an existing workspace and enter
    the App ID and App Secret. Enable and connect the channel. In the Feishu
    console select long connection delivery, add `im.message.receive_v1` and
    publish the version. The console can detect the running receiver during setup.

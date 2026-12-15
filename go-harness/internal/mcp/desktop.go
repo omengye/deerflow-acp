@@ -86,7 +86,7 @@ func (p *desktopPolicy) grants() (map[string]desktopGrant, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&entries) != nil || entries == nil || len(entries) > 8 || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(&entries) != nil || entries == nil || dec.Decode(new(any)) != io.EOF {
 		return nil, invalid("invalid desktop server definitions")
 	}
 	grants := make(map[string]desktopGrant, len(entries))

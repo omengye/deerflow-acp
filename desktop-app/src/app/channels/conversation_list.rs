@@ -10,6 +10,29 @@ pub(super) fn can_open_channel_task(entry: &Value) -> bool {
 }
 
 impl ChannelSettings {
+    // The host returns all accounts. Jump only to a pending message on the
+    // current account, including when the row is on a later page.
+    pub(super) fn select_requested_review(&mut self) {
+        if !std::mem::take(&mut self.jump_to_review) {
+            return;
+        }
+        let channel = self.current();
+        let Some(account) = channel["account"].as_str().filter(|v| !v.is_empty()) else {
+            return;
+        };
+        if let Some((index, message)) = self.history.iter().enumerate().find_map(|(i, row)| {
+            let message = row["review_message_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())?;
+            (row["account"] == account).then_some((i, message))
+        }) {
+            self.history_page = index / PAGE_SIZE;
+            self.confirm_review = Some((account.to_owned(), message.to_owned()));
+        } else {
+            self.notice = Some(crate::i18n::label("deerflow.channels.review_missing").into());
+        }
+    }
+
     pub(super) fn review_request(&self) -> Option<Value> {
         let (account, message) = self.confirm_review.as_ref()?;
         let still_pending = self.history.iter().any(|entry| {
@@ -41,12 +64,14 @@ impl Waku {
         &self,
         busy: bool,
         channel: &Value,
+        compact: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
         let s = &self.channel_settings;
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
@@ -57,11 +82,17 @@ impl Waku {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .flex_wrap()
+                    .child(self.channel_back_button(theme, cx))
                     .child(
                         div()
                             .text_size(sp(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(crate::i18n::label("deerflow.channels.recent")),
+                            .child(format!(
+                                "{} · {}",
+                                channel_list::name(channel),
+                                crate::i18n::label("deerflow.channels.recent")
+                            )),
                     )
                     .when(s.history_loaded && !s.history.is_empty(), |el| {
                         el.child(
@@ -72,27 +103,44 @@ impl Waku {
                         )
                     }),
             )
-            .child(df_button(
-                "channel-history",
-                if s.history_loading {
-                    crate::i18n::label("deerflow.channels.loading")
-                } else if s.history_loaded {
-                    crate::i18n::label("file_picker.refresh")
-                } else {
-                    crate::i18n::label("deerflow.channels.show_recent")
-                },
-                busy,
-                false,
-                theme,
-                cx,
-                |this, _, cx| {
-                    this.channel_settings.confirm_delete_session = None;
-                    this.channel_request(
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(df_button(
+                        "channel-history-settings",
+                        crate::i18n::label("deerflow.channels.configure"),
+                        busy,
+                        SettingsButtonStyle::ModelNavigation { selected: false },
+                        theme,
+                        cx,
+                        |this, window, cx| {
+                            let id = this.channel_settings.selected.clone();
+                            this.open_channel(&id, ChannelPage::Editor, false, window, cx);
+                        },
+                    ))
+                    .child(df_button(
+                        "channel-history",
+                        if s.history_loading {
+                            crate::i18n::label("deerflow.channels.loading")
+                        } else if s.history_loaded {
+                            crate::i18n::label("file_picker.refresh")
+                        } else {
+                            crate::i18n::label("deerflow.channels.show_recent")
+                        },
+                        busy,
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| {
+                            this.channel_settings.confirm_delete_session = None;
+                            this.channel_request(
                         json!({"operation":"channel.sessions","id":this.channel_settings.selected}),
                         cx,
                     )
-                },
-            ));
+                        },
+                    )),
+            );
         let mut panel = div()
             .w_full()
             .min_w_0()
@@ -132,8 +180,9 @@ impl Waku {
             .skip(s.history_page * PAGE_SIZE)
             .take(PAGE_SIZE)
         {
-            panel = panel
-                .child(self.render_channel_conversation(index, entry, channel, busy, theme, cx));
+            panel = panel.child(
+                self.render_channel_conversation(index, entry, channel, busy, compact, theme, cx),
+            );
         }
         let pages = s.history.len().div_ceil(PAGE_SIZE);
         if pages > 1 {
@@ -201,6 +250,7 @@ impl Waku {
         entry: &Value,
         channel: &Value,
         busy: bool,
+        compact: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -285,13 +335,14 @@ impl Waku {
         let mut row = div()
             .w_full()
             .flex()
+            .when(compact, |row| row.flex_wrap())
             .items_center()
             .gap(px(12.0))
             .px(px(16.0))
             .py(px(12.0))
             .border_t_1()
             .border_color(theme.border)
-            .child(summary);
+            .child(summary.when(compact, |el| el.flex_none().w_full()));
         if channel["descriptor"]["id"] == "feishu"
             && let Some(message) = entry["review_message_id"]
                 .as_str()
@@ -303,14 +354,22 @@ impl Waku {
             if self.channel_settings.confirm_review.as_ref() == Some(&key) {
                 let preview = entry["review_preview"].as_str().unwrap_or("");
                 return div().flex().flex_col().child(row).child(
-                    div().flex().flex_col().px(px(16.0)).pb(px(12.0)).gap(px(6.0))
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px(px(16.0))
+                        .pb(px(12.0))
+                        .gap(px(6.0))
                         .child(tr!("deerflow.channels.message_id", message = message))
                         .when(!preview.is_empty(), |panel| {
                             panel.child(tr!("deerflow.channels.summary", preview = preview))
                         })
                         .child(crate::i18n::label("deerflow.channels.review_hint"))
                         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                            if !busy && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                            if !busy
+                                && event.keystroke.key == "escape"
+                                && !event.keystroke.modifiers.modified()
+                            {
                                 this.channel_settings.confirm_review = None;
                                 cx.stop_propagation();
                                 cx.notify();

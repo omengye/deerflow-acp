@@ -162,11 +162,11 @@ func TestSkillCatalogManagementRejectsIncompleteAndUnknownFields(t *testing.T) {
 		{"operation": "skill.list", "name_contains": strings.Repeat("x", 129)},
 		{"operation": "skill.list", "name_contains": "rese\x00"},
 		{"operation": "skill.get", "target": entry.Target, "name_contains": "rese"},
-		{"operation": "proposal.list", "name_contains": "rese"},
-		{"operation": "proposal.history", "name_contains": "rese"},
+		{"operation": "skill.activity.list", "name_contains": nil},
+		{"operation": "skill.activity.list", "name_contains": strings.Repeat("x", 129)},
 		{"operation": "skill.signals.list", "name_contains": "rese"},
 		{"operation": "skill.generation.list", "name_contains": "rese"},
-		{"operation": "skill.auto_patch.list", "name_contains": "rese"},
+		{"operation": "skill.activity.get", "name_contains": "rese"},
 		{"operation": "skill.discovery.list", "name_contains": "rese"},
 		{"operation": "skill.get", "target": entry.Target, "actor": "forged"},
 		{"operation": "skill.set_enabled", "target": entry.Target, "expected_head": map[string]any{"version": entry.Head.Version, "state_version": entry.Head.StateVersion}, "enabled": false, "request_key": "incomplete-head"},
@@ -241,7 +241,7 @@ func TestSkillCatalogExportRetryManagement(t *testing.T) {
 	}
 }
 
-func TestSkillCatalogRollbackBindsObservedTarget(t *testing.T) {
+func TestSkillCatalogRejectsRetiredRollback(t *testing.T) {
 	c, _ := skillEvolutionClient(t)
 	ctx := context.Background()
 	p := submitSkillEdit(t, c, "target-rollback", "Reviewed publication")
@@ -256,26 +256,19 @@ func TestSkillCatalogRollbackBindsObservedTarget(t *testing.T) {
 	request := map[string]any{"operation": "proposal.rollback", "source_id": entry.Target.SourceID, "name": entry.Target.Name, "version": 1, "target": entry.Target, "expected_head": entry.Head, "request_key": "desktop-target-rollback"}
 	badTarget := entry.Target
 	badTarget.SourceIdentity = strings.Repeat("f", 64)
-	request["target"] = badTarget
-	_, err = skillManagementCall(t, c, request)
-	var known *localhost.ManagementError
-	if !errors.As(err, &known) || known.Code != "permission_denied" {
-		t.Fatalf("old target accepted: %v", err)
-	}
-	request["target"] = entry.Target
-	delete(request, "expected_head")
-	_, err = skillManagementCall(t, c, request)
-	if !errors.As(err, &known) || known.Code != "invalid_request" {
-		t.Fatalf("full-target rollback accepted missing head: %v", err)
-	}
-	request["expected_head"] = entry.Head
-	for range 2 {
-		if _, err := skillManagementCall(t, c, request); err != nil {
-			t.Fatal(err)
+	for _, target := range []harness.SkillTarget{badTarget, entry.Target} {
+		request["target"] = target
+		for _, head := range []any{nil, entry.Head} {
+			request["expected_head"] = head
+			_, err = skillManagementCall(t, c, request)
+			var known *localhost.ManagementError
+			if !errors.As(err, &known) || known.Code != "unsupported_operation" {
+				t.Fatal("retired rollback reachable", err)
+			}
 		}
 	}
 	current, err := c.GetCatalogSkill(ctx, entry.Target)
-	if err != nil || current.Skill.Head.StateVersion != entry.Head.StateVersion+1 || current.Skill.Head.Version != p.Base.Version {
+	if err != nil || current.Skill.Head != entry.Head || current.Skill.Head.Version != p.CandidateVersion {
 		t.Fatalf("rollback result: %+v %v", current, err)
 	}
 }

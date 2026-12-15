@@ -5,7 +5,6 @@ use super::*;
 pub(super) enum SkillCenterTab {
     #[default]
     Catalog,
-    Review,
     History,
 }
 
@@ -582,6 +581,9 @@ impl Waku {
         self.open_settings_page(page_for_section(target.section), cx);
         self.deerflow_settings.section = target.section;
         self.deerflow_settings.advanced = target.section != Section::MCP;
+        if target.section == Section::MCP {
+            self.deerflow_settings.mcp.reveal_path(&target.path);
+        }
         if let Some(name) = target.tool {
             if let Some(index) = tools::NAMES.iter().position(|item| *item == name) {
                 self.deerflow_settings.selected_tool = index;
@@ -668,6 +670,7 @@ impl Waku {
         };
         let state = &mut self.deerflow_settings;
         state.draft = Some(saved);
+        state.mcp.show_list();
         state.providers.reset_draft();
         state.model_metadata.reset_draft();
         state.network_probe = None;
@@ -883,6 +886,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &self.deerflow_settings;
+        if state.section == Section::MCP {
+            return self.render_deerflow_mcp_editor(theme, cx);
+        }
         let mut body = div();
         if state.section == Section::Common {
             let mut group = df_group(theme);
@@ -926,7 +932,7 @@ impl Waku {
         }
         if matches!(
             state.section,
-            Section::Models | Section::Tools | Section::MCP
+            Section::Models | Section::Tools
         ) {
             body = body.child(div().mt(px(12.0)).child(df_button(
                 "df-more-parameters",
@@ -950,145 +956,6 @@ impl Waku {
         body.into_any_element()
     }
 
-    pub(super) fn render_deerflow_skill_center(
-        &self,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = &self.deerflow_settings;
-        let mut body = div();
-        body = body.child(df_label(
-            state
-                .skill_browser
-                .auto_patch
-                .readiness_label
-                .as_deref()
-                .unwrap_or(crate::i18n::label("deerflow.skills.evolution_unloaded")),
-            if state.dirty || state.needs_apply {
-                crate::i18n::label("deerflow.skills.evolution_pending")
-            } else {
-                crate::i18n::label("deerflow.skills.learning_hint")
-            },
-            theme,
-        ));
-        let mut tabs = div().mt(px(12.0)).flex().flex_wrap().gap(px(6.0));
-        for (tab, label) in [
-            (SkillCenterTab::Catalog, crate::i18n::label("deerflow.skills.my_skills")),
-            (SkillCenterTab::History, crate::i18n::label("deerflow.skills.history")),
-            (SkillCenterTab::Review, crate::i18n::label("deerflow.skills.action_required")),
-        ] {
-            tabs = tabs.child(df_button(
-                SharedString::from(format!("df-center-{label}")),
-                if tab == SkillCenterTab::Review {
-                    state
-                        .skill_browser
-                        .auto_patch
-                        .needs_attention
-                        .map(|count| {
-                            if count > 0 {
-                                tr!("deerflow.skills.action_count", count = count)
-                            } else {
-                                label.to_owned()
-                            }
-                        })
-                        .unwrap_or_else(|| crate::i18n::label("deerflow.skills.action_unloaded").into())
-                } else {
-                    label.to_owned()
-                },
-                state.busy(),
-                state.skill_center_tab == tab,
-                theme,
-                cx,
-                move |this, _, cx| {
-                    this.deerflow_settings.skill_center_tab = tab;
-                    this.deerflow_settings.show_more = false;
-                    this.settings_scroll.set_offset(gpui::Point::default());
-                    this.deerflow_rebind(cx);
-                    this.deerflow_queue_skill_center(cx);
-                    cx.notify();
-                },
-            ));
-        }
-        body = body
-            .child(tabs)
-            .child(
-                div()
-                    .mt(px(12.0))
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(df_button(
-                        "df-center-sources",
-                        crate::i18n::label("deerflow.skills.manage_sources"),
-                        state.busy(),
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.open_settings_page(SettingsPage::DeerFlowAdvanced, cx);
-                            this.deerflow_select_section(Section::Sources, cx);
-                        },
-                    )),
-            );
-        body = body.child(self.render_deerflow_skill_pending(theme, cx));
-        match state.skill_center_tab {
-            SkillCenterTab::Catalog => {
-                body = body
-                    .child(self.render_deerflow_skill_catalog(theme, cx))
-                    .child(df_button(
-                        "df-center-feedback",
-                        if state.show_more {
-                            crate::i18n::label("deerflow.skills.hide_feedback")
-                        } else {
-                            crate::i18n::label("deerflow.skills.chat_feedback")
-                        },
-                        state.busy(),
-                        state.show_more,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.deerflow_settings.show_more = !this.deerflow_settings.show_more;
-                            cx.notify();
-                        },
-                    ));
-                if state.show_more {
-                    body = body
-                        .child(self.render_deerflow_feedback(theme, cx))
-                        .child(self.render_deerflow_missing(theme, cx));
-                }
-            }
-            SkillCenterTab::Review => body = body.child(self.render_deerflow_proposals(theme, cx)),
-            SkillCenterTab::History => {
-                body = body
-                    .child(self.render_deerflow_learning_overview(theme, cx))
-                    .child(self.render_deerflow_proposals(theme, cx))
-                    .child(self.render_deerflow_auto_patch(theme, cx))
-                    .child(df_button(
-                        "df-center-activity-details",
-                        if state.show_more {
-                            crate::i18n::label("deerflow.skills.hide_learning")
-                        } else {
-                            crate::i18n::label("deerflow.skills.learning")
-                        },
-                        state.busy(),
-                        state.show_more,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.deerflow_settings.show_more = !this.deerflow_settings.show_more;
-                            cx.notify();
-                        },
-                    ));
-                if state.show_more {
-                    body = body
-                        .child(self.render_deerflow_generation(theme, cx))
-                        .child(self.render_deerflow_discovery(theme, cx))
-                        .child(self.render_deerflow_learning(theme, cx));
-                }
-            }
-        }
-        body.into_any_element()
-    }
 }
 
 #[cfg(test)]

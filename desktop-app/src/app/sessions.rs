@@ -24,9 +24,23 @@ fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode
 }
 
 impl Waku {
+    pub(super) fn page_focus(&self, cx: &App) -> FocusHandle {
+        if let Some(focus) = self.team_workbench.modal_fallback_focus() {
+            return focus;
+        }
+        if self.settings_page.is_some() {
+            return self.settings_focus.clone();
+        }
+        match self.workspace_page {
+            WorkspacePage::Chat => self.composer_focus(cx),
+            WorkspacePage::Team => self.team_workbench.composer_input.read(cx).focus(),
+            WorkspacePage::Schedules => self.schedule_page.focus.clone(),
+        }
+    }
+
     pub(crate) fn open_task_from_notification(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
         self.settings_page = None;
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         self.schedule_inbox.clear_unread_session(session_id);
         self.select_session(session_id, cx);
     }
@@ -36,13 +50,11 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_settings_page(SettingsPage::Schedules, cx);
-        window.focus(&self.settings_focus, cx);
-        cx.notify();
+        self.open_schedules(window, cx);
     }
 
     pub(super) fn select_project(&mut self, project_id: Uuid, cx: &mut Context<Self>) {
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         self.state.selected_project = Some(project_id);
         self.create_session_for(project_id, cx);
     }
@@ -194,7 +206,7 @@ impl Waku {
     }
 
     fn activate_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         let session_changed = self.state.selected_session != Some(session_id);
         if session_changed {
             self.credential_editor = None;
@@ -481,7 +493,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         self.set_section_collapsed(sidebar::SidebarSection::Local, false, cx);
         let current_project = self
             .selected_project()
@@ -546,7 +558,9 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_right_panel_visible(!self.right_panel_visible, cx);
+        if self.workspace_page == WorkspacePage::Chat {
+            self.set_right_panel_visible(!self.right_panel_visible, cx);
+        }
     }
 
     pub(super) fn toggle_fps_counter_action(
@@ -641,7 +655,8 @@ impl Waku {
         fitted_panel_widths(
             f32::from(window.viewport_size().width),
             self.sidebar_visible || self.sidebar_slide.is_some(),
-            self.right_panel_visible || self.right_panel_slide.is_some(),
+            self.workspace_page == WorkspacePage::Chat
+                && (self.right_panel_visible || self.right_panel_slide.is_some()),
             self.sidebar_width,
             self.right_panel_width,
         )
@@ -761,7 +776,11 @@ impl Waku {
             cx.notify();
             return;
         }
-        if self.team_page_open {
+        if self.workspace_page == WorkspacePage::Schedules {
+            self.focus_composer_action(&FocusComposer, window, cx);
+            return;
+        }
+        if self.workspace_page == WorkspacePage::Team {
             self.close_team_page(window, cx);
             return;
         }
@@ -785,7 +804,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() || self.team_page_open {
+        if self.settings_page.is_some() || self.workspace_page != WorkspacePage::Chat {
             return;
         }
 
@@ -828,7 +847,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = None;
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         let focus_handle = self.composer_focus(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -847,13 +866,20 @@ impl Waku {
             self.cancel_task_switcher(window, cx);
             return;
         }
+        if self.settings_page == Some(SettingsPage::Team) && self.escape_team_nodes(window, cx) {
+            return;
+        }
         if self.settings_page.take().is_some() {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
             cx.notify();
             return;
         }
-        if self.team_page_open {
+        if self.workspace_page == WorkspacePage::Schedules {
+            self.schedule_escape(window, cx);
+            return;
+        }
+        if self.workspace_page == WorkspacePage::Team {
             self.handle_team_escape(window, cx);
             return;
         }
@@ -1068,7 +1094,7 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.settings_page.is_some() || self.team_page_open {
+        if self.settings_page.is_some() || self.workspace_page != WorkspacePage::Chat {
             return;
         }
         if !self

@@ -29,6 +29,8 @@ const ICONS: &[(&str, &[u8])] = icons![
     "chart-column",
     "check",
     "changes",
+    "channel-feishu",
+    "channel-wechat",
     "cloud-upload",
     "chevron-down",
     "chevron-right",

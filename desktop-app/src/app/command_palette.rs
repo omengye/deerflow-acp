@@ -160,6 +160,7 @@ enum PaletteAction {
     ToggleSidebar,
     ToggleRightPanel,
     OpenSettings(SettingsPage),
+    OpenSchedules,
     SelectTask(Uuid),
     TeamTask(String, String),
 }
@@ -187,6 +188,18 @@ pub(super) struct CommandPaletteItem {
 }
 
 impl CommandPaletteItem {
+    fn schedules(order: usize) -> Self {
+        Self::command(
+            PaletteSection::Commands,
+            tr!("sidebar.schedules"),
+            "icons/hourglass.svg",
+            None,
+            PaletteAction::OpenSchedules,
+            &super::settings::settings_keywords("sidebar.schedules_keywords"),
+            order,
+        )
+    }
+
     fn command(
         section: PaletteSection,
         label: String,
@@ -442,10 +455,8 @@ impl Waku {
         // durable surface instead of remembering that soon-detached handle.
         self.command_palette.previous_focus = if open_menus.is_empty() {
             window.focused(cx)
-        } else if self.settings_page.is_some() {
-            Some(self.settings_focus.clone())
         } else {
-            Some(self.composer_focus(cx))
+            Some(self.page_focus(cx))
         };
 
         self.command_palette.open = true;
@@ -780,21 +791,21 @@ impl Waku {
             "collapse close fold all sidebar groups projects dates history",
             next(),
         ));
-        commands.extend([
-            CommandPaletteItem::command(
-                PaletteSection::Commands,
-                tr!(if self.sidebar_visible {
-                    "command_palette.hide_sidebar"
-                } else {
-                    "command_palette.show_sidebar"
-                }),
-                "icons/panel-left.svg",
-                Some(crate::platform::primary_shortcut("⌘B", "Ctrl+B")),
-                PaletteAction::ToggleSidebar,
-                "toggle show hide left sidebar history tasks",
-                next(),
-            ),
-            CommandPaletteItem::command(
+        commands.push(CommandPaletteItem::command(
+            PaletteSection::Commands,
+            tr!(if self.sidebar_visible {
+                "command_palette.hide_sidebar"
+            } else {
+                "command_palette.show_sidebar"
+            }),
+            "icons/panel-left.svg",
+            Some(crate::platform::primary_shortcut("⌘B", "Ctrl+B")),
+            PaletteAction::ToggleSidebar,
+            "toggle show hide left sidebar history tasks",
+            next(),
+        ));
+        if self.workspace_page == WorkspacePage::Chat {
+            commands.push(CommandPaletteItem::command(
                 PaletteSection::Commands,
                 tr!(if self.right_panel_visible {
                     "command_palette.hide_right_panel"
@@ -806,9 +817,10 @@ impl Waku {
                 PaletteAction::ToggleRightPanel,
                 "toggle show hide right panel files diff terminal browser",
                 next(),
-            ),
-        ]);
+            ));
+        }
 
+        commands.push(CommandPaletteItem::schedules(next()));
         for (page, label_key, icon, keywords_key) in super::settings::SETTINGS_PAGES {
             if !page.is_visible_in_navigation() {
                 continue;
@@ -1569,6 +1581,7 @@ impl Waku {
             PaletteAction::ToggleRightPanel => {
                 self.toggle_right_panel_action(&ToggleRightPanel, window, cx)
             }
+            PaletteAction::OpenSchedules => self.open_schedules(window, cx),
             PaletteAction::OpenSettings(page) => {
                 self.open_settings_action(&OpenSettings, window, cx);
                 self.open_settings_page(page, cx);
@@ -1576,7 +1589,7 @@ impl Waku {
             PaletteAction::TeamTask(team,root) => self.open_team_thread(team,Some(root),window,cx),
             PaletteAction::SelectTask(session_id) => {
                 self.settings_page = None;
-                self.team_page_open = false;
+                self.workspace_page = WorkspacePage::Chat;
                 self.select_session(session_id, cx);
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
@@ -1586,7 +1599,7 @@ impl Waku {
                 // came from Settings, reveal one normal app frame first so its
                 // persistent menu handle and anchor bounds are current.
                 self.settings_page = None;
-                self.team_page_open = false;
+                self.workspace_page = WorkspacePage::Chat;
                 let focus = self.composer_focus(cx);
                 window.focus(&focus, cx);
                 let weak = cx.entity().downgrade();
@@ -2059,6 +2072,16 @@ mod tests {
         let mut matcher = crate::composer_complete::matcher();
         let mut buf = Vec::new();
         pattern.score(Utf32Str::new(candidate, &mut buf), &mut matcher)
+    }
+
+    #[test]
+    fn schedules_are_a_workspace_command_in_both_search_languages() {
+        let command = CommandPaletteItem::schedules(0);
+        assert_eq!(command.section, PaletteSection::Commands);
+        assert_eq!(command.action, PaletteAction::OpenSchedules);
+        for query in ["schedule", "cron", "定时"] {
+            assert!(score(query, &command.search_text).is_some(), "{query}");
+        }
     }
 
     #[test]

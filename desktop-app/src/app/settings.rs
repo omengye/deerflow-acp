@@ -20,7 +20,7 @@ gpui::actions!(waku_settings, [FocusNextControl, FocusPreviousControl]);
 
 /// The sidebar's rows in display order, each with the keyword haystack the
 /// search field filters against.
-pub(super) const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 15] = [
+pub(super) const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 14] = [
     (
         SettingsPage::DeerFlow,
         "settings.deerflow",
@@ -32,12 +32,6 @@ pub(super) const SETTINGS_PAGES: [(SettingsPage, &str, &str, &str); 15] = [
         "settings.channels",
         "icons/server.svg",
         "settings.channels_keywords",
-    ),
-    (
-        SettingsPage::Schedules,
-        "settings.schedules",
-        "icons/hourglass.svg",
-        "settings.schedules_keywords",
     ),
     (
         SettingsPage::Team,
@@ -186,13 +180,10 @@ impl Waku {
         // Secrets are revealed only for the current visit to the page. This
         // also masks the token again when the Daemon row is reselected.
         self.daemon_token_revealed = false;
-        self.team_page_open = false;
+        self.workspace_page = WorkspacePage::Chat;
         self.settings_page = Some(page);
         if page == SettingsPage::Channels {
             self.enter_channels(cx);
-        }
-        if page == SettingsPage::Schedules {
-            self.enter_schedules(cx);
         }
         if page == SettingsPage::Team {
             self.team_load_config_editor(cx);
@@ -510,7 +501,6 @@ impl Waku {
                     .text_color(theme.text)
                     .child(match page {
                         SettingsPage::Channels => tr!("settings.channels"),
-                        SettingsPage::Schedules => tr!("settings.schedules"),
                         SettingsPage::Team => tr!("settings.team"),
                         SettingsPage::DeerFlow => tr!("settings.deerflow"),
                         SettingsPage::DeerFlowModels => tr!("settings.deerflow_models"),
@@ -527,9 +517,8 @@ impl Waku {
                     }),
             )
             .child(match page {
-                SettingsPage::Channels => self.render_channels(cx),
-                SettingsPage::Schedules => self.render_schedules(cx),
-                SettingsPage::Team => self.render_team_settings(cx),
+                SettingsPage::Channels => self.render_channels(window, cx),
+                SettingsPage::Team => self.render_team_settings(window, cx),
                 SettingsPage::DeerFlowMemory if self.deerflow_settings.chat_memory.is_some() => {
                     self.render_chat_memory(theme, cx)
                 }

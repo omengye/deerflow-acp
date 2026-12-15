@@ -72,6 +72,9 @@ func (s *Service) QueryDiscoveries(ctx context.Context, q harness.SkillQuery) (h
 			return page, harness.ErrPermissionDenied
 		}
 	}
+	if s.securityPublicationEnabled() {
+		where += " AND job_id IN (SELECT job_id FROM df_skill_generation_inputs WHERE " + currentGenerationPolicy + ")"
+	}
 	args = append(args, cursor.Key, q.Limit+1)
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM df_skill_discoveries WHERE `+where+` AND id>? ORDER BY id LIMIT ?`, args...)
 	if err != nil {

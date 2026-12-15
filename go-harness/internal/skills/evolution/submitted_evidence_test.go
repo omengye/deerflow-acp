@@ -151,7 +151,7 @@ func (f *submittedNativeFixture) submit(t *testing.T) (Proposal, harness.RunRequ
 }
 
 // Reconstruct the preceding release's persisted native generation and behavior
-// bindings, including their digests, for upgrade and historical-evidence tests.
+// bindings, including their digests, for policy isolation and historical-evidence tests.
 func legacyNativeCandidate(t *testing.T, f *submittedNativeFixture) (Proposal, harness.RunRequest) {
 	t.Helper()
 	ctx := context.Background()
@@ -183,7 +183,7 @@ func legacyNativeCandidate(t *testing.T, f *submittedNativeFixture) (Proposal, h
 	return p, origin
 }
 
-func TestWaitingNativeCandidateUpgradesWithoutUsageEvidence(t *testing.T) {
+func TestWaitingNativeCandidateIsNotRequeuedOnStartup(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmt.Sprint("legacy_origin_", legacy), func(t *testing.T) {
 			ctx := context.Background()
@@ -203,20 +203,18 @@ func TestWaitingNativeCandidateUpgradesWithoutUsageEvidence(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = next.Close() })
 			configureGeneration(t, next, f.g)
-			generationRun(t, next)
-			done, err := next.Get(ctx, p.ID)
-			if err != nil || done.Status != "published" || done.CandidateVersion != p.CandidateVersion || done.Approval == nil || done.Approval.SecurityReview == nil || f.g.calls.Load() != 0 || f.e.calls.Load() != 0 || f.v.calls.Load() != 2 {
-				t.Fatal("upgrade did not review and publish the original candidate", done.Status, done.Error, err)
-			}
-			var archived int
-			if err := f.db.DB().QueryRow(`SELECT count(*) FROM df_skill_behavior_history WHERE proposal_id=? AND content_report IS NOT NULL`, p.ID).Scan(&archived); err != nil || archived != 1 {
-				t.Fatal("lost the previous review", archived, err)
-			}
-			if err := next.upgradeSecurityReviews(ctx); err != nil {
+			if err := next.ConfigureSecurityPublication(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if worked, err := next.RunGeneration(ctx); worked || err != nil {
-				t.Fatal("upgrade replayed a decision", worked, err)
+			done, err := next.Get(ctx, p.ID)
+			if err != nil || done.CandidateVersion != p.CandidateVersion || done.Approval != nil || done.PublicationPolicy != "" || f.head(t) != p.Base {
+				t.Fatal("changed a previous review", done.Status, err)
+			}
+			if _, err = next.RunGeneration(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if f.head(t) != p.Base || f.g.calls.Load() != 0 || f.e.calls.Load() != 0 || f.v.calls.Load() != 1 {
+				t.Fatal("replayed an obsolete review")
 			}
 		})
 	}

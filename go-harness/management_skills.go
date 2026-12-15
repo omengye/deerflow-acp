@@ -9,8 +9,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 )
 
-// Unlike the legacy proposal protocol these new commands require explicit
-// complete identities/preconditions. A missing boolean is not an observed false.
+// Commands require complete identities. A missing boolean is not an observed false.
 func managementSkillObject(fields map[string]json.RawMessage, key string, dst any, required ...string) error {
 	raw := fields[key]
 	var values map[string]json.RawMessage
@@ -62,7 +61,17 @@ func (c *Client) managementSkillEdits(ctx context.Context, request localhost.Man
 }
 
 func (c *Client) managementSkills(ctx context.Context, request localhost.ManagementRequest) (any, error) {
-	if request.Operation == "skill.list" {
+	if request.Operation == "skill.activity.get" {
+		if err := proposalFields(request, "job_id"); err != nil {
+			return nil, err
+		}
+		id, err := managementID(request.Fields, "job_id")
+		if err != nil {
+			return nil, err
+		}
+		return c.evolution.ActivityDetail(ctx, id)
+	}
+	if request.Operation == "skill.list" || request.Operation == "skill.activity.list" {
 		if err := proposalFields(request, "source_id", "name", "name_contains", "status", "cursor", "limit"); err != nil {
 			return nil, err
 		}
@@ -70,14 +79,19 @@ func (c *Client) managementSkills(ctx context.Context, request localhost.Managem
 		if err != nil {
 			return nil, err
 		}
-		if raw, exists := request.Fields["name_contains"]; exists {
+		for field, raw := range request.Fields {
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-				return nil, managementInvalid("name_contains must be a string")
+				return nil, managementInvalid(field + " must not be null")
 			}
+		}
+		if _, exists := request.Fields["name_contains"]; exists {
 			query.NameContains, err = optionalProposalString(request.Fields, "name_contains", 128)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if request.Operation == "skill.activity.list" {
+			return c.evolution.QueryActivity(ctx, query)
 		}
 		return c.skills.QueryCatalog(ctx, query)
 	}

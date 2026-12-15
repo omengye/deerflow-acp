@@ -37,7 +37,7 @@ fn history_refresh_keeps_pipeline_status_after_initial_or_changed_consent() {
         };
         let service = store("first", 1);
         let requests =
-            skill_center_load_requests(presentation::SkillCenterTab::History, Some("session-a"));
+            browser.load_requests(presentation::SkillCenterTab::History, true, Some("session-a"));
         let mut consent_changed = false;
         for request in requests {
             browser.begin_at(&request, &service);
@@ -64,10 +64,8 @@ fn history_refresh_keeps_pipeline_status_after_initial_or_changed_consent() {
                         "sources":[]}),
                     )
                     .unwrap(),
-                "proposal.history" => {
-                    browser
-                        .accept_review_page(&request, &json!({"revisions":[]}))
-                        .unwrap();
+                "skill.activity.list" => {
+                    browser.activity.accept(&request, json!({"items":[]})).unwrap();
                 }
                 _ => {}
             }
@@ -78,7 +76,7 @@ fn history_refresh_keeps_pipeline_status_after_initial_or_changed_consent() {
         );
         assert!(browser.discovery.status_summary().is_some());
         assert!(browser.generation.status_summary().is_some());
-        assert!(!browser.history_list_stale);
+        assert!(browser.activity.items.is_some());
     }
 }
 
@@ -127,14 +125,14 @@ fn learning_transport_fences_unknown_operations_to_original_store_without_replay
     let request = browser.learning.sharing_request(true).unwrap();
     assert!(browser.can_begin_at(&request, &first));
     browser.begin_at(&request, &first);
-    assert!(browser.review_stale);
+    assert!(browser.activity.items.is_none());
     browser.transport_failed(&request);
     assert!(browser.mutations_pending());
     assert!(browser.is_original_retry(&request));
     assert_eq!(browser.learning.pending_request(), Some(&request));
     assert!(browser.learning.pending_sources_changed());
     assert!(!browser.can_begin_at(&request, &first));
-    assert!(!browser.can_begin_at(&json!({"operation":"proposal.reject", "proposal_id":"another", "expected_state_version":1}), &first));
+    assert!(!browser.can_begin_at(&json!({"operation":"skill.generation.cancel", "job_id":"smj_another", "expected_state_version":1}), &first));
     let query = browser.learning.reconciliation_request().unwrap();
     assert!(browser.can_begin_at(&query, &first));
     assert!(browser.can_begin_at(&query, &store("first", 12)));
@@ -318,7 +316,7 @@ fn learning_transport_definitive_errors_clear_only_the_original_mutation() {
 #[test]
 fn learning_transport_success_invalidates_dependent_projections_and_releases_guard() {
     let mut browser = browser();
-    browser.review_stale = false;
+    browser.activity.items = Some(Vec::new());
     let request = browser.learning.sharing_request(true).unwrap();
     browser.begin_at(&request, &store("first", 1));
     assert!(
@@ -326,7 +324,7 @@ fn learning_transport_success_invalidates_dependent_projections_and_releases_gua
             .accept_learning(&request, control("session-a", 3, true))
             .unwrap()
     );
-    assert!(browser.review_stale);
+    assert!(browser.activity.items.is_none());
     assert!(!browser.mutations_pending());
     assert!(browser.retry_service.is_none());
     assert!(browser.learning.pending_request().is_none());
@@ -351,13 +349,13 @@ fn learning_transport_keyed_nonlearning_retries_remain_available_in_original_sto
     let mut browser = SkillBrowser::default();
     let service = store("first", 1);
     let request =
-        json!({"operation":"proposal.reject", "proposal_id":"pending", "expected_state_version":1});
+        json!({"operation":"skill.generation.cancel", "job_id":"smj_pending", "expected_state_version":1});
     assert!(browser.can_begin_at(&request, &service));
     browser.begin_at(&request, &service);
     browser.transport_failed(&request);
     assert!(browser.can_begin_at(&request, &store("first", 2)));
     assert!(!browser.can_begin_at(&request, &store("second", 1)));
-    browser.complete_mutation(&request);
+    browser.generation_mutation_completed(&request);
     assert!(!browser.mutations_pending());
     assert!(browser.learning.pending_request().is_none());
 }
@@ -410,7 +408,7 @@ fn learning_creation_retry_transport_pins_selected_job_store_and_unknown_receipt
     let request = browser.learning.creation_retry_request().unwrap();
     assert!(browser.can_begin_at(&request, &first));
     browser.begin_at(&request, &first);
-    assert!(browser.review_stale);
+    assert!(browser.activity.items.is_none());
     browser.transport_failed(&request);
     assert!(browser.can_begin_at(&request, &store("first", 9)));
     assert!(!browser.can_begin_at(&request, &store("second", 1)));

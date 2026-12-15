@@ -71,9 +71,6 @@ func New(policy harness.MCPPolicy) (*Manager, error) {
 	if policy.CloseTimeout == 0 {
 		policy.CloseTimeout = 5 * time.Second
 	}
-	if policy.MaxServers == 0 {
-		policy.MaxServers = 8
-	}
 	if policy.MaxTools == 0 {
 		policy.MaxTools = 128
 	}

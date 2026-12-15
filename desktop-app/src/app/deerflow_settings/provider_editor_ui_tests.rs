@@ -1,68 +1,12 @@
 use super::*;
+use crate::app::settings_test_daemon::fixture_daemon;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowOptions};
-use std::net::TcpListener;
-use waku_protocol::{ClientMessage, Command, ResponseOutcome, ResponsePayload, ServerMessage};
 
 #[path = "provider_editor_style_tests.rs"]
 mod control_styles;
 pub(in crate::app::deerflow_settings) use control_styles::{
     observe_protocol, record_button, record_style,
 };
-
-// Waku starts with its daemon's preferences, projects and drafts. The test
-// daemon has no sessions and never forwards requests to a real service.
-fn fixture_daemon(profile: &std::path::Path) -> waku_client::DaemonSupervisor {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let root = profile.to_owned();
-    std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut socket = tungstenite::accept(stream).unwrap();
-        while let Ok(frame) = socket.read() {
-            if !frame.is_text() {
-                break;
-            }
-            let message = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-            let response = match message {
-                ClientMessage::Shutdown => break,
-                ClientMessage::Hello { .. } => ServerMessage::Hello {
-                    protocol_version: waku_protocol::PROTOCOL_VERSION,
-                    daemon_version: "settings-fixture".into(),
-                },
-                ClientMessage::Request(request) => {
-                    let payload = match request.command {
-                        Command::GetSettings => ResponsePayload::Settings {
-                            settings: Default::default(),
-                        },
-                        Command::LoadComposerDrafts => ResponsePayload::ComposerDrafts {
-                            drafts: Default::default(),
-                        },
-                        Command::LoadTaskState => ResponsePayload::TaskState {
-                            projects: Vec::new(),
-                            sessions: Vec::new(),
-                            default_cwd: root.clone(),
-                            projectless_root: Some(root.clone()),
-                        },
-                        _ => ResponsePayload::Ack,
-                    };
-                    ServerMessage::Response {
-                        request_id: request.request_id,
-                        outcome: ResponseOutcome::Ok { payload },
-                    }
-                }
-            };
-            if socket
-                .send(tungstenite::Message::Text(
-                    serde_json::to_string(&response).unwrap().into(),
-                ))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-    waku_client::DaemonSupervisor::connect(&address, "fixture".into()).unwrap()
-}
 
 fn draft() -> Value {
     let provider = json!({"id":"fixture","name":"Fixture","provider":"openai","api":"chat_completions","base_url":""});
@@ -158,7 +102,7 @@ fn model_settings_row_and_batch_removal(cx: &mut TestAppContext) {
 
     let profile = std::path::Path::new(&profile);
     assert_eq!(waku_protocol::identity::portable_root(), profile);
-    let daemon = fixture_daemon(profile);
+    let daemon = fixture_daemon(profile, |_| None);
     let window = cx.update(|cx| {
         crate::theme::init(cx);
         crate::input::init(cx);

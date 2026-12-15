@@ -87,7 +87,8 @@ impl Job {
     }
 
     fn cancellable(&self) -> bool {
-        matches!(
+        // After submission only activity details have the authoritative cancellation state.
+        self.proposal_id.is_empty() && matches!(
             self.state.as_str(),
             "queued" | "running" | "retry" | "waiting"
         )
@@ -503,7 +504,7 @@ impl GenerationBrowser {
                     && chrono::NaiveDate::parse_from_str(&receipt.day, "%Y-%m-%d").is_ok()
                     && matches!(
                         receipt.stage.as_str(),
-                        "generation" | "security" | "quality" | "behavior"
+                        "generation" | "security"
                     )
                     && matches!(receipt.state.as_str(), "reserved" | "settled")
                     && [
@@ -906,32 +907,18 @@ impl Waku {
             ));
             if job.cancellable() {
                 let id = job.id.clone();
+                let name = job.target.name.clone();
                 let version = job.state_version;
-                group = group.child(df_button("df-generation-cancel",crate::i18n::label("deerflow.generation.cancel"),unavailable || browser.selected_stale || state.dirty || state.skill_browser.mutations_pending(),false,theme,cx,move |this,_,cx| {
-                    this.deerflow_settings.confirm_manage = None;
-                    this.deerflow_request("manage", json!({"operation":"skill.generation.cancel","job_id":id,"expected_state_version":version}), cx);
-                }));
-                group = group.child(df_label(
-                    crate::i18n::label("deerflow.generation.cancel_title"),
-                    crate::i18n::label("deerflow.generation.cancel_hint"),
-                    theme,
-                ));
-            }
-            if !job.proposal_id.is_empty() {
-                let id = job.proposal_id.clone();
                 group = group.child(df_button(
-                    "df-generation-proposal",
-                    crate::i18n::label("deerflow.generation.review"),
-                    unavailable || browser.selected_stale,
-                    false,
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        this.deerflow_request(
-                            "manage",
-                            json!({"operation":"proposal.get","proposal_id":id}),
-                            cx,
-                        );
+                    "df-generation-cancel", crate::i18n::label("deerflow.generation.cancel"),
+                    unavailable || browser.selected_stale || state.dirty || state.skill_browser.mutations_pending(),
+                    false, theme, cx, move |this, _, cx| {
+                        this.deerflow_settings.confirm_manage = Some((
+                            tr!("deerflow.activity.cancel_confirm", name = name),
+                            json!({"operation":"skill.generation.cancel","job_id":id,"expected_state_version":version}),
+                        ));
+                        this.settings_scroll.set_offset(gpui::Point::default());
+                        cx.notify();
                     },
                 ));
             }
@@ -1026,8 +1013,6 @@ fn stage_label(stage: &str) -> &'static str {
     match stage {
         "generation" => crate::i18n::label("deerflow.inspector.generation"),
         "security" => crate::i18n::label("deerflow.skill_center.safety"),
-        "quality" => crate::i18n::label("deerflow.inspector.review"),
-        "behavior" => crate::i18n::label("deerflow.inspector.evaluation"),
         _ => crate::i18n::label("deerflow.generation.unknown_stage"),
     }
 }

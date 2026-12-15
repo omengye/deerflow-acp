@@ -497,6 +497,10 @@ sidebar.today:
   en: Today
 sidebar.search:
   en: Search
+sidebar.schedules:
+  en: Scheduled tasks
+sidebar.schedules_keywords:
+  en: schedule cron timer tasks 定时 任务 时间
 sidebar.team:
   en: Team tasks
 sidebar.local_sessions:
@@ -2013,11 +2017,7 @@ settings.deerflow_models:
 settings.channels:
   en: Channels
 settings.channels_keywords:
-  en: channels wechat plugins login QR messaging
-settings.schedules:
-  en: Scheduled tasks
-settings.schedules_keywords:
-  en: schedule cron timer tasks 定时 任务 时间
+  en: channels wechat feishu lark plugins login QR messaging
 settings.team:
   en: Team
 settings.team_keywords:
@@ -2962,14 +2962,6 @@ deerflow.history.promoted:
 
 deerflow.settings.no_diff:
   en: "No differences"
-deerflow.settings.skill_retry_created:
-  en: "Created a retry candidate for the original content. Previous failures are kept. Check validation and progress in Skills."
-deerflow.settings.skill_resubmitted:
-  en: "Submitted a new candidate from the current folder. Check its validation and progress. Previous results do not carry over."
-deerflow.settings.skill_rejected:
-  en: "Proposal rejected."
-deerflow.settings.skill_rolled_back:
-  en: "Skill rolled back. New revision created."
 
 common.completed_action:
   en: "Action complete."
@@ -3039,76 +3031,6 @@ deerflow.history.previous:
 deerflow.history.next:
   en: "Next memories"
 
-deerflow.review.history:
-  en: "Publication history"
-deerflow.review.needs_action:
-  en: "Candidates needing attention"
-deerflow.review.history_hint:
-  en: "Review published revisions and restore an earlier version."
-deerflow.review.filter_hint:
-  en: "Shows candidates needing source corrections or failure resolution. Waiting for evidence, observation periods and background checks do not count toward the badge. Expand to see all candidates and validation results."
-deerflow.review.refresh:
-  en: "Refresh list"
-deerflow.review.action_only:
-  en: "Only show candidates needing attention"
-deerflow.review.show_all:
-  en: "Show all candidates and publication failures"
-deerflow.review.unknown_source:
-  en: "Unknown source"
-deerflow.review.skill:
-  en: "Skill"
-deerflow.review.status_unknown:
-  en: "Status unconfirmed"
-deerflow.review.empty:
-  en: "No candidates require a decision on this page"
-deerflow.review.empty_hint:
-  en: "Background waits stay off your list. Counts are unknown until loaded from a reachable server that supports classification. Check the host badge for the total."
-deerflow.review.proposal:
-  en: "Proposal"
-deerflow.review.current:
-  en: "Current proposal status"
-deerflow.review.incomplete:
-  en: "Folder review incomplete"
-deerflow.review.refresh_proposal:
-  en: "Refresh proposal"
-deerflow.review.approve:
-  en: "Approve and publish"
-deerflow.review.retry:
-  en: "Retry publication"
-deerflow.review.review_original:
-  en: "Review original content again…"
-deerflow.review.review_hint:
-  en: "Revalidate the original candidate and keep previous failures. Uses the primary model and records usage. Repeated clicks do not create duplicates."
-deerflow.review.review_folder:
-  en: "Review current folder…"
-deerflow.review.folder_hint:
-  en: "Read the full skill folder and create a new candidate for review. This may use review model quota. Files and previous approvals are unchanged."
-deerflow.review.create:
-  en: "Create a new review candidate?"
-deerflow.review.submit:
-  en: "Submit current folder for review"
-deerflow.review.submit_hint:
-  en: "Check security review and publication results in the new proposal after submission."
-deerflow.review.confirm:
-  en: "Read and submit"
-deerflow.review.cancel:
-  en: "Cancel submission"
-deerflow.review.risk:
-  en: "Review script risks before publishing"
-deerflow.review.reject:
-  en: "Reject proposal…"
-deerflow.review.reject_confirm:
-  en: "Reject proposal %{id}."
-deerflow.review.unsaved:
-  en: "Unsaved draft"
-deerflow.review.resolve:
-  en: "Save or discard your draft before acting on this proposal."
-deerflow.review.revision:
-  en: "%{source} / %{name} · Revision %{version}"
-deerflow.review.revision_hint:
-  en: "Past skill revision. Reload current publication status before confirming"
-deerflow.review.restore:
-  en: "Restore this version…"
 
 deerflow.settings.unsupported_executor:
   en: "This configuration uses another executor. Portable desktop supports only the local Go executor. Confirm conversion before saving."
@@ -3277,22 +3199,116 @@ deerflow.essentials.less_options:
 deerflow.essentials.more_options:
   en: "More options"
 
-deerflow.skills.evolution_unloaded:
-  en: "Automatic skill evolution · Status not loaded"
-deerflow.skills.evolution_pending:
-  en: "Some changes are pending. Check the service receipt for the active maintenance status."
+deerflow.skills.on:
+  en: "Automatic learning is on"
+deerflow.skills.off:
+  en: "Automatic learning is off"
+deerflow.skills.off_hint:
+  en: "Installed skills remain available. New chats will not contribute to automatic learning."
+deerflow.skills.search:
+  en: "Search"
+deerflow.skills.all:
+  en: "All"
+deerflow.skills.clear:
+  en: "Show all"
+deerflow.skills.workspace:
+  en: "Workspace"
+deerflow.skills.global:
+  en: "Global"
+deerflow.skills.managed:
+  en: "Managed source"
+deerflow.skills.page:
+  en: "Page %{page}"
+deerflow.skills.view_changes:
+  en: "View changes"
+deerflow.skills.delete_confirm:
+  en: "Delete “%{name}” from “%{source}”? New tasks will no longer use it. Running tasks are unaffected."
+deerflow.skills.new_tasks:
+  en: "Enabling or disabling a skill only affects new tasks."
+deerflow.skills.offline:
+  en: "Cannot connect to the skill service"
+deerflow.skills.offline_hint:
+  en: "Check that the DeerFlow service is running and refresh."
+deerflow.skills.refresh_hint:
+  en: "Refresh to see the latest information."
+deerflow.skills.empty:
+  en: "No skills yet"
+deerflow.skills.empty_hint:
+  en: "Ask DeerFlow to remember a workflow in chat or add a directory in Manage sources."
+deerflow.skills.no_match:
+  en: "No matching results"
+deerflow.skills.no_match_hint:
+  en: "Try another skill name or filter."
+deerflow.activity.active:
+  en: "In progress"
+deerflow.activity.unpublished:
+  en: "Not published"
+deerflow.activity.empty:
+  en: "No changes yet"
+deerflow.activity.empty_hint:
+  en: "Progress and results will appear here when a skill is created or updated."
+deerflow.activity.generating:
+  en: "Generating"
+deerflow.activity.publishing:
+  en: "Publishing"
+deerflow.activity.retrying:
+  en: "Retrying automatically"
+deerflow.activity.waiting:
+  en: "Waiting for resources"
+deerflow.activity.rejected:
+  en: "Safety review failed"
+deerflow.activity.failed:
+  en: "Failed"
+deerflow.activity.superseded:
+  en: "Content changed"
+deerflow.activity.cancelled:
+  en: "Cancelled"
+deerflow.activity.create:
+  en: "New"
+deerflow.activity.update:
+  en: "Update"
+deerflow.activity.success:
+  en: "This change was published. Check My skills to see if the skill is enabled."
+deerflow.activity.unsafe:
+  en: "This change failed safety review and was not published. Revise the request in chat to generate a new change."
+deerflow.activity.conflict:
+  en: "The skill changed before publication. This update did not overwrite the current content."
+deerflow.activity.stopped:
+  en: "This change was cancelled. Existing skills are unchanged."
+deerflow.activity.source_error:
+  en: "The source is unavailable. Check the directory and permissions in Manage sources."
+deerflow.activity.model_error:
+  en: "Generation or review did not finish. Check the primary model configuration and try again."
+deerflow.activity.publish_error:
+  en: "Safety review passed but publication failed. Check the source and directory permissions."
+deerflow.activity.failure:
+  en: "This change was not published. Existing skills are unchanged. You can request the change again in chat."
+deerflow.activity.retry_hint:
+  en: "The service will retry automatically. No need to submit again."
+deerflow.activity.publishing_hint:
+  en: "Safety review passed. The service is installing this change."
+deerflow.activity.wait_hint:
+  en: "Processing will resume when resources are available. Existing skills are unchanged."
+deerflow.activity.automatic:
+  en: "The change will be published automatically after safety review."
+deerflow.activity.reason:
+  en: "Change summary"
+deerflow.activity.safe:
+  en: "Passed"
+deerflow.activity.current:
+  en: "View current skill"
+deerflow.activity.cancel:
+  en: "Cancel this change"
+deerflow.activity.cancel_confirm:
+  en: "Cancel this change to “%{name}”? Installed skills will remain unchanged."
 deerflow.skills.learning_hint:
-  en: "When skill learning is enabled, all DeerFlow chats contribute new task experiences. The primary model reviews skill packages for safety in the background and publishes them on approval. See evolution history for progress and results."
+  en: "DeerFlow learns from chats. New skills and updates are published automatically after safety review."
 deerflow.skills.my_skills:
   en: "My skills"
 deerflow.skills.history:
   en: "Evolution history"
 deerflow.skills.action_required:
   en: "Needs attention"
-deerflow.skills.action_count:
-  en: "Needs attention · %{count}"
-deerflow.skills.action_unloaded:
-  en: "Needs attention · Not loaded"
 deerflow.skills.manage_sources:
   en: "Manage sources"
 deerflow.skills.hide_feedback:
@@ -3300,9 +3316,9 @@ deerflow.skills.hide_feedback:
 deerflow.skills.chat_feedback:
   en: "Chat feedback and missing skills"
 deerflow.skills.hide_learning:
-  en: "Hide learning and generation details"
+  en: "Hide learning details"
 deerflow.skills.learning:
-  en: "Learning and generation details"
+  en: "Learning details"
 
 deerflow.probe.passed:
   en: "Passed"
@@ -3761,14 +3777,30 @@ deerflow.mcp.back:
   en: "Back to tools"
 deerflow.mcp.add:
   en: "Add server"
-deerflow.mcp.remove:
-  en: "Remove selected server"
+deerflow.mcp.cancel_add:
+  en: "Cancel addition"
+deerflow.mcp.edit:
+  en: "Edit"
+deerflow.mcp.filter:
+  en: "Search by name or transport"
+deerflow.mcp.empty:
+  en: "No MCP servers yet. Add a local program or a remote service to use in chats."
+deerflow.mcp.no_matches:
+  en: "No matching servers"
+deerflow.mcp.to_list:
+  en: "Back to servers"
+deerflow.mcp.remove_hint:
+  en: "Removal takes effect when you save changes."
+deerflow.mcp.confirm_remove:
+  en: "Confirm removal"
+deerflow.mcp.unknown:
+  en: "Unknown type"
 deerflow.mcp.untitled:
   en: "Unnamed server"
 deerflow.mcp.transport:
   en: "Transport"
-deerflow.mcp.switch_hint:
-  en: "Switching clears arguments and credentials for the previous connection."
+deerflow.mcp.choose_hint:
+  en: "Choose stdio for a local program or Streamable HTTP or SSE for a remote service."
 deerflow.mcp.choose:
   en: "Choose program…"
 deerflow.mcp.unnamed_variable:
@@ -5145,15 +5177,15 @@ deerflow.channels.unknown:
 deerflow.channels.disabled:
   en: "Disabled"
 deerflow.channels.verify_wait:
-  en: "Waiting for app credential verification"
+  en: "Verify app"
 deerflow.channels.ready:
-  en: "Persistent connection ready"
+  en: "Link ready"
 deerflow.channels.connection_error:
   en: "Connection error"
 deerflow.channels.connecting:
-  en: "Opening persistent connection"
+  en: "Connecting"
 deerflow.channels.saved_secret:
-  en: "Leave blank to keep the saved secret"
+  en: "Saved. Re-enter to verify again."
 deerflow.channels.login_required:
   en: "Sign in required"
 deerflow.channels.scan_wait:
@@ -5206,6 +5238,82 @@ deerflow.channels.feishu_required:
   en: "Enter the Feishu App ID and App Secret."
 deerflow.channels.hint:
   en: "Channel plugins run independently. Channel permissions can override standard tool approvals. Local tool restrictions still apply."
+deerflow.channels.wechat:
+  en: "WeChat"
+deerflow.channels.list:
+  en: "Channels"
+deerflow.channels.search:
+  en: "Search channels or folders"
+deerflow.channels.location:
+  en: "Channel and working directory"
+deerflow.channels.status:
+  en: "Connection"
+deerflow.channels.policy:
+  en: "Tool access"
+deerflow.channels.actions:
+  en: "Actions"
+deerflow.channels.configure:
+  en: "Configure"
+deerflow.channels.chats:
+  en: "Chats"
+deerflow.channels.to_review:
+  en: "%{count} to review"
+deerflow.channels.to_pair:
+  en: "Pairing needed"
+deerflow.channels.unconfigured:
+  en: "Not set up"
+deerflow.channels.no_workspace:
+  en: "No folder selected"
+deerflow.channels.no_matches:
+  en: "No matching channels"
+deerflow.channels.missing:
+  en: "This channel is no longer available. Select another channel."
+deerflow.channels.legacy:
+  en: "Legacy policy"
+deerflow.channels.edit_title:
+  en: "Configure %{name}"
+deerflow.channels.need_workspace:
+  en: "Choose a working directory first."
+deerflow.channels.change_workspace:
+  en: "Changing the working directory resets tool access and revokes Full Access. Chat history is kept."
+deerflow.channels.disable_notice:
+  en: "Disabling stops channel tasks. Pending deliveries may need review. Credentials, linked accounts and chat history are kept."
+deerflow.channels.disable:
+  en: "Disable channel"
+deerflow.channels.discard:
+  en: "Discard and go back"
+deerflow.channels.cancel_back:
+  en: "Cancel sign-in and go back"
+deerflow.channels.app_help:
+  en: "App permissions and event subscriptions"
+deerflow.channels.app:
+  en: "Feishu app"
+deerflow.channels.enable_connect:
+  en: "Enable and verify app"
+deerflow.channels.enable_scan:
+  en: "Enable and sign in with QR"
+deerflow.channels.scan_start:
+  en: "Sign in with QR"
+deerflow.channels.scan_again:
+  en: "Refresh QR code"
+deerflow.channels.relogin:
+  en: "Sign in again"
+deerflow.channels.enable_login:
+  en: "Enable and sign in"
+deerflow.channels.pair_step:
+  en: "Link your account"
+deerflow.channels.pair_hint:
+  en: "Get a pairing code and send the pairing command in a direct chat with your Feishu bot."
+deerflow.channels.wx_scan_hint:
+  en: "Scan with WeChat and confirm on your phone."
+deerflow.channels.disabled_saved:
+  en: "Channel disabled. Credentials and chat history are kept."
+deerflow.channels.grant_hint:
+  en: "Choosing global settings or read only revokes the local Full Access grant."
+deerflow.channels.short_global:
+  en: "Global"
+deerflow.channels.review_missing:
+  en: "No pending deliveries were found for this account. Refresh the channel status."
 deerflow.channels.refresh:
   en: "Refresh channels"
 deerflow.channels.empty:
@@ -5440,7 +5548,7 @@ deerflow.schedules.will_deliver:
 deerflow.schedules.sent:
   en: "%{title} · Results sent to the original chat"
 deerflow.schedules.see_results:
-  en: "%{title} · View results in Settings → Scheduled tasks"
+  en: "%{title} · View results in Scheduled tasks in the sidebar"
 deerflow.schedules.ack_invalid:
   en: "Unrecognized schedule acknowledgment"
 deerflow.schedules.response_invalid:
@@ -5467,6 +5575,30 @@ deerflow.schedules.chat:
   en: "Scheduled task · %{name}"
 deerflow.schedules.open_failed:
   en: "Could not open the run chat. It may be busy or removed. The task will not run again. %{error}"
+deerflow.schedules.running:
+  en: "Scheduler running"
+deerflow.schedules.count:
+  en: "%{count} tasks"
+deerflow.schedules.auto_refresh:
+  en: "Refreshes every %{seconds}s"
+deerflow.schedules.info:
+  en: "How it works"
+deerflow.schedules.details:
+  en: "Task details"
+deerflow.schedules.hide_details:
+  en: "Hide details"
+deerflow.schedules.daily:
+  en: "Daily at %{time}"
+deerflow.schedules.weekdays:
+  en: "Weekdays at %{time}"
+deerflow.schedules.next_short:
+  en: "Next · %{time}"
+deerflow.schedules.paused_short:
+  en: "Future runs paused"
+deerflow.schedules.last_short:
+  en: "Latest · %{time} · %{status}"
+deerflow.schedules.delete:
+  en: "Delete task…"
 deerflow.schedules.management:
   en: "Manage existing tasks. New tasks use Full Access by default. Existing permissions stay unchanged. Standard tools run without individual approval. Dedicated safety reviews still apply."
 deerflow.schedules.timing:
@@ -5616,14 +5748,8 @@ deerflow.team.name_long:
   en: "Shorten the team name and try again"
 deerflow.team.node_first:
   en: "Configure a node before starting the team coordinator"
-deerflow.team.stopped:
-  en: "Team coordinator stopped"
 deerflow.team.missing:
   en: "Could not find the agent-team executable"
-deerflow.team.started:
-  en: "Team coordinator started (PID %{pid})"
-deerflow.team.attached:
-  en: "Connected to the existing external coordinator"
 deerflow.team.denied:
   en: "Permission request denied"
 deerflow.team.submitted:
@@ -5669,7 +5795,7 @@ deerflow.team.remote_node:
 deerflow.team.local_node:
   en: "Local worker node"
 deerflow.team.no_nodes:
-  en: "Saving will leave no nodes. Add a node before running tasks."
+  en: "No nodes yet. Add a local or remote node to run tasks."
 deerflow.team.concurrency:
   en: "Maximum concurrency must be a positive integer"
 deerflow.team.start_requires_node:
@@ -5705,11 +5831,15 @@ deerflow.team.bridge_required:
 deerflow.team.node_required:
   en: "Enter a node name"
 deerflow.team.node_invalid:
-  en: "Node names cannot contain =, [, ], or line breaks"
+  en: "Use up to 64 letters (A–Z, a–z), digits, dots, underscores or hyphens. Start with a letter or digit."
+deerflow.team.workspace_required:
+  en: "Enter a working directory for this local node."
+deerflow.team.desktop_required:
+  en: "Choose the desktop installation directory in Advanced settings."
 deerflow.team.policy_invalid:
   en: "Choose ask, allow_always, or deny"
 deerflow.team.url_invalid:
-  en: "remote_url must start with http://, https://, ws://, or wss://"
+  en: "Enter an absolute HTTP or HTTPS gateway URL without credentials or a fragment."
 deerflow.team.env_invalid:
   en: "token_env can contain only letters, digits, and underscores"
 deerflow.team.read_config:
@@ -5962,10 +6092,6 @@ deerflow.team.saving:
   en: "Validating and saving team settings…"
 deerflow.team.loading_config:
   en: "Loading team settings…"
-deerflow.team.named_remote:
-  en: "%{name} (remote)"
-deerflow.team.named_local:
-  en: "%{name} (local)"
 deerflow.team.config_paths:
   en: "Nodes and remote hosts · %{path} · Tokens stored in %{token_path}"
 deerflow.team.coordinator_settings:
@@ -5977,31 +6103,75 @@ deerflow.team.callback:
 deerflow.team.max_active:
   en: "Maximum parallel member jobs (max_active)"
 deerflow.team.profiles:
-  en: "Nodes (profiles)"
-deerflow.team.add_local:
-  en: "+ Add local node"
-deerflow.team.add_remote:
-  en: "+ Add remote node"
-deerflow.team.remove_node:
-  en: "Delete selected node"
-deerflow.team.node_details:
-  en: "Selected node"
+  en: "Nodes"
+deerflow.team.add_node:
+  en: "Add node"
+deerflow.team.edit_node:
+  en: "Edit node"
+deerflow.team.node_search:
+  en: "Search names or addresses"
+deerflow.team.local:
+  en: "Local"
+deerflow.team.node_location:
+  en: "Node and location"
+deerflow.team.node_actions:
+  en: "Actions"
+deerflow.team.default_workspace:
+  en: "Default workspace"
+deerflow.team.no_matches:
+  en: "No matching nodes"
+deerflow.team.node_added:
+  en: "New"
+deerflow.team.node_modified:
+  en: "Modified"
+deerflow.team.node_removed:
+  en: "Pending removal"
+deerflow.team.undo_remove:
+  en: "Undo"
+deerflow.team.node_remove_hint:
+  en: "Members using this node will need another node."
+deerflow.team.discard_new_node:
+  en: "Discard this new node?"
+deerflow.team.node_type_locked:
+  en: "Node type is set at creation."
+deerflow.team.rename_hint:
+  en: "Renaming changes the node key. Check existing member bindings."
+deerflow.team.node_advanced:
+  en: "Advanced settings"
+deerflow.team.node_stage_hint:
+  en: "Finish to return to the list, then save all changes."
+deerflow.team.node_done:
+  en: "Done"
+deerflow.team.pending_nodes:
+  en: "Unsaved nodes · %{count}"
+deerflow.team.revert_nodes:
+  en: "Revert node changes"
+deerflow.team.token_keep:
+  en: "Bearer token already set. Leave blank to keep it."
+deerflow.team.token_key_required:
+  en: "Enter the token environment variable name first."
+deerflow.team.token_conflict:
+  en: "Another node has a different pending value for this variable. Use a separate variable."
+deerflow.team.save_start:
+  en: "Save and start coordinator"
+deerflow.team.started_saved:
+  en: "Configuration saved and coordinator started"
 deerflow.team.daemon:
   en: "Local daemon"
 deerflow.team.gateway:
   en: "Remote Gateway"
 deerflow.team.node_name:
-  en: "Node name (profile key)"
+  en: "Node name"
 deerflow.team.node_description:
   en: "Node description"
 deerflow.team.workspace:
-  en: "Working directory (workspace)"
+  en: "Working directory"
 deerflow.team.root:
   en: "desktop_root (optional)"
 deerflow.team.bridge:
   en: "Bridge path (optional)"
 deerflow.team.remote_url:
-  en: "Remote Gateway URL (remote_url)"
+  en: "Gateway URL"
 deerflow.team.local_bridge:
   en: "Local bridge path (leave blank to detect automatically)"
 deerflow.team.token_env:
@@ -6021,11 +6191,11 @@ deerflow.team.copied:
 deerflow.team.default_permissions:
   en: "Default permissions"
 deerflow.team.ask:
-  en: "Ask every time · ask"
+  en: "Ask every time"
 deerflow.team.always:
-  en: "Always allow · allow_always"
+  en: "Always allow"
 deerflow.team.deny:
-  en: "Deny · deny"
+  en: "Deny"
 deerflow.team.always_warning:
   en: "“Always allow” automatically approves all available tool calls on this node, including commands, file operations, and MCP tools."
 deerflow.team.logs:
@@ -6033,7 +6203,7 @@ deerflow.team.logs:
 deerflow.team.discard:
   en: "Discard changes and reload"
 deerflow.team.save_only:
-  en: "Save and validate"
+  en: "Validate and save"
 deerflow.team.save_restart:
   en: "Save and restart coordinator"
 deerflow.team.empty_team:
@@ -6162,72 +6332,16 @@ deerflow.skill_center.missing_result:
   en: "Skill response is missing the original request result"
 deerflow.skill_center.source_mismatch:
   en: "Skill response does not match the requested source"
-deerflow.skill_center.missing_items:
-  en: "Skill list response has no items"
 deerflow.skill_center.page_limit:
   en: "Skill list exceeds the page limit"
-deerflow.skill_center.source_invalid:
-  en: "Invalid source in the skill list"
-deerflow.skill_center.revision_invalid:
-  en: "Invalid publication revision"
 deerflow.skill_center.candidate_invalid:
-  en: "Invalid candidate status"
-deerflow.skill_center.proposal_invalid:
-  en: "Invalid proposal version"
+  en: "Invalid skill activity. Refresh the list."
 deerflow.skill_center.version:
   en: "%{source} / %{name} · Head %{head} · State version %{version}"
-deerflow.skill_center.approved_blocked:
-  en: "Approved · Publication blocked"
-deerflow.skill_center.approved_pending:
-  en: "Approved · Awaiting publication"
-deerflow.skill_center.approved_resume:
-  en: "Approved · Publication needs recovery"
 deerflow.skill_center.published:
   en: "Published"
-deerflow.skill_center.conflict:
-  en: "State conflict · Unpublished"
-deerflow.skill_center.failed:
-  en: "Processing failed · Unpublished"
-deerflow.skill_center.rejected:
-  en: "Rejected"
 deerflow.skill_center.reviewing:
   en: "Safety review in progress"
-deerflow.skill_center.publishing:
-  en: "Safety review passed. Publishing…"
-deerflow.skill_center.waiting_host:
-  en: "Waiting for host status"
-deerflow.skill_center.waiting_evidence:
-  en: "Waiting for independent evidence · Early review is optional"
-deerflow.skill_center.checking:
-  en: "Checking in the background"
-deerflow.skill_center.observing:
-  en: "Waiting for observation of the current version to end"
-deerflow.skill_center.waiting_quota:
-  en: "Waiting for automatic adoption quota"
-deerflow.skill_center.experience_permission:
-  en: "Authorization required for the experience source"
-deerflow.skill_center.scope_confirmation:
-  en: "Confirm scope or trusted test coverage"
-deerflow.skill_center.script_confirmation:
-  en: "Scripts included. Manual confirmation required."
-deerflow.skill_center.improvement:
-  en: "Insufficient improvement or metadata outside scope"
-deerflow.skill_center.change_size:
-  en: "Changes exceed the automatic adoption limit"
-deerflow.skill_center.configuration_changed:
-  en: "Settings changed. Review them before generating again."
-deerflow.skill_center.confirm_source:
-  en: "Confirm source authorization"
-deerflow.skill_center.validation:
-  en: "Validation is incomplete or expired. Review is required. Checks cannot be bypassed."
-deerflow.skill_center.manual:
-  en: "Manual confirmation required"
-deerflow.skill_center.verify_evidence:
-  en: "Check generation or source evidence"
-deerflow.skill_center.unclassified:
-  en: "No host classification yet. Refresh to check."
-deerflow.skill_center.missing_version:
-  en: "Proposal response lacks the observed version or source"
 deerflow.skill_center.pending:
   en: "Operation outcome unconfirmed"
 deerflow.skill_center.manual_receipt:
@@ -6256,56 +6370,8 @@ deerflow.skill_center.retry:
   en: "Retry original action"
 deerflow.skill_center.end_retry:
   en: "Stop retrying and refresh"
-deerflow.skill_center.incomplete:
-  en: "Could not finish"
-deerflow.skill_center.unfinished:
-  en: "Incomplete"
-deerflow.skill_center.proposal_status:
-  en: "Proposal status"
-deerflow.skill_center.updated:
-  en: "%{status} · State version %{version} · Updated %{time}"
 deerflow.skill_center.safety:
   en: "Safety review"
-deerflow.skill_center.past_report:
-  en: "Previous evaluation report"
-deerflow.skill_center.checks:
-  en: "Content check · %{content} · Behavior evaluation · %{behavior} · Rule version %{version}"
-deerflow.skill_center.review_history:
-  en: "Review history"
-deerflow.skill_center.scripts_pending:
-  en: "Script execution has not been verified in isolation"
-deerflow.skill_center.scripts_hint:
-  en: "Publication requires actual script execution in an isolated environment. Wait until that environment is available. Static checks and simulations are insufficient."
-deerflow.skill_center.review_failure:
-  en: "Review failure details"
-deerflow.skill_center.failure_detail:
-  en: "Stage · %{stage} · Reason · %{reason} · Details · %{detail}\nReview response size · %{bytes} bytes. Only a summary is retained. The raw model response is hidden."
-deerflow.skill_center.versions:
-  en: "Candidate and base versions"
-deerflow.skill_center.comparison:
-  en: "Base · %{base}\nCandidate · %{candidate}"
-deerflow.skill_center.builtin_source:
-  en: "Built-in override source"
-deerflow.skill_center.usage:
-  en: "%{details}\nUsage · %{input} input / %{output} output tokens%{estimate}"
-deerflow.skill_center.evidence:
-  en: "Validation evidence"
-deerflow.skill_center.refresh_report:
-  en: "Refresh the behavior evaluation report"
-deerflow.skill_center.refresh_hint:
-  en: "The service or proposal changed. Reselect the current proposal to compare cases."
-deerflow.skill_center.no_report:
-  en: "No structured behavior report"
-deerflow.skill_center.no_comparison:
-  en: "This historical report contains no case comparisons to review."
-deerflow.skill_center.evaluation_incomplete:
-  en: "Behavior evaluation could not finish"
-deerflow.skill_center.compare_hint:
-  en: "No complete comparison between the base and candidate versions. Check the proposal outcome and maintenance job errors."
-deerflow.skill_center.outcome:
-  en: "Proposal outcome"
-deerflow.skill_center.no_evaluation:
-  en: "No behavior evaluation recorded for this proposal."
 deerflow.skill_center.learning_changed:
   en: "Learning permissions or the job version changed. Refresh and review. Newer changes were preserved."
 deerflow.skill_center.learning_unavailable:
@@ -6325,21 +6391,19 @@ deerflow.skill_center.source_changed:
 deerflow.skill_center.unsupported:
   en: "This skill action requires a compatible Eino Go service."
 deerflow.skill_center.gone:
-  en: "Skill or proposal no longer exists. Refresh the catalog."
+  en: "The skill or change is no longer available. Refresh the list."
 deerflow.skill_center.directory_conflict:
-  en: "The target directory differs from the candidate. Keep all files and create a new review version from the current directory."
+  en: "Directory contents changed. Check the skill source."
 deerflow.skill_center.source_unsafe:
   en: "The source directory could not be read safely or its structure is invalid. No files were overwritten."
 deerflow.skill_center.files_changed:
-  en: "Files changed while being read. Wait for editing to finish, then check again."
+  en: "Source files changed during the check. Try again after editing."
 deerflow.skill_center.credentials:
-  en: "Possible credentials found. Nothing was sent to the review model and no files were changed. Move credentials to external environment settings before reviewing again. Keep the original configuration."
+  en: "The source may contain credentials. Remove sensitive information first."
 deerflow.skill_center.operation_failed:
   en: "Could not manage skills. Refresh and try again."
 deerflow.skill_center.invalid_response:
   en: "Invalid skill management response. %{error}"
-deerflow.skill_center.rollback:
-  en: "Restore %{source} / %{name} from state version %{version} to revision %{revision} and create a new revision. Existing tasks keep their original snapshots."
 deerflow.skill_center.toggled:
   en: "Skill status saved. Changes apply to new tasks."
 deerflow.skill_center.removed:
@@ -6349,11 +6413,11 @@ deerflow.skill_center.checked:
 deerflow.skill_center.export_retry:
   en: "Export check and retry submitted. Refresh details to see the result."
 deerflow.skill_center.queued:
-  en: "Generation queued. Refresh jobs to check progress. Review and automatic patch rules apply to publication."
+  en: "Skill generation started. The change will publish automatically after safety review."
 deerflow.skill_center.cancelled:
-  en: "Generation job cancelled. Model usage already incurred counts toward the maintenance quota."
+  en: "Skill change cancelled."
 deerflow.skill_center.feedback_done:
-  en: "Feedback confirmed. Refresh to check the revision and attribution. Enabled discovery and publication monitoring can use valid evidence."
+  en: "Feedback saved."
 deerflow.skill_center.missing_done:
   en: "Missing skill report confirmed. Refresh to check its revision."
 deerflow.skill_center.sharing_updated:
@@ -6364,90 +6428,20 @@ deerflow.skill_center.learning_cancelled:
   en: "Learning job cancellation confirmed. Maintenance usage already incurred is retained."
 deerflow.skill_center.retry_extraction:
   en: "Experience extraction queued again with the original attempt count, deadline, and usage."
-deerflow.skill_center.refreshed:
-  en: "Skill status refreshed."
-deerflow.skill_center.installed:
-  en: "Installed skills"
-deerflow.skill_center.installed_hint:
-  en: "Enabling, disabling, and deleting take effect immediately. Deleted skills are excluded from new tasks. Existing tasks keep their original snapshots."
-deerflow.skill_center.refresh:
-  en: "Refresh current list"
-deerflow.skill_center.deleted_history:
-  en: "Deleted skills"
-deerflow.skill_center.search:
-  en: "Search skills"
-deerflow.skill_center.search_hint:
-  en: "Matches any part of a skill name, ignoring case. Leave blank to list all current skills. Deleted skills are excluded."
-deerflow.skill_center.refresh_catalog:
-  en: "Catalog refresh required"
-deerflow.skill_center.catalog_changed:
-  en: "Service or publication status changed. Refresh the catalog before changing pages."
-deerflow.skill_center.page:
-  en: "Catalog version %{version} · Page %{page}"
-deerflow.skill_center.sources:
-  en: "%{count} items on this page · %{sources} configured sources"
-deerflow.skill_center.deleted:
-  en: "· Deleted"
-deerflow.skill_center.enabled:
-  en: "· Enabled"
-deerflow.skill_center.disabled:
-  en: "· Disabled"
-deerflow.skill_center.not_loaded:
-  en: "Skill catalog not loaded"
-deerflow.skill_center.load_hint:
-  en: "Start the service and select Refresh to load its published skills."
-deerflow.skill_center.back:
-  en: "Back to list / Hide details"
 deerflow.skill_center.metadata:
   en: "%{name} · State version %{version} · %{kind}%{source}"
 deerflow.skill_center.builtin:
   en: "Built-in skill"
-deerflow.skill_center.managed:
-  en: " · Managed source"
-deerflow.skill_center.description:
-  en: "Description"
-deerflow.skill_center.current:
-  en: "Current content version"
-deerflow.skill_center.override:
-  en: "Built-in override"
-deerflow.skill_center.base_revision:
-  en: "Based on version %{base}. Original distribution files remain read only."
-deerflow.skill_center.history:
-  en: "Skill version history"
-deerflow.skill_center.refresh_details:
-  en: "Refresh details"
-deerflow.skill_center.disable:
-  en: "Disable skill"
-deerflow.skill_center.enable:
-  en: "Enable skill"
 deerflow.skill_center.delete:
   en: "Delete skill"
 deerflow.skill_center.check_source:
   en: "Check source changes"
 deerflow.skill_center.export_again:
   en: "Retry export"
-deerflow.skill_center.draft_hint:
-  en: "Resolve the configuration draft before changing skill status."
 deerflow.skill_center.source_check:
   en: "Source changes"
-deerflow.skill_center.truncated:
-  en: "Differences truncated"
-deerflow.skill_center.truncated_hint:
-  en: "The report shows up to 100 file differences."
-deerflow.skill_center.export_status:
-  en: "Export status"
-deerflow.skill_center.attempts:
-  en: "%{status} · Attempts · %{count} · %{detail}"
-deerflow.skill_center.export_view:
-  en: "Export view"
-deerflow.skill_center.unwritable:
-  en: "Export directory temporarily unavailable for writing"
 deerflow.skill_center.retry_export:
   en: "The published version remains available. Check the directory and retry the export."
-deerflow.skill_center.select:
-  en: "Select a skill to view details"
-deerflow.skill_center.storage_hint:
-  en: "The published version in SQLite is active. External directories are import sources. Failed exports do not affect published skills."
 deerflow.skill_center.unchanged:
   en: "Unchanged"
 deerflow.skill_center.modified:
@@ -6464,313 +6458,29 @@ deerflow.skill_center.synced:
   en: "Synced"
 deerflow.skill_center.sync_failed:
   en: "Sync failed"
-deerflow.skill_center.no_catalog_version:
-  en: "Catalog version missing from the result"
-deerflow.skill_center.rollback_mismatch:
-  en: "Rollback result does not match the request"
-deerflow.skill_center.review_mismatch:
-  en: "Review retry does not match the original proposal"
-deerflow.skill_center.directory_invalid:
-  en: "Invalid directory review result"
-deerflow.skill_center.publish_mismatch:
-  en: "Publication retry does not match the original approval"
-deerflow.skill_center.request_mismatch:
-  en: "Review result does not match the request"
 
-deerflow.auto_patch.invalid_options:
-  en: "Invalid automatic patch observation settings"
-deerflow.auto_patch.policy:
-  en: "Up to %{lines} lines changed · Observe for %{hours} hours · At least %{samples} valid samples · Revert after quality failures in %{failures} independent tasks"
-deerflow.auto_patch.receipt_invalid:
-  en: "Invalid maintenance readiness receipt"
-deerflow.auto_patch.ready:
-  en: "Ready"
-deerflow.auto_patch.partial:
-  en: "Partially available"
-deerflow.auto_patch.unavailable:
-  en: "Automatic evolution is temporarily unavailable"
-deerflow.auto_patch.readiness:
-  en: "Automatic adoption · %{state} · Catalog version %{version}\n%{ready} of %{total} installed targets meet the basic requirements for automatic patches. %{uncovered} managed targets lack trusted coverage.\n%{pending} candidates are pending across authorized sources. %{counts}%{policy}Candidates still need to pass the current source, evaluation, and version checks. %{reason}"
-deerflow.auto_patch.counts:
-  en: "%{a} need attention, %{w} under review or waiting. "
-deerflow.auto_patch.both:
-  en: "New and existing skills are adopted automatically after validation."
-deerflow.auto_patch.not_ready:
-  en: "Automatic adoption is unavailable. Check the background service."
-deerflow.auto_patch.coverage:
-  en: "Trusted evaluation coverage is missing. The host will expand evaluations as new trusted task evidence arrives."
-deerflow.auto_patch.waiting:
-  en: "Some targets are waiting for evidence or a suitable environment. Check the reasons for details."
-deerflow.auto_patch.none:
-  en: "No eligible installed targets yet. Candidates will be created and validated automatically when new tasks provide enough evidence."
-deerflow.auto_patch.reason:
-  en: "Service reported %{code}. Use this code to investigate."
-deerflow.auto_patch.source_invalid:
-  en: "Invalid learning source for automatic patch"
-deerflow.auto_patch.verified_at_publish:
-  en: "Verified at publication only. Current authorization is unconfirmed."
-deerflow.auto_patch.revoked:
-  en: "Source revoked. Awaiting withdrawal."
-deerflow.auto_patch.source_unavailable:
-  en: "Source link unavailable. Excluded from quality assessment."
-deerflow.auto_patch.unknown_source:
-  en: "Unknown learning source status for automatic patch"
-deerflow.auto_patch.learning:
-  en: "\nLearning source · %{state}\nDiscovery %{discovery} · Generation %{job}\nPattern %{pattern} revision %{revision} · Match %{match_id}\nSource evidence digest %{digest}\nObservation counts verifiable outcomes and explicit quality feedback. Experience summaries do not count as quality votes."
-deerflow.auto_patch.invalid_status:
-  en: "Invalid automatic patch status"
 deerflow.auto_patch.auto_publish:
   en: "Publish automatically after safety review"
-deerflow.auto_patch.online:
-  en: "Automatic publication worker online"
-deerflow.auto_patch.offline:
-  en: "Automatic publication worker stopped"
-deerflow.auto_patch.daily:
-  en: "UTC %{day} · Published %{publications} times"
-deerflow.auto_patch.adoption_ready:
-  en: "Automatic adoption · Ready"
-deerflow.auto_patch.adoption_partial:
-  en: "Automatic adoption · Partially available"
-deerflow.auto_patch.workers:
-  en: "Automatic publication · %{enabled} · Background worker · %{worker} (availability does not indicate publication activity)"
 deerflow.auto_patch.disabled:
   en: "Disabled"
 deerflow.auto_patch.running:
   en: "Online"
 deerflow.auto_patch.stopped:
   en: "Stopped"
-deerflow.auto_patch.summary:
-  en: "UTC %{day} · Published %{publications} times · %{count} observation records\n%{policy}%{maintenance}%{error}\n%{coverage}"
-deerflow.auto_patch.no_policy:
-  en: "Observation policy unavailable"
-deerflow.auto_patch.maintenance_off:
-  en: "\nThe service is not maintaining observations. Existing records are kept. Check the service status."
-deerflow.auto_patch.last_error:
-  en: "\nLatest error · %{error}"
-deerflow.auto_patch.no_coverage:
-  en: "Target coverage receipt unavailable. Automatic maintenance readiness is unconfirmed."
-deerflow.auto_patch.page_limit:
-  en: "Observation records exceed the page limit"
-deerflow.auto_patch.invalid_observation:
-  en: "Invalid observation proposal or source"
-deerflow.auto_patch.invalid_counts:
-  en: "Invalid observation version, time, or count"
-deerflow.auto_patch.observing:
-  en: "Observing"
-deerflow.auto_patch.stable:
-  en: "Stable"
-deerflow.auto_patch.passed:
-  en: "Previous observation passed"
-deerflow.auto_patch.withdrawn:
-  en: "No longer distributed"
-deerflow.auto_patch.insufficient:
-  en: "Observation ended with insufficient evidence"
-deerflow.auto_patch.rolled_back:
-  en: "Rolled back automatically"
-deerflow.auto_patch.superseded:
-  en: "Superseded by a later version"
-deerflow.auto_patch.unknown_status:
-  en: "Unknown automatic patch observation status"
-deerflow.auto_patch.valid:
-  en: "Validation is current for this environment"
-deerflow.auto_patch.environment_changed:
-  en: "Validation environment changed"
-deerflow.auto_patch.rechecking:
-  en: "Revalidating in the current environment"
-deerflow.auto_patch.awaiting:
-  en: "Waiting for trusted validation evidence"
-deerflow.auto_patch.validation_down:
-  en: "Validation service temporarily unavailable"
-deerflow.auto_patch.history:
-  en: "Historical validation record"
-deerflow.auto_patch.unknown_environment:
-  en: "Unknown validation environment status"
-deerflow.auto_patch.invalid_environment:
-  en: "Invalid validation environment identity"
-deerflow.auto_patch.observation:
-  en: "Proposal %{proposal} · Published revision %{revision} · Baseline revision %{base}\nPublished version %{head} · State version %{version}\nValidation · %{verification}\nStart %{start} · End %{end} · Updated %{updated}\nValid successes %{successes} · Total quality failures %{failures} · Consecutive failures %{consecutive} · Excluded %{excluded}\n%{source}%{rollback}%{reason}%{detail}"
-deerflow.auto_patch.rollback:
-  en: "\nRollback revision %{revision}"
-deerflow.auto_patch.details:
-  en: "\nReason · %{reason}"
-deerflow.auto_patch.unknown_query:
-  en: "Unknown automatic patch query"
-deerflow.auto_patch.publication:
-  en: "Automatic publication"
-deerflow.auto_patch.policy_hint:
-  en: "New and updated skills publish automatically after safety review. View review and publication results in the proposal details."
 deerflow.auto_patch.unsupported:
   en: "Unavailable in the current service"
-deerflow.auto_patch.upgrade:
-  en: "Update the service to view automatic adoption status."
-deerflow.auto_patch.refresh:
-  en: "Refresh adoption status"
-deerflow.auto_patch.refresh_history:
-  en: "Refresh observation history"
-deerflow.auto_patch.empty:
-  en: "No observation history"
-deerflow.auto_patch.legacy:
-  en: "This list keeps observation and withdrawal records from earlier publication workflows."
 
-deerflow.behavior.first_selection:
-  en: "First selection from metadata only · %{selection} · Target %{target} · Catalog digest %{digest} (first 16 SHA-256 characters). No skill content was loaded or tools run. Quality is unconfirmed."
-deerflow.behavior.no_skill:
-  en: "No skill selected"
-deerflow.behavior.assertion:
-  en: "Assertion failed"
-deerflow.behavior.timeout:
-  en: "Execution timed out"
-deerflow.behavior.waiting:
-  en: "Waiting for maintenance resources"
-deerflow.behavior.cancelled:
-  en: "Execution cancelled"
-deerflow.behavior.model_failed:
-  en: "Model call failed"
-deerflow.behavior.limit:
-  en: "Execution step limit reached"
-deerflow.behavior.fixture_mismatch:
-  en: "Unexpected fixture call"
-deerflow.behavior.fixture_failed:
-  en: "Fixture tool failed"
-deerflow.behavior.isolation:
-  en: "Isolated environment unavailable"
-deerflow.behavior.failed:
-  en: "Failed (%{error})"
-deerflow.behavior.regressed:
-  en: "Regression"
-deerflow.behavior.improved:
-  en: "Improved"
-deerflow.behavior.both_passed:
-  en: "Both passed"
-deerflow.behavior.both_failed:
-  en: "Both failed"
-deerflow.behavior.missing_report:
-  en: "Report missing for behavior report digest"
-deerflow.behavior.oversize:
-  en: "Behavior evaluation report exceeds the size limit"
-deerflow.behavior.identity_mismatch:
-  en: "Behavior report does not match the proposal version or evaluation identity"
-deerflow.behavior.invalid_counts:
-  en: "Invalid case count or usage in the behavior report"
-deerflow.behavior.invalid_case:
-  en: "Missing valid case result or output digest"
-deerflow.behavior.trigger_mismatch:
-  en: "Trigger selection evidence conflicts with the host’s positive or negative label"
-deerflow.behavior.missing_selection:
-  en: "Trigger assertion lacks an actual selection record"
-deerflow.behavior.repeat_mismatch:
-  en: "Inconsistent case type or repeat count"
-deerflow.behavior.trigger_incomplete:
-  en: "Trigger evaluation requires positive and negative cases and separate scoring rules"
-deerflow.behavior.summary_mismatch:
-  en: "Behavior summary does not match individual case results"
-deerflow.behavior.case:
-  en: "%{case_id} · %{kind} case · Run %{run} · %{status}"
-deerflow.behavior.targeted:
-  en: "Targeted"
-deerflow.behavior.positive:
-  en: "Positive trigger"
-deerflow.behavior.negative:
-  en: "Negative trigger"
-deerflow.behavior.regression:
-  en: "Regression"
-deerflow.behavior.comparison:
-  en: "Base · %{base} · Candidate · %{candidate}\nOutput SHA-256 digest · Base %{base_hash} · Candidate %{candidate_hash}%{selection}"
-deerflow.behavior.base:
-  en: "\nBase %{value}"
-deerflow.behavior.candidate:
-  en: "\nCandidate %{value}"
-deerflow.behavior.title:
-  en: "Trusted case evaluation · %{status}"
-deerflow.behavior.summary:
-  en: "Suite %{suite} · Targeted cases %{target} · Regression cases %{regressions}\nPositive triggers %{positive} · Negative triggers %{negative} (metadata only)\nBase and candidate comparisons %{total} · Improvements %{improved} · Regressions %{regressed}"
-deerflow.behavior.identity:
-  en: "Evaluation %{evaluation}\nSuite digest %{suite}\nScoring rules %{scoring}\nBehavior runner identity %{runner}\nReport digest %{report}"
-deerflow.behavior.usage:
-  en: "Model calls %{models} · Fixture tool calls %{tools} · Elapsed %{elapsed} ms\n%{input} input / %{output} output tokens%{estimate}. Usage is recorded separately."
-deerflow.behavior.scoring:
-  en: "Evaluation identity and scoring rules"
-deerflow.behavior.usage_title:
-  en: "Evaluation usage"
-deerflow.behavior.cases:
-  en: "Base and candidate comparison by case"
-deerflow.behavior.hint:
-  en: "Content cases use trusted fixture tools. Trigger cases use only names and descriptions and record the first skill selection without loading content or running tools. Digests show the first 16 characters. Results cover the current host suite only. Real task quality remains unverified."
 
-deerflow.inspector.changed:
-  en: "Proposal changed. Refresh to continue."
-deerflow.inspector.expired:
-  en: "Behavior details request expired"
-deerflow.inspector.invalid_action:
-  en: "Invalid detail action"
-deerflow.inspector.unknown_action:
-  en: "Unknown behavior detail action"
-deerflow.inspector.oversize:
-  en: "Behavior details exceed the size limit"
-deerflow.inspector.invalid_identity:
-  en: "Invalid behavior details identity or status"
-deerflow.inspector.job_changed:
-  en: "Behavior job identity changed or its status moved backwards"
-deerflow.inspector.limit:
-  en: "Too many behavior cases"
-deerflow.inspector.invalid_variant:
-  en: "Invalid case version type"
-deerflow.inspector.invalid_result:
-  en: "Invalid or duplicate behavior case result"
-deerflow.inspector.metadata:
-  en: "Metadata trigger evidence cannot claim tool execution or a fabricated target"
-deerflow.inspector.case:
-  en: "%{case_id} · %{version} · Run %{run} · %{status}"
-deerflow.inspector.base:
-  en: "Base version"
-deerflow.inspector.candidate:
-  en: "Candidate version"
-deerflow.inspector.details:
-  en: "Stop reason %{status}%{error}\nAssertions · %{checks}\nModel calls %{models} · Fixture tools %{tools} · %{input} input / %{output} output tokens%{estimate} · %{elapsed} ms\nOutput digest %{output_hash} · Trace digest %{trace_hash} (first 16 SHA-256 characters)%{selection}"
-deerflow.inspector.mismatch:
-  en: "Behavior report does not match the job"
-deerflow.inspector.job:
-  en: "Behavior maintenance job · %{job} · Attempt %{attempt} · State version %{version}"
 deerflow.inspector.pending:
   en: "Waiting to run"
 deerflow.inspector.retry:
   en: "Waiting to retry"
 deerflow.inspector.blocked:
   en: "Waiting for conditions to change"
-deerflow.inspector.identity:
-  en: "Evaluation %{evaluation}\nMaintenance job %{job}\nSuite %{suite}\nRunner identity %{runner}"
-deerflow.inspector.no_suite:
-  en: "No case suite linked to this target"
-deerflow.inspector.summary:
-  en: "Content review · %{status} · %{count} case results saved across versions. %{result}%{outcome}%{next}"
-deerflow.inspector.incomplete:
-  en: "Incomplete"
-deerflow.inspector.partial:
-  en: "Full report pending. Partial results cannot establish a pass."
-deerflow.inspector.complete:
-  en: "Full report available. Refresh the proposal for the latest review status."
-deerflow.inspector.outcome:
-  en: "\nOutcome · %{outcome}"
-deerflow.inspector.next:
-  en: "\nNext attempt · %{time}"
-deerflow.inspector.refresh_first:
-  en: "Refresh behavior details first"
-deerflow.inspector.receipt_mismatch:
-  en: "Receipt does not match the proposal"
-deerflow.inspector.receipt_limit:
-  en: "Receipts exceed the page limit"
-deerflow.inspector.invalid_receipt:
-  en: "Invalid maintenance receipt identity or usage"
 deerflow.inspector.receipt:
   en: "#%{sequence} · %{stage} · Attempt %{attempt} · %{status}"
 deerflow.inspector.generation:
   en: "Generation"
-deerflow.inspector.review:
-  en: "Quality review"
-deerflow.inspector.evaluation:
-  en: "Behavior evaluation"
-deerflow.inspector.usage:
-  en: "%{charged} tokens charged · %{estimate} estimated · %{input} input / %{output} output · %{status}%{source}"
 deerflow.inspector.estimated:
   en: "Estimated"
 deerflow.inspector.settled:
@@ -6779,38 +6489,12 @@ deerflow.inspector.conservative:
   en: " (conservative estimate)"
 deerflow.inspector.provider:
   en: " (provider usage)"
-deerflow.inspector.cursor_mismatch:
-  en: "Maintenance receipt cursor mismatch"
-deerflow.inspector.page_limit:
-  en: "Maintenance receipt page limit reached"
-deerflow.inspector.cursor_changed:
-  en: "Maintenance receipt cursor changed. Refresh to continue."
-deerflow.inspector.refresh:
-  en: "Refresh evaluation details"
-deerflow.inspector.refresh_proposal:
-  en: "Refresh proposal validation"
-deerflow.inspector.no_record:
-  en: "No behavior evaluation"
-deerflow.inspector.absent:
-  en: "No evaluation job was created for this proposal. Completed content reviews are still available above."
-deerflow.inspector.job_identity:
-  en: "Evaluation job identity"
-deerflow.inspector.previous_case:
-  en: "Previous cases"
-deerflow.inspector.next_case:
-  en: "Next cases"
-deerflow.inspector.receipts:
-  en: "Maintenance usage receipts"
-deerflow.inspector.receipt_hint:
-  en: "Generation, content review, and behavior evaluation can share a job. Actual usage is recorded separately for each."
 deerflow.inspector.refresh_receipts:
   en: "Refresh receipts"
 deerflow.inspector.previous_receipt:
   en: "Previous receipts"
 deerflow.inspector.next_receipt:
   en: "Next receipts"
-deerflow.inspector.no_receipts:
-  en: "No maintenance receipts on this page"
 deerflow.inspector.last_page:
   en: "The model may not have been called yet, or you may have reached the last page."
 
@@ -6834,8 +6518,6 @@ deerflow.discovery.unknown_type:
   en: "Unknown discovery type"
 deerflow.discovery.invalid_record:
   en: "Invalid discovery identity, status, or evidence"
-deerflow.discovery.draft_invalid:
-  en: "A draft under review cannot claim a different trigger or manual creation retry"
 deerflow.discovery.invalid_retry:
   en: "Invalid source for manual creation retry"
 deerflow.discovery.retry_authorization:
@@ -6880,8 +6562,6 @@ deerflow.discovery.record:
   en: "Discovery %{id} · %{trigger}\nGeneration job %{job} · %{status}\nProposal %{proposal} · Base state version %{version} · Independent task sources %{count}\n%{detail}"
 deerflow.discovery.not_generated:
   en: "Not generated yet"
-deerflow.discovery.legacy:
-  en: "Legacy draft. Only the original drafting authorization remains."
 deerflow.discovery.automatic:
   en: "Generated automatically. Candidates publish after passing safety review."
 deerflow.discovery.unknown_query:
@@ -6978,7 +6658,7 @@ deerflow.feedback.unknown_action:
 deerflow.feedback.title:
   en: "Skill usage evidence and feedback"
 deerflow.feedback.hint:
-  en: "Revised feedback for the same task and skill version replaces the previous judgment. “Needs improvement” may inform background generation. Explicit quality feedback is used for post-publication monitoring. The host verifies attribution and evidence."
+  en: "Only your latest feedback on this skill for this task is used. Marking it as needing improvement can help DeerFlow update the skill."
 deerflow.feedback.refresh_signals:
   en: "Refresh all signals"
 deerflow.feedback.refresh_required:
@@ -7139,9 +6819,9 @@ deerflow.generation.page_limit:
 deerflow.generation.cursor_changed:
   en: "Receipt cursor changed. Refresh to continue."
 deerflow.generation.title:
-  en: "Generate skill candidates in the background"
+  en: "Generate a skill"
 deerflow.generation.hint:
-  en: "Generation requests use the primary model and record usage. New and updated skills are adopted automatically after host validation."
+  en: "The primary model creates or updates a skill. It is published automatically after the security review passes."
 deerflow.generation.refresh:
   en: "Refresh generation capabilities"
 deerflow.generation.unconfirmed_service:
@@ -7179,7 +6859,7 @@ deerflow.generation.unpublished:
 deerflow.generation.override:
   en: " · Built-in override"
 deerflow.generation.submit:
-  en: "Generate candidate"
+  en: "Start generation"
 deerflow.generation.incomplete:
   en: "Incomplete input"
 deerflow.generation.input_hint:
@@ -7207,7 +6887,7 @@ deerflow.generation.result:
 deerflow.generation.auto_source:
   en: "Automatically selected source"
 deerflow.generation.discovery:
-  en: "Discovery record %{id}. Check the discovery list for triggers and evidence. Publication follows review and automatic patch rules."
+  en: "Discovery %{id}. Open the discovery list to see which tasks prompted this change."
 deerflow.generation.deadline:
   en: "Job deadline"
 deerflow.generation.next_attempt:
@@ -7222,10 +6902,6 @@ deerflow.generation.cancel:
   en: "Cancel generation job"
 deerflow.generation.cancel_title:
   en: "About cancellation"
-deerflow.generation.cancel_hint:
-  en: "Stop this job and any unfinished candidate review. Prior maintenance usage and published versions are kept."
-deerflow.generation.review:
-  en: "View candidate and review"
 deerflow.generation.empty_receipts:
   en: "No call receipts on this page"
 deerflow.generation.usage:
@@ -7237,7 +6913,7 @@ deerflow.generation.generating:
 deerflow.generation.reviewing:
   en: "Review"
 deerflow.generation.submitted:
-  en: "Submitted for proposal processing"
+  en: "Security review completed"
 deerflow.generation.unknown_stage:
   en: "Unknown stage"
 deerflow.generation.waiting:
@@ -7451,14 +7127,6 @@ deerflow.learning.cancel:
   en: "Cancel learning job"
 deerflow.learning.cancel_hint:
   en: "Stop this learning job and discard late output. Prior usage, saved history, and published skills are kept."
-deerflow.learning.adoption:
-  en: "Candidate validation and adoption"
-deerflow.learning.adoption_hint:
-  en: "Candidates are generated and validated automatically. Review sources, version differences, and validation results. Delays show missing evidence or runtime requirements. Adoption follows successful validation."
-deerflow.learning.view_sources:
-  en: "View discovery sources"
-deerflow.learning.view_candidates:
-  en: "View candidates and validation"
 
 deerflow.learning_diagnostics.invalid_counts:
   en: "Invalid learning queue statistics"
@@ -7900,54 +7568,6 @@ deerflow.missing.capability:
 deerflow.missing.detail:
   en: "%{summary}\n%{status} · Operator report · Attribution unassessed%{redacted}"
 
-deerflow.publication.installed:
-  en: "Proposal published and installed. Check the skill details to see if it is enabled."
-deerflow.publication.pending:
-  en: "Approval saved. Publication is pending. Retry the original publication request without another review."
-deerflow.publication.recover:
-  en: "Approval saved. Retry the original publication to recover the unfinished transaction. Keep source files intact."
-deerflow.publication.conflict:
-  en: "Candidate approved but unpublished. The target directory has different or extra files. Create a new review version from the current directory."
-deerflow.publication.changed:
-  en: "The approved base version changed. The existing skill was preserved. Prepare a proposal based on the current version."
-deerflow.publication.blocked:
-  en: "Approval recorded. Publication blocked. Check the error and source directory before changing any files."
-deerflow.publication.published:
-  en: "Proposal approved and published."
-deerflow.publication.unconfirmed:
-  en: "Publication unconfirmed. Check the proposal status."
-deerflow.publication.confirm:
-  en: "Confirm publication"
-deerflow.publication.expired:
-  en: "Candidate content was removed under the retention policy. Audit records remain. This version cannot be restored or published."
-deerflow.publication.automatic:
-  en: "New and updated skills publish automatically after passing safety review."
-deerflow.publication.managed:
-  en: "The host validates and adopts this candidate automatically. Review evidence and reasons for delays, or withdraw this candidate."
-deerflow.publication.obsolete:
-  en: "This obsolete proposal cannot be published or rejected again. Reviewing the current directory creates a new candidate. The old proposal stays closed."
-deerflow.publication.failed:
-  en: "This proposal failed validation and cannot be published. Check the cause, fix it, and submit a new candidate."
-deerflow.publication.rejected:
-  en: "This proposal was rejected and cannot be published or rejected again."
-deerflow.publication.checking:
-  en: "Checks are in progress. You can reject this candidate, but publication must wait. Refresh later to see results."
-deerflow.publication.ready:
-  en: "All required checks passed. Confirming publication starts installation immediately. No separate import is needed."
-deerflow.publication.done:
-  en: "This proposal was published. No further confirmation is needed."
-deerflow.publication.verify:
-  en: "Check the current proposal status. Publication requires completed checks."
-deerflow.publication.credentials:
-  en: "No new candidate created. Possible credentials were found in the directory. Nothing was sent to the review model and original files were preserved. Move real credentials to environment variables or secure settings outside the skill package and update how the skill reads them. Refresh this proposal and review again. Do not simply delete configuration files or paste secrets into review content."
-deerflow.publication.invalid_source:
-  en: "No new candidate created. The source directory was unsafe to read or had an invalid structure. Original files were preserved. Fix the issue, refresh, and try again."
-deerflow.publication.source_changed:
-  en: "No new candidate created. Files changed while being read. Finish editing, refresh this proposal, and try again."
-deerflow.publication.unknown:
-  en: "No new candidate confirmed. Source, permissions, or proposal version changed. Refresh to check the current status."
-deerflow.publication.error:
-  en: "New candidate unconfirmed. Check the error. If the outcome is unknown, retry only the original request to verify it. Do not publish the old proposal as a new candidate."
 
 deerflow.skill_contract.cursor_long:
   en: "Page cursor too long"
@@ -8004,7 +7624,7 @@ deerflow.error.mcp_json:
 deerflow.error.mcp_fields:
   en: "Invalid session MCP server configuration. Check the transport type and its fields."
 deerflow.error.mcp_count:
-  en: "You can configure up to 8 session MCP servers"
+  en: "The connected service rejected the number of MCP servers"
 deerflow.error.mcp_name:
   en: "A session MCP server name is empty, duplicated, or invalid"
 deerflow.error.mcp_command:

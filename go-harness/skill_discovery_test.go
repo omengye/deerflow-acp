@@ -434,13 +434,12 @@ func TestSkillDiscoverySDKAndAuthenticatedManagement(t *testing.T) {
 		wire.wire(fields, "invalid_request", nil)
 	}
 	wire.wire(map[string]any{"operation": "skill.discovery.run"}, "unsupported_operation", nil)
-	var capability struct {
-		Capabilities map[string]bool `json:"capabilities"`
+	var generationStatus harness.SkillGenerationStatus
+	wire.wire(map[string]any{"operation": "skill.generation.status"}, "", &generationStatus)
+	if !generationStatus.Enabled {
+		t.Fatal("generation capability is missing")
 	}
-	wire.wire(map[string]any{"operation": "proposal.history"}, "", &capability)
-	if !capability.Capabilities["discovery"] || !capability.Capabilities["generation"] || capability.Capabilities["probation"] {
-		t.Fatalf("discovery capability is missing or overclaimed: %+v", capability.Capabilities)
-	}
+	wire.wire(map[string]any{"operation": "proposal.history"}, "unsupported_operation", nil)
 	wire.wire(map[string]any{"operation": "skill.discovery.list", "source_id": "unconfigured"}, "permission_denied", nil)
 	cancelled, stop := context.WithCancel(ctx)
 	stop()

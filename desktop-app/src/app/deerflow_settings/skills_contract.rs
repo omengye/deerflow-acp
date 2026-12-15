@@ -204,7 +204,7 @@ mod tests {
     fn refreshing_current_page_preserves_filters_and_navigation() {
         let mut nav = PageNav::default();
         assert!(nav.current_request().is_none());
-        let first = json!({"operation":"proposal.list", "status":"pending_review", "needs_attention":true, "source_id":"local", "name":"test", "limit":20});
+        let first = json!({"operation":"skill.activity.list", "status":"active", "source_id":"local", "name":"test", "limit":20});
         nav.accept(&first, "next", "cursor").unwrap();
         assert_eq!(nav.current_request(), Some(first.clone()));
         let second = nav.request(true).unwrap();

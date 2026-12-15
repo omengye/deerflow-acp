@@ -183,9 +183,6 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 			return nil, err
 		}
 		return data, nil
-	case "skill.auto_patch.status", "skill.auto_patch.list":
-		data, err := c.managementAutoPatch(ctx, request)
-		return data, proposalManagementError(err)
 	case "skill.discovery.status", "skill.discovery.list":
 		data, err := c.managementDiscovery(ctx, request)
 		return data, proposalManagementError(err)
@@ -213,7 +210,7 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 	case "skill.recovery.plan", "skill.recovery.apply":
 		data, err := c.managementSkillRecovery(ctx, request)
 		return data, proposalManagementError(err)
-	case "skill.list", "skill.get", "skill.set_enabled", "skill.delete", "skill.imports.refresh", "skill.export.retry":
+	case "skill.activity.list", "skill.activity.get", "skill.list", "skill.get", "skill.set_enabled", "skill.delete", "skill.imports.refresh", "skill.export.retry":
 		data, err := c.managementSkills(ctx, request)
 		return data, proposalManagementError(err)
 	case "skill.edits.list", "skill.edits.reconcile":
@@ -221,12 +218,6 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		return data, proposalManagementError(err)
 	case "skill.publications.list", "skill.publications.reconcile":
 		data, err := c.managementSkillPublications(ctx, request)
-		return data, proposalManagementError(err)
-	case "proposal.behavior", "proposal.behavior.receipts":
-		data, err := c.managementBehavior(ctx, request)
-		return data, proposalManagementError(err)
-	case "proposal.list", "proposal.get", "proposal.approve", "proposal.reject", "proposal.history", "proposal.rollback", "proposal.source_review", "proposal.publish_retry", "proposal.review_retry", "proposal.submit":
-		data, err := c.managementProposals(ctx, request)
 		return data, proposalManagementError(err)
 	case "daemon.status", "daemon.drain", "daemon.resume":
 		if len(request.Fields) != 1 {

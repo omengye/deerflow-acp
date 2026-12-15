@@ -1,3 +1,5 @@
+mod node_settings;
+
 use super::super::composer::{
     composer_card, composer_controls, composer_send_button, composer_spinner_button,
     composer_stack, composer_stop_button, composer_toolbar,
@@ -8,7 +10,6 @@ use super::{
     ConfigEditor, MAX_TEAM_MEMBERS, ProcessDrawerMode, TeamComposerAction, TeamConfirm,
     team_process_drawer_mode,
 };
-use super::config_file::{CommandShell, gateway_command_preview};
 use super::supervisor::ServeState;
 
 use crate::ui::ActivationExt;
@@ -238,7 +239,7 @@ impl Waku {
                                         "team-navigate-back",
                                         "icons/arrow-left.svg",
                                         !self.session_navigation.back.is_empty()
-                                            || self.team_page_open,
+                                            || self.workspace_page == WorkspacePage::Team,
                                         true,
                                         cx,
                                     ))
@@ -2372,7 +2373,7 @@ impl Waku {
         if self.team_workbench.work.dialog.is_some() {
             return self.render_thread_dialog(cx);
         }
-        if !self.team_page_open {
+        if self.workspace_page != WorkspacePage::Team {
             return None;
         }
         let theme = Theme::current(cx);
@@ -2477,11 +2478,13 @@ impl Waku {
         )
     }
 
-    pub(in super::super) fn render_team_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in super::super) fn render_team_settings(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::current(cx);
         let tw = &self.team_workbench;
-        let busy = tw.busy();
-
         // Do not expose a previous visit's inputs while loading or a blank
         // form on error. Both save commands also check readiness on dispatch.
         if tw.config_editor != ConfigEditor::Ready {
@@ -2515,6 +2518,10 @@ impl Waku {
             .into_any_element();
         }
 
+        if let Some(form) = &tw.nodes.form {
+            return self.render_node_form(form, theme, cx);
+        }
+        let compact = window.viewport_size().width < px(DEFAULT_SIDEBAR_WIDTH + 64.0 + 560.0);
         let (dot_color, serve_label) = match &tw.serve_state {
             ServeState::RunningManaged { .. } => {
                 let listen = if tw.config_doc.mcp_listen.trim().is_empty() {
@@ -2544,50 +2551,6 @@ impl Waku {
                 crate::i18n::label("deerflow.team.start_coordinator").to_owned(),
             ),
         };
-
-        let mut profile_tabs = div().flex().flex_wrap().gap(px(6.0));
-        for (idx, name) in tw.config_doc.profiles.keys().enumerate() {
-            let selected = tw.selected_profile_name.as_deref() == Some(name.as_str());
-            let is_remote = tw
-                .config_doc
-                .profiles
-                .get(name)
-                .is_some_and(|p| p.is_remote());
-            let name_owned = name.clone();
-            profile_tabs = profile_tabs.child(df_button(
-                SharedString::from(format!("team-cfg-profile-tab-{idx}")),
-                if is_remote {
-                    tr!("deerflow.team.named_remote", name = name)
-                } else {
-                    tr!("deerflow.team.named_local", name = name)
-                },
-                false,
-                selected,
-                theme,
-                cx,
-                move |this, _, cx| {
-                    this.load_profile_into_editor(&name_owned, cx);
-                },
-            ));
-        }
-
-        let remote_url_preview = tw.prof_remote_url.read(cx).content().to_owned();
-        let token_env_preview = tw.prof_token_env.read(cx).content().to_owned();
-        let mcp_url_preview = {
-            let override_url = tw.prof_mcp_url.read(cx).content().trim().to_owned();
-            if override_url.is_empty() {
-                tw.cfg_mcp_url.read(cx).content().to_owned()
-            } else {
-                override_url
-            }
-        };
-        let cmd_preview = gateway_command_preview(
-            &remote_url_preview,
-            &token_env_preview,
-            &mcp_url_preview,
-            tw.command_shell,
-        );
-        let copy_cmd = cmd_preview.clone();
 
         div()
             .id("team-settings-page")
@@ -2666,292 +2629,8 @@ impl Waku {
                     &theme,
                 )),
             )
-            .child(
-                section_card(&theme, crate::i18n::label("deerflow.team.profiles"))
-                    .child(profile_tabs)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(df_button(
-                                "team-cfg-new-local",
-                                crate::i18n::label("deerflow.team.add_local"),
-                                false,
-                                false,
-                                theme,
-                                cx,
-                                |this, _, cx| this.team_start_new_profile(false, cx),
-                            ))
-                            .child(df_button(
-                                "team-cfg-new-remote",
-                                crate::i18n::label("deerflow.team.add_remote"),
-                                false,
-                                false,
-                                theme,
-                                cx,
-                                |this, _, cx| this.team_start_new_profile(true, cx),
-                            ))
-                            .when_some(tw.selected_profile_name.clone(), |row, sel| {
-                                row.child(df_button(
-                                    "team-cfg-delete-profile",
-                                    crate::i18n::label("deerflow.team.remove_node"),
-                                    busy,
-                                    false,
-                                    theme,
-                                    cx,
-                                    move |this, _, cx| this.team_delete_profile(&sel, cx),
-                                ))
-                            }),
-                    ),
-            )
-            .child(
-                section_card(&theme, crate::i18n::label("deerflow.team.node_details"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(df_button(
-                                "team-cfg-mode-local",
-                                crate::i18n::label("deerflow.team.daemon"),
-                                false,
-                                !tw.profile_mode_remote,
-                                theme,
-                                cx,
-                                |this, _, cx| {
-                                    this.team_workbench.profile_mode_remote = false;
-                                    cx.notify();
-                                },
-                            ))
-                            .child(df_button(
-                                "team-cfg-mode-remote",
-                                crate::i18n::label("deerflow.team.gateway"),
-                                false,
-                                tw.profile_mode_remote,
-                                theme,
-                                cx,
-                                |this, _, cx| {
-                                    this.team_workbench.profile_mode_remote = true;
-                                    cx.notify();
-                                },
-                            )),
-                    )
-                    .child(labeled_field(
-                        crate::i18n::label("deerflow.team.node_name"),
-                        tw.prof_name.clone(),
-                        &theme,
-                    ))
-                    .child(labeled_field(
-                        crate::i18n::label("deerflow.team.node_description"),
-                        tw.prof_desc.clone(),
-                        &theme,
-                    ))
-                    .when(!tw.profile_mode_remote, |card| {
-                        card.child(labeled_field(
-                            crate::i18n::label("deerflow.team.workspace"),
-                            tw.prof_workspace.clone(),
-                            &theme,
-                        ))
-                        .child(labeled_field(
-                            crate::i18n::label("deerflow.team.root"),
-                            tw.prof_desktop_root.clone(),
-                            &theme,
-                        ))
-                        .child(labeled_field(
-                            crate::i18n::label("deerflow.team.bridge"),
-                            tw.prof_bridge.clone(),
-                            &theme,
-                        ))
-                    })
-                    .when(tw.profile_mode_remote, |card| {
-                        card.child(labeled_field(
-                            crate::i18n::label("deerflow.team.remote_url"),
-                            tw.prof_remote_url.clone(),
-                            &theme,
-                        ))
-                        .child(labeled_field(
-                            crate::i18n::label("deerflow.team.local_bridge"),
-                            tw.prof_bridge.clone(),
-                            &theme,
-                        ))
-                        .child(labeled_field(
-                            crate::i18n::label("deerflow.team.token_env"),
-                            tw.prof_token_env.clone(),
-                            &theme,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(sp(12.0))
-                                                .text_color(theme.text_secondary)
-                                                .child(crate::i18n::label("deerflow.team.token")),
-                                        )
-                                        .child(df_button(
-                                            "team-cfg-toggle-token",
-                                            if tw.token_revealed {
-                                                crate::i18n::label("deerflow.team.hide")
-                                            } else {
-                                                crate::i18n::label("deerflow.team.show")
-                                            },
-                                            false,
-                                            false,
-                                            theme,
-                                            cx,
-                                            |this, _, cx| {
-                                                let next = !this.team_workbench.token_revealed;
-                                                this.team_workbench.token_revealed = next;
-                                                this.team_workbench
-                                                    .prof_token_value
-                                                    .update(cx, |i, cx| i.set_masked(!next, cx));
-                                                cx.notify();
-                                            },
-                                        )),
-                                )
-                                .child(render_input_frame(tw.prof_token_value.clone(), &theme)),
-                        )
-                        .child(labeled_field(
-                            crate::i18n::label("deerflow.team.override"),
-                            tw.prof_mcp_url.clone(),
-                            &theme,
-                        ))
-                        .child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(theme.inset)
-                                .border_1()
-                                .border_color(theme.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(sp(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.text)
-                                                .child(crate::i18n::label(
-                                                    "deerflow.team.launch_command",
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .child(df_button(
-                                                    "team-cfg-shell-ps",
-                                                    "PowerShell",
-                                                    false,
-                                                    tw.command_shell == CommandShell::PowerShell,
-                                                    theme,
-                                                    cx,
-                                                    |this, _, cx| {
-                                                        this.team_workbench.command_shell =
-                                                            CommandShell::PowerShell;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(df_button(
-                                                    "team-cfg-shell-bash",
-                                                    "Bash",
-                                                    false,
-                                                    tw.command_shell == CommandShell::Bash,
-                                                    theme,
-                                                    cx,
-                                                    |this, _, cx| {
-                                                        this.team_workbench.command_shell =
-                                                            CommandShell::Bash;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(df_button(
-                                                    "team-cfg-copy-cmd",
-                                                    crate::i18n::label("common.copy"),
-                                                    false,
-                                                    false,
-                                                    theme,
-                                                    cx,
-                                                    move |this, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                copy_cmd.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast(
-                                                            crate::i18n::label(
-                                                                "deerflow.team.copied",
-                                                            )
-                                                            .to_owned(),
-                                                        );
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(sp(11.5))
-                                        .line_height(sp(17.0))
-                                        .text_color(theme.code_text)
-                                        .child(cmd_preview),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(sp(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child(crate::i18n::label("deerflow.team.default_permissions")),
-                            )
-                            .flex_wrap()
-                            .children(["ask", "allow_always", "deny"].into_iter().map(|perm| {
-                                let selected = tw.prof_permission == perm;
-                                df_button(
-                                    SharedString::from(format!("team-cfg-perm-{perm}")),
-                                    match perm {
-                                        "ask" => crate::i18n::label("deerflow.team.ask"),
-                                        "allow_always" => {
-                                            crate::i18n::label("deerflow.team.always")
-                                        }
-                                        _ => crate::i18n::label("deerflow.team.deny"),
-                                    },
-                                    false,
-                                    selected,
-                                    theme,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.team_workbench.prof_permission = perm.to_owned();
-                                        cx.notify();
-                                    },
-                                )
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(sp(11.5))
-                    .text_color(theme.text_tertiary)
-                    .child(crate::i18n::label("deerflow.team.always_warning")),
-            )
+            .child(self.render_node_list(theme, compact, cx))
+            .child(self.render_node_save_bar(theme, cx))
             .when(!tw.serve_logs.is_empty(), |col| {
                 let recent_logs = tw
                     .serve_logs
@@ -2977,43 +2656,6 @@ impl Waku {
                     ),
                 )
             })
-            .child(
-                div()
-                    .pt(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .when(tw.error.is_some(), |row| {
-                        row.child(df_button(
-                            "team-cfg-reload",
-                            crate::i18n::label("deerflow.team.discard"),
-                            busy,
-                            false,
-                            theme,
-                            cx,
-                            |this, _, cx| this.team_load_config_editor(cx),
-                        ))
-                    })
-                    .child(df_button(
-                        "team-cfg-save",
-                        crate::i18n::label("deerflow.team.save_only"),
-                        busy,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| this.team_save_config(false, cx),
-                    ))
-                    .child(df_button(
-                        "team-cfg-save-restart",
-                        crate::i18n::label("deerflow.team.save_restart"),
-                        busy,
-                        true,
-                        theme,
-                        cx,
-                        |this, _, cx| this.team_save_config(true, cx),
-                    )),
-            )
             .into_any_element()
     }
 

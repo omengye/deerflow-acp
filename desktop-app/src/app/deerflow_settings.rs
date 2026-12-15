@@ -4,9 +4,6 @@ use super::*;
 use crate::ui::ActivationExt;
 use serde_json::{Value, json};
 
-mod auto_patch;
-mod behavior;
-mod behavior_inspector;
 mod capability_probe;
 mod default_model;
 mod diagnostics;
@@ -32,7 +29,6 @@ mod provider_metadata;
 mod network;
 mod provider_editor;
 pub(super) mod presentation;
-mod publication_state;
 mod readiness;
 mod rebase;
 #[cfg(test)]
@@ -271,9 +267,8 @@ pub(super) struct DeerFlowSettings {
     skill_center_loads: std::collections::VecDeque<Value>,
     show_more: bool,
     readiness: Option<Value>,
-    selected_mcp: usize,
+    mcp: mcp_editor::Editor,
     selected_external_agent: usize,
-    selected_mcp_pair: usize,
     fields: Vec<Field>,
     input_text: Vec<String>,
     errors: HashMap<String, String>,
@@ -321,9 +316,6 @@ pub(super) struct DeerFlowSettings {
     pub(super) chat_memory: Option<chat_memory::ChatMemory>,
     chat_memory_input: Entity<TextInput>,
     diagnostic_data: Value,
-    proposals: Vec<Value>,
-    proposal: Option<Value>,
-    revisions: Vec<Value>,
     proposal_diff: Entity<TextInput>,
     confirm_manage: Option<(String, Value)>,
     skill_browser: SkillBrowser,
@@ -376,9 +368,8 @@ impl DeerFlowSettings {
             skill_center_loads: Default::default(),
             show_more: false,
             readiness: None,
-            selected_mcp: 0,
+            mcp: mcp_editor::Editor::new(window, cx),
             selected_external_agent: 0,
-            selected_mcp_pair: 0,
             fields: Vec::new(),
             input_text: vec![String::new(); FIELD_COUNT],
             errors: HashMap::new(),
@@ -426,9 +417,6 @@ impl DeerFlowSettings {
             chat_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().localized_placeholder("deerflow.settings.correct_memory")),
             global_memory_input: cx.new(|cx| TextInput::new(window, cx).multi_line().localized_placeholder("deerflow.settings.save_memory")),
             diagnostic_data: Value::Null,
-            proposals: Vec::new(),
-            proposal: None,
-            revisions: Vec::new(),
             proposal_diff,
             confirm_manage: None,
             skill_browser: SkillBrowser::default(),
@@ -476,16 +464,8 @@ impl DeerFlowSettings {
         self.search_catalogue = presentation::search_catalogue(self);
         self.applied_values = effective::read(&self.status);
         let skills = &mut self.skill_browser;
-        skills.auto_patch.refresh_localized_text();
         skills.discovery.refresh_localized_text();
         skills.learning.refresh_localized_text();
-        skills.behavior_inspector.refresh_localized_text();
-        if let Some(proposal) = &self.proposal
-            && skills.behavior.as_ref().is_some_and(|view| view.matches(proposal))
-            && let Ok(view) = behavior::BehaviorView::parse(proposal)
-        {
-            skills.behavior = view;
-        }
     }
 
     fn can_edit_field(&self, path: &str) -> bool {
@@ -865,9 +845,8 @@ impl Waku {
 
     fn deerflow_queue_skill_center(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.deerflow_settings;
-        state.skill_center_loads = skills::skill_center_load_requests(
-            state.skill_center_tab,
-            state.skills_session_id.as_deref(),
+        state.skill_center_loads = state.skill_browser.load_requests(
+            state.skill_center_tab, state.show_more, state.skills_session_id.as_deref(),
         );
         self.deerflow_flush_skill_center(cx);
     }
@@ -923,7 +902,7 @@ impl Waku {
         });
     }
 
-    fn deerflow_request(&mut self, operation: &str, mut input: Value, cx: &mut Context<Self>) {
+    fn deerflow_request(&mut self, operation: &str, input: Value, cx: &mut Context<Self>) {
         if self.deerflow_settings.busy() {
             return;
         }
@@ -932,11 +911,6 @@ impl Waku {
             "snapshot" | "validate" | "save" | "save-and-apply" | "apply"
         ) {
             self.deerflow_settings.model_metadata.invalidate();
-        }
-        if operation == "manage" {
-            self.deerflow_settings
-                .skill_browser
-                .normalize_proposal_list(&mut input);
         }
         if operation == "manage"
             && (input["operation"]
@@ -1031,8 +1005,6 @@ impl Waku {
                 .skill_browser
                 .begin_at(&management_request, &self.deerflow_settings.status);
             if management_request["operation"] == "skill.learning.control.set" {
-                self.deerflow_settings.proposals.clear();
-                self.deerflow_settings.proposal = None;
                 self.deerflow_settings
                     .proposal_diff
                     .update(cx, |input, cx| input.set_content(String::new(), cx));
@@ -1105,6 +1077,7 @@ impl Waku {
                     this.deerflow_settings
                         .skill_browser
                         .transport_failed(&management_request);
+                    this.deerflow_settings.skill_center_loads.clear();
                     this.deerflow_service_error(
                         crate::i18n::label("deerflow.settings.service_refresh"),
                         cx,
@@ -1171,6 +1144,7 @@ impl Waku {
                             if this.deerflow_settings.edit_generation == edits {
                                 this.deerflow_settings.model_metadata.reset_draft();
                                 this.deerflow_settings.providers.reset_draft();
+                                this.deerflow_settings.mcp.show_list();
                                 this.deerflow_settings.saved_draft = Some(document.clone());
                                 this.deerflow_settings.invalid_text.clear();
                                 this.deerflow_settings.draft = Some(document);
@@ -1230,11 +1204,6 @@ impl Waku {
                                 this.deerflow_skill_response(&management_request, data, cx);
                             } else {
                                 this.deerflow_managed(&management_request, data, cx);
-                            }
-                            if matches!(management_request["operation"].as_str(), Some("proposal.approve" | "proposal.publish_retry" | "proposal.reject" | "proposal.rollback" | "skill.set_enabled" | "skill.delete"))
-                                && !this.deerflow_settings.skill_center_loads.iter().any(|request| request["operation"] == "skill.auto_patch.status")
-                            {
-                                this.deerflow_settings.skill_center_loads.push_back(json!({"operation":"skill.auto_patch.status"}));
                             }
                         }
                         "check-readiness" => {
@@ -1373,6 +1342,11 @@ impl Waku {
                         if ready && !this.search_plugins.loaded {
                             this.search_plugins_request("search-status", json!({}), cx);
                         }
+                        let reload_skills = this.settings_page == Some(SettingsPage::DeerFlowSkillCenter)
+                            && status["running"] == true
+                            && (this.deerflow_settings.status["running"] != true
+                                || status["applied_generation"] != this.deerflow_settings.status["applied_generation"]
+                                || skills::service_identity(&status) != skills::service_identity(&this.deerflow_settings.status));
                         if skills::service_identity(&status)
                             != skills::service_identity(&this.deerflow_settings.status)
                             || status["applied_generation"]
@@ -1383,6 +1357,9 @@ impl Waku {
                             this.deerflow_settings.confirm_manage = None;
                         }
                         this.deerflow_settings.set_status(status);
+                        if reload_skills {
+                            this.deerflow_queue_skill_center(cx);
+                        }
                         this.deerflow_settings.observe_saved_revision();
                         if ready
                             && this.deerflow_settings.status["warmup"] != "warming"
@@ -1569,7 +1546,15 @@ impl Waku {
             cx.notify();
             return;
         }
-        let parsed = if field.path == "/network/proxy/no_proxy" && text.trim().is_empty() {
+        let parsed = if field.path == "/client_mcp_servers" {
+            parse_field(&text, field.kind).and_then(|value| {
+                if value.is_array() {
+                    Ok(value)
+                } else {
+                    Err(crate::i18n::label("deerflow.error.mcp_json").into())
+                }
+            })
+        } else if field.path == "/network/proxy/no_proxy" && text.trim().is_empty() {
             Ok(json!([]))
         } else {
             parse_field(&text, field.kind)
@@ -1687,17 +1672,9 @@ impl Waku {
             state.providers.refresh_view();
             state.providers.align_selection(doc, &mut state.selected_model);
         }
-        state.selected_mcp = state.selected_mcp.min(
-            doc["client_mcp_servers"]
-                .as_array()
-                .map_or(0, |items| items.len().saturating_sub(1)),
-        );
-        let server = &doc["client_mcp_servers"][state.selected_mcp];
-        state.selected_mcp_pair = state.selected_mcp_pair.min(
-            server[mcp_editor::pair_key(server)]
-                .as_array()
-                .map_or(0, |items| items.len().saturating_sub(1)),
-        );
+        if state.section == Section::MCP {
+            state.mcp.sync(doc, state.saved_draft.as_ref(), cx);
+        }
         state.selected_external_agent = state.selected_external_agent.min(
             doc["external_agents"].as_array().map_or(0, |rows| rows.len().saturating_sub(1)),
         );
@@ -1782,6 +1759,10 @@ impl Waku {
 
     fn deerflow_select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.deerflow_settings.section = section;
+        self.deerflow_settings.mcp.show_list();
+        if section == Section::MCP {
+            self.settings_scroll.set_offset(gpui::Point::default());
+        }
         self.deerflow_settings.advanced = false;
         self.deerflow_settings.search_target = None;
         self.deerflow_settings.search_key = None;
@@ -2454,6 +2435,9 @@ impl Waku {
                     ))
                 }),
         );
+        if state.section == Section::SkillCenter && loaded && !state.dirty && !state.needs_apply {
+            body = div();
+        }
         if state.section == Section::Overview && state.show_more {
             body = body.child(
                 df_group(theme).child(
@@ -2651,18 +2635,7 @@ impl Waku {
                     ),
             );
         }
-        let inline_source_confirmation = state.section == Section::SkillCenter
-            && state.skill_center_tab == presentation::SkillCenterTab::Review
-            && state.proposal.as_ref().is_some_and(|proposal| {
-                state.confirm_manage.as_ref().is_some_and(|(_, request)| {
-                    publication_state::source_confirmation(proposal, request)
-                })
-            });
-        if let Some((description, request)) = state
-            .confirm_manage
-            .as_ref()
-            .filter(|_| !inline_source_confirmation)
-        {
+        if let Some((description, request)) = state.confirm_manage.as_ref() {
             let request = request.clone();
             body = body.child(
                 df_group(theme)
@@ -2752,7 +2725,6 @@ impl Waku {
             Section::SkillCenter => {
                 content = content.child(self.render_deerflow_skill_center(theme, cx))
             }
-            Section::MCP => content = content.child(self.render_deerflow_mcp_editor(theme, cx)),
             Section::Sources => {
                 content = content.child(self.render_deerflow_skill_sources(theme, cx))
             }
@@ -3195,7 +3167,9 @@ impl Waku {
                         row = row.flex_col().gap(px(8.0)).child(label).child(
                             div()
                                 .id(SharedString::from(format!("df-multiline-{path}")))
-                                .h(px(if matches!(kind, Kind::Json) {
+                                .h(px(if matches!(kind, Kind::Arguments) && state.section == Section::MCP {
+                                    80.0
+                                } else if matches!(kind, Kind::Json) {
                                     160.0
                                 } else {
                                     200.0
@@ -3213,6 +3187,20 @@ impl Waku {
                                 .line_height(sp(18.0))
                                 .child(state.inputs[slot].clone()),
                         );
+                    } else if state.section == Section::MCP {
+                        let mut control = div().flex().items_center().gap(px(8.0))
+                            .child(TextField::new(
+                                SharedString::from(format!("df-field-{path}")),
+                                state.inputs[slot].clone(),
+                            ).flex_1().min_w_0());
+                        if path.ends_with("/command") {
+                            control = control.child(df_button(
+                                "df-mcp-pick", crate::i18n::label("deerflow.mcp.choose"),
+                                !state.can_edit_field(&path), false, theme, cx,
+                                |this, _, cx| this.deerflow_pick_program(Section::MCP, cx),
+                            ));
+                        }
+                        row = row.flex_col().gap(px(6.0)).child(label).child(control);
                     } else {
                         row = row.items_start().child(label).child(
                             TextField::new(
@@ -3660,7 +3648,7 @@ impl Waku {
         cx.notify();
     }
 
-    fn deerflow_managed(&mut self, request: &Value, data: Value, cx: &mut Context<Self>) {
+    fn deerflow_managed(&mut self, request: &Value, data: Value, _cx: &mut Context<Self>) {
         let operation = request["operation"].as_str().unwrap_or("");
         self.deerflow_settings.confirm_manage = None;
         match operation {
@@ -3690,105 +3678,6 @@ impl Waku {
                     self.deerflow_settings.notice =
                         Some(crate::i18n::label("deerflow.history.promoted").into());
                 }
-            }
-            "proposal.list" | "proposal.history" => {
-                match self
-                    .deerflow_settings
-                    .skill_browser
-                    .accept_review_page(request, &data)
-                {
-                    Ok(rows) => {
-                        self.deerflow_settings.proposal = None;
-                        if operation == "proposal.list" {
-                            self.deerflow_settings.proposals = rows;
-                        } else {
-                            self.deerflow_settings.revisions = rows;
-                        }
-                    }
-                    Err(error) => {
-                        self.deerflow_settings.skill_browser.review_stale = true;
-                        if operation == "proposal.list" {
-                            self.deerflow_settings.skill_browser.proposal_list_stale = true;
-                        } else {
-                            self.deerflow_settings.skill_browser.history_list_stale = true;
-                        }
-                        self.deerflow_service_error(&error.to_string(), cx);
-                    }
-                }
-            }
-            "proposal.get" => {
-                let behavior = match skills::validate_proposal(request, &data) {
-                    Ok(behavior) => behavior,
-                    Err(error) => {
-                        self.deerflow_settings.skill_browser.review_stale = true;
-                        self.deerflow_service_error(&error.to_string(), cx);
-                        return;
-                    }
-                };
-                let diff = data["diff"].as_str().unwrap_or(crate::i18n::label("deerflow.settings.no_diff")).to_owned();
-                self.deerflow_settings
-                    .proposal_diff
-                    .update(cx, |input, cx| input.set_content(diff, cx));
-                self.deerflow_settings
-                    .skill_browser
-                    .behavior_inspector
-                    .bind(&data);
-                self.deerflow_settings.proposal = Some(data);
-                self.deerflow_settings.skill_browser.behavior = behavior;
-                self.deerflow_settings.skill_browser.review_stale = false;
-            }
-            "proposal.source_review" | "proposal.review_retry" => {
-                self.deerflow_settings
-                    .skill_browser
-                    .complete_mutation(request);
-                self.deerflow_settings.skill_browser.source_review_feedback = None;
-                let proposal = &data["proposal"];
-                self.deerflow_settings.proposal = Some(proposal.clone());
-                self.deerflow_settings
-                    .proposal_diff
-                    .update(cx, |input, cx| {
-                        input.set_content(proposal["diff"].as_str().unwrap_or("").to_owned(), cx);
-                    });
-                self.deerflow_request(
-                    "manage",
-                    json!({"operation":"proposal.get","proposal_id":proposal["id"]}),
-                    cx,
-                );
-                self.deerflow_settings.notice = Some(if operation == "proposal.review_retry" {
-                    crate::i18n::label("deerflow.settings.skill_retry_created")
-                } else { crate::i18n::label("deerflow.settings.skill_resubmitted") }.into());
-            }
-            "proposal.approve"
-            | "proposal.publish_retry"
-            | "proposal.reject"
-            | "proposal.rollback" => {
-                self.deerflow_settings
-                    .skill_browser
-                    .complete_mutation(request);
-                if matches!(operation, "proposal.approve" | "proposal.publish_retry")
-                    && data["proposal"]["status"] != "published"
-                {
-                    self.deerflow_settings.proposal = Some(data["proposal"].clone());
-                    self.deerflow_settings.notice =
-                        Some(publication_state::notice(&data["proposal"]).into());
-                    return;
-                }
-                self.deerflow_settings.proposal = None;
-                let refresh = self
-                    .deerflow_settings
-                    .skill_browser
-                    .review_refresh_requests(request, self.deerflow_settings.show_more);
-                self.deerflow_settings.skill_center_loads.extend(refresh);
-                self.deerflow_settings.notice = Some(
-                    match operation {
-                        "proposal.approve" | "proposal.publish_retry" => {
-                            publication_state::notice(&data["proposal"])
-                        }
-                        "proposal.reject" => crate::i18n::label("deerflow.settings.skill_rejected"),
-                        _ => crate::i18n::label("deerflow.settings.skill_rolled_back"),
-                    }
-                    .into(),
-                );
             }
             _ => self.deerflow_settings.notice = Some(crate::i18n::label("common.completed_action").into()),
         }
@@ -4072,333 +3961,6 @@ impl Waku {
                     );
                 }
             }
-        }
-        group.into_any_element()
-    }
-
-    fn render_deerflow_proposals(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let state = &self.deerflow_settings;
-        let unavailable =
-            state.busy() || state.applying() || state.status["running"].as_bool() != Some(true);
-        let history_only = state.skill_center_tab == presentation::SkillCenterTab::History;
-        let mut group = df_group(theme).child(df_label(
-            if history_only {
-                crate::i18n::label("deerflow.review.history")
-            } else {
-                crate::i18n::label("deerflow.review.needs_action")
-            },
-            if history_only {
-                crate::i18n::label("deerflow.review.history_hint")
-            } else {
-                crate::i18n::label("deerflow.review.filter_hint")
-            },
-            theme,
-        ));
-        let query = if history_only {
-            json!({"operation":"proposal.history","limit":20})
-        } else {
-            if state.show_more {
-                json!({"operation":"proposal.list","limit":20})
-            } else {
-                json!({"operation":"proposal.list","status":"pending_review","needs_attention":true,"limit":20})
-            }
-        };
-        group = group.child(df_button(
-            "df-review-refresh",
-            crate::i18n::label("deerflow.review.refresh"),
-            unavailable,
-            false,
-            theme,
-            cx,
-            move |this, _, cx| this.deerflow_request("manage", query.clone(), cx),
-        ));
-        if !history_only {
-            group = group.child(df_button("df-review-waiting", if state.show_more { crate::i18n::label("deerflow.review.action_only") } else { crate::i18n::label("deerflow.review.show_all") }, unavailable, state.show_more, theme, cx, |this, _, cx| {
-                this.deerflow_settings.show_more = !this.deerflow_settings.show_more;
-                let query = if this.deerflow_settings.show_more { json!({"operation":"proposal.list","limit":20}) }
-                    else { json!({"operation":"proposal.list","status":"pending_review","needs_attention":true,"limit":20}) };
-                this.deerflow_request("manage", query, cx);
-                cx.notify();
-            }));
-            let mut visible = 0;
-            for proposal in &state.proposals {
-                if proposal["disposition"]["needs_attention"] == false && !state.show_more {
-                    continue;
-                }
-                visible += 1;
-                let id = proposal["id"].as_str().unwrap_or("").to_owned();
-                let title = format!(
-                    "{} / {} · {} · {}",
-                    proposal["target"]["source_id"]
-                        .as_str()
-                        .unwrap_or(crate::i18n::label("deerflow.review.unknown_source")),
-                    proposal["skill_name"].as_str().unwrap_or(crate::i18n::label("deerflow.review.skill")),
-                    proposal["action"].as_str().unwrap_or(""),
-                    skills::proposal_disposition_label(proposal)
-                );
-                group = group.child(df_button(
-                    SharedString::from(format!("df-proposal-{id}")),
-                    title,
-                    unavailable,
-                    state
-                        .proposal
-                        .as_ref()
-                        .is_some_and(|p| p["id"].as_str() == Some(id.as_str())),
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        this.deerflow_settings.proposal = None;
-                        this.deerflow_settings.confirm_manage = None;
-                        this.deerflow_request(
-                            "manage",
-                            json!({"operation":"proposal.get","proposal_id":id}),
-                            cx,
-                        );
-                    },
-                ));
-            }
-            if visible == 0 {
-                group = group.child(df_label(
-                    if state.skill_browser.auto_patch.needs_attention.is_none() { crate::i18n::label("deerflow.review.status_unknown") } else { crate::i18n::label("deerflow.review.empty") },
-                    crate::i18n::label("deerflow.review.empty_hint"), theme));
-            }
-            group = group.child(self.render_skill_page_nav(
-                "proposals",
-                &state.skill_browser.proposal_nav,
-                unavailable || state.skill_browser.proposal_list_stale,
-                theme,
-                cx,
-            ));
-            if let Some(proposal) = &state.proposal {
-                let id = proposal["id"].as_str().unwrap_or("").to_owned();
-                let observed_state = proposal["state_version"].clone();
-                let reject_state = observed_state.clone();
-                let approval = publication_state::approval_action(proposal);
-                group = group
-                    .child(df_label(
-                        proposal["skill_name"].as_str().unwrap_or(crate::i18n::label("deerflow.review.proposal")).to_owned(),
-                        proposal["reason"].as_str().unwrap_or("").to_owned(),
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("df-proposal-diff-{id}")))
-                            .h(px(300.0))
-                            .w_full()
-                            .flex_none()
-                            // Keep long diff text and its mouse hit area inside the
-                            // viewport, above the separate review action row.
-                            .overflow_hidden()
-                            .overflow_y_scroll()
-                            .p(px(10.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .bg(theme.inset)
-                            .text_size(sp(12.5))
-                            .line_height(sp(18.0))
-                            .child(state.proposal_diff.clone()),
-                    );
-                group = group.child(self.render_deerflow_skill_evaluation(proposal, theme));
-                if proposal["publication_policy"] != "security_only" {
-                    group =
-                        group.child(self.render_deerflow_behavior_inspector(proposal, theme, cx));
-                }
-                let disabled = unavailable
-                    || state.dirty
-                    || state.skill_browser.review_stale
-                    || state.skill_browser.mutations_pending()
-                    || observed_state.as_u64().is_none_or(|v| v == 0);
-                let (_, can_reject) = publication_state::review_actions(proposal);
-                let reject_disabled = disabled || !can_reject;
-                group = group.child(df_label(
-                    crate::i18n::label("deerflow.review.current"),
-                    publication_state::review_hint(proposal),
-                    theme,
-                ));
-                if let Some((feedback_id, code)) = &state.skill_browser.source_review_feedback {
-                    if feedback_id == &id {
-                        group = group.child(df_label(
-                            crate::i18n::label("deerflow.review.incomplete"),
-                            publication_state::source_review_error(code),
-                            theme,
-                        ));
-                    }
-                }
-                let refresh_id = id.clone();
-                group = group.child(df_button(
-                    "df-proposal-refresh-detail",
-                    crate::i18n::label("deerflow.review.refresh_proposal"),
-                    unavailable,
-                    false,
-                    theme,
-                    cx,
-                    move |this, _, cx| {
-                        this.deerflow_request(
-                            "manage",
-                            json!({"operation":"proposal.get","proposal_id":refresh_id}),
-                            cx,
-                        );
-                    },
-                ));
-                if !proposal["approval"].is_null() {
-                    group = group.child(df_label(
-                        crate::i18n::label("deerflow.review.approve"),
-                        publication_state::notice(proposal),
-                        theme,
-                    ));
-                }
-                if let Some(retry) = publication_state::retry_request(proposal) {
-                    group = group.child(df_button(
-                        "df-proposal-resume",
-                        crate::i18n::label("deerflow.review.retry"),
-                        disabled,
-                        false,
-                        theme,
-                        cx,
-                        move |this, _, cx| {
-                            this.deerflow_request("manage", retry.clone(), cx);
-                        },
-                    ));
-                }
-                if proposal["review_retry_available"] == true {
-                    let retry_review = json!({"operation":"proposal.review_retry","proposal_id":proposal["id"],"expected_state_version":observed_state});
-                    group = group.child(df_button("df-proposal-review-retry", crate::i18n::label("deerflow.review.review_original"), disabled, false, theme, cx,
-                        move |this, _, cx| {
-                            this.deerflow_settings.confirm_manage = Some((crate::i18n::label("deerflow.review.review_hint").into(), retry_review.clone()));
-                            this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-                            cx.notify();
-                        }));
-                }
-                if publication_state::can_review_source(proposal) {
-                    let source_review = json!({"operation":"proposal.source_review","proposal_id":proposal["id"],
-                        "expected_state_version":observed_state,"request_key":Uuid::new_v4().to_string()});
-                    group = group.child(df_button("df-proposal-source-review", crate::i18n::label("deerflow.review.review_folder"), disabled, false, theme, cx,
-                        move |this, _, cx| {
-                            this.deerflow_settings.confirm_manage = Some((crate::i18n::label("deerflow.review.folder_hint").into(), source_review.clone()));
-                            cx.notify();
-                        }));
-                }
-                if let Some((description, request)) =
-                    state.confirm_manage.as_ref().filter(|(_, request)| {
-                        publication_state::source_confirmation(proposal, request)
-                    })
-                {
-                    let request = request.clone();
-                    group = group.child(
-                        df_group(theme)
-                            .child(df_label(crate::i18n::label("deerflow.review.create"), description.clone(), theme))
-                            .child(df_label(
-                                crate::i18n::label("deerflow.review.submit"),
-                                crate::i18n::label("deerflow.review.submit_hint"),
-                                theme,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(df_button(
-                                        "df-source-review-confirm",
-                                        crate::i18n::label("deerflow.review.confirm"),
-                                        disabled,
-                                        false,
-                                        theme,
-                                        cx,
-                                        move |this, _, cx| {
-                                            this.deerflow_request("manage", request.clone(), cx);
-                                        },
-                                    ))
-                                    .child(df_button(
-                                        "df-source-review-cancel",
-                                        crate::i18n::label("deerflow.review.cancel"),
-                                        unavailable,
-                                        false,
-                                        theme,
-                                        cx,
-                                        |this, _, cx| {
-                                            this.deerflow_settings.confirm_manage = None;
-                                            cx.notify();
-                                        },
-                                    )),
-                            ),
-                    );
-                }
-                if let Some(warning) = approval.as_ref().and_then(|action| action.warning) {
-                    group = group.child(df_label(crate::i18n::label("deerflow.review.risk"), warning, theme));
-                }
-                let mut actions = div().flex().flex_none().flex_wrap().gap(px(6.0));
-                if let Some(action) = approval {
-                    actions = actions.child(df_button(
-                        "df-proposal-approve",
-                        action.label,
-                        disabled,
-                        false,
-                        theme,
-                        cx,
-                        move |this, _, cx| {
-                            this.deerflow_settings.confirm_manage = None;
-                            this.deerflow_request("manage", action.request.clone(), cx);
-                        },
-                    ));
-                }
-                group = group.child(actions.child(df_button("df-proposal-reject", crate::i18n::label("deerflow.review.reject"), reject_disabled, false, theme, cx,
-                    move |this, _, cx| {
-                        this.deerflow_settings.confirm_manage = Some((tr!("deerflow.review.reject_confirm", id = id), json!({"operation":"proposal.reject","proposal_id":id,"expected_state_version":reject_state})));
-                        this.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-                        cx.notify();
-                    })));
-                if state.dirty {
-                    group = group.child(df_label(
-                        crate::i18n::label("deerflow.review.unsaved"),
-                        crate::i18n::label("deerflow.review.resolve"),
-                        theme,
-                    ));
-                }
-            }
-        }
-        if history_only {
-            for revision in &state.revisions {
-                let name = revision["name"].as_str().unwrap_or("").to_owned();
-                let version = revision["version"].as_u64().unwrap_or(0);
-                let source = revision["target"]["source_id"]
-                    .as_str()
-                    .unwrap_or(crate::i18n::label("deerflow.review.unknown_source"));
-                let identity = revision["target"]["source_identity"].as_str().unwrap_or("");
-                let revision = revision.clone();
-                group = group.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.0))
-                        .child(df_label(
-                            tr!("deerflow.review.revision", source = source, name = name, version = version),
-                            crate::i18n::label("deerflow.review.revision_hint"),
-                            theme,
-                        ))
-                        .child(df_button(
-                            SharedString::from(format!("df-revision-{identity}-{name}-{version}")),
-                            crate::i18n::label("deerflow.review.restore"),
-                            unavailable
-                                || state.dirty
-                                || state.skill_browser.mutations_pending()
-                                || version == 0,
-                            false,
-                            theme,
-                            cx,
-                            move |this, _, cx| {
-                                this.deerflow_prepare_skill_rollback(revision.clone(), cx);
-                            },
-                        )),
-                );
-            }
-            group = group.child(self.render_skill_page_nav(
-                "history",
-                &state.skill_browser.history_nav,
-                unavailable || state.skill_browser.history_list_stale,
-                theme,
-                cx,
-            ));
         }
         group.into_any_element()
     }
@@ -5114,16 +4676,10 @@ impl Waku {
                         self.deerflow_settings.selected_tool = selected;
                     }
                 }
-            } else if top == "client_mcp_servers" {
-                self.deerflow_settings.selected_mcp = index;
-                if let Some(pair_index) = path
-                    .split('/')
-                    .nth(4)
-                    .and_then(|item| item.parse::<usize>().ok())
-                {
-                    self.deerflow_settings.selected_mcp_pair = pair_index;
-                }
             }
+        }
+        if section == Section::MCP {
+            self.deerflow_settings.mcp.reveal_path(&path);
         }
         self.deerflow_rebind(cx);
         if let Some(field) = self

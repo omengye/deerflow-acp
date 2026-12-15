@@ -60,7 +60,7 @@ failure keeps the existing uncertain-effect contract and never triggers replay.
 
 `Config.HostMCPRecipes` / YAML `mcp.host_recipes` is a separate host registry.
 It defaults to empty. Each recipe has a unique ID, one absolute workspace and
-1–8 explicitly configured servers. Workspace selection is exact after path
+one or more explicitly configured servers. Workspace selection is exact after path
 normalization; there is no ancestor or wildcard match. A recipe is shared by
 sessions for that workspace, with independent borrowed execution leases. Client
 detach does not stop these host transports; SDK `Close` joins them. A matching
@@ -163,9 +163,14 @@ configured values use substring checks and short values require an exact string
 match to avoid treating common flags as secrets. Trusted MCP servers remain
 responsible for their output and side effects.
 
-Defaults: 8 servers, 128 tools in total, 20 discovery pages per server, 64 KiB
-formatted result characters, 15 seconds setup, 2 minutes per call, and 5 seconds
-per cleanup wait. These are configurable through `harness.MCPPolicy`.
+The desktop server list and host recipes have no fixed server-count limit.
+An SDK host can set a positive `harness.MCPPolicy.MaxServers` to limit the
+number per binding. Zero leaves it unrestricted. Desktop profiles still have
+a 1 MiB file size limit.
+
+The other `harness.MCPPolicy` defaults are 128 tools in total, 20 discovery
+pages per server, 64 KiB formatted result characters, 15 seconds for setup,
+2 minutes per call, and 5 seconds per cleanup wait.
 
 ## Verification
 

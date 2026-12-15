@@ -125,21 +125,30 @@ impl ProfileDoc {
         if name.is_empty() {
             bail!(crate::i18n::label("deerflow.team.node_required"));
         }
-        if name.contains(['=', '[', ']', '\n', '\r']) {
+        // Match the coordinator's profileName rule before leaving the form.
+        if name.len() > 64
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        {
             bail!(crate::i18n::label("deerflow.team.node_invalid"));
         }
-        if !matches!(
-            self.permission.trim(),
-            "" | "ask" | "allow_always" | "deny"
-        ) {
+        if !matches!(self.permission.trim(), "" | "ask" | "allow_always" | "deny") {
             bail!(crate::i18n::label("deerflow.team.policy_invalid"));
         }
         if self.is_remote() {
             let url = self.remote_url.trim();
-            if !url.starts_with("http://")
-                && !url.starts_with("https://")
-                && !url.starts_with("ws://")
-                && !url.starts_with("wss://")
+            if url.contains([' ', '\t', '\r', '\n', '\0', '#'])
+                || !url
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                || !url::Url::parse(url).is_ok_and(|parsed| {
+                    matches!(parsed.scheme(), "http" | "https")
+                        && parsed.has_host()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                })
             {
                 bail!(crate::i18n::label("deerflow.team.url_invalid"));
             }

@@ -91,7 +91,7 @@ The control command must select the same runtime directory as the running daemon
 These are host-management commands. Do not expose the endpoint or CLI with
 arbitrary requests to remote users. The Agent uses the separate, scoped
 `schedule_read` and `schedule_manage` tools for conversation-based scheduling.
-Settings > Scheduled tasks manages the same persisted schedules. Channel
+The Scheduled tasks page in the desktop sidebar manages the same persisted schedules. Channel
 administration has a native Settings > Channels page.
 
 ## Durable schedules

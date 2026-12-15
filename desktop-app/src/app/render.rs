@@ -118,7 +118,7 @@ impl Waku {
             // see; reopening the workspace finds the panels where they belong.
             self.sidebar_slide = None;
             self.right_panel_slide = None;
-        } else if self.team_page_open {
+        } else if self.workspace_page != WorkspacePage::Chat {
             self.right_panel_slide = None;
         }
         let (sidebar_content, right_panel_content) = self.effective_panel_widths(window);
@@ -287,7 +287,9 @@ impl Render for Waku {
         let toast = self.render_active_toast(cx);
         let content = div()
             .key_context("Waku")
-            .when(self.team_page_open, |root| root.on_key_down(Self::team_tab))
+            .when(self.workspace_page != WorkspacePage::Chat, |root| {
+                root.on_key_down(Self::workspace_tab)
+            })
             .on_action(cx.listener(Self::close_window_or_right_panel_tab_action))
             .on_action(cx.listener(Self::new_session_action))
             .on_action(cx.listener(Self::new_project_action))
@@ -361,10 +363,13 @@ impl Render for Waku {
                     .when(panels.sidebar > 0.0, |element| {
                         element.border_l_1().border_color(theme.sidebar_border)
                     })
-                    .when(self.team_page_open, |element| {
+                    .when(self.workspace_page == WorkspacePage::Team, |element| {
                         element.child(self.render_team_workspace(window, cx))
                     })
-                    .when(!self.team_page_open, |element| {
+                    .when(self.workspace_page == WorkspacePage::Schedules, |element| {
+                        element.child(self.render_schedule_workspace(window, cx))
+                    })
+                    .when(self.workspace_page == WorkspacePage::Chat, |element| {
                         element
                             .child(self.render_header(window, cx))
                             .child(if empty {
@@ -401,7 +406,7 @@ impl Render for Waku {
                         ))
                     }),
             )
-            .when(!self.team_page_open && panels.right_panel > 0.0, |root| {
+            .when(self.workspace_page == WorkspacePage::Chat && panels.right_panel > 0.0, |root| {
                 root.child(
                     div()
                         .h_full()

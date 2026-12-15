@@ -193,6 +193,7 @@ impl Waku {
         }
         self.set_section_collapsed(sidebar::SidebarSection::Team, false, cx);
         self.team_workbench.select_thread(team, root, cx);
+        self.request_sidebar_team_reveal();
         self.open_team_page(window, cx);
     }
 
@@ -424,6 +425,7 @@ impl Waku {
                             tw.composer_input.update(cx, |i, cx| i.clear(cx));
                         }
                         this.set_section_collapsed(sidebar::SidebarSection::Team, false, cx);
+                        this.request_sidebar_team_reveal();
                         this.kick_team_event_stream(cx);
                         this.team_refresh_all_with_op(false, TeamPendingOp::Submitting, cx);
                     }
@@ -462,7 +464,7 @@ impl Waku {
             if let Some((index, teams)) = result {
                 let _ = this.update(cx, |this, cx| {
                     let tw = &mut this.team_workbench;
-                    if tw.requests.generation == generation && !this.team_page_open {
+                    if tw.requests.generation == generation && this.workspace_page != WorkspacePage::Team {
                         tw.supervisor.observe_service(index.running);
                         tw.pending_approval_count = index
                             .threads
@@ -758,7 +760,7 @@ impl Waku {
                 }
                 tw.work.dialog = None;
                 if op == "delete" {
-                    let focus = if this.team_page_open {
+                    let focus = if this.workspace_page == WorkspacePage::Team {
                         tw.composer_input.read(cx).focus()
                     } else {
                         this.composer.read(cx).focus()

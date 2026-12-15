@@ -275,9 +275,15 @@ enum BranchPickerAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WorkspacePage {
+    Chat,
+    Team,
+    Schedules,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SettingsPage {
     Channels,
-    Schedules,
     Team,
     DeerFlow,
     DeerFlowModels,
@@ -302,7 +308,6 @@ impl SettingsPage {
             self,
             Self::DeerFlow
                 | Self::Channels
-                | Self::Schedules
                 | Self::Team
                 | Self::DeerFlowModels
                 | Self::DeerFlowTools
@@ -1243,9 +1248,9 @@ pub struct Waku {
     deerflow_settings: deerflow_settings::DeerFlowSettings,
     search_plugins: search_plugins::SearchPlugins,
     channel_settings: channels::ChannelSettings,
-    schedule_settings: schedules::ScheduleSettings,
+    schedule_page: schedules::SchedulePage,
     schedule_inbox: schedules::ScheduleNotificationInbox,
-    team_page_open: bool,
+    workspace_page: WorkspacePage,
     team_workbench: team::TeamWorkbench,
     deerflow_approval_states: HashMap<Uuid, String>,
     pending_deerflow_approvals: HashMap<Uuid, deerflow_approval::PendingApproval>,
@@ -1535,15 +1540,8 @@ pub struct Waku {
     /// Active turns use top alignment so row remeasurement cannot invoke the
     /// bottom-aligned list's implicit pin and displace the sent-message anchor.
     anchored_transcript_rows: ListState,
-    /// Virtualized list backing the sidebar session history, so only visible
-    /// rows are built and laid out regardless of how many sessions exist.
-    sidebar_list_state: ListState,
-    sidebar_scrollbar: Rc<ScrollbarState>,
-    /// Snapshot of the sidebar rows the list state currently corresponds to.
-    sidebar_row_cache: RefCell<Vec<SidebarRow>>,
-    /// Fingerprint + snapshot pair backing `sidebar_rows_cached`.
-    sidebar_rows_fingerprint: Cell<Option<u64>>,
-    sidebar_rows_snapshot: RefCell<Rc<Vec<SidebarRow>>>,
+    /// The two sidebar sections keep independent viewports even while unmounted.
+    sidebar_lists: sidebar::SidebarLists,
     /// Branch labels for ordinary local project paths, resolved together on a
     /// background executor so sidebar rows only read memory.
     sidebar_branch_labels: RefCell<HashMap<PathBuf, SharedString>>,
@@ -1679,6 +1677,8 @@ mod background_work;
 mod branches;
 mod cancel_drain;
 mod channels;
+#[cfg(all(test, target_os = "windows"))]
+mod settings_test_daemon;
 mod command_palette;
 mod commit_dialog;
 mod components;
@@ -1722,7 +1722,7 @@ use components::*;
 pub use image_preview::init as init_image_preview_keys;
 pub use settings::init as init_settings_keys;
 pub use sidebar::init as init_sidebar_keys;
-use sidebar::{SidebarGroup, SidebarRow};
+use sidebar::SidebarGroup;
 pub use skills_page::init as init_skills_keys;
 use streaming::*;
 use transcript::*;
@@ -2136,7 +2136,7 @@ impl Waku {
         let deerflow_settings = deerflow_settings::DeerFlowSettings::new(window, cx);
         let search_plugins = search_plugins::SearchPlugins::new(window, cx);
         let channel_settings = channels::ChannelSettings::new(window, cx);
-        let schedule_settings = schedules::ScheduleSettings::new(window, cx);
+        let schedule_page = schedules::SchedulePage::new(window, cx);
         let team_workbench = team::TeamWorkbench::new(window, cx);
         let right_panel_diff_filter =
             cx.new(|cx| TextInput::new(window, cx).localized_placeholder("diff.filter_files"));
@@ -2338,7 +2338,6 @@ impl Waku {
         // which a long transcript cannot afford.
         let transcript_rows = ListState::new(0, ListAlignment::Bottom, px(2048.0));
         let anchored_transcript_rows = ListState::new(0, ListAlignment::Top, px(2048.0));
-        let sidebar_list_state = ListState::new(0, ListAlignment::Top, px(256.0));
         let branch_picker_list_state = ListState::new(0, ListAlignment::Top, px(152.0));
         let transcript_is_scrolled = Rc::new(Cell::new(false));
         let transcript_anchor_following = Rc::new(Cell::new(false));
@@ -2472,13 +2471,7 @@ impl Waku {
             // dies with its element, send it home to the composer, the way
             // Zed's workspace refocuses itself.
             cx.on_focus_lost(window, |this: &mut Self, window, cx| {
-                let focus = if let Some(focus) = this.team_workbench.modal_fallback_focus() {
-                    focus
-                } else if this.team_page_open {
-                    this.team_workbench.composer_input.read(cx).focus()
-                } else {
-                    this.composer_focus(cx)
-                };
+                let focus = this.page_focus(cx);
                 window.focus(&focus, cx);
             })
             .detach();
@@ -2686,9 +2679,13 @@ impl Waku {
                 })
                 .detach();
             }
-            cx.subscribe(&skills_search, |_: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Edited) {
-                    cx.notify();
+            cx.subscribe(&skills_search, |this: &mut Self, _, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Edited => cx.notify(),
+                    InputEvent::Submit(_) if this.settings_page == Some(SettingsPage::DeerFlowSkillCenter) => {
+                        this.submit_skill_search(cx);
+                    }
+                    _ => {}
                 }
             })
             .detach();
@@ -2730,6 +2727,9 @@ impl Waku {
                 },
             )
             .detach();
+            deerflow_settings.observe_mcp_filter(cx);
+            channel_settings.observe_inputs(cx);
+            team_workbench.observe_node_editor(cx);
             for (index, input) in deerflow_settings.inputs.iter().enumerate() {
                 cx.subscribe(input, move |this: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
@@ -2743,7 +2743,7 @@ impl Waku {
                     this.deerflow_provider_filter_changed(cx);
                 }
             }).detach();
-            for input in [&schedule_settings.value, &schedule_settings.timezone] {
+            for input in [&schedule_page.value, &schedule_page.timezone] {
                 cx.subscribe(input, |this: &mut Self, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Edited) {
                         this.schedule_input_edited(cx);
@@ -3017,9 +3017,9 @@ impl Waku {
                 deerflow_settings,
                 search_plugins,
                 channel_settings,
-                schedule_settings,
+                schedule_page,
                 schedule_inbox: schedules::ScheduleNotificationInbox::default(),
-                team_page_open: false,
+                workspace_page: WorkspacePage::Chat,
                 team_workbench,
                 deerflow_approval_states: HashMap::new(),
                 pending_deerflow_approvals: HashMap::new(),
@@ -3195,11 +3195,7 @@ impl Waku {
                 message_edit: None,
                 transcript_rows,
                 anchored_transcript_rows,
-                sidebar_list_state,
-                sidebar_scrollbar: ScrollbarState::new(),
-                sidebar_row_cache: RefCell::new(Vec::new()),
-                sidebar_rows_fingerprint: Cell::new(None),
-                sidebar_rows_snapshot: RefCell::new(Rc::new(Vec::new())),
+                sidebar_lists: sidebar::SidebarLists::default(),
                 sidebar_branch_labels: RefCell::new(HashMap::new()),
                 sidebar_branch_scan_fingerprint: Cell::new(None),
                 sidebar_branch_scan_generation: Cell::new(0),

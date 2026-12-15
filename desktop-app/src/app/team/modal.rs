@@ -127,7 +127,7 @@ impl Waku {
     /// selection changes. Thread dialogs can also open from the local sidebar.
     pub(in super::super) fn sync_team_modal_focus(&mut self, window: &mut Window, cx: &mut App) {
         let tw = &mut self.team_workbench;
-        if !self.team_page_open {
+        if self.workspace_page != WorkspacePage::Team {
             tw.clear_page_modals();
         }
         if !tw.modal_open() {
@@ -136,7 +136,7 @@ impl Waku {
     }
 
     /// Bubble only after controls such as the @ picker have had first refusal.
-    pub(in super::super) fn team_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    pub(in super::super) fn workspace_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         // A cached menu can outlive its sidebar. Only the focused dispatch
         // path tells us whether a menu currently owns the keyboard.
         if !is_tab(event) || window.is_action_available(&DismissMenu, cx) {

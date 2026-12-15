@@ -1,12 +1,18 @@
 //! Channel UI only renders cached, redacted host state. Plugin code never runs here.
+use super::deerflow_settings::SettingsButtonStyle;
 use super::deerflow_settings::df_button;
 use super::*;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+mod channel_list;
 mod conversation_list;
+mod editor;
+use channel_list::ChannelList;
 #[cfg(test)]
 mod history_interaction_tests;
+#[cfg(all(test, target_os = "windows"))]
+mod window_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelRequestMode {
@@ -56,7 +62,31 @@ impl ChannelRequests {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChannelPage {
+    #[default]
+    List,
+    Editor,
+    Conversations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirmation {
+    Disable,
+    Logout,
+    FullAccess,
+    Discard,
+    CancelLogin,
+}
+
 pub(super) struct ChannelSettings {
+    page: ChannelPage,
+    list: ChannelList,
+    back_focus: FocusHandle,
+    list_scroll: gpui::Point<Pixels>,
+    show_credentials: bool,
+    show_help: bool,
+    jump_to_review: bool,
     items: Vec<Value>,
     selected: String,
     workspace: Entity<TextInput>,
@@ -70,8 +100,7 @@ pub(super) struct ChannelSettings {
     error: Option<String>,
     poll_error: Option<String>,
     notice: Option<String>,
-    confirm_logout: bool,
-    confirm_full_access: bool,
+    confirm: Option<Confirmation>,
     confirm_delete_session: Option<(String, String)>,
     confirm_review: Option<(String, String)>,
     login_after_save: bool,
@@ -86,12 +115,19 @@ pub(super) struct ChannelSettings {
 impl ChannelSettings {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            page: ChannelPage::List,
+            list: ChannelList::new(window, cx),
+            back_focus: cx.focus_handle(),
+            list_scroll: gpui::Point::default(),
+            show_credentials: false,
+            show_help: false,
+            jump_to_review: false,
             items: vec![],
             selected: String::new(),
-            workspace: cx.new(|cx| TextInput::new(window, cx)),
-            verify: cx.new(|cx| TextInput::new(window, cx)),
+            workspace: cx.new(|cx| TextInput::new(window, cx).tab_stop(0)),
+            verify: cx.new(|cx| TextInput::new(window, cx).tab_stop(0)),
             options: (0..16)
-                .map(|_| cx.new(|cx| TextInput::new(window, cx)))
+                .map(|_| cx.new(|cx| TextInput::new(window, cx).tab_stop(0)))
                 .collect(),
             requests: ChannelRequests::default(),
             polling: false,
@@ -101,8 +137,7 @@ impl ChannelSettings {
             error: None,
             poll_error: None,
             notice: None,
-            confirm_logout: false,
-            confirm_full_access: false,
+            confirm: None,
             confirm_delete_session: None,
             confirm_review: None,
             login_after_save: false,
@@ -124,6 +159,7 @@ impl ChannelSettings {
     }
 
     fn clear_history(&mut self) {
+        self.jump_to_review = false;
         self.history.clear();
         self.confirm_delete_session = None;
         self.confirm_review = None;
@@ -131,6 +167,77 @@ impl ChannelSettings {
         self.history_loading = false;
         self.history_page = 0;
         self.history_error = None;
+    }
+
+    fn busy(&self) -> bool {
+        self.requests.busy() || self.opening_session
+    }
+
+    fn login_pending(&self) -> bool {
+        self.login["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
+    fn poll_request(&self) -> Option<Value> {
+        if self.busy() {
+            return None;
+        }
+        if self.page == ChannelPage::List {
+            return Some(json!({"operation":"channel.list"}));
+        }
+        if self.selected.is_empty() || self.login["state"] == "verification_required" {
+            return None;
+        }
+        if self.login_pending()
+            && matches!(self.login["state"].as_str(), Some("pending" | "scanned"))
+        {
+            return Some(
+                json!({"operation":"channel.login.poll","id":self.selected,"login_id":self.login["id"]}),
+            );
+        }
+        Some(json!({"operation":"channel.status","id":self.selected}))
+    }
+
+    fn reset_detail(&mut self, cx: &mut App) {
+        self.requests.invalidate_poll();
+        self.list.refresh(&self.items, cx);
+        self.page = ChannelPage::List;
+        self.selected.clear();
+        self.clear_history();
+        self.error = None;
+        self.poll_error = None;
+        self.notice = None;
+        self.confirm = None;
+        self.show_credentials = false;
+        self.show_help = false;
+        self.login_after_save = false;
+        self.login = Value::Null;
+        self.pairing_expires = None;
+        self.qr = None;
+        self.form = Value::Null;
+        for input in [&self.workspace, &self.verify]
+            .into_iter()
+            .chain(&self.options)
+        {
+            if !input.read(cx).content().is_empty() {
+                input.update(cx, |input, cx| input.clear(cx));
+            }
+        }
+    }
+
+    pub(super) fn observe_inputs(&self, cx: &mut Context<Waku>) {
+        self.list.observe(cx);
+        for input in std::iter::once(&self.workspace).chain(&self.options) {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Edited)
+                    && this.channel_settings.page == ChannelPage::Editor
+                {
+                    this.channel_settings.confirm = None;
+                    this.channel_settings.notice = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
     }
 }
 
@@ -294,6 +401,14 @@ fn phase_label(value: &str) -> &'static str {
 
 impl Waku {
     pub(super) fn enter_channels(&mut self, cx: &mut Context<Self>) {
+        // Keep unfinished input/login intact across settings navigation.
+        if self.channel_settings.page != ChannelPage::List
+            && !self.channel_settings.busy()
+            && !self.channel_settings.login_pending()
+            && !self.channel_has_draft(cx)
+        {
+            self.channel_settings.reset_detail(cx);
+        }
         self.channel_request(json!({"operation":"channel.list"}), cx);
         if self.channel_settings.polling {
             return;
@@ -302,72 +417,136 @@ impl Waku {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let keep = this.update(cx, |this, cx| {
-                    if this.settings_page != Some(SettingsPage::Channels) {
-                        this.channel_settings.polling = false;
-                        return false;
-                    }
-                    if this.channel_settings.login["state"] == "binding_required"
-                        && let Some(expires) = this.channel_settings.pairing_expires
-                    {
-                        if Instant::now() >= expires {
-                            this.channel_settings.pairing_expires = None;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.settings_page != Some(SettingsPage::Channels) {
+                            this.channel_settings.polling = false;
+                            return false;
                         }
-                        cx.notify();
-                    }
-                    if !this.channel_settings.requests.busy() {
-                        let state = &this.channel_settings;
-                        let login = state.login["id"].as_str().unwrap_or("");
-                        if !login.is_empty() && matches!(state.login["state"].as_str(), Some("pending" | "scanned")) {
-                            this.channel_dispatch(json!({
-                                "operation": "channel.login.poll", "id": state.selected, "login_id": login
-                            }), ChannelRequestMode::Poll, cx);
-                        } else if state.login["state"] != "verification_required" {
-                            this.channel_dispatch(json!({"operation": "channel.status", "id": state.selected}), ChannelRequestMode::Poll, cx);
+                        if this.channel_settings.login["state"] == "binding_required"
+                            && let Some(expires) = this.channel_settings.pairing_expires
+                        {
+                            if Instant::now() >= expires {
+                                this.channel_settings.pairing_expires = None;
+                            }
+                            cx.notify();
                         }
-                    }
-                    true
-                }).unwrap_or(false);
+                        if let Some(request) = this.channel_settings.poll_request() {
+                            this.channel_dispatch(request, ChannelRequestMode::Poll, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
                 if !keep {
                     break;
                 }
             }
-        }).detach();
+        })
+        .detach();
     }
-    fn channel_select(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.channel_settings.requests.busy() || self.channel_settings.opening_session {
-            return;
-        }
-        if self.channel_has_draft(cx) {
-            self.channel_settings.error =
-                Some(crate::i18n::label("deerflow.channels.draft_pending").into());
-            cx.notify();
-            return;
-        }
-        if self.channel_settings.login["id"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
+
+    fn open_channel(
+        &mut self,
+        id: &str,
+        page: ChannelPage,
+        review: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.channel_settings;
+        if s.busy()
+            || s.page == ChannelPage::Editor
+            || id.is_empty()
+            || !s.items.iter().any(|v| v["id"] == id)
         {
-            self.channel_settings.error =
-                Some(crate::i18n::label("deerflow.channels.login_pending").into());
-            cx.notify();
             return;
         }
-        self.channel_settings.requests.invalidate_poll();
-        self.channel_settings.poll_error = None;
-        self.channel_settings.selected = id;
-        self.channel_settings.login = Value::Null;
-        self.channel_settings.pairing_expires = None;
-        self.channel_settings.qr = None;
-        self.channel_settings.confirm_logout = false;
-        self.channel_settings.confirm_full_access = false;
-        self.channel_settings.clear_history();
-        self.channel_rebind(cx);
+        if s.page == ChannelPage::List {
+            s.list_scroll = self.settings_scroll.offset();
+            s.list.select(&s.items, id);
+        }
+        s.reset_detail(cx);
+        s.selected = id.to_owned();
+        s.page = page;
+        s.jump_to_review = review;
+        window.focus(&s.back_focus, cx);
+        self.settings_scroll.set_offset(gpui::Point::default());
+        if page == ChannelPage::Conversations {
+            self.channel_request(json!({"operation":"channel.sessions", "id":id}), cx);
+        } else {
+            self.channel_rebind(cx);
+        }
         cx.notify();
+    }
+
+    fn channel_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.channel_settings.busy() {
+            return;
+        }
+        let dirty = self.channel_settings.page == ChannelPage::Editor && self.channel_has_draft(cx);
+        let s = &mut self.channel_settings;
+        if s.login_pending() {
+            s.confirm = Some(Confirmation::CancelLogin);
+        } else if dirty {
+            s.confirm = Some(Confirmation::Discard);
+        } else {
+            s.reset_detail(cx);
+            self.settings_scroll.set_offset(s.list_scroll);
+            window.focus(&s.list.focus, cx);
+            self.channel_dispatch(
+                json!({"operation":"channel.list"}),
+                ChannelRequestMode::Poll,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn channel_back_button(&self, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        df_button(
+            "channel-back",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(icon("icons/arrow-left.svg", 14., theme.text_secondary))
+                .child(crate::i18n::label("deerflow.channels.list")),
+            self.channel_settings.busy(),
+            SettingsButtonStyle::ModelNavigation { selected: false },
+            theme,
+            cx,
+            |this, window, cx| this.channel_back(window, cx),
+        )
+        .track_focus(&self.channel_settings.back_focus)
+        .debug_selector(|| "channel-back".into())
+    }
+
+    fn channel_escape(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape"
+            || event.keystroke.modifiers.modified()
+            || self.channel_settings.busy()
+        {
+            return;
+        }
+        let s = &mut self.channel_settings;
+        if s.confirm.take().is_some()
+            || s.confirm_delete_session.take().is_some()
+            || s.confirm_review.take().is_some()
+        {
+            cx.notify();
+        } else {
+            self.channel_back(window, cx);
+        }
+        cx.stop_propagation();
     }
     fn channel_rebind(&mut self, cx: &mut Context<Self>) {
         let item = self.channel_settings.current();
-        self.channel_settings.confirm_full_access = false;
+        self.channel_settings.confirm = None;
         self.channel_settings.form = item.clone();
         self.channel_settings.workspace.update(cx, |input, cx| {
             let value = item["workspace"].as_str().unwrap_or("");
@@ -381,6 +560,10 @@ impl Waku {
                 .unwrap_or("");
             input.update(cx, |input, cx| {
                 input.set_masked(item["descriptor"]["fields"][index]["secret"] == true, cx);
+                input.set_placeholder(
+                    channel_field_placeholder(&item, &item["descriptor"]["fields"][index]),
+                    cx,
+                );
                 let value = item["options"][key].as_str().unwrap_or("");
                 if input.content() != value {
                     input.set_content(value.to_owned(), cx);
@@ -499,7 +682,11 @@ impl Waku {
                 }
                 if mode == ChannelRequestMode::Poll
                     && (this.settings_page != Some(SettingsPage::Channels)
-                        || sent["id"] != this.channel_settings.selected)
+                        || if sent["operation"] == "channel.list" {
+                            this.channel_settings.page != ChannelPage::List
+                        } else {
+                            sent["id"] != this.channel_settings.selected
+                        })
                 {
                     return;
                 }
@@ -528,9 +715,11 @@ impl Waku {
                             this.channel_settings.error = Some(error.to_string());
                             this.channel_settings.login_after_save = false;
                         }
-                        if operation.starts_with("channel.login.") {
+                        if matches!(operation,"channel.login.start" | "channel.login.poll") {
                             this.channel_settings.login = Value::Null;
                             this.channel_settings.qr = None;
+                            this.channel_settings.confirm = None;
+                            this.channel_freeze_inputs(false,cx);
                             changed = true;
                         }
                     }
@@ -541,29 +730,22 @@ impl Waku {
                         }
                         match operation {
                             "channel.list" => {
-                                let preserve_draft = this.channel_has_draft(cx);
-                                let previous = this.channel_settings.selected.clone();
-                                this.channel_settings.items =
-                                    data["channels"].as_array().cloned().unwrap_or_default();
-                                if !this
-                                    .channel_settings
-                                    .items
-                                    .iter()
-                                    .any(|v| v["id"] == this.channel_settings.selected)
-                                {
-                                    this.channel_settings.selected = this
-                                        .channel_settings
-                                        .items
-                                        .first()
-                                        .and_then(|v| v["id"].as_str())
-                                        .unwrap_or("")
-                                        .to_owned();
-                                    this.channel_settings.clear_history();
+                                let Some(channels) = data["channels"].as_array() else {
+                                    this.channel_settings.poll_error = Some(crate::i18n::label("deerflow.channels.invalid_response").into());
+                                    cx.notify();
+                                    return;
+                                };
+                                let preserve_draft = this.channel_settings.page == ChannelPage::Editor && this.channel_has_draft(cx);
+                                let s = &mut this.channel_settings;
+                                if s.page == ChannelPage::List {
+                                    changed |= s.error.take().is_some();
                                 }
-                                if channel_should_rebind(
-                                    &this.channel_settings.form,
-                                    &this.channel_settings.current(),
-                                    preserve_draft && previous == this.channel_settings.selected,
+                                changed |= s.update_items(channels, cx);
+                                if s.page != ChannelPage::List && !s.items.iter().any(|v| v["id"] == s.selected) {
+                                    s.reset_detail(cx);
+                                    s.error = Some(crate::i18n::label("deerflow.channels.missing").into());
+                                } else if s.page == ChannelPage::Editor && channel_should_rebind(
+                                    &s.form, &s.current(), preserve_draft,
                                 ) {
                                     this.channel_rebind(cx);
                                 }
@@ -579,7 +761,7 @@ impl Waku {
                                     changed |= channel_view_changed(item, &data);
                                     *item = data;
                                 }
-                                if channel_should_rebind(
+                                if this.channel_settings.page == ChannelPage::Editor && channel_should_rebind(
                                     &this.channel_settings.form,
                                     &this.channel_settings.current(),
                                     preserve_draft,
@@ -618,7 +800,7 @@ impl Waku {
                                     Some(crate::i18n::label("deerflow.channels.applied").into());
                             }
                             "channel.permissions" => {
-                                this.channel_settings.confirm_full_access = false;
+                                this.channel_settings.confirm = None;
                                 this.channel_settings.notice = Some(crate::i18n::label("deerflow.channels.permissions_saved").into());
                                 this.channel_request(json!({"operation":"channel.list"}),cx);
                             }
@@ -643,7 +825,14 @@ impl Waku {
                                         None
                                     };
                                 this.channel_settings.login = data;
+                                if this.channel_settings.confirm == Some(Confirmation::CancelLogin) && terminal {
+                                    this.channel_settings.confirm = None;
+                                }
+                                if changed || terminal {
+                                    this.channel_freeze_inputs(false,cx);
+                                }
                                 if terminal {
+                                    this.channel_settings.show_credentials = false;
                                     this.channel_settings.qr = None;
                                     this.channel_settings.login["id"] = json!("");
                                     if this.channel_settings.login["state"] == "confirmed" {
@@ -657,10 +846,16 @@ impl Waku {
                                 }
                             }
                             "channel.logout" | "channel.login.cancel" => {
+                                this.channel_settings.show_credentials = false;
+                                this.channel_settings.pairing_expires = None;
                                 this.channel_settings.login = Value::Null;
                                 this.channel_settings.qr = None;
                                 this.channel_settings.verify.update(cx, |input, cx| input.set_content("", cx));
-                                this.channel_settings.confirm_logout = false;
+                                if this.channel_settings.confirm == Some(Confirmation::CancelLogin) {
+                                    this.channel_settings.reset_detail(cx);
+                                    this.settings_scroll.set_offset(this.channel_settings.list_scroll);
+                                }
+                                this.channel_settings.confirm = None;
                                 this.channel_request(json!({"operation":"channel.list"}), cx)
                             }
                             "channel.review" => {
@@ -694,6 +889,7 @@ impl Waku {
                                 this.channel_settings.history =
                                     data.as_array().cloned().unwrap_or_default();
                                 this.channel_settings.history_loaded = true;
+                                this.channel_settings.select_requested_review();
                                 this.channel_settings.clamp_history_page();
                                 // A purged provider session can still have a local transcript.
                                 for entry in &mut this.channel_settings.history {
@@ -720,8 +916,22 @@ impl Waku {
             cx.notify();
         }
     }
-    fn channel_save(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    fn channel_save(&mut self, enabled: bool, login: bool, cx: &mut Context<Self>) {
         let item = self.channel_settings.current();
+        if enabled
+            && self
+                .channel_settings
+                .workspace
+                .read(cx)
+                .content()
+                .trim()
+                .is_empty()
+        {
+            self.channel_settings.error =
+                Some(crate::i18n::label("deerflow.channels.need_workspace").into());
+            cx.notify();
+            return;
+        }
         let mut options = serde_json::Map::new();
         if let Some(fields) = item["descriptor"]["fields"].as_array() {
             for (index, field) in fields.iter().take(16).enumerate() {
@@ -736,9 +946,8 @@ impl Waku {
                 }
             }
         }
-        self.channel_settings.login_after_save = enabled
-            && item["authenticated"] != true
-            && (item["descriptor"]["id"] != "feishu" || self.feishu_credentials_entered(cx));
+        self.channel_settings.confirm = None;
+        self.channel_settings.login_after_save = enabled && login;
         self.channel_settings.login = Value::Null;
         self.channel_settings.qr = None;
         self.channel_request(
@@ -754,14 +963,15 @@ impl Waku {
         );
     }
     fn channel_freeze_inputs(&mut self, busy: bool, cx: &mut Context<Self>) {
+        let lock_config = busy || self.channel_settings.login_pending();
         self.channel_settings
             .workspace
-            .update(cx, |input, _| input.set_read_only(busy));
+            .update(cx, |input, _| input.set_read_only(lock_config));
         self.channel_settings
             .verify
             .update(cx, |input, _| input.set_read_only(busy));
         for input in &self.channel_settings.options {
-            input.update(cx, |input, _| input.set_read_only(busy));
+            input.update(cx, |input, _| input.set_read_only(lock_config));
         }
     }
     fn channel_delete_session(&mut self, account: &str, session_id: &str, cx: &mut Context<Self>) {
@@ -883,7 +1093,11 @@ impl Waku {
             {
                 let path = path.to_string_lossy().into_owned();
                 let _ = this.update(cx, |this, cx| {
-                    if this.channel_settings.selected == id {
+                    if this.channel_settings.page == ChannelPage::Editor
+                        && this.channel_settings.selected == id
+                        && !this.channel_settings.busy()
+                    {
+                        this.channel_settings.confirm = None;
                         this.channel_settings
                             .workspace
                             .update(cx, |input, cx| input.set_content(path, cx));
@@ -931,7 +1145,7 @@ impl Waku {
                 }
             }
         }
-        self.channel_settings.confirm_logout = false;
+        self.channel_settings.confirm = None;
         self.channel_settings.login = Value::Null;
         self.channel_settings.qr = None;
         self.channel_settings
@@ -939,373 +1153,65 @@ impl Waku {
             .update(cx, |input, cx| input.set_content("", cx));
         self.channel_request(json!({"operation":"channel.login.start","id":self.channel_settings.selected,"fields":fields}),cx);
     }
-    pub(super) fn render_channels(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_channels(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::current(cx);
         let s = &self.channel_settings;
-        let item = s.current();
-        let busy = s.requests.busy() || s.opening_session;
-        let mut body = div().mt(px(16.0)).flex().flex_col().gap(px(16.0)).child(
-            div()
-                .text_color(theme.text_secondary)
-                .child(crate::i18n::label("deerflow.channels.hint")),
-        );
-        body = body.child(df_button(
-            "channel-refresh",
-            crate::i18n::label("deerflow.channels.refresh"),
-            busy,
-            false,
-            theme,
-            cx,
-            |this, _, cx| this.channel_request(json!({"operation":"channel.list"}), cx),
-        ));
-        for entry in &s.items {
-            let id = entry["id"].as_str().unwrap_or("").to_owned();
-            let label = format!(
-                "{} · {}",
-                if id == "feishu" {
-                    crate::i18n::label("deerflow.channels.feishu")
-                } else {
-                    entry["descriptor"]["name"].as_str().unwrap_or(&id)
-                },
-                phase_label(entry["phase"].as_str().unwrap_or(""))
-            );
-            body = body.child(df_button(
-                SharedString::from(format!("channel-{id}")),
-                label,
-                busy,
-                id == s.selected,
-                theme,
-                cx,
-                move |this, _, cx| this.channel_select(id.clone(), cx),
-            ));
-        }
-        if s.items.is_empty() {
-            body = body.child(crate::i18n::label("deerflow.channels.empty"));
-        }
-        if !item.is_null() {
-            let enabled = item["enabled"] == true;
-            let feishu = item["descriptor"]["id"] == "feishu";
-            let authenticated = item["authenticated"] == true;
-            let mut card = div()
-                .p(px(18.0))
-                .rounded(px(12.0))
-                .bg(theme.raised)
-                .flex()
-                .flex_col()
-                .gap(px(12.0));
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(crate::i18n::label("deerflow.channels.enable"))
-                    .child(toggle_switch(
-                        "channel-enabled",
-                        enabled,
-                        busy,
-                        theme,
-                        cx,
-                        move |this, _, cx| this.channel_save(!enabled, cx),
-                    )),
-            );
-            card = card.child(crate::i18n::label("background.cwd")).child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(
-                        TextField::new("channel-workspace", s.workspace.clone())
-                            .min_w_0()
-                            .flex_1(),
-                    )
-                    .child(df_button(
-                        "channel-directory",
-                        crate::i18n::label("deerflow.channels.browse"),
-                        busy,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| this.channel_pick_workspace(cx),
-                    )),
-            );
-            if feishu && !authenticated {
-                card = card
-                    .child(crate::i18n::label("deerflow.channels.feishu_create"))
-                    .child(crate::i18n::label("deerflow.channels.feishu_subscribe"));
-            }
-            for (index, field) in visible_channel_fields(&item["descriptor"]) {
-                s.options[index].update(cx, |input, cx| {
-                    input.set_placeholder(channel_field_placeholder(&item, field), cx);
-                });
-                card = card
-                    .child(
-                        field["label"]
-                            .as_str()
-                            .unwrap_or(crate::i18n::label("deerflow.channels.plugin_settings"))
-                            .to_owned(),
-                    )
-                    .child(
-                        TextField::new(("channel-option", index), s.options[index].clone())
-                            .w_full()
-                            .flex_none(),
-                    );
-            }
-            card = card.child(df_button(
-                "channel-save",
-                crate::i18n::label("deerflow.save.save_apply"),
-                busy,
-                false,
-                theme,
-                cx,
-                move |this, _, cx| this.channel_save(enabled, cx),
-            ));
-            card = card.child(df_button(
-                "channel-reset",
-                crate::i18n::label("deerflow.channels.revert"),
-                busy,
-                false,
-                theme,
-                cx,
-                |this, _, cx| {
-                    this.channel_rebind(cx);
-                    this.channel_settings.error = None;
-                    cx.notify();
-                },
-            ));
-            card = card
-                .child(tr!(
-                    "deerflow.channels.binding",
-                    status = if item["bound"] == true {
-                        crate::i18n::label("deerflow.channels.linked")
-                    } else {
-                        crate::i18n::label("deerflow.channels.unlinked")
-                    }
-                ))
-                .child(tr!(
-                    "deerflow.channels.connection",
-                    state = if feishu {
-                        feishu_connection_label(&item)
-                    } else {
-                        phase_label(item["phase"].as_str().unwrap_or(""))
-                    }
-                ));
-            if feishu {
-                if authenticated {
-                    card = card.child(crate::i18n::label("deerflow.channels.verified"));
-                }
-                if let Some(minute) = channel_success_minute(&item) {
-                    card = card.child(tr!(
-                        "deerflow.channels.last_success",
-                        time = format_message_time((minute * 60) as u64)
-                    ));
-                }
-                if let Some(count) = item["unknown"].as_u64().filter(|&n| n > 0) {
-                    card = card.child(tr!("deerflow.channels.review_count", count = count));
-                }
-            }
-            if let Some(account) = item["account"].as_str().filter(|s| !s.is_empty()) {
-                card = card.child(tr!("deerflow.channels.account", account = account));
-            }
-            if item["legacy_policy"] == true {
-                card = card.child(crate::i18n::label("deerflow.channels.legacy_policy"));
-            }
-            card = card.child(tr!(
-                "deerflow.channels.permissions",
-                policy = item["permissions"]
-                    .as_str()
-                    .unwrap_or(crate::i18n::label("deerflow.channels.global"))
-            ));
-            let policy_busy = busy || item["bound"] != true || self.channel_has_draft(cx);
-            if item["bound"] != true {
-                card = card.child(crate::i18n::label("deerflow.channels.link_first"));
-            } else if self.channel_has_draft(cx) {
-                card = card.child(crate::i18n::label("deerflow.channels.save_first"));
-            }
-            for (mode, label) in [
-                ("global", crate::i18n::label("deerflow.channels.revoke")),
-                (
-                    "read_only",
-                    crate::i18n::label("deerflow.channels.read_only"),
-                ),
-                ("allow_always", "Full Access"),
-            ] {
-                card = card.child(df_button(
-                    SharedString::from(format!("channel-permission-{mode}")),label,policy_busy,item["approval"]==mode,theme,cx,
-                    move |this,_,cx| {
-                        if mode=="allow_always" {this.channel_settings.confirm_full_access=true;cx.notify();}
-                        else {let current=this.channel_settings.current();this.channel_request(json!({"operation":"channel.permissions","id":this.channel_settings.selected,"revision":current["revision"],"approval":mode}),cx);}
-                    },
-                ));
-            }
-            if s.confirm_full_access {
-                card = card.child(crate::i18n::label("deerflow.channels.full_warning"));
-                card=card.child(df_button("channel-confirm-full",crate::i18n::label("deerflow.channels.authorize"),policy_busy,false,theme,cx,|this,_,cx| {
-                    let current=this.channel_settings.current();this.channel_request(json!({"operation":"channel.permissions","id":this.channel_settings.selected,"revision":current["revision"],"approval":"allow_always"}),cx);
-                })).child(df_button("channel-cancel-full",crate::i18n::label("common.cancel"),busy,false,theme,cx,|this,_,cx|{this.channel_settings.confirm_full_access=false;cx.notify();}));
-            }
-            if let Some(error) = item["error"].as_str().filter(|s| !s.is_empty()) {
-                card = card.child(error.to_owned());
-            }
-            let login_label = if feishu && authenticated {
-                crate::i18n::label("deerflow.channels.verify_again")
-            } else if feishu {
-                crate::i18n::label("deerflow.channels.verify_connect")
-            } else if item["descriptor"]["login"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "qr"))
-            {
-                crate::i18n::label("deerflow.channels.scan")
-            } else {
-                crate::i18n::label("deerflow.channels.login")
-            };
-            card = card.child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(df_button(
-                        "channel-login",
-                        login_label,
-                        busy || !enabled,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| this.channel_login(cx),
-                    ))
-                    .when(feishu && authenticated && item["bound"] != true, |row| row.child(df_button(
-                        "channel-pair-refresh", crate::i18n::label("deerflow.channels.new_code"), busy || !enabled, false, theme, cx,
-                        |this, _, cx| this.channel_request(json!({"operation":"channel.pair.refresh","id":this.channel_settings.selected}), cx),
-                    )))
-                    .child(df_button(
-                        "channel-logout",
-                        crate::i18n::label("deerflow.channels.logout"),
-                        busy || item["authenticated"] != true,
-                        false,
-                        theme,
-                        cx,
-                        |this, _, cx| {
-                            this.channel_settings.confirm_logout = true;
-                            cx.notify()
-                        },
-                    )),
-            );
-            if !enabled {
-                card = card.child(crate::i18n::label("deerflow.channels.enable_first"));
-            }
-            if s.confirm_logout {
-                card = card.child(crate::i18n::label("deerflow.channels.logout_warning"))
-                    .child(df_button("channel-logout-confirm", crate::i18n::label("deerflow.channels.confirm_logout"), busy, false, theme, cx, |this, _, cx| {
-                        this.channel_request(json!({"operation": "channel.logout", "id": this.channel_settings.selected}), cx);
-                    }));
-            }
-            if !s.login.is_null() {
-                card = card.child(phase_label(s.login["state"].as_str().unwrap_or("")));
-                if let Some(image) = &s.qr {
-                    card = card.child(gpui::img(image.clone()).w(px(256.0)).h(px(256.0)));
-                }
-                if s.login["state"] == "verification_required" {
-                    card = card
-                        .child(crate::i18n::label("deerflow.channels.enter_code"))
-                        .child(
-                            TextField::new("channel-verification-code", s.verify.clone())
-                                .w_full()
-                                .flex_none(),
-                        )
-                        .child(df_button(
-                            "channel-verify",
-                            crate::i18n::label("deerflow.channels.submit_code"),
-                            busy,
-                            false,
-                            theme,
-                            cx,
-                            |this, _, cx| {
-                                this.channel_request(json!({
-                                "operation": "channel.login.poll",
-                                "id": this.channel_settings.selected,
-                                "login_id": this.channel_settings.login["id"],
-                                "verify_code": this.channel_settings.verify.read(cx).content()
-                            }), cx);
-                            },
-                        ));
-                }
-                if let Some(code) = s.login["pairing_code"].as_str().filter(|s| !s.is_empty()) {
-                    if feishu {
-                        if let Some((command, seconds)) =
-                            feishu_pairing_command(&s.login, s.pairing_expires, Instant::now())
-                        {
-                            card = card.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(tr!(
-                                        "deerflow.channels.pair_feishu",
-                                        command = command,
-                                        seconds = seconds
-                                    ))
-                                    .child(df_button(
-                                        "channel-copy-pairing-command",
-                                        crate::i18n::label("deerflow.channels.copy_pair"),
-                                        busy,
-                                        false,
-                                        theme,
-                                        cx,
-                                        move |this, _, cx| {
-                                            let state = &this.channel_settings;
-                                            if feishu_pairing_command(
-                                                &state.login,
-                                                state.pairing_expires,
-                                                Instant::now(),
-                                            )
-                                            .is_some_and(|(current, _)| current == command)
-                                            {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    command.clone(),
-                                                ));
-                                                this.show_success_toast(crate::i18n::label(
-                                                    "deerflow.channels.copied",
-                                                ));
-                                            }
-                                            cx.notify();
-                                        },
-                                    )),
-                            );
-                        } else {
-                            card = card.child(crate::i18n::label("deerflow.channels.expired"));
-                        }
-                    } else {
-                        card = card.child(tr!("deerflow.channels.pair", code = code));
-                    }
-                }
-                if s.login["id"].as_str().is_some_and(|id| !id.is_empty())
-                    || (!feishu && s.login["state"] == "binding_required")
-                {
-                    card = card.child(df_button("channel-login-cancel", crate::i18n::label("deerflow.channels.cancel_login"), busy, false, theme, cx, |this, _, cx| {
-                        this.channel_request(json!({"operation": "channel.login.cancel", "id": this.channel_settings.selected}), cx);
-                    }));
-                }
-            }
-            body = body.child(card);
-            body = body.child(self.render_channel_conversations(busy, &item, theme, cx));
-        }
+        let busy = s.busy();
+        let compact = window.viewport_size().width < px(DEFAULT_SIDEBAR_WIDTH + 64.0 + 620.0);
+        let mut body = div()
+            .mt(px(16.))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .when(s.page != ChannelPage::List, |body| {
+                body.on_key_down(cx.listener(Self::channel_escape))
+            });
         if let Some(error) = s.error.as_ref().or(s.poll_error.as_ref()) {
             let label = if s.error.is_some() {
                 crate::i18n::label("deerflow.channels.failed")
             } else {
                 crate::i18n::label("deerflow.channels.update_failed")
             };
-            body = body.child(format!("{label} · {error}"));
-            body = body.child(df_button(
-                "channel-host-settings",
-                crate::i18n::label("deerflow.channels.service"),
-                busy,
-                false,
-                theme,
-                cx,
-                |this, _, cx| this.open_settings_page(SettingsPage::DeerFlow, cx),
-            ));
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .items_center()
+                    .text_size(sp(12.5))
+                    .text_color(theme.danger)
+                    .child(format!("{label} · {error}"))
+                    .child(df_button(
+                        "channel-host-settings",
+                        crate::i18n::label("deerflow.channels.service"),
+                        busy,
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| this.open_settings_page(SettingsPage::DeerFlow, cx),
+                    )),
+            );
         }
+        body = body.child(match s.page {
+            ChannelPage::List => self
+                .render_channel_list(theme, compact, cx)
+                .into_any_element(),
+            ChannelPage::Editor => self
+                .render_channel_editor(theme, compact, cx)
+                .into_any_element(),
+            ChannelPage::Conversations => self
+                .render_channel_conversations(busy, &s.current(), compact, theme, cx)
+                .into_any_element(),
+        });
         if let Some(notice) = &s.notice {
-            body = body.child(notice.clone());
+            body = body.child(
+                div()
+                    .text_size(sp(12.5))
+                    .text_color(theme.text_secondary)
+                    .child(notice.clone()),
+            );
         }
         body.into_any_element()
     }

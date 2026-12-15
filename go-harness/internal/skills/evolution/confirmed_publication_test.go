@@ -74,7 +74,7 @@ func TestSafetyPublicationCreatesAndUpdatesWithoutUsageEvidence(t *testing.T) {
 	}
 }
 
-func TestSecurityPublicationUpgradesBackgroundJobs(t *testing.T) {
+func TestSecurityPublicationDoesNotAdoptOtherPolicies(t *testing.T) {
 	for _, withCandidate := range []bool{false, true} {
 		name := "awaiting_generation"
 		if withCandidate {
@@ -83,7 +83,8 @@ func TestSecurityPublicationUpgradesBackgroundJobs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			f, g, v := generationFixture(t)
-			job := queueGeneration(t, f, "upgrade")
+			base := f.head(t)
+			job := queueGeneration(t, f, "other-policy")
 			var previous Proposal
 			if withCandidate {
 				generationRun(t, f.service)
@@ -104,23 +105,30 @@ func TestSecurityPublicationUpgradesBackgroundJobs(t *testing.T) {
 			if err := next.ConfigureSecurityPublication(ctx); err != nil {
 				t.Fatal(err)
 			}
-			generationRun(t, next)
-			job, err = next.GetGeneration(ctx, job.ID)
-			if err != nil || job.State != "completed" {
-				t.Fatal(job, err)
+			defer next.Close()
+			// A policy change cannot confer installation authority on a draft.
+			if _, err = next.ActivityDetail(ctx, job.ID); !errors.Is(err, harness.ErrNotFound) {
+				t.Fatal("foreign policy leaked into activity", err)
 			}
-			p, err := next.Get(ctx, job.ProposalID)
-			if err != nil || p.Status != "published" || p.Evaluation.Security != "passed" || p.GenerationJobID != job.ID || p.BehaviorJobID != "" || g.calls.Load() != 1 {
-				t.Fatal("background upgrade failed", p, err)
+			if _, err = next.GetGeneration(ctx, job.ID); !errors.Is(err, harness.ErrNotFound) {
+				t.Fatal("foreign policy leaked into job detail", err)
 			}
-			if withCandidate && (p.ID != previous.ID || p.CandidateVersion != previous.CandidateVersion) {
-				t.Fatal("replaced saved candidate")
+			if list, err := next.QueryGeneration(ctx, harness.SkillQuery{Limit: 10}); err != nil || len(list.Jobs) != 0 {
+				t.Fatal("foreign policy leaked into generation diagnostics", list, err)
 			}
-			if err = next.upgradeSecurityReviews(ctx); err != nil {
+			if _, err = next.RunGeneration(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if worked, err := next.RunGeneration(ctx); worked || err != nil {
-				t.Fatal("replayed publication", worked, err)
+			if f.head(t) != base || v.calls.Load() > 1 || g.calls.Load() > 1 {
+				t.Fatal("unexpected generation or publication")
+			}
+			if withCandidate {
+				current, err := next.Get(ctx, previous.ID)
+				if err != nil || current.Approval != nil || current.Status != previous.Status || current.CandidateVersion != previous.CandidateVersion {
+					t.Fatal("existing draft changed", current.Status, err)
+				}
+			} else if g.calls.Load() != 0 || v.calls.Load() != 0 {
+				t.Fatal("a different policy was allowed to run")
 			}
 		})
 	}
@@ -234,6 +242,17 @@ func TestSafetyPublicationRejectsInvalidSafetyOrAuthority(t *testing.T) {
 			if err != nil || got.Approval != nil || got.PublishedRevision != 0 || got.Status == "published" || f.head(t).Version == p.CandidateVersion {
 				t.Fatal("unreviewed or conflicting package installed", got.Status, err)
 			}
+			if want, ok := map[string]string{"unsafe": "rejected", "changed_files": "superseded", "cancelled": "cancelled", "legacy_fixture_wait": "failed"}[mode]; ok {
+				detail, err := f.service.ActivityDetail(ctx, p.GenerationJobID)
+				if err != nil || detail.Phase != want || detail.CanCancel {
+					t.Fatal("invalid activity outcome", mode, detail.Phase, detail.Security, err)
+				}
+			}
+			if mode == "retired" {
+				if _, err := f.service.ActivityDetail(ctx, p.GenerationJobID); !errors.Is(err, harness.ErrNotFound) {
+					t.Fatal("retired activity is visible", err)
+				}
+			}
 			if mode == "legacy_fixture_wait" && got.Status != "failed" {
 				t.Fatal("an incompatible validator left the candidate waiting for evidence", got.Status)
 			}
@@ -290,7 +309,7 @@ func TestSafetyPublicationFailureIsAtomicAndJournalRecovers(t *testing.T) {
 	}
 }
 
-func TestSecurityPublicationClosesLegacySampling(t *testing.T) {
+func TestSecurityPublicationLeavesExistingObservationsAlone(t *testing.T) {
 	for _, route := range []string{"observing", "quarantined"} {
 		t.Run(route, func(t *testing.T) {
 			ctx := context.Background()
@@ -331,10 +350,7 @@ func TestSecurityPublicationClosesLegacySampling(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := readAutoPatchObservation(ctx, f.db.DB(), job.ProposalID)
-			want := "stable"
-			if route == "quarantined" {
-				want = "withdrawn"
-			}
+			want := old.Status
 			if err != nil || got.Status != want || got.Successes != old.Successes || got.PublicationRevision != old.PublicationRevision || f.head(t) != old.Head {
 				t.Fatal(got, err)
 			}

@@ -2,7 +2,7 @@
 //! No YAML or credentials are interpreted by the GPUI client.
 
 use waku_protocol::Diagnostic;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -193,10 +193,7 @@ fn parse_client_mcp_config(
 }
 
 fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
-    if servers.len() > 8 {
-        bail!(Diagnostic::McpCount);
-    }
-    let mut names = HashSet::new();
+    let mut names = HashSet::with_capacity(servers.len());
     for server in servers {
         let name = match server {
             ClientMcpServer::Stdio(s) => &s.name,
@@ -329,12 +326,21 @@ fn restore_client_mcp_secrets(
     servers: &mut [ClientMcpServer],
     previous: &[ClientMcpServer],
 ) -> Result<()> {
+    // Match by unique name, then check the entire connection identity before
+    // restoring any redacted value. Reordering a large list stays linear.
+    let by_name: HashMap<_, _> = previous.iter().map(|server| {
+        let name = match server {
+            ClientMcpServer::Stdio(s) => &s.name,
+            ClientMcpServer::Remote(s) => &s.name,
+        };
+        (name, server)
+    }).collect();
     for server in servers {
         let (name, values, saved_values, header) = match server {
             ClientMcpServer::Stdio(s) => {
-                let saved = previous.iter().find_map(|old| match old {
+                let saved = by_name.get(&s.name).and_then(|old| match old {
                     ClientMcpServer::Stdio(old)
-                        if old.name == s.name && old.command == s.command && old.args == s.args =>
+                        if old.command == s.command && old.args == s.args =>
                     {
                         Some(old.env.as_slice())
                     }
@@ -343,9 +349,9 @@ fn restore_client_mcp_secrets(
                 (&s.name, &mut s.env, saved, false)
             }
             ClientMcpServer::Remote(s) => {
-                let saved = previous.iter().find_map(|old| match old {
+                let saved = by_name.get(&s.name).and_then(|old| match old {
                     ClientMcpServer::Remote(old)
-                        if old.name == s.name && old.transport == s.transport =>
+                        if old.transport == s.transport =>
                     {
                         Some(old)
                     }
@@ -614,14 +620,16 @@ impl Paths {
             bail!(Diagnostic::McpConflict);
         }
         let servers = parse_client_mcp_config(&input["client_mcp_servers"], &previous)?;
+        let saved_commands: HashSet<_> = previous.iter().filter_map(|server| match server {
+            ClientMcpServer::Stdio(s) => Some((&s.name, &s.command)),
+            ClientMcpServer::Remote(_) => None,
+        }).collect();
         for server in &servers {
-            if let ClientMcpServer::Stdio(s) = server {
-                let already_saved = previous.iter().any(|old|
-                    matches!(old, ClientMcpServer::Stdio(old) if old.name == s.name && old.command == s.command)
-                );
-                if !already_saved && !s.command.is_file() {
-                    bail!(Diagnostic::McpExecutable { server: s.name.to_string() });
-                }
+            if let ClientMcpServer::Stdio(s) = server
+                && !saved_commands.contains(&(&s.name, &s.command))
+                && !s.command.is_file()
+            {
+                bail!(Diagnostic::McpExecutable { server: s.name.to_string() });
             }
         }
         let mut serialized = serde_json::to_vec_pretty(&servers)?;
@@ -1487,6 +1495,35 @@ mod tests {
         })).unwrap();
         paths.save_config_document("save-mcp", &json!({"client_mcp_servers":[], "client_mcp_servers_revision":revision})).unwrap();
         assert!(read_client_mcp_config(path).unwrap().0.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_mcp_many_servers_round_trip_reorder_and_check_duplicates() {
+        let root = std::env::temp_dir().join(format!("deerflow-many-mcp-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_root(root.clone()).unwrap();
+        std::fs::create_dir_all(paths.client_mcp_config.parent().unwrap()).unwrap();
+        let servers: Vec<_> = (0..100).map(|i| json!({
+            "name": format!("service-{i}"), "type": if i % 2 == 0 { "http" } else { "sse" },
+            "url": format!("https://example.invalid/{i}"),
+            "headers": [{"name":"X-Key","value":format!("private-{i}")}]
+        })).collect();
+        let mut draft = paths.save_config_document("save-mcp", &json!({
+            "client_mcp_servers": servers, "client_mcp_servers_revision": ""
+        })).unwrap();
+        let rows = draft["client_mcp_servers"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[99]["headers"][0]["value"], REDACTED_VALUE);
+        rows.reverse();
+        let mut saved = paths.save_config_document("save-mcp", &draft).unwrap();
+        let (loaded, _) = read_client_mcp_config(&paths.client_mcp_config).unwrap();
+        validate_client_mcp_servers(&loaded).unwrap();
+        let wire = serde_json::to_value(loaded.into_iter().map(ClientMcpServer::into_acp).collect::<Vec<_>>()).unwrap();
+        assert_eq!(wire[0]["headers"][0]["value"], "private-99");
+        assert_eq!(wire[99]["headers"][0]["value"], "private-0");
+        saved["client_mcp_servers"][99] = saved["client_mcp_servers"][0].clone();
+        let error = paths.save_config_document("save-mcp", &saved).unwrap_err();
+        assert_eq!(error.downcast_ref::<Diagnostic>(), Some(&Diagnostic::McpName));
         std::fs::remove_dir_all(root).unwrap();
     }
 

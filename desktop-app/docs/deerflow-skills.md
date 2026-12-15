@@ -1,98 +1,79 @@
-# Eino Go skill management
+# DeerFlow skills
 
-The DeerFlow settings skill page queries the running Go registry. Individual
-enable/disable buttons no longer edit the filesystem-derived config snapshot.
-The global `skills_enabled` setting still belongs to the configuration draft.
+The desktop reads the live Go registry over the authenticated local management
+connection. The settings page has two tabs. My skills opens first. Evolution
+history follows each automatic change from generation to its final outcome.
+Manage sources opens the source editor in advanced settings. The learning
+indicator comes from the running service through `skill.learning.status`.
 
-## Catalog and commands
+## My skills
 
-- `skill.list` displays one page of at most 20 entries, including disabled skills
-  and deletion tombstones. Separate source identities disambiguate equal names.
-- Selecting an entry uses `skill.get`. Details show scope, state version,
-  builtin/managed source status, builtin overlay provenance, saved source changes
-  and current export status. Reads and rendering do not open source directories.
-- Enable/disable sends the complete observed target/head and a new request key.
-  A successful reply is persisted and applies to new runs. Existing snapshots
-  retain their selection. Deleted skills have no enable action.
-- Source refresh stores a report without importing or publishing source changes.
-  Export retry sends the observed state token and only queues asynchronous work;
-  the user refreshes details to observe completion. An edited old export view is
-  retained when the backend reconstructs a new one.
+`skill.list` returns current installations, including disabled skills. The
+desktop requests 20 rows at a time, with server-side name search and enabled
+or disabled filters. The service orders results by the most recent installation
+update. Source and scope distinguish equal names. The global skills setting
+remains part of the configuration draft.
 
-All requests use the existing background executor, request generation and daemon
-IPC. Rendering reads cached projections. Cursor navigation replaces the displayed
-page rather than appending an unbounded row collection. Publication changes mark
-catalog navigation stale; exporter progress alone does not invalidate its cursor.
+Each row shows the purpose and a direct switch. Selecting a row loads
+`skill.get`. Its details link to the same source and name in Evolution
+history. Deletion is available only after opening details and confirming the
+specific skill. Removing a skill persists across restarts and source scans.
+Existing runs keep their original snapshots.
 
-The catalog, proposal lists and publication history show the most recent entries
-first across pages. Catalog ordering uses the current installation update time,
-proposals use update time with creation time as a fallback, and history uses
-publication time. Missing timestamps sort last, with stable identity tie-breakers.
-The host orders before applying the page limit; the desktop normalizes each
-received page once, outside rendering. Old cursors from name/ID ordering must be
-refreshed from the first page.
+Enable, disable and delete send the observed target, complete head and a unique
+request key. Only the matching service can retry an operation whose outcome is
+unknown. A successful change refreshes the first page under the selected filter.
+Source inspection records changes without publishing them. An export retry
+queues work for the observed state.
 
-Installed rows and details include a direct Delete action. One click sends the
-host-owned `skill.delete` command with the observed source/head and a stable
-request key; it performs no model review and opens no confirmation dialog. A
-successful reply removes the current row and refreshes pagination under the same
-search/filter. Unknown results retain the original request for an idempotent retry.
-Deletion removes the installation, including builtins, and persists across source
-scans and restarts. Source files and immutable task snapshots remain intact;
-deleted installation metadata stays available in the existing history filter.
-Model-generated delete proposals continue to use their normal review workflow.
+## Evolution history
 
-## Reviews and rollback
+`skill.activity.list` returns one row per security-only generation job, even
+before the review starts. The same ID follows the job across retries. The host
+limits results to configured source identities, filters before pagination and
+orders by proposal update time with the job creation time as fallback. A
+stable job ID breaks ties. Cursors bind the source identities, search and
+filter. The list omits full diffs.
 
-Pending and all-proposal lists use `proposal.list`; publication history uses the
-independent `revision_cursor` from `proposal.history`. Each displays one bounded
-page. Current candidates display the exact base, diff, security verdict, model usage
-and publication receipt. The host publishes successful creations and updates automatically.
-Historical records retain their behavior results and reviewer identity. A pending
-candidate may be cancelled using its state version.
+| Filter | Stages |
+| --- | --- |
+| All | All current-policy jobs |
+| In progress | Generating, reviewing, publishing, waiting, retrying |
+| Published | The installation succeeded |
+| Unpublished | Security rejection, failure, supersession, cancellation |
 
-Rollback first reads `skill.get` for the historical entry's complete
-target, then asks the user to confirm the observed current state and chosen
-revision. The command includes target, source ID, full expected head and a stable
-request key. A duplicate result does not publish another revision.
+A successful safety review authorizes automatic publication under the original
+source, workspace and base constraints. Starting the application never grants
+publication authority to an older draft or restarts a retired review.
+`skill.activity.get` resolves the selected job with the same source checks. It
+returns the available diff, security result, cancellation eligibility and
+whether a current installation exists. Confirming a cancellation sends the
+observed job state version. The worker rejects stale requests and protects any
+publication already admitted.
 
-## Conflicts, retries and service changes
+The first page refreshes every eight seconds while it shows active jobs and
+the view is idle. A selected detail, a confirmation, diagnostics or a later
+page pauses automatic refresh. Empty, loading, unavailable and failed requests
+have distinct presentations. There is no manual review queue, attention count,
+version browser or rollback action in the desktop protocol.
 
-The internal Waku `manage-envelope` command preserves the authenticated MANAGE
-`ok/data/code/error` envelope; older internal `manage` callers keep their existing
-data/error behavior. A transport failure or malformed success response retains
-the exact mutation request. Other reads may inspect current state, but cannot
-discard that request or replace it with a new mutation. Retry reuses the original
-key and preconditions; the user can explicitly end retry and refresh instead.
+## Service changes and diagnostics
 
-Conflicts and changed source authorization invalidate cached action state and
-require a fresh read. Service stop/reapplication invalidates selection; a reply
-from a superseded applied generation is not accepted as current state. Config
-drafts remain intact. Unsupported backends do not fall back to old per-file
-enablement writes.
-
-## Native generation and publication
-
-Native launch uses the primary model for generation and security review. The worker
-inherits authorized destinations and rechecks the source, current head and exact
-package before installation. Discovery uses eligible tasks to decide what to draft.
-A candidate enters security review as soon as its package is available. Behavior
-suites, quality review, trial runs and task observations are absent from native publication.
-
-The desktop shows security review progress and publication status for current
-candidates. Prior comparisons, observations and maintenance receipts remain
-available with their original proposals.
-[Candidate lifecycle](../../go-harness/internal/acp/skill-evolution.md)
+Rendering only reads cached state. Page entry and event handlers use the
+background executor and service identity guard. A changed service invalidates
+cached results. A fresh read restores navigation. The main view requests only
+the selected list and the learning indicator. Learning details and feedback for
+the selected chat are collapsed until requested.
 
 ## Generation requests, jobs and receipts
 
-The skill page has a separate operator form; its name/reason inputs are not
+The operator form in Learning details has name and reason inputs. They are separate from
 configuration fields and do not make the settings draft dirty. All operations
 use the existing background MANAGE executor and cached projections.
 
-1. Refresh generation capability from the running service. Its explicit source
-   grants and configured budget determine available submission controls. The
-   budget display describes limits, not remaining calls or tokens.
+1. Refresh generation capability from the running service. Source grants
+   determine which targets accept submissions. The service also supplies the
+   maximum job duration and worker count.
 2. Select a source, enter the skill name and a bounded reason, then check the
    target version. `skill.generation.prepare` returns the full observed head,
    including an absent target, and builtin overlay provenance when applicable.
@@ -106,9 +87,9 @@ use the existing background MANAGE executor and cached projections.
    page holds at most 20 jobs. Service/capability changes mark navigation and
    actions stale; refresh restores them. Input text survives invalidation and
    a rebound source must be explicitly selected again.
-5. Cancel an active job using its observed state version and confirmation, or
-   open the associated proposal in the existing review panel. Completed jobs
-   show the final security decision and publication receipt.
+5. Confirm cancellation of an active generation job before a proposal exists.
+   Once it enters security review, use the action in the change details if
+   cancellation is still available.
 
 Receipts use sequence pagination with at most 20 rows per page. They identify
 the job/attempt, generation or security stage and UTC accounting day,
@@ -197,8 +178,6 @@ separate acceptance gates.
 Discovery uses eligible learning sources to decide when to generate a skill.
 The worker submits each new package for security review and automatically
 publishes passing creations and updates in the originating workspace.
-Historical records marked `review_draft=true` retain their original
-draft-only authorization.
 
 The native learning-source view has an explicit read action on an experience or
 one selected member of a current pattern. The authenticated local MANAGE request

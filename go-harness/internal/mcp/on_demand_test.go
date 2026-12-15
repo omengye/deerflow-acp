@@ -40,9 +40,9 @@ func TestDesktopColdCatalogConcurrentDiscoveryAndUpgrade(t *testing.T) {
 	}
 	m.SetDesktopProfile(profile)
 	var servers []harness.MCPServer
-	for i := range 8 {
+	for i := range 16 {
 		s := processConfig(t, "normal")
-		s.Name = fmt.Sprintf("server-%d", i)
+		s.Name = fmt.Sprintf("server-%02d", i)
 		s.Env["HARNESS_MCP_TRACE"] = filepath.Join(profile, s.Name+".trace")
 		servers = append(servers, s)
 	}
@@ -54,7 +54,7 @@ func TestDesktopColdCatalogConcurrentDiscoveryAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, g, l, err := m.AcquireForTurn(ctx, "session")
-	if err != nil || g == "" || len(l.Catalog()) != 8 || len(l.Tools) != 0 {
+	if err != nil || g == "" || len(l.Catalog()) != len(servers) || len(l.Tools) != 0 {
 		t.Fatalf("cold catalog: %v", err)
 	}
 	defer l.Close()
@@ -140,6 +140,35 @@ func TestDesktopColdCatalogConcurrentDiscoveryAndUpgrade(t *testing.T) {
 	defer damaged.Close()
 	if len(damaged.Catalog()[3].Tools) != 0 || count(server, "start") != 1 {
 		t.Fatal("damaged cache did not fall back to cold discovery")
+	}
+}
+
+func TestServerCountLimitRequiresExplicitPolicy(t *testing.T) {
+	profile := t.TempDir()
+	var servers []harness.MCPServer
+	for i := range 100 {
+		servers = append(servers, harness.MCPServer{
+			Name: fmt.Sprintf("remote-%d", i), Transport: "http", URL: "https://example.invalid/mcp",
+		})
+	}
+	saveDesktopServers(t, profile, servers...)
+	m := testManager(t, harness.MCPPolicy{})
+	m.SetDesktopProfile(profile)
+	prepared, _, err := m.prepare(profile, servers)
+	if err != nil || len(prepared.DesktopTargets) != len(servers) {
+		t.Fatalf("expected all desktop servers to be recognized: %v", err)
+	}
+	limited := testManager(t, harness.MCPPolicy{MaxServers: 2})
+	limited.SetDesktopProfile(profile)
+	if _, _, err := limited.prepare(profile, servers[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := limited.prepare(profile, servers[:3]); !errors.Is(err, harness.ErrInvalidInput) {
+		t.Fatalf("explicit server limit not enforced: %v", err)
+	}
+	servers[99].URL = "https://example.invalid/different"
+	if _, _, err := m.prepare(profile, servers); !errors.Is(err, harness.ErrMCPLaunchDenied) {
+		t.Fatalf("changed endpoint was not denied: %v", err)
 	}
 }
 

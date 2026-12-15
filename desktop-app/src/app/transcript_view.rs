@@ -405,7 +405,7 @@ impl Waku {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.team_page_open {
+        if self.workspace_page == WorkspacePage::Team {
             let selected = self
                 .toast_selection
                 .selection

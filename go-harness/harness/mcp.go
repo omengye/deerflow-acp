@@ -53,7 +53,7 @@ type MCPPolicy struct {
 	ConnectTimeout  time.Duration
 	CallTimeout     time.Duration
 	CloseTimeout    time.Duration
-	MaxServers      int
+	MaxServers      int // Zero leaves the server count unrestricted.
 	MaxTools        int
 	MaxToolPages    int
 	MaxResultChars  int
