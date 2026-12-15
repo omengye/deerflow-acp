@@ -61,7 +61,9 @@ func TestMemoryStage4FlushTimeoutCancellationAndReleasedSlot(t *testing.T) {
 	c, session := stage4QueuedClient(t)
 	c.service.Memory.SetExtractionWorkerRunning(true)
 	defer c.service.Memory.SetExtractionWorkerRunning(false)
-	short, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	// The caller's deadline also covers foreground admission and the first
+	// SQLite snapshot. Leave time for both before testing the pending timeout.
+	short, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	status, err := c.FlushMemoryWithStatus(short, session.ID)
 	if err != nil || status.Flushed || status.Pending != 1 || status.Reason != "timeout" {
@@ -106,13 +108,11 @@ func TestMemoryStage4FlushWaitsForPaidResultPublication(t *testing.T) {
 	if err := c.service.Memory.SettleJobResponse(t.Context(), j); err != nil {
 		t.Fatal(err)
 	}
-	c.service.Memory.SetExtractionWorkerRunning(true)
-	defer c.service.Memory.SetExtractionWorkerRunning(false)
-	// A settled response is still pending until its facts/receipts commit.
-	probe, stop := context.WithTimeout(t.Context(), 60*time.Millisecond)
-	before, err := c.FlushMemoryWithStatus(probe, j.SessionID)
-	stop()
-	if err != nil || before.Pending != 1 || before.Flushed {
+	// The fixture has stopped the worker, so Flush returns the first snapshot
+	// without racing a deadline. Settlement alone must leave the job pending.
+	before, err := c.FlushMemoryWithStatus(t.Context(), j.SessionID)
+	if err != nil || before.Flushed || before.Pending != 1 || before.Completed != 0 ||
+		before.Barrier == "" || before.Reason != "worker_not_running" || before.WaitReason != "pending" {
 		t.Fatalf("before: %+v %v", before, err)
 	}
 	if err = c.service.Memory.ApplyJob(t.Context(), j, j.Result); err == nil {
@@ -123,7 +123,7 @@ func TestMemoryStage4FlushWaitsForPaidResultPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, err := c.FlushMemoryWithStatus(t.Context(), j.SessionID)
-	if err != nil || !after.Flushed || after.Completed != 1 || after.Barrier != before.Barrier {
+	if err != nil || !after.Flushed || after.Completed != 1 || after.Pending != 0 || after.Barrier != before.Barrier {
 		t.Fatalf("after: %+v %v", after, err)
 	}
 	page, err := c.MemoryFacts(t.Context(), j.SessionID, harness.MemoryGlobal, "", 10)
