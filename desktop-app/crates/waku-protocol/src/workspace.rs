@@ -7,8 +7,21 @@ use crate::composer::{FileEntry, SlashCommand};
 use crate::git::{AgentInvocation, BranchSnapshot, CommitSnapshot, CreatedWorktree};
 use crate::model::{Checkpoint, ProviderKind};
 
-/// Marks published files that the desktop reveals in their containing directory.
+/// Marks published workspace files in the shared Markdown transcript.
 pub const DEERFLOW_OUTPUT_FRAGMENT: &str = "deerflow-output";
+
+/// Private response to a desktop click. Neither the path nor the bytes are
+/// part of a driver event, a replay cursor, or a saved conversation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedFile {
+    pub name: String,
+    pub snapshot: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+    /// Set only when the workspace copy still matches the published bytes.
+    pub current_path: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

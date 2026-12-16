@@ -593,6 +593,7 @@ enum RightPanelSurface {
         title: String,
     },
     Files,
+    Published(right_panel::Published),
     Diff,
     File(String),
 }
@@ -1469,6 +1470,8 @@ pub struct Waku {
     /// The working tree as currently drawn. Held so a refresh can redraw the
     /// previous listing instead of blanking the panel.
     right_panel_working_tree: Vec<right_panel::WorkingTreeEntry>,
+    published_request: Option<Uuid>,
+    pending_tree_reveal: Option<String>,
     /// Working tree per project path. Walking it is filesystem I/O and must
     /// never happen in a frame.
     working_trees: QueryCache<PathBuf, Vec<right_panel::WorkingTreeEntry>>,
@@ -3148,6 +3151,8 @@ impl Waku {
                 right_panel_diff_tree_rows: RefCell::new(Vec::new()),
                 right_panel_diff_tree_cursor: None,
                 right_panel_working_tree: Vec::new(),
+                published_request: None,
+                pending_tree_reveal: None,
                 working_trees: QueryCache::new(MAX_CACHED_WORKSPACES),
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),

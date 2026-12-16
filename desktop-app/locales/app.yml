@@ -1728,6 +1728,24 @@ files.could_not_save:
   en: "Could not save %{path}: %{error}"
 files.preview_markdown:
   en: Preview markdown
+files.asset_unavailable:
+  en: "This artifact is unavailable in the current conversation. If a turn is running, try again when it finishes."
+files.published_snapshot:
+  en: Read-only snapshot
+files.published_save:
+  en: Save as…
+files.published_source:
+  en: Source
+files.published_interactive:
+  en: Enable interaction
+files.published_trust:
+  en: Run embedded scripts only if you trust this file.
+files.published_preview:
+  en: Preview
+files.published_open:
+  en: Open with default app
+files.published_size:
+  en: "%{bytes} bytes"
 files.edit_markdown_source:
   en: Edit source
 files.resize_tree:

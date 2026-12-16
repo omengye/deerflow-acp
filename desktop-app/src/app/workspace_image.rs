@@ -22,7 +22,7 @@ impl Format {
         }
     }
 
-    fn decode(
+    pub(super) fn decode(
         self,
         bytes: Vec<u8>,
         svg: gpui::SvgRenderer,

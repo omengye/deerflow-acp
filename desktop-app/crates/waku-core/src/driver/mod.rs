@@ -199,17 +199,24 @@ impl DriverHandle {
         method: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
-        self.inner.deerflow_history(method, params)
+        self.inner.deerflow_session_request(method, params)
+    }
+
+    pub(crate) fn published_files(&self, session_id: &str) -> anyhow::Result<serde_json::Value> {
+        self.inner.deerflow_session_request(
+            crate::acp_session::LIST_ARTIFACTS,
+            serde_json::json!({"sessionId": session_id}),
+        )
     }
 }
 
 pub trait DriverControl: Send + Sync {
-    fn deerflow_history(
+    fn deerflow_session_request(
         &self,
         _method: &str,
         _params: serde_json::Value,
     ) -> anyhow::Result<serde_json::Value> {
-        anyhow::bail!("native conversation history is not supported by this transport")
+        anyhow::bail!("native session requests are not supported by this transport")
     }
     fn prompt(&self, prompt: String);
     fn prompt_with_attachments(

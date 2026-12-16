@@ -837,6 +837,15 @@ files.could_not_save_opening: "无法保存 %{path}：文件仍在打开"
 files.could_not_save_read_only: "无法保存 %{path}：文件不可编辑"
 files.could_not_save: "无法保存 %{path}：%{error}"
 files.preview_markdown: 预览 Markdown
+files.asset_unavailable: "当前会话暂时无法读取此产物。如果任务正在运行，请在结束后重试。"
+files.published_snapshot: 只读快照
+files.published_save: 另存为…
+files.published_source: 源码
+files.published_interactive: 启用交互
+files.published_trust: 仅在信任此文件时运行内嵌脚本。
+files.published_preview: 预览
+files.published_open: 用默认应用打开
+files.published_size: "%{bytes} 字节"
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度
 files.refresh: 刷新文件

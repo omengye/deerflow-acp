@@ -57,7 +57,7 @@ enum CommandMessage {
     Steer(String, Option<String>),
     Cancel,
     DeleteSession(String, crossbeam_channel::Sender<Result<(), SessionDeleteError>>),
-    History {
+    NativeSession {
         method: String,
         params: Value,
         deadline: Instant,
@@ -638,6 +638,8 @@ async fn run_sdk_connection(
             }
             let history_supported = provider == ProviderKind::DeerFlow
                 && deerflow_history_capability(&serde_json::to_value(&initialize)?);
+            let artifacts_supported = provider == ProviderKind::DeerFlow
+                && crate::acp_session::supports_artifacts(&serde_json::to_value(&initialize)?);
             if provider == ProviderKind::DeerFlow {
                 let _ = events.send(DriverEvent::ConversationCapability { supported: history_supported });
             }
@@ -848,9 +850,13 @@ async fn run_sdk_connection(
                             &stream_state,
                         ).await;
                     }
-                    CommandMessage::History { method, params, deadline, reply } => {
-                        if !history_supported
-                            || !matches!(method.as_str(), "_deerflow/history/turns" | "_deerflow/history/fork" | "_deerflow/history/rewind")
+                    CommandMessage::NativeSession { method, params, deadline, reply } => {
+                        let supported = match method.as_str() {
+                            crate::acp_session::LIST_ARTIFACTS => artifacts_supported,
+                            "_deerflow/history/turns" | "_deerflow/history/fork" | "_deerflow/history/rewind" => history_supported,
+                            _ => false,
+                        };
+                        if !supported
                             || params["sessionId"] != native_session_id
                             || Instant::now() >= deadline
                             || prompt_requests.lock().busy()
@@ -2716,14 +2722,14 @@ impl DriverControl for AcpDriver {
             .map_err(anyhow::Error::msg)
     }
 
-    fn deerflow_history(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+    fn deerflow_session_request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         if self.provider != ProviderKind::DeerFlow {
             anyhow::bail!("native conversation history requires DeerFlow");
         }
         let timeout = Duration::from_secs(35);
         let (reply, result) = crossbeam_channel::bounded(1);
         self.commands
-            .try_send(CommandMessage::History {
+            .try_send(CommandMessage::NativeSession {
                 method: method.to_owned(),
                 params,
                 deadline: Instant::now() + timeout,

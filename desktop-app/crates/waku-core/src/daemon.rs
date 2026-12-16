@@ -2,6 +2,7 @@
 
 mod session_deletion;
 mod session_history;
+mod published_files;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -611,6 +612,10 @@ impl Backend for WakuBackend {
             Command::ImportPathAttachment { path } => Ok(ResponsePayload::AttachmentStored {
                 attachment: self.attachments.import_path(&path)?,
             }),
+            Command::ResolveDeerFlowArtifact { native_id, asset_id } => {
+                let file = self.resolve_published_file(session_id, &native_id, &asset_id)?;
+                Ok(ResponsePayload::DeerFlowArtifact { file })
+            }
             Command::ReadBlob { reference } => {
                 let path = self
                     .task_store
@@ -1293,6 +1298,7 @@ fn handle_driver_command(
         | Command::ImportAttachment { .. }
         | Command::ImportPathAttachment { .. }
         | Command::ReadBlob { .. }
+        | Command::ResolveDeerFlowArtifact { .. }
         | Command::ReadAttachment { .. }
         | Command::SweepBlobs
         | Command::ForkSessionFromResponse { .. }

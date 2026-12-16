@@ -238,6 +238,11 @@ pub enum Command {
     ReadBlob {
         reference: String,
     },
+    /// Optional, request/response only. Older v12 clients never send this.
+    ResolveDeerFlowArtifact {
+        native_id: String,
+        asset_id: String,
+    },
     ReadAttachment {
         reference: String,
         path: PathBuf,
@@ -498,6 +503,9 @@ pub enum ResponsePayload {
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
     },
+    DeerFlowArtifact {
+        file: crate::workspace::PublishedFile,
+    },
     SessionForked {
         session: AgentSession,
         checkpoint_warning: Option<String>,
@@ -658,6 +666,28 @@ mod tests {
             panic!("unexpected command variant");
         };
         assert_eq!(data, vec![0, 1, 2, 255]);
+    }
+
+    #[test]
+    fn v12_android_media_and_task_commands_remain_separate_from_desktop_previews() {
+        use serde_json::json;
+        assert_eq!(PROTOCOL_VERSION, 12);
+        let task = |action| json!({"type":"deerFlowTasks","command":{
+            "requestId":"request","connectionId":"connection","sessionId":"SESSION","action":action
+        }});
+        for value in [
+            json!({"type":"readBlob","reference":"waku-blob:img.png"}),
+            json!({"type":"readAttachment","reference":"waku-attachment:file","path":"image.jpg"}),
+            task(json!({"kind":"artifactList","rootId":"r","nodeId":"n","limit":32,"cursor":null})),
+            task(json!({"kind":"artifactRead","rootId":"r","nodeId":"n","artifactId":"a",
+                "offset":0,"limit":65536,"expectedSha256":null})),
+            json!({"type":"resolveDeerFlowArtifact","nativeId":"SESSION","assetId":"ARTIFACT"}),
+        ] {
+            let request: Command = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), value);
+        }
+        assert_eq!(serde_json::to_value(ResponsePayload::BlobData { bytes: vec![1, 2, 3] }).unwrap(),
+            json!({"type":"blobData","bytes":"AQID"}));
     }
 
     #[test]

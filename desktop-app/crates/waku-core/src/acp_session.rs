@@ -15,9 +15,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     ClientCapabilities, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
-    SessionNotification,
+    ResumeSessionRequest, SessionNotification,
 };
-use agent_client_protocol::{Agent, Client, ConnectionTo};
+use agent_client_protocol::{Agent, Client, ConnectionTo, UntypedMessage};
 use anyhow::{Context as _, anyhow};
 use base64::Engine as _;
 use parking_lot::Mutex;
@@ -33,6 +33,52 @@ use crate::model::{
 const MAX_CATALOG_PAGES: usize = 20;
 const MAX_CATALOG_WORKSPACES: usize = 100;
 const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) const LIST_ARTIFACTS: &str = "_deerflow/artifacts/list";
+
+pub(crate) fn supports_artifacts(initialize: &Value) -> bool {
+    let capability = &initialize["_meta"]["deerflow"]["artifacts"];
+    capability["version"] == 1 && capability["listMethod"] == LIST_ARTIFACTS
+}
+
+/// A saved conversation can be opened before a driver is running (e.g. after
+/// restart). Resume it without replaying the chat or applying driver options.
+pub(crate) fn saved_artifacts(
+    binary: &Path,
+    cwd: &Path,
+    additional: Vec<PathBuf>,
+    session_id: String,
+) -> anyhow::Result<Value> {
+    let agent = crate::driver::catalog_agent(ProviderKind::DeerFlow, binary, cwd, true)?;
+    let cwd = cwd.to_owned();
+    let request = Client.builder().name("waku-published-files").connect_with(
+        agent,
+        async move |connection: ConnectionTo<Agent>| {
+            let init = connection
+                .send_request(initialize_request(ClientCapabilities::new().terminal(false)))
+                .block_task().await?;
+            if !supports_artifacts(&serde_json::to_value(init)?) {
+                return Err(agent_client_protocol::Error::new(
+                    agent_client_protocol::ErrorCode::MethodNotFound.into(),
+                    "DeerFlow artifact listing is unavailable",
+                ));
+            }
+            connection.send_request(
+                ResumeSessionRequest::new(session_id.clone(), cwd).additional_directories(additional)
+            ).block_task().await?;
+            connection.send_request(UntypedMessage::new(
+                LIST_ARTIFACTS, serde_json::json!({"sessionId": session_id}),
+            )?).block_task().await
+        },
+    );
+    smol::block_on(smol::future::race(
+        async move { request.await.map_err(anyhow::Error::new) },
+        async move {
+            smol::Timer::after(ACP_REQUEST_TIMEOUT).await;
+            Err(anyhow!("DeerFlow artifact listing timed out"))
+        },
+    ))
+}
 
 /// Empty, app-owned cwd for provider catalog subprocesses.
 ///

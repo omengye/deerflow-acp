@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use super::*;
 
 mod artifact_links;
+mod published;
+pub(super) use published::Published;
 mod posix_workspace;
 use posix_workspace::PosixWorkspace;
 
@@ -24,6 +26,8 @@ pub(super) struct WorkingTreeEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TranscriptLinkRoute {
     ProjectFile(String),
+    Asset { native_id: String, asset_id: String },
+    InvalidAsset,
     Finder(PathBuf),
     Output(PathBuf),
     RemotePathUnavailable,
@@ -150,6 +154,9 @@ fn transcript_link_route(
     remote: bool,
     session: Option<&AgentSession>,
 ) -> TranscriptLinkRoute {
+    if let Some(route) = published::asset_route(target, session) {
+        return route;
+    }
     let posix = PosixWorkspace::remote(remote, workspace);
     let cached = session.zip(workspace).and_then(|(session, root)| {
         artifact_links::cached_output_path(session, root, target, posix)
@@ -175,15 +182,14 @@ fn transcript_link_route(
         return TranscriptLinkRoute::External;
     };
     let path = normalized_path(&path);
-    if is_published && !remote {
-        return TranscriptLinkRoute::Output(path);
-    }
     if let Some(relative_path) =
         workspace.and_then(|workspace| workspace_relative_file_path(workspace, &path))
     {
         TranscriptLinkRoute::ProjectFile(relative_path)
     } else if remote {
         TranscriptLinkRoute::RemotePathUnavailable
+    } else if is_published {
+        TranscriptLinkRoute::Output(path)
     } else {
         TranscriptLinkRoute::Finder(path)
     }
@@ -914,6 +920,7 @@ impl RightPanelSurface {
     fn browser_id(&self) -> Option<Uuid> {
         match self {
             Self::Browser(id) => Some(*id),
+            Self::Published(file) if file.is_html() && !file.show_source => Some(file.id),
             _ => None,
         }
     }
@@ -935,6 +942,7 @@ impl RightPanelSurface {
                 }
             }
             Self::Files => tr!("right_panel.files"),
+            Self::Published(file) => file.name.clone(),
             Self::Diff => tr!("right_panel.diff"),
             Self::File(path) => path.rsplit('/').next().unwrap_or(path).to_owned(),
         }
@@ -947,6 +955,7 @@ impl RightPanelSurface {
             Self::Terminal(_) => "icons/terminal.svg",
             Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
             Self::Files => "icons/folder.svg",
+            Self::Published(file) => file_icon_for_path(&file.name),
             Self::Diff => "icons/file-diff.svg",
             Self::File(path) => file_icon_for_path(path),
         }
@@ -984,6 +993,7 @@ fn reusable_surface_index(
 ) -> Option<usize> {
     match requested {
         RightPanelSurface::Browser(_) | RightPanelSurface::Terminal(_) => None,
+        RightPanelSurface::Published(_) => surfaces.iter().position(|s| matches!(s, RightPanelSurface::Published(_))),
         RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
             matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
         }),
@@ -1144,12 +1154,13 @@ mod tests {
             route(&format!("{encoded_file_url}#L12C4")),
             TranscriptLinkRoute::ProjectFile("My File.rs".into())
         );
-        let original = workspace.join(".deerflow/outputs/印面 #1.jpg");
+        let relative_output = Path::new(".deerflow").join("outputs").join("印面 #1.jpg");
+        let original = workspace.join(&relative_output);
         let mut output = url::Url::from_file_path(&original).unwrap();
         output.set_fragment(Some(waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT));
         assert_eq!(
             route(output.as_str()),
-            TranscriptLinkRoute::Output(original)
+            TranscriptLinkRoute::ProjectFile(relative_output.to_string_lossy().into_owned())
         );
 
         let outside_file = workspace.join("../kero/src/app.rs");
@@ -1847,8 +1858,14 @@ impl Waku {
     ) -> bool {
         match route {
             TranscriptLinkRoute::ProjectFile(relative_path) => {
-                self.open_right_panel_surface(RightPanelSurface::Files, cx);
-                self.open_right_panel_file(relative_path, cx);
+                self.reveal_project_file(relative_path, cx);
+            }
+            TranscriptLinkRoute::Asset { native_id, asset_id } => {
+                self.open_published_asset(native_id, asset_id, cx);
+            }
+            TranscriptLinkRoute::InvalidAsset => {
+                self.show_toast(tr!("files.asset_unavailable"));
+                cx.notify();
             }
             TranscriptLinkRoute::Output(path) if !path.is_file() => {
                 self.show_toast(format!(
@@ -1928,7 +1945,7 @@ impl Waku {
         }
         if matches!(
             self.active_right_panel_surface(),
-            Some(RightPanelSurface::Files | RightPanelSurface::File(_))
+            Some(RightPanelSurface::Files | RightPanelSurface::File(_) | RightPanelSurface::Published(_))
         ) {
             self.refresh_right_panel_working_tree(cx);
         }
@@ -1961,6 +1978,8 @@ impl Waku {
     }
 
     fn take_active_right_panel_state(&mut self) -> RightPanelSessionState {
+        self.published_request = None;
+        self.pending_tree_reveal = None;
         RightPanelSessionState {
             visible: self.right_panel_visible,
             surfaces: std::mem::take(&mut self.right_panel_surfaces),
@@ -2075,8 +2094,9 @@ impl Waku {
         surface: RightPanelSurface,
         cx: &mut Context<Self>,
     ) {
+        self.published_request = None;
         let reusable_index = reusable_surface_index(&self.right_panel_surfaces, &surface);
-        if matches!(&surface, RightPanelSurface::File(_)) {
+        if matches!(&surface, RightPanelSurface::File(_) | RightPanelSurface::Published(_)) {
             self.ensure_initial_right_panel_file_editor_width();
         }
         if surface == RightPanelSurface::Diff {
@@ -2087,7 +2107,7 @@ impl Waku {
         }
         if matches!(
             surface,
-            RightPanelSurface::Files | RightPanelSurface::File(_)
+            RightPanelSurface::Files | RightPanelSurface::File(_) | RightPanelSurface::Published(_)
         ) {
             self.refresh_right_panel_working_tree(cx);
         }
@@ -2096,6 +2116,10 @@ impl Waku {
         }
         // Browser views are created on the surface's first render, which has
         // the `Window` their webview must attach to.
+        if let Some(index) = reusable_index && matches!(&surface, RightPanelSurface::Published(_)) {
+            self.right_panel_surfaces[index] = surface.clone();
+            self.retain_right_panel_browsers();
+        }
         let index = match reusable_index {
             Some(index) => index,
             None => {
@@ -2133,6 +2157,15 @@ impl Waku {
     }
 
     fn open_right_panel_file(&mut self, relative_path: String, cx: &mut Context<Self>) {
+        self.published_request = None;
+        if published::needs_viewer(&relative_path)
+            && let Some(root) = self.selected_workspace_path()
+        {
+            self.open_right_panel_surface(
+                RightPanelSurface::Published(Published::workspace(root, relative_path)), cx,
+            );
+            return;
+        }
         self.ensure_initial_right_panel_file_editor_width();
         let Some(active) = self.right_panel_active_surface else {
             self.open_right_panel_surface(RightPanelSurface::File(relative_path), cx);
@@ -2189,6 +2222,7 @@ impl Waku {
     }
 
     fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.published_request = None;
         if index >= self.right_panel_surfaces.len() {
             return;
         }
@@ -2283,6 +2317,9 @@ impl Waku {
             self.right_panel_pending_terminal_focus = None;
         }
         let body = match self.active_right_panel_surface().cloned() {
+            Some(RightPanelSurface::Published(file)) => self
+                .render_published_file(file, width, window, cx)
+                .into_any_element(),
             Some(RightPanelSurface::DeerFlowTasks) => self.render_deerflow_runtime(cx),
             None => self.render_right_panel_chooser(cx).into_any_element(),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => self
@@ -2520,7 +2557,7 @@ impl Waku {
             });
             let icon_path =
                 right_panel_tab_icon(&surface, self.right_panel_files_selected_path.as_deref());
-            let uses_file_icon = matches!(&surface, RightPanelSurface::File(_))
+            let uses_file_icon = matches!(&surface, RightPanelSurface::File(_) | RightPanelSurface::Published(_))
                 || matches!(&surface, RightPanelSurface::Files)
                     && self.right_panel_files_selected_path.is_some();
             let activate_weak = cx.entity().downgrade();
@@ -2601,6 +2638,7 @@ impl Waku {
                     )
                     .on_click(move |_, _, cx| {
                         let _ = activate_weak.update(cx, |this, cx| {
+                            this.published_request = None;
                             this.right_panel_active_surface = Some(index);
                             this.reveal_right_panel_tab(index);
                             this.request_active_terminal_focus();
@@ -2857,7 +2895,9 @@ impl Waku {
         // `refresh_right_panel_working_tree`, never in a frame.
         let entries = self.right_panel_working_tree.clone();
 
-        let mut list = div().flex().flex_col().py(px(6.0));
+        let mut list = div().id("right-panel-files-scroll")
+            .size_full().flex().flex_col().py(px(6.0)).overflow_y_scroll()
+            .track_scroll(&self.right_panel_files_scroll_handle);
         for entry in entries {
             let relative_path = entry.relative_path.clone();
             let absolute_path = entry.absolute_path.clone();
@@ -2983,14 +3023,7 @@ impl Waku {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(
-                        div()
-                            .id("right-panel-files-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.right_panel_files_scroll_handle)
-                            .child(list),
-                    )
+                    .child(list)
                     .child(scrollbar::vertical(
                         &self.right_panel_files_scroll_handle,
                         &self.right_panel_files_scrollbar,
@@ -3089,6 +3122,11 @@ impl Waku {
             )
             .child(body);
 
+        self.file_with_tree(editor, Some(&relative_path), file_tree_width, cx)
+    }
+
+    fn file_with_tree(&self, editor: Div, selected: Option<&str>, file_tree_width: f32, cx: &mut Context<Self>) -> Div {
+        let theme = Theme::current(cx);
         div()
             .flex_1()
             .min_h_0()
@@ -3106,7 +3144,7 @@ impl Waku {
                     .relative()
                     .border_l_1()
                     .border_color(theme.border_strong)
-                    .child(self.render_right_panel_working_tree(Some(&relative_path), cx))
+                    .child(self.render_right_panel_working_tree(selected, cx))
                     .child(self.render_panel_resize_handle(
                         "right-panel-file-tree-resize-handle",
                         PanelResizeTarget::FileTree,
@@ -4517,7 +4555,7 @@ impl Waku {
     pub(super) fn refresh_workspace_surfaces(&mut self, cx: &mut Context<Self>) {
         match self.active_right_panel_surface() {
             Some(RightPanelSurface::Diff) => self.refresh_right_panel_diff(cx),
-            Some(RightPanelSurface::Files | RightPanelSurface::File(_)) => {
+            Some(RightPanelSurface::Files | RightPanelSurface::File(_) | RightPanelSurface::Published(_)) => {
                 self.refresh_right_panel_working_tree(cx)
             }
             _ => {}
@@ -4583,6 +4621,11 @@ impl Waku {
                                 .selected_workspace_path()
                                 .is_some_and(|path| path == project_path)
                         {
+                            if let Some(path) = waku.pending_tree_reveal.take()
+                                && let Some(row) = entries.iter().position(|entry| entry.relative_path == path)
+                            {
+                                waku.right_panel_files_scroll_handle.scroll_to_item(row);
+                            }
                             waku.right_panel_working_tree = entries;
                             cx.notify();
                         }

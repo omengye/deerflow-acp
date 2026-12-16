@@ -1148,7 +1148,15 @@ impl Deferred {
     }
 }
 
+// A fresh about:blank window may lack a site instance for an isolated srcdoc
+// in Chromium. Commit a fixed, opaque document before creating the iframe.
+// The URL only contains "<!doctype html><title>HTML</title><body>".
+const PREVIEW_URL: &str =
+    "data:text/html;base64,PCFkb2N0eXBlIGh0bWw+PHRpdGxlPkhUTUw8L3RpdGxlPjxib2R5Pg==";
+
 pub struct BrowserView {
+    /// Only used by the read-only file viewer, never an address-bar tab.
+    preview_script: Option<std::sync::Arc<str>>,
     focus_handle: FocusHandle,
     address: Entity<TextInput>,
     host: Option<Rc<WebviewHost>>,
@@ -1263,6 +1271,7 @@ impl BrowserView {
         });
 
         let mut this = Self {
+            preview_script: None,
             focus_handle,
             address,
             host: None,
@@ -1533,7 +1542,15 @@ impl BrowserView {
                 // Committed navigation supersedes whatever was frozen.
                 self.snapshot = None;
             }
-            PageLoad::Finished => self.loading = false,
+            PageLoad::Finished => {
+                self.loading = false;
+                if let (Some(script), Some(host)) = (&self.preview_script, &self.host)
+                    && url == PREVIEW_URL
+                    && host.webview.evaluate_script(script).is_err()
+                {
+                    self.host_error = Some(tr!("files.file_unavailable"));
+                }
+            }
         }
         if !url.is_empty() {
             self.current_url = Some(url);
@@ -1589,8 +1606,16 @@ impl BrowserView {
         self.navigate_to_url(url, cx);
     }
 
+    pub fn load_preview(&mut self, script: std::sync::Arc<str>, cx: &mut Context<Self>) {
+        self.preview_script = Some(script);
+        self.navigate_to_url(PREVIEW_URL.into(), cx);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn navigate_to_url(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.preview_script.is_some() && url != PREVIEW_URL {
+            return;
+        }
         let Some(host) = &self.host else {
             #[cfg(target_os = "windows")]
             {
@@ -1599,6 +1624,10 @@ impl BrowserView {
             return;
         };
         if host.webview.load_url(&url).is_err() {
+            if self.preview_script.is_some() {
+                self.host_error = Some(tr!("files.file_unavailable"));
+                cx.notify();
+            }
             return;
         }
         self.navigation_requested = true;
@@ -1606,7 +1635,9 @@ impl BrowserView {
         self.current_url = Some(url);
         self.address_dirty = false;
         self.echo_page_url(cx);
-        self.focus_page(cx);
+        if self.preview_script.is_none() {
+            self.focus_page(cx);
+        }
         cx.notify();
     }
 
@@ -2514,7 +2545,7 @@ impl Render for BrowserView {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.render_toolbar(cx))
+            .when(self.preview_script.is_none(), |view| view.child(self.render_toolbar(cx)))
             .child(body)
     }
 }

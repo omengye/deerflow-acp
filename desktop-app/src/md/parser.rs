@@ -550,10 +550,28 @@ fn parse_inline_event(cursor: &mut Cursor, pieces: &mut Vec<InlinePiece>, style:
             } else {
                 alt
             };
-            pieces.push(InlinePiece::Image {
-                url: dest_url.to_string(),
-                alt,
-            });
+            // An asset URI identifies a session-owned file. Passing it to
+            // GPUI's URL image loader loses the click target. Keep the source
+            // Markdown intact and make the alt text a normal transcript link.
+            if dest_url.split_once(':').is_some_and(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("deerflow-asset")
+            }) {
+                let mut linked = style.clone();
+                linked.link = Some(dest_url.to_string());
+                push_run(InlineRun {
+                    text: if alt.trim().is_empty() {
+                        crate::i18n::label("files.published_preview").into()
+                    } else {
+                        alt
+                    },
+                    style: linked,
+                });
+            } else {
+                pieces.push(InlinePiece::Image {
+                    url: dest_url.to_string(),
+                    alt,
+                });
+            }
         }
         Event::Start(tag) => {
             let mut nested = style.clone();
@@ -1164,6 +1182,18 @@ mod tests {
             }
         );
         assert_eq!(paragraph_text(&tree.blocks[2].block), " after");
+    }
+
+    #[test]
+    fn published_images_are_clickable_but_waku_blobs_remain_inline() {
+        let tree = parse("![第八页](deerflow-asset://AbC/DEF)");
+        let Block::Paragraph { runs } = &tree.blocks[0].block else {
+            panic!("published image must be routed on click");
+        };
+        assert_eq!(runs[0].text, "第八页");
+        assert_eq!(runs[0].style.link.as_deref(), Some("deerflow-asset://AbC/DEF"));
+        let tree = parse("![](waku-blob:AbC.png)");
+        assert!(matches!(&tree.blocks[0].block, Block::Image { url, .. } if url == "waku-blob:AbC.png"));
     }
 
     #[test]

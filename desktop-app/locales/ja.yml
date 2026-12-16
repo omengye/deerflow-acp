@@ -891,6 +891,15 @@ files.could_not_save_opening: "%{path} を保存できませんでした：ま�
 files.could_not_save_read_only: "%{path} を保存できませんでした：このファイルは編集できません"
 files.could_not_save: "%{path} を保存できませんでした：%{error}"
 files.preview_markdown: Markdown をプレビュー
+files.asset_unavailable: "この会話で成果物を開けません。処理中の場合は完了後に再試行してください。"
+files.published_snapshot: 読み取り専用のスナップショット
+files.published_save: 名前を付けて保存…
+files.published_source: ソース
+files.published_interactive: 操作を有効化
+files.published_trust: 信頼できるファイルの場合のみ埋め込みスクリプトを実行してください。
+files.published_preview: プレビュー
+files.published_open: 既定のアプリで開く
+files.published_size: "%{bytes} バイト"
 files.edit_markdown_source: ソースを編集
 files.resize_tree: ファイルツリーの幅を変更
 files.refresh: ファイルを更新
