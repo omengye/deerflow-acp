@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -19,6 +20,11 @@ import (
 )
 
 const maxReport = 512 << 10
+
+// On Windows an open reader can prevent replacement, and opening a file
+// during replacement can fail with a sharing violation. Readers do not
+// have a Recorder, so coordinate file handles with the final rename here.
+var reportFiles sync.RWMutex
 
 type Recorder struct {
 	// Changed runs after both the report and its compact activity have been published.
@@ -56,15 +62,10 @@ func readReport(root, owner, task string, summary bool) (*harness.ExternalDelive
 	if summary {
 		path += ".activity"
 	}
-	f, err := os.Open(path)
+	raw, err := readReportFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxReport+1))
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +75,19 @@ func readReport(root, owner, task string, summary bool) (*harness.ExternalDelive
 	var report harness.ExternalDelivery
 	err = json.Unmarshal(raw, &report)
 	return &report, err
+}
+
+func readReportFile(path string) ([]byte, error) {
+	if runtime.GOOS == "windows" {
+		reportFiles.RLock()
+		defer reportFiles.RUnlock()
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxReport+1))
 }
 
 func (r *Recorder) persist() error {
@@ -112,6 +126,10 @@ func writeReport(path string, report harness.ExternalDelivery) error {
 	_, writeErr := f.Write(data)
 	if err = errors.Join(writeErr, f.Close()); err != nil {
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		reportFiles.Lock()
+		defer reportFiles.Unlock()
 	}
 	return os.Rename(f.Name(), path)
 }

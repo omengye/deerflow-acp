@@ -7,10 +7,46 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
+
+func TestReadWhilePublishingDelivery(t *testing.T) {
+	root := t.TempDir()
+	r := New(root, "owner", "task", "agent")
+	if err := r.persist(); err != nil {
+		t.Fatal(err)
+	}
+	// BackgroundTask and TaskTree poll the same files the recorder replaces.
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for _, summary := range []bool{false, true} {
+		readers.Go(func() {
+			for {
+				report, err := readReport(root, "owner", "task", summary)
+				if err != nil || report == nil || report.Agent != "agent" {
+					t.Errorf("incomplete delivery during publication: report=%+v err=%v", report, err)
+					return
+				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+		})
+	}
+	defer readers.Wait()
+	defer close(done)
+	for i := range 32 {
+		r.report.LastActivity = strings.Repeat("x", i+1)
+		if err := r.persist(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestDeliveryUsesActualStartingFilesAndScope(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
