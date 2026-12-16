@@ -46,10 +46,33 @@ func (a *Agent) lookupPrompt(ctx context.Context, raw json.RawMessage) (any, err
 	return map[string]string{"messageId": contentMessageID(harness.RunEvent{RunID: runID}, "user")}, nil
 }
 
-func (a *Agent) promptSubmission(req promptRequest) *hr.PromptSubmission {
-	if req.Submission == nil {
-		return nil
+func (a *Agent) runPrompt(ctx context.Context, req promptRequest) (any, error) {
+	var submission *hr.PromptSubmission
+	var recordedID *string
+	if req.Submission != nil {
+		submission = a.v2PromptSubmission(req)
+	} else if req.MessageID != "" && !a.v2Bridge.Load() {
+		// A cancellation before commit can still produce a normal prompt reply.
+		// Acknowledge only the ID of an event that was actually committed.
+		submission = &hr.PromptSubmission{
+			UserMessageID: req.MessageID,
+			Inserted: func(context.Context, string, bool, int64) error {
+				recordedID = &req.MessageID
+				return nil
+			},
+		}
 	}
+	response, err := a.runResponse(func(emit harness.EventHandler) (harness.RunResult, error) {
+		return a.service.RunSubmitted(hr.WithTransportCancellation(ctx), a.owner, req.SessionID, req.Prompt, emit, a.permission, submission)
+	})
+	if err != nil {
+		return nil, err
+	}
+	response.UserMessageId = recordedID
+	return response, nil
+}
+
+func (a *Agent) v2PromptSubmission(req promptRequest) *hr.PromptSubmission {
 	submission := &hr.PromptSubmission{Inserted: func(ctx context.Context, runID string, duplicate bool, sequence int64) error {
 		// Insertion wins a race with cancellation once SQLite commits. Keep the
 		// acknowledgement alive on that connection even if the turn was stopped.

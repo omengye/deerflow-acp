@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
@@ -15,6 +16,7 @@ const listArtifactsMethod = "_deerflow/artifacts/list"
 
 type promptRequest struct {
 	SessionID  string
+	MessageID  string
 	PromptID   string
 	Submission *wireSubmission
 	Prompt     []harness.Content
@@ -29,13 +31,19 @@ func decodePrompt(raw json.RawMessage) (promptRequest, error) {
 	if rejectDuplicateKeys(raw) != nil {
 		return invalid()
 	}
-	fields, err := strictObject(raw, "sessionId", "prompt", "_meta")
+	fields, err := strictObject(raw, "sessionId", "prompt", "messageId", "_meta")
 	if err != nil {
 		return invalid()
 	}
 	var req promptRequest
 	if json.Unmarshal(fields["sessionId"], &req.SessionID) != nil || !validID(req.SessionID, 256) {
 		return invalid()
+	}
+	// V1 clients such as Paseo also use prefixed IDs. Preserve them verbatim.
+	if id, ok := fields["messageId"]; ok {
+		if json.Unmarshal(id, &req.MessageID) != nil || !validID(req.MessageID, 256) || strings.IndexFunc(req.MessageID, unicode.IsControl) >= 0 {
+			return invalid()
+		}
 	}
 	// Other clients may supply their own metadata alongside DeerFlow extensions.
 	var meta struct {

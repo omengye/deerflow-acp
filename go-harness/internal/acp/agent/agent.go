@@ -554,9 +554,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 				}))
 			})
 		}
-		return a.runResponse(func(emit harness.EventHandler) (harness.RunResult, error) {
-			return a.service.RunSubmitted(hr.WithTransportCancellation(ctx), a.owner, req.SessionID, req.Prompt, emit, a.permission, a.promptSubmission(req))
-		})
+		return a.runPrompt(ctx, req)
 	case "session/cancel":
 		if !protocol.IsNotification(ctx) {
 			return nil, rpcError(protocol.InvalidRequest, "session/cancel is a notification")
@@ -648,12 +646,18 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 	case "subagent_start", "subagent_resumed", "subagent_suspended", "subagent_end":
 		return a.emitSubagent(ctx, e)
 	case "user_message":
+		messageID := e.UserMessageID
+		// The v2 bridge must see the same run-derived ID as submission lookup,
+		// even when it replays a session originally created by a v1 client.
+		if messageID == "" || a.v2Bridge.Load() {
+			messageID = contentMessageID(e, "user")
+		}
 		for _, c := range e.Content {
 			wire, err := a.wireContent(ctx, e.SessionID, c)
 			if err != nil {
 				return err
 			}
-			if err := a.updateAsync(ctx, e.SessionID, map[string]any{"sessionUpdate": "user_message_chunk", "messageId": contentMessageID(e, "user"), "content": wire}); err != nil {
+			if err := a.updateAsync(ctx, e.SessionID, map[string]any{"sessionUpdate": "user_message_chunk", "messageId": messageID, "content": wire}); err != nil {
 				return err
 			}
 		}

@@ -11,6 +11,15 @@ The advertised `promptSubmission.lookupMethod` reads an admission by
 original `messageId`, or an empty object if the key has no admission.
 The daemon owns sessions, tools, model execution and persistence.
 
+For v1, `session/prompt` accepts an optional `messageId` such as a UUID or a
+Paseo client ID. Use a nonempty string of at most 256 UTF-8 bytes without
+leading or trailing whitespace or control characters. Once the input is
+recorded, the prompt response echoes `userMessageId`. On `session/load`,
+each `user_message_chunk` for that input carries the original `messageId`.
+Omitting the field keeps the existing v1 response and generated replay IDs.
+The client ID does not deduplicate submissions. V2 retains its own message
+IDs and `idempotencyKey` behavior.
+
 ## Local Go daemon
 
 Build `go-harness/cmd/deerflow-acpd-go` as `deerflow-acpd.exe` on Windows or

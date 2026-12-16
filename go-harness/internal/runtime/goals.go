@@ -124,7 +124,7 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 				if err := submission.record(ctx, tx, id, runID); err != nil {
 					return err
 				}
-				event, err := appendEventTx(ctx, tx, harness.RunEvent{SessionID: id, RunID: runID, Kind: "user_message", Content: input})
+				event, err := appendEventTx(ctx, tx, submission.userEvent(id, runID, input))
 				if err != nil {
 					return err
 				}

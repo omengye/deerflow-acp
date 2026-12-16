@@ -231,7 +231,7 @@ func (s *Store) beginRun(ctx context.Context, req harness.RunRequest, submission
 	if err != nil {
 		return err
 	}
-	user, err := json.Marshal(harness.RunEvent{SessionID: req.Session.ID, RunID: req.RunID, Kind: "user_message", Content: req.Input})
+	user, err := json.Marshal(submission.userEvent(req.Session.ID, req.RunID, req.Input))
 	if err != nil {
 		return err
 	}

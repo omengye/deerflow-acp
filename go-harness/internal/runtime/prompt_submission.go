@@ -4,14 +4,25 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
 // PromptSubmission links a transport acknowledgement to the durable insertion
-// of a user message. The existing run ID also identifies that message in replay.
+// of a user message. Only Key participates in idempotency checks.
 type PromptSubmission struct {
-	Key      string
-	Inserted func(ctx context.Context, runID string, duplicate bool, sequence int64) error
-	sequence int64
+	UserMessageID string
+	Key           string
+	Inserted      func(ctx context.Context, runID string, duplicate bool, sequence int64) error
+	sequence      int64
+}
+
+func (p *PromptSubmission) userEvent(sessionID, runID string, input []harness.Content) harness.RunEvent {
+	event := harness.RunEvent{SessionID: sessionID, RunID: runID, Kind: "user_message", Content: input}
+	if p != nil {
+		event.UserMessageID = p.UserMessageID
+	}
+	return event
 }
 
 func (p *PromptSubmission) record(ctx context.Context, tx *sql.Tx, sessionID, runID string) error {

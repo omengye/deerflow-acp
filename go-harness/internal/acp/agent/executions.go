@@ -100,7 +100,7 @@ func (a *Agent) executionRequest(ctx context.Context, method string, raw json.Ra
 
 // Prompt and explicit execution resume have identical ACP output and usage
 // semantics. Standard session/resume remains attachment-only.
-func (a *Agent) runResponse(run func(harness.EventHandler) (harness.RunResult, error)) (any, error) {
+func (a *Agent) runResponse(run func(harness.EventHandler) (harness.RunResult, error)) (*acp.PromptResponse, error) {
 	var mu sync.Mutex
 	var usage harness.Usage
 	hasUsage := false
@@ -142,7 +142,7 @@ func (a *Agent) runResponse(run func(harness.EventHandler) (harness.RunResult, e
 	if len(metadata) > 0 {
 		response.Meta = map[string]any{"deerflow": metadata}
 	}
-	return response, nil
+	return &response, nil
 }
 
 // Keep the original error chain until the final ACP mapping; continuation

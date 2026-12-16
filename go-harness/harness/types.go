@@ -116,6 +116,8 @@ type RunEvent struct {
 	Plan         []PlanEntry     `json:"plan,omitempty"`
 	Timing       *ModelTiming    `json:"timing,omitempty"`
 	Receipt      *ToolReceipt    `json:"receipt,omitempty"`
+	// UserMessageID preserves a client-supplied identity on user_message events.
+	UserMessageID string `json:"userMessageId,omitempty"`
 	// Public title from a foreground external ACP tool_call notification.
 	ExternalToolActivity string          `json:"externalToolActivity,omitempty"`
 	Steering             *SteeringRecord `json:"steering,omitempty"`
