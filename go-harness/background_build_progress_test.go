@@ -3,6 +3,7 @@ package deerflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
 )
 
 // Both child processes stay alive until the test explicitly releases the build
@@ -262,8 +264,23 @@ func runParkedBuild(t *testing.T, workspace string, sandbox harness.SandboxConfi
 		t.Fatalf("sibling not listening before stop: %v", err)
 	}
 	var stopped harness.TaskTreeNode
+	stopSibling := func(n harness.TaskTreeNode) error {
+		return peer.Call(ctx, "_deerflow/tasks/tree/cancel", map[string]any{"sessionId": session.SessionID, "rootId": n.RootID, "nodeId": n.ID, "expectedVersion": n.Version}, &stopped)
+	}
 	other = tree()["sibling"]
-	if err = peer.Call(ctx, "_deerflow/tasks/tree/cancel", map[string]any{"sessionId": session.SessionID, "rootId": other.RootID, "nodeId": other.ID, "expectedVersion": other.Version}, &stopped); err != nil {
+	err = stopSibling(other)
+	var conflict *protocol.Error
+	if errors.As(err, &conflict) && conflict.Code == -32021 {
+		// A progress update can advance the version between tree and cancel.
+		// Retry once only for a newer snapshot of the same running command.
+		current := tree()["sibling"]
+		if current.ID == other.ID && current.RootID == other.RootID && current.Version > other.Version &&
+			current.Command != nil && other.Command != nil && current.Command.State == harness.CommandRunning &&
+			current.Command.StartedAt.Equal(other.Command.StartedAt) {
+			err = stopSibling(current)
+		}
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	nodes := tree()

@@ -11,6 +11,30 @@ import (
 	"testing"
 )
 
+func TestBudgetReadOnlyAllowsBackgroundExtraction(t *testing.T) {
+	const memory = "Extract only durable facts from the real user's accepted message."
+	const skill = "Extract reusable procedural experiences from this one host-defined task episode."
+	for _, tc := range []struct {
+		name, role, instruction string
+		tools                   []any
+		want                    bool
+	}{
+		{"memory", "system", memory, nil, true},
+		{"skill", "system", skill, nil, true},
+		{"chat", "system", "You are DeerFlow.", nil, false},
+		{"quoted instruction", "user", skill, nil, false},
+		{"tool-enabled turn", "system", memory, []any{obj{"type": "function"}}, false},
+	} {
+		request := obj{"messages": []any{obj{"role": tc.role, "content": tc.instruction}, obj{"role": "user", "content": "{}"}}, "tools": tc.tools}
+		if got := isBackgroundExtraction(request); got != tc.want {
+			t.Errorf("%s: background extraction = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+	if isBackgroundExtraction(obj{}) {
+		t.Error("an unknown model request must fail the budget check")
+	}
+}
+
 func TestFakeModelUsesActualToolResultAndCredentialRoute(t *testing.T) {
 	f := newFakeModel("", "fixture-only")
 	defer f.server.Close()

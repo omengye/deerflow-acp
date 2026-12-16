@@ -1,6 +1,26 @@
 package main
 
-import "math"
+import (
+	"math"
+	"strings"
+)
+
+// After restart the previous turn's memory and skill workers share the
+// fixture endpoint with the new session. Only their known extraction
+// envelopes can overlap a read-only budget request.
+func isBackgroundExtraction(request obj) bool {
+	messages := array(request["messages"])
+	if len(messages) != 2 || len(array(request["tools"])) != 0 {
+		return false
+	}
+	system := object(messages[0])
+	if system["role"] != "system" || object(messages[1])["role"] != "user" {
+		return false
+	}
+	text := messageText(system)
+	return strings.HasPrefix(text, "Extract only durable facts from the real user's accepted message.") ||
+		strings.HasPrefix(text, "Extract reusable procedural experiences from this one host-defined task episode.")
+}
 
 // Exercise the desktop's management route before any prompt, including the
 // same Ready snapshot returned when a client reattaches to a surviving runtime.
@@ -45,7 +65,9 @@ func (s *smoke) sessionBudgetRead(session, runtime string, cursor any, restored 
 	need(attachedReady["kind"] == "ready" && attachedReady["sessionId"] == native && attachedReady["connectionId"] == ready["connectionId"], "budget attach did not preserve Ready identity")
 	after := readBudget(attachedReady)
 	need(string(jsonBytes(before)) == string(jsonBytes(after)), "read-only budget refresh changed the snapshot")
-	need(s.fake.count() == requests && s.alt.count() == alternate, "reading or reattaching budget invoked a model")
+	for _, request := range append(s.fake.since(requests), s.alt.since(alternate)...) {
+		need(isBackgroundExtraction(request), "reading or reattaching budget invoked a model")
+	}
 	for _, event := range events {
 		switch event["kind"] {
 		case "promptSubmitted", "textDelta", "reasoningDelta", "activity", "permission", "turnFinished":

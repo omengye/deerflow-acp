@@ -14,7 +14,9 @@ import (
 )
 
 func TestDesktopDeleteAfterFeishuFollowupWaitsForMemoryExtraction(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	// Allow both turns and memory jobs to finish under -race. The cancelled
+	// delete below still has its own short deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	extracting, reply := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(reply) })

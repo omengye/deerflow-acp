@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -47,7 +46,8 @@ func TestArtifactReadRangesAndImmutableSnapshot(t *testing.T) {
 	const block = 1024 * 1024
 	data := make([]byte, 2*block+31)
 	for i := range data {
-		data[i] = byte(i * 7)
+		// Make each block distinct so a cached read at the wrong offset fails.
+		data[i] = byte(i*7 + i/block)
 	}
 	ref := commitReadArtifact(t, f, data)
 	if err := os.WriteFile(filepath.Join(f.session.CWD, ".deerflow", "outputs", "binary.dat"), []byte("changed workspace output"), 0600); err != nil {
@@ -56,7 +56,11 @@ func TestArtifactReadRangesAndImmutableSnapshot(t *testing.T) {
 	for _, r := range []struct {
 		offset int64
 		limit  int
-	}{{0, 19}, {16, 127}, {block - 13, 31}, {block, block}, {int64(len(data) - 12), 100}, {int64(len(data)), 32}} {
+	}{
+		{0, 19}, // Cold verification, then a sequential download including the short tail.
+		{0, block}, {block, block}, {2 * block, block},
+		{16, 127}, {block - 13, 31}, {int64(len(data) - 12), 100}, {int64(len(data)), 32},
+	} {
 		got, err := f.assets.ReadArtifactRange(context.Background(), f.session.ID, ref, r.offset, r.limit)
 		want := data[r.offset:min(r.offset+int64(r.limit), int64(len(data)))]
 		if err != nil || !bytes.Equal(got, want) {
@@ -172,42 +176,4 @@ func TestArtifactReadEmpty(t *testing.T) {
 			t.Fatalf("empty read=%v %v", data, err)
 		}
 	}
-}
-
-func TestArtifactReadLargeSequential(t *testing.T) {
-	if testing.Short() {
-		t.Skip("100 MiB sequential artifact measurement")
-	}
-	f := newAssetFixture(t)
-	dir := filepath.Join(f.session.CWD, ".deerflow", "outputs")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.Create(filepath.Join(dir, "large.dat"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	block := bytes.Repeat([]byte{71}, 1024*1024)
-	for range 100 {
-		if _, err = file.Write(block); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err = file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	ref := publishReadArtifact(t, f, "large.dat")
-	start := time.Now()
-	if _, err = f.assets.ReadArtifactRange(context.Background(), f.session.ID, ref, 0, len(block)); err != nil {
-		t.Fatal(err)
-	}
-	cold := time.Since(start)
-	start = time.Now()
-	for offset := int64(0); offset < ref.Size; offset += int64(len(block)) {
-		got, err := f.assets.ReadArtifactRange(context.Background(), f.session.ID, ref, offset, len(block))
-		if err != nil || !bytes.Equal(got, block) {
-			t.Fatalf("offset=%d: %v", offset, err)
-		}
-	}
-	t.Logf("100 MiB artifact: initial full verification plus 1 MiB read=%s; 100 cached 1 MiB chunks=%s; disk reads for cold full download approximately 200 MiB (previous full-scan approach 10000 MiB)", cold, time.Since(start))
 }

@@ -71,7 +71,9 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 				}
 			}))
 			defer provider.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			// Opening the real SDK under -race can take longer than the
+			// concurrency check itself. Keep its observation window separate.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			limits := harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 2, MaxTokens: 100000}
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeOff, Budget: &limits,

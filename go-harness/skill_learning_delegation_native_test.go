@@ -91,12 +91,18 @@ func TestSkillLearningNativeDelegatedPipelineAutomaticReviewAndPublication(t *te
 			}
 			wait := func(description string, ready func() bool) {
 				t.Helper()
-				deadline := time.Now().Add(22 * time.Second)
-				for time.Now().Before(deadline) && ctx.Err() == nil {
+				// Share the fixture deadline across stages. Publication may still
+				// be committing the proposal after the final model call returns.
+				started := time.Now()
+				for ctx.Err() == nil {
 					if ready() {
+						t.Logf("%s settled in %s", description, time.Since(started))
 						return
 					}
-					time.Sleep(25 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+					case <-time.After(25 * time.Millisecond):
+					}
 				}
 				var jobs, outbox, background string
 				_ = c.store.DB().QueryRow(`SELECT COALESCE(group_concat(job_kind||':'||state||':'||error_code),'') FROM df_skill_maintenance_jobs`).Scan(&jobs)

@@ -83,7 +83,8 @@ func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool) {
 		writeTreeModelResponse(w, request.Stream, message, finish)
 	}))
 	defer provider.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The restart case opens the SDK twice and resumes three nested tasks.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	depth, concurrency, taskLimit := 3, 1, 3
 	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}

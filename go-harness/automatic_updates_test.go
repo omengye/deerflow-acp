@@ -89,7 +89,9 @@ func automaticUpdatesFixture(t *testing.T, auto bool, childGate <-chan struct{})
 		writeTreeModelResponse(w, request.Stream, message, finish)
 	}))
 	t.Cleanup(provider.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// This deadline spans database setup, both approval rounds and the
+	// resumed parent. Match the other end-to-end continuation fixtures.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}
 	concurrent := 1

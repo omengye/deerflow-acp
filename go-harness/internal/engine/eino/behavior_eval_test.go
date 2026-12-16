@@ -303,7 +303,13 @@ type evalTurnOutcome struct {
 func (h *evalHarness) runTurn(index int, turn evalTurn) {
 	t := h.t
 	label := fmt.Sprintf("turn %d (%s)", index, cmpOr(turn.Action, "prompt"))
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	timeout := time.Minute
+	if h.scenario.Category == "long-task" {
+		// The 30-step loop-guard scenario persists each observation. Race
+		// instrumentation can take over a minute even with a local model.
+		timeout = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	outcome := &evalTurnOutcome{kinds: map[string]bool{}}
 	var mu sync.Mutex

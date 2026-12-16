@@ -2,8 +2,10 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,18 +129,37 @@ func TestRuntimeBudgetAdmissionAndTerminalTransactions(t *testing.T) {
 }
 
 func TestRuntimeBudgetHeartbeatCoversCleanupAfterLimit(t *testing.T) {
-	s, _, ledger, x := budgetService(t, harness.BudgetLimits{Timeout: 50 * time.Millisecond}, budget.Config{LeaseDuration: 900 * time.Millisecond})
+	// Advance ledger time only on heartbeats. A slow SQLite transaction on a
+	// busy runner must not consume the lease before the first tick.
+	const lease = 1800 * time.Millisecond
+	start := time.Now()
+	var beats atomic.Int64
+	renewed := make(chan struct{})
+	s, _, ledger, x := budgetService(t, harness.BudgetLimits{Timeout: time.Second}, budget.Config{
+		LeaseDuration: lease,
+		Now:           func() time.Time { return start.Add(time.Duration(beats.Load()) * (2 * lease / 3)) },
+		CheckHeartbeatTx: func(context.Context, *sql.Tx, budget.Scope) error {
+			// The second tick exhausts the budget. The third must renew the
+			// cleanup lease or finalization at two lease durations will fail.
+			if beats.Add(1) == 3 {
+				close(renewed)
+			}
+			return nil
+		},
+	})
 	var runID string
 	s.Engine = testEngine(func(ctx context.Context, req harness.RunRequest, _ harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
 		runID = req.RunID
 		select {
 		case <-ctx.Done():
-		case <-time.After(4 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("budget heartbeat did not cancel")
 		}
-		// Cleanup intentionally outlives the original lease; heartbeat must keep
-		// renewing after quota exhaustion until this join boundary completes.
-		time.Sleep(1100 * time.Millisecond)
+		select {
+		case <-renewed:
+		case <-time.After(10 * time.Second):
+			t.Fatal("budget heartbeat stopped during cleanup")
+		}
 		return harness.RunResult{}, ctx.Err()
 	})
 	result, err := s.Run(context.Background(), "owner", x.ID, []harness.Content{{Type: "text", Text: "question"}}, nil, nil)
@@ -146,7 +167,7 @@ func TestRuntimeBudgetHeartbeatCoversCleanupAfterLimit(t *testing.T) {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	snap, err := ledger.Snapshot(context.Background(), runID)
-	if err != nil || snap.BlockedReason != "time" || snap.Elapsed < time.Second {
+	if err != nil || snap.BlockedReason != "time" || snap.Elapsed < 2*lease {
 		t.Fatalf("snapshot=%+v err=%v", snap, err)
 	}
 }

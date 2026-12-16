@@ -125,12 +125,15 @@ Visual Studio 开发环境会使用实际安装位置，不要求 SDK 位于 C �
 
 ### Go 回归分批执行
 
-本地与 Actions 共用 `scripts/test-go-harness.ps1`。脚本先通过 `go test -list` 获取实际测试清单，再按每批最多 32 个顶层测试串行运行，包含所有子测试。普通回归保留每批 30 分钟上限，race 回归为 40 分钟，不使用测试结果缓存。这样避免大型包的累计耗时耗尽单次 `go test` 的包级超时，同时减少多个 SQLite 测试包并行落盘的争用。单个测试及产品代码内的 deadline 不因此延长。
+本地与 Actions 共用 `scripts/test-go-harness.ps1`。脚本先通过 `go test -list` 获取实际测试清单，默认每批最多 32 个顶层测试，包含所有子测试。完整 Race 矩阵中，`internal/runtime` 单独按每批 12 个执行，避免多项耗时较长的技能学习测试挤在同一个进程中。普通回归每批限时 30 分钟，Race 回归每批限时 40 分钟。各批串行运行，不使用测试结果缓存。
 
 ```powershell
 .\scripts\test-go-test-batches.ps1
 .\scripts\test-go-harness.ps1
-.\scripts\test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -Packages './internal/...', './'
+.\scripts\test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -BatchSize 12 -Packages './internal/runtime'
+$packages = @(go -C go-harness list -mod=readonly ./internal/... | Where-Object { $_ -notmatch '/internal/runtime$' })
+if ($LASTEXITCODE -ne 0 -or !$packages.Count) { throw 'Failed to list internal packages' }
+.\scripts\test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -Packages ($packages + './')
 ```
 
 脚本逐批校验清单中的测试是否都有结束结果。退出码非零、遗漏、重复或失败均中止；环境相关 skip 单独记录，不算通过。`.build-cache/go-tests/<run>/manifest.json` 保存清单、批次及结果，每批 JSONL 保留实时输出和超时堆栈。Go harness 与 Windows 打包工作流均上传这些诊断，无须等待最终 ZIP 生成。普通回归与 race 在独立 runner 作业执行，不争用同一磁盘，也不共同消耗一个作业的时限。分批执行不是重试，也不改变 SQLite 持久化级别。
