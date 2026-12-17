@@ -30,6 +30,7 @@ enum TranscriptLinkRoute {
     ProjectFile(String),
     Asset { native_id: String, asset_id: String },
     InvalidAsset,
+    FileUnavailable,
     Finder(PathBuf),
     Output(PathBuf),
     RemotePathUnavailable,
@@ -107,7 +108,7 @@ fn percent_decode_file_path(path: &str) -> String {
     String::from_utf8(decoded).unwrap_or_else(|_| path.to_owned())
 }
 
-fn markdown_file_link_path(target: &str) -> Option<PathBuf> {
+fn absolute_file_link_path(target: &str) -> Option<PathBuf> {
     let target = strip_file_location(target.trim());
     if target
         .get(..5)
@@ -116,8 +117,42 @@ fn markdown_file_link_path(target: &str) -> Option<PathBuf> {
         return url::Url::parse(target).ok()?.to_file_path().ok();
     }
 
-    let path = PathBuf::from(percent_decode_file_path(target));
-    path.is_absolute().then_some(path)
+    Path::new(target)
+        .is_absolute()
+        .then(|| PathBuf::from(percent_decode_file_path(target)))
+}
+
+/// The workspace RPC takes a relative path. Resolve dot segments here without
+/// consulting the desktop's working directory or letting a link escape the root.
+fn relative_file_link_route(target: &str) -> TranscriptLinkRoute {
+    use std::path::Component;
+
+    // Split before decoding so %23 in a filename survives as a literal '#'.
+    let raw = target.split(['?', '#']).next().unwrap_or_default();
+    let path = strip_file_location(raw);
+    // A bare "file.rs:12" also parses as a URL. Keep opaque URIs such as
+    // "tel:123" external when there is no filename extension.
+    let file_location = path != raw && path.contains('.') && !path.contains(':');
+    if path.is_empty() || (!file_location && url::Url::parse(raw).is_ok()) {
+        return TranscriptLinkRoute::External;
+    }
+    let decoded = percent_decode_file_path(path);
+    if decoded.contains('\0') || (cfg!(windows) && decoded.contains(':')) {
+        return TranscriptLinkRoute::FileUnavailable;
+    }
+    let mut relative = PathBuf::new();
+    for component in Path::new(&decoded).components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if relative.pop() => {}
+            _ => return TranscriptLinkRoute::FileUnavailable,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return TranscriptLinkRoute::FileUnavailable;
+    }
+    TranscriptLinkRoute::ProjectFile(relative.to_string_lossy().into_owned())
 }
 
 fn normalized_path(path: &Path) -> PathBuf {
@@ -169,17 +204,23 @@ fn transcript_link_route(
             None => posix.route_link(target),
         };
     }
+    let target = target.trim();
+    if target.starts_with("//") {
+        return TranscriptLinkRoute::External;
+    }
     let is_file_url = target
-        .trim()
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
     let is_published = cached.is_some()
         || (target.rsplit_once('#').map(|(_, fragment)| fragment)
             == Some(waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT)
             && is_file_url);
-    let Some(path) = cached.or_else(|| markdown_file_link_path(target)) else {
+    let Some(path) = cached.or_else(|| absolute_file_link_path(target)) else {
         if remote && is_file_url {
             return TranscriptLinkRoute::RemotePathUnavailable;
+        }
+        if workspace.is_some() && !is_file_url {
+            return relative_file_link_route(target);
         }
         return TranscriptLinkRoute::External;
     };
@@ -1229,6 +1270,83 @@ mod tests {
     }
 
     #[test]
+    fn transcript_relative_links_resolve_from_the_session_workspace() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let route = |target: &str| transcript_link_route(target, Some(workspace), false, None);
+        let message = crate::md::parser::parse(
+            "[查看需求文档 REQUIREMENTS.md](ukulele-3d-player/REQUIREMENTS.md)",
+        );
+        let crate::md::parser::Block::Paragraph { runs } = &message.blocks[0].block else {
+            panic!("expected a paragraph");
+        };
+        let target = runs[0].style.link.as_deref().unwrap();
+        let relative = Path::new("ukulele-3d-player").join("REQUIREMENTS.md");
+        assert_eq!(
+            route(target),
+            TranscriptLinkRoute::ProjectFile(relative.to_string_lossy().into_owned())
+        );
+        for target in [
+            "README.md",
+            "./README.md#L2",
+            "README.md:12:3",
+            "src/../README.md?preview=1",
+            "README.md#章节",
+        ] {
+            assert_eq!(
+                route(target),
+                TranscriptLinkRoute::ProjectFile("README.md".into())
+            );
+        }
+        assert_eq!(
+            route("./文档/需求%20%231.md#说明"),
+            TranscriptLinkRoute::ProjectFile(
+                Path::new("文档")
+                    .join("需求 #1.md")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        #[cfg(windows)]
+        assert_eq!(route(r".\ukulele-3d-player\REQUIREMENTS.md"), route(target));
+    }
+
+    #[test]
+    fn relative_links_respect_workspace_boundaries_and_external_urls() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let route = |target: &str| transcript_link_route(target, Some(workspace), false, None);
+        for target in [
+            "../outside.md",
+            "src/../../outside.md",
+            "%2e%2e%2Foutside.md",
+            "%2Foutside.md",
+            "bad%00.md",
+            "./",
+        ] {
+            assert_eq!(
+                route(target),
+                TranscriptLinkRoute::FileUnavailable,
+                "{target}"
+            );
+        }
+        for target in [
+            "https://example.org/spec.md?download=1",
+            "//example.org/spec.md",
+            "mailto:user@example.org",
+            "tel:123",
+            "vscode://file/path.md:42",
+            "#section",
+            "?query",
+            "",
+        ] {
+            assert_eq!(route(target), TranscriptLinkRoute::External, "{target}");
+        }
+        assert_eq!(
+            transcript_link_route("README.md", None, false, None),
+            TranscriptLinkRoute::External
+        );
+    }
+
+    #[test]
     fn remote_posix_links_keep_the_daemons_path_on_the_wire() {
         let workspace = Path::new("/workspaces/gentoo 项目");
         let route = |target: &str| transcript_link_route(target, Some(workspace), true, None);
@@ -1918,6 +2036,10 @@ impl Waku {
             }
             TranscriptLinkRoute::InvalidAsset => {
                 self.show_toast(tr!("files.asset_unavailable"));
+                cx.notify();
+            }
+            TranscriptLinkRoute::FileUnavailable => {
+                self.show_toast(tr!("files.file_unavailable"));
                 cx.notify();
             }
             TranscriptLinkRoute::Output(path) if !path.is_file() => {
