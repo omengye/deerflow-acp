@@ -577,6 +577,31 @@ impl MarkdownView {
             .clone()
     }
 
+    /// Number of top-level display blocks, used by virtualized Markdown viewers.
+    pub fn block_count(&self) -> usize {
+        let all = &self.parser.tree().blocks;
+        let settled = if self.tail.is_empty() {
+            all.len()
+        } else {
+            self.parser.display_tail_start()
+        };
+        settled + self.tail.len()
+    }
+
+    fn block_at(&self, index: usize) -> Option<&Block> {
+        let all = &self.parser.tree().blocks;
+        let settled = if self.tail.is_empty() {
+            all.len()
+        } else {
+            self.parser.display_tail_start()
+        };
+        if index < settled {
+            all.get(index).map(|top| &top.block)
+        } else {
+            self.tail.get(index - settled).map(|top| &top.block)
+        }
+    }
+
     /// Display blocks in document order: the settled prefix, then the mended
     /// tail when one is active.
     fn blocks(&self) -> impl Iterator<Item = &Block> + '_ {
@@ -1279,6 +1304,46 @@ pub fn markdown<'a>(view: &'a MarkdownView, ctx: &Ctx<'a>) -> Option<AnyElement>
     markdown_capped(view, ctx, usize::MAX)
 }
 
+/// Render a single top-level block for virtualized document views (`gpui::list`).
+/// Keeps stable per-block ordinals and flatten cache keys identical to [`markdown`].
+pub fn markdown_block<'a>(
+    view: &'a MarkdownView,
+    block_ix: usize,
+    ctx: &Ctx<'a>,
+) -> Option<AnyElement> {
+    let block = view.block_at(block_ix)?;
+    let total = view.block_count();
+    view.sync_style(ctx.palette, &ctx.metrics);
+    let ctx = ctx.with_cache(view);
+    ctx.next_ordinal.set(block_ordinal_base(block_ix));
+    let is_last = block_ix + 1 >= total;
+    if is_last {
+        view.volatile_from
+            .set(block_ordinal_base(view.parser.display_tail_start()));
+    }
+    let rendered = render_block(block, &ctx);
+    let element = div()
+        .w_full()
+        .min_w_0()
+        .when(!is_last, |element| element.pb(px(ctx.metrics.block_gap)))
+        .child(rendered);
+    Some(
+        if ctx.math_enabled
+            && ctx.wrap_math_menu
+            && let Some(menu) = &ctx.math_menu
+        {
+            context_menu(
+                element,
+                SharedString::from(format!("math-menu-{}-{block_ix}", ctx.row)),
+                menu,
+                |_| Vec::new(),
+            )
+        } else {
+            element.into_any_element()
+        },
+    )
+}
+
 /// Like [`markdown`], but builds only the trailing `max_blocks` top-level
 /// blocks. The live reasoning peek shows a tail-pinned viewport while a
 /// thought streams, and building the whole growing document every pulse tick
@@ -1875,7 +1940,13 @@ fn code_runs(code: &str, lang: Option<Lang>, code_font: &Font, palette: &Palette
         }
     };
 
-    let tokenized = lang.map(|lang| highlight::tokenize(lang, code));
+    // Skip syntax tokenization for massive fenced code blocks inside Markdown so
+    // a single huge block cannot stall the UI thread during flatten.
+    const MAX_MARKDOWN_CODE_HIGHLIGHT_BYTES: usize = 64 * 1024;
+    let tokenized = (code.len() <= MAX_MARKDOWN_CODE_HIGHLIGHT_BYTES)
+        .then_some(lang)
+        .flatten()
+        .map(|lang| highlight::tokenize(lang, code));
     let lines = code.split('\n').collect::<Vec<_>>();
     for (index, line) in lines.iter().enumerate() {
         let tokens = tokenized

@@ -858,6 +858,15 @@ files.file_unavailable: 文件不可用
 files.loading_editor: 正在加载编辑器
 files.preparing_editor: 正在准备编辑器…
 files.preparing_syntax: 正在准备语法高亮。
+files.binary_preview_title: 二进制文件
+files.binary_preview_description: "该文件（%{size}）包含二进制数据，不支持作为文本预览。"
+files.large_file_truncated_banner: "文件过大（%{total}），当前以只读模式仅预览前 %{shown}。"
+files.large_file_readonly_banner: "文件较大（%{total}），已切换为只读虚拟化预览模式。"
+files.large_file_long_lines_banner: "检测到超长单行（%{total}），已切换为只读分段预览模式。"
+files.large_file_no_highlight_note: "已关闭语法高亮"
+files.markdown_preview_disabled_large: "文件过大，已禁用 Markdown 富文本预览以防止界面卡顿。"
+files.published_html_too_large: "该 HTML 文件（%{size}）过大，不支持内嵌渲染预览，请使用默认应用打开或查看源码。"
+find.searching_preview_only: "仅搜索已预览内容"
 file_picker.open_project: 打开项目
 file_picker.attach: 添加附件
 file_picker.daemon_folders: 守护进程文件夹

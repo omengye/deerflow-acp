@@ -1,11 +1,27 @@
 use super::*;
 use std::io::{Read, Write};
 
+enum LoadedPreview {
+    Image(Arc<gpui::RenderImage>),
+    Text {
+        snapshot: Arc<large_file::LargeFileSnapshot>,
+        script: Option<Arc<str>>,
+        html_too_large: bool,
+    },
+    Binary(Option<u64>),
+}
+
 enum Preview {
     Loading,
     Image(Arc<gpui::RenderImage>),
-    Text(SharedString, Option<Arc<str>>),
-    Binary,
+    Text {
+        snapshot: Arc<large_file::LargeFileSnapshot>,
+        script: Option<Arc<str>>,
+        html_too_large: bool,
+        list_state: ListState,
+        scrollbar: Rc<ScrollbarState>,
+    },
+    Binary(Option<u64>),
     Failed(String),
 }
 
@@ -55,27 +71,70 @@ impl Published {
         &self,
         workspace: &waku_client::WorkspaceClient,
         svg: gpui::SvgRenderer,
-    ) -> anyhow::Result<Preview> {
+    ) -> anyhow::Result<LoadedPreview> {
         if binary(&self.name)
             || self
                 .published
                 .as_ref()
                 .is_some_and(|f| f.size > MAX_PREVIEW)
         {
-            return Ok(Preview::Binary);
+            return Ok(LoadedPreview::Binary(
+                self.published.as_ref().map(|f| f.size),
+            ));
         }
         let bytes = self.read(workspace)?;
+        let total_bytes = self
+            .published
+            .as_ref()
+            .map(|f| f.size)
+            .unwrap_or(bytes.len() as u64);
         if let Some(format) = workspace_image::Format::for_path(&self.name) {
-            return Ok(Preview::Image(format.decode(bytes, svg)?));
+            return Ok(LoadedPreview::Image(format.decode(bytes, svg)?));
         }
-        if bytes.len() > 8 * 1024 * 1024 || bytes.contains(&0) {
-            return Ok(Preview::Binary);
+        let sniff_len = bytes.len().min(8 * 1024);
+        if bytes[..sniff_len].contains(&0) {
+            return Ok(LoadedPreview::Binary(Some(total_bytes)));
         }
-        let Ok(text) = String::from_utf8(bytes) else {
-            return Ok(Preview::Binary);
+        let (mut slice, truncated) = if bytes.len() > large_file::FULL_PREVIEW_MAX_BYTES {
+            (
+                bytes[..large_file::TRUNCATED_PREVIEW_BYTES].to_vec(),
+                true,
+            )
+        } else {
+            (bytes, false)
         };
-        let script = self.is_html().then(|| html_preview(&text)).transpose()?;
-        Ok(Preview::Text(text.into(), script))
+        if truncated {
+            match std::str::from_utf8(&slice) {
+                Ok(_) => {}
+                Err(error) if error.error_len().is_none() => {
+                    slice.truncate(error.valid_up_to());
+                }
+                Err(_) => return Ok(LoadedPreview::Binary(Some(total_bytes))),
+            }
+        }
+        let Ok(text) = String::from_utf8(slice) else {
+            return Ok(LoadedPreview::Binary(Some(total_bytes)));
+        };
+        let html_too_large =
+            self.is_html() && (truncated || total_bytes > large_file::PUBLISHED_HTML_MAX_BYTES as u64);
+        let script = (self.is_html() && !html_too_large)
+            .then(|| html_preview(&text))
+            .transpose()?;
+        let reason = large_file::classify_text_file(&text, truncated)
+            .unwrap_or(large_file::LargeFileReason::ReadOnlySource);
+        let lang = crate::md::highlight::lang_for_tag(file_highlighter_language(&self.name));
+        let snapshot = Arc::new(large_file::LargeFileSnapshot::from_text(
+            text,
+            total_bytes,
+            truncated,
+            lang,
+            reason,
+        ));
+        Ok(LoadedPreview::Text {
+            snapshot,
+            script,
+            html_too_large,
+        })
     }
 
     fn save(
@@ -294,9 +353,25 @@ impl Waku {
                 .background_executor()
                 .spawn(async move { source.preview(&workspace, svg) });
             cx.spawn(async move |view, cx| {
-                let result = load
-                    .await
-                    .unwrap_or_else(|error| Preview::Failed(error.to_string()));
+                let result = match load.await {
+                    Ok(LoadedPreview::Image(image)) => Preview::Image(image),
+                    Ok(LoadedPreview::Binary(size)) => Preview::Binary(size),
+                    Ok(LoadedPreview::Text {
+                        snapshot,
+                        script,
+                        html_too_large,
+                    }) => {
+                        let row_count = snapshot.rows.len();
+                        Preview::Text {
+                            snapshot,
+                            script,
+                            html_too_large,
+                            list_state: ListState::new(row_count, ListAlignment::Top, px(512.0)),
+                            scrollbar: ScrollbarState::new(),
+                        }
+                    }
+                    Err(error) => Preview::Failed(error.to_string()),
+                };
                 let _ = view.update(cx, |state, cx| {
                     *state = result;
                     cx.notify();
@@ -336,14 +411,15 @@ impl Waku {
             Preview::Failed(error) => center
                 .child(tr!("attachments.preview_unavailable"))
                 .child(error.clone()),
-            Preview::Binary => {
+            Preview::Binary(size) => {
                 let mut contents = center
                     .child(file_icon(file_icon_for_path(&file.name), 38.0))
                     .child(file.name.clone());
-                if let Some(info) = &file.published {
-                    contents = contents.child(tr!("files.published_size", bytes = info.size));
+                if let Some(bytes) = size.or_else(|| file.published.as_ref().map(|info| info.size))
+                {
+                    contents = contents.child(large_file::format_byte_size(bytes));
                 }
-                if !self.daemon.is_remote() && file.relative.is_some() && binary(&file.name) {
+                if !self.daemon.is_remote() && file.relative.is_some() {
                     contents = contents.child(self.published_button(
                         "published-open",
                         tr!("files.published_open"),
@@ -353,10 +429,22 @@ impl Waku {
                 }
                 contents
             }
-            Preview::Text(text, script) => {
-                let text = text.clone();
+            Preview::Text {
+                snapshot,
+                script,
+                html_too_large,
+                list_state,
+                scrollbar,
+            } => {
+                let snapshot = snapshot.clone();
                 let script = script.clone();
-                toggle = markdown || script.is_some();
+                let html_too_large = *html_too_large;
+                let list_state = list_state.clone();
+                let scrollbar = scrollbar.clone();
+                let markdown_preview_allowed = markdown
+                    && !snapshot.truncated
+                    && snapshot.content.len() <= large_file::MARKDOWN_PREVIEW_MAX_BYTES;
+                toggle = markdown_preview_allowed || script.is_some() || html_too_large;
                 if !file.show_source
                     && let Some(script) = script
                 {
@@ -366,37 +454,50 @@ impl Waku {
                         browser.update(cx, |view, cx| view.load_preview(script, cx));
                     }
                     div().flex_1().min_h_0().min_w_0().child(browser)
-                } else {
-                    let editor = window.use_keyed_state(
-                        SharedString::from(format!("published-text-{}", file.id)),
-                        cx,
-                        |window, cx: &mut Context<TextInput>| {
-                            let mut input = TextInput::new(window, cx)
-                                .multi_line()
-                                .syntax(Some(file_highlighter_language(&file.name)))
-                                .read_only(true);
-                            input.set_content(text, cx);
-                            input
-                        },
-                    );
-                    if markdown && !file.show_source {
-                        self.render_file_markdown_preview(
-                            &format!("published-{}", file.id),
-                            &editor,
+                } else if !file.show_source && html_too_large {
+                    let mut notice = center
+                        .child(file_icon(file_icon_for_path(&file.name), 36.0))
+                        .child(tr!(
+                            "files.published_html_too_large",
+                            size = large_file::format_byte_size(snapshot.total_bytes)
+                        ));
+                    if !self.daemon.is_remote() && file.relative.is_some() {
+                        notice = notice.child(self.published_button(
+                            "published-open",
+                            tr!("files.published_open"),
+                            Action::Open,
                             cx,
-                        )
-                    } else {
-                        div().flex_1().min_h_0().child(
-                            div()
-                                .id("published-source")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .font_family(md::render::MONO_FAMILY)
-                                .text_size(sp(12.0))
-                                .p(px(12.0))
-                                .child(editor),
-                        )
+                        ));
                     }
+                    notice
+                } else if markdown_preview_allowed && !file.show_source {
+                    self.render_file_markdown_preview(
+                        &format!("published-{}", file.id),
+                        &snapshot.content,
+                        1,
+                        cx,
+                    )
+                } else {
+                    let local_path = (!self.daemon.is_remote())
+                        .then(|| file.relative.as_ref().map(|rel| file.root.join(rel)))
+                        .flatten();
+                    let banner = self.render_large_file_banner(&snapshot, local_path, cx);
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .bg(theme.surface)
+                        .children(banner)
+                        .child(self.render_virtualized_text_list(
+                            format!("published-source-{}", file.id),
+                            snapshot,
+                            list_state,
+                            scrollbar,
+                            None,
+                            cx,
+                        ))
                 }
             }
         };

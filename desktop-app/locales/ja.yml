@@ -912,6 +912,15 @@ files.file_unavailable: ファイルを利用できません
 files.loading_editor: エディタを読み込み中
 files.preparing_editor: エディタを準備中…
 files.preparing_syntax: シンタックスハイライトを準備しています。
+files.binary_preview_title: バイナリファイル
+files.binary_preview_description: "このファイル（%{size}）にはバイナリデータが含まれており、テキストとしてプレビューできません。"
+files.large_file_truncated_banner: "ファイルが大きすぎるため（%{total}）、先頭 %{shown} のみを読み取り専用で表示しています。"
+files.large_file_readonly_banner: "ファイルが大きいため（%{total}）、読み取り専用プレビューモードで開いています。"
+files.large_file_long_lines_banner: "非常に長い行を検出しました（%{total}）。読み取り専用の分割プレビューで表示しています。"
+files.large_file_no_highlight_note: "シンタックスハイライト無効"
+files.markdown_preview_disabled_large: "大きなファイルでは応答性を保つため Markdown プレビューを無効にしています。"
+files.published_html_too_large: "この HTML ファイル（%{size}）は大きすぎるためインライン表示できません。既定のアプリで開くかソースを確認してください。"
+find.searching_preview_only: "プレビュー範囲のみ"
 file_picker.open_project: プロジェクトを開く
 file_picker.attach: 添付
 file_picker.daemon_folders: デーモンのフォルダ

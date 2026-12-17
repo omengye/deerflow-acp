@@ -54,13 +54,18 @@ pub fn execute(operation: WorkspaceOperation) -> anyhow::Result<WorkspaceResult>
             root,
             relative_path,
             binary: false,
-        } => WorkspaceResult::TextFile {
-            content: fs::read_to_string(resolve_workspace_path(&root, &relative_path)?)?,
-        },
+            max_bytes,
+            preview_bytes,
+        } => read_text_file(
+            &resolve_workspace_path(&root, &relative_path)?,
+            max_bytes,
+            preview_bytes,
+        )?,
         WorkspaceOperation::ReadFile {
             root,
             relative_path,
             binary: true,
+            ..
         } => {
             // Keep a base64 response within the transport's frame limit, even
             // if the file grows while we are reading it.
@@ -247,6 +252,92 @@ fn resolve_workspace_path(root: &Path, relative: &Path) -> anyhow::Result<PathBu
         bail!("workspace path must be a non-empty relative path");
     }
     Ok(root.join(relative))
+}
+
+/// Reads a workspace text file with an optional byte cap so oversized or binary
+/// files never exhaust daemon memory or exceed the transport frame limit.
+fn read_text_file(
+    path: &Path,
+    max_bytes: Option<usize>,
+    preview_bytes: Option<usize>,
+) -> anyhow::Result<WorkspaceResult> {
+    const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+    let transport_cap = waku_protocol::attachments::MAX_ATTACHMENT_BYTES;
+    let hard_cap = max_bytes.unwrap_or(transport_cap).min(transport_cap);
+    let truncated_cap = preview_bytes.unwrap_or(hard_cap).min(hard_cap);
+
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let file_len = metadata.len();
+    let modified_unix_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64);
+
+    let mut truncated = file_len > hard_cap as u64;
+    let read_limit = if truncated { truncated_cap } else { hard_cap };
+    let mut bytes = Vec::with_capacity((file_len.min(read_limit as u64)) as usize);
+    file.take(read_limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > read_limit {
+        truncated = true;
+        bytes.truncate(read_limit);
+    }
+    let total_bytes = Some(file_len.max(bytes.len() as u64));
+
+    let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    if max_bytes.is_some() && bytes[..sniff_len].contains(&0) {
+        return Ok(WorkspaceResult::TextFile {
+            content: String::new(),
+            total_bytes,
+            truncated: false,
+            is_binary: true,
+            modified_unix_ms,
+        });
+    }
+
+    if truncated {
+        // Cutting at an arbitrary byte count may land inside a multi-byte UTF-8
+        // code point; back off to the last complete character boundary.
+        match std::str::from_utf8(&bytes) {
+            Ok(_) => {}
+            Err(error) if error.error_len().is_none() => {
+                bytes.truncate(error.valid_up_to());
+            }
+            Err(_) if max_bytes.is_some() => {
+                return Ok(WorkspaceResult::TextFile {
+                    content: String::new(),
+                    total_bytes,
+                    truncated: false,
+                    is_binary: true,
+                    modified_unix_ms,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(_) if max_bytes.is_some() => {
+            return Ok(WorkspaceResult::TextFile {
+                content: String::new(),
+                total_bytes,
+                truncated: false,
+                is_binary: true,
+                modified_unix_ms,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    Ok(WorkspaceResult::TextFile {
+        content,
+        total_bytes,
+        truncated,
+        is_binary: false,
+        modified_unix_ms,
+    })
 }
 
 fn list_tree(root: &Path, expanded_paths: &HashSet<PathBuf>) -> Vec<WorkingTreeEntry> {
@@ -636,6 +727,8 @@ mod tests {
                 root: root.clone(),
                 relative_path: path.into(),
                 binary: true,
+                max_bytes: None,
+                preview_bytes: None,
             })
         };
         let encoded = serde_json::to_value(read(name).unwrap()).unwrap();
@@ -661,20 +754,108 @@ mod tests {
         });
         let operation = serde_json::from_value(legacy_read.clone()).unwrap();
         assert_eq!(serde_json::to_value(&operation).unwrap(), legacy_read);
-        let WorkspaceResult::TextFile { content: restored } =
-            execute(operation).unwrap()
+        let WorkspaceResult::TextFile {
+            content: restored,
+            truncated,
+            is_binary,
+            total_bytes,
+            ..
+        } = execute(operation).unwrap()
         else {
             panic!("unexpected workspace response")
         };
         assert_eq!(restored, content);
+        assert!(!truncated);
+        assert!(!is_binary);
+        assert_eq!(total_bytes, Some(content.len() as u64));
         assert!(
             execute(WorkspaceOperation::ReadFile {
                 root: root.clone(),
                 relative_path: PathBuf::from("missing.txt"),
                 binary: false,
+                max_bytes: None,
+                preview_bytes: None,
             })
             .is_err()
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bounded_text_reader_truncates_on_utf8_boundary_and_detects_binary() {
+        let root = std::env::temp_dir().join(format!("waku-bounded-file-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        // Multi-byte UTF-8 file larger than `max_bytes`: cutting mid-codepoint
+        // must back off to a valid UTF-8 boundary instead of failing.
+        let text = "中文测试行\n".repeat(40);
+        fs::write(root.join("big.txt"), &text).unwrap();
+        let WorkspaceResult::TextFile {
+            content,
+            total_bytes,
+            truncated,
+            is_binary,
+            modified_unix_ms,
+        } = execute(WorkspaceOperation::ReadFile {
+            root: root.clone(),
+            relative_path: PathBuf::from("big.txt"),
+            binary: false,
+            max_bytes: Some(100),
+            preview_bytes: Some(50),
+        })
+        .unwrap()
+        else {
+            panic!("unexpected workspace response");
+        };
+        assert!(truncated);
+        assert!(!is_binary);
+        assert_eq!(total_bytes, Some(text.len() as u64));
+        assert!(modified_unix_ms.is_some());
+        assert!(content.len() <= 50 && !content.is_empty());
+        assert!(text.starts_with(&content));
+
+        // File with NUL bytes reports `is_binary: true` without shipping bytes.
+        fs::write(root.join("blob.dat"), b"header\x00\x01\x02payload").unwrap();
+        let WorkspaceResult::TextFile {
+            content,
+            total_bytes,
+            truncated,
+            is_binary,
+            ..
+        } = execute(WorkspaceOperation::ReadFile {
+            root: root.clone(),
+            relative_path: PathBuf::from("blob.dat"),
+            binary: false,
+            max_bytes: Some(1024),
+            preview_bytes: Some(512),
+        })
+        .unwrap()
+        else {
+            panic!("unexpected workspace response");
+        };
+        assert!(is_binary);
+        assert!(!truncated);
+        assert!(content.is_empty());
+        assert_eq!(total_bytes, Some(16));
+
+        // Non-UTF-8 file without NUL bytes also reports `is_binary: true` for bounded previews.
+        fs::write(root.join("latin.dat"), b"\xff\xfe\xfd\xfc").unwrap();
+        let WorkspaceResult::TextFile {
+            content, is_binary, ..
+        } = execute(WorkspaceOperation::ReadFile {
+            root: root.clone(),
+            relative_path: PathBuf::from("latin.dat"),
+            binary: false,
+            max_bytes: Some(1024),
+            preview_bytes: Some(512),
+        })
+        .unwrap()
+        else {
+            panic!("unexpected workspace response");
+        };
+        assert!(is_binary);
+        assert!(content.is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }

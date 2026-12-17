@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use super::*;
 
 mod artifact_links;
+mod large_file;
+pub(super) use large_file::LargeFileSnapshot;
 mod published;
 pub(super) use published::Published;
 mod posix_workspace;
@@ -872,32 +874,83 @@ fn file_highlighter_language(relative_path: &str) -> &'static str {
     }
 }
 
-/// Reads a file for the editor, returning its text and whether it can be saved.
+enum ReadRightPanelFileResult {
+    Editable {
+        content: String,
+        stamp: (u64, Option<u64>),
+    },
+    LargeText {
+        snapshot: Arc<large_file::LargeFileSnapshot>,
+        stamp: (u64, Option<u64>),
+    },
+    Binary {
+        total_bytes: u64,
+        stamp: (u64, Option<u64>),
+    },
+    Error(String),
+}
+
+/// Reads a file for the editor/previewer off the UI thread, enforcing size caps,
+/// binary detection, and background indexing for large files.
 ///
-/// One unbounded `read_to_string`, so callers keep it off the UI thread; the
-/// only caller is [`Waku::read_right_panel_file_into_editor`].
+/// The only caller is [`Waku::read_right_panel_file_into_editor`].
 fn read_right_panel_file(
     workspace: &waku_client::WorkspaceClient,
     project_path: &Path,
     relative_path: &str,
-) -> (String, bool) {
+) -> ReadRightPanelFileResult {
     match workspace.request(waku_client::WorkspaceOperation::ReadFile {
         root: project_path.to_path_buf(),
         relative_path: PathBuf::from(relative_path),
         binary: false,
+        max_bytes: Some(large_file::FULL_PREVIEW_MAX_BYTES),
+        preview_bytes: Some(large_file::TRUNCATED_PREVIEW_BYTES),
     }) {
-        Ok(waku_client::WorkspaceResult::TextFile { content }) => (content, true),
-        Ok(_) => (
-            tr!(
-                "files.unable_to_edit",
-                error = "the daemon returned an invalid file response"
-            ),
-            false,
-        ),
-        Err(error) => (
-            tr!("files.unable_to_edit", error = error.to_string()),
-            false,
-        ),
+        Ok(waku_client::WorkspaceResult::TextFile {
+            mut content,
+            total_bytes,
+            mut truncated,
+            is_binary,
+            modified_unix_ms,
+        }) => {
+            let size = total_bytes.unwrap_or(content.len() as u64);
+            let stamp = (size, modified_unix_ms);
+            let sniff_len = content.len().min(8 * 1024);
+            if is_binary || content.as_bytes()[..sniff_len].contains(&0) {
+                return ReadRightPanelFileResult::Binary {
+                    total_bytes: size,
+                    stamp,
+                };
+            }
+            // Defense-in-depth when connected to an older daemon that ignores
+            // `max_bytes`: cap locally so oversized content never hits the UI.
+            if content.len() > large_file::FULL_PREVIEW_MAX_BYTES {
+                let mut end = large_file::TRUNCATED_PREVIEW_BYTES.min(content.len());
+                while end > 0 && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                content.truncate(end);
+                truncated = true;
+            }
+            if let Some(reason) = large_file::classify_text_file(&content, truncated) {
+                let lang = crate::md::highlight::lang_for_tag(file_highlighter_language(
+                    relative_path,
+                ));
+                let snapshot = Arc::new(large_file::LargeFileSnapshot::from_text(
+                    content, size, truncated, lang, reason,
+                ));
+                ReadRightPanelFileResult::LargeText { snapshot, stamp }
+            } else {
+                ReadRightPanelFileResult::Editable { content, stamp }
+            }
+        }
+        Ok(_) => ReadRightPanelFileResult::Error(tr!(
+            "files.unable_to_edit",
+            error = "the daemon returned an invalid file response"
+        )),
+        Err(error) => {
+            ReadRightPanelFileResult::Error(tr!("files.unable_to_edit", error = error.to_string()))
+        }
     }
 }
 
@@ -2186,6 +2239,7 @@ impl Waku {
                 }
 
                 self.right_panel_files_selected_path = Some(relative_path);
+                self.prune_right_panel_file_editors();
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
@@ -2214,11 +2268,27 @@ impl Waku {
                     self.right_panel_surfaces[active] = requested;
                     self.reveal_right_panel_tab(active);
                 }
+                self.prune_right_panel_file_editors();
                 self.set_right_panel_visible(true, cx);
                 cx.notify();
             }
             _ => self.open_right_panel_surface(RightPanelSurface::File(relative_path), cx),
         }
+    }
+
+    /// Drops cached file editors that are clean and no longer referenced by any
+    /// open tab or the Files surface selection, preventing large files from
+    /// lingering in memory after navigating away.
+    fn prune_right_panel_file_editors(&mut self) {
+        let active_selected = self.right_panel_files_selected_path.as_deref();
+        let open_files = &self.right_panel_surfaces;
+        self.right_panel_file_editors.retain(|path, editor| {
+            editor.dirty
+                || active_selected == Some(path.as_str())
+                || open_files
+                    .iter()
+                    .any(|surface| matches!(surface, RightPanelSurface::File(open) if open == path))
+        });
     }
 
     fn close_right_panel_surface(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2233,6 +2303,7 @@ impl Waku {
             self.right_panel_browsers.remove(&browser_id);
         }
         self.right_panel_surfaces.remove(index);
+        self.prune_right_panel_file_editors();
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
             None
         } else {
@@ -3040,30 +3111,115 @@ impl Waku {
     ) -> Div {
         let theme = Theme::current(cx);
         let file_tree_width = fitted_file_tree_width(panel_width, self.right_panel_file_tree_width);
+        let pane_width = panel_width - file_tree_width;
         let is_markdown = file_highlighter_language(&relative_path) == "markdown";
-        let preview = is_markdown && self.state.markdown_preview;
+        let mut markdown_disabled_for_large = false;
+        let mut preview = is_markdown && self.state.markdown_preview;
         let body = if let Some(format) = workspace_image::Format::for_path(&relative_path) {
             self.close_file_search(window, cx);
             self.render_workspace_image(&relative_path, format, window, cx)
         } else {
             let (editor_state, writable, _) =
                 self.ensure_right_panel_file_editor(&relative_path, window, cx);
-            if preview {
-                self.render_file_markdown_preview(&relative_path, &editor_state, cx)
-            } else {
-                self.render_file_editor_body(
-                    &relative_path,
-                    &editor_state,
-                    panel_width - file_tree_width,
-                    writable,
-                    window,
+            enum RenderBranch {
+                Loading,
+                Editable {
+                    revision: u64,
+                },
+                LargeText {
+                    snapshot: Arc<large_file::LargeFileSnapshot>,
+                    list_state: ListState,
+                    scrollbar: Rc<ScrollbarState>,
+                },
+                Binary {
+                    total_bytes: u64,
+                },
+                Error(String),
+            }
+            let branch = self
+                .right_panel_file_editors
+                .get(&relative_path)
+                .map(|editor| match &editor.mode {
+                    RightPanelFileMode::Loading => RenderBranch::Loading,
+                    RightPanelFileMode::Editable => RenderBranch::Editable {
+                        revision: editor.content_revision,
+                    },
+                    RightPanelFileMode::LargeText {
+                        snapshot,
+                        list_state,
+                        scrollbar,
+                    } => RenderBranch::LargeText {
+                        snapshot: snapshot.clone(),
+                        list_state: list_state.clone(),
+                        scrollbar: scrollbar.clone(),
+                    },
+                    RightPanelFileMode::Binary { total_bytes } => RenderBranch::Binary {
+                        total_bytes: *total_bytes,
+                    },
+                    RightPanelFileMode::Error(message) => RenderBranch::Error(message.clone()),
+                })
+                .unwrap_or(RenderBranch::Loading);
+
+            match branch {
+                RenderBranch::Loading => self.render_right_panel_empty_message(
+                    tr!("files.loading_file"),
+                    tr!("files.reading_from_daemon"),
                     cx,
-                )
+                ),
+                RenderBranch::Binary { total_bytes } => {
+                    self.close_file_search(window, cx);
+                    self.render_binary_file_body(&relative_path, total_bytes, cx)
+                }
+                RenderBranch::Error(message) => {
+                    self.close_file_search(window, cx);
+                    self.render_right_panel_empty_message(tr!("files.file_unavailable"), message, cx)
+                }
+                RenderBranch::LargeText {
+                    snapshot,
+                    list_state,
+                    scrollbar,
+                } => {
+                    if is_markdown {
+                        markdown_disabled_for_large = true;
+                        preview = false;
+                    }
+                    self.render_large_file_body(
+                        &relative_path,
+                        snapshot,
+                        list_state,
+                        scrollbar,
+                        pane_width,
+                        window,
+                        cx,
+                    )
+                }
+                RenderBranch::Editable { revision } => {
+                    let content_len = editor_state.read(cx).content().len();
+                    if is_markdown && content_len > large_file::MARKDOWN_PREVIEW_MAX_BYTES {
+                        markdown_disabled_for_large = true;
+                        preview = false;
+                    }
+                    if preview {
+                        let content = editor_state.read(cx).content().to_owned();
+                        self.render_file_markdown_preview(&relative_path, &content, revision, cx)
+                    } else {
+                        self.render_file_editor_body(
+                            &relative_path,
+                            &editor_state,
+                            pane_width,
+                            writable,
+                            window,
+                            cx,
+                        )
+                    }
+                }
             }
         };
         let preview_toggle = is_markdown.then(|| {
             let focus = self.transcript_control_focus("file-markdown-preview-toggle", cx);
-            let (icon_path, label) = if preview {
+            let (icon_path, label) = if markdown_disabled_for_large {
+                ("icons/eye-off.svg", tr!("files.markdown_preview_disabled_large"))
+            } else if preview {
                 ("icons/pencil.svg", tr!("files.edit_markdown_source"))
             } else {
                 ("icons/eye.svg", tr!("files.preview_markdown"))
@@ -3079,17 +3235,28 @@ impl Waku {
                 .items_center()
                 .justify_center()
                 .cursor_default()
-                .focus_visible(|style| style.border_1().border_color(theme.accent))
-                .hover(|style| style.bg(theme.overlay))
-                .child(icon(icon_path, 12.0, theme.text_tertiary))
+                .when(!markdown_disabled_for_large, |element| {
+                    element
+                        .focus_visible(|style| style.border_1().border_color(theme.accent))
+                        .hover(|style| style.bg(theme.overlay))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_markdown_preview(cx)))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.toggle_markdown_preview(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                })
+                .child(icon(
+                    icon_path,
+                    12.0,
+                    if markdown_disabled_for_large {
+                        theme.text_ghost
+                    } else {
+                        theme.text_tertiary
+                    },
+                ))
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_markdown_preview(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_markdown_preview(cx);
-                        cx.stop_propagation();
-                    }
-                }))
         });
 
         let editor = div()
@@ -3164,8 +3331,9 @@ impl Waku {
         }
 
         // Reached from `render`, so the file cannot be read here. The editor
-        // starts empty and locked, and `read_right_panel_file_into_editor`
-        // fills it in from the background executor a frame or two later.
+        // starts empty and locked in `Loading` mode, and
+        // `read_right_panel_file_into_editor` fills it in (or switches it to
+        // virtualized read-only preview) from the background executor.
         let language = file_highlighter_language(relative_path);
         let state = cx.new(|cx| {
             TextInput::new(window, cx)
@@ -3181,14 +3349,16 @@ impl Waku {
                 disk_content: String::new(),
                 writable: false,
                 dirty: false,
+                mode: RightPanelFileMode::Loading,
+                content_revision: 0,
+                last_disk_stamp: None,
                 reading: false,
                 read_epoch: 0,
             },
         );
 
         // Dirty tracking follows content edits. Observing raw notifies would
-        // also fire for caret blinks and selection drags, cloning the whole
-        // file's text for each one.
+        // also fire for caret blinks and selection drags.
         let subscribed_path = relative_path.to_owned();
         cx.subscribe(
             &state,
@@ -3196,16 +3366,23 @@ impl Waku {
                 if !matches!(event, InputEvent::Edited) {
                     return;
                 }
-                let value = state.read(cx).content().to_owned();
-                if let Some(editor) = this
+                let dirty_changed = if let Some(editor) = this
                     .right_panel_file_editors
                     .get_mut(subscribed_path.as_str())
                 {
-                    let dirty = editor.writable && value != editor.disk_content;
+                    editor.content_revision = editor.content_revision.wrapping_add(1);
+                    let dirty = editor.writable && state.read(cx).content() != editor.disk_content;
                     if editor.dirty != dirty {
                         editor.dirty = dirty;
-                        cx.notify();
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if dirty_changed {
+                    cx.notify();
                 }
                 // Any content change — typing, a replace, a reload from disk —
                 // moves the text out from under an open find's match list.
@@ -3228,9 +3405,8 @@ impl Waku {
 
     /// Reads a file into its editor off the UI thread.
     ///
-    /// One `read_to_string` of an arbitrarily large file — hundreds of frames
-    /// for a big one — so it never runs in a frame. The editor keeps whatever
-    /// it is already showing until the read lands.
+    /// Bounded on the daemon side and indexed on the background executor, so
+    /// neither I/O nor large-file row/checkpoint building ever blocks a frame.
     ///
     /// The result is applied only if the same session is still selected and the
     /// editor is still the one that asked, so a read started before a project
@@ -3241,15 +3417,12 @@ impl Waku {
             .map(std::path::Path::to_path_buf);
         let (Some(project_path), Some(session_id)) = (project_path, self.state.selected_session)
         else {
-            // Nothing to read from. Say so in the editor rather than leaving it
-            // looking like an empty file.
             if let Some(editor) = self.right_panel_file_editors.get_mut(&relative_path) {
                 editor.reading = false;
-                editor.disk_content = tr!("files.no_project_is_open");
+                editor.disk_content.clear();
                 editor.writable = false;
-                let state = editor.state.clone();
-                let content = editor.disk_content.clone();
-                state.update(cx, |state, cx| state.set_content(content, cx));
+                editor.dirty = false;
+                editor.mode = RightPanelFileMode::Error(tr!("files.no_project_is_open"));
             }
             return;
         };
@@ -3280,40 +3453,127 @@ impl Waku {
                         .selected_workspace_path()
                         .is_none_or(|path| path != project_path)
                 {
-                    // The editor moved into another session's stored state, or
-                    // the project changed. Clear the flag so a later reload can
-                    // ask again, and drop the text.
                     if let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) {
                         editor.reading = false;
                     }
                     return;
                 }
-                let (content, writable) = read;
                 let Some(editor) = waku.right_panel_file_editors.get_mut(&relative_path) else {
                     return;
                 };
-                // A save landed while the read was in flight, so this text
-                // describes the file as it was before that save.
                 if editor.read_epoch != epoch {
                     return;
                 }
                 editor.reading = false;
-                // An edit landed while the read was in flight; the user's text
-                // wins over the copy on disk.
                 if editor.dirty {
                     return;
                 }
-                if editor.disk_content == content && editor.writable == writable {
-                    return;
+
+                let mut refresh_search = false;
+                match read {
+                    ReadRightPanelFileResult::Editable { content, stamp } => {
+                        if matches!(editor.mode, RightPanelFileMode::Editable)
+                            && editor.disk_content == content
+                            && editor.writable
+                        {
+                            editor.last_disk_stamp = Some(stamp);
+                            return;
+                        }
+                        editor.disk_content = content.clone();
+                        editor.writable = true;
+                        editor.dirty = false;
+                        editor.mode = RightPanelFileMode::Editable;
+                        editor.last_disk_stamp = Some(stamp);
+                        editor.content_revision = editor.content_revision.wrapping_add(1);
+                        let state = editor.state.clone();
+                        state.update(cx, |state, cx| {
+                            state.set_read_only(false);
+                            state.set_content(content, cx);
+                        });
+                    }
+                    ReadRightPanelFileResult::LargeText { snapshot, stamp } => {
+                        if matches!(editor.mode, RightPanelFileMode::LargeText { .. })
+                            && stamp.1.is_some()
+                            && editor.last_disk_stamp == Some(stamp)
+                        {
+                            return;
+                        }
+                        editor.disk_content.clear();
+                        editor.disk_content.shrink_to_fit();
+                        editor.writable = false;
+                        editor.dirty = false;
+                        editor.last_disk_stamp = Some(stamp);
+                        editor.content_revision = editor.content_revision.wrapping_add(1);
+                        let row_count = snapshot.rows.len();
+                        let state = editor.state.clone();
+                        if !state.read(cx).content().is_empty() {
+                            state.update(cx, |state, cx| {
+                                state.set_read_only(true);
+                                state.clear(cx);
+                            });
+                        } else {
+                            state.update(cx, |state, _| state.set_read_only(true));
+                        }
+                        match &mut editor.mode {
+                            RightPanelFileMode::LargeText {
+                                snapshot: existing_snapshot,
+                                list_state,
+                                ..
+                            } => {
+                                *existing_snapshot = snapshot;
+                                list_state.reset(row_count);
+                            }
+                            mode => {
+                                *mode = RightPanelFileMode::LargeText {
+                                    snapshot,
+                                    list_state: ListState::new(
+                                        row_count,
+                                        ListAlignment::Top,
+                                        px(512.0),
+                                    ),
+                                    scrollbar: ScrollbarState::new(),
+                                };
+                            }
+                        }
+                        waku.file_preview_selection.clear();
+                        refresh_search = true;
+                    }
+                    ReadRightPanelFileResult::Binary { total_bytes, stamp } => {
+                        editor.disk_content.clear();
+                        editor.disk_content.shrink_to_fit();
+                        editor.writable = false;
+                        editor.dirty = false;
+                        editor.last_disk_stamp = Some(stamp);
+                        editor.content_revision = editor.content_revision.wrapping_add(1);
+                        let state = editor.state.clone();
+                        if !state.read(cx).content().is_empty() {
+                            state.update(cx, |state, cx| {
+                                state.set_read_only(true);
+                                state.clear(cx);
+                            });
+                        }
+                        editor.mode = RightPanelFileMode::Binary { total_bytes };
+                    }
+                    ReadRightPanelFileResult::Error(message) => {
+                        editor.disk_content.clear();
+                        editor.disk_content.shrink_to_fit();
+                        editor.writable = false;
+                        editor.dirty = false;
+                        editor.last_disk_stamp = None;
+                        editor.content_revision = editor.content_revision.wrapping_add(1);
+                        let state = editor.state.clone();
+                        if !state.read(cx).content().is_empty() {
+                            state.update(cx, |state, cx| {
+                                state.set_read_only(true);
+                                state.clear(cx);
+                            });
+                        }
+                        editor.mode = RightPanelFileMode::Error(message);
+                    }
                 }
-                editor.disk_content = content.clone();
-                editor.writable = writable;
-                editor.dirty = false;
-                let state = editor.state.clone();
-                state.update(cx, |state, cx| {
-                    state.set_read_only(!writable);
-                    state.set_content(content, cx);
-                });
+                if refresh_search {
+                    waku.refresh_file_search_for_edit(&relative_path, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -3354,7 +3614,7 @@ impl Waku {
 
         let theme = Theme::current(cx);
         let field = editor_state.read(cx);
-        let line_count = field.content().split('\n').count().max(1);
+        let line_count = field.line_count();
         let heights = field.wrapped_line_heights();
         // A mono digit advances ~0.6em, so the gutter tracks the font size.
         let digit_width = (text_size * 0.6).ceil();
@@ -3461,6 +3721,336 @@ impl Waku {
             )
     }
 
+    fn render_binary_file_body(
+        &self,
+        relative_path: &str,
+        total_bytes: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = Theme::current(cx);
+        let size_label = large_file::format_byte_size(total_bytes);
+        let local_path = (!self.daemon.is_remote())
+            .then(|| self.selected_workspace_path().map(|root| root.join(relative_path)))
+            .flatten();
+        let file_name = Path::new(relative_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(relative_path)
+            .to_owned();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .p(px(20.0))
+            .child(file_icon(file_icon_for_path(relative_path), 36.0))
+            .child(
+                div()
+                    .text_size(sp(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(tr!("files.binary_preview_title")),
+            )
+            .child(
+                div()
+                    .max_w(px(340.0))
+                    .text_center()
+                    .text_size(sp(12.5))
+                    .line_height(sp(17.0))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("files.binary_preview_description", size = size_label)),
+            )
+            .child(
+                div()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_ghost)
+                    .child(file_name),
+            )
+            .when_some(local_path, |element, path| {
+                let open_path = path.clone();
+                let reveal_path = path;
+                element.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("binary-file-open-default")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(theme.overlay)
+                                .hover(|style| style.bg(theme.overlay_strong))
+                                .flex()
+                                .items_center()
+                                .cursor_default()
+                                .text_size(sp(12.0))
+                                .text_color(theme.text)
+                                .child(tr!("files.published_open"))
+                                .on_click(move |_, _, cx| {
+                                    crate::platform::open_with_default_app(&open_path, cx);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("binary-file-reveal-folder")
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(theme.overlay)
+                                .hover(|style| style.bg(theme.overlay_strong))
+                                .flex()
+                                .items_center()
+                                .cursor_default()
+                                .text_size(sp(12.0))
+                                .text_color(theme.text)
+                                .child(tr!("files.open_containing_folder"))
+                                .on_click(move |_, _, cx| {
+                                    crate::platform::reveal_in_file_manager(&reveal_path, cx);
+                                }),
+                        ),
+                )
+            })
+    }
+
+    fn render_large_file_banner(
+        &self,
+        snapshot: &large_file::LargeFileSnapshot,
+        local_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if matches!(snapshot.reason, large_file::LargeFileReason::ReadOnlySource)
+            && !snapshot.truncated
+            && !snapshot.has_long_lines
+            && snapshot.highlight_enabled
+        {
+            return None;
+        }
+        let theme = Theme::current(cx);
+        let total = large_file::format_byte_size(snapshot.total_bytes);
+        let message = match snapshot.reason {
+            large_file::LargeFileReason::Truncated => tr!(
+                "files.large_file_truncated_banner",
+                total = total,
+                shown = large_file::format_byte_size(snapshot.content.len() as u64)
+            ),
+            large_file::LargeFileReason::LongLine => {
+                tr!("files.large_file_long_lines_banner", total = total)
+            }
+            large_file::LargeFileReason::LargeSize
+            | large_file::LargeFileReason::ManyLines
+            | large_file::LargeFileReason::ReadOnlySource => {
+                tr!("files.large_file_readonly_banner", total = total)
+            }
+        };
+        let show_no_highlight = snapshot.language.is_some() && !snapshot.highlight_enabled;
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.overlay)
+                .font_family(".SystemUIFont")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon("icons/alert.svg", 13.0, theme.warning))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(sp(12.0))
+                        .line_height(sp(16.0))
+                        .text_color(theme.text_secondary)
+                        .child(message),
+                )
+                .when(show_no_highlight, |bar| {
+                    bar.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.surface)
+                            .text_size(sp(11.0))
+                            .text_color(theme.text_tertiary)
+                            .child(tr!("files.large_file_no_highlight_note")),
+                    )
+                })
+                .when_some(local_path, |bar, path| {
+                    let open_path = path.clone();
+                    let reveal_path = path;
+                    bar.child(
+                        div()
+                            .id("large-file-open-default")
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(theme.surface)
+                            .hover(|style| style.bg(theme.overlay_strong))
+                            .flex()
+                            .items_center()
+                            .cursor_default()
+                            .text_size(sp(11.5))
+                            .text_color(theme.text)
+                            .child(tr!("files.published_open"))
+                            .on_click(move |_, _, cx| {
+                                crate::platform::open_with_default_app(&open_path, cx);
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("large-file-reveal-folder")
+                            .flex_none()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(theme.surface)
+                            .hover(|style| style.bg(theme.overlay_strong))
+                            .flex()
+                            .items_center()
+                            .cursor_default()
+                            .text_size(sp(11.5))
+                            .text_color(theme.text)
+                            .child(tr!("files.open_containing_folder"))
+                            .on_click(move |_, _, cx| {
+                                crate::platform::reveal_in_file_manager(&reveal_path, cx);
+                            }),
+                    )
+                }),
+        )
+    }
+
+    /// Virtualized read-only viewer for large, truncated, or long-line text files.
+    /// Renders only visible rows via `gpui::list`, eliminating whole-document
+    /// text shaping, `TextRun` rebuilding, and `BlinkCursor` timers.
+    #[allow(clippy::too_many_arguments)]
+    fn render_large_file_body(
+        &mut self,
+        relative_path: &str,
+        snapshot: Arc<large_file::LargeFileSnapshot>,
+        list_state: ListState,
+        scrollbar: Rc<ScrollbarState>,
+        pane_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.sync_file_search_target(relative_path, cx);
+        let find_bar = self.render_file_search_bar(pane_width, false, window, cx);
+
+        let local_path = (!self.daemon.is_remote())
+            .then(|| self.selected_workspace_path().map(|root| root.join(relative_path)))
+            .flatten();
+        let banner = self.render_large_file_banner(&snapshot, local_path, cx);
+
+        let focus = self.transcript_control_focus(format!("large-file-preview-{relative_path}"), cx);
+        let body = self.render_virtualized_text_list(
+            format!("large-file-{relative_path}"),
+            snapshot,
+            list_state,
+            scrollbar,
+            Some(relative_path.to_owned()),
+            cx,
+        );
+
+        let theme = Theme::current(cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "large-file-pane-{relative_path}"
+                    )))
+                    .key_context("FileEditorPane")
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.surface)
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        focus.focus(window, cx);
+                    })
+                    .children(banner)
+                    .children(find_bar)
+                    .child(body),
+            )
+    }
+
+    pub(in crate::app::right_panel) fn render_virtualized_text_list(
+        &self,
+        key_prefix: String,
+        snapshot: Arc<large_file::LargeFileSnapshot>,
+        list_state: ListState,
+        scrollbar: Rc<ScrollbarState>,
+        search_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text_size = self.state.code_font_size;
+        let line_height = (text_size * 1.5).round();
+        let digit_width = (text_size * 0.6).ceil();
+        let gutter_width = 22.0 + digit_width * (snapshot.line_count.max(1).to_string().len() as f32);
+        let selection = self.file_preview_selection.clone();
+        let selection_for_input = selection.clone();
+        let entity = cx.entity().downgrade();
+
+        let selection_input = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| md::render::install_selection_input(window, &selection_for_input),
+        )
+        .absolute()
+        .w(px(0.0))
+        .h(px(0.0));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .relative()
+            .overflow_hidden()
+            .child(md::render::frame_reset(selection.clone()))
+            .child(
+                list(list_state.clone(), move |row_ix, _window, cx| {
+                    let theme = Theme::current(cx);
+                    let (matches, active) = entity
+                        .upgrade()
+                        .zip(search_path.as_deref())
+                        .map(|(waku, path)| waku.read(cx).file_search_highlights_for(path))
+                        .unwrap_or_default();
+                    large_file::render_large_file_row(
+                        &snapshot,
+                        row_ix,
+                        &key_prefix,
+                        gutter_width,
+                        text_size,
+                        line_height,
+                        &selection,
+                        &matches,
+                        active.as_ref(),
+                        &theme,
+                    )
+                })
+                .size_full()
+                .py(px(6.0)),
+            )
+            .child(selection_input)
+            .child(scrollbar::vertical(&list_state, &scrollbar))
+    }
+
     /// Flips the global markdown source/preview mode and persists it, so the
     /// choice follows the user across files and sessions.
     fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
@@ -3470,35 +4060,47 @@ impl Waku {
     }
 
     /// The rendered-markdown alternative to the editor body, shown while the
-    /// global preview toggle is on. It renders the editor's current text —
-    /// unsaved edits included — with the transcript's markdown engine; the
-    /// parse is cached per path, so re-rendering an unchanged document costs
-    /// `Rc` clones, not a re-parse. Reads only in-memory editor state: the
-    /// render path may not touch the filesystem.
-    fn render_file_markdown_preview(
+    /// global preview toggle is on. Parses only when `(path, revision)` changes
+    /// and mounts only visible top-level blocks through `gpui::list`.
+    pub(in crate::app::right_panel) fn render_file_markdown_preview(
         &mut self,
         relative_path: &str,
-        editor_state: &Entity<TextInput>,
+        content: &str,
+        revision: u64,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
-        let palette = MarkdownPalette::from_theme(&theme);
-        let mut cache = self.file_preview_markdown.borrow_mut();
-        if !matches!(cache.as_ref(), Some((cached, _)) if cached == relative_path) {
-            *cache = Some((relative_path.to_owned(), MarkdownView::new()));
+        let mut needs_reset = false;
+        let block_count = {
+            let mut cache = self.file_preview_markdown.borrow_mut();
+            let hit = matches!(
+                cache.as_ref(),
+                Some(entry) if entry.path == relative_path && entry.revision == revision
+            );
+            if !hit {
+                let mut view = match cache.take() {
+                    Some(entry) if entry.path == relative_path => entry.view,
+                    _ => MarkdownView::new(),
+                };
+                view.set_text(content, false);
+                let count = view.block_count();
+                *cache = Some(CachedFileMarkdown {
+                    path: relative_path.to_owned(),
+                    revision,
+                    view,
+                });
+                needs_reset = true;
+                count
+            } else {
+                cache
+                    .as_ref()
+                    .map_or(0, |entry| entry.view.block_count())
+            }
+        };
+        if needs_reset {
+            self.file_preview_selection.clear();
+            self.file_preview_list_state.reset(block_count);
         }
-        let (_, view) = cache.as_mut().expect("entry ensured above");
-        view.set_text(editor_state.read(cx).content(), false);
-        let ctx = MarkdownCtx::new(
-            format!("file-preview-{relative_path}"),
-            &palette,
-            MarkdownMetrics::document(self.state.ui_font_size, self.state.code_font_size),
-            self.file_preview_selection.clone(),
-        )
-        .with_math_enabled(self.state.render_math)
-        .with_math_context_menu(self.menu_handle("file-preview-math", cx))
-        .with_link_handler(self.markdown_link_handler.clone());
-        let document = md::render::markdown(view, &ctx);
 
         let selection_input = {
             let selection = self.file_preview_selection.clone();
@@ -3511,32 +4113,60 @@ impl Waku {
             .h(px(0.0))
         };
 
+        let entity = cx.entity().downgrade();
+        let row_prefix: Rc<str> = Rc::from(format!("file-preview-{relative_path}"));
+        let math_menu = self.menu_handle("file-preview-math", cx);
+        let ui_font_size = self.state.ui_font_size;
+        let code_font_size = self.state.code_font_size;
+        let render_math = self.state.render_math;
+        let link_handler = self.markdown_link_handler.clone();
+        let selection = self.file_preview_selection.clone();
+
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .relative()
+            .overflow_hidden()
             .bg(theme.surface)
+            .child(md::render::frame_reset(selection.clone()))
             .child(
-                div()
-                    .id(SharedString::from(format!("file-preview-{relative_path}")))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.file_preview_scroll_handle)
-                    // Painted before the document, so the frame's selection
-                    // registry holds exactly this frame's text elements.
-                    .child(md::render::frame_reset(self.file_preview_selection.clone()))
-                    .child(
-                        div()
-                            .px(px(16.0))
-                            .pt(px(14.0))
-                            .pb(px(24.0))
-                            .text_color(theme.text)
-                            .children(document),
-                    ),
+                list(self.file_preview_list_state.clone(), move |block_ix, _window, cx| {
+                    let Some(waku) = entity.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let theme = Theme::current(cx);
+                    let palette = MarkdownPalette::from_theme(&theme);
+                    let waku = waku.read(cx);
+                    let cache = waku.file_preview_markdown.borrow();
+                    let Some(entry) = cache.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    let ctx = MarkdownCtx::new(
+                        row_prefix.clone(),
+                        &palette,
+                        MarkdownMetrics::document(ui_font_size, code_font_size),
+                        selection.clone(),
+                    )
+                    .with_math_enabled(render_math)
+                    .with_math_context_menu(math_menu.clone())
+                    .with_link_handler(link_handler.clone());
+                    let rendered = md::render::markdown_block(&entry.view, block_ix, &ctx);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .when(block_ix == 0, |el| el.pt(px(14.0)))
+                        .when(block_ix + 1 == block_count, |el| el.pb(px(24.0)))
+                        .text_color(theme.text)
+                        .children(rendered)
+                        .into_any_element()
+                })
+                .size_full(),
             )
             .child(selection_input)
             .child(scrollbar::vertical(
-                &self.file_preview_scroll_handle,
+                &self.file_preview_list_state,
                 &self.file_preview_scrollbar,
             ))
     }
@@ -3558,13 +4188,10 @@ impl Waku {
 
     pub(super) fn reload_clean_right_panel_file_editors(&mut self, cx: &mut Context<Self>) {
         self.right_panel_image_revision = self.right_panel_image_revision.wrapping_add(1);
-        let paths = self
-            .right_panel_file_editors
-            .iter()
-            .filter(|(_, editor)| !editor.dirty)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        for path in paths {
+        // Only reload the currently visible file on window activation / session
+        // restore so refocusing never triggers a storm of background reads for
+        // off-screen tabs.
+        if let Some(path) = self.visible_right_panel_file_path() {
             self.reload_right_panel_file_if_clean(&path, cx);
         }
     }

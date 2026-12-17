@@ -776,11 +776,37 @@ impl Render for WakuPane {
     }
 }
 
+struct CachedFileMarkdown {
+    path: String,
+    revision: u64,
+    view: MarkdownView,
+}
+
+enum RightPanelFileMode {
+    Loading,
+    Editable,
+    LargeText {
+        snapshot: Arc<right_panel::LargeFileSnapshot>,
+        list_state: ListState,
+        scrollbar: Rc<ScrollbarState>,
+    },
+    Binary {
+        total_bytes: u64,
+    },
+    Error(String),
+}
+
 struct RightPanelFileEditor {
     state: Entity<TextInput>,
     disk_content: String,
     writable: bool,
     dirty: bool,
+    mode: RightPanelFileMode,
+    /// Bumped whenever the displayed content changes (load or edit), so
+    /// Markdown preview avoids per-frame full-string equality checks.
+    content_revision: u64,
+    /// Last `(total_bytes, modified_unix_ms)` observed from the daemon.
+    last_disk_stamp: Option<(u64, Option<u64>)>,
     /// A read is in flight on the background executor. Set from the moment the
     /// editor is created, because `render` may not touch the filesystem: until
     /// the first read lands the editor is empty and locked, and that means
@@ -1442,10 +1468,10 @@ pub struct Waku {
     right_panel_editor_scroll_handle: ScrollHandle,
     right_panel_editor_scrollbar: Rc<ScrollbarState>,
     /// Rendered-markdown preview of the visible file editor, cached per path
-    /// the way `skills_detail_markdown` caches the skill document.
-    file_preview_markdown: RefCell<Option<(String, MarkdownView)>>,
+    /// and revision so unchanged frames skip full-document equality checks.
+    file_preview_markdown: RefCell<Option<CachedFileMarkdown>>,
     file_preview_selection: TranscriptSelection,
-    file_preview_scroll_handle: ScrollHandle,
+    file_preview_list_state: ListState,
     file_preview_scrollbar: Rc<ScrollbarState>,
     right_panel_pending_tab_reveal: Option<usize>,
     right_panel_pending_terminal_focus: Option<Uuid>,
@@ -3131,7 +3157,7 @@ impl Waku {
                 right_panel_editor_scrollbar: ScrollbarState::new(),
                 file_preview_markdown: RefCell::new(None),
                 file_preview_selection: TranscriptSelection::default(),
-                file_preview_scroll_handle: ScrollHandle::new(),
+                file_preview_list_state: ListState::new(0, ListAlignment::Top, px(512.0)),
                 file_preview_scrollbar: ScrollbarState::new(),
                 right_panel_pending_tab_reveal: None,
                 right_panel_pending_terminal_focus: None,

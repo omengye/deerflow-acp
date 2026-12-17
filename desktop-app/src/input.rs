@@ -678,6 +678,7 @@ impl MaskedText {
 /// paint-only syntax colouring, specialised through config rather than forks.
 pub struct TextInput {
     focus_handle: FocusHandle,
+    focused: bool,
     mode: FieldMode,
     read_only: bool,
     masked: bool,
@@ -714,6 +715,7 @@ pub struct TextInput {
     /// stronger than its siblings.
     active_search_match: Option<usize>,
     content: SharedString,
+    line_count: usize,
     placeholder: SharedString,
     placeholder_key: Option<&'static str>,
     selected_range: Range<usize>,
@@ -774,6 +776,7 @@ impl TextInput {
             cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |input, window, cx| {
                 if window.is_window_active()
+                    && !input.read_only
                     && (input.focus_handle.is_focused(window)
                         || input.context_menu_preserves_visual_focus())
                 {
@@ -787,6 +790,7 @@ impl TextInput {
         ];
         Self {
             focus_handle,
+            focused: false,
             mode: FieldMode::SingleLine,
             read_only: false,
             masked: false,
@@ -802,6 +806,7 @@ impl TextInput {
             search_matches: Vec::new(),
             active_search_match: None,
             content: "".into(),
+            line_count: 1,
             placeholder: "".into(),
             placeholder_key: None,
             selected_range: 0..0,
@@ -1046,6 +1051,13 @@ impl TextInput {
     /// Re-tokenize after a content change. Cheap for a composer (no language),
     /// one linear pass for a code editor.
     fn refresh_highlight(&mut self) {
+        self.line_count = self
+            .content
+            .as_bytes()
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+            + 1;
         self.refresh_masked_text();
         if self.masked {
             self.highlight.clear();
@@ -1073,6 +1085,11 @@ impl TextInput {
 
     pub fn content(&self) -> &str {
         &self.content
+    }
+
+    /// Cached logical line count (`>= 1`), updated only when `content` changes.
+    pub fn line_count(&self) -> usize {
+        self.line_count
     }
 
     /// The caret's byte offset into `content`.
@@ -1190,6 +1207,7 @@ impl TextInput {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let changed = !self.content.is_empty();
         self.content = "".into();
+        self.line_count = 1;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -1232,15 +1250,19 @@ impl TextInput {
     }
 
     fn on_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.focused = true;
         // Regaining focus is a gesture boundary — Zed finalizes its last
         // transaction here too — so edits from separate visits never merge
         // into one undo step.
         self.history.seal();
-        self.blink_cursor.update(cx, |cursor, cx| cursor.start(cx));
+        if !self.read_only {
+            self.blink_cursor.update(cx, |cursor, cx| cursor.start(cx));
+        }
         cx.emit(InputEvent::Focus);
     }
 
     fn on_blur(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.focused = false;
         // An armed focusing click dies with the focus it was tied to.
         self.focus_click_select_all = false;
         if self.context_menu_preserves_visual_focus() {
@@ -1251,6 +1273,9 @@ impl TextInput {
     }
 
     fn pause_blink_cursor(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || !self.focused {
+            return;
+        }
         self.blink_cursor.update(cx, |cursor, cx| cursor.pause(cx));
     }
 
@@ -2307,6 +2332,13 @@ impl EntityInputHandler for TextInput {
                 offset..offset
             });
         self.vertical_navigation = None;
+        self.line_count = self
+            .content
+            .as_bytes()
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count()
+            + 1;
         self.refresh_masked_text();
         self.pause_blink_cursor(cx);
         if previous != self.content {
@@ -2802,12 +2834,13 @@ impl Element for InputElement {
         let (cursor_position, cursor, follow) = {
             let input = self.input.read(cx);
             let cursor = input.cursor_offset();
-            let cursor_visible = cursor_should_be_visible(
-                window.is_window_active(),
-                input.focus_handle.is_focused(window),
-                input.context_menu_preserves_visual_focus(),
-                input.blink_cursor.read(cx).visible(),
-            );
+            let cursor_visible = !input.read_only
+                && cursor_should_be_visible(
+                    window.is_window_active(),
+                    input.focus_handle.is_focused(window),
+                    input.context_menu_preserves_visual_focus(),
+                    input.blink_cursor.read(cx).visible(),
+                );
             // The caret's position feeds both its painted quad and the capped
             // viewport's follow below, so resolve it regardless of blink
             // phase or selection.

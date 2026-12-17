@@ -1770,6 +1770,24 @@ files.preparing_editor:
   en: Preparing editor…
 files.preparing_syntax:
   en: Preparing syntax highlighting.
+files.binary_preview_title:
+  en: Binary file
+files.binary_preview_description:
+  en: "This file (%{size}) contains binary data and cannot be previewed as text."
+files.large_file_truncated_banner:
+  en: "Large file (%{total}) — showing the first %{shown} in read-only mode."
+files.large_file_readonly_banner:
+  en: "Large file (%{total}) — opened in read-only preview mode."
+files.large_file_long_lines_banner:
+  en: "Long lines detected (%{total}) — opened in read-only segmented preview."
+files.large_file_no_highlight_note:
+  en: "Syntax highlighting disabled"
+files.markdown_preview_disabled_large:
+  en: "Markdown preview is disabled for large files to keep the app responsive."
+files.published_html_too_large:
+  en: "This HTML file (%{size}) is too large for inline preview. Open it in your browser or inspect the source."
+find.searching_preview_only:
+  en: "Preview only"
 
 file_picker.open_project:
   en: Open Project

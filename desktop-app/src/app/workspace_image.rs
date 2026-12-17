@@ -147,12 +147,16 @@ impl Waku {
                 root: root.to_owned(),
                 relative_path: relative_path.into(),
                 binary: true,
+                max_bytes: None,
+                preview_bytes: None,
             };
             let svg = cx.svg_renderer();
             let read = cx.background_executor().spawn(async move {
                 let bytes = match workspace.request(operation) {
                     Ok(waku_client::WorkspaceResult::BinaryFile { bytes }) => bytes,
-                    Ok(waku_client::WorkspaceResult::TextFile { content }) => content.into_bytes(),
+                    Ok(waku_client::WorkspaceResult::TextFile { content, .. }) => {
+                        content.into_bytes()
+                    }
                     Ok(_) => anyhow::bail!("the daemon returned an invalid file response"),
                     Err(error) if error.to_string().contains("valid UTF-8") => {
                         anyhow::bail!(tr!("files.image_daemon_update"))

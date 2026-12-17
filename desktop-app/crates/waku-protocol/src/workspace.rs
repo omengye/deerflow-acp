@@ -68,7 +68,7 @@ pub enum WorkspaceOperation {
     BrowseDirectory {
         path: Option<PathBuf>,
     },
-    // Older daemons ignore the optional flag and immediately return text or
+    // Older daemons ignore the optional flags and immediately return text or
     // a UTF-8 error. An unknown operation would time out on those versions.
     #[serde(rename = "readTextFile")]
     ReadFile {
@@ -76,6 +76,15 @@ pub enum WorkspaceOperation {
         relative_path: PathBuf,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary: bool,
+        /// Optional maximum full-file byte length for text reads. When set and
+        /// the file is larger, the daemon returns a UTF-8-safe prefix up to
+        /// `preview_bytes` (defaulting to `max_bytes`) with `truncated: true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
+        /// Optional prefix byte cap returned when a text file exceeds
+        /// `max_bytes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_bytes: Option<usize>,
     },
     WriteTextFile {
         root: PathBuf,
@@ -198,6 +207,14 @@ pub enum WorkspaceResult {
     },
     TextFile {
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_binary: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modified_unix_ms: Option<u64>,
     },
     BinaryFile {
         #[serde(with = "crate::protocol::base64_bytes")]

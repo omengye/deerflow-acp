@@ -436,6 +436,18 @@ impl Waku {
                 .right_panel_active_surface
                 .and_then(|index| self.right_panel_surfaces.get(index))
                 .is_some_and(|surface| matches!(surface, RightPanelSurface::Diff));
+        let reviewing_file_preview = self.right_panel_visible
+            && self
+                .right_panel_active_surface
+                .and_then(|index| self.right_panel_surfaces.get(index))
+                .is_some_and(|surface| {
+                    matches!(
+                        surface,
+                        RightPanelSurface::Files
+                            | RightPanelSurface::File(_)
+                            | RightPanelSurface::Published(_)
+                    )
+                });
         let reviewing_background_work = self.right_panel_visible
             && self
                 .right_panel_active_surface
@@ -449,6 +461,16 @@ impl Waku {
                     .selected_text()
             })
             .flatten()
+            .or_else(|| {
+                reviewing_file_preview
+                    .then(|| {
+                        self.file_preview_selection
+                            .selection
+                            .borrow()
+                            .selected_text()
+                    })
+                    .flatten()
+            })
             .or_else(|| {
                 reviewing_background_work
                     .then(|| {

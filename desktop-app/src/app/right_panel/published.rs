@@ -143,6 +143,8 @@ impl Published {
                 root: root.into(),
                 relative_path: relative.into(),
                 binary: true,
+                max_bytes: None,
+                preview_bytes: None,
             })?
         else {
             anyhow::bail!("Missing published file")

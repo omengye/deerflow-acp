@@ -33,7 +33,7 @@ pub(super) struct FileSearch {
     whole_word: bool,
     use_regex: bool,
     /// Sorted, non-overlapping, and capped at [`MAX_FILE_SEARCH_MATCHES`].
-    matches: Vec<Range<usize>>,
+    matches: Rc<Vec<Range<usize>>>,
     /// Index into `matches` navigation is on. `Some` whenever `matches` is
     /// non-empty, so the count always reads "n of m".
     current: Option<usize>,
@@ -41,6 +41,10 @@ pub(super) struct FileSearch {
     limited: bool,
     /// The query is a regular expression that does not compile.
     invalid: bool,
+    /// True when the active file is a truncated large-file preview.
+    preview_only: bool,
+    /// Bumped whenever a new search starts so stale background scans drop.
+    generation: u64,
 }
 
 /// What triggered a match recomputation, which decides how the current match
@@ -237,16 +241,48 @@ impl Waku {
         }) {
             return true;
         }
-        self.visible_right_panel_file_path()
-            .and_then(|path| self.right_panel_file_editors.get(&path))
-            .is_some_and(|editor| editor.state.read(cx).focus().is_focused(window))
+        let Some(path) = self.visible_right_panel_file_path() else {
+            return false;
+        };
+        let Some(editor) = self.right_panel_file_editors.get(&path) else {
+            return false;
+        };
+        match &editor.mode {
+            RightPanelFileMode::Editable => editor.state.read(cx).focus().is_focused(window),
+            RightPanelFileMode::LargeText { .. } => self
+                .transcript_control_focuses
+                .borrow()
+                .get(format!("large-file-preview-{path}").as_str())
+                .is_some_and(|focus| focus.is_focused(window)),
+            _ => false,
+        }
     }
 
-    /// The editor entity the open search operates on.
+    /// Highlights for visible rows of a virtualized large-file preview.
+    pub(super) fn file_search_highlights_for(
+        &self,
+        path: &str,
+    ) -> (Rc<Vec<Range<usize>>>, Option<Range<usize>>) {
+        let Some(search) = self
+            .file_search
+            .as_ref()
+            .filter(|search| search.open && search.path == path)
+        else {
+            return (Rc::new(Vec::new()), None);
+        };
+        let active = search
+            .current
+            .and_then(|index| search.matches.get(index))
+            .cloned();
+        (search.matches.clone(), active)
+    }
+
+    /// The editable editor entity the open search operates on.
     fn file_search_editor(&self) -> Option<Entity<TextInput>> {
         let search = self.file_search.as_ref().filter(|search| search.open)?;
         self.right_panel_file_editors
             .get(&search.path)
+            .filter(|editor| matches!(editor.mode, RightPanelFileMode::Editable))
             .map(|editor| editor.state.clone())
     }
 
@@ -281,10 +317,12 @@ impl Waku {
             case_sensitive: false,
             whole_word: false,
             use_regex: false,
-            matches: Vec::new(),
+            matches: Rc::new(Vec::new()),
             current: None,
             limited: false,
             invalid: false,
+            preview_only: false,
+            generation: 0,
         });
     }
 
@@ -305,12 +343,18 @@ impl Waku {
         // Seed the query from the editor's selection, the way editors
         // conventionally do, but only a single-line one: a multi-line
         // selection means "search within", which this bar does not model.
-        let seed = self.right_panel_file_editors.get(&path).and_then(|editor| {
-            let editor = editor.state.read(cx);
-            let selection = editor.selected_range();
-            let text = editor.content().get(selection)?;
-            (!text.is_empty() && !text.contains('\n')).then(|| text.to_owned())
-        });
+        let seed = self
+            .right_panel_file_editors
+            .get(&path)
+            .and_then(|editor| {
+                if !matches!(editor.mode, RightPanelFileMode::Editable) {
+                    return None;
+                }
+                let editor = editor.state.read(cx);
+                let selection = editor.selected_range();
+                let text = editor.content().get(selection)?;
+                (!text.is_empty() && !text.contains('\n')).then(|| text.to_owned())
+            });
 
         let search = self
             .file_search
@@ -347,19 +391,35 @@ impl Waku {
             return;
         };
         search.open = false;
-        search.matches = Vec::new();
+        search.generation = search.generation.wrapping_add(1);
+        search.matches = Rc::new(Vec::new());
         search.current = None;
+        search.preview_only = false;
         for editor in self.right_panel_file_editors.values() {
-            editor.state.update(cx, |editor, cx| {
-                editor.set_search_matches(Vec::new(), None, cx)
-            });
+            if matches!(editor.mode, RightPanelFileMode::Editable) {
+                editor.state.update(cx, |editor, cx| {
+                    editor.set_search_matches(Vec::new(), None, cx)
+                });
+            }
         }
         if restore_editor_focus
             && let Some(path) = self.visible_right_panel_file_path()
             && let Some(editor) = self.right_panel_file_editors.get(&path)
         {
-            let focus = editor.state.read(cx).focus();
-            window.focus(&focus, cx);
+            match &editor.mode {
+                RightPanelFileMode::Editable => {
+                    let focus = editor.state.read(cx).focus();
+                    window.focus(&focus, cx);
+                }
+                RightPanelFileMode::LargeText { .. } => {
+                    let focus = self.transcript_control_focus(
+                        format!("large-file-preview-{path}"),
+                        cx,
+                    );
+                    window.focus(&focus, cx);
+                }
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -370,14 +430,18 @@ impl Waku {
     pub(super) fn reset_file_search_for_session(&mut self, cx: &mut Context<Self>) {
         if let Some(search) = self.file_search.as_mut() {
             search.open = false;
+            search.generation = search.generation.wrapping_add(1);
             search.path = String::new();
-            search.matches = Vec::new();
+            search.matches = Rc::new(Vec::new());
             search.current = None;
+            search.preview_only = false;
         }
         for editor in self.right_panel_file_editors.values() {
-            editor.state.update(cx, |editor, cx| {
-                editor.set_search_matches(Vec::new(), None, cx)
-            });
+            if matches!(editor.mode, RightPanelFileMode::Editable) {
+                editor.state.update(cx, |editor, cx| {
+                    editor.set_search_matches(Vec::new(), None, cx)
+                });
+            }
         }
     }
 
@@ -430,20 +494,94 @@ impl Waku {
         // The editor the search is leaving keeps no washes.
         if path != previous_path
             && let Some(editor) = self.right_panel_file_editors.get(&previous_path)
+            && matches!(editor.mode, RightPanelFileMode::Editable)
         {
             editor.state.update(cx, |editor, cx| {
                 editor.set_search_matches(Vec::new(), None, cx)
             });
         }
 
+        let compiled = compile_search(&query_text, case_sensitive, whole_word, use_regex);
+        let follow = matches!(refresh, SearchRefresh::Query);
+        let large_snapshot = self.right_panel_file_editors.get(&path).and_then(|editor| {
+            match &editor.mode {
+                RightPanelFileMode::LargeText { snapshot, .. } => Some(snapshot.clone()),
+                _ => None,
+            }
+        });
+
+        if let Some(snapshot) = large_snapshot {
+            let search = self
+                .file_search
+                .as_mut()
+                .expect("still present: nothing above removes it");
+            search.generation = search.generation.wrapping_add(1);
+            let generation = search.generation;
+            search.path = path.clone();
+            search.preview_only = snapshot.truncated;
+            match compiled {
+                CompiledSearch::Empty => {
+                    search.matches = Rc::new(Vec::new());
+                    search.current = None;
+                    search.limited = false;
+                    search.invalid = false;
+                    cx.notify();
+                }
+                CompiledSearch::Invalid => {
+                    search.matches = Rc::new(Vec::new());
+                    search.current = None;
+                    search.limited = false;
+                    search.invalid = true;
+                    cx.notify();
+                }
+                CompiledSearch::Ready(regex) => {
+                    search.invalid = false;
+                    let content = snapshot.content.clone();
+                    let anchor_offset = match refresh {
+                        SearchRefresh::Content => previous_current_start.unwrap_or(0),
+                        SearchRefresh::Query | SearchRefresh::Target(_) => 0,
+                    };
+                    cx.spawn(async move |waku, cx| {
+                        let (matches, limited) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                collect_search_matches(
+                                    &content,
+                                    &regex,
+                                    Some(MAX_FILE_SEARCH_MATCHES),
+                                )
+                            })
+                            .await;
+                        let _ = waku.update(cx, |waku, cx| {
+                            let Some(search) = waku.file_search.as_mut() else {
+                                return;
+                            };
+                            if !search.open
+                                || search.generation != generation
+                                || search.path != path
+                            {
+                                return;
+                            }
+                            let current = match_at_or_after(&matches, anchor_offset);
+                            search.matches = Rc::new(matches);
+                            search.current = current;
+                            search.limited = limited;
+                            search.invalid = false;
+                            waku.apply_file_search_to_editor(follow, follow, cx);
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
+
         let editor = self
             .right_panel_file_editors
             .get(&path)
+            .filter(|editor| matches!(editor.mode, RightPanelFileMode::Editable))
             .map(|editor| editor.state.clone());
-        let (matches, limited, invalid) = match (
-            &editor,
-            compile_search(&query_text, case_sensitive, whole_word, use_regex),
-        ) {
+        let (matches, limited, invalid) = match (&editor, compiled) {
             (None, _) | (_, CompiledSearch::Empty) => (Vec::new(), false, false),
             (_, CompiledSearch::Invalid) => (Vec::new(), false, true),
             (Some(editor), CompiledSearch::Ready(regex)) => {
@@ -474,13 +612,14 @@ impl Waku {
             .file_search
             .as_mut()
             .expect("still present: nothing above removes it");
+        search.generation = search.generation.wrapping_add(1);
         search.path = path;
-        search.matches = matches;
+        search.matches = Rc::new(matches);
         search.current = current;
         search.limited = limited;
         search.invalid = invalid;
+        search.preview_only = false;
 
-        let follow = matches!(refresh, SearchRefresh::Query);
         self.apply_file_search_to_editor(follow, follow, cx);
     }
 
@@ -490,15 +629,33 @@ impl Waku {
         let Some(search) = self.file_search.as_ref().filter(|search| search.open) else {
             return;
         };
+        let path = search.path.clone();
         let matches = search.matches.clone();
         let active = search.current;
         let active_range = active.and_then(|index| matches.get(index)).cloned();
+
+        if let Some(editor) = self.right_panel_file_editors.get(&path)
+            && let RightPanelFileMode::LargeText {
+                snapshot,
+                list_state,
+                ..
+            } = &editor.mode
+        {
+            if reveal && let Some(range) = active_range {
+                let row_ix = snapshot.row_for_byte_offset(range.start);
+                list_state.scroll_to_reveal_item(row_ix);
+            }
+            cx.notify();
+            return;
+        }
+
         let Some(editor) = self.file_search_editor() else {
             cx.notify();
             return;
         };
+        let matches_vec = (*matches).clone();
         editor.update(cx, |editor, cx| {
-            editor.set_search_matches(matches, active, cx);
+            editor.set_search_matches(matches_vec, active, cx);
             if select && let Some(range) = active_range.clone() {
                 editor.select_range(range, cx);
             }
@@ -537,9 +694,17 @@ impl Waku {
     }
 
     fn file_search_navigate(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let Some(editor) = self.file_search_editor() else {
+        let editable_editor = self.file_search_editor();
+        let has_large_target = self.file_search.as_ref().is_some_and(|search| {
+            search.open
+                && self
+                    .right_panel_file_editors
+                    .get(&search.path)
+                    .is_some_and(|editor| matches!(editor.mode, RightPanelFileMode::LargeText { .. }))
+        });
+        if editable_editor.is_none() && !has_large_target {
             return;
-        };
+        }
         let Some(search) = self.file_search.as_mut().filter(|search| search.open) else {
             return;
         };
@@ -551,7 +716,10 @@ impl Waku {
             Some(current) if backwards => Some((current + count - 1) % count),
             Some(current) => Some((current + 1) % count),
             None => {
-                let origin = editor.read(cx).selected_range().start;
+                let origin = editable_editor
+                    .as_ref()
+                    .map(|editor| editor.read(cx).selected_range().start)
+                    .unwrap_or(0);
                 if backwards {
                     match_before(&search.matches, origin)
                 } else {
@@ -567,7 +735,9 @@ impl Waku {
             .as_ref()
             .filter(|search| search.open)
             .and_then(|search| self.right_panel_file_editors.get(&search.path))
-            .is_some_and(|editor| editor.writable)
+            .is_some_and(|editor| {
+                matches!(editor.mode, RightPanelFileMode::Editable) && editor.writable
+            })
     }
 
     fn file_search_replace_current(&mut self, cx: &mut Context<Self>) {
@@ -920,6 +1090,19 @@ impl Waku {
                 theme,
                 cx.listener(|this, _, _, cx| this.file_search_navigate(false, cx)),
             ))
+            .when(search.preview_only, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.overlay)
+                        .text_size(sp(11.0))
+                        .text_color(theme.text_tertiary)
+                        .child(tr!("find.searching_preview_only")),
+                )
+            })
             .child(div().flex_1())
             .child(find_bar_button(
                 "find-close",
