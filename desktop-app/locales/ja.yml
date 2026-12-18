@@ -898,6 +898,8 @@ files.published_source: ソース
 files.published_interactive: 操作を有効化
 files.published_trust: 信頼できるファイルの場合のみ埋め込みスクリプトを実行してください。
 files.published_preview: プレビュー
+files.published_html_failed: HTML プレビューを表示できません
+files.published_html_retry: 「ソース」で内容を確認し、「プレビュー」を選択して再試行してください。
 files.published_open: 既定のアプリで開く
 files.published_size: "%{bytes} バイト"
 files.edit_markdown_source: ソースを編集

@@ -26,6 +26,11 @@
 
 use std::rc::Rc;
 
+#[cfg(any(target_os = "windows", test))]
+mod preview;
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use host::preview_test::check_webview2_preview;
+
 use gpui::{
     App, Context, Div, Entity, FocusHandle, Focusable, HitboxBehavior, IntoElement, ObjectFit,
     Render, SharedString, Stateful, Subscription, Window, canvas, div, img, prelude::*, px,
@@ -416,14 +421,18 @@ mod host {
     use webview2_com::{
         CreateCoreWebView2CompositionControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-        DocumentTitleChangedEventHandler, FocusChangedEventHandler, MoveFocusRequestedEventHandler,
-        NavigationCompletedEventHandler, NavigationStartingEventHandler,
-        NewWindowRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
+        DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+        MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
+        NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+        take_pwstr,
     };
     use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, HWND, POINT, RECT};
     use windows::core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
 
     use super::PageLoad;
+
+    #[cfg(test)]
+    pub(crate) mod preview_test;
 
     /// Entity updates the page pushes back into [`super::BrowserView`]. Each
     /// is called on the UI thread from a WebView2 event and hops through
@@ -462,6 +471,41 @@ mod host {
         match unsafe { webview.Source(&mut uri) } {
             Ok(()) => take_pwstr(uri),
             Err(_) => String::new(),
+        }
+    }
+
+    fn observe_navigation(
+        webview: &ICoreWebView2,
+        page_load: Box<dyn Fn(PageLoad, String)>,
+    ) -> windows::core::Result<()> {
+        let page_load = Rc::new(page_load);
+        let on_start = page_load.clone();
+        let started = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            let mut uri = PWSTR::null();
+            let url = match args.as_ref() {
+                Some(args) if unsafe { args.Uri(&mut uri) }.is_ok() => take_pwstr(uri),
+                _ => String::new(),
+            };
+            let mut id = 0;
+            let id = args.and_then(|args| unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
+            on_start(PageLoad::Started { id }, url);
+            Ok(())
+        }));
+        let completed = NavigationCompletedEventHandler::create(Box::new(move |webview, args| {
+            let mut ok = BOOL(0);
+            let success = args
+                .as_ref()
+                .is_some_and(|args| unsafe { args.IsSuccess(&mut ok) }.is_ok() && ok.as_bool());
+            let mut id = 0;
+            let id = args.and_then(|args| unsafe { args.NavigationId(&mut id) }.ok().map(|_| id));
+            let url = webview.as_ref().map(source_of).unwrap_or_default();
+            page_load(PageLoad::Finished { id, success }, url);
+            Ok(())
+        }));
+        let mut token = 0;
+        unsafe {
+            webview.add_NavigationStarting(&started, &mut token)?;
+            webview.add_NavigationCompleted(&completed, &mut token)
         }
     }
 
@@ -574,11 +618,23 @@ mod host {
             unsafe { self.0.Navigate(&HSTRING::from(url)) }
         }
 
-        /// Fire and forget: nothing in the surface reads a script's result,
-        /// and passing no completion handler keeps the call synchronous from
-        /// the caller's point of view.
+        /// Browser shortcuts do not need a result.
         pub fn evaluate_script(&self, script: &str) -> windows::core::Result<()> {
             unsafe { self.0.ExecuteScript(&HSTRING::from(script), None) }
+        }
+
+        /// ExecuteScript returning Ok only acknowledges dispatch. A script
+        /// exception or a rejected document guard must fail the preview too.
+        pub(super) fn inject_preview(
+            &self,
+            script: &str,
+            done: impl FnOnce(bool) + 'static,
+        ) -> windows::core::Result<()> {
+            let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, result| {
+                done(status.is_ok() && result == "true");
+                Ok(())
+            }));
+            unsafe { self.0.ExecuteScript(&HSTRING::from(script), &handler) }
         }
 
         /// WebView2 has no "close" or "is open" counterpart — the devtools
@@ -951,34 +1007,11 @@ mod host {
         // focus move that renders nothing on its own still has to ask for a
         // frame or it is only noticed the next time something else does.
         let focus_changed = Rc::new(focus_changed);
-        let page_load = Rc::new(page_load);
         let focused = Rc::new(Cell::new(false));
         let cursor = Rc::new(Cell::new(CursorStyle::Arrow));
         let mut token = 0i64;
 
-        let started = NavigationStartingEventHandler::create(Box::new({
-            let page_load = page_load.clone();
-            move |_, args| {
-                let mut uri = PWSTR::null();
-                let uri = match args {
-                    Some(args) if unsafe { args.Uri(&mut uri) }.is_ok() => take_pwstr(uri),
-                    _ => String::new(),
-                };
-                page_load(PageLoad::Started, uri);
-                Ok(())
-            }
-        }));
-        unsafe { webview.add_NavigationStarting(&started, &mut token) }?;
-
-        let completed = NavigationCompletedEventHandler::create(Box::new({
-            let page_load = page_load.clone();
-            move |webview, _| {
-                let url = webview.as_ref().map(source_of).unwrap_or_default();
-                page_load(PageLoad::Finished, url);
-                Ok(())
-            }
-        }));
-        unsafe { webview.add_NavigationCompleted(&completed, &mut token) }?;
+        observe_navigation(&webview, page_load)?;
 
         // Same-document navigation — a router pushing state — never reaches
         // `NavigationCompleted`, so the address bar and the back button would
@@ -1151,12 +1184,14 @@ impl Deferred {
 // A fresh about:blank window may lack a site instance for an isolated srcdoc
 // in Chromium. Commit a fixed, opaque document before creating the iframe.
 // The URL only contains "<!doctype html><title>HTML</title><body>".
-const PREVIEW_URL: &str =
+pub(crate) const PREVIEW_URL: &str =
     "data:text/html;base64,PCFkb2N0eXBlIGh0bWw+PHRpdGxlPkhUTUw8L3RpdGxlPjxib2R5Pg==";
 
 pub struct BrowserView {
     /// Only used by the read-only file viewer, never an address-bar tab.
     preview_script: Option<std::sync::Arc<str>>,
+    #[cfg(target_os = "windows")]
+    preview_navigation: preview::Navigation,
     focus_handle: FocusHandle,
     address: Entity<TextInput>,
     host: Option<Rc<WebviewHost>>,
@@ -1272,6 +1307,8 @@ impl BrowserView {
 
         let mut this = Self {
             preview_script: None,
+            #[cfg(target_os = "windows")]
+            preview_navigation: preview::Navigation::default(),
             focus_handle,
             address,
             host: None,
@@ -1363,8 +1400,11 @@ impl BrowserView {
             .with_navigation_handler(|_| true)
             .with_on_page_load_handler(move |event, url| {
                 let event = match event {
-                    wry::PageLoadEvent::Started => PageLoad::Started,
-                    wry::PageLoadEvent::Finished => PageLoad::Finished,
+                    wry::PageLoadEvent::Started => PageLoad::Started { id: None },
+                    wry::PageLoadEvent::Finished => PageLoad::Finished {
+                        id: None,
+                        success: true,
+                    },
                 };
                 on_page_load.update(move |this, cx| this.page_load_changed(event, url, cx));
             })
@@ -1533,8 +1573,15 @@ impl BrowserView {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn page_load_changed(&mut self, event: PageLoad, url: String, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        if self.preview_script.is_some() {
+            if let Some(next) = self.preview_navigation.on_load(event, &url) {
+                self.set_preview_navigation(next, cx);
+            }
+            return;
+        }
         match event {
-            PageLoad::Started => {
+            PageLoad::Started { .. } => {
                 self.loading = true;
                 // A fresh document invalidates the previous page's title; the
                 // new one arrives via the title observer once known.
@@ -1542,13 +1589,13 @@ impl BrowserView {
                 // Committed navigation supersedes whatever was frozen.
                 self.snapshot = None;
             }
-            PageLoad::Finished => {
+            PageLoad::Finished { .. } => {
                 self.loading = false;
+                #[cfg(target_os = "macos")]
                 if let (Some(script), Some(host)) = (&self.preview_script, &self.host)
-                    && url == PREVIEW_URL
-                    && host.webview.evaluate_script(script).is_err()
+                    && (url != PREVIEW_URL || host.webview.evaluate_script(script).is_err())
                 {
-                    self.host_error = Some(tr!("files.file_unavailable"));
+                    self.host_error = Some(tr!("files.published_html_retry"));
                 }
             }
         }
@@ -1557,6 +1604,46 @@ impl BrowserView {
         }
         self.refresh_navigation_state();
         self.echo_page_url(cx);
+        cx.notify();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_preview_navigation(&mut self, next: preview::Navigation, cx: &mut Context<Self>) {
+        use preview::Navigation;
+
+        self.preview_navigation = next;
+        // The preview has no toolbar progress indicator. Each transition
+        // schedules its own frame instead of polling while the script runs.
+        self.loading = false;
+        match next {
+            Navigation::Loading(_) => {
+                self.host_error = None;
+                self.snapshot = None;
+            }
+            Navigation::Injecting(id) => {
+                let deferred = Deferred {
+                    executor: cx.foreground_executor().clone(),
+                    cx: cx.to_async(),
+                    view: cx.entity().downgrade(),
+                };
+                let done = move |success| {
+                    deferred.update(move |this, cx| {
+                        if let Some(next) = this.preview_navigation.on_injected(id, success) {
+                            this.set_preview_navigation(next, cx);
+                        }
+                    });
+                };
+                if let (Some(script), Some(host)) = (&self.preview_script, &self.host)
+                    && host.webview.inject_preview(script, done).is_ok()
+                {
+                    return;
+                }
+                self.set_preview_navigation(Navigation::Failed, cx);
+                return;
+            }
+            Navigation::Failed => self.host_error = Some(tr!("files.published_html_retry")),
+            Navigation::Waiting | Navigation::Ready => {}
+        }
         cx.notify();
     }
 
@@ -1625,7 +1712,7 @@ impl BrowserView {
         };
         if host.webview.load_url(&url).is_err() {
             if self.preview_script.is_some() {
-                self.host_error = Some(tr!("files.file_unavailable"));
+                self.host_error = Some(tr!("files.published_html_retry"));
                 cx.notify();
             }
             return;
@@ -1711,7 +1798,8 @@ impl BrowserView {
         let Some(host) = self.host.clone() else {
             return;
         };
-        let has_page = self.navigation_requested;
+        // A failed native surface would paint over GPUI's error message.
+        let has_page = self.navigation_requested && self.host_error.is_none();
 
         if surface_visible && has_page && occlusion_started && !self.snapshot_pending {
             self.request_snapshot(cx);
@@ -2194,7 +2282,11 @@ impl BrowserView {
                     .text_size(sp(13.0))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme.text)
-                    .child(tr!("browser.unavailable")),
+                    .child(if self.preview_script.is_some() {
+                        tr!("files.published_html_failed")
+                    } else {
+                        tr!("browser.unavailable")
+                    }),
             )
             .child(
                 div()
@@ -2351,10 +2443,10 @@ impl BrowserView {
 
 /// Distilled page-load event, so handler closures stay free of wry types.
 #[derive(Clone, Copy)]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 enum PageLoad {
-    Started,
-    Finished,
+    Started { id: Option<u64> },
+    Finished { id: Option<u64>, success: bool },
 }
 
 /// Convert a WebKit snapshot into pixels GPUI paints synchronously.
@@ -2545,7 +2637,9 @@ impl Render for BrowserView {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(self.preview_script.is_none(), |view| view.child(self.render_toolbar(cx)))
+            .when(self.preview_script.is_none(), |view| {
+                view.child(self.render_toolbar(cx))
+            })
             .child(body)
     }
 }

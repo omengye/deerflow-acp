@@ -1742,6 +1742,10 @@ files.published_trust:
   en: Run embedded scripts only if you trust this file.
 files.published_preview:
   en: Preview
+files.published_html_failed:
+  en: Could not display the HTML preview
+files.published_html_retry:
+  en: Switch to Source to read the file, then select Preview to try again.
 files.published_open:
   en: Open with default app
 files.published_size:

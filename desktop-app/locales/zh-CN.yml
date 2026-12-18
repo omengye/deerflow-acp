@@ -844,6 +844,8 @@ files.published_source: 源码
 files.published_interactive: 启用交互
 files.published_trust: 仅在信任此文件时运行内嵌脚本。
 files.published_preview: 预览
+files.published_html_failed: 无法显示 HTML 预览
+files.published_html_retry: 可切换到“源码”查看文件，再点击“预览”重试。
 files.published_open: 用默认应用打开
 files.published_size: "%{bytes} 字节"
 files.edit_markdown_source: 编辑源码

@@ -30,10 +30,12 @@ enum Preview {
 /// trusted control outside the frame can opt into inline scripts for this
 /// document only. It replaces the frame, never granting same-origin access.
 fn html_preview(html: &str) -> anyhow::Result<Arc<str>> {
+    let shell = serde_json::to_string(crate::browser::PREVIEW_URL)?;
     let document = serde_json::to_string(html)?;
     let label = serde_json::to_string(&tr!("files.published_interactive"))?;
     let hint = serde_json::to_string(&tr!("files.published_trust"))?;
     Ok(format!(r#"(() => {{
+        if (window.location.href !== {shell}) return false;
         const source = {document};
         const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none';";
         const guard = document.createElement('meta');
@@ -63,6 +65,7 @@ fn html_preview(html: &str) -> anyhow::Result<Arc<str>> {
             bar.append(button, {hint});
             body.prepend(bar);
         }}
+        return true;
     }})()"#).into())
 }
 
@@ -96,10 +99,7 @@ impl Published {
             return Ok(LoadedPreview::Binary(Some(total_bytes)));
         }
         let (mut slice, truncated) = if bytes.len() > large_file::FULL_PREVIEW_MAX_BYTES {
-            (
-                bytes[..large_file::TRUNCATED_PREVIEW_BYTES].to_vec(),
-                true,
-            )
+            (bytes[..large_file::TRUNCATED_PREVIEW_BYTES].to_vec(), true)
         } else {
             (bytes, false)
         };
@@ -115,8 +115,8 @@ impl Published {
         let Ok(text) = String::from_utf8(slice) else {
             return Ok(LoadedPreview::Binary(Some(total_bytes)));
         };
-        let html_too_large =
-            self.is_html() && (truncated || total_bytes > large_file::PUBLISHED_HTML_MAX_BYTES as u64);
+        let html_too_large = self.is_html()
+            && (truncated || total_bytes > large_file::PUBLISHED_HTML_MAX_BYTES as u64);
         let script = (self.is_html() && !html_too_large)
             .then(|| html_preview(&text))
             .transpose()?;
@@ -189,6 +189,26 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an installed WebView2 runtime and a Windows desktop session"]
+    fn webview2_preview_navigates_and_injects_the_sandbox() {
+        let script = html_preview("<h1>预览</h1><script>window.untrusted = true</script>").unwrap();
+        crate::browser::check_webview2_preview(&script);
+    }
+
+    #[test]
+    fn html_preview_rejects_an_unexpected_document_before_accessing_the_dom() {
+        let script = html_preview("<p>private file</p>").unwrap();
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>("globalThis.window = { location: { href: 'about:blank' } };")
+                .unwrap();
+            assert!(!ctx.eval::<bool, _>(script.as_ref()).unwrap());
+        });
+    }
 
     #[test]
     fn html_is_data_inside_an_offline_sandbox() {
