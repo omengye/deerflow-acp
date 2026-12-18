@@ -115,7 +115,7 @@ func (a *BackgroundInteractionAttempt) PreparePermission(ctx context.Context, p 
 			if err != nil {
 				return err
 			}
-			if state != "pending" || old.SessionID != p.SessionID || old.RunID != p.RunID || old.ToolName != p.ToolName || old.ConfigVersion != p.ConfigVersion || executionDigest(old.Arguments) != executionDigest(p.Arguments) || (p.ID != "" && p.ID != old.ID) {
+			if state != "pending" || old.SessionID != p.SessionID || old.RunID != p.RunID || !samePermissionTool(old, p) || old.ConfigVersion != p.ConfigVersion || executionDigest(old.Arguments) != executionDigest(p.Arguments) || (p.ID != "" && p.ID != old.ID) {
 				return harness.ErrExecutionConflict
 			}
 			result = interaction.PermissionIntent{ID: oldID, Version: version}
@@ -168,7 +168,7 @@ func (a *BackgroundInteractionAttempt) validateGrantTx(ctx context.Context, tx *
 	if err != nil {
 		return "", err
 	}
-	if state != "pending" || version != intent.Version || old.ID != p.ID || old.SessionID != p.SessionID || old.RunID != p.RunID || old.ToolCallID != p.ToolCallID || old.ToolName != p.ToolName || old.ConfigVersion != p.ConfigVersion || executionDigest(old.Arguments) != executionDigest(p.Arguments) {
+	if state != "pending" || version != intent.Version || old.ID != p.ID || old.SessionID != p.SessionID || old.RunID != p.RunID || old.ToolCallID != p.ToolCallID || !samePermissionTool(old, p) || old.ConfigVersion != p.ConfigVersion || executionDigest(old.Arguments) != executionDigest(p.Arguments) {
 		return "", harness.ErrExecutionConflict
 	}
 	if role, err := stoppedBackgroundIntentRole(ctx, tx, a.scope.Binding.RootBudgetID, intent.ID); err != nil {

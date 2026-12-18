@@ -18,7 +18,6 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
-	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	harnesstools "github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
@@ -44,6 +43,7 @@ type PreparedAttempt struct {
 	executionErr    error
 	cleanupErr      error
 	postRun         func(context.Context, string, bool) error
+	contextCapture  *contextUsageCapture
 }
 
 // PrepareAttempt requires the already-active trusted budget scope when a
@@ -208,7 +208,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	}
 	protected := make(map[string]bool, len(tools))
 	trusted := make(map[string]bool, len(tools))
-	origins := make(map[string]mcp.CatalogTool)
+	origins := make(toolOrigins)
 	preparers := make(map[string]harness.ToolArgumentPreparer)
 	rootContext := e.config.TaskContextStore != nil && len(role) == 0
 	if rootContext {
@@ -252,10 +252,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			preparers[info.Name] = prepare
 		}
 		trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
-		if o, ok := t.(interface{ MCPOrigin() (string, string) }); ok && !trusted[info.Name] {
-			server, original := o.MCPOrigin()
-			origins[info.Name] = mcp.CatalogTool{ToolPin: mcp.ToolPin{Server: server, Name: info.Name}, Original: original}
-		}
+		origins.bind(t, info.Name, trusted[info.Name])
 		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
 		contracts = append(contracts, info)
 		allowedTools = append(allowedTools, t)
@@ -370,16 +367,17 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
+	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)
 	}
 	handlers = append(append(handlers, e.config.Handlers...), extensions.Handlers...)
+	circuitKey := providerCircuitKey(snap, selectedModel)
 	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil || extensions.BindToolModel != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		if extensions.BindToolModel != nil {
 			extensions.BindToolModel(metered)
 		}
@@ -403,17 +401,36 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		handlers = append(handlers, &taskContextMiddleware{store: e.config.TaskContextStore, req: req})
 	}
 	var compaction adk.ChatModelAgentMiddleware
+	var compactionThreshold int64
 	if e.config.Compaction.Enabled {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[selectedModel], snap.ModelOutputLimits[selectedModel].Effective()), metered)
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
+		effectiveCompaction := windowCompaction(e.config.Compaction, snap.ContextWindows[selectedModel], snap.ModelOutputLimits[selectedModel].Effective())
+		compactionThreshold = int64(effectiveCompaction.ContextTokens)
+		compaction, err = newCompactionMiddleware(ctx, effectiveCompaction, metered)
 		if err != nil {
 			return p, fmt.Errorf("build context compaction: %w", err)
 		}
 		handlers = append(handlers, compaction)
 	}
-	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
+	p.contextCapture = &contextUsageCapture{}
+	isMCPTool := func(toolName string) bool {
+		if _, ok := origins[toolName]; ok {
+			return true
+		}
+		if extensions.MCP != nil {
+			for _, server := range extensions.MCP.Catalog() {
+				for _, entry := range server.Tools {
+					if entry.Name == toolName {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
 	delegationEnabled := !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
 	var children []adk.Agent
 	if snap.Roles != nil && delegationEnabled {
@@ -426,7 +443,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if goal != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel]}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		retryPolicy = goalRetryPolicy(retryPolicy, e.config.GoalStore, req, goal, metered, e.config.GoalAutoContinue, sink)
 	}
 	node := compose.ToolsNodeConfig{Tools: tools, UnknownToolsHandler: unavailableToolHandler}

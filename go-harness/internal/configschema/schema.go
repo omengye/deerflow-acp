@@ -71,6 +71,7 @@ func Describe() Schema {
 		executionTimeoutField("runtime", "run_timeout_seconds", 0),
 		executionTimeoutField("runtime", "queue_timeout_seconds", 0),
 		{Path: "/runtime/permission_mode", Type: "string", Default: "dangerous", Enum: []string{"off", "dangerous", "all"}},
+		{Path: "/runtime/permission_rules", Type: "permission_rules", Default: []any{}},
 		{Path: "/runtime/memory_scope", Type: "string", Default: "workspace", Enum: []string{"workspace", "session", "global"}},
 		{Path: "/runtime/enable_bash", Type: "boolean", Default: false},
 		{Path: "/runtime/tool_allowlist", Type: "string_array", Nullable: true, Default: nil},
@@ -364,6 +365,20 @@ func validate(field Field, value any) error {
 				return fail(fmt.Sprintf("must be 0 (default) or %g..%g", *field.Minimum, *field.Maximum))
 			}
 			return fail(fmt.Sprintf("must be %g..%g", *field.Minimum, *field.Maximum))
+		}
+	case "permission_rules":
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return fail("must be a list of permission rule objects")
+		}
+		var rules harness.PermissionRuleSet
+		dec := json.NewDecoder(strings.NewReader(string(encoded)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&rules); err != nil {
+			return fail("must be a list of valid permission rule objects")
+		}
+		if err := rules.Validate(); err != nil {
+			return fail(err.Error())
 		}
 	case "string_array", "tool_names", "role_names", "reasoning_efforts":
 		var values []string

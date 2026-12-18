@@ -173,9 +173,9 @@ stage's context and maintenance limits independent. Session model overrides do
 not replace the global maintenance default.
 
 See [generation configuration and actual consumption](../acp/skill-evolution.md#yaml-and-waku-generation-settings).
-`generation_settings_test.go` exercises save -> launch -> actual Eino requests:
-distinct model routes/credentials, output limits, input bounds, per-call timeout,
-job deadline, daily call/token limits and disabled-worker history recovery.
+[`automatic_evolution_test.go`](../desktopconfig/automatic_evolution_test.go)
+verifies that saving and loading the configuration preserves primary model
+inheritance and rejects retired settings without changing the file.
 
 Snapshots expose supported values and path-only conversion diagnostics, never
 unknown evolution values. `skill_evolution_migration_ack` must match the current

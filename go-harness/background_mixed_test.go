@@ -184,7 +184,7 @@ func runMixedRoleTree(t *testing.T, modes string, restart bool, options ...bool)
 	updates := make(chan harness.RunResult, 2)
 	updateErrors := make(chan error, 1)
 	wait, stopWait := context.WithTimeout(ctx, 45*time.Second)
-	defer func() { stopWait() }()
+	defer stopWait()
 	markPhase("wait for initial tree")
 	fail := func(err error) {
 		t.Helper()
@@ -220,6 +220,7 @@ func runMixedRoleTree(t *testing.T, modes string, restart bool, options ...bool)
 				}
 				reopened = true
 				wait, stopWait = context.WithTimeout(ctx, 45*time.Second)
+				defer stopWait()
 				markPhase("wait for resumed tree")
 				if automatic {
 					go func() {

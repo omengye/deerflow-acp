@@ -372,3 +372,34 @@ func callTestPermission(ctx context.Context, emit harness.EventHandler, permissi
 	err = errors.Join(err, emit(context.WithoutCancel(ctx), harness.RunEvent{Kind: "tool_end", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: status}))
 	return decision, err
 }
+
+func TestForcedPermissionOffersOnlySingleUseOptions(t *testing.T) {
+	f := newFixture(t, engineFunc(func(ctx context.Context, _ harness.RunRequest, emit harness.EventHandler, permission harness.PermissionHandler) (harness.RunResult, error) {
+		_, err := callTestPermission(ctx, emit, permission, harness.PermissionRequest{ToolCallID: "read", ToolName: "read_file", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":".env"}`)})
+		return harness.RunResult{StopReason: "end_turn"}, err
+	}))
+	f.service.PermissionMode = harness.PermissionModeDangerous
+	f.service.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, PathPattern: "**/.env"}}
+	c := connect(t, f.service)
+	c.initialize(t)
+	sid := c.newSession(t, f.cwd)
+	c.configure(t, sid, "approval", "allow_always")
+	for range 2 {
+		id := c.request(t, "session/prompt", promptParams(sid, "read"))
+		update(t, c.read(t), sid, "tool_call")
+		permission := c.read(t)
+		var req struct {
+			Options []struct {
+				ID string `json:"optionId"`
+			} `json:"options"`
+		}
+		if permission.Method != "session/request_permission" || json.Unmarshal(permission.Params, &req) != nil ||
+			len(req.Options) != 2 || req.Options[0].ID != "allow_once" || req.Options[1].ID != "reject_once" {
+			t.Fatalf("unexpected forced permission request %s", permission.Params)
+		}
+		c.send(t, map[string]any{"jsonrpc": "2.0", "id": permission.ID, "result": map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "allow_once"}}})
+		update(t, c.read(t), sid, "tool_call_update")
+		update(t, c.read(t), sid, "tool_call_update")
+		stopReason(t, c.success(t, id), "end_turn")
+	}
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
 )
 
 var ErrClosed = errors.New("MCP resources are closed")
@@ -36,6 +37,7 @@ type Manager struct {
 	host      *hostRegistry // configured once, before exposing this manager
 	hostOnly  bool
 	catalogDB *sql.DB
+	breaker   *circuitbreaker.Registry
 }
 
 type binding struct {
@@ -80,7 +82,7 @@ func New(policy harness.MCPPolicy) (*Manager, error) {
 	if policy.MaxResultChars == 0 {
 		policy.MaxResultChars = 64 << 10
 	}
-	m := &Manager{policy: policy, allowed: make(map[string]os.FileInfo), bindings: make(map[string]*binding), pending: make(map[string]*binding), all: make(map[*binding]struct{}), retired: make(map[string]bool), closeDone: make(chan struct{})}
+	m := &Manager{policy: policy, allowed: make(map[string]os.FileInfo), bindings: make(map[string]*binding), pending: make(map[string]*binding), all: make(map[*binding]struct{}), retired: make(map[string]bool), closeDone: make(chan struct{}), breaker: circuitbreaker.New(circuitbreaker.Config{})}
 	for _, command := range policy.AllowedCommands {
 		path, info, err := executable(command)
 		if err != nil {

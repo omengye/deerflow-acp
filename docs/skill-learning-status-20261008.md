@@ -415,7 +415,7 @@ P3 description 本轮定向验证覆盖 v2 正负标签/竞争目录/类型边�
 单任务自动草案覆盖同一 episode 普通两轮输入、不调用手工边界/生成接口、零 operator feedback、原 Promotion 独立门槛不放宽、幂等扫描和一次真实消费、评测通过仍不自动发布、完整独立证据仍可走原 auto_patch、默认关闭/已覆盖/歧义拒绝、额外支持文件拒绝、receipt 改变/来源撤销拒绝、生成入队故障原子回滚、原创建 lifetime 预留，以及重启且 discovery 关闭后的合法人工审核。首次 Go fixture 编译出现 RunAutoPatch 返回值/API 名称错误已修正，PromotionIDs 保留原签名 wrapper；失败运行不计为通过。最后使用以下精确选择器，未运行全包测试、桌面构建或真实付费模型：
 
 ```powershell
-go test ./internal/runtime ./internal/skills/evolution -run '^TestSkillLearningReviewDraft|^TestSkillLearningExperienceDiscoveryOptInIndependentEpisodesAndManualPublication$|^TestSkillLearningExperienceNewSkillReadableTargetManualOnlyAndRestart$|^TestSkillLearningCreationRetryCancelledAtomicReceiptAndManualPublish$|^TestSkillLearningExperienceDiscoveryNeedsHostAuthorityAndRemainsManualOnly$|^TestSkillLearningAutoPatchAdmissionAndRevocation$/(on|old-grant|new-skill)$' -count=1 -timeout=90s
+go test ./internal/runtime ./internal/skills/evolution -run '^TestSkillLearningReviewDraft|^TestSkillLearningExperienceDiscoveryOptInIndependentEpisodesAndManualPublication$|^TestSkillLearningExperienceNewSkillReadableTargetManualOnlyAndRestart$|^TestSkillLearningCreationRetryCancelledAtomicReceiptAndManualPublish$|^TestSkillLearningExperienceDiscoveryNeedsHostAuthorityAndRemainsManualOnly$|^TestSkillLearningAutoPatchAdmissionAndRevocation$/(on|new-skill)$' -count=1 -timeout=90s
 go test ./internal/configschema ./internal/desktopconfig . -run '^TestSkillLearningReviewDraft|^TestSkillLearningExperienceDiscoveryRequiresExplicitCompleteChain$|^TestEvolutionTemplatesHaveOnlyNativeReviewDefaults$|^TestSkillLearningExperienceDiscoverySDKSharedDispatcherLoopbackAndDisabledRecovery$' -count=1 -timeout=60s
 ```
 

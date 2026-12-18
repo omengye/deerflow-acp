@@ -31,6 +31,26 @@ local_acp:
   queue_timeout_seconds: 0
   run_timeout_seconds: 0
   permission_mode: dangerous
+  permission_rules:
+    - id: default-deny-rm-rf
+      action: deny
+      tool: bash
+      command_pattern: '(?i)(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|Remove-Item\b.*-Recurse.*-Force|Remove-Item\b.*-Force.*-Recurse)'
+      note: Block recursive force deletion
+    - id: default-ask-env-files
+      action: ask
+      path_pattern: '**/.env'
+      note: Confirm before accessing .env files
+    - id: default-ask-git-push
+      action: ask
+      tool: bash
+      command_prefix: git push
+      note: Confirm before pushing to remote
+    - id: default-allow-git-status
+      action: allow
+      tool: bash
+      command_pattern: '^git status$'
+      note: Allow git status without arguments
   memory_scope: global
   enable_bash: true
   tool_allowlist: null

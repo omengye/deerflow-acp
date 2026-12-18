@@ -990,6 +990,57 @@ duration.two_units: "%{first} %{second}"
 usage.context_used: 上下文窗口已使用 %{percent}%（%{shortcut}）
 usage.shortcut: 用量（%{shortcut}）
 usage.context_window: 上下文窗口
+usage.breakdown_title: 上下文预算分布（估算）
+usage.bucket.system: 系统指令与记忆
+usage.bucket.skills: 技能
+usage.bucket.tools: 内置工具定义
+usage.bucket.mcp: MCP 工具定义
+usage.bucket.history: 对话历史
+usage.bucket.tool_outputs: 工具输出
+usage.bucket.media: 图片与音频
+usage.compaction_headroom: "约 %{threshold} 触发自动压缩 · 剩余 %{remaining}"
+usage.compaction_due: "已接近或达到自动压缩阈值（%{threshold}）"
+usage.output_reserve: 输出与缓冲预留
+usage.mcp_hint: "MCP 工具定义占用了 %{percent}% 上下文，可关闭闲置 MCP 释放空间。"
+usage.scale_note: "曾触发长度上限，本地估算已按 %{scale}x 校准。"
+deerflow.perm_rules.remembered_title: 已记住的授权
+deerflow.perm_rules.remembered_hint: 授权仅限同一会话中参数相同的操作，断开连接后失效。撤销或清空立即生效。长期授权请在下方手动添加规则。
+deerflow.perm_rules.refresh: 刷新
+deerflow.perm_rules.clear_all: 清空全部
+deerflow.perm_rules.revoke: 撤销
+deerflow.perm_rules.revoked: 已撤销该条记住的授权。
+deerflow.perm_rules.cleared: 已清空全部记住的授权。
+deerflow.perm_rules.daemon_offline: 启动本地 DeerFlow 服务后可查看或撤销已记住的授权。
+deerflow.perm_rules.remembered_empty: 暂无已记住的授权。
+deerflow.perm_rules.title: 细粒度权限规则
+deerflow.perm_rules.hint: "生效顺序：拒绝 > 强制询问 > 自动允许。自动允许不会匹配复合命令（如 &&、;、|），且在盘符根目录、系统目录或用户主目录中会自动降级为询问。"
+deerflow.perm_rules.add_rule: 添加规则
+deerflow.perm_rules.confirm_add: 加入草稿
+deerflow.perm_rules.empty: 暂无自定义规则；安装后默认规则已就绪，配置模型 API 即可直接使用。
+deerflow.perm_rules.action_deny: 拒绝
+deerflow.perm_rules.action_ask: 询问
+deerflow.perm_rules.action_allow: 允许
+deerflow.perm_rules.tool_label: 工具（选填）
+deerflow.perm_rules.tool_placeholder: "例如 bash、write_file 或 mcp:github/*"
+deerflow.perm_rules.cmd_prefix_label: 命令前缀（选填）
+deerflow.perm_rules.cmd_prefix_placeholder: "例如 git status"
+deerflow.perm_rules.path_pattern_label: 路径通配符（选填）
+deerflow.perm_rules.path_pattern_placeholder: "例如 **/.env 或 docs/**/*.md"
+deerflow.perm_rules.cmd_pattern_label: 命令正则（选填，高级）
+deerflow.perm_rules.cmd_pattern_placeholder: "例如 (?i)rm\\s+-rf"
+deerflow.perm_rules.note_label: 备注（选填）
+deerflow.perm_rules.note_placeholder: 简短说明这条规则的用途
+deerflow.perm_rules.matcher_required: 请至少填写一项匹配条件（工具、命令前缀、命令正则或路径通配符）。
+deerflow.perm_rules.preset_deny_rm: + 禁止 rm -rf
+deerflow.perm_rules.preset_ask_env: + .env 访问前确认
+deerflow.perm_rules.preset_ask_git_push: + git push 前确认
+deerflow.perm_rules.preset_allow_git_read: + 允许不带参数的 git status
+deerflow.perm_rules.preset_added: "已添加 %{count} 条预设规则，点击保存更改后生效。"
+deerflow.perm_rules.preset_exists: 该预设规则已在列表中。
+deerflow.perm_rules.summary_cmd_prefix: "命令前缀: %{value}"
+deerflow.perm_rules.summary_cmd_pattern: "命令正则: %{value}"
+deerflow.perm_rules.summary_path: "路径: %{value}"
+deerflow.perm_rules.summary_any: 任意工具
 
 settings.deerflow: 常用
 settings.deerflow_models: 模型设置
@@ -2330,6 +2381,7 @@ deerflow.failure.stopped: "上一次执行已经停止，可在此对话发送�
 deerflow.failure.conflict: "执行状态已经变化，请按此对话中的最新状态继续。"
 deerflow.failure.model_response: "模型流式响应解析失败，本轮已停止。已完成的工具结果已保留，请发送新消息继续。"
 deerflow.failure.model_transport: "模型服务或本地代理连接中断，本轮已停止。已完成的工具结果已保留；请检查网络或代理后在原会话发送新消息继续，系统不会自动重放已完成的操作。"
+deerflow.failure.model_circuit_open: "模型服务连续故障，已触发短期熔断保护（约 %{seconds} 秒后自动探测恢复）。已完成的工具结果已保留，可稍后重试或切换其他模型。"
 deerflow.failure.checkpoint_size: "执行状态过大，无法保存本轮进度。请减少并行子任务后发送新消息继续；已保存的工具结果会保留。"
 deerflow.failure.checkpoint_invalid: "执行状态校验失败，暂时无法恢复。本轮已停止，已保存的记录会保留；请发送新消息继续。"
 deerflow.failure.checkpoint_save: "执行进度保存失败，本轮已停止。请检查本机存储后重试；已保存的记录会保留。"

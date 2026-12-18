@@ -401,6 +401,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
         | "/subagents/auto_continue" => Some("boolean"),
         "/subagents/timeout_seconds" => Some("number"),
         "/subagents/agents" | "/subagents/custom_agents" => Some("agent_map"),
+        "/runtime/permission_rules" => Some("permission_rules"),
         "/runtime/model_name"
         | "/runtime/permission_mode"
         | "/runtime/memory_scope"
@@ -462,6 +463,68 @@ fn descriptors(schema: &Value) -> Option<HashMap<&str, &Value>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn permission_rules_document() -> Value {
+        let mut doc = document();
+        // The Go snapshot projects an empty list even when the YAML omits this key.
+        doc["runtime"]["permission_rules"] = json!([]);
+        doc["config_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "path": "/runtime/permission_rules",
+                "type": "permission_rules",
+                "apply": "restart",
+                "operations": ["validate", "save"],
+                "hash": "rules-v1"
+            }));
+        doc
+    }
+
+    #[test]
+    fn permission_rules_keep_empty_and_populated_settings_writable() {
+        let mut doc = permission_rules_document();
+        for running in [false, true] {
+            let status = json!({"running": running, "config_schema": doc["config_schema"]});
+            for rules in [
+                json!([]),
+                json!([{"id":"ask-push","action":"ask","tool":"bash","command_prefix":"git push"}]),
+            ] {
+                doc["runtime"]["permission_rules"] = rules;
+                let contract = Capabilities::read(&doc, &status);
+                assert!(contract.allows("/runtime/permission_rules"));
+                assert!(contract.can_save(&doc));
+                assert!(contract.issue.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn permission_rules_require_matching_live_descriptors() {
+        let doc = permission_rules_document();
+        for change in [
+            None,
+            Some(("type", "string_array")),
+            Some(("hash", "rules-v2")),
+        ] {
+            let mut status = json!({"running": true, "config_schema": doc["config_schema"]});
+            let fields = status["config_schema"]["fields"].as_array_mut().unwrap();
+            let index = fields
+                .iter()
+                .position(|field| field["path"] == "/runtime/permission_rules")
+                .unwrap();
+            if let Some((key, value)) = change {
+                fields[index][key] = json!(value);
+            } else {
+                fields.remove(index);
+            }
+            let contract = Capabilities::read(&doc, &status);
+            assert!(!contract.allows("/runtime/permission_rules"), "{change:?}");
+            assert!(contract.allows("/runtime/max_active_runs"), "{change:?}");
+            assert!(!contract.can_save(&doc), "{change:?}");
+            assert!(contract.issue.is_some(), "{change:?}");
+        }
+    }
 
     #[test]
     fn output_budget_fields_require_live_contract() {

@@ -394,7 +394,7 @@ func TestSkillLearningAutoPatchUnrelatedTaskDoesNotBlockOriginalCandidate(t *tes
 	}
 	experienceTwoEpisodes(t, s, x)
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	discoveries := experienceDiscoveries(t, e)

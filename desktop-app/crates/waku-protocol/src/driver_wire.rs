@@ -144,11 +144,19 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::UsageUpdated {
             context_tokens,
             context_window,
+            compaction_threshold,
+            output_reserve,
+            estimate_scale,
+            breakdown,
         } => (
             "usageUpdated",
             json!({
                 "contextTokens": context_tokens,
                 "contextWindow": context_window,
+                "compactionThreshold": compaction_threshold,
+                "outputReserve": output_reserve,
+                "estimateScale": estimate_scale,
+                "breakdown": breakdown,
             }),
         ),
         DriverEvent::TurnCancelled => ("turnFinished", json!({"success": true, "cancelled": true})),
@@ -270,6 +278,10 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             DriverEvent::UsageUpdated {
                 context_tokens: usage.context_tokens,
                 context_window: usage.context_window,
+                compaction_threshold: usage.compaction_threshold,
+                output_reserve: usage.output_reserve,
+                estimate_scale: usage.estimate_scale,
+                breakdown: usage.breakdown,
             }
         }
         "turnFinished" => {
@@ -349,6 +361,14 @@ struct RejectedSteerWire {
 struct UsageWire {
     context_tokens: Option<u64>,
     context_window: Option<u64>,
+    #[serde(default)]
+    compaction_threshold: Option<u64>,
+    #[serde(default)]
+    output_reserve: Option<u64>,
+    #[serde(default)]
+    estimate_scale: Option<f64>,
+    #[serde(default)]
+    breakdown: Option<crate::model::ContextBreakdown>,
 }
 
 #[derive(Deserialize)]
@@ -492,5 +512,39 @@ mod tests {
         assert_eq!(request_id, "request-1");
         assert_eq!(questions[0].id, "deployment");
         assert_eq!(questions[0].options[0].label, "Preview");
+    }
+
+    #[test]
+    fn deerflow_context_usage_breakdown_survives_wire_round_trip() {
+        let breakdown = crate::model::ContextBreakdown {
+            system: 1200,
+            skills: 3400,
+            tool_schemas: 2100,
+            mcp_tool_schemas: 5600,
+            history: 18000,
+            tool_outputs: 7500,
+            media: 4096,
+        };
+        let wire = event_to_wire(DriverEvent::UsageUpdated {
+            context_tokens: Some(42000),
+            context_window: Some(128000),
+            compaction_threshold: Some(90000),
+            output_reserve: Some(8000),
+            estimate_scale: Some(1.25),
+            breakdown: Some(breakdown),
+        })
+        .unwrap();
+        assert_eq!(wire.kind, "usageUpdated");
+        assert!(matches!(
+            event_from_wire(wire).unwrap(),
+            DriverEvent::UsageUpdated {
+                context_tokens: Some(42000),
+                context_window: Some(128000),
+                compaction_threshold: Some(90000),
+                output_reserve: Some(8000),
+                estimate_scale: Some(scale),
+                breakdown: Some(actual),
+            } if (scale - 1.25).abs() < f64::EPSILON && actual == breakdown
+        ));
     }
 }

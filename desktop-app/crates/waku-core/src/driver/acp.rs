@@ -2035,6 +2035,14 @@ fn deerflow_failure_diagnostic(error: &agent_client_protocol::Error) -> Option<D
         (_, Some("execution_stopped")) => Some(Diagnostic::Stopped),
         (-32013, None) | (_, Some("execution_conflict")) => Some(Diagnostic::Conflict),
         (-32026, _) | (_, Some("model_response_invalid")) => Some(Diagnostic::ModelResponse),
+        (-32036, _) | (_, Some("provider_circuit_open")) => {
+            let seconds = data
+                .and_then(|data| data["retryAfterSeconds"].as_u64())
+                .filter(|secs| *secs > 0)
+                .unwrap_or(30)
+                .to_string();
+            Some(Diagnostic::ModelCircuitOpen { seconds })
+        }
         (-32033, _) | (_, Some("model_transport_failed")) => Some(Diagnostic::ModelTransport),
         (-32028, _) | (_, Some("checkpoint_too_large")) => Some(Diagnostic::CheckpointSize),
         (-32029, _) | (_, Some("checkpoint_invalid")) => Some(Diagnostic::CheckpointInvalid),
@@ -2400,10 +2408,40 @@ fn handle_session_update(
                 .into_iter()
                 .find_map(|key| update.get(key).and_then(Value::as_u64))
                 .filter(|window| *window > 0);
-            if used.is_some() || window.is_some() {
+            let deerflow_meta = update
+                .get("_meta")
+                .and_then(|meta| meta.get("deerflow"));
+            let meta_field = |key: &str| {
+                deerflow_meta
+                    .and_then(|meta| meta.get(key))
+                    .or_else(|| update.get(key))
+            };
+            let compaction_threshold = meta_field("compactionThreshold")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0);
+            let output_reserve = meta_field("outputReserve")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0);
+            let estimate_scale = meta_field("estimateScale")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 1.0);
+            let breakdown = meta_field("breakdown")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<crate::model::ContextBreakdown>(value).ok())
+                .filter(|value| value.total() > 0);
+            if used.is_some()
+                || window.is_some()
+                || compaction_threshold.is_some()
+                || output_reserve.is_some()
+                || breakdown.is_some()
+            {
                 let _ = events.send(DriverEvent::UsageUpdated {
                     context_tokens: used,
                     context_window: window,
+                    compaction_threshold,
+                    output_reserve,
+                    estimate_scale,
+                    breakdown,
                 });
             }
         }
@@ -4550,6 +4588,22 @@ mod tests {
     }
 
     #[test]
+    fn deerflow_circuit_open_error_maps_to_localized_diagnostic_with_retry_seconds() {
+        let error = agent_client_protocol::Error::new(-32036, "circuit open").data(json!({
+            "kind": "provider_circuit_open",
+            "model": "qwen3.6-plus",
+            "retryAfterSeconds": 25,
+            "automaticReplay": false,
+        }));
+        assert_eq!(
+            deerflow_failure_diagnostic(&error),
+            Some(Diagnostic::ModelCircuitOpen {
+                seconds: "25".into(),
+            })
+        );
+    }
+
+    #[test]
     fn rate_limit_text_alone_does_not_reclassify_other_prompt_errors() {
         let (events, event_rx) = crossbeam_channel::unbounded();
         let error = agent_client_protocol::Error::internal_error().data(json!({
@@ -4702,7 +4756,67 @@ mod tests {
             DriverEvent::UsageUpdated {
                 context_tokens: Some(9677),
                 context_window: Some(500000),
+                compaction_threshold: None,
+                output_reserve: None,
+                estimate_scale: None,
+                breakdown: None,
             }
+        ));
+    }
+
+    #[test]
+    fn deerflow_usage_update_parses_context_breakdown_and_compaction_metadata() {
+        let (events, event_rx) = crossbeam_channel::unbounded();
+        let mut state = AcpStreamState::default();
+        let update = serde_json::from_value(json!({
+            "sessionUpdate": "usage_update",
+            "used": 42000,
+            "size": 128000,
+            "_meta": {
+                "deerflow": {
+                    "compactionThreshold": 90000,
+                    "outputReserve": 8000,
+                    "estimateScale": 1.25,
+                    "breakdown": {
+                        "system": 1200,
+                        "skills": 3400,
+                        "toolSchemas": 2100,
+                        "mcpToolSchemas": 5600,
+                        "history": 18000,
+                        "toolOutputs": 7500,
+                        "media": 4096
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        handle_session_update(
+            ProviderKind::DeerFlow,
+            SessionNotification::new("s", update),
+            &events,
+            &mut state,
+        )
+        .unwrap();
+
+        let seen = event_rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(
+            &seen[0],
+            DriverEvent::UsageUpdated {
+                context_tokens: Some(42000),
+                context_window: Some(128000),
+                compaction_threshold: Some(90000),
+                output_reserve: Some(8000),
+                estimate_scale: Some(scale),
+                breakdown: Some(breakdown),
+            } if (*scale - 1.25).abs() < f64::EPSILON
+                && breakdown.system == 1200
+                && breakdown.skills == 3400
+                && breakdown.tool_schemas == 2100
+                && breakdown.mcp_tool_schemas == 5600
+                && breakdown.history == 18000
+                && breakdown.tool_outputs == 7500
+                && breakdown.media == 4096
         ));
     }
 

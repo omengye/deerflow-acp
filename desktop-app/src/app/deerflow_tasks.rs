@@ -377,6 +377,7 @@ impl CachedNode {
             let percent = usage_meter::context_percent(ContextUsage {
                 tokens: usage.used,
                 window: Some(usage.size),
+                ..ContextUsage::default()
             })?;
             let label = tr!("deerflow.tasks.context", percent = format!("{:.1}", percent));
             let hint = tr!("deerflow.tasks.last_usage", used = usage.used, total = usage.size);

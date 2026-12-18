@@ -34,6 +34,8 @@ type toolMiddleware struct {
 	preparers        map[string]harness.ToolArgumentPreparer
 	policy           *harness.ToolPolicy
 	permissionMode   harness.PermissionMode
+	permissionRules  harness.PermissionRuleSet
+	workspace        string
 	teamControlled   bool
 	readOnly         bool
 	durableTaskWait  bool
@@ -48,8 +50,8 @@ type toolMiddleware struct {
 	outputBytes      int
 	vault            *secrets.Vault
 	disallowSecrets  bool
-	mcp              *mcp.Lease                 // MCP origins of discovered tools
-	origins          map[string]mcp.CatalogTool // MCP origins of bound tools
+	mcp              *mcp.Lease  // MCP origins of discovered tools
+	origins          toolOrigins // MCP origins of bound tools
 }
 
 // Run after tool-providing middleware so a role's allowlist also governs
@@ -64,6 +66,7 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 	copy := *input
 	copy.Tools = make([]tool.BaseTool, 0, len(input.Tools))
 	available := make(map[string]bool, len(input.Tools))
+	var injected toolOrigins
 	delegated := IsDelegatedToolContext(ctx)
 	if delegated {
 		copy.Instruction += "\n\nUser questions belong to the parent agent. If user information or a decision is missing, return the question to the parent so it can ask the user. Do not call ask_user_question from this delegated task."
@@ -93,6 +96,16 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 			m.trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
 			m.protected[info.Name] = m.readOnly || m.permissionMode.RequiresToolPermission(info.Name, m.trusted[info.Name])
 		}
+		// A provider may add or replace a tool after role construction. Keep
+		// its identity local to this invocation, including concurrent children.
+		if !m.trusted[info.Name] {
+			if origin, ok := originOf(t, info.Name); ok {
+				if injected == nil {
+					injected = make(toolOrigins)
+				}
+				injected[info.Name] = origin
+			}
+		}
 		if scoped, ok := t.(interface {
 			CredentialScope(string) (secrets.CredentialScope, error)
 		}); ok {
@@ -104,6 +117,7 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 		copy.Tools = append(copy.Tools, t)
 		available[info.Name] = true
 	}
+	ctx = context.WithValue(ctx, injectedOriginsKey{}, injected)
 	return context.WithValue(ctx, availableToolsKey{}, available), &copy, nil
 }
 
@@ -113,9 +127,46 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 		return errors.New("tool arguments are not valid JSON")
 	}
 	if m.policy != nil && !m.policy.Allows(tc.Name) {
-		return harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
+		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
 	}
-	if m.nativeDelegation(ctx, tc) {
+	request := m.requestFor(ctx, tc, arguments)
+	native := m.nativeDelegation(ctx, tc)
+	// Waiting for an existing child is normally part of orchestration. Explicit
+	// rules still apply at both native boundaries, before any child is started.
+	needPermission := (!native || tc.Name == "task") && m.requiresPermission(tc.Name)
+	explicit := m.vault != nil && harness.ExplicitSecretApproval(request) ||
+		request.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil || tc.Name == "skill_edit"
+	needPermission = needPermission || explicit
+	reject := m.sink.request.Session.ApprovalMode == harness.ApprovalRejectAlways
+	if len(m.permissionRules) > 0 && !m.userQuestion(tc.Name) {
+		action, rule, _ := m.permissionRules.Evaluate(request, m.workspace)
+		switch action {
+		case harness.PermissionActionDeny:
+			reason := harness.ErrPermissionDenied
+			if rule == nil {
+				// Ambiguous arguments may contain secrets.
+				arguments = json.RawMessage(`{}`)
+			} else if rule.Note != "" {
+				reason = fmt.Errorf("%w: %s", reason, rule.Note)
+			}
+			return m.denyBeforeDispatch(ctx, tc, arguments, reason)
+		case harness.PermissionActionAsk:
+			needPermission = true
+			request.OnceOnly = true
+		case harness.PermissionActionAllow:
+			sensitive, _ := harness.IsSensitiveWorkspace(m.workspace)
+			if sensitive {
+				needPermission = true
+				request.OnceOnly = true
+			} else if !m.readOnly && !m.teamControlled && !reject && !explicit {
+				needPermission = false
+			}
+		}
+	}
+	if reject && needPermission && !m.readOnly && !m.teamControlled {
+		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
+	}
+	if native {
 		// Eino's task endpoint is a resumable orchestration boundary. Its child
 		// models and actual tools own the effect admissions and receipts. Giving
 		// this boundary a started effect receipt would make every safe child
@@ -124,7 +175,7 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 		// interrupt here would be mistaken for its own child interrupt, so the
 		// boundary uses the live session broker; child effects remain durable.
 		was, _, _ := tool.GetInterruptState[any](ctx)
-		if tc.Name == "task" && m.requiresPermission(tc.Name) && !was {
+		if needPermission && !was {
 			// Persist a terminal receipt for the orchestration boundary before
 			// entering the child. The child may suspend; an open parent receipt
 			// would otherwise be classified as an uncertain external effect.
@@ -134,7 +185,7 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 			decision := harness.RejectOnce
 			var err error
 			if m.permissions != nil {
-				decision, err = m.askPermission(ctx, m.requestFor(ctx, tc, arguments))
+				decision, err = m.askPermission(ctx, request)
 			}
 			if err != nil || (decision != harness.AllowOnce && decision != harness.AllowAlways) {
 				failure := harness.ErrPermissionDenied
@@ -171,9 +222,6 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 		return m.sink.emit(ctx, harness.RunEvent{Kind: kind, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"})
 	}
 	hooks := executionHooks(ctx)
-	request := m.requestFor(ctx, tc, arguments)
-	needPermission := m.requiresPermission(tc.Name) || m.vault != nil && harness.ExplicitSecretApproval(request) ||
-		request.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil
 	wasInterrupted, _, _ := tool.GetInterruptState[permissionState](ctx)
 	if batch, _ := ctx.Value(mcpBatchKey{}).(map[string]tool.BaseTool); batch[tc.Name] != nil {
 		needPermission = needPermission || m.permissionMode.RequiresToolPermission(tc.Name, false)
@@ -261,6 +309,23 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 	}
 	m.executing.Store(tc, beginRoleActivity(ctx, "tool"))
 	return nil
+}
+
+// A denied call is still a logical tool call. Settle its pending receipt before
+// returning recoverable feedback, including for native delegation boundaries.
+func (m *toolMiddleware) denyBeforeDispatch(ctx context.Context, tc *adk.ToolContext, arguments json.RawMessage, reason error) error {
+	if was, _, _ := tool.GetInterruptState[permissionState](ctx); !was {
+		if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: arguments}); err != nil {
+			return err
+		}
+	}
+	failure := harness.MarkToolNotExecuted(reason)
+	err := m.sink.emit(context.WithoutCancel(ctx), harness.RunEvent{
+		Kind: "tool_end", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "failed",
+		Content: []harness.Content{{Type: "text", Text: failure.Error()}},
+		Receipt: &harness.ToolReceipt{State: harness.ReceiptNotExecuted, Error: failure.Error(), FailureCode: "permission"},
+	})
+	return errors.Join(failure, err)
 }
 
 func (m *toolMiddleware) finish(ctx context.Context, tc *adk.ToolContext, content []harness.Content, err error, agentRecovery ...bool) error {

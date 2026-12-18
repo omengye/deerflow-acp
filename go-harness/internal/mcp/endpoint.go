@@ -24,6 +24,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
 
@@ -55,6 +56,7 @@ type endpoint struct {
 	desktopID    string
 	desktopTools atomic.Pointer[[]tool.BaseTool]
 	listChanged  chan struct{}
+	breaker      *circuitbreaker.Registry
 }
 
 // Track the raw connection too: SDK initialization errors must not leak a
@@ -78,7 +80,7 @@ func (m *Manager) connect(ctx context.Context, b *binding, cwd string, cfg harne
 		parent = ctx // this program can retire independently of the binding
 	}
 	lifetime, cancel := context.WithCancel(parent)
-	e := &endpoint{binding: b, policy: m.policy, name: cfg.Name, ctx: lifetime, cancel: cancel, closed: make(chan struct{}), secrets: credentialValues(cfg)}
+	e := &endpoint{binding: b, policy: m.policy, name: cfg.Name, ctx: lifetime, cancel: cancel, closed: make(chan struct{}), secrets: credentialValues(cfg), breaker: m.breaker}
 	var infoBytes []byte
 	if cfg.Transport == "stdio" {
 		if real, file, err := executable(cfg.Command); err == nil {
@@ -323,16 +325,31 @@ func (c *scopedClient) ListTools(ctx context.Context, params *sdk.ListToolsParam
 	return result, nil
 }
 func (c *scopedClient) CallTool(ctx context.Context, params *sdk.CallToolParams) (*sdk.CallToolResult, error) {
+	probe, retryAfter, allowed := c.endpoint.breaker.Allow(c.endpoint.name)
+	if !allowed {
+		return nil, harness.MarkToolNotExecuted(&harness.MCPCircuitOpenError{Server: c.endpoint.name, RetryAfter: retryAfter})
+	}
 	op, done, err := c.endpoint.operation(ctx)
 	if err != nil {
+		if probe {
+			c.endpoint.breaker.ReleaseProbe(c.endpoint.name)
+		}
 		return nil, err
 	}
 	defer done()
 	// Never transparently retry a call whose external side effect is unknown.
 	result, err := c.endpoint.client.CallTool(op, params)
 	if err != nil {
+		if ctx.Err() != nil {
+			if probe {
+				c.endpoint.breaker.ReleaseProbe(c.endpoint.name)
+			}
+		} else {
+			c.endpoint.breaker.RecordFailure(c.endpoint.name)
+		}
 		return nil, safeOperationError(op, err, "tool call")
 	}
+	c.endpoint.breaker.RecordSuccess(c.endpoint.name)
 	// Inspect the original result before formatting/truncation can expose only
 	// a prefix of a credential echoed by the server.
 	if mask := secrets.CallCredentialOutput(ctx); mask != nil {

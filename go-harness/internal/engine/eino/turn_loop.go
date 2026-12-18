@@ -81,8 +81,9 @@ func (e *Engine) executionContract(infos []*schema.ToolInfo, extension json.RawM
 		Compaction                            harness.CompactionConfig
 		ToolPolicy                            *harness.ToolPolicy `json:",omitempty"`
 		PermissionMode                        harness.PermissionMode
-		Subagents                             *harness.SubagentsConfig `json:",omitempty"`
-		ContextWindows                        map[string]int           `json:",omitempty"`
+		PermissionRules                       harness.PermissionRuleSet `json:",omitempty"`
+		Subagents                             *harness.SubagentsConfig  `json:",omitempty"`
+		ContextWindows                        map[string]int            `json:",omitempty"`
 		ContextPolicy                         string
 		ModelThinking                         map[string]harness.ThinkingConfig    `json:",omitempty"`
 		ModelOutputLimits                     map[string]harness.ModelOutputLimits `json:",omitempty"`
@@ -90,7 +91,7 @@ func (e *Engine) executionContract(infos []*schema.ToolInfo, extension json.RawM
 		TrustedBuiltins                       []map[string]bool
 		Network                               string           `json:",omitempty"`
 		API                                   harness.ModelAPI `json:",omitempty"`
-	}{e.config.Provider, e.config.BaseURL, e.config.Model, e.config.Instruction, e.config.OutputTokenParameter, routes, e.config.MaxIterations, budget, e.config.DisableSubAgent, infos, extension, e.config.Media, e.config.Compaction, policy, e.config.PermissionMode, e.config.Subagents, e.config.ContextWindows, "adaptive-window-compaction-v3/output-parameter-v1/output-continuation-v2/stopped-tool-followup-v1/unknown-tool-feedback-v1/user-input-v1/progress-v1/continuity-v1/steering-v1", e.config.ModelThinking, e.config.ModelOutputLimits, basePermissionPolicy, trusted, network.Fingerprint(e.config.Network), contractModelAPI(e.config.API)})
+	}{e.config.Provider, e.config.BaseURL, e.config.Model, e.config.Instruction, e.config.OutputTokenParameter, routes, e.config.MaxIterations, budget, e.config.DisableSubAgent, infos, extension, e.config.Media, e.config.Compaction, policy, e.config.PermissionMode, e.config.PermissionRules, e.config.Subagents, e.config.ContextWindows, "adaptive-window-compaction-v3/output-parameter-v1/output-continuation-v2/stopped-tool-followup-v1/unknown-tool-feedback-v1/user-input-v1/progress-v1/continuity-v1/steering-v1", e.config.ModelThinking, e.config.ModelOutputLimits, basePermissionPolicy, trusted, network.Fingerprint(e.config.Network), contractModelAPI(e.config.API)})
 	if err != nil {
 		return "", fmt.Errorf("encode execution contract: %w", err)
 	}

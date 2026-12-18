@@ -74,7 +74,7 @@ func TestNewHoldoutUnblocksOriginalCandidateWithoutGenerationReplay(t *testing.T
 	task(2)
 	experienceMatch(t, s)
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	discoveries := experienceDiscoveries(t, e)
@@ -107,7 +107,7 @@ func TestNewHoldoutUnblocksOriginalCandidateWithoutGenerationReplay(t *testing.T
 	if err = e.ConfigureBehavior(eval, harness.SkillBehaviorOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err = e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err = e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	var done harness.SkillProposal

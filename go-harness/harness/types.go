@@ -86,11 +86,28 @@ type Usage struct {
 	Estimated    bool  `json:"estimated,omitempty"`
 }
 
+// ContextBreakdown estimates how the latest lead model request's input
+// context was distributed across major categories. Categories are disjoint
+// estimates in tokens; provider-reported Used remains authoritative overall.
+type ContextBreakdown struct {
+	System         int64 `json:"system"`
+	Skills         int64 `json:"skills"`
+	ToolSchemas    int64 `json:"toolSchemas"`
+	MCPToolSchemas int64 `json:"mcpToolSchemas,omitempty"`
+	History        int64 `json:"history"`
+	ToolOutputs    int64 `json:"toolOutputs"`
+	Media          int64 `json:"media,omitempty"`
+}
+
 // ContextUsage is the context occupancy of one model request in the lead
 // conversation (run event) or in a delegated invocation (task-tree node).
 type ContextUsage struct {
-	Size int64 `json:"size"`
-	Used int64 `json:"used"`
+	Size                int64             `json:"size"`
+	Used                int64             `json:"used"`
+	CompactionThreshold int64             `json:"compactionThreshold,omitempty"`
+	OutputReserve       int64             `json:"outputReserve,omitempty"`
+	EstimateScale       float64           `json:"estimateScale,omitempty"`
+	Breakdown           *ContextBreakdown `json:"breakdown,omitempty"`
 }
 
 type PlanEntry struct {
@@ -156,9 +173,11 @@ type PermissionRequest struct {
 	// MCPServer and MCPTool name the MCP origin of ToolName when the tool came
 	// from an MCP server: the configured server name and the server's own tool
 	// name. Clients use them instead of reproducing the exposed-name rules.
-	// They describe the tool and never take part in approval identity.
+	// A session cache entry is valid only for the same origin.
 	MCPServer string `json:"mcpServer,omitempty"`
 	MCPTool   string `json:"mcpTool,omitempty"`
+	// OnceOnly limits the live prompt without changing persisted request identity.
+	OnceOnly bool `json:"-"`
 }
 
 type PermissionDecision string

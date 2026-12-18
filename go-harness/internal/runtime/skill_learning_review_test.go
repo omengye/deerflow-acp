@@ -404,7 +404,7 @@ func TestSkillLearningReviewManualTargetDoesNotGrantAutoPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	ds := experienceDiscoveries(t, e)

@@ -22,6 +22,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
@@ -77,6 +78,7 @@ type Config struct {
 	Delegations     *agents.Controller
 	ToolPolicy      harness.ToolPolicy
 	PermissionMode  harness.PermissionMode
+	PermissionRules harness.PermissionRuleSet
 }
 
 type Engine struct {
@@ -84,7 +86,38 @@ type Engine struct {
 	model        model.ToolCallingChatModel
 	roles        *agents.Registry
 	models       *atomic.Pointer[ModelCatalog]
+	breaker      *circuitbreaker.Registry
 	roleOverride bool
+}
+
+func providerCircuitKey(snap ModelCatalog, modelName string) string {
+	provider, baseURL, target := snap.Provider, snap.BaseURL, modelName
+	if route, ok := snap.ModelRoutes[modelName]; ok {
+		provider, baseURL = route.Provider, route.BaseURL
+		if route.Model != "" {
+			target = route.Model
+		}
+	}
+	if target == "" {
+		target = snap.Model
+	}
+	if provider == "" && snap.ChatModelInjected {
+		provider = "injected"
+	}
+	return strings.ToLower(strings.TrimSpace(provider)) + "|" + strings.TrimRight(strings.TrimSpace(baseURL), "/") + "|" + strings.TrimSpace(target)
+}
+
+// ResetModelCircuit clears an open circuit breaker for the given model (or all
+// models when modelName is empty), allowing an immediate retry.
+func (e *Engine) ResetModelCircuit(modelName string) {
+	if e == nil || e.breaker == nil {
+		return
+	}
+	if strings.TrimSpace(modelName) == "" {
+		e.breaker.ResetAll()
+		return
+	}
+	e.breaker.Reset(providerCircuitKey(e.modelSnapshot(), modelName))
 }
 
 // RunExtensions is constructed exactly once for a run. State must describe the
@@ -139,6 +172,10 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 	if err := config.PermissionMode.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
 	}
+	if err := config.PermissionRules.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+	}
+	config.PermissionRules = slices.Clone(config.PermissionRules)
 	if err := config.ToolPolicy.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
 	}
@@ -310,7 +347,7 @@ func New(ctx context.Context, config Config) (*Engine, error) {
 			}
 		}
 	}
-	return &Engine{config: config, model: chatModel, roles: roles, models: &atomic.Pointer[ModelCatalog]{}}, nil
+	return &Engine{config: config, model: chatModel, roles: roles, models: &atomic.Pointer[ModelCatalog]{}, breaker: circuitbreaker.New(circuitbreaker.Config{})}, nil
 }
 
 // CheckpointID identifies a run's native execution checkpoint. Ordinary next
@@ -709,7 +746,15 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 	}
 	if size := snap.ContextWindows[selectedModel]; size > 0 && lastRootUsage != nil {
 		used := lastRootUsage.InputTokens + lastRootUsage.OutputTokens
-		runErr = errors.Join(runErr, sink.emit(context.WithoutCancel(ctx), harness.RunEvent{Kind: "context_usage", ContextUsage: &harness.ContextUsage{Size: int64(size), Used: used}}))
+		contextUsage := &harness.ContextUsage{Size: int64(size), Used: used}
+		if captured, ok := prepared.contextCapture.snapshot(); ok {
+			breakdown := captured.breakdown
+			contextUsage.CompactionThreshold = captured.compactionThreshold
+			contextUsage.OutputReserve = captured.outputReserve
+			contextUsage.EstimateScale = captured.estimateScale
+			contextUsage.Breakdown = &breakdown
+		}
+		runErr = errors.Join(runErr, sink.emit(context.WithoutCancel(ctx), harness.RunEvent{Kind: "context_usage", ContextUsage: contextUsage}))
 	}
 	if err := sink.closeOpen(execCtx); err != nil {
 		runErr = errors.Join(runErr, err)

@@ -311,7 +311,7 @@ func TestSkillLearningInFlightGenerationAndReviewResumeWithoutManualWork(t *test
 				if err := s.Store.db.QueryRow(`SELECT count(*) FROM df_learning_new_skill_consumed`).Scan(&reservations); err != nil || reservations != 1 || proposal.Base != (harness.SkillHead{}) || proposal.SkillName != "structured-json-audit" {
 					t.Fatal("automatic retry changed the reserved new capability", reservations, proposal, err)
 				}
-				if err := next.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+				if err := next.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 					t.Fatal(err)
 				}
 				if err := next.RunAutoPatch(ctx); err != nil {

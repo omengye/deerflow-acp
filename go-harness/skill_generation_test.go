@@ -20,7 +20,7 @@ import (
 )
 
 func TestSkillGenerationSDKWorkerAndAuthenticatedManagement(t *testing.T) {
-	for _, mode := range []string{"review", "quality-rejected", "quota-free"} {
+	for _, mode := range []string{"review", "quality-rejected"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			var calls, runs atomic.Int32

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/toolargs"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
@@ -148,15 +148,22 @@ func (t *commandTool) checkedInput(args string) (commandInput, error) {
 	if !strings.HasPrefix(strings.TrimSpace(args), "{") {
 		return reject("command input must be a JSON object")
 	}
+	fields, ok := toolargs.Object([]byte(args))
+	if !ok {
+		return reject("command input must contain exactly one JSON object with unique, correctly named fields")
+	}
+	for name := range fields {
+		switch name {
+		case "command", "script", "executable", "args", "description", "timeout", "timeout_seconds", "credential", "secrets", "secret_out":
+		default:
+			return reject("invalid command input; use the fields and types advertised by the command tool")
+		}
+	}
 	if err := decoder.Decode(target); err != nil {
 		if t.info.Name == "execute" && err.Error() == `json: unknown field "description"` {
 			return reject("execute does not accept the description field")
 		}
 		return reject("invalid command input; use the fields and types advertised by the command tool")
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return reject("command input must contain exactly one JSON object")
 	}
 	if t.info.Name == "bash" {
 		if t.vault == nil {

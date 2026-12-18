@@ -45,6 +45,7 @@ type desktopProcess struct {
 	timer       *time.Timer
 	listMu      sync.Mutex
 	paused      map[string]func(context.Context, string) bool
+	probe       bool
 }
 
 func (s *desktopServer) authorized(m *Manager) bool {
@@ -142,8 +143,13 @@ func (d *desktopProcesses) acquire(ctx context.Context, m *Manager, b *binding, 
 			continue
 		}
 		if p == nil {
+			probe, retryAfter, allowed := m.breaker.Allow(s.config.Name)
+			if !allowed {
+				d.mu.Unlock()
+				return nil, harness.MarkToolNotExecuted(&harness.MCPCircuitOpenError{Server: s.config.Name, RetryAfter: retryAfter})
+			}
 			lifetime, cancel := context.WithCancel(b.ctx)
-			p = &desktopProcess{ctx: lifetime, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{})}
+			p = &desktopProcess{ctx: lifetime, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), probe: probe}
 			s.process = p
 			d.workers.Add(1)
 			go d.run(m, b, s, p)
@@ -262,6 +268,15 @@ func (d *desktopProcesses) run(m *Manager, b *binding, s *desktopServer, p *desk
 	}()
 	if err == nil {
 		err = d.publish(m, b, s, p, e, *e.desktopTools.Load())
+	}
+	if err == nil {
+		m.breaker.RecordSuccess(s.config.Name)
+	} else if b.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, harness.ErrMCPLaunchDenied) {
+		if p.probe {
+			m.breaker.ReleaseProbe(s.config.Name)
+		}
+	} else {
+		m.breaker.RecordFailure(s.config.Name)
 	}
 	d.mu.Lock()
 	p.err = err

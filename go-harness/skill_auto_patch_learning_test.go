@@ -21,7 +21,7 @@ func (*sdkAutoPatchLearningEvaluator) Evaluate(context.Context, harness.SkillBeh
 }
 
 func TestSkillLearningAutoPatchSDKStageReadinessAndManagementStatus(t *testing.T) {
-	for _, mode := range []string{"on", "old-grant", "no-discovery", "no-learning", "no-matching"} {
+	for _, mode := range []string{"on", "no-discovery", "no-learning", "no-matching"} {
 		t.Run(mode, func(t *testing.T) {
 			_, cfg := skillFixture(t)
 			cfg.Engine = engineFunc(func(context.Context, harness.RunRequest, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {

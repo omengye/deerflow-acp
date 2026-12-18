@@ -91,7 +91,8 @@ func init() {
 }
 
 func permissionHash(req harness.PermissionRequest) string {
-	// The MCP origin is descriptive and was added after approvals were stored.
+	// Keep the native checkpoint hash compatible with older approvals.
+	// The durable broker separately checks any stored MCP origin.
 	req.MCPServer, req.MCPTool = "", ""
 	data, _ := json.Marshal(req)
 	return fmt.Sprintf("%x", sha256.Sum256(data))
@@ -126,14 +127,51 @@ func (m *toolMiddleware) requestFor(ctx context.Context, tc *adk.ToolContext, ar
 			destination = target.Service
 		}
 	}
-	origin := m.mcpOrigin(tc.Name)
-	return harness.PermissionRequest{CredentialScope: scope, CredentialTarget: destination, ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID, RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion, ToolCallID: tc.CallID, ToolName: tc.Name, TrustedBuiltin: m.trusted[tc.Name], Arguments: append(json.RawMessage(nil), arguments...), MCPServer: origin.Server, MCPTool: origin.Original}
+	origin := m.mcpOrigin(ctx, tc.Name)
+	return harness.PermissionRequest{
+		ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID,
+		RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion,
+		ToolCallID: tc.CallID, ToolName: tc.Name, Arguments: append(json.RawMessage(nil), arguments...),
+		TrustedBuiltin: m.trusted[tc.Name] && origin.Server == "",
+		MCPServer:      origin.Server, MCPTool: origin.Original,
+		CredentialScope: scope, CredentialTarget: destination,
+	}
+}
+
+type injectedOriginsKey struct{}
+type toolOrigins map[string]mcp.CatalogTool
+
+func originOf(t tool.BaseTool, name string) (mcp.CatalogTool, bool) {
+	provider, ok := t.(interface{ MCPOrigin() (string, string) })
+	if !ok {
+		return mcp.CatalogTool{}, false
+	}
+	server, original := provider.MCPOrigin()
+	return mcp.CatalogTool{ToolPin: mcp.ToolPin{Server: server, Name: name}, Original: original}, true
+}
+
+func (origins toolOrigins) bind(t tool.BaseTool, name string, trusted bool) {
+	if !trusted {
+		if origin, ok := originOf(t, name); ok {
+			origins[name] = origin
+		}
+	}
 }
 
 // mcpOrigin finds the MCP server and original tool name behind an exposed
 // MCP tool name: an eagerly bound tool reports it, a discovered one is in the
 // lease's catalog. Built-in tools have no origin.
-func (m *toolMiddleware) mcpOrigin(name string) mcp.CatalogTool {
+func (m *toolMiddleware) mcpOrigin(ctx context.Context, name string) mcp.CatalogTool {
+	if batch, _ := ctx.Value(mcpBatchKey{}).(map[string]tool.BaseTool); batch[name] != nil {
+		if origin, ok := originOf(batch[name], name); ok {
+			return origin
+		}
+	}
+	if injected, _ := ctx.Value(injectedOriginsKey{}).(toolOrigins); injected != nil {
+		if origin, ok := injected[name]; ok {
+			return origin
+		}
+	}
 	if m.trusted[name] {
 		return mcp.CatalogTool{}
 	}

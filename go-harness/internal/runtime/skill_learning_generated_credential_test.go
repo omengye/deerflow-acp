@@ -44,7 +44,7 @@ func TestSkillLearningGeneratedCredentialsRejectedBeforeStaging(t *testing.T) {
 				}
 				experienceTwoEpisodes(t, s, x)
 				enableExperienceDiscovery(t, e)
-				if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+				if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 					t.Fatal(err)
 				}
 			} else {

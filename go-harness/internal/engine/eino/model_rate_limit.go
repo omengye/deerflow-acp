@@ -154,12 +154,44 @@ func retryableRejection(err error) (transient, ok bool) {
 	return transient, found && remaining == nil
 }
 
+func circuitBreakerFailure(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	return errors.Is(err, harness.ErrModelUnavailable) || errors.Is(err, harness.ErrModelRateLimited)
+}
+
 // Retry the same model boundary, never the agent run or its tools. Each call
 // goes through a fresh tracked reservation and settles before the next one.
 // Auxiliary models retain their existing caller-owned failure/retry policies.
 func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(context.Context) (T, error)) (T, error) {
+	probe := false
+	if m.breaker != nil && m.circuitKey != "" {
+		var retryAfter time.Duration
+		var allowed bool
+		probe, retryAfter, allowed = m.breaker.Allow(m.circuitKey)
+		if !allowed {
+			var zero T
+			return zero, &harness.ProviderCircuitOpenError{Model: m.modelName, RetryAfter: retryAfter}
+		}
+	}
+	recordOutcome := func(err error) {
+		if m.breaker == nil || m.circuitKey == "" {
+			return
+		}
+		switch {
+		case err == nil:
+			m.breaker.RecordSuccess(m.circuitKey)
+		case circuitBreakerFailure(ctx, err):
+			m.breaker.RecordFailure(m.circuitKey)
+		case probe:
+			m.breaker.ReleaseProbe(m.circuitKey)
+		}
+	}
 	if !m.nativeEndpoint {
-		return call(ctx)
+		result, err := call(ctx)
+		recordOutcome(err)
+		return result, err
 	}
 	for attempt := 0; ; attempt++ {
 		result, err := call(ctx)
@@ -169,9 +201,11 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 			limit, delay = maxModelTransientRetries, min(2*time.Second<<attempt, maxModelTransientBackoff)
 		}
 		if attempt >= limit || !retryable || ctx.Err() != nil {
+			recordOutcome(err)
 			return result, err
 		}
 		if failure := m.io.failure(); failure != nil {
+			recordOutcome(err)
 			return result, errors.Join(err, failure)
 		}
 		// Waiting must join cancellation without occupying a role's model/tool
@@ -182,6 +216,9 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 			finish()
 		}
 		if waitErr != nil {
+			if probe && m.breaker != nil && m.circuitKey != "" {
+				m.breaker.ReleaseProbe(m.circuitKey)
+			}
 			var zero T
 			return zero, waitErr
 		}

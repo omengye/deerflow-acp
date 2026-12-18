@@ -2048,6 +2048,108 @@ usage.shortcut:
   en: Usage (%{shortcut})
 usage.context_window:
   en: Context window
+usage.breakdown_title:
+  en: Context budget (estimated)
+usage.bucket.system:
+  en: System & memory
+usage.bucket.skills:
+  en: Skills
+usage.bucket.tools:
+  en: Built-in tools
+usage.bucket.mcp:
+  en: MCP tools
+usage.bucket.history:
+  en: Conversation history
+usage.bucket.tool_outputs:
+  en: Tool outputs
+usage.bucket.media:
+  en: Media
+usage.compaction_headroom:
+  en: "Auto-compact at %{threshold} · %{remaining} left"
+usage.compaction_due:
+  en: "Auto-compact threshold %{threshold} reached"
+usage.output_reserve:
+  en: Output & safety buffer
+usage.mcp_hint:
+  en: "MCP schemas use %{percent}% of context. Disable idle MCP servers to save space."
+usage.scale_note:
+  en: "Local estimates scaled %{scale}x after a provider length limit."
+deerflow.perm_rules.remembered_title:
+  en: Remembered approvals
+deerflow.perm_rules.remembered_hint:
+  en: Approvals apply only to identical calls in the same session and expire on disconnect. Revocation takes effect immediately. Add a rule below for lasting access.
+deerflow.perm_rules.refresh:
+  en: Refresh
+deerflow.perm_rules.clear_all:
+  en: Clear all
+deerflow.perm_rules.revoke:
+  en: Revoke
+deerflow.perm_rules.revoked:
+  en: Remembered approval revoked.
+deerflow.perm_rules.cleared:
+  en: All remembered approvals cleared.
+deerflow.perm_rules.daemon_offline:
+  en: Start the local DeerFlow service to inspect or revoke remembered approvals.
+deerflow.perm_rules.remembered_empty:
+  en: No remembered approvals yet.
+deerflow.perm_rules.title:
+  en: Fine-grained permission rules
+deerflow.perm_rules.hint:
+  en: "Precedence: Deny > Ask > Allow. Allow rules never match compound shell commands, and auto-allow downgrades to Ask in drive roots, system folders, or your bare home directory."
+deerflow.perm_rules.add_rule:
+  en: Add rule
+deerflow.perm_rules.confirm_add:
+  en: Add to draft
+deerflow.perm_rules.empty:
+  en: No custom rules configured. Defaults work out of the box once your model API is set.
+deerflow.perm_rules.action_deny:
+  en: Deny
+deerflow.perm_rules.action_ask:
+  en: Ask
+deerflow.perm_rules.action_allow:
+  en: Allow
+deerflow.perm_rules.tool_label:
+  en: Tool (optional)
+deerflow.perm_rules.tool_placeholder:
+  en: "e.g. bash, write_file, or mcp:github/*"
+deerflow.perm_rules.cmd_prefix_label:
+  en: Command prefix (optional)
+deerflow.perm_rules.cmd_prefix_placeholder:
+  en: "e.g. git status"
+deerflow.perm_rules.path_pattern_label:
+  en: Path glob (optional)
+deerflow.perm_rules.path_pattern_placeholder:
+  en: "e.g. **/.env or docs/**/*.md"
+deerflow.perm_rules.cmd_pattern_label:
+  en: Command regex (optional, advanced)
+deerflow.perm_rules.cmd_pattern_placeholder:
+  en: "e.g. (?i)rm\\s+-rf"
+deerflow.perm_rules.note_label:
+  en: Note (optional)
+deerflow.perm_rules.note_placeholder:
+  en: Short reason for this rule
+deerflow.perm_rules.matcher_required:
+  en: Provide at least one matcher (tool, command prefix, command regex, or path glob).
+deerflow.perm_rules.preset_deny_rm:
+  en: + Deny rm -rf
+deerflow.perm_rules.preset_ask_env:
+  en: + Ask on .env
+deerflow.perm_rules.preset_ask_git_push:
+  en: + Ask on git push
+deerflow.perm_rules.preset_allow_git_read:
+  en: + Allow git status without arguments
+deerflow.perm_rules.preset_added:
+  en: "Added %{count} preset rule(s). Click Save changes to apply."
+deerflow.perm_rules.preset_exists:
+  en: This preset is already in the rule list.
+deerflow.perm_rules.summary_cmd_prefix:
+  en: "cmd prefix: %{value}"
+deerflow.perm_rules.summary_cmd_pattern:
+  en: "cmd regex: %{value}"
+deerflow.perm_rules.summary_path:
+  en: "path: %{value}"
+deerflow.perm_rules.summary_any:
+  en: Any tool
 
 
 settings.deerflow:
@@ -4618,6 +4720,8 @@ deerflow.failure.model_response:
   en: "The model stream could not be read. The run stopped and completed tool results were kept. Send a new message to continue."
 deerflow.failure.model_transport:
   en: "The connection to the model service or local proxy was lost. The run stopped and completed tool results were kept. Check your network or proxy, then send a new message in this chat. Completed actions will not run again automatically."
+deerflow.failure.model_circuit_open:
+  en: "The model service failed repeatedly and is temporarily paused for about %{seconds}s to avoid repeated timeouts. Completed tool results were kept. Retry shortly or switch to another model."
 deerflow.failure.checkpoint_size:
   en: "The run was too large to save. Reduce the number of parallel subtasks and send a new message to continue. Saved tool results were kept."
 deerflow.failure.checkpoint_invalid:

@@ -83,7 +83,7 @@ func TestSkillTriggerLearningDescriptionPublicationRequiresIndependentEvidence(t
 			}
 			experienceTwoEpisodes(t, s, x)
 			enableExperienceDiscovery(t, e)
-			if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+			if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			ds := experienceDiscoveries(t, e)
@@ -162,7 +162,7 @@ func TestSkillTriggerLearningPendingRestartFencesSuiteAndEvaluator(t *testing.T)
 			}
 			experienceTwoEpisodes(t, s, x)
 			enableExperienceDiscovery(t, e)
-			if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+			if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			ds := experienceDiscoveries(t, e)
@@ -201,7 +201,7 @@ func TestSkillTriggerLearningPendingRestartFencesSuiteAndEvaluator(t *testing.T)
 				t.Fatal(err)
 			}
 			enableExperienceDiscovery(t, next)
-			if err := next.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+			if err := next.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			if err := next.RunAutoPatch(ctx); err != nil {
@@ -226,7 +226,7 @@ func TestSkillTriggerLearningApprovalReconstructsPersistedCatalogAndLabels(t *te
 	}
 	experienceTwoEpisodes(t, s, x)
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	ds := experienceDiscoveries(t, e)

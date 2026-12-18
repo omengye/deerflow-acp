@@ -2,9 +2,7 @@ package runtime
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -540,42 +538,11 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 }
 
 func (s *Service) executionPermission(ctx context.Context, owner string, config harness.Session, p harness.PermissionRequest, approve harness.PermissionHandler) (harness.PermissionDecision, error) {
-	data, err := json.Marshal(struct {
-		Tool          string
-		Args          json.RawMessage
-		ConfigVersion int64
-	}{p.ToolName, p.Arguments, p.ConfigVersion})
-	if err != nil {
-		return "", err
+	decision, remember, err := s.choosePermission(ctx, owner, config, p, approve)
+	if err == nil {
+		s.rememberPermission(ctx, remember, p, decision)
 	}
-	key := owner + "/" + config.ID + "/" + fmt.Sprintf("%x", sha256.Sum256(data))
-	decision, cached := s.configuredPermission(config, p)
-	if !cached && !config.TeamControlled() && !harness.ExplicitApproval(p) {
-		s.mu.Lock()
-		decision, cached = s.decisions[key]
-		s.mu.Unlock()
-	}
-	decision, err = resolveToolPermission(ctx, p, decision, cached, approve)
-	if config.TeamControlled() && decision == harness.AllowAlways {
-		decision = harness.RejectOnce
-	}
-	if err != nil {
-		return "", err
-	}
-	if err = ctx.Err(); err != nil {
-		return harness.PermissionCancelled, err
-	}
-	switch decision {
-	case harness.AllowOnce, harness.AllowAlways, harness.RejectOnce, harness.RejectAlways, harness.PermissionCancelled:
-	default:
-		return "", executionInvalid("invalid execution permission decision")
-	}
-	if !config.TeamControlled() && !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
-		s.mu.Lock()
-		s.decisions[key] = decision
-		s.mu.Unlock()
-	}
-	return decision, nil
+	return decision, err
 }
 
 func (s *Service) waitingExecutionResult(ctx context.Context, owner, sessionID, runID string, cause error) (harness.RunResult, error) {

@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -38,6 +37,7 @@ type Service struct {
 	ContinuationHostPolicy   string
 	ContinuationHostPolicies map[int]string
 	PermissionMode           harness.PermissionMode
+	PermissionRules          harness.PermissionRuleSet
 	// Optional host callbacks for the external ACP prompt reconciliation
 	// extension. They receive the connection owner for the usual session fence.
 	ExternalPromptPending          func(context.Context, string, string, string) (harness.ExternalPromptState, error)
@@ -65,7 +65,7 @@ type Service struct {
 	MemoryGlobalID string
 	runQueue       *runQueue
 	mu             sync.Mutex
-	decisions      map[string]harness.PermissionDecision
+	decisions      map[permissionKey]permissionChoice
 	sessionUpdates map[string]*sessionUpdatesSubscription
 }
 
@@ -81,7 +81,7 @@ func NewServiceWithRunQueue(store *Store, engine harness.Engine, model string, c
 	if err != nil {
 		return nil, err
 	}
-	return &Service{Store: store, Engine: engine, Model: model, Coordinator: session.NewCoordinator(), decisions: make(map[string]harness.PermissionDecision), runQueue: queue}, nil
+	return &Service{Store: store, Engine: engine, Model: model, Coordinator: session.NewCoordinator(), runQueue: queue}, nil
 }
 
 // ModelRuntimeState holds hot-reloadable default model, options, thinking, and media capabilities.
@@ -504,48 +504,19 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		if !json.Valid(p.Arguments) {
 			return harness.RejectOnce, fmt.Errorf("invalid tool arguments")
 		}
-		intent, err := json.Marshal(struct {
-			Tool          string
-			Args          json.RawMessage
-			ConfigVersion int64
-		}{p.ToolName, p.Arguments, p.ConfigVersion})
-		if err != nil {
+		if err := s.Store.Approval(pctx, p); err != nil {
 			return harness.RejectOnce, err
 		}
-		digest := sha256.Sum256(intent)
-		key := owner + "/" + id + "/" + fmt.Sprintf("%x", digest)
-		if err = s.Store.Approval(pctx, p); err != nil {
-			return harness.RejectOnce, err
-		}
-		decision, cached := s.configuredPermission(x, p)
-		if !cached && !x.TeamControlled() && !harness.ExplicitApproval(p) {
-			s.mu.Lock()
-			decision, cached = s.decisions[key]
-			s.mu.Unlock()
-		}
-		decision, err = resolveToolPermission(pctx, p, decision, cached, approve)
-		if x.TeamControlled() && decision == harness.AllowAlways {
-			decision = harness.RejectOnce
-		}
+		decision, remember, err := s.choosePermission(pctx, owner, x, p, approve)
 		if err != nil || pctx.Err() != nil {
 			decision = harness.PermissionCancelled
-		}
-		switch decision {
-		case harness.AllowOnce, harness.AllowAlways, harness.RejectOnce, harness.RejectAlways, harness.PermissionCancelled:
-		default:
-			decision = harness.RejectOnce
-			err = fmt.Errorf("invalid permission decision")
 		}
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(pctx), 10*time.Second)
 		defer cancel()
 		if saveErr := s.Store.Decide(persistCtx, p.ID, decision); saveErr != nil {
 			return harness.RejectOnce, saveErr
 		}
-		if !x.TeamControlled() && !harness.ExplicitApproval(p) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
-			s.mu.Lock()
-			s.decisions[key] = decision
-			s.mu.Unlock()
-		}
+		s.rememberPermission(pctx, remember, p, decision)
 		return decision, err
 	}
 	result, runErr = s.Engine.Run(runCtx, req, publish, permissions)
@@ -607,6 +578,7 @@ func (s *Service) Disconnect(ctx context.Context, owner string) error {
 	s.stopSessionUpdates(owner, "")
 	s.clearDecisions(owner, "")
 	cleanup := func(ctx context.Context, id string) error {
+		s.clearDecisions(owner, id)
 		if err := joinSessionUpdates(ctx, s.stopSessionUpdates(owner, id)); err != nil {
 			return err
 		}

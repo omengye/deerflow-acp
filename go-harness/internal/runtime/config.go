@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -182,20 +181,6 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	return s.ConfigOptions(x), nil
 }
 
-func (s *Service) clearDecisions(owner, id string) {
-	prefix := owner + "/"
-	if id != "" {
-		prefix += id + "/"
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for key := range s.decisions {
-		if strings.HasPrefix(key, prefix) {
-			delete(s.decisions, key)
-		}
-	}
-}
-
 // Permission policy is applied before cached user choices. MCP annotations and
 // namespaced tool names cannot impersonate these reserved built-in local tools.
 func configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
@@ -249,17 +234,51 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 	return "", false
 }
 
-func (s *Service) configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
+// An empty decision requests a prompt. Only an ordinary policy miss can
+// reuse a connection decision. A forced prompt is always one-use.
+type permissionPolicy struct {
+	decision  harness.PermissionDecision
+	cacheable bool
+}
+
+func evaluatePermissionPolicy(mode harness.PermissionMode, rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) permissionPolicy {
+	action, _, _ := rules.Evaluate(p, x.CWD)
+	if action == harness.PermissionActionDeny {
+		return permissionPolicy{decision: harness.RejectOnce}
+	}
+	base, _ := configuredPermission(x, p)
 	if x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly || x.TeamControlled() {
-		return configuredPermission(x, p)
+		if action == harness.PermissionActionAsk && base == harness.AllowOnce {
+			return permissionPolicy{}
+		}
+		return permissionPolicy{decision: base}
 	}
-	if harness.ExplicitApproval(p) {
-		return configuredPermission(x, p)
+	explicit := harness.ExplicitApproval(p)
+	required := mode.RequiresToolPermission(p.ToolName, p.TrustedBuiltin)
+	if x.ApprovalMode == harness.ApprovalRejectAlways && (required || explicit || action == harness.PermissionActionAsk) {
+		return permissionPolicy{decision: harness.RejectOnce}
 	}
-	if !s.PermissionMode.RequiresToolPermission(p.ToolName, p.TrustedBuiltin) {
-		return harness.AllowOnce, true
+	if action == harness.PermissionActionAsk {
+		return permissionPolicy{}
 	}
-	return configuredPermission(x, p)
+	if explicit {
+		return permissionPolicy{decision: base}
+	}
+	if !required && action != harness.PermissionActionAllow {
+		return permissionPolicy{decision: harness.AllowOnce}
+	}
+	if sensitive, _ := harness.IsSensitiveWorkspace(x.CWD); sensitive {
+		return permissionPolicy{}
+	}
+	if action == harness.PermissionActionAllow {
+		return permissionPolicy{decision: harness.AllowOnce}
+	}
+	return permissionPolicy{decision: base, cacheable: base == "" && !p.OnceOnly}
+}
+
+func (s *Service) configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
+	policy := evaluatePermissionPolicy(s.PermissionMode, s.PermissionRules, x, p)
+	return policy.decision, policy.decision != ""
 }
 
 // BackgroundConfiguredPermission applies the same fixed session/tool policy

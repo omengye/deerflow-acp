@@ -225,6 +225,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	selected := make([]tool.BaseTool, 0, len(available))
 	protected := map[string]bool{}
 	trusted := map[string]bool{}
+	origins := make(toolOrigins)
 	preparers := map[string]harness.ToolArgumentPreparer{}
 	ownedBackground := map[string]bool{}
 	addTool := func(t tool.BaseTool) error {
@@ -259,6 +260,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 			preparers[info.Name] = prepare
 		}
 		trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
+		origins.bind(t, info.Name, trusted[info.Name])
 		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
 		return nil
 	}
@@ -355,7 +357,8 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	if e.config.Compaction.Enabled {
 		private := media
 		private.importer, private.publish = nil, nil
-		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: compactionTuningWith(snap, spec.Model), role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model]}
+		roleCircuitKey := providerCircuitKey(snap, spec.Model)
+		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: compactionTuningWith(snap, spec.Model), role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: roleCircuitKey, modelName: spec.Model}
 		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[spec.Model], outputReserve(snap.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), metered)
 		if err != nil {
 			return nil, err
@@ -367,8 +370,8 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	}
 	handlers = append(handlers,
 		&outputContinuationHistory{},
-		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model]},
-		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
+		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: providerCircuitKey(snap, spec.Model), modelName: spec.Model},
+		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, origins: origins, mcp: extensions.MCP, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
 	node := compose.ToolsNodeConfig{Tools: selected, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, spec.Tools)
 	child, err := deep.New(ctx, &deep.Config{

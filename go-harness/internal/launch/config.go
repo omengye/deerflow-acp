@@ -91,8 +91,9 @@ type runtimeDocument struct {
 		MaxActiveRuns          *int      `yaml:"max_active_runs"`
 		QueueTimeoutSeconds    *float64  `yaml:"queue_timeout_seconds"`
 		MemoryScope            string    `yaml:"memory_scope"`
-		PermissionMode         string    `yaml:"permission_mode"`
-		ToolAllowlist          *[]string `yaml:"tool_allowlist"`
+		PermissionMode         string                    `yaml:"permission_mode"`
+		PermissionRules        harness.PermissionRuleSet `yaml:"permission_rules"`
+		ToolAllowlist          *[]string                 `yaml:"tool_allowlist"`
 		ToolDenylist           []string  `yaml:"tool_denylist"`
 		GoalAutoContinue       bool      `yaml:"goal_auto_continue"`
 		RunTimeoutSeconds      *float64  `yaml:"run_timeout_seconds"`
@@ -306,6 +307,12 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		return result, fmt.Errorf("local_acp.permission_mode: %w", err)
 	}
 	cfg.PermissionMode = mode
+	if len(source.LocalACP.PermissionRules) > 0 {
+		if err := source.LocalACP.PermissionRules.Validate(); err != nil {
+			return result, fmt.Errorf("local_acp.permission_rules: %w", err)
+		}
+		cfg.PermissionRules = slices.Clone(source.LocalACP.PermissionRules)
+	}
 	policy := cfg.ToolPolicy
 	if source.LocalACP.ToolAllowlist != nil {
 		selected := configToolNames(*source.LocalACP.ToolAllowlist)

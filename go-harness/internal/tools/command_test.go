@@ -102,6 +102,42 @@ func TestCommandTerminalResultsAndUncertainRetention(t *testing.T) {
 	}
 }
 
+func TestCommandRejectsAmbiguousFieldsBeforeApprovalAndDispatch(t *testing.T) {
+	backend := &commandBackendFixture{}
+	bash, err := BashTool(backend, harness.SandboxPowerShell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute, err := CommandTool(backend, harness.SandboxPowerShell)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		command tool.InvokableTool
+		raw     string
+	}{
+		{bash, `{"command":"first","Command":"private-second"}`},
+		{bash, `{"Command":"private-second"}`},
+		{bash, `{"command":"first","command":"private-second"}`},
+		{bash, `{"command":"first","\u0063ommand":"private-second"}`},
+		{bash, `{"command":"first","\u0043ommand":"private-second"}`},
+		{execute, `{"script":"first","SCRIPT":"private-second"}`},
+		{execute, `{"script":"first","\u017fcript":"private-second"}`},
+		{execute, `{"script":"first","script":"private-second"}`},
+	} {
+		var invalid *harness.ToolArgumentError
+		if prepared, err := tc.command.(harness.ToolArgumentPreparer).PrepareToolArguments(t.Context(), tc.raw); prepared != "" || !errors.As(err, &invalid) || strings.Contains(err.Error(), "private-second") {
+			t.Errorf("unexpected preparation: %q %v", prepared, err)
+		}
+		if _, err := tc.command.InvokableRun(t.Context(), tc.raw); !errors.As(err, &invalid) || strings.Contains(err.Error(), "private-second") {
+			t.Errorf("unexpected dispatch: %v", err)
+		}
+	}
+	if backend.starts != 0 {
+		t.Fatalf("started %d commands", backend.starts)
+	}
+}
+
 func TestCommandCancellationJoinsBeforeReturning(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

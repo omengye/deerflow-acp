@@ -23,10 +23,9 @@ func (a *BackgroundInteractionAttempt) ResolvePolicyPermission(ctx context.Conte
 		}
 		if p.ToolName == "skill_edit" {
 			decision, handled = harness.RejectOnce, true
-		} else if req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly && !req.Session.TeamControlled() && !a.store.PermissionMode.RequiresToolPermission(p.ToolName, p.TrustedBuiltin) {
-			decision, handled = harness.AllowOnce, true
 		} else {
-			decision, handled = configuredPermission(req.Session, p)
+			policy := evaluatePermissionPolicy(a.store.PermissionMode, a.store.PermissionRules, req.Session, p)
+			decision, handled = policy.decision, policy.decision != ""
 		}
 		if !handled {
 			return nil

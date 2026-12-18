@@ -30,6 +30,17 @@ local_acp:
   queue_timeout_seconds: 0
   run_timeout_seconds: 0
   permission_mode: dangerous
+  # Optional fine-grained Deny > Ask > Allow rules layered over permission_mode.
+  # Supports tool (exact, wildcard, or mcp:<server>/<tool>), command_prefix,
+  # command_pattern (RE2 regex), and path_pattern (glob).
+  # permission_rules:
+  #   - action: deny
+  #     tool: bash
+  #     command_pattern: '(?i)(rm\s+-rf|Remove-Item.*-Recurse)'
+  #     note: Block recursive force deletion
+  #   - action: allow
+  #     tool: bash
+  #     command_pattern: '^git status$'
   memory_scope: workspace
   enable_bash: false
   tool_allowlist: null

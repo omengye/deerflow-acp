@@ -83,8 +83,16 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Older desktop clients can still submit the retired host output field.
+	// Older desktop clients can still submit the retired host output field
+	// or omit newly added optional runtime fields like permission_rules.
 	delete(runtime, "max_output_tokens")
+	if _, exists := runtime["permission_rules"]; !exists {
+		if existing := readObject(data, "local_acp")["permission_rules"]; existing != nil {
+			runtime["permission_rules"] = existing
+		} else {
+			runtime["permission_rules"] = []any{}
+		}
+	}
 	if err := validateRuntime(runtime, names); err != nil {
 		return nil, err
 	}

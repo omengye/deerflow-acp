@@ -38,6 +38,37 @@ func TestWorkspaceIOAndTraversal(t *testing.T) {
 	}
 }
 
+func TestWorkspacePermissionRejectsAmbiguousPath(t *testing.T) {
+	dir := testutil.CanonicalTempDir(t)
+	items, cleanup, err := WorkspaceFactory(t.Context(), harness.RunRequest{Session: harness.Session{CWD: dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	for _, item := range items {
+		info, err := item.Info(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Name != "write_file" {
+			continue
+		}
+		for _, args := range []string{
+			`{"path":"allowed","Path":"other","content":"sample"}`,
+			`{"path":"allowed","\u0070ath":"other","content":"sample"}`,
+		} {
+			if _, err := item.(tool.InvokableTool).InvokableRun(t.Context(), args); err == nil {
+				t.Fatal("ambiguous path was accepted")
+			}
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+			t.Fatalf("ambiguous request affected workspace: %v %v", files, err)
+		}
+		return
+	}
+	t.Fatal("missing write_file")
+}
+
 func TestRunKeepsPinnedWorkspaceDirectory(t *testing.T) {
 	base := testutil.CanonicalTempDir(t)
 	cwd := filepath.Join(base, "workspace")

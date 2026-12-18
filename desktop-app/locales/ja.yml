@@ -1053,6 +1053,58 @@ duration.two_units: "%{first} %{second}"
 usage.context_used: コンテキストウインドウを %{percent}% 使用（%{shortcut}）
 usage.shortcut: 使用状況（%{shortcut}）
 usage.context_window: コンテキストウインドウ
+usage.breakdown_title: コンテキスト内訳（推定）
+usage.bucket.system: システム指示・メモリ
+usage.bucket.skills: スキル
+usage.bucket.tools: 組み込みツール定義
+usage.bucket.mcp: MCP ツール定義
+usage.bucket.history: 会話履歴
+usage.bucket.tool_outputs: ツール出力
+usage.bucket.media: メディア
+usage.compaction_headroom: "約 %{threshold} で自動圧縮・残り %{remaining}"
+usage.compaction_due: "自動圧縮のしきい値（%{threshold}）に到達"
+usage.output_reserve: 出力・安全バッファ
+usage.mcp_hint: "MCP スキーマがコンテキストの %{percent}% を占有しています。未使用の MCP を無効化すると節約できます。"
+usage.scale_note: "上限到達後にローカル推定を %{scale}x に補正済み。"
+deerflow.failure.model_circuit_open: "モデルサービスで連続してエラーが発生したため、約 %{seconds} 秒間一時停止しています。完了済みのツール結果は保持されています。しばらくしてから再試行するか、別のモデルに切り替えてください。"
+deerflow.perm_rules.remembered_title: 記憶済みの許可
+deerflow.perm_rules.remembered_hint: 同じセッションで引数が同一の操作にのみ適用され、切断時に失効します。取り消しや全削除は即座に反映されます。永続的な許可は下にルールを追加してください。
+deerflow.perm_rules.refresh: 更新
+deerflow.perm_rules.clear_all: すべてクリア
+deerflow.perm_rules.revoke: 取り消し
+deerflow.perm_rules.revoked: 記憶済みの許可を取り消しました。
+deerflow.perm_rules.cleared: 記憶済みの許可をすべてクリアしました。
+deerflow.perm_rules.daemon_offline: ローカル DeerFlow サービスを起動すると記憶済みの許可を確認・取り消しできます。
+deerflow.perm_rules.remembered_empty: 記憶済みの許可はまだありません。
+deerflow.perm_rules.title: 詳細な権限ルール
+deerflow.perm_rules.hint: "優先順: 拒否 > 確認 > 許可。許可ルールは複合コマンドに一致せず、ルート・システム・ホーム直下では確認に降格されます。"
+deerflow.perm_rules.add_rule: ルールを追加
+deerflow.perm_rules.confirm_add: 下書きに追加
+deerflow.perm_rules.empty: カスタムルールはありません。モデル API を設定すればデフォルトのまま使えます。
+deerflow.perm_rules.action_deny: 拒否
+deerflow.perm_rules.action_ask: 確認
+deerflow.perm_rules.action_allow: 許可
+deerflow.perm_rules.tool_label: ツール（任意）
+deerflow.perm_rules.tool_placeholder: "例: bash、write_file、mcp:github/*"
+deerflow.perm_rules.cmd_prefix_label: コマンド接頭辞（任意）
+deerflow.perm_rules.cmd_prefix_placeholder: "例: git status"
+deerflow.perm_rules.path_pattern_label: パスグロブ（任意）
+deerflow.perm_rules.path_pattern_placeholder: "例: **/.env や docs/**/*.md"
+deerflow.perm_rules.cmd_pattern_label: コマンド正規表現（任意・上級）
+deerflow.perm_rules.cmd_pattern_placeholder: "例: (?i)rm\\s+-rf"
+deerflow.perm_rules.note_label: メモ（任意）
+deerflow.perm_rules.note_placeholder: このルールの簡単な説明
+deerflow.perm_rules.matcher_required: ツール、コマンド接頭辞、正規表現、パスのいずれか 1 つ以上を入力してください。
+deerflow.perm_rules.preset_deny_rm: + rm -rf を拒否
+deerflow.perm_rules.preset_ask_env: + .env 時に確認
+deerflow.perm_rules.preset_ask_git_push: + git push 時に確認
+deerflow.perm_rules.preset_allow_git_read: + 引数なしの git status を許可
+deerflow.perm_rules.preset_added: "%{count} 件のプリセットを追加しました。変更を保存すると反映されます。"
+deerflow.perm_rules.preset_exists: このプリセットはすでに追加されています。
+deerflow.perm_rules.summary_cmd_prefix: "コマンド接頭辞: %{value}"
+deerflow.perm_rules.summary_cmd_pattern: "コマンド正規表現: %{value}"
+deerflow.perm_rules.summary_path: "パス: %{value}"
+deerflow.perm_rules.summary_any: すべてのツール
 
 
 activity.background_shell: バックグラウンドシェル

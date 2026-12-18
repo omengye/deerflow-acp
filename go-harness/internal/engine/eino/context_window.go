@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode"
 
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
@@ -84,6 +85,114 @@ func estimateModelTokens(messages []*schema.Message, tools []*schema.ToolInfo) (
 		return 0, err
 	}
 	return estimatedTextTokens(encoded) + estimatedTextTokens(schemas) + int64(len(messages))*8 + images, nil
+}
+
+func isSkillToolName(name string) bool {
+	return name == "skill" || name == "read_skill_file" || name == "skill_inspect"
+}
+
+func splitSkillSystemInstruction(content string) (systemPart, skillPart string) {
+	for _, marker := range []string{"\n# Skills System", "# Skills System", "\n# Skill 系统", "# Skill 系统"} {
+		if idx := strings.Index(content, marker); idx >= 0 {
+			return content[:idx], content[idx:]
+		}
+	}
+	return content, ""
+}
+
+func estimateContextBreakdown(messages []*schema.Message, tools []*schema.ToolInfo, isMCPTool func(string) bool) (harness.ContextBreakdown, error) {
+	var breakdown harness.ContextBreakdown
+	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
+		encoded, mediaTokens, err := budgetMessageEncoding([]*schema.Message{msg})
+		if err != nil {
+			return harness.ContextBreakdown{}, err
+		}
+		msgTokens := estimatedTextTokens(encoded) + 8
+		breakdown.Media += mediaTokens
+		switch msg.Role {
+		case schema.System:
+			_, skillPart := splitSkillSystemInstruction(msg.Content)
+			if skillPart != "" {
+				skillTokens := min(msgTokens, estimatedTextTokens([]byte(skillPart)))
+				breakdown.Skills += skillTokens
+				breakdown.System += msgTokens - skillTokens
+			} else {
+				breakdown.System += msgTokens
+			}
+		case schema.Tool:
+			if isSkillToolName(msg.ToolName) {
+				breakdown.Skills += msgTokens
+			} else {
+				breakdown.ToolOutputs += msgTokens
+			}
+		default:
+			if msg.Role == schema.User && strings.HasPrefix(strings.TrimSpace(msg.Content), "<previously_loaded_skill_context>") {
+				breakdown.Skills += msgTokens
+			} else {
+				breakdown.History += msgTokens
+			}
+		}
+	}
+	for _, info := range tools {
+		if info == nil {
+			continue
+		}
+		raw, err := json.Marshal(info)
+		if err != nil {
+			return harness.ContextBreakdown{}, err
+		}
+		tokens := estimatedTextTokens(raw)
+		switch {
+		case isSkillToolName(info.Name):
+			breakdown.Skills += tokens
+		case (isMCPTool != nil && isMCPTool(info.Name)) || (info.Extra != nil && info.Extra["mcp"] != nil):
+			breakdown.MCPToolSchemas += tokens
+		default:
+			breakdown.ToolSchemas += tokens
+		}
+	}
+	return breakdown, nil
+}
+
+type contextSnapshot struct {
+	breakdown           harness.ContextBreakdown
+	compactionThreshold int64
+	outputReserve       int64
+	estimateScale       float64
+	valid               bool
+}
+
+type contextUsageCapture struct {
+	mu   sync.Mutex
+	last contextSnapshot
+}
+
+func (c *contextUsageCapture) record(s contextSnapshot) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.last = s
+	c.mu.Unlock()
+}
+
+func (c *contextUsageCapture) snapshot() (contextSnapshot, bool) {
+	if c == nil {
+		return contextSnapshot{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.last, c.last.valid
+}
+
+func contextOutputReserve(window, outputLimit int) int64 {
+	if window <= 0 {
+		return int64(max(0, outputLimit))
+	}
+	return int64(min(max(0, outputLimit), window/2) + max(16, window/50))
 }
 
 func outputReserve(limit int, settings harness.AgentModelSettings) int {

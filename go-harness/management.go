@@ -301,6 +301,8 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		return c.managementPendingMemory(ctx, request)
 	case "memory.get", "memory.edit", "memory.delete", "memory.promote":
 		return c.managementMemory(ctx, request)
+	case "permissions.remembered.list", "permissions.remembered.delete", "permissions.remembered.clear":
+		return c.managementPermissions(ctx, request)
 	case "session.delete":
 		if len(request.Fields) != 2 {
 			return nil, managementInvalid("session delete requires only session_id")

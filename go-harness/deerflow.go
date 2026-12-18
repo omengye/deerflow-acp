@@ -104,6 +104,9 @@ type Config struct {
 	// PermissionMode follows local_acp.permission_mode when set. Empty keeps
 	// the original Go SDK behavior for existing embedders.
 	PermissionMode harness.PermissionMode
+	// PermissionRules layers fine-grained Deny > Ask > Allow rules over
+	// PermissionMode (matching tools, MCP origins, command prefix/regex, paths).
+	PermissionRules harness.PermissionRuleSet
 	// BackgroundWorkers bounds concurrent native background attempts. Zero uses
 	// four workers. Native Eino sessions expose delegation when subagents are on.
 	BackgroundWorkers int
@@ -257,6 +260,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		return nil, fmt.Errorf("%w: invalid run queue limits", harness.ErrInvalidInput)
 	}
 	if err := cfg.PermissionMode.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+	}
+	if err := cfg.PermissionRules.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
 	}
 	if err := cfg.ToolPolicy.Validate(); err != nil {
@@ -793,7 +799,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
-		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
+		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
 		if err != nil {
 			return nil, err
 		}
@@ -804,6 +810,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	}
 	liveService = service
 	service.PermissionMode = cfg.PermissionMode
+	service.PermissionRules = slices.Clone(cfg.PermissionRules)
 	service.CredentialVault = cfg.secretVault
 	if len(cfg.ACPAgents) > 0 {
 		service.ExternalPromptPending = func(ctx context.Context, owner, sessionID, agent string) (harness.ExternalPromptState, error) {

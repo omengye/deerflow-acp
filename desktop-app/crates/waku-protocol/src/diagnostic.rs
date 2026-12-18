@@ -155,6 +155,7 @@ diagnostics! {
     Conflict => "deerflow.failure.conflict",
     ModelResponse => "deerflow.failure.model_response",
     ModelTransport => "deerflow.failure.model_transport",
+    ModelCircuitOpen { seconds } => "deerflow.failure.model_circuit_open",
     CheckpointSize => "deerflow.failure.checkpoint_size",
     CheckpointInvalid => "deerflow.failure.checkpoint_invalid",
     CheckpointSave => "deerflow.failure.checkpoint_save",

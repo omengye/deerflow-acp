@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/toolargs"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
@@ -34,17 +34,13 @@ func inferTool[T, D any](name, description string, invoke utils.InvokeFunc[T, D]
 	}
 	inner, err := utils.InferTool(name, description, wrapped, utils.WithUnmarshalArguments(func(_ context.Context, raw string) (any, error) {
 		var input T
-		if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		if _, ok := toolargs.Object([]byte(raw)); !ok {
 			return nil, harness.MarkToolNotExecuted(errors.New("tool input must be exactly one JSON object"))
 		}
 		decoder := json.NewDecoder(strings.NewReader(raw))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&input); err != nil {
 			return nil, harness.MarkToolNotExecuted(err)
-		}
-		var extra any
-		if err := decoder.Decode(&extra); err != io.EOF {
-			return nil, harness.MarkToolNotExecuted(errors.New("tool input must be exactly one JSON object"))
 		}
 		return input, nil
 	}))

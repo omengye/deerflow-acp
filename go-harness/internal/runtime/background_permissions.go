@@ -22,8 +22,9 @@ type BackgroundInteractionFence func(context.Context, *sql.Tx, background.TaskSc
 type BackgroundInteractionStore struct {
 	store          *Store
 	authorizer     background.Authorizer
-	Assets         *assets.Store          // configure before sharing with workers
-	PermissionMode harness.PermissionMode // immutable host policy, set before workers start
+	Assets          *assets.Store             // configure before sharing with workers
+	PermissionMode  harness.PermissionMode    // immutable host policy, set before workers start
+	PermissionRules harness.PermissionRuleSet // immutable host fine-grained rules, set before workers start
 }
 
 func NewBackgroundInteractionStore(ctx context.Context, store *Store, authorizer background.Authorizer) (*BackgroundInteractionStore, error) {

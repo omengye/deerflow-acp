@@ -126,12 +126,17 @@ func (f *backgroundPermissionFixture) open(t *testing.T) {
 }
 func (f *backgroundPermissionFixture) pending(t *testing.T, call string, toolName ...string) {
 	t.Helper()
-	ctx := context.Background()
 	name := "write_file"
 	if len(toolName) > 0 {
 		name = toolName[0]
 	}
-	p := harness.PermissionRequest{ID: f.binding.TaskID + "/" + call, SessionID: f.binding.ChildSessionID, RunID: f.binding.TaskID, ConfigVersion: f.binding.ConfigVersion, ToolCallID: call, ToolName: name, Arguments: json.RawMessage("{ \"path\": \"report.txt\",\n \"content\": \"private content\" }")}
+	f.pendingTool(t, call, name, "", "")
+}
+
+func (f *backgroundPermissionFixture) pendingTool(t *testing.T, call, name, server, original string) {
+	t.Helper()
+	ctx := t.Context()
+	p := harness.PermissionRequest{MCPServer: server, MCPTool: original, ID: f.binding.TaskID + "/" + call, SessionID: f.binding.ChildSessionID, RunID: f.binding.TaskID, ConfigVersion: f.binding.ConfigVersion, ToolCallID: call, ToolName: name, Arguments: json.RawMessage("{ \"path\": \"report.txt\",\n \"content\": \"private content\" }")}
 	if err := f.attempt.Publish(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: call, ToolName: p.ToolName, Status: "pending", Arguments: p.Arguments}); err != nil {
 		t.Fatal(err)
 	}
@@ -171,6 +176,27 @@ func (f *backgroundPermissionFixture) resume(request harness.TaskApproval) error
 	ctx = context.WithValue(ctx, backgroundPermissionGrantKey{}, grant)
 	_, err = f.tasks.Resume(ctx, &bt.ResumeRequest{TaskID: f.binding.TaskID, ExpectedVersion: request.TaskVersion, Data: grant.Data})
 	return err
+}
+
+func TestBackgroundPermissionGrantBindsMCPOrigin(t *testing.T) {
+	f := newBackgroundPermissionFixture(t)
+	f.pendingTool(t, "one", "mcp_files_write", "files", "write")
+	if err := f.wait(t); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.resume(f.approval(harness.AllowOnce)); err != nil {
+		t.Fatal(err)
+	}
+	f.open(t)
+	p := f.requests[0]
+	grant := f.attempt.Hooks().Targets["native/one"].GrantID
+	p.MCPServer = "other"
+	if _, err := f.attempt.ResolvePermission(t.Context(), p, f.intents[0], grant); !errors.Is(err, harness.ErrExecutionConflict) {
+		t.Fatalf("accepted a changed MCP server: %v", err)
+	}
+	if d, err := f.attempt.ResolvePermission(t.Context(), f.requests[0], f.intents[0], grant); err != nil || d != harness.AllowOnce {
+		t.Fatalf("valid grant rejected: %s %v", d, err)
+	}
 }
 
 func TestBackgroundPermissionParallelNativeTargetsAndOneUseGrants(t *testing.T) {

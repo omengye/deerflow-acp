@@ -697,6 +697,10 @@ impl Waku {
             DriverEvent::UsageUpdated {
                 context_tokens,
                 context_window,
+                compaction_threshold,
+                output_reserve,
+                estimate_scale,
+                breakdown,
             } => {
                 // Meta about the conversation, not turn output: it applies
                 // even while a rewound or cancelled turn's tail drains.
@@ -707,6 +711,18 @@ impl Waku {
                     }
                     if let Some(window) = context_window {
                         usage.window = Some(window);
+                    }
+                    if let Some(threshold) = compaction_threshold {
+                        usage.compaction_threshold = Some(threshold);
+                    }
+                    if let Some(reserve) = output_reserve {
+                        usage.output_reserve = Some(reserve);
+                    }
+                    if let Some(scale) = estimate_scale {
+                        usage.estimate_scale = Some(scale);
+                    }
+                    if let Some(detail) = breakdown {
+                        usage.breakdown = Some(detail);
                     }
                     self.state.mark_session_dirty(session_id);
                 }

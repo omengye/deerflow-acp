@@ -128,10 +128,14 @@ rewind keep their stricter history checks: pending, started or uncertain receipt
 can still block those operations even after ordinary conversation can continue.
 
 Native workspace tools provide read, list, search, write, and edit. Plan and
-read_only modes expose trusted local read tools without prompts. Other modes
-follow the configured ask/allow_always/reject_always approval policy. An
-`allow_always` decision applies only to identical tool arguments in that session
-and connection. `os.Root` constrains file operations including symlink traversal.
+read_only modes allow trusted local reads by default. Fine-grained
+`local_acp.permission_rules` apply in deny, ask, then allow order. A rule cannot
+override session restrictions. An ask rule requires a fresh, one-use decision.
+An `allow_always` reply applies only to identical calls from the same tool
+origin in that session, workspace and connection. Changing session settings,
+revoking the approval or disconnecting clears it. To grant lasting access,
+configure an explicit rule. `os.Root` constrains file operations including
+symlink traversal.
 Command execution is disabled by default. Explicit command providers include
 local argv, PowerShell, WSL2 and Docker; both executables share
 `--sandbox-provider`, allowlists and resource limits. Local shells and WSL2 have

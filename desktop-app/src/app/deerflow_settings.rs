@@ -27,6 +27,7 @@ mod model_metadata_logic;
 mod models_dev;
 mod provider_metadata;
 mod network;
+mod permission_rules;
 mod provider_editor;
 pub(super) mod presentation;
 mod readiness;
@@ -268,6 +269,7 @@ pub(super) struct DeerFlowSettings {
     show_more: bool,
     readiness: Option<Value>,
     mcp: mcp_editor::Editor,
+    permission_rules: permission_rules::PermissionRulesEditor,
     selected_external_agent: usize,
     fields: Vec<Field>,
     input_text: Vec<String>,
@@ -369,6 +371,7 @@ impl DeerFlowSettings {
             show_more: false,
             readiness: None,
             mcp: mcp_editor::Editor::new(window, cx),
+            permission_rules: permission_rules::PermissionRulesEditor::new(window, cx),
             selected_external_agent: 0,
             fields: Vec::new(),
             input_text: vec![String::new(); FIELD_COUNT],
@@ -1355,8 +1358,14 @@ impl Waku {
                         {
                             this.deerflow_settings.skill_browser.invalidate();
                             this.deerflow_settings.confirm_manage = None;
+                            this.deerflow_settings.permission_rules.remembered_loaded = false;
                         }
                         this.deerflow_settings.set_status(status);
+                        if this.deerflow_settings.section == Section::Tools
+                            && !this.deerflow_settings.permission_rules.remembered_loaded
+                        {
+                            this.deerflow_load_remembered_permissions(cx);
+                        }
                         if reload_skills {
                             this.deerflow_queue_skill_center(cx);
                         }
@@ -1767,6 +1776,11 @@ impl Waku {
         self.deerflow_settings.search_target = None;
         self.deerflow_settings.search_key = None;
         self.deerflow_rebind(cx);
+        if section == Section::Tools
+            && !self.deerflow_settings.permission_rules.remembered_loaded
+        {
+            self.deerflow_load_remembered_permissions(cx);
+        }
         cx.notify();
     }
 
@@ -2984,6 +2998,7 @@ impl Waku {
             }
             Section::Tools => {
                 content = content
+                    .child(self.render_deerflow_permission_rules(theme, cx))
                     .child(self.render_deerflow_tools(theme, cx))
                     .child(df_button(
                         "df-tools-mcp",
@@ -3677,6 +3692,20 @@ impl Waku {
                 } else if operation == "memory.promote" {
                     self.deerflow_settings.notice =
                         Some(crate::i18n::label("deerflow.history.promoted").into());
+                }
+            }
+            "permissions.remembered.list"
+            | "permissions.remembered.delete"
+            | "permissions.remembered.clear" => {
+                self.deerflow_settings.permission_rules.remembered =
+                    data["rules"].as_array().cloned().unwrap_or_default();
+                self.deerflow_settings.permission_rules.remembered_loaded = true;
+                if operation == "permissions.remembered.delete" {
+                    self.deerflow_settings.notice =
+                        Some(crate::i18n::label("deerflow.perm_rules.revoked").into());
+                } else if operation == "permissions.remembered.clear" {
+                    self.deerflow_settings.notice =
+                        Some(crate::i18n::label("deerflow.perm_rules.cleared").into());
                 }
             }
             _ => self.deerflow_settings.notice = Some(crate::i18n::label("common.completed_action").into()),
@@ -4614,6 +4643,7 @@ impl Waku {
             "runtime"
                 if [
                     "/runtime/permission_mode",
+                    "/runtime/permission_rules",
                     "/runtime/tool_allowlist",
                     "/runtime/tool_denylist",
                     "/runtime/enable_bash",

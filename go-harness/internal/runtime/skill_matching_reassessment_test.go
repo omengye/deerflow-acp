@@ -592,7 +592,7 @@ func TestSkillLearningMatchingReassessmentSharedSourcesAndAutomaticPublication(t
 			if err := e.ConfigureBehavior(evaluator, harness.SkillBehaviorOptions{Suites: []harness.SkillBehaviorSuite{autoPatchLearningSuite()}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+			if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			discoveries := experienceDiscoveries(t, e)

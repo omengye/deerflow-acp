@@ -777,16 +777,62 @@ pub struct AgentTurn {
     pub checkpoint: Option<Checkpoint>,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Disjoint token estimates for the major categories inside the latest lead
+/// model request's input context.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBreakdown {
+    #[serde(default)]
+    pub system: u64,
+    #[serde(default)]
+    pub skills: u64,
+    #[serde(default)]
+    pub tool_schemas: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mcp_tool_schemas: u64,
+    #[serde(default)]
+    pub history: u64,
+    #[serde(default)]
+    pub tool_outputs: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub media: u64,
+}
+
+impl ContextBreakdown {
+    pub fn total(self) -> u64 {
+        self.system
+            .saturating_add(self.skills)
+            .saturating_add(self.tool_schemas)
+            .saturating_add(self.mcp_tool_schemas)
+            .saturating_add(self.history)
+            .saturating_add(self.tool_outputs)
+            .saturating_add(self.media)
+    }
+}
+
 /// How full the provider's context window is, from the latest main-thread
 /// model call. `tokens` is prompt + cache + output of that call; `window` is
 /// the model's context size, which the provider only reports once a turn
 /// settles — `None` means "not known yet", and the meter degrades to a bare
 /// token count.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_reserve: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<ContextBreakdown>,
 }
 
 /// A resumable conversation discovered in a provider CLI's own history.
@@ -1994,6 +2040,10 @@ pub enum DriverEvent {
     UsageUpdated {
         context_tokens: Option<u64>,
         context_window: Option<u64>,
+        compaction_threshold: Option<u64>,
+        output_reserve: Option<u64>,
+        estimate_scale: Option<f64>,
+        breakdown: Option<ContextBreakdown>,
     },
     /// The provider explicitly returned the cancelled stop reason.
     TurnCancelled,

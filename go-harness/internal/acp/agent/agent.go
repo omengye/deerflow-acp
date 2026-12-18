@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +139,7 @@ func mapError(err error) (mapped error) {
 	var compaction *harness.CompactionError
 	var imageFailure *harness.ImageGenerationError
 	var mcpSetup *harness.MCPSetupError
+	var circuitOpen *harness.ProviderCircuitOpenError
 	if errors.As(err, &p) {
 		return err
 	}
@@ -206,6 +208,22 @@ func mapError(err error) (mapped error) {
 			return err
 		}
 		return &protocol.Error{Code: -32027, Message: "模型服务请求受到限流，本轮已停止。请稍后重试或切换模型；已完成的工具结果已保留，请检查结果后再继续。", Data: map[string]any{"kind": "model_rate_limited", "automaticReplay": false}}
+	case errors.As(err, &circuitOpen):
+		var persistence interface{ PersistenceFailure() bool }
+		if errors.As(err, &persistence) && persistence.PersistenceFailure() {
+			return err
+		}
+		retrySeconds := max(1, int(math.Ceil(circuitOpen.RetryAfter.Seconds())))
+		return &protocol.Error{
+			Code:    -32036,
+			Message: fmt.Sprintf("模型服务连续故障，已触发短期熔断保护（约 %d 秒后自动探测恢复）。已完成的工具结果已保留，可稍后重试或切换其他模型。", retrySeconds),
+			Data: map[string]any{
+				"kind":              "provider_circuit_open",
+				"model":             circuitOpen.Model,
+				"retryAfterSeconds": retrySeconds,
+				"automaticReplay":   false,
+			},
+		}
 	case errors.Is(err, harness.ErrModelUnavailable):
 		var persistence interface{ PersistenceFailure() bool }
 		if errors.As(err, &persistence) && persistence.PersistenceFailure() {
@@ -686,6 +704,22 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 			return nil
 		}
 		update = map[string]any{"sessionUpdate": "usage_update", "size": e.ContextUsage.Size, "used": e.ContextUsage.Used}
+		deerflowMeta := map[string]any{}
+		if e.ContextUsage.CompactionThreshold > 0 {
+			deerflowMeta["compactionThreshold"] = e.ContextUsage.CompactionThreshold
+		}
+		if e.ContextUsage.OutputReserve > 0 {
+			deerflowMeta["outputReserve"] = e.ContextUsage.OutputReserve
+		}
+		if e.ContextUsage.EstimateScale > 1 {
+			deerflowMeta["estimateScale"] = e.ContextUsage.EstimateScale
+		}
+		if e.ContextUsage.Breakdown != nil {
+			deerflowMeta["breakdown"] = e.ContextUsage.Breakdown
+		}
+		if len(deerflowMeta) > 0 {
+			update["_meta"] = map[string]any{"deerflow": deerflowMeta}
+		}
 	case "plan_update":
 		entries := make([]acp.PlanEntry, 0, len(e.Plan))
 		for _, item := range e.Plan {
@@ -910,8 +944,10 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 	if enrollmentOnly && enrollment == nil {
 		return harness.AllowOnce, nil
 	}
-	if explicit || enrollment != nil {
+	if p.OnceOnly || explicit || enrollment != nil {
 		options = []map[string]string{options[0], options[2]}
+	}
+	if explicit || enrollment != nil {
 		detail := "本次凭据授权 · " + p.ToolName + "\n"
 		if enrollment != nil {
 			detail = "填写本次调用缺少的服务凭据 · " + p.ToolName + "\n"
@@ -970,7 +1006,7 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 			return harness.RejectOnce, err
 		}
 	}
-	if (explicit || enrollment != nil) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
+	if (p.OnceOnly || explicit || enrollment != nil) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
 		return harness.RejectOnce, harness.ErrPermissionDenied
 	}
 	switch decision {

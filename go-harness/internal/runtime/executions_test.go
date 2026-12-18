@@ -77,12 +77,17 @@ func newExecutionFixture(t *testing.T) *executionFixture {
 }
 func (f *executionFixture) pending(t *testing.T) {
 	t.Helper()
+	f.pendingTool(t, "write_file", "", "")
+}
+
+func (f *executionFixture) pendingTool(t *testing.T, name, server, original string) {
+	t.Helper()
 	ctx := context.Background()
-	e := harness.RunEvent{SessionID: f.req.Session.ID, RunID: f.req.RunID, Kind: "tool_start", ToolCallID: "write", ToolName: "write_file", Status: "pending", Arguments: json.RawMessage(`{"path":"report.txt","content":"approved content"}`)}
+	e := harness.RunEvent{SessionID: f.req.Session.ID, RunID: f.req.RunID, Kind: "tool_start", ToolCallID: "write", ToolName: name, Status: "pending", Arguments: json.RawMessage(`{"path":"report.txt","content":"approved content"}`)}
 	if _, err := f.s.Append(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	f.permission = harness.PermissionRequest{SessionID: f.req.Session.ID, RunID: f.req.RunID, ConfigVersion: f.req.Session.ConfigVersion, ToolCallID: e.ToolCallID, ToolName: e.ToolName, Arguments: e.Arguments}
+	f.permission = harness.PermissionRequest{MCPServer: server, MCPTool: original, SessionID: f.req.Session.ID, RunID: f.req.RunID, ConfigVersion: f.req.Session.ConfigVersion, ToolCallID: e.ToolCallID, ToolName: e.ToolName, Arguments: e.Arguments}
 	mustExecutionTx(t, f, func(tx *sql.Tx) error {
 		var err error
 		f.intent, err = f.s.RecordPermissionIntentTx(ctx, tx, f.lease, f.permission)
@@ -593,6 +598,31 @@ func TestExecutionManifestBindsEarlierSummaryReplacement(t *testing.T) {
 	if !errors.Is(err, harness.ErrExecutionUnresumable) {
 		t.Fatalf("changed summary accepted: %v", err)
 	}
+}
+
+func TestExecutionPermissionGrantBindsMCPOrigin(t *testing.T) {
+	f := newExecutionFixture(t)
+	f.pendingTool(t, "mcp_files_write", "files", "write")
+	f.suspend(t)
+	lease := f.resume(t, "owner")
+	grant := f.grant(t, lease)
+	for _, edit := range []func(*harness.PermissionRequest){
+		func(p *harness.PermissionRequest) { p.MCPServer = "other" },
+		func(p *harness.PermissionRequest) { p.MCPTool = "other" },
+		func(p *harness.PermissionRequest) { p.MCPServer, p.MCPTool = "", "" },
+		func(p *harness.PermissionRequest) { p.TrustedBuiltin = true },
+	} {
+		p := f.permission
+		edit(&p)
+		err := executionTx(t.Context(), f.s, func(tx *sql.Tx) error {
+			_, err := f.s.ValidatePermissionGrantTx(t.Context(), tx, lease, grant, p)
+			return err
+		})
+		if !errors.Is(err, harness.ErrExecutionConflict) {
+			t.Fatalf("accepted a changed tool origin: %v", err)
+		}
+	}
+	mustExecutionTx(t, f, func(tx *sql.Tx) error { return f.dispatch(tx, lease, grant) })
 }
 
 func TestExecutionBrokerRejectsForgedIdentityAndConfigDrift(t *testing.T) {

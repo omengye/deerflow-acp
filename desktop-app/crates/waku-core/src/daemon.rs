@@ -1450,11 +1450,19 @@ fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::UsageUpdated {
             context_tokens,
             context_window,
+            compaction_threshold,
+            output_reserve,
+            estimate_scale,
+            breakdown,
         } => (
             "usageUpdated",
             json!({
                 "contextTokens": context_tokens,
                 "contextWindow": context_window,
+                "compactionThreshold": compaction_threshold,
+                "outputReserve": output_reserve,
+                "estimateScale": estimate_scale,
+                "breakdown": breakdown,
             }),
         ),
         DriverEvent::TurnCancelled => ("turnFinished", json!({"success": true, "cancelled": true})),
@@ -1565,6 +1573,10 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
             DriverEvent::UsageUpdated {
                 context_tokens: usage.context_tokens,
                 context_window: usage.context_window,
+                compaction_threshold: usage.compaction_threshold,
+                output_reserve: usage.output_reserve,
+                estimate_scale: usage.estimate_scale,
+                breakdown: usage.breakdown,
             }
         }
         "turnFinished" => {
@@ -1641,6 +1653,14 @@ struct RejectedSteerWire {
 struct UsageWire {
     context_tokens: Option<u64>,
     context_window: Option<u64>,
+    #[serde(default)]
+    compaction_threshold: Option<u64>,
+    #[serde(default)]
+    output_reserve: Option<u64>,
+    #[serde(default)]
+    estimate_scale: Option<f64>,
+    #[serde(default)]
+    breakdown: Option<crate::model::ContextBreakdown>,
 }
 
 #[derive(Deserialize)]

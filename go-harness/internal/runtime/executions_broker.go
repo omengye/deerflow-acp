@@ -18,6 +18,18 @@ type PermissionGrant struct {
 	Decision      harness.PermissionDecision
 }
 
+// Match the constructor and any pinned MCP origin as well as the exposed
+// name. Checkpoints predating MCP metadata only recorded the exposed name.
+func samePermissionTool(saved, current harness.PermissionRequest) bool {
+	if saved.ToolName != current.ToolName || saved.TrustedBuiltin != current.TrustedBuiltin {
+		return false
+	}
+	if saved.MCPServer == "" && saved.MCPTool == "" {
+		return true
+	}
+	return saved.MCPServer == current.MCPServer && saved.MCPTool == current.MCPTool
+}
+
 // RawMessage marshaling compacts JSON. Keep exact original argument bytes
 // independently because receipt authorization binds those bytes, not merely
 // an equivalent JSON value.
@@ -92,7 +104,7 @@ func (s *Store) RecordPermissionIntentTx(ctx context.Context, tx *sql.Tx, lease 
 		if err = decodeExecutionPermission(oldRequest, &old); err != nil {
 			return descriptor, err
 		}
-		if state != "pending" || old.SessionID != p.SessionID || old.RunID != p.RunID || old.ConfigVersion != p.ConfigVersion || old.ToolName != p.ToolName || executionDigest(old.Arguments) != executionDigest(p.Arguments) || (p.ID != "" && p.ID != old.ID) {
+		if state != "pending" || old.SessionID != p.SessionID || old.RunID != p.RunID || old.ConfigVersion != p.ConfigVersion || !samePermissionTool(old, p) || executionDigest(old.Arguments) != executionDigest(p.Arguments) || (p.ID != "" && p.ID != old.ID) {
 			return descriptor, harness.ErrExecutionConflict
 		}
 		err = json.Unmarshal(oldDescriptor, &descriptor)
@@ -251,7 +263,7 @@ func (s *Store) ValidatePermissionGrantTx(ctx context.Context, tx *sql.Tx, lease
 	if err != nil {
 		return "", err
 	}
-	if state != "pending" || version != grant.IntentVersion || saved.SessionID != p.SessionID || saved.RunID != p.RunID || saved.ToolCallID != p.ToolCallID || saved.ToolName != p.ToolName || saved.ConfigVersion != p.ConfigVersion || executionDigest(saved.Arguments) != executionDigest(p.Arguments) {
+	if state != "pending" || version != grant.IntentVersion || saved.SessionID != p.SessionID || saved.RunID != p.RunID || saved.ToolCallID != p.ToolCallID || !samePermissionTool(saved, p) || saved.ConfigVersion != p.ConfigVersion || executionDigest(saved.Arguments) != executionDigest(p.Arguments) {
 		return "", harness.ErrExecutionConflict
 	}
 	receipt, err := readReceipt(ctx, tx, p.SessionID, p.RunID, p.ToolCallID)

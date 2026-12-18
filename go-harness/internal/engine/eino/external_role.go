@@ -51,10 +51,13 @@ func (e *Engine) externalRoleAgent(ctx context.Context, name string, job *Extern
 	}
 	turn := &externalDispatch{call: schema.ToolCall{ID: "acp-" + resources.request.RunID, Type: "function", Function: schema.FunctionCall{Name: toolName, Arguments: string(args)}}}
 	policy := &harness.ToolPolicy{Allowlist: []string{toolName}}
+	session := resources.request.Session
 	middleware := &toolMiddleware{
 		sink: resources.sink, io: lifecycle, budget: resources.budget, policy: policy, disallowSecrets: true,
 		permissionMode: e.config.PermissionMode, trusted: map[string]bool{toolName: true}, protected: map[string]bool{toolName: e.config.PermissionMode.RequiresToolPermission(toolName, true)},
-		externalRole: job,
+		permissionRules: e.config.PermissionRules, workspace: session.CWD,
+		teamControlled: session.TeamControlled(), readOnly: session.Mode == "plan" || session.ApprovalMode == harness.ApprovalReadOnly,
+		permissions: resources.permissions, externalRole: job,
 	}
 	return adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name: name, Description: "Delegate the approved instruction to the configured external ACP agent.",

@@ -272,9 +272,220 @@ fn usage_panel(
                             .child(SharedString::from(value)),
                     ),
             )
-            .child(meter_bar(&theme, percent.unwrap_or(0.0))),
+            .child(context_bar(&theme, usage, percent.unwrap_or(0.0))),
     );
+
+    if let Some(breakdown) = usage.breakdown.filter(|item| item.total() > 0) {
+        let rows = breakdown_rows(&theme, usage, breakdown);
+        let mut section = div()
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(sp(11.5))
+                    .text_color(theme.text_tertiary)
+                    .child(tr!("usage.breakdown_title")),
+            );
+        for row in &rows {
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(sp(12.0))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().flex_none().bg(row.color))
+                    .child(div().text_color(theme.text_secondary).child(row.label.clone()))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(format!(
+                                "{} ({:.0}%)",
+                                format_tokens(row.tokens),
+                                row.share_percent
+                            ))),
+                    ),
+            );
+        }
+        if let Some(reserve) = usage.output_reserve.filter(|value| *value > 0) {
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(sp(11.5))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().flex_none().bg(theme.border_strong))
+                    .child(div().text_color(theme.text_tertiary).child(tr!("usage.output_reserve")))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(format_tokens(reserve))),
+                    ),
+            );
+        }
+        if let Some(mcp_percent) = mcp_overhead_percent(usage, breakdown) {
+            section = section.child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(sp(11.5))
+                    .text_color(theme.warning)
+                    .child(SharedString::from(tr!(
+                        "usage.mcp_hint",
+                        percent = format!("{mcp_percent:.0}")
+                    ))),
+            );
+        }
+        panel = panel.child(section);
+    }
+
+    if let Some(threshold) = usage.compaction_threshold.filter(|value| *value > 0) {
+        let effective_used = usage.tokens;
+        let (label, color) = if effective_used >= threshold {
+            (
+                tr!("usage.compaction_due", threshold = format_tokens(threshold)),
+                theme.warning,
+            )
+        } else {
+            let remaining = threshold.saturating_sub(effective_used);
+            let warn = remaining <= threshold / 5;
+            (
+                tr!(
+                    "usage.compaction_headroom",
+                    threshold = format_tokens(threshold),
+                    remaining = format_tokens(remaining)
+                ),
+                if warn { theme.warning } else { theme.text_tertiary },
+            )
+        };
+        panel = panel.child(
+            div()
+                .pt(px(6.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_size(sp(11.5)).text_color(color).child(SharedString::from(label)))
+                .when_some(usage.estimate_scale.filter(|scale| *scale > 1.0), |el, scale| {
+                    el.child(
+                        div()
+                            .text_size(sp(11.0))
+                            .text_color(theme.text_tertiary)
+                            .child(SharedString::from(tr!(
+                                "usage.scale_note",
+                                scale = format!("{scale:.2}")
+                            ))),
+                    )
+                }),
+        );
+    }
+
     panel.into_any_element()
+}
+
+struct BreakdownRow {
+    label: SharedString,
+    tokens: u64,
+    share_percent: f64,
+    color: Hsla,
+}
+
+fn breakdown_rows(
+    theme: &Theme,
+    usage: ContextUsage,
+    breakdown: waku_protocol::model::ContextBreakdown,
+) -> Vec<BreakdownRow> {
+    let total = breakdown.total().max(1);
+    let denom = usage
+        .window
+        .filter(|window| *window > 0)
+        .unwrap_or(total)
+        .max(1);
+    let palette = [
+        (tr!("usage.bucket.system"), breakdown.system, theme.gauge),
+        (tr!("usage.bucket.skills"), breakdown.skills, theme.accent),
+        (tr!("usage.bucket.tools"), breakdown.tool_schemas, theme.success),
+        (tr!("usage.bucket.mcp"), breakdown.mcp_tool_schemas, theme.warning),
+        (tr!("usage.bucket.history"), breakdown.history, theme.code_text),
+        (tr!("usage.bucket.tool_outputs"), breakdown.tool_outputs, theme.favorite),
+        (tr!("usage.bucket.media"), breakdown.media, theme.danger),
+    ];
+    palette
+        .into_iter()
+        .filter(|(_, tokens, _)| *tokens > 0)
+        .map(|(label, tokens, color)| BreakdownRow {
+            label: SharedString::from(label),
+            tokens,
+            share_percent: (tokens as f64 * 100.0 / denom as f64).min(100.0),
+            color,
+        })
+        .collect()
+}
+
+fn mcp_overhead_percent(
+    usage: ContextUsage,
+    breakdown: waku_protocol::model::ContextBreakdown,
+) -> Option<f64> {
+    if breakdown.mcp_tool_schemas == 0 {
+        return None;
+    }
+    let total = breakdown.total().max(1);
+    let share_of_input = breakdown.mcp_tool_schemas as f64 * 100.0 / total as f64;
+    if let Some(window) = usage.window.filter(|window| *window > 0) {
+        let share_of_window = breakdown.mcp_tool_schemas as f64 * 100.0 / window as f64;
+        if share_of_window >= 10.0 || (usage.tokens * 2 >= window && share_of_input >= 20.0) {
+            return Some(share_of_window.max(1.0).min(100.0));
+        }
+        return None;
+    }
+    if share_of_input >= 20.0 {
+        Some(share_of_input.min(100.0))
+    } else {
+        None
+    }
+}
+
+fn context_bar(theme: &Theme, usage: ContextUsage, percent: f64) -> Div {
+    let Some(breakdown) = usage.breakdown.filter(|item| item.total() > 0) else {
+        return meter_bar(theme, percent);
+    };
+    let rows = breakdown_rows(theme, usage, breakdown);
+    if rows.is_empty() {
+        return meter_bar(theme, percent);
+    }
+    let total_fraction = (percent / 100.0).clamp(0.0, 1.0) as f32;
+    let total_fraction = if total_fraction > 0.0 {
+        total_fraction.max(0.015)
+    } else {
+        0.0
+    };
+    let breakdown_total = breakdown.total().max(1) as f32;
+    let mut track = div()
+        .h(px(4.0))
+        .w_full()
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(theme.overlay_strong)
+        .flex()
+        .items_center();
+    let mut remaining = total_fraction;
+    for row in rows {
+        if remaining <= 0.0 {
+            break;
+        }
+        let seg_fraction = ((row.tokens as f32 / breakdown_total) * total_fraction)
+            .max(0.008)
+            .min(remaining);
+        remaining = (remaining - seg_fraction).max(0.0);
+        track = track.child(div().h_full().w(relative(seg_fraction)).bg(row.color));
+    }
+    track
 }
 
 fn meter_bar(theme: &Theme, percent: f64) -> Div {
@@ -312,6 +523,7 @@ mod tests {
         let usage = ContextUsage {
             tokens: 4_718_002,
             window: Some(1_000_000),
+            ..ContextUsage::default()
         };
         assert_eq!(context_percent(usage), Some(100.0));
     }
@@ -321,6 +533,7 @@ mod tests {
         let usage = ContextUsage {
             tokens: 250_000,
             window: Some(1_000_000),
+            ..ContextUsage::default()
         };
         assert_eq!(context_percent(usage), Some(25.0));
     }
@@ -331,6 +544,7 @@ mod tests {
             context_percent(ContextUsage {
                 tokens: 4_718_002,
                 window: None,
+                ..ContextUsage::default()
             }),
             None
         );
@@ -338,8 +552,37 @@ mod tests {
             context_percent(ContextUsage {
                 tokens: 4_718_002,
                 window: Some(0),
+                ..ContextUsage::default()
             }),
             None
         );
+    }
+
+    #[test]
+    fn deerflow_mcp_overhead_hint_triggers_when_mcp_schemas_dominate() {
+        let breakdown = waku_protocol::model::ContextBreakdown {
+            system: 1_000,
+            skills: 500,
+            tool_schemas: 1_000,
+            mcp_tool_schemas: 15_000,
+            history: 2_000,
+            tool_outputs: 500,
+            media: 0,
+        };
+        let usage = ContextUsage {
+            tokens: 20_000,
+            window: Some(100_000),
+            breakdown: Some(breakdown),
+            ..ContextUsage::default()
+        };
+        // 15_000 / 100_000 = 15% of context window -> triggers hint.
+        assert_eq!(mcp_overhead_percent(usage, breakdown), Some(15.0));
+
+        let small = waku_protocol::model::ContextBreakdown {
+            mcp_tool_schemas: 4_000,
+            ..breakdown
+        };
+        // 4_000 / 100_000 = 4% on an early turn -> does not false-alarm.
+        assert!(mcp_overhead_percent(usage, small).is_none());
     }
 }

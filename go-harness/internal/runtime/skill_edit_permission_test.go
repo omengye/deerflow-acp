@@ -32,7 +32,7 @@ func TestTeamPermissionUsesTheBoundMCPOrigin(t *testing.T) {
 }
 
 func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeOff, decisions: map[string]harness.PermissionDecision{}}
+	s := &Service{PermissionMode: harness.PermissionModeOff}
 	x := harness.Session{ID: "member", ApprovalMode: harness.ApprovalTeamTools}
 	calls := 0
 	for _, req := range []harness.PermissionRequest{
@@ -69,7 +69,7 @@ func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
 }
 
 func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeOff, decisions: map[string]harness.PermissionDecision{}}
+	s := &Service{PermissionMode: harness.PermissionModeOff}
 	x := harness.Session{ID: "review", ApprovalMode: harness.ApprovalTeam}
 	for _, tool := range []string{"bash", "search_memory", "task_create", "skill_edit", "history_read"} {
 		if d, fixed := s.configuredPermission(x, harness.PermissionRequest{ToolName: tool, TrustedBuiltin: true}); !fixed || d != harness.RejectOnce {
@@ -107,7 +107,7 @@ func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
 func TestInstalledEditRequiresExplicitApproval(t *testing.T) {
 	p := harness.PermissionRequest{ToolName: "skill_edit", Arguments: json.RawMessage(`{"action":"apply","edit_id":"fixed"}`)}
 	for _, mode := range []harness.PermissionMode{harness.PermissionModeOff, harness.PermissionModeAll, harness.PermissionModeDangerous} {
-		s := &Service{PermissionMode: mode, decisions: map[string]harness.PermissionDecision{}}
+		s := &Service{PermissionMode: mode}
 		x := harness.Session{ID: "session", ApprovalMode: harness.ApprovalAllowAlways}
 		if d, handled := s.configuredPermission(x, p); handled {
 			t.Fatalf("auto-approved %s: %s", mode, d)

@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstream"
 )
 
@@ -166,33 +167,71 @@ func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onC
 
 type modelLifecycle struct {
 	adk.BaseChatModelAgentMiddleware
-	outputLimits  harness.ModelOutputLimits
-	contextWindow int
-	io            *runIO
-	budget        *runBudget
-	sink          *eventSink
-	media         *mediaProjection
-	settings      harness.AgentModelSettings
-	tuning        *roleModelTuning
-	role          bool
+	outputLimits        harness.ModelOutputLimits
+	contextWindow       int
+	compactionThreshold int64
+	isMCPTool           func(string) bool
+	contextCapture      *contextUsageCapture
+	breaker             *circuitbreaker.Registry
+	circuitKey          string
+	modelName           string
+	io                  *runIO
+	budget              *runBudget
+	sink                *eventSink
+	media               *mediaProjection
+	settings            harness.AgentModelSettings
+	tuning              *roleModelTuning
+	role                bool
 }
 
 func (m *modelLifecycle) WrapModel(_ context.Context, inner model.BaseModel[*schema.Message], _ *adk.ModelContext) (model.BaseModel[*schema.Message], error) {
-	return &trackedModel{inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, outputLimits: m.outputLimits}, nil
+	return &trackedModel{inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, compactionThreshold: m.compactionThreshold, isMCPTool: m.isMCPTool, contextCapture: m.contextCapture, breaker: m.breaker, circuitKey: m.circuitKey, modelName: m.modelName, outputLimits: m.outputLimits}, nil
 }
 
 type trackedModel struct {
-	outputLimits   harness.ModelOutputLimits
-	contextWindow  int
-	inner          model.BaseModel[*schema.Message]
-	nativeEndpoint bool
-	io             *runIO
-	budget         *runBudget
-	sink           *eventSink
-	media          *mediaProjection
-	settings       harness.AgentModelSettings
-	tuning         *roleModelTuning
-	role           bool
+	outputLimits        harness.ModelOutputLimits
+	contextWindow       int
+	compactionThreshold int64
+	isMCPTool           func(string) bool
+	contextCapture      *contextUsageCapture
+	breaker             *circuitbreaker.Registry
+	circuitKey          string
+	modelName           string
+	inner               model.BaseModel[*schema.Message]
+	nativeEndpoint      bool
+	io                  *runIO
+	budget              *runBudget
+	sink                *eventSink
+	media               *mediaProjection
+	settings            harness.AgentModelSettings
+	tuning              *roleModelTuning
+	role                bool
+}
+
+func (m *trackedModel) captureContextBreakdown(ctx context.Context, input []*schema.Message, opts []model.Option) {
+	if m.contextCapture == nil || !m.nativeEndpoint || m.role || IsDelegatedToolContext(ctx) {
+		return
+	}
+	common := model.GetCommonOptions(&model.Options{}, opts...)
+	breakdown, err := estimateContextBreakdown(input, common.Tools, m.isMCPTool)
+	if err != nil {
+		return
+	}
+	limit := m.outputLimits.Effective()
+	if common.MaxTokens != nil && *common.MaxTokens > 0 && (limit == 0 || *common.MaxTokens < limit) {
+		limit = *common.MaxTokens
+	}
+	scale := contextEstimateScale(ctx)
+	if scale <= 1 {
+		scale = 0
+	}
+	m.contextCapture.record(contextSnapshot{
+		breakdown:           breakdown,
+		compactionThreshold: m.compactionThreshold,
+		outputReserve:       contextOutputReserve(m.contextWindow, limit),
+		estimateScale:       scale,
+		valid:               true,
+	})
 }
 
 func (m *trackedModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
@@ -234,6 +273,7 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 		complete = true
 		return nil, err
 	}
+	m.captureContextBreakdown(ctx, input, opts)
 	reservation.startedAt = time.Now()
 	observe := func(chunk *schema.Message) error {
 		if chunk != nil && reservation.firstTokenAt.IsZero() && (chunk.Content != "" || len(chunk.ToolCalls) > 0) {
@@ -305,6 +345,7 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 		finish()
 		return nil, err
 	}
+	m.captureContextBreakdown(ctx, input, opts)
 	reservation.startedAt = time.Now()
 	source, err := m.inner.Stream(ctx, input, opts...)
 	if err != nil {

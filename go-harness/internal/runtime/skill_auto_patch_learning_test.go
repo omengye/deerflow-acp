@@ -53,7 +53,7 @@ func autoPatchLearningSuite() harness.SkillBehaviorSuite {
 	return harness.SkillBehaviorSuite{Version: "skill-behavior-v1", ID: "json-verification", SourceID: "project", Name: "json-check", Cases: cases}
 }
 
-func learningAutoPatchOptions(enabled bool) harness.SkillAutoPatchOptions {
+func learningAutoPatchOptions() harness.SkillAutoPatchOptions {
 	return harness.SkillAutoPatchOptions{MaxChangedLines: 40, ObservationHours: 72, MinObservations: 3, RollbackFailureThreshold: 2}
 }
 
@@ -119,7 +119,7 @@ func autoPatchLearningProposal(t *testing.T, e *evolution.Service, discovery har
 }
 
 func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
-	for _, mode := range []string{"on", "old-grant", "imported", "new-skill", "description", "unchanged", "regression-only", "baseline-timeout", "regression", "receipt", "consent", "daily-shared", "observing-same-target", "atomic-observation"} {
+	for _, mode := range []string{"on", "imported", "new-skill", "description", "unchanged", "regression-only", "baseline-timeout", "regression", "receipt", "consent", "daily-shared", "observing-same-target", "atomic-observation"} {
 		t.Run(mode, func(t *testing.T) {
 			s, x, r, e, g, _, matcher := experienceDiscoveryTest(t)
 			ctx := context.Background()
@@ -157,7 +157,7 @@ func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
 			} else {
 				enableExperienceDiscovery(t, e)
 			}
-			if err := e.ConfigureAutoPatch(learningAutoPatchOptions(mode != "old-grant")); err != nil {
+			if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			ds := experienceDiscoveries(t, e)
@@ -228,7 +228,7 @@ func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
 			} else if getErr != nil {
 				t.Fatal(getErr)
 			}
-			published := mode == "on" || mode == "old-grant" || mode == "imported" || mode == "daily-shared"
+			published := mode == "on" || mode == "imported" || mode == "daily-shared"
 			if mode != "consent" && (got.Status == "published") != published {
 				t.Fatal("automatic admission", mode, got)
 			}
@@ -330,7 +330,7 @@ func TestSkillLearningAutoPatchPendingRestartRechecksPublicationPolicy(t *testin
 	}
 	experienceTwoEpisodes(t, s, x)
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	ds := experienceDiscoveries(t, e)
@@ -354,9 +354,6 @@ func TestSkillLearningAutoPatchPendingRestartRechecksPublicationPolicy(t *testin
 				t.Fatal(err)
 			}
 			suite := autoPatchLearningSuite()
-			if mode == "suite-changed" {
-				suite.Cases[0].Prompt = "A newly authorized different fixture prompt"
-			}
 			if err := next.ConfigureBehavior(evaluator, harness.SkillBehaviorOptions{Suites: []harness.SkillBehaviorSuite{suite}}); err != nil {
 				t.Fatal(err)
 			}
@@ -372,7 +369,7 @@ func TestSkillLearningAutoPatchPendingRestartRechecksPublicationPolicy(t *testin
 					t.Fatal(err)
 				}
 			}
-			if err := next.ConfigureAutoPatch(learningAutoPatchOptions(mode != "gate-off" && mode != "discovery-off")); err != nil {
+			if err := next.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 				t.Fatal(err)
 			}
 			if err := next.RunAutoPatch(ctx); err != nil {
@@ -397,7 +394,7 @@ func autoPatchLearningObservation(t *testing.T, mode string) {
 	}
 	experienceTwoEpisodes(t, s, x)
 	enableExperienceDiscovery(t, e)
-	if err := e.ConfigureAutoPatch(learningAutoPatchOptions(true)); err != nil {
+	if err := e.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	ds := experienceDiscoveries(t, e)
@@ -444,9 +441,9 @@ func autoPatchLearningObservation(t *testing.T, mode string) {
 	if err := restarted.ConfigureBehavior(evaluator, harness.SkillBehaviorOptions{Suites: []harness.SkillBehaviorSuite{autoPatchLearningSuite()}}); err != nil {
 		t.Fatal(err)
 	}
-	// Learning source and its publication gate are disabled, but saved quality
+	// The learning source is absent after restart, but saved quality
 	// observation/rollback is independent and remains active under auto_patch.
-	if err := restarted.ConfigureAutoPatch(learningAutoPatchOptions(false)); err != nil {
+	if err := restarted.ConfigureAutoPatch(learningAutoPatchOptions()); err != nil {
 		t.Fatal(err)
 	}
 	if err := restarted.RunAutoPatch(ctx); err != nil {
