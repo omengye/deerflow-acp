@@ -17,7 +17,6 @@ import (
 const MaxMatchInventory = 128
 const MaxMatchBodyBytes = 32 << 10
 const maxMatchMetadataBytes = 128 << 10
-const maxMatchInventoryBytes = 2 << 20
 
 type matchSource struct {
 	target  harness.SkillTarget

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
-	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -72,13 +71,4 @@ func SameOverlayBase(a, b *harness.SkillRef) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
-}
-
-func (p *PublicationTx) retainOverlay() error {
-	base, err := p.OverlayBase()
-	if err != nil || base == nil {
-		return err
-	}
-	_, err = p.tx.ExecContext(p.ctx, `INSERT INTO df_skill_overlays(source_key,name,base_version,created_at) VALUES(?,?,?,?) ON CONFLICT(source_key,name) DO NOTHING`, p.source.identity, p.name, base.Version, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
 }

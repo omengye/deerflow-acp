@@ -142,12 +142,3 @@ func (s *Service) autoPatchReadiness(ctx context.Context) (*harness.SkillAutoPat
 	}
 	return r, tx.Commit()
 }
-
-func suiteCoversAutomaticBody(s harness.SkillBehaviorSuite) bool {
-	targeted, regression := false, false
-	for _, c := range s.Cases {
-		targeted = targeted || c.Kind == "targeted"
-		regression = regression || c.Kind == "regression"
-	}
-	return targeted && regression
-}

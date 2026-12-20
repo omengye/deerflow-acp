@@ -1148,11 +1148,6 @@ func configuredSkillStates(configPath string, source runtimeDocument) (map[strin
 	return states, nil
 }
 
-func configuredSkillName(path string) string {
-	name, _ := inspectSkillDocument(path)
-	return name
-}
-
 func inspectSkillDocument(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {

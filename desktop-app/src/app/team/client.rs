@@ -285,22 +285,12 @@ pub struct TaskEnvelope {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct TaskSubmitEnvelope {
-    pub schema_version: i32,
-    #[serde(default)]
-    pub created: bool,
-    pub root: String,
-    pub job: JobInfo,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 pub struct JobEnvelope {
     pub schema_version: i32,
     pub job: JobInfo,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamEvent {
@@ -319,7 +309,7 @@ pub struct TeamEvent {
     pub at: String,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EventsEnvelope {
@@ -673,19 +663,6 @@ impl TeamCliClient {
             &thread.root,
         ])?;
         Ok(())
-    }
-
-    pub fn show_task(&self, root_id: &str) -> anyhow::Result<TaskInfo> {
-        let env: TaskEnvelope = self.run_json(&["task", "show", root_id])?;
-        Ok(env.task)
-    }
-
-    #[allow(dead_code)]
-    pub fn task_events(&self, root_id: &str, after_seq: i64) -> anyhow::Result<EventsEnvelope> {
-        let after = after_seq.to_string();
-        self.run_json(&[
-            "task", "events", root_id, "--after", &after, "--limit", "100",
-        ])
     }
 
     pub fn approve_job(

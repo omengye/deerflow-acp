@@ -61,12 +61,7 @@ func RouteVersionTx(ctx context.Context, tx *sql.Tx, source, name, current, work
 	return chosen, err
 }
 
-// AdmitObservationTx records immutable baseline and workspace authority in the
-// same publication transaction. It never authorizes another workspace.
-func AdmitObservationTx(ctx context.Context, tx *sql.Tx, target harness.SkillTarget, workspace, base, candidate string) error {
-	return admitRouteTx(ctx, tx, target, workspace, base, candidate, "observing")
-}
-
+// admitRouteTx records the baseline and workspace authority in the publication transaction.
 func admitRouteTx(ctx context.Context, tx *sql.Tx, target harness.SkillTarget, workspace, base, candidate, state string) error {
 	if workspace == "" {
 		workspace = target.Workspace

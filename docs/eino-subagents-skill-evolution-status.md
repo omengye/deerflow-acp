@@ -645,7 +645,7 @@ registry 4.051s、evolution 9.826s、desktopconfig 7.994s、launch 7.495s、SDK 
 - 子角色自身超时与父/根取消使用不同原因。模型超时及有明确无效果证明的工具超时在完成真实清理后返回父代理；用户取消、未知效果和持久化失败仍停止运行。
 - 显式 continuation 固定原角色目录及任务数限制，重启/配置修改不更换它们；按后台 spec 版本校验宿主策略，旧 v1 通知仍可处理。重复通知返回原 execution，不产生额外模型调用。
 - 无视觉能力的父模型可委派给视觉角色；角色按自身模型装配 `view_image`，只向子模型注入已提交图片，父模型接收文字结果，历史不保存 base64。
-- `eino-ext/claude v0.1.25` 的流式错误变量存在竞态。以源码内最小补丁修复，并通过实际 HTTP provider fixtures 的竞态检测；保留 Apache 许可及 [补丁来源与撤销条件](../go-harness/third_party/eino-claude/PATCH.md)。v0.1.26 仍有相同竞态，且其新增字段与当前 Eino alpha.35 不兼容。
+- `eino-ext/claude v0.1.25` 的流式错误变量存在竞态。以源码内最小补丁修复，并通过实际 HTTP provider fixtures 的竞态检测；保留 Apache 许可及 [补丁来源与撤销条件](https://github.com/omengye/deerflow-acp/blob/55d88432e9667804c1fb4f279fed60b0ee6457c0/go-harness/third_party/eino-claude/PATCH.md)。v0.1.26 仍有相同竞态，且其新增字段与当前 Eino alpha.35 不兼容。
 - 事件持久化失败使用失败退出路径停止并等待实际 I/O，不再生成无法提交的可恢复取消检查点。这避免了 Eino alpha.35 在该路径中序列化共享会话与追加子事件的竞争；此前可复现的失败路径及旧检查点保留测试连续 20 轮竞态验证通过。用户主动取消仍使用原生取消/恢复机制，未修改 Eino 模块源码。
 - 初始生成 [Python 删除/替换清单](eino-python-removal-inventory.json) 时基线共 534 项，均标为计划动作；最新扩展清单及已执行结果见本文顶部 P6 专节。
 

@@ -64,17 +64,6 @@ func Disallowed(ctx context.Context) bool {
 	return denied
 }
 
-// Restore replaces reversible markers in text a tool is about to write with
-// the exact text they stand for, using the vault attached to ctx. A truncated
-// (:partial) marker of a known secret cannot be restored and is rejected.
-func Restore(ctx context.Context, text string) (string, error) {
-	v := FromContext(ctx)
-	if v == nil || !strings.Contains(text, "[secret:") {
-		return text, nil
-	}
-	return v.Masker().Restore(text)
-}
-
 // RestoreInFile restores reversible markers in text only when the underlying
 // secret text already appeared in original. This preserves existing credentials
 // during file edits while preventing workspace writes from materializing
@@ -87,7 +76,7 @@ func RestoreInFile(ctx context.Context, text, original string) (string, error) {
 	return v.Masker().RestoreInFile(text, original)
 }
 
-// Restore is the Masker form of the package-level Restore.
+// Restore expands reversible markers and rejects truncated markers for known secrets.
 func (m *Masker) Restore(s string) (string, error) {
 	if m == nil || !strings.Contains(s, "[secret:") {
 		return s, nil

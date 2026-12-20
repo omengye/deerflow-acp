@@ -117,10 +117,6 @@ func (s *State) Cursor(channel string) (int64, bool, error) {
 	}
 	return value, err == nil, err
 }
-func (s *State) SeedCursor(channel string, created int64) error {
-	_, err := s.db.Exec(`INSERT INTO channel_cursors(channel_id,created_at) VALUES(?,?) ON CONFLICT(channel_id) DO UPDATE SET created_at=MAX(channel_cursors.created_at,excluded.created_at),updated_at=CURRENT_TIMESTAMP`, channel, created)
-	return err
-}
 
 // Return newly admitted event IDs for acknowledgement after the inbox and
 // cursor have committed together.

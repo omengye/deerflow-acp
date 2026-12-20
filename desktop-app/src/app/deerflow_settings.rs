@@ -195,7 +195,6 @@ enum Kind {
     Multiline,
     Json,
     Bool,
-    TrueOnly,
     Choice(&'static [(&'static str, &'static str)]),
 }
 impl Kind {
@@ -209,7 +208,6 @@ impl Kind {
         !matches!(
             self,
             Self::Bool
-                | Self::TrueOnly
                 | Self::OptionalBool
                 | Self::Choice(_)
                 | Self::OptionalChoice(_)
@@ -3084,13 +3082,12 @@ impl Waku {
                     );
                 }
             }
-            Kind::Bool | Kind::TrueOnly => {
+            Kind::Bool => {
                 let checked = current.as_bool().unwrap_or(false);
                 row = row.items_center().child(label).child(toggle_switch(
                     SharedString::from(format!("df-toggle-{path}")),
                     checked,
                     !state.can_edit_field(&path)
-                        || (matches!(field.kind, Kind::TrueOnly) && checked)
                         || (!checked
                             && path.starts_with("/models/")
                             && path.ends_with("/supports_image_generation")

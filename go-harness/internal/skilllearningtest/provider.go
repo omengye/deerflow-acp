@@ -21,7 +21,6 @@ type Provider struct {
 	t             *testing.T
 	mu            sync.Mutex
 	calls         map[string]int
-	named         bool
 	primary       bool
 	newCapability bool
 	delegated     bool
@@ -32,20 +31,6 @@ const SharedModelID = "shared-provider-model"
 
 func New(t *testing.T) *Provider {
 	return &Provider{t: t, calls: make(map[string]int)}
-}
-
-// NamedRoutes verifies distinct saved endpoint/credential routes even when
-// every role deliberately shares the same underlying provider model ID.
-func NamedRoutes(t *testing.T) *Provider {
-	p := New(t)
-	p.named = true
-	return p
-}
-
-func NamedNewCapabilityRoutes(t *testing.T) *Provider {
-	p := NamedRoutes(t)
-	p.newCapability = true
-	return p
 }
 
 // PrimaryRoutes exercises all native stages through the inherited main model.
@@ -93,19 +78,6 @@ func (p *Provider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stage := request.Model
-	if p.named {
-		stage = strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0]
-		if r.URL.Path != "/"+stage+"/v1/chat/completions" || request.Model != SharedModelID || r.Header.Get("Authorization") != "Bearer fixture-"+stage {
-			p.t.Error("saved native pipeline route or credential mismatch")
-			http.Error(w, "invalid fixture route", http.StatusBadRequest)
-			return
-		}
-		// The native launcher uses the configured evaluation route for both
-		// content quality review and its isolated tool-enabled behavior runs.
-		if stage == "quality" && len(request.Tools) != 0 {
-			stage = "behavior"
-		}
-	}
 	if p.primary {
 		if r.URL.Path != "/v1/chat/completions" || request.Model != SharedModelID || r.Header.Get("Authorization") != "Bearer fixture-primary" {
 			http.Error(w, "invalid primary route", 400)

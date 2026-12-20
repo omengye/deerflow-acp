@@ -163,10 +163,6 @@ func queryMembers(ctx context.Context, q querier, where string, args ...any) ([]
 	return out, rows.Err()
 }
 
-func (s *Store) Team(ctx context.Context, id string) (team.Team, error) {
-	return teamTx(ctx, s.db, id)
-}
-
 // FindTeam accepts a team ID or an exact (case-insensitive) team name.
 func (s *Store) FindTeam(ctx context.Context, ref string) (team.Team, error) {
 	if t, err := teamTx(ctx, s.db, ref); err == nil || !errors.Is(err, ErrNotFound) {

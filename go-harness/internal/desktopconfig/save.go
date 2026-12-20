@@ -458,9 +458,6 @@ func validatedSubagents(document map[string]any, models map[string]bool, provide
 	}
 	return cloneMap(document), nil
 }
-func validatedEvolution(document, previous map[string]any, models map[string]bool, defaultModel, revision string, ack any) (map[string]any, error) {
-	return nil, fmt.Errorf("skill_evolution settings have been removed")
-}
 
 func (s service) backup(paths configPaths) (string, error) {
 	root := filepath.Join(s.userData, "backups")

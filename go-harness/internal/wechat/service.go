@@ -32,11 +32,7 @@ type Service struct {
 	loginOrigin  string
 	loginVerify  string
 	expires      time.Time
-	lastError    string
 	activeCancel context.CancelFunc
-	cancel       context.CancelFunc
-	done         chan struct{}
-	once         sync.Once
 }
 
 func New(ctx context.Context, db *sql.DB, cfg Config, runner Runner) (*Service, error) {
@@ -92,22 +88,6 @@ func (s *Service) credentials(ctx context.Context) (Credentials, string, error) 
 	}
 	err = json.Unmarshal(raw, &v)
 	return v, cursor, err
-}
-func (s *Service) Status(ctx context.Context) (any, error) {
-	cred, _, err := s.credentials(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var unknown, queued int
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_wechat_messages WHERE status='unknown'`).Scan(&unknown); err != nil {
-		return nil, err
-	}
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_wechat_messages WHERE status IN ('queued','ready')`).Scan(&queued); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return map[string]any{"enabled": s.cfg.Enabled, "connected": cred.Token != "", "bot_id": cred.BotID, "allowed_users": s.cfg.AllowedUsers, "approval": s.cfg.Approval, "unknown": unknown, "queued": queued, "error": s.lastError}, nil
 }
 func (s *Service) LoginStart(ctx context.Context) (any, error) {
 	s.mu.Lock()
@@ -199,7 +179,6 @@ func (s *Service) LoginPoll(ctx context.Context, id, verify string) (any, error)
 			return nil, err
 		}
 		s.loginID = ""
-		s.lastError = ""
 	}
 	return map[string]any{"status": status.Status, "user_id": status.UserID, "bot_id": status.BotID}, nil
 }
@@ -223,76 +202,6 @@ func (s *Service) Logout(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-func (s *Service) Start(ctx context.Context) {
-	ctx, s.cancel = context.WithCancel(ctx)
-	s.done = make(chan struct{})
-	go func() {
-		defer close(s.done)
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			err := s.step(ctx)
-			delay := time.Second
-			if err != nil {
-				delay = 10 * time.Second
-				s.mu.Lock()
-				s.lastError = err.Error()
-				s.mu.Unlock()
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-		}
-	}()
-}
-func (s *Service) Close() {
-	s.once.Do(func() {
-		if s.cancel != nil {
-			s.cancel()
-			<-s.done
-		}
-	})
-}
-func (s *Service) Stop() {
-	if s.cancel != nil {
-		s.cancel()
-	}
-}
-
-func (s *Service) step(ctx context.Context) error {
-	cred, cursor, err := s.credentials(ctx)
-	if err != nil {
-		return err
-	}
-	if !s.cfg.Enabled || cred.Token == "" {
-		return nil
-	}
-	handled, err := s.process(ctx, cred)
-	if err != nil || handled {
-		return err
-	}
-	updates, err := s.client.Poll(ctx, cred, cursor)
-	if errors.Is(err, ErrExpired) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		current, _, readErr := s.credentials(ctx)
-		if readErr != nil {
-			return readErr
-		}
-		if current == cred {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM harness_wechat_auth`)
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	return s.accept(ctx, cred, updates)
 }
 
 // Cursor advancement and deduplicated inputs are one transaction. No network
@@ -502,22 +411,4 @@ func (s *Service) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 	}
 	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_wechat_messages(bot,id,sender,context_token,text,status,reply,session_id,client_id,created_ms) VALUES(?,?,?,?,'',?,?,?,?,?)`, cred.BotID, "schedule-"+occ.ID, spec.NotifyWeChat, token, status, reply, occ.Outcome.SessionID, "deerflow-schedule-"+occ.ID, time.Now().UnixMilli())
 	return err
-}
-
-func (s *Service) History(ctx context.Context) (any, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,bot,sender,status,session_id,created_ms FROM harness_wechat_messages ORDER BY rowid DESC LIMIT 100`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []map[string]any{}
-	for rows.Next() {
-		var id, bot, sender, status, session string
-		var ms int64
-		if err = rows.Scan(&id, &bot, &sender, &status, &session, &ms); err != nil {
-			return nil, err
-		}
-		out = append(out, map[string]any{"id": id, "bot_id": bot, "sender": sender, "status": status, "session_id": session, "created_ms": ms})
-	}
-	return out, rows.Err()
 }

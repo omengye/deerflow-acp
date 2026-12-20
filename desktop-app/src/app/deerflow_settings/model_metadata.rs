@@ -470,7 +470,6 @@ impl Waku {
         let generation = state.model_metadata.generation;
         let guard = RequestGuard::capture(&model, state.model_metadata.revision);
         state.model_metadata.guard = Some(guard.clone());
-        let daemon = self.daemon.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(180))

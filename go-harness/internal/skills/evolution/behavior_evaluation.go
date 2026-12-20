@@ -156,40 +156,6 @@ func behaviorInputs(r behaviorRecord) []harness.SkillBehaviorInput {
 	return result
 }
 
-func readBehaviorResults(ctx context.Context, tx *sql.Tx, r behaviorRecord) ([]harness.SkillBehaviorResult, error) {
-	expected := map[string]harness.SkillBehaviorInput{}
-	for _, in := range behaviorInputs(r) {
-		expected[resultKey(in.CaseID, in.Variant, in.Repetition)] = in
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT case_id,variant,repetition,payload,payload_sha FROM df_skill_behavior_results WHERE evaluation_id=? ORDER BY case_id,repetition,variant`, r.input.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := []harness.SkillBehaviorResult{}
-	for rows.Next() {
-		var caseID, variant, digest string
-		var rep int
-		var data []byte
-		if err = rows.Scan(&caseID, &variant, &rep, &data, &digest); err != nil {
-			return nil, err
-		}
-		in, ok := expected[resultKey(caseID, variant, rep)]
-		var value harness.SkillBehaviorResult
-		if !ok || len(data) > 16<<10 || hash(data) != digest || json.Unmarshal(data, &value) != nil {
-			return nil, invalid("stored behavior result is inconsistent")
-		}
-		if err = validateBehaviorResult(value, in); err != nil {
-			return nil, err
-		}
-		if err = validateTriggerCatalogTx(ctx, tx, r.input.Target, value, in); err != nil {
-			return nil, err
-		}
-		result = append(result, value)
-	}
-	return result, rows.Err()
-}
-
 func composeBehaviorReport(r behaviorRecord, results []harness.SkillBehaviorResult) (harness.SkillBehaviorReport, error) {
 	var report harness.SkillBehaviorReport
 	if r.input.Suite == nil {

@@ -131,14 +131,6 @@ func (s *Service) publishEvent(ev StreamEvent) {
 	}
 }
 
-// EventsEndpoint returns the loopback address and bearer token of the running
-// SSE event server, or empty strings if it is not running.
-func (s *Service) EventsEndpoint() (addr, token string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.eventsAddr, s.eventsToken
-}
-
 func (s *Service) startEventServer(ctx context.Context) error {
 	if s.broker == nil {
 		s.broker = newEventBroker()
@@ -163,7 +155,6 @@ func (s *Service) startEventServer(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
-	s.eventsAddr = addr
 	s.eventsToken = token
 	s.eventsServer = srv
 	s.mu.Unlock()
@@ -177,7 +168,6 @@ func (s *Service) startEventServer(ctx context.Context) error {
 		}); err != nil {
 			_ = ln.Close()
 			s.mu.Lock()
-			s.eventsAddr = ""
 			s.eventsToken = ""
 			s.eventsServer = nil
 			s.mu.Unlock()
@@ -199,7 +189,6 @@ func (s *Service) stopEventServer() {
 	srv := s.eventsServer
 	token := s.eventsToken
 	s.eventsServer = nil
-	s.eventsAddr = ""
 	s.eventsToken = ""
 	broker := s.broker
 	s.mu.Unlock()

@@ -17,27 +17,17 @@ func removedEvolutionSettings(document map[string]any) error {
 	return nil
 }
 
-func ProjectEvolution(raw map[string]any) (map[string]any, []string, error) {
-	return map[string]any{}, nil, removedEvolutionSettings(raw)
-}
 func ValidateEvolutionDraft(document, dormant map[string]any) error {
 	return removedEvolutionSettings(document)
 }
-func ValidateEvolutionWorkerPrerequisites(document map[string]any) error {
-	return removedEvolutionSettings(document)
-}
-func ValidateEvolutionLearningPrerequisites(document map[string]any) error {
-	return removedEvolutionSettings(document)
-}
-func ValidateEvolutionDiscoveryPrerequisites(document map[string]any) error {
-	return removedEvolutionSettings(document)
-}
+
 func validateNativeEvolution(document map[string]any) error {
 	if _, present := document["skill_evolution"]; present {
 		return fmt.Errorf("skill_evolution configuration has been removed")
 	}
 	return nil
 }
+
 func isEvolutionField(field Field) bool { return strings.HasPrefix(field.Path, "/skill_evolution") }
 
 // JSON/YAML integer representations differ after the desktop round trip.

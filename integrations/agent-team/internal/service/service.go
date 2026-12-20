@@ -63,7 +63,6 @@ type Service struct {
 	mcpURL       string
 	mcpServer    *http.Server
 	broker       *eventBroker
-	eventsAddr   string
 	eventsToken  string
 	eventsServer *http.Server
 }
@@ -330,9 +329,6 @@ func (s *Service) stopMCP() {
 	defer cancel()
 	_ = srv.Shutdown(ctx)
 }
-
-// Wait blocks until started workers return; tests use it with Plan.
-func (s *Service) Wait() { s.workers.Wait() }
 
 func (s *Service) closeAll() {
 	s.mu.Lock()

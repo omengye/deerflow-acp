@@ -259,14 +259,6 @@ func loadCheckpointEnvelope(ctx context.Context, store adk.CheckPointStore, key 
 	return decodeCheckpointEnvelope(data)
 }
 
-func readCheckpointExtension(ctx context.Context, store adk.CheckPointStore, key string) (json.RawMessage, error) {
-	saved, err := loadCheckpointEnvelope(ctx, store, key)
-	if err != nil {
-		return nil, err
-	}
-	return append(json.RawMessage(nil), saved.Extension...), nil
-}
-
 // Native TurnLoop may Delete after a rejected/corrupt resume, and its iterator
 // can end before provider I/O and resource cleanup. Buffer all mutations until
 // the complete harness invocation has succeeded. Failed invocations leave the

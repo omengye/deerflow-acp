@@ -71,16 +71,6 @@ func AcknowledgePrompt(root, parentSessionID, agent string, expected harness.Ext
 	return acknowledgeAt(path, agent, expected)
 }
 
-// AcknowledgeTaskPrompt has the same exact-receipt precondition as
-// AcknowledgePrompt; the controller must validate the review and task owner.
-func AcknowledgeTaskPrompt(root string, binding TaskBinding, agent string, expected harness.ExternalPromptState) error {
-	path, err := binding.statePath(root, "", agent)
-	if err != nil {
-		return err
-	}
-	return acknowledgeAt(path, agent, expected)
-}
-
 func acknowledgeAt(path, agent string, expected harness.ExternalPromptState) error {
 	release, _ := lockInvocation(context.Background(), path)
 	defer release()

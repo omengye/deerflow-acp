@@ -25,21 +25,6 @@ pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-/// Drop group and other access on an existing directory. A no-op on Windows,
-/// where the inherited profile ACL already restricts it.
-pub(crate) fn restrict_to_owner(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
 /// Link `link` to `original`.
 ///
 /// Windows picks the symlink flavor from the target's kind, and creating
