@@ -1,7 +1,9 @@
 use super::*;
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use waku_protocol::workspace::PublishedFile;
 
+mod external;
 mod view;
 
 const MAX_PREVIEW: u64 = waku_protocol::attachments::MAX_ATTACHMENT_BYTES as u64;
@@ -69,9 +71,14 @@ fn binary(name: &str) -> bool {
     )
 }
 
+fn is_html(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
 pub(super) fn needs_viewer(path: &str) -> bool {
     path.replace('\\', "/").starts_with(".deerflow/outputs/")
-        && (matches!(extension(path).as_str(), "html" | "htm") || binary(path))
+        && (is_html(Path::new(path)) || binary(path))
 }
 
 /// The panel never hands a .blob path to the workspace editor. A snapshot
@@ -115,7 +122,7 @@ impl Published {
     }
 
     pub(super) fn is_html(&self) -> bool {
-        matches!(extension(&self.name).as_str(), "htm" | "html")
+        is_html(Path::new(&self.name))
     }
 
     fn location(&self) -> anyhow::Result<(&Path, &Path)> {
@@ -153,6 +160,51 @@ impl Published {
             verify(&bytes, file)?;
         }
         Ok(bytes)
+    }
+
+    /// Stream local files without the daemon's transfer limit. A registered
+    /// output must still match the snapshot, even if it changed since lookup.
+    fn copy_local(&self, path: &Path, mut output: impl Write) -> anyhow::Result<()> {
+        let mut input = std::fs::File::open(path)?;
+        let metadata = input.metadata()?;
+        anyhow::ensure!(metadata.is_file(), "Invalid source");
+        let Some(info) = &self.published else {
+            std::io::copy(&mut input, &mut output)?;
+            return Ok(());
+        };
+        anyhow::ensure!(metadata.len() == info.size, "Published file changed");
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 128 * 1024];
+        let mut written = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+            written += n as u64;
+        }
+        anyhow::ensure!(
+            written == info.size && format!("{:x}", hash.finalize()) == info.sha256,
+            "Published file changed"
+        );
+        Ok(())
+    }
+
+    fn export(
+        &self,
+        mut output: impl Write,
+        remote: bool,
+        workspace: &waku_client::WorkspaceClient,
+    ) -> anyhow::Result<()> {
+        if remote {
+            output.write_all(&self.read(workspace)?)?;
+        } else {
+            let (root, name) = self.location()?;
+            self.copy_local(&root.join(name), output)?;
+        }
+        Ok(())
     }
 }
 

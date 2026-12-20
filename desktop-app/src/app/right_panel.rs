@@ -3407,7 +3407,8 @@ impl Waku {
                             .text_color(theme.text_secondary)
                             .child(relative_path.clone()),
                     )
-                    .children(preview_toggle),
+                    .children(preview_toggle)
+                    .children(self.html_browser_button(&relative_path, cx)),
             )
             .child(body);
 

@@ -1,5 +1,4 @@
 use super::*;
-use std::io::{Read, Write};
 
 enum LoadedPreview {
     Image(Arc<gpui::RenderImage>),
@@ -147,32 +146,7 @@ impl Published {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("Invalid destination"))?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        if remote {
-            temp.write_all(&self.read(workspace)?)?;
-        } else {
-            let (root, name) = self.location()?;
-            let source = root.join(name);
-            let mut input = std::fs::File::open(&source)?;
-            anyhow::ensure!(input.metadata()?.is_file(), "Invalid source");
-            let mut hash = Sha256::new();
-            let mut buf = vec![0; 128 * 1024];
-            let mut written = 0u64;
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                temp.write_all(&buf[..n])?;
-                hash.update(&buf[..n]);
-                written += n as u64;
-            }
-            if let Some(info) = &self.published {
-                anyhow::ensure!(
-                    written == info.size && format!("{:x}", hash.finalize()) == info.sha256,
-                    "Published file changed"
-                );
-            }
-        }
+        self.export(&mut temp, remote, workspace)?;
         temp.as_file().sync_all()?;
         temp.persist(destination)?;
         Ok(())
@@ -521,10 +495,14 @@ impl Waku {
                 }
             }
         };
+        // The file tree can leave as little as 140 px for the viewer. Allow
+        // the HTML actions to wrap instead of pushing Save As off the edge.
+        let html = file.is_html();
         let mut header = div()
             .flex()
             .items_center()
-            .h(px(42.0))
+            .when(!html, |row| row.h(px(42.0)))
+            .when(html, |row| row.min_h(px(42.0)).py(px(6.0)).flex_wrap())
             .flex_none()
             .px(px(10.0))
             .gap(px(8.0))
@@ -535,7 +513,7 @@ impl Waku {
             .child(file_icon(file_icon_for_path(&file.name), 14.0))
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(px(if html { 48.0 } else { 0.0 }))
                     .flex_1()
                     .truncate()
                     .child(file.relative.clone().unwrap_or_else(|| file.name.clone())),
@@ -557,12 +535,14 @@ impl Waku {
             header =
                 header.child(self.published_button("published-toggle", label, Action::Toggle, cx));
         }
-        let header = header.child(self.published_button(
-            "published-save",
-            tr!("files.published_save"),
-            Action::Save,
-            cx,
-        ));
+        let header = header
+            .children(self.html_browser_button(&file.name, cx))
+            .child(self.published_button(
+                "published-save",
+                tr!("files.published_save"),
+                Action::Save,
+                cx,
+            ));
         let viewer = div()
             .flex_1()
             .min_w_0()

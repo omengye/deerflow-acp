@@ -1506,6 +1506,8 @@ pub struct Waku {
     workspace_queries_stale: bool,
     right_panel_terminals: HashMap<Uuid, Entity<TerminalView>>,
     right_panel_browsers: HashMap<Uuid, Entity<BrowserView>>,
+    /// Browsers load asynchronously and can reload after a panel tab closes.
+    browser_html_copies: Vec<tempfile::TempPath>,
     /// A Browser surface was just opened; the next right panel render moves
     /// focus into its address bar.
     right_panel_pending_browser_focus: Option<Uuid>,
@@ -2611,10 +2613,11 @@ impl Waku {
 
             // Window-frame changes are only mirrored in memory; the quit save
             // is what lands the final position and size on disk.
-            cx.on_app_quit(|this, _| {
+            cx.on_app_quit(|this, cx| {
                 this.team_workbench.supervisor.stop();
                 this.save();
-                async {}
+                let copies = std::mem::take(&mut this.browser_html_copies);
+                cx.background_executor().spawn(async move { drop(copies) })
             })
             .detach();
 
@@ -3183,6 +3186,7 @@ impl Waku {
                 workspace_queries_stale: false,
                 right_panel_terminals: HashMap::new(),
                 right_panel_browsers: HashMap::new(),
+                browser_html_copies: Vec::new(),
                 right_panel_pending_browser_focus: None,
                 scene_overlay_enabled,
                 settings_page: crate::daemon::startup_connection()

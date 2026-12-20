@@ -847,6 +847,7 @@ files.published_preview: 预览
 files.published_html_failed: 无法显示 HTML 预览
 files.published_html_retry: 可切换到“源码”查看文件，再点击“预览”重试。
 files.published_open: 用默认应用打开
+files.browser_open_failed: "无法在默认浏览器中打开此文件：%{error}"
 files.published_size: "%{bytes} 字节"
 files.edit_markdown_source: 编辑源码
 files.resize_tree: 调整文件树宽度

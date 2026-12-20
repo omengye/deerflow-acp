@@ -1748,6 +1748,8 @@ files.published_html_retry:
   en: Switch to Source to read the file, then select Preview to try again.
 files.published_open:
   en: Open with default app
+files.browser_open_failed:
+  en: "Could not open this file in the default browser: %{error}"
 files.published_size:
   en: "%{bytes} bytes"
 files.edit_markdown_source:
