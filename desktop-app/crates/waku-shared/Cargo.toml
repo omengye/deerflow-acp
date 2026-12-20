@@ -1,0 +1,15 @@
+[package]
+name = "waku-shared"
+version = "0.1.0"
+edition = "2024"
+description = "Shared Waku client and daemon helpers"
+license = "GPL-3.0-only"
+
+[dependencies]
+nucleo-matcher = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+uuid = "1.18"
+waku-protocol = { path = "../waku-protocol" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

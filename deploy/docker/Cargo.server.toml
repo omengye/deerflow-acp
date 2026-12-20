@@ -4,6 +4,7 @@ members = [
     "crates/waku-core",
     "crates/waku-daemon",
     "crates/waku-protocol",
+    "crates/waku-shared",
 ]
 resolver = "2"
 

@@ -73,10 +73,9 @@ words, don't do it casually.
 
 ### 2. Developer ID signing + notarization
 
-Copy `.env.example` to `.env` and replace the signing and analytics
-placeholders. Bun loads these values before Cargo compiles the release, so the
-analytics endpoint and website ID are embedded in the executable. The script
-notarizes with the `NOTARY` keychain profile by default. On a fresh machine:
+Copy `.env.example` to `.env` and replace the signing placeholders. The script
+notarizes with the `NOTARY` keychain profile by default. Run these commands on
+a fresh machine.
 
 ```sh
 cp .env.example .env
@@ -228,8 +227,6 @@ secrets first:
 
 | Secret | Purpose |
 | --- | --- |
-| `WAKU_ANALYTICS_ENDPOINT` | embedded in every desktop CI build |
-| `WAKU_ANALYTICS_WEBSITE_ID` | embedded in every desktop CI build |
 | `WAKU_SIGNING_IDENTITY` | Developer ID identity selector |
 | `APPLE_CERTIFICATE` | base64-encoded Developer ID Application `.p12` |
 | `APPLE_CERTIFICATE_PASSWORD` | password for that `.p12` |

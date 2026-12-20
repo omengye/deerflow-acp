@@ -28,12 +28,13 @@ Launch `deerflow-desktop.exe` from the resulting directory. See
 The native desktop is an RPC client of the standalone `waku-daemon` process.
 Provider sessions run in [`waku-core`](crates/waku-core), behind the
 authenticated, versioned WebSocket contract in
-[`waku-protocol`](crates/waku-protocol). Waku Desktop depends on
-[`waku-client`](crates/waku-client), not on the daemon implementation. The
-daemon owns task SQLite data, uploaded attachments, provider-native session
-forks, and all workspace filesystem and Git operations; paths returned by it
-always refer to the daemon host. The desktop retains only presentation state
-and a disposable preview cache.
+[`waku-protocol`](crates/waku-protocol). Waku Desktop uses
+[`waku-client`](crates/waku-client) for transport. The client and daemon share
+composer matching, shell conventions, and model preference conversions through
+[`waku-shared`](crates/waku-shared). The daemon owns task SQLite data, uploaded
+attachments, provider-native session forks, and workspace filesystem and Git
+operations. Paths returned by the daemon always refer to its host. The desktop
+retains only presentation state and a disposable preview cache.
 
 The native Android client lives in the separate `deerflow-app` repository and
 uses the same authenticated Waku protocol.

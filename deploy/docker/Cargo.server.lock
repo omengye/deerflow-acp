@@ -2694,7 +2694,6 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "libc",
- "nucleo-matcher",
  "parking_lot",
  "ring",
  "serde",
@@ -2704,6 +2703,7 @@ dependencies = [
  "url",
  "uuid",
  "waku-protocol",
+ "waku-shared",
  "zeroize",
 ]
 
@@ -2721,7 +2721,6 @@ dependencies = [
  "futures",
  "image",
  "libc",
- "nucleo-matcher",
  "objc2-foundation",
  "parking_lot",
  "rusqlite",
@@ -2738,6 +2737,7 @@ dependencies = [
  "uuid",
  "waku-client",
  "waku-protocol",
+ "waku-shared",
 ]
 
 [[package]]
@@ -2768,6 +2768,17 @@ dependencies = [
  "serde_json",
  "similar",
  "uuid",
+]
+
+[[package]]
+name = "waku-shared"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nucleo-matcher",
+ "serde",
+ "uuid",
+ "waku-protocol",
 ]
 
 [[package]]

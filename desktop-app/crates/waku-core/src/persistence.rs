@@ -41,62 +41,19 @@ pub use waku_protocol::persistence::{
     ComposerDraftTarget, ComposerDrafts, SessionMessageMatch,
 };
 
-const STATE_VERSION: u32 = 5;
-const APP_STATE_VERSION: u32 = 1;
+use waku_shared::persistence::{
+    APP_STATE_VERSION, ModelSelection, STATE_VERSION, backfill_selection, default_computer_use_enabled,
+    default_right_panel_visibility, default_right_panel_width, default_sidebar_visibility,
+    default_sidebar_width, migrate_sessions, normalize_computer_app_grants, persistable_selection,
+};
+pub use waku_shared::persistence::{
+    DEFAULT_RIGHT_PANEL_WIDTH, DEFAULT_SIDEBAR_WIDTH, RememberedModelTraits,
+};
 const COMPOSER_DRAFTS_FILENAME: &str = "composer-drafts.json";
 /// Uploading a blob and committing the reference are separate operations. A
 /// sweep may reclaim abandoned payloads, but never ones a client could still
 /// be handing off to a draft or task save.
 const ASSET_SWEEP_GRACE_PERIOD: Duration = Duration::from_secs(60 * 60);
-
-pub const DEFAULT_SIDEBAR_WIDTH: f32 = 252.0;
-pub const DEFAULT_RIGHT_PANEL_WIDTH: f32 = 460.0;
-
-fn default_sidebar_visibility() -> bool {
-    true
-}
-
-fn default_right_panel_visibility() -> bool {
-    false
-}
-
-fn default_computer_use_enabled() -> bool {
-    false
-}
-
-fn default_analytics_enabled() -> bool {
-    false
-}
-
-fn default_provider() -> ProviderKind {
-    ProviderKind::DeerFlow
-}
-
-fn default_sidebar_width() -> f32 {
-    DEFAULT_SIDEBAR_WIDTH
-}
-
-fn default_right_panel_width() -> f32 {
-    DEFAULT_RIGHT_PANEL_WIDTH
-}
-
-/// Explicit trait choices remembered for one provider model.
-///
-/// Reasoning effort and service tier are model capabilities, so their option
-/// ids must not leak into another provider merely because that provider uses
-/// the same strings. Keeping the key beside the values lets the model picker
-/// restore them when the user returns to the model that owns them.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RememberedModelTraits {
-    provider: ProviderKind,
-    model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    context_window: Option<String>,
-}
 
 /// Small, independently persisted composer state.
 ///
@@ -189,7 +146,6 @@ impl ComposerDraftStore {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppSettings {
-    pub analytics_enabled: bool,
     pub favorite_models: Vec<FavoriteModel>,
     pub theme: ThemePreference,
     pub language: AppLanguage,
@@ -198,7 +154,6 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            analytics_enabled: default_analytics_enabled(),
             favorite_models: Vec::new(),
             theme: ThemePreference::System,
             language: AppLanguage::default(),
@@ -210,26 +165,12 @@ impl Default for AppSettings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct AppState {
     app_state_version: u32,
-    /// Random installation-scoped analytics identity. It is deliberately
-    /// unrelated to provider accounts, projects, or session content.
-    #[serde(default = "Uuid::new_v4")]
-    analytics_id: Uuid,
     #[serde(default)]
     selected_project: Option<Uuid>,
     #[serde(default)]
     selected_session: Option<Uuid>,
-    #[serde(default = "default_provider")]
-    last_provider: ProviderKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_service_tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_context_window: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    remembered_model_traits: Vec<RememberedModelTraits>,
+    #[serde(flatten)]
+    selection: ModelSelection,
     #[serde(default = "default_sidebar_visibility")]
     sidebar_visible: bool,
     #[serde(default = "default_right_panel_visibility")]
@@ -244,11 +185,6 @@ struct AppState {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PersistedState {
     pub version: u32,
-    /// Random installation-scoped analytics identity. See [`AppState`].
-    #[serde(default = "Uuid::new_v4")]
-    pub analytics_id: Uuid,
-    #[serde(default = "default_analytics_enabled")]
-    pub analytics_enabled: bool,
     pub projects: Vec<Project>,
     pub sessions: Vec<AgentSession>,
     pub selected_project: Option<Uuid>,
@@ -370,8 +306,6 @@ impl PersistedState {
     pub fn empty() -> Self {
         Self {
             version: STATE_VERSION,
-            analytics_id: Uuid::new_v4(),
-            analytics_enabled: false,
             projects: Vec::new(),
             sessions: Vec::new(),
             selected_project: None,
@@ -431,30 +365,14 @@ impl PersistedState {
         service_tier: Option<String>,
         context_window: Option<String>,
     ) {
-        let existing = self
-            .remembered_model_traits
-            .iter()
-            .position(|traits| traits.provider == provider && traits.model == model);
-        if reasoning_effort.is_none() && service_tier.is_none() && context_window.is_none() {
-            if let Some(index) = existing {
-                self.remembered_model_traits.remove(index);
-            }
-            return;
-        }
-        if let Some(index) = existing {
-            let traits = &mut self.remembered_model_traits[index];
-            traits.reasoning_effort = reasoning_effort;
-            traits.service_tier = service_tier;
-            traits.context_window = context_window;
-        } else {
-            self.remembered_model_traits.push(RememberedModelTraits {
-                provider,
-                model: model.to_owned(),
-                reasoning_effort,
-                service_tier,
-                context_window,
-            });
-        }
+        RememberedModelTraits::remember(
+            &mut self.remembered_model_traits,
+            provider,
+            model,
+            reasoning_effort,
+            service_tier,
+            context_window,
+        );
     }
 
     pub fn model_traits_for(
@@ -462,22 +380,11 @@ impl PersistedState {
         provider: ProviderKind,
         model: &str,
     ) -> (Option<String>, Option<String>, Option<String>) {
-        self.remembered_model_traits
-            .iter()
-            .find(|traits| traits.provider == provider && traits.model == model)
-            .map(|traits| {
-                (
-                    traits.reasoning_effort.clone(),
-                    traits.service_tier.clone(),
-                    traits.context_window.clone(),
-                )
-            })
-            .unwrap_or_default()
+        RememberedModelTraits::for_model(&self.remembered_model_traits, provider, model)
     }
 
     fn app_settings(&self) -> AppSettings {
         AppSettings {
-            analytics_enabled: self.analytics_enabled,
             favorite_models: self.favorite_models.clone(),
             theme: self.theme,
             language: self.language,
@@ -497,15 +404,16 @@ impl PersistedState {
     fn app_state(&self) -> AppState {
         AppState {
             app_state_version: APP_STATE_VERSION,
-            analytics_id: self.analytics_id,
             selected_project: self.selected_project,
             selected_session: self.persistable_selected_session(),
-            last_provider: self.last_provider,
-            last_model: self.last_model.clone(),
-            last_reasoning_effort: self.last_reasoning_effort.clone(),
-            last_service_tier: self.last_service_tier.clone(),
-            last_context_window: self.last_context_window.clone(),
-            remembered_model_traits: self.remembered_model_traits.clone(),
+            selection: ModelSelection {
+                last_provider: self.last_provider,
+                last_model: self.last_model.clone(),
+                last_reasoning_effort: self.last_reasoning_effort.clone(),
+                last_service_tier: self.last_service_tier.clone(),
+                last_context_window: self.last_context_window.clone(),
+                remembered_model_traits: self.remembered_model_traits.clone(),
+            },
             sidebar_visible: self.sidebar_visible,
             right_panel_visible: self.right_panel_visible,
             sidebar_width: self.sidebar_width,
@@ -514,7 +422,6 @@ impl PersistedState {
     }
 
     fn apply_app_settings(&mut self, settings: AppSettings) {
-        self.analytics_enabled = settings.analytics_enabled;
         self.favorite_models = settings.favorite_models.into_iter()
             .filter(|favorite| favorite.provider.is_available())
             .collect();
@@ -530,24 +437,16 @@ impl PersistedState {
         self.daemon_settings_extra = settings.extra;
     }
 
-    fn apply_app_state(&mut self, mut app_state: AppState) {
-        self.analytics_id = app_state.analytics_id;
+    fn apply_app_state(&mut self, app_state: AppState) {
         self.selected_project = app_state.selected_project;
         self.selected_session = app_state.selected_session;
-        if !app_state.last_provider.is_available() {
-            app_state.last_provider = ProviderKind::DeerFlow;
-            app_state.last_model = None;
-            app_state.last_reasoning_effort = None;
-            app_state.last_service_tier = None;
-            app_state.last_context_window = None;
-        }
-        app_state.remembered_model_traits.retain(|entry| entry.provider.is_available());
-        self.last_provider = app_state.last_provider;
-        self.last_model = app_state.last_model;
-        self.last_reasoning_effort = app_state.last_reasoning_effort;
-        self.last_service_tier = app_state.last_service_tier;
-        self.last_context_window = app_state.last_context_window;
-        self.remembered_model_traits = app_state.remembered_model_traits;
+        let selection = app_state.selection.available();
+        self.last_provider = selection.last_provider;
+        self.last_model = selection.last_model;
+        self.last_reasoning_effort = selection.last_reasoning_effort;
+        self.last_service_tier = selection.last_service_tier;
+        self.last_context_window = selection.last_context_window;
+        self.remembered_model_traits = selection.remembered_model_traits;
         self.sidebar_visible = app_state.sidebar_visible;
         self.right_panel_visible = app_state.right_panel_visible;
         self.sidebar_width = app_state.sidebar_width;
@@ -558,11 +457,7 @@ impl PersistedState {
     /// A draft selection is stored as no selection at all, so relaunching
     /// recreates a draft and lands on the new-session page the user quit from.
     fn persistable_selected_session(&self) -> Option<Uuid> {
-        self.selected_session.filter(|selected| {
-            self.sessions
-                .iter()
-                .any(|session| session.id == *selected && session.has_started())
-        })
+        persistable_selection(self.selected_session, &self.sessions)
     }
 
     fn ensure_runtime_session(&mut self) {
@@ -587,56 +482,21 @@ impl PersistedState {
     }
 
     fn migrate_loaded(&mut self) {
-        for session in &mut self.sessions {
-            let checkpoint_totals_current = session.turns.iter().all(|turn| {
-                turn.checkpoint
-                    .as_ref()
-                    .is_none_or(crate::model::Checkpoint::totals_are_current)
-            });
-            let before = (
-                session.turns.len(),
-                session.last_reply_at,
-                session.provider_cursor.is_some(),
-            );
-            session.migrate_legacy_state();
-            session.backfill_last_reply_at();
-            // Migration rewrote this session, so the stored row is stale.
-            if !checkpoint_totals_current
-                || before
-                    != (
-                        session.turns.len(),
-                        session.last_reply_at,
-                        session.provider_cursor.is_some(),
-                    )
-            {
-                self.dirty_sessions.insert(session.id);
-            }
-        }
+        migrate_sessions(&mut self.sessions, &mut self.dirty_sessions);
         self.version = STATE_VERSION;
         normalize_computer_app_grants(&mut self.computer_use_allowed_apps);
         self.backfill_remembered_selection();
     }
 
     fn backfill_remembered_selection(&mut self) {
-        let Some(session) = self
-            .selected_session
-            .and_then(|selected| self.sessions.iter().find(|session| session.id == selected))
-            .cloned()
-        else {
-            return;
-        };
-        if self.last_model.is_none() {
-            self.last_model = session.model;
-        }
-        if self.last_reasoning_effort.is_none() {
-            self.last_reasoning_effort = session.reasoning_effort;
-        }
-        if self.last_service_tier.is_none() {
-            self.last_service_tier = session.service_tier;
-        }
-        if self.last_context_window.is_none() {
-            self.last_context_window = session.context_window;
-        }
+        backfill_selection(
+            self.selected_session,
+            &self.sessions,
+            &mut self.last_model,
+            &mut self.last_reasoning_effort,
+            &mut self.last_service_tier,
+            &mut self.last_context_window,
+        );
     }
 }
 
@@ -1331,8 +1191,7 @@ impl StateStore {
         let app_state_is_saved = if !self.desktop_files {
             true
         } else if app_state_missing {
-            // Persist the random installation ID before the first analytics
-            // event is sent. Failure must not discard valid database state.
+            // A missing app state file must not prevent loading valid database state.
             self.write_app_state(&app_state).is_ok()
         } else {
             true
@@ -2022,13 +1881,6 @@ fn session_params(session: &AgentSession) -> Vec<rusqlite::types::Value> {
     ]
 }
 
-fn normalize_computer_app_grants(grants: &mut Vec<ComputerAppGrant>) {
-    let mut seen_bundle_ids = HashSet::new();
-    grants.retain(|grant| {
-        !grant.bundle_id.trim().is_empty() && seen_bundle_ids.insert(grant.bundle_id.clone())
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2094,42 +1946,45 @@ mod tests {
     }
 
     #[test]
-    fn analytics_preference_and_identity_use_their_respective_files() {
-        let mut state = PersistedState::empty();
-        state.analytics_enabled = false;
-        let analytics_id = state.analytics_id;
-        let mut settings = serde_json::to_value(state.app_settings()).unwrap();
-
-        let restored: AppSettings = serde_json::from_value(settings.clone()).unwrap();
-        assert!(!restored.analytics_enabled);
-        assert!(settings.get("analytics_id").is_none());
-
-        let app_state: AppState =
-            serde_json::from_value(serde_json::to_value(state.app_state()).unwrap()).unwrap();
-        assert_eq!(app_state.analytics_id, analytics_id);
-
-        settings
-            .as_object_mut()
-            .unwrap()
-            .remove("analytics_enabled");
-        let backfilled: AppSettings = serde_json::from_value(settings).unwrap();
-        assert!(!backfilled.analytics_enabled);
+    fn legacy_analytics_fields_are_ignored_without_losing_preferences() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "analytics_enabled": true, "theme": "dark"
+        })).unwrap();
+        let old_id = Uuid::new_v4();
+        let state: AppState = serde_json::from_value(serde_json::json!({
+            "app_state_version": APP_STATE_VERSION,
+            "analytics_id": old_id,
+            "last_model": "legacy-model",
+            "sidebar_width": 319.0
+        })).unwrap();
+        let mut restored = PersistedState::empty();
+        restored.apply_app_settings(settings);
+        restored.apply_app_state(state);
+        assert_eq!(restored.theme, ThemePreference::Dark);
+        assert_eq!(restored.last_model.as_deref(), Some("legacy-model"));
+        assert_eq!(restored.sidebar_width, 319.0);
+        let settings = serde_json::to_value(restored.app_settings()).unwrap();
+        let state = serde_json::to_value(restored.app_state()).unwrap();
+        assert_eq!(state["last_model"], "legacy-model");
+        assert!(state.get("selection").is_none());
+        assert!(state.get("analytics_id").is_none());
+        assert!(settings.get("analytics_enabled").is_none());
     }
 
     #[test]
     fn missing_settings_and_app_state_are_created_during_load() {
         let directory = temporary_directory();
         let store = store_in(&directory);
-        let restored = store.load().unwrap();
+        store.load().unwrap();
         let settings_path = directory.join("app.json");
         let settings: serde_json::Value =
             serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
         let app_state: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("state.json")).unwrap()).unwrap();
 
-        assert_eq!(settings["analytics_enabled"], false);
+        assert!(settings.get("analytics_enabled").is_none());
         assert!(settings.get("analytics_id").is_none());
-        assert_eq!(app_state["analytics_id"], restored.analytics_id.to_string());
+        assert!(app_state.get("analytics_id").is_none());
         assert!(app_state.get("analytics_enabled").is_none());
 
         fs::remove_dir_all(directory).ok();
@@ -2150,10 +2005,10 @@ mod tests {
 
         let restored = store_in(&directory).load().unwrap();
         assert_eq!(restored.theme, ThemePreference::Dark);
-        assert!(!restored.analytics_enabled);
 
         let app: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("app.json")).unwrap()).unwrap();
+        assert!(app.get("analytics_enabled").is_none());
         assert_eq!(app["theme"], "dark");
         assert!(app.get("computer_use_enabled").is_none());
         assert!(app.get("disabled_providers").is_none());
@@ -2192,7 +2047,6 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"language": saved})).unwrap();
             assert_eq!(explicit.language, expected);
         }
-        assert!(!settings.analytics_enabled);
     }
 
     #[test]

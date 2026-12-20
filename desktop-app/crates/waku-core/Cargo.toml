@@ -16,7 +16,6 @@ crossbeam-channel = "0.5"
 dirs = "6.0"
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
-nucleo-matcher = "0.3"
 parking_lot = "0.12"
 rust-i18n = "4"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -31,6 +30,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 url = "2"
 uuid = { version = "1.18", features = ["v4", "serde"] }
 waku-protocol = { path = "../waku-protocol" }
+waku-shared = { path = "../waku-shared" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

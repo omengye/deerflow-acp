@@ -1,8 +1,8 @@
 //! Rust transport and lifecycle support for clients of `waku-daemon`.
 //!
-//! This crate intentionally depends only on [`waku_protocol`], so GUI and CLI
-//! clients cannot accidentally reach daemon-owned filesystem, Git, database,
-//! or provider implementations.
+//! Shared types and helpers live in [`waku_protocol`] and [`waku_shared`].
+//! GUI and CLI clients stay independent of daemon-owned filesystem, Git,
+//! database and provider implementations.
 
 mod client;
 pub mod credential;

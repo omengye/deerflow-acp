@@ -683,8 +683,14 @@ func TestLegacyMigrationPreservesHistoryAndDoesNotReplay(t *testing.T) {
 	if _, err = m.db.Exec(`INSERT INTO harness_wechat_auth VALUES(1,?,'cursor')`, sealed); err != nil {
 		t.Fatal(err)
 	}
+	if err = m.MigrateWeChat(t.Context(), Config{Workspace: i.cfg.Workspace, Enabled: true}); err == nil {
+		t.Fatal("enabled WeChat migration without a sender allowlist")
+	}
 	if err = m.MigrateWeChat(context.Background(), Config{Workspace: i.cfg.Workspace, LegacyAllowed: []string{"alice", "bob"}}); err != nil {
 		t.Fatal(err)
+	}
+	if i.auth.Account != "old-bot" || i.cursor != "cursor" || !strings.Contains(string(i.auth.Secret), "old-secret") {
+		t.Fatal("legacy WeChat account, credentials or cursor lost")
 	}
 	var state string
 	_ = m.db.QueryRow(`SELECT status FROM harness_channel_messages WHERE id='old-id'`).Scan(&state)

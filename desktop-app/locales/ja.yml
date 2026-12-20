@@ -92,7 +92,7 @@ settings.providers: プロバイダー
 settings.usage: 使用状況
 settings.daemon: サーバー接続
 settings.computer_use: コンピュータ操作
-settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー 分析 テレメトリ 匿名 共有 アップデート 自動 バージョン 数学 数式 math latex
+settings.general_keywords: 一般 ローカル プロジェクト 会話 プライバシー アップデート 自動 バージョン 数学 数式 math latex
 settings.appearance_keywords: 外観 テーマ システム ライト ダーク 言語 英語 中国語 簡体字 日本語 フォント サイズ 文字 エディタ
 settings.providers_keywords: プロバイダー エージェント モデル CLI バージョン インストール 検出 deerflow
 settings.skills: スキル

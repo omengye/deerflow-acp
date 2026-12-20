@@ -800,7 +800,7 @@ impl Waku {
                         persist_turn_finish_message(session, &mut runtime.failure_notice, success, summary, driver_error);
                     }
                 }
-                self.finish_active_turn_with_analytics(
+                self.finish_active_turn_for(
                     session_id,
                     if cancelled {
                         TurnStatus::Interrupted
@@ -808,13 +808,6 @@ impl Waku {
                         TurnStatus::Completed
                     } else {
                         TurnStatus::Failed
-                    },
-                    if cancelled {
-                        crate::analytics::TurnOutcome::Cancelled
-                    } else if success {
-                        crate::analytics::TurnOutcome::Completed
-                    } else {
-                        crate::analytics::TurnOutcome::Failed
                     },
                 );
                 runtime.pending_permission = None;
@@ -920,11 +913,7 @@ impl Waku {
                 };
                 let finished_turn = should_finish_turn
                     && self
-                        .finish_active_turn_with_analytics(
-                            session_id,
-                            TurnStatus::Failed,
-                            crate::analytics::TurnOutcome::ProcessExited,
-                        )
+                        .finish_active_turn_for(session_id, TurnStatus::Failed)
                         .is_some();
                 if finished_turn {
                     self.capture_latest_turn_checkpoint_for(session_id);

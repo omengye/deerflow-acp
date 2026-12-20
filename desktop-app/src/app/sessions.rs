@@ -602,10 +602,6 @@ impl Waku {
         }
         self.right_panel_visible = visible;
         self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
-        if visible {
-            self.analytics
-                .track(crate::analytics::Event::RightPanelOpened);
-        }
         self.persist_panel_layout();
         cx.notify();
     }
@@ -1402,11 +1398,7 @@ impl Waku {
                     session.push_message(MessageRole::Assistant, tr!("session.stopped"));
                 }
             }
-            self.finish_active_turn_with_analytics(
-                session_id,
-                TurnStatus::Interrupted,
-                crate::analytics::TurnOutcome::Cancelled,
-            );
+            self.finish_active_turn_for(session_id, TurnStatus::Interrupted);
         }
         if has_active_turn {
             self.capture_latest_turn_checkpoint_for(session_id);
@@ -1437,48 +1429,31 @@ impl Waku {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
-        let provider = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map(|session| session.provider.id());
-        let decision = if let Some(runtime) = self.runtimes.get_mut(&session_id) {
-            // Both surfaces share one request. A late click must not dismiss
-            // the next tool's approval or send a duplicate decision.
-            let Some(allow) = permission_response_allowed(
-                runtime.pending_permission.as_ref(),
-                &request_id,
-                &option_id,
-            ) else {
-                return;
-            };
-            let decision = if allow { "allow" } else { "deny" };
-            let generation = runtime.driver.local_connection_generation();
-            if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.blocks(&request_id, &option_id, generation)) {
-                return;
-            }
-            if !runtime.driver.try_respond(request_id.clone(), option_id.clone()) {
-                self.local_action_notice = Some((session_id, "deerflow.session.approval_unsent"));
-                cx.notify();
-                return;
-            }
-            if !self.daemon.is_remote() {
-                runtime.pending_local_permission = Some(SentPermission { request_id, option_id, generation });
-            } else {
-                runtime.pending_permission = None;
-            }
-            Some(decision)
-        } else {
+        let Some(runtime) = self.runtimes.get_mut(&session_id) else {
             return;
         };
-        if let (Some(provider), Some(decision)) = (provider, decision) {
-            self.analytics
-                .track(crate::analytics::Event::PermissionResponded {
-                    provider,
-                    kind: "provider",
-                    decision,
-                });
+        // Both surfaces share one request. A late click must not dismiss
+        // the next tool's approval or send a duplicate decision.
+        let Some(_) = permission_response_allowed(
+            runtime.pending_permission.as_ref(),
+            &request_id,
+            &option_id,
+        ) else {
+            return;
+        };
+        let generation = runtime.driver.local_connection_generation();
+        if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.blocks(&request_id, &option_id, generation)) {
+            return;
+        }
+        if !runtime.driver.try_respond(request_id.clone(), option_id.clone()) {
+            self.local_action_notice = Some((session_id, "deerflow.session.approval_unsent"));
+            cx.notify();
+            return;
+        }
+        if !self.daemon.is_remote() {
+            runtime.pending_local_permission = Some(SentPermission { request_id, option_id, generation });
+        } else {
+            runtime.pending_permission = None;
         }
         if self.daemon.is_remote() && let Some(session) = self.selected_session_mut() {
             session.status = SessionStatus::Working;
@@ -1675,12 +1650,6 @@ impl Waku {
         let Some(session_id) = self.state.selected_session else {
             return;
         };
-        let provider = self
-            .state
-            .sessions
-            .iter()
-            .find(|session| session.id == session_id)
-            .map_or("unknown", |session| session.provider.id());
         let Some(mut runtime) = self.runtimes.remove(&session_id) else {
             return;
         };
@@ -1725,17 +1694,6 @@ impl Waku {
         if let Some(session) = self.state.session_mut(session_id) {
             session.status = SessionStatus::Working;
         }
-        self.analytics
-            .track(crate::analytics::Event::PermissionResponded {
-                provider,
-                kind: "computer_use",
-                decision: match decision {
-                    "deny" => "deny",
-                    "always" => "allow_always",
-                    "task" => "allow_task",
-                    _ => "other",
-                },
-            });
         self.runtimes.insert(session_id, runtime);
         cx.notify();
     }
@@ -1804,7 +1762,6 @@ impl Waku {
                     let project = Project::from_path(path);
                     let project_id = project.id;
                     this.state.projects.push(project);
-                    this.analytics.track(crate::analytics::Event::ProjectAdded);
                     this.create_session_for(project_id, cx);
                 });
             }

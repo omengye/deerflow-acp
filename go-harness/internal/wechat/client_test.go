@@ -88,18 +88,6 @@ func TestWeChatLoginRejectsMaliciousOriginAndRedactsErrors(t *testing.T) {
 		t.Fatal("accepted non-digit verification")
 	}
 }
-func TestWeChatCredentialEnvelopeRoundTrip(t *testing.T) {
-	raw := []byte(`{"bot_token":"private"}`)
-	sealed, err := sealCredentials(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, err := openCredentials(sealed)
-	if err != nil || string(decoded) != string(raw) {
-		t.Fatal("credential round trip", err)
-	}
-}
-
 func TestWeChatProviderBaseurlAndLoginRedirect(t *testing.T) {
 	c := fakeClient(func(r *http.Request) (*http.Response, error) {
 		return response(`{"status":"confirmed","bot_token":"private","ilink_bot_id":"bot","baseurl":"https://other.weixin.qq.com"}`), nil
