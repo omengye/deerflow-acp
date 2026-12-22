@@ -289,6 +289,22 @@ func (l *Lease) Pin(ctx context.Context, pin ToolPin) (tool.BaseTool, ToolPin, e
 	return nil, pin, harness.ErrResourcesIncompatible
 }
 
+// RestoreTeamPin is for the scope-bound coordinator after Acquire has
+// checked the full pinned resource descriptor. Only the connection may
+// change. Pin rechecks the executable, wire name, server and schema. Never
+// transfer a third-party adapter's approval to a fresh connection.
+func (l *Lease) RestoreTeamPin(ctx context.Context, origin string, pin ToolPin) (tool.BaseTool, ToolPin, error) {
+	if !l.pinned || l.manager.hostOnly || l.binding.desktop != nil || origin == "" ||
+		pin.Server != "agent-team" || pin.Binding != origin || pin.Connection != origin || origin == l.binding.generation {
+		return nil, pin, harness.ErrResourcesWaiting
+	}
+	rebound := pin
+	rebound.Binding, rebound.Connection = l.binding.generation, l.binding.generation
+	adapter, _, err := l.Pin(ctx, rebound)
+	// Keep the checkpoint tied to its original generation for later retries.
+	return adapter, pin, err
+}
+
 // The caller holds an explicit restorable host recipe grant. A crashed child
 // in the same binding cannot inherit approval using an equal schema.
 func (l *Lease) RestorePin(ctx context.Context, origin string, pin ToolPin) (tool.BaseTool, ToolPin, error) {

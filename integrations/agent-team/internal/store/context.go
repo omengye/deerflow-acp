@@ -14,7 +14,11 @@ func (s *Store) SharedContext(ctx context.Context, teamID, root string) (team.Co
 	if err != nil {
 		return team.Context{}, err
 	}
-	members, err := membersTx(ctx, s.db, teamID)
+	sc, err := s.Scope(ctx, root)
+	members := sc.Roster
+	if err == nil && sc.Member.TeamID != teamID {
+		return team.Context{}, ErrNotFound
+	}
 	if err != nil {
 		return team.Context{}, err
 	}

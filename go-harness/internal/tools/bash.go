@@ -22,7 +22,7 @@ type bashSecretInput struct {
 	Command     string                     `json:"command"`
 	Timeout     int                        `json:"timeout,omitempty"`
 	Secrets     map[string]string          `json:"secrets,omitempty" jsonschema_description:"Optional map from environment variable to vault secret name, for example {GITHUB_TOKEN: GITHUB_TOKEN}. A string secret becomes the variable value; a file secret becomes the path of a private file. Reference secrets only through these variables and never paste values into commands. Known values in output appear as [secret:NAME]."`
-	SecretOut   bool                       `json:"secret_out,omitempty" jsonschema_description:"Set DEERFLOW_SECRET_OUT to a private directory. After the command ends, each file written there and named like a secret (for example $DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
+	SecretOut   bool                       `json:"secret_out,omitempty" jsonschema_description:"Omit when only using existing secrets. Enable only to save a new or refreshed secret via the private DEERFLOW_SECRET_OUT directory. After the command ends, each file written there and named like a secret (for example $DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
 }
 
 func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (tool.InvokableTool, error) {

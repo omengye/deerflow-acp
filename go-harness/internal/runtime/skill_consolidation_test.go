@@ -89,21 +89,11 @@ func consolidationTestOptions() *harness.SkillLearningOptions {
 
 func newConsolidationTest(t *testing.T) (*Service, harness.Session, *consolidationTestExtractor, *consolidationTestModel) {
 	t.Helper()
-	s, x, _ := newLearningTest(t, true)
-	_ = s.Store.Learning.Close()
-	l, err := learning.New(context.Background(), s.Store.db, consolidationTestOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
 	extractor, model := &consolidationTestExtractor{observed: true}, &consolidationTestModel{}
-	if err = l.Configure(context.Background(), extractor, nil); err != nil {
+	s, x := newLearningSession(t, consolidationTestOptions(), extractor)
+	if err := s.Store.Learning.ConfigureConsolidation(model); err != nil {
 		t.Fatal(err)
 	}
-	if err = l.ConfigureConsolidation(model); err != nil {
-		t.Fatal(err)
-	}
-	s.Store.Learning = l
-	t.Cleanup(func() { _ = l.Close() })
 	return s, x, extractor, model
 }
 

@@ -14,6 +14,12 @@ pub struct TeamPaths {
 }
 
 impl TeamPaths {
+    pub fn presets_path(&self) -> PathBuf {
+        self.data_dir.join("presets.json")
+    }
+    pub fn creation_path(&self) -> PathBuf {
+        self.data_dir.join("pending-team.json")
+    }
     pub fn discover() -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -38,14 +44,8 @@ impl TeamPaths {
         let user_data_root = std::env::var_os("DEERFLOW_USER_DATA")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                portable_root
-                    .as_ref()
-                    .map(|root| root.join("user-data"))
-            })
-            .or_else(|| {
-                find_repo_root(exe_dir, cwd).map(|repo| repo.join("user-data"))
-            })
+            .or_else(|| portable_root.as_ref().map(|root| root.join("user-data")))
+            .or_else(|| find_repo_root(exe_dir, cwd).map(|repo| repo.join("user-data")))
             .or_else(|| exe_dir.map(|dir| dir.join("user-data")))
             .unwrap_or_else(|| std::env::temp_dir().join("deerflow-user-data"));
 
@@ -119,7 +119,10 @@ impl TeamPaths {
             "workspace = {}\n",
             quote_toml_path(&self.default_workspace)
         ));
-        out.push_str("permission = \"ask\"\n");
+        out.push_str(&format!(
+            "permission = \"{}\"\n",
+            super::turn::DEFAULT_LOCAL_PERMISSION
+        ));
         out
     }
 }
@@ -141,7 +144,10 @@ fn find_portable_root(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Option<Path
     let candidates = exe_dir.into_iter().chain(cwd.into_iter());
     for start in candidates {
         for ancestor in start.ancestors().take(4) {
-            if ancestor.join("resources").join("agent-team-default.toml").is_file()
+            if ancestor
+                .join("resources")
+                .join("agent-team-default.toml")
+                .is_file()
                 || ancestor.join("runtime-data.json").is_file()
             {
                 return Some(ancestor.to_path_buf());
@@ -175,7 +181,10 @@ fn find_template_config(
         }
     }
     if let Some(repo) = find_repo_root(exe_dir, cwd) {
-        let p = repo.join("integrations").join("agent-team").join("desktop-default.toml");
+        let p = repo
+            .join("integrations")
+            .join("agent-team")
+            .join("desktop-default.toml");
         if p.is_file() {
             return Some(p);
         }
@@ -201,10 +210,16 @@ fn find_binary(exe_dir: Option<&Path>, cwd: Option<&Path>, stem: &str) -> Option
         let candidates = match stem {
             "agent-team" => vec![
                 repo.join("integrations").join("agent-team").join(&file),
-                repo.join("integrations").join("agent-team").join("bin").join(&file),
+                repo.join("integrations")
+                    .join("agent-team")
+                    .join("bin")
+                    .join(&file),
             ],
             "deerflow-acp" => vec![
-                repo.join("bridge").join("target").join("release").join(&file),
+                repo.join("bridge")
+                    .join("target")
+                    .join("release")
+                    .join(&file),
                 repo.join("bridge").join("target").join("debug").join(&file),
             ],
             _ => vec![],
@@ -238,14 +253,22 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir_all(root.join("resources")).unwrap();
-        std::fs::write(root.join("resources").join("agent-team-default.toml"), "max_active = 4\n")
-            .unwrap();
+        std::fs::write(
+            root.join("resources").join("agent-team-default.toml"),
+            "max_active = 4\n",
+        )
+        .unwrap();
         let bin = root.join(exe_filename("agent-team"));
         std::fs::write(&bin, b"stub").unwrap();
 
         let paths = TeamPaths::discover_from(Some(root), None);
         assert_eq!(paths.portable_root.as_deref(), Some(root));
-        assert_eq!(paths.config_path, root.join("user-data").join("agent-team").join("agent-team.toml"));
+        assert_eq!(
+            paths.config_path,
+            root.join("user-data")
+                .join("agent-team")
+                .join("agent-team.toml")
+        );
         assert_eq!(paths.agent_team_bin.as_deref(), Some(bin.as_path()));
         assert!(paths.template_config_path.is_some());
     }
@@ -255,8 +278,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         std::fs::create_dir_all(root.join("resources")).unwrap();
-        std::fs::write(root.join("resources").join("agent-team-default.toml"), "max_active = 4\n")
-            .unwrap();
+        std::fs::write(
+            root.join("resources").join("agent-team-default.toml"),
+            "max_active = 4\n",
+        )
+        .unwrap();
         let paths = TeamPaths::discover_from(Some(root), None);
         paths.ensure_initialized().unwrap();
         let written = std::fs::read_to_string(&paths.config_path).unwrap();
@@ -264,5 +290,13 @@ mod tests {
         assert!(written.contains("mcp_listen = \"127.0.0.1:19830\""));
         assert!(written.contains("[profiles.desktop]"));
         assert!(written.contains("desktop_root = "));
+        assert!(written.contains("permission = \"allow_always\""));
+        let limited = written.replace("allow_always", "ask");
+        std::fs::write(&paths.config_path, &limited).unwrap();
+        paths.ensure_initialized().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_path).unwrap(),
+            limited
+        );
     }
 }

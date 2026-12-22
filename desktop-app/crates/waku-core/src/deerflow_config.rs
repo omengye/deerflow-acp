@@ -1,7 +1,6 @@
 //! Host-side adapter for the Go DeerFlow configuration JSON service.
 //! No YAML or credentials are interpreted by the GPUI client.
 
-use waku_protocol::Diagnostic;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -10,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use waku_protocol::Diagnostic;
 
 use agent_client_protocol::schema::v1::{
     EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
@@ -88,7 +88,9 @@ fn runtime_data_directory(user_data: &Path) -> Result<PathBuf> {
     }
     let data_dir = user_data.join(&binding.data_dir);
     if !data_dir.join("harness.db").is_file() {
-        bail!(Diagnostic::DatabaseMissing { path: data_dir.display().to_string() });
+        bail!(Diagnostic::DatabaseMissing {
+            path: data_dir.display().to_string()
+        });
     }
     if !std::fs::canonicalize(&data_dir)?.starts_with(std::fs::canonicalize(user_data)?) {
         bail!(Diagnostic::BindingOutside);
@@ -176,8 +178,7 @@ fn read_client_mcp_config(path: &Path) -> Result<(Vec<ClientMcpServer>, String)>
         }
         Err(error) => return Err(error).context(Diagnostic::McpRead),
     };
-    let servers = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow!(Diagnostic::McpJson))?;
+    let servers = serde_json::from_slice(&bytes).map_err(|_| anyhow!(Diagnostic::McpJson))?;
     Ok((servers, mcp_config_revision(&bytes)))
 }
 
@@ -185,8 +186,8 @@ fn parse_client_mcp_config(
     value: &Value,
     previous: &[ClientMcpServer],
 ) -> Result<Vec<ClientMcpServer>> {
-    let mut servers: Vec<ClientMcpServer> = serde_json::from_value(value.clone())
-        .map_err(|_| anyhow!(Diagnostic::McpFields))?;
+    let mut servers: Vec<ClientMcpServer> =
+        serde_json::from_value(value.clone()).map_err(|_| anyhow!(Diagnostic::McpFields))?;
     restore_client_mcp_secrets(&mut servers, previous)?;
     validate_client_mcp_servers(&servers)?;
     Ok(servers)
@@ -217,7 +218,9 @@ fn validate_client_mcp_servers(servers: &[ClientMcpServer]) -> Result<()> {
 impl StdioMcpServer {
     fn validate(&self) -> Result<()> {
         if !self.command.is_absolute() {
-            bail!(Diagnostic::McpCommand { server: self.name.to_string() });
+            bail!(Diagnostic::McpCommand {
+                server: self.name.to_string()
+            });
         }
         if self.args.len() > 256
             || self.env.len() > 128
@@ -226,7 +229,9 @@ impl StdioMcpServer {
                 .iter()
                 .any(|arg| arg.len() > 64 * 1024 || arg.contains('\0'))
         {
-            bail!(Diagnostic::McpArgs { server: self.name.to_string() });
+            bail!(Diagnostic::McpArgs {
+                server: self.name.to_string()
+            });
         }
         let mut env_names = HashSet::new();
         for env in &self.env {
@@ -242,7 +247,9 @@ impl StdioMcpServer {
                 || env.value.contains('\0')
                 || !env_names.insert(key)
             {
-                bail!(Diagnostic::McpEnv { server: self.name.to_string() });
+                bail!(Diagnostic::McpEnv {
+                    server: self.name.to_string()
+                });
             }
         }
         Ok(())
@@ -252,9 +259,9 @@ impl StdioMcpServer {
 impl RemoteMcpServer {
     fn validate(&self) -> Result<()> {
         let invalid_url = || {
-            anyhow!(
-                Diagnostic::McpUrl { server: self.name.to_string() }
-            )
+            anyhow!(Diagnostic::McpUrl {
+                server: self.name.to_string()
+            })
         };
         let (scheme, remainder) = self.url.split_once("://").ok_or_else(invalid_url)?;
         let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
@@ -273,7 +280,9 @@ impl RemoteMcpServer {
             return Err(invalid_url());
         }
         if self.headers.len() > 64 {
-            bail!(Diagnostic::McpHeaderCount { server: self.name.to_string() });
+            bail!(Diagnostic::McpHeaderCount {
+                server: self.name.to_string()
+            });
         }
         let mut names = HashSet::new();
         for entry in &self.headers {
@@ -294,7 +303,9 @@ impl RemoteMcpServer {
                 )
                 || !names.insert(name)
             {
-                bail!(Diagnostic::McpHeaders { server: self.name.to_string() });
+                bail!(Diagnostic::McpHeaders {
+                    server: self.name.to_string()
+                });
             }
         }
         Ok(())
@@ -328,13 +339,16 @@ fn restore_client_mcp_secrets(
 ) -> Result<()> {
     // Match by unique name, then check the entire connection identity before
     // restoring any redacted value. Reordering a large list stays linear.
-    let by_name: HashMap<_, _> = previous.iter().map(|server| {
-        let name = match server {
-            ClientMcpServer::Stdio(s) => &s.name,
-            ClientMcpServer::Remote(s) => &s.name,
-        };
-        (name, server)
-    }).collect();
+    let by_name: HashMap<_, _> = previous
+        .iter()
+        .map(|server| {
+            let name = match server {
+                ClientMcpServer::Stdio(s) => &s.name,
+                ClientMcpServer::Remote(s) => &s.name,
+            };
+            (name, server)
+        })
+        .collect();
     for server in servers {
         let (name, values, saved_values, header) = match server {
             ClientMcpServer::Stdio(s) => {
@@ -350,16 +364,14 @@ fn restore_client_mcp_secrets(
             }
             ClientMcpServer::Remote(s) => {
                 let saved = by_name.get(&s.name).and_then(|old| match old {
-                    ClientMcpServer::Remote(old)
-                        if old.transport == s.transport =>
-                    {
-                        Some(old)
-                    }
+                    ClientMcpServer::Remote(old) if old.transport == s.transport => Some(old),
                     _ => None,
                 });
                 if s.url == REDACTED_VALUE {
                     let old = saved.filter(|old| old.url.contains('?')).ok_or_else(|| {
-                        anyhow!(Diagnostic::McpIdentity { server: s.name.to_string() })
+                        anyhow!(Diagnostic::McpIdentity {
+                            server: s.name.to_string()
+                        })
                     })?;
                     s.url.clone_from(&old.url);
                 }
@@ -385,9 +397,9 @@ fn restore_client_mcp_secrets(
                 })
                 .filter(|old| !old.value.is_empty())
                 .ok_or_else(|| {
-                    anyhow!(
-                        Diagnostic::McpCredentials { server: name.to_string() }
-                    )
+                    anyhow!(Diagnostic::McpCredentials {
+                        server: name.to_string()
+                    })
                 })?;
             entry.value.clone_from(&old.value);
         }
@@ -426,9 +438,7 @@ impl ClientMcpServer {
 }
 
 fn write_client_mcp_config(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!(Diagnostic::McpPath))?;
+    let parent = path.parent().ok_or_else(|| anyhow!(Diagnostic::McpPath))?;
     std::fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(".client-mcp-servers-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
@@ -522,7 +532,9 @@ impl Paths {
     fn bootstrap(&self) -> Result<()> {
         let _guard = BOOTSTRAP.get_or_init(|| Mutex::new(())).lock();
         if !self.config_cli.is_file() {
-            bail!(Diagnostic::ConfigMissing { path: self.config_cli.display().to_string() });
+            bail!(Diagnostic::ConfigMissing {
+                path: self.config_cli.display().to_string()
+            });
         }
         let template = self.resources.join("default-config.yaml");
         if !template.is_file() {
@@ -608,8 +620,12 @@ impl Paths {
         }
         // Share the revision check and commit across desktop hosts using this profile.
         let _lock = if operation != "validate" {
-            let lock = std::fs::OpenOptions::new().read(true).write(true).create(true)
-                .truncate(false).open(self.client_mcp_config.with_extension("lock"))?;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.client_mcp_config.with_extension("lock"))?;
             lock.lock()?;
             Some(lock)
         } else {
@@ -620,16 +636,21 @@ impl Paths {
             bail!(Diagnostic::McpConflict);
         }
         let servers = parse_client_mcp_config(&input["client_mcp_servers"], &previous)?;
-        let saved_commands: HashSet<_> = previous.iter().filter_map(|server| match server {
-            ClientMcpServer::Stdio(s) => Some((&s.name, &s.command)),
-            ClientMcpServer::Remote(_) => None,
-        }).collect();
+        let saved_commands: HashSet<_> = previous
+            .iter()
+            .filter_map(|server| match server {
+                ClientMcpServer::Stdio(s) => Some((&s.name, &s.command)),
+                ClientMcpServer::Remote(_) => None,
+            })
+            .collect();
         for server in &servers {
             if let ClientMcpServer::Stdio(s) = server
                 && !saved_commands.contains(&(&s.name, &s.command))
                 && !s.command.is_file()
             {
-                bail!(Diagnostic::McpExecutable { server: s.name.to_string() });
+                bail!(Diagnostic::McpExecutable {
+                    server: s.name.to_string()
+                });
             }
         }
         let mut serialized = serde_json::to_vec_pretty(&servers)?;
@@ -689,7 +710,9 @@ impl Paths {
 
     fn bridge_command(&self, mode: &str, input: Option<&Value>) -> Result<String> {
         if !self.bridge.is_file() {
-            bail!(Diagnostic::BridgeMissing { path: self.bridge.display().to_string() });
+            bail!(Diagnostic::BridgeMissing {
+                path: self.bridge.display().to_string()
+            });
         }
         let mcp_arguments = if mode == "--start-daemon" {
             self.verify_running_data_directory(false)?;
@@ -729,9 +752,10 @@ impl Paths {
             expected_path == actual_path
         };
         if !matches {
-            bail!(
-                Diagnostic::DataDirMismatch { actual: actual.to_owned(), expected: self.data_dir.display().to_string() }
-            );
+            bail!(Diagnostic::DataDirMismatch {
+                actual: actual.to_owned(),
+                expected: self.data_dir.display().to_string()
+            });
         }
         Ok(())
     }
@@ -832,8 +856,7 @@ impl Paths {
         stream.flush()?;
 
         let response = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)?;
-        let envelope: Value =
-            serde_json::from_str(&response).context(Diagnostic::InvalidJson)?;
+        let envelope: Value = serde_json::from_str(&response).context(Diagnostic::InvalidJson)?;
         if !endpoint.instance_id.is_empty()
             && envelope["runtime"]["instance_id"].as_str() != Some(endpoint.instance_id.as_str())
         {
@@ -898,14 +921,25 @@ pub fn launch_arguments() -> Result<Vec<String>> {
 
 /// Read one atomic desktop profile revision on the ACP worker, including removals.
 pub(crate) fn client_mcp_servers() -> (Vec<McpServer>, String) {
-    let path = waku_protocol::identity::portable_root().join("user-data/config/client-mcp-servers.json");
-    read_client_mcp_config(&path).and_then(|(servers, revision)| {
-        validate_client_mcp_servers(&servers)?;
-        Ok((servers.into_iter().map(ClientMcpServer::into_acp).collect(), revision))
-    }).unwrap_or_else(|error| {
-        eprintln!("{}", Diagnostic::McpUnavailable { error: error.to_string() });
-        Default::default()
-    })
+    let path =
+        waku_protocol::identity::portable_root().join("user-data/config/client-mcp-servers.json");
+    read_client_mcp_config(&path)
+        .and_then(|(servers, revision)| {
+            validate_client_mcp_servers(&servers)?;
+            Ok((
+                servers.into_iter().map(ClientMcpServer::into_acp).collect(),
+                revision,
+            ))
+        })
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "{}",
+                Diagnostic::McpUnavailable {
+                    error: error.to_string()
+                }
+            );
+            Default::default()
+        })
 }
 
 #[derive(Default)]
@@ -958,10 +992,14 @@ impl DeerFlowService {
             "search-status" => paths
                 .manage(&json!({"operation":"search.status"}))
                 .or_else(|_| paths.config_command(operation, &input)),
-            "test-model" | "test-network" | "test-acp-agent" | "check-readiness" | "search-select"
-            | "search-configure" | "list-provider-models" | "download-models-dev" => {
-                paths.config_command(operation, &input)
-            }
+            "test-model"
+            | "test-network"
+            | "test-acp-agent"
+            | "check-readiness"
+            | "search-select"
+            | "search-configure"
+            | "list-provider-models"
+            | "download-models-dev" => paths.config_command(operation, &input),
             "save" | "save-and-apply" | "save-mcp" => {
                 let _guard = self.state.mutation.lock();
                 if operation == "save-mcp" {
@@ -987,18 +1025,27 @@ impl DeerFlowService {
                 }
             }
             "manage" => paths.manage(&input),
+            "roles.reload" => {
+                let _guard = self.state.mutation.lock();
+                paths.verify_running_data_directory(true)?;
+                let mut payload = input;
+                payload["operation"] = json!("roles.reload");
+                let result = paths.manage_envelope(&payload)?;
+                if result["ok"] == true {
+                    self.state.applied_generation.fetch_add(1, Ordering::AcqRel);
+                    *self.state.apply_error.lock() = None;
+                }
+                Ok(result)
+            }
             "manage-envelope" => paths.manage_envelope(&input),
             "status" => Ok(self.status(&paths)),
             "apply" => {
                 let _guard = self.state.mutation.lock();
-                let expected_acp_revision = paths
-                    .config_snapshot()
-                    .ok()
-                    .and_then(|doc| {
-                        doc["external_agents_effective_revision"]
-                            .as_str()
-                            .map(str::to_owned)
-                    });
+                let expected_acp_revision = paths.config_snapshot().ok().and_then(|doc| {
+                    doc["external_agents_effective_revision"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
                 self.apply_or_hot_reload(&paths, expected_acp_revision.as_deref())
             }
             "cancel-apply" => {
@@ -1100,7 +1147,8 @@ impl DeerFlowService {
             })
         {
             *self.state.apply_error.lock() = Some(waku_protocol::RpcError {
-                message: error.to_string(), diagnostic: None,
+                message: error.to_string(),
+                diagnostic: None,
             });
             self.state.starting.store(false, Ordering::Release);
             self.state.applying.store(false, Ordering::Release);
@@ -1178,7 +1226,17 @@ impl DeerFlowService {
         }
         let envelope = paths.manage_envelope(&payload)?;
         if !classify_models_reload_envelope(&envelope)? {
-            return Ok(None);
+            // A role-only save can be applied without interrupting ordinary runs.
+            // The daemon checks both revisions and rejects mixed changes.
+            let current = paths.manage(&json!({"operation":"daemon.status"}))?;
+            let saved = paths.config_snapshot()?;
+            let Some(payload) = role_reload_payload(&current, &saved) else {
+                return Ok(None);
+            };
+            let roles = paths.manage_envelope(&payload)?;
+            if !classify_models_reload_envelope(&roles)? {
+                return Ok(None);
+            }
         }
         self.state.applied_generation.fetch_add(1, Ordering::AcqRel);
         *self.state.apply_error.lock() = None;
@@ -1186,6 +1244,32 @@ impl DeerFlowService {
         status["hot_reloaded"] = json!(true);
         Ok(Some(status))
     }
+}
+
+fn role_reload_payload(current: &Value, saved: &Value) -> Option<Value> {
+    let before = current["config_revision"].as_str()?;
+    let after = saved["config_revision"].as_str()?;
+    if before.is_empty() || after.is_empty() || before == after {
+        return None;
+    }
+    let mut payload =
+        json!({"operation":"roles.reload","expectedAppliedRevision":before,"savedRevision":after});
+    if let Some(acp) = saved["external_agents_effective_revision"].as_str() {
+        payload["expected_acp_agents_revision"] = json!(acp);
+    }
+    Some(payload)
+}
+
+#[test]
+fn role_publication_requires_two_distinct_revisions() {
+    let current = json!({"config_revision":"a"});
+    assert!(role_reload_payload(&current, &current).is_none());
+    assert!(role_reload_payload(&Value::Null, &current).is_none());
+    let request = role_reload_payload(&current, &json!({"config_revision":"b"})).unwrap();
+    assert_eq!(
+        request,
+        json!({"operation":"roles.reload","expectedAppliedRevision":"a","savedRevision":"b"})
+    );
 }
 
 fn classify_models_reload_envelope(envelope: &Value) -> Result<bool> {
@@ -1211,11 +1295,10 @@ fn save_and_apply(
     let document = save()?;
     // A failed restart must never disguise a successful save. Return the new
     // revision so the user can retry application without resaving a stale draft.
-    let status = apply(&document)
-        .unwrap_or_else(|error| {
-            let error = waku_protocol::RpcError::from(error);
-            json!({"applying":false, "apply_error":error.message, "apply_diagnostic":error.diagnostic})
-        });
+    let status = apply(&document).unwrap_or_else(|error| {
+        let error = waku_protocol::RpcError::from(error);
+        json!({"applying":false, "apply_error":error.message, "apply_diagnostic":error.diagnostic})
+    });
     Ok(json!({"document":document,"status":status}))
 }
 
@@ -1225,6 +1308,7 @@ fn ensure_operation(operation: &str) -> Result<()> {
         "snapshot"
             | "save"
             | "save-mcp"
+            | "roles.reload"
             | "save-and-apply"
             | "validate"
             | "test-model"
@@ -1244,7 +1328,9 @@ fn ensure_operation(operation: &str) -> Result<()> {
             | "apply"
             | "cancel-apply"
     ) {
-        bail!(Diagnostic::UnsupportedOperation { operation: operation.to_owned() });
+        bail!(Diagnostic::UnsupportedOperation {
+            operation: operation.to_owned()
+        });
     }
     Ok(())
 }
@@ -1397,12 +1483,8 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let output = out
-        .join()
-        .map_err(|_| anyhow!(Diagnostic::OutputRead))??;
-    let errors = err
-        .join()
-        .map_err(|_| anyhow!(Diagnostic::StderrRead))??;
+    let output = out.join().map_err(|_| anyhow!(Diagnostic::OutputRead))??;
+    let errors = err.join().map_err(|_| anyhow!(Diagnostic::StderrRead))??;
     if output.len() as u64 > stdout_limit || errors.len() as u64 > MAX_OUTPUT {
         bail!(Diagnostic::OutputSize);
     }
@@ -1468,7 +1550,10 @@ mod tests {
         assert!(!revision.is_empty());
         assert_eq!(result["client_mcp_servers_revision"], revision);
         let error = paths.save_config_document("save-mcp", &draft).unwrap_err();
-        assert_eq!(waku_protocol::RpcError::from(error).diagnostic, Some(Diagnostic::McpConflict));
+        assert_eq!(
+            waku_protocol::RpcError::from(error).diagnostic,
+            Some(Diagnostic::McpConflict)
+        );
         assert!(!paths.config.exists());
         let visible = redacted_client_mcp_config(&saved).unwrap();
         assert_eq!(visible[0]["env"][0]["value"], REDACTED_VALUE);
@@ -1480,20 +1565,43 @@ mod tests {
         let mut retargeted = visible.clone();
         retargeted[0]["command"] = json!(root.join("other-executable"));
         assert!(parse_client_mcp_config(&retargeted, &saved).is_err());
-        let wire = serde_json::to_value(edited.into_iter().map(ClientMcpServer::into_acp).collect::<Vec<_>>()).unwrap();
+        let wire = serde_json::to_value(
+            edited
+                .into_iter()
+                .map(ClientMcpServer::into_acp)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert_eq!(wire[0]["name"], "workspace");
         assert_eq!(wire[0]["env"][0]["value"], "private-token");
         std::fs::remove_file(&executable).unwrap();
         validate_client_mcp_servers(&saved).unwrap();
         let mut unavailable = visible.clone();
         unavailable[0]["command"] = json!(root.join("not-installed"));
-        assert!(paths.save_config_document("save-mcp", &json!({
-            "client_mcp_servers": unavailable, "client_mcp_servers_revision": revision,
-        })).is_err());
-        paths.save_config_document("save-mcp", &json!({
-            "client_mcp_servers": visible, "client_mcp_servers_revision": revision,
-        })).unwrap();
-        paths.save_config_document("save-mcp", &json!({"client_mcp_servers":[], "client_mcp_servers_revision":revision})).unwrap();
+        assert!(
+            paths
+                .save_config_document(
+                    "save-mcp",
+                    &json!({
+                        "client_mcp_servers": unavailable, "client_mcp_servers_revision": revision,
+                    })
+                )
+                .is_err()
+        );
+        paths
+            .save_config_document(
+                "save-mcp",
+                &json!({
+                    "client_mcp_servers": visible, "client_mcp_servers_revision": revision,
+                }),
+            )
+            .unwrap();
+        paths
+            .save_config_document(
+                "save-mcp",
+                &json!({"client_mcp_servers":[], "client_mcp_servers_revision":revision}),
+            )
+            .unwrap();
         assert!(read_client_mcp_config(path).unwrap().0.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1503,14 +1611,23 @@ mod tests {
         let root = std::env::temp_dir().join(format!("deerflow-many-mcp-{}", uuid::Uuid::new_v4()));
         let paths = Paths::from_root(root.clone()).unwrap();
         std::fs::create_dir_all(paths.client_mcp_config.parent().unwrap()).unwrap();
-        let servers: Vec<_> = (0..100).map(|i| json!({
-            "name": format!("service-{i}"), "type": if i % 2 == 0 { "http" } else { "sse" },
-            "url": format!("https://example.invalid/{i}"),
-            "headers": [{"name":"X-Key","value":format!("private-{i}")}]
-        })).collect();
-        let mut draft = paths.save_config_document("save-mcp", &json!({
-            "client_mcp_servers": servers, "client_mcp_servers_revision": ""
-        })).unwrap();
+        let servers: Vec<_> = (0..100)
+            .map(|i| {
+                json!({
+                    "name": format!("service-{i}"), "type": if i % 2 == 0 { "http" } else { "sse" },
+                    "url": format!("https://example.invalid/{i}"),
+                    "headers": [{"name":"X-Key","value":format!("private-{i}")}]
+                })
+            })
+            .collect();
+        let mut draft = paths
+            .save_config_document(
+                "save-mcp",
+                &json!({
+                    "client_mcp_servers": servers, "client_mcp_servers_revision": ""
+                }),
+            )
+            .unwrap();
         let rows = draft["client_mcp_servers"].as_array_mut().unwrap();
         assert_eq!(rows.len(), 100);
         assert_eq!(rows[99]["headers"][0]["value"], REDACTED_VALUE);
@@ -1518,12 +1635,21 @@ mod tests {
         let mut saved = paths.save_config_document("save-mcp", &draft).unwrap();
         let (loaded, _) = read_client_mcp_config(&paths.client_mcp_config).unwrap();
         validate_client_mcp_servers(&loaded).unwrap();
-        let wire = serde_json::to_value(loaded.into_iter().map(ClientMcpServer::into_acp).collect::<Vec<_>>()).unwrap();
+        let wire = serde_json::to_value(
+            loaded
+                .into_iter()
+                .map(ClientMcpServer::into_acp)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert_eq!(wire[0]["headers"][0]["value"], "private-99");
         assert_eq!(wire[99]["headers"][0]["value"], "private-0");
         saved["client_mcp_servers"][99] = saved["client_mcp_servers"][0].clone();
         let error = paths.save_config_document("save-mcp", &saved).unwrap_err();
-        assert_eq!(error.downcast_ref::<Diagnostic>(), Some(&Diagnostic::McpName));
+        assert_eq!(
+            error.downcast_ref::<Diagnostic>(),
+            Some(&Diagnostic::McpName)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1986,10 +2112,8 @@ mod tests {
 
     #[test]
     fn direct_manage_envelope_roundtrips_over_loopback_and_fast_fails_without_endpoint() {
-        let root = std::env::temp_dir().join(format!(
-            "deerflow-direct-manage-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("deerflow-direct-manage-{}", uuid::Uuid::new_v4()));
         let runtime = root.join("runtime");
         let data_dir = root.join("data");
         std::fs::create_dir_all(&runtime).unwrap();

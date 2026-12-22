@@ -19,12 +19,6 @@ import (
 )
 
 func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
-	for _, configured := range []bool{false, true} {
-		t.Run(fmt.Sprintf("roles=%t", configured), func(t *testing.T) { testSDKBackgroundChildApprovalAcrossRestart(t, configured) })
-	}
-}
-
-func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) {
 	for _, decision := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce, harness.PermissionCancelled, "inherited_allow_always"} {
 		t.Run(string(decision), func(t *testing.T) {
 			var parentCalls, childCalls atomic.Int32
@@ -56,19 +50,17 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 				}
 				if isChild {
 					childCalls.Add(1)
-					if configured {
-						for _, msg := range request.Messages {
-							if msg.Role == "system" && strings.Contains(string(msg.Content), "NEW_ROLE_VERSION") {
-								t.Error("background restart used new role instructions")
-							}
+					for _, msg := range request.Messages {
+						if msg.Role == "system" && strings.Contains(string(msg.Content), "NEW_ROLE_VERSION") {
+							t.Error("background restart used new role instructions")
 						}
-						if request.Model != "child-wire" || r.Header.Get("Authorization") != "Bearer child-fixture" {
-							t.Error("child did not use its role's model route")
-						}
-						for _, item := range request.Tools {
-							if item.Function.Name != "write_file" {
-								t.Errorf("role exposed extra tool: %s", item.Function.Name)
-							}
+					}
+					if request.Model != "child-wire" || r.Header.Get("Authorization") != "Bearer child-fixture" {
+						t.Error("child did not use its role's model route")
+					}
+					for _, item := range request.Tools {
+						if item.Function.Name != "write_file" {
+							t.Errorf("role exposed extra tool: %s", item.Function.Name)
 						}
 					}
 				} else {
@@ -109,18 +101,13 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
 				ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
-			if configured {
-				one := 1
-				cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}
-				cfg.ModelRoutes = map[string]harness.ModelRoute{"child-route": {Provider: "openai", Model: "child-wire", BaseURL: provider.URL + "/v1", APIKey: "child-fixture"}}
-				cfg.ModelOutputLimits["child-route"] = cfg.ModelOutputLimits["fixture"]
-			}
+			one := 1
+			cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}
+			cfg.ModelRoutes = map[string]harness.ModelRoute{"child-route": {Provider: "openai", Model: "child-wire", BaseURL: provider.URL + "/v1", APIKey: "child-fixture"}}
+			cfg.ModelOutputLimits["child-route"] = cfg.ModelOutputLimits["fixture"]
 			c, err := Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if !configured {
-				useLegacyRoleGraph(t, c)
 			}
 			defer func() {
 				if c != nil {
@@ -222,11 +209,9 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 				if _, err := os.Stat(filepath.Join(workspace, "child.txt")); err != nil {
 					t.Fatalf("workspace file removed with graph: %v", err)
 				}
-				if configured {
-					var invocations int
-					if err := c.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_agent_invocations`).Scan(&invocations); err != nil || invocations != 0 {
-						t.Fatalf("deleted session retained role records: %d %v", invocations, err)
-					}
+				var invocations int
+				if err := c.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_agent_invocations`).Scan(&invocations); err != nil || invocations != 0 {
+					t.Fatalf("deleted session retained role records: %d %v", invocations, err)
 				}
 				return
 			}
@@ -254,15 +239,9 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 				t.Fatal(err)
 			}
 			c = nil
-			if configured {
-				role := cfg.Subagents.Agents["general-purpose"]
-				role.SystemPrompt = "NEW_ROLE_VERSION"
-				cfg.Subagents.Agents["general-purpose"] = role
-			} else {
-				// Upgrade a saved v1 task into a host that now has a role catalog.
-				// Its original executor and approval contract must remain usable.
-				cfg.Subagents = &harness.SubagentsConfig{}
-			}
+			role := cfg.Subagents.Agents["general-purpose"]
+			role.SystemPrompt = "NEW_ROLE_VERSION"
+			cfg.Subagents.Agents["general-purpose"] = role
 			c, err = Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -314,11 +293,9 @@ func testSDKBackgroundChildApprovalAcrossRestart(t *testing.T, configured bool) 
 			if decision != harness.PermissionCancelled && childCalls.Load() != 2 {
 				t.Fatalf("child repeated model=%d", childCalls.Load())
 			}
-			if configured {
-				var count int
-				if err := c.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_agent_invocations WHERE root_id=?`, result.Execution.RunID).Scan(&count); err != nil || count != 1 {
-					t.Fatalf("background restart reset task identity: count=%d err=%v", count, err)
-				}
+			var count int
+			if err := c.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_agent_invocations WHERE root_id=?`, result.Execution.RunID).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("background restart reset task identity: count=%d err=%v", count, err)
 			}
 			if _, err := c.ApproveBackgroundTask(ctx, sess.ID, task.ID, approval); err == nil {
 				t.Fatal("stale task approval executed twice")

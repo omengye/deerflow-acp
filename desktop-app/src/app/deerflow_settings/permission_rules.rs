@@ -64,8 +64,13 @@ pub(super) fn rule_summary(rule: &Value) -> String {
     if let Some(tool) = rule["tool"].as_str().filter(|v| !v.is_empty()) {
         parts.push(tool.to_owned());
     }
-    if let Some(session) = rule["session_id"].as_str().filter(|v| !v.is_empty()) {
+    if let Some(path) = rule["workspace"].as_str().filter(|v| !v.is_empty()) {
+        parts.push(tr!("deerflow.perm_rules.workspace", value = path));
+    } else if let Some(session) = rule["session_id"].as_str().filter(|v| !v.is_empty()) {
         parts.push(session.chars().take(8).collect());
+    }
+    if rule["scope"] == "secret_refresh" {
+        parts.push(crate::i18n::label("deerflow.perm_rules.secret_refresh").to_owned());
     }
     if let Some(prefix) = rule["command_prefix"].as_str().filter(|v| !v.is_empty()) {
         parts.push(tr!("deerflow.perm_rules.summary_cmd_prefix", value = prefix));
@@ -238,7 +243,7 @@ impl Waku {
         let manage_disabled = state.busy() || state.applying() || !running;
         let can_edit_rules = state.can_edit_field("/runtime/permission_rules");
 
-        // Card 1: Exact approvals held by active sessions.
+        // Card 1: Revocable approvals held by active sessions.
         let mut remembered_card = df_group(theme).child(
             div()
                 .flex()
@@ -692,6 +697,14 @@ mod tests {
     fn remembered_summary_identifies_the_session_without_arguments() {
         let rule = json!({ "tool": "bash", "session_id": "abcd1234-5678", "arguments": "private" });
         assert_eq!(rule_summary(&rule), "bash · abcd1234");
+        let refresh = json!({ "tool": "execute", "session_id": "abcd1234-5678", "scope": "secret_refresh", "arguments": "private" });
+        let summary = rule_summary(&refresh);
+        assert!(summary.contains(crate::i18n::label("deerflow.perm_rules.secret_refresh")));
+        assert!(!summary.contains("private"));
+        let durable = json!({ "tool": "execute", "workspace": "/work/demo", "scope": "secret_refresh", "arguments": "private" });
+        let summary = rule_summary(&durable);
+        assert!(summary.contains("/work/demo") && summary.contains("execute"));
+        assert!(!summary.contains("private"));
     }
 
     #[test]

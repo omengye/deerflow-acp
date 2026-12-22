@@ -87,6 +87,7 @@ func roleFields() []Field {
 		fields = append(fields,
 			Field{Path: root, Type: "agent_role", Default: map[string]any{}},
 			Field{Path: root + "/model_settings", Type: "agent_model_settings", Nullable: true, Default: nil},
+			Field{Path: root + "/usage", Type: "string", Nullable: true, Default: nil, Enum: []string{"shared", "team_only", "subagent_only"}},
 			Field{Path: root + "/description", Type: "string", Nullable: true, Default: nil, MaxBytes: 4096},
 			Field{Path: root + "/system_prompt", Type: "string", Nullable: true, Default: nil, MaxBytes: 65536},
 			Field{Path: root + "/model", Type: "string", Nullable: true, Default: nil, MaxBytes: 256},

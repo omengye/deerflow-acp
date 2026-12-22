@@ -14,8 +14,6 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	"github.com/cloudwego/eino/adk/backgroundtask/storetest"
-	"github.com/cloudwego/eino/adk/session"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -34,11 +32,11 @@ func testStore(t testing.TB) *Store {
 }
 
 func TestSessionConformance(t *testing.T) {
-	session.RunConformanceTests(t, func(t testing.TB) adk.SessionEventStore[*schema.Message] { return testStore(t) }, func(s string) *schema.Message { return schema.UserMessage(s) })
+	runConformanceTests(t, func(t testing.TB) adk.SessionEventStore[*schema.Message] { return testStore(t) }, func(s string) *schema.Message { return schema.UserMessage(s) })
 }
 
 func TestSerializerConformance(t *testing.T) {
-	session.RunSerializerConformanceTests(t, func(t testing.TB, serializer schema.Serializer) adk.SessionEventStore[*schema.Message] {
+	runSerializerConformanceTests(t, func(t testing.TB, serializer schema.Serializer) adk.SessionEventStore[*schema.Message] {
 		s, err := OpenWithConfig(filepath.Join(t.TempDir(), "custom.db"), Config{EventSerializer: serializer})
 		if err != nil {
 			t.Fatal(err)
@@ -61,16 +59,16 @@ func TestTaskStoreConformance(t *testing.T) {
 		v, _ := clocks.Load(s)
 		v.(*atomic.Int64).Add(int64(time.Hour))
 	}
-	storetest.RunTaskStoreConformance(t, storetest.TaskStoreConfig{New: factory, ExpireActiveAttempt: expire})
+	runTaskStoreConformance(t, taskStoreConfig{New: factory, ExpireActiveAttempt: expire})
 }
 
 func TestTaskEventConformance(t *testing.T) {
-	storetest.RunTaskEventStoreConformance(t, storetest.TaskEventStoreConfig{New: func(t testing.TB) (bt.TaskStore, bt.TaskEventStore) { s := testStore(t).Tasks(); return s, s }})
+	runTaskEventStoreConformance(t, taskEventStoreConfig{New: func(t testing.TB) (bt.TaskStore, bt.TaskEventStore) { s := testStore(t).Tasks(); return s, s }})
 }
 
 func TestNotificationOutboxConformance(t *testing.T) {
 	var clocks sync.Map
-	storetest.RunNotificationOutboxConformance(t, storetest.NotificationOutboxConfig{
+	runNotificationOutboxConformance(t, notificationOutboxConfig{
 		New: func(t testing.TB) (bt.TaskStore, bt.NotificationOutbox) {
 			s := testStore(t).Tasks()
 			offset := new(atomic.Int64)
@@ -90,13 +88,18 @@ func TestNotificationOutboxConformance(t *testing.T) {
 
 func TestNotificationWriterConformance(t *testing.T) {
 	var clocks sync.Map
-	storetest.RunNotificationWriterConformance(t, storetest.NotificationWriterConfig{
+	runNotificationWriterConformance(t, notificationWriterConfig{
 		New: func(t testing.TB) (bt.TaskStore, bt.NotificationOutbox) {
 			s := testStore(t).Tasks()
 			offset := new(atomic.Int64)
-			s.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+			base := time.Now()
+			s.now = func() time.Time { return base.Add(time.Duration(offset.Load())) }
 			clocks.Store(s, offset)
 			return s, s
+		},
+		ExpireLease: func(t testing.TB, s bt.NotificationOutbox, d time.Duration) {
+			v, _ := clocks.Load(s)
+			v.(*atomic.Int64).Add(int64(d + time.Millisecond))
 		},
 		ExpireActiveAttempt: func(t testing.TB, s bt.TaskStore, _ *bt.Task) {
 			v, _ := clocks.Load(s)
@@ -153,11 +156,11 @@ func TestSessionExactRetryAndRollback(t *testing.T) {
 	if err := s.Set(ctx, "session/s/runner_checkpoint", []byte("stale")); err != nil {
 		t.Fatal(err)
 	}
-	err := adk.RollbackSession(ctx, s, "s", "idle-1", adk.WithRollbackSessionCheckPointStore[*schema.Message](s), adk.WithRollbackSessionExpectedHeadEventID[*schema.Message]("wrong-head"))
+	err := adk.RollbackSession(ctx, s, "s", "idle-1", adk.WithRollbackSessionCheckPointStore[*schema.Message](s), adk.WithRollbackSessionFromEventID[*schema.Message]("wrong-head"))
 	if !errors.Is(err, adk.ErrSessionHeadChanged) {
 		t.Fatalf("expected stale head error: %v", err)
 	}
-	err = adk.RollbackSession(ctx, s, "s", "idle-1", adk.WithRollbackSessionCheckPointStore[*schema.Message](s), adk.WithRollbackSessionExpectedHeadEventID[*schema.Message]("idle-2"))
+	err = adk.RollbackSession(ctx, s, "s", "idle-1", adk.WithRollbackSessionCheckPointStore[*schema.Message](s), adk.WithRollbackSessionFromEventID[*schema.Message]("idle-2"))
 	if err != nil {
 		t.Fatal(err)
 	}

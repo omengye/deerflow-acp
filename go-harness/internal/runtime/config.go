@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -108,6 +109,18 @@ func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
 		}
 		options = append(options, harness.ConfigOption{ID: "subagent", Name: "Subagents", Type: "select", CurrentValue: value, Options: []harness.ConfigValue{{Value: "on", Name: "Enabled"}, {Value: "off", Name: "Disabled"}}})
 	}
+	if resolver, ok := s.Engine.(harness.SessionResolver); ok && x.Team == nil {
+		current := x.Role
+		if current == "" {
+			current = "@none"
+		}
+		roles := resolver.SessionRoles(false)
+		values := []harness.ConfigValue{{Value: "@none", Name: "No role"}}
+		for _, r := range roles {
+			values = append(values, harness.ConfigValue{Value: r.Value, Name: r.Value, Description: r.Description})
+		}
+		options = append(options, harness.ConfigOption{ID: "role", Name: "Role", Type: "select", CurrentValue: current, Options: values, Meta: map[string]any{"deerflow": map[string]any{"roleMeta": roles}}})
+	}
 	return options
 }
 
@@ -127,6 +140,9 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	if err != nil {
 		return nil, err
 	}
+	if x.Team != nil {
+		return nil, harness.ErrPermissionDenied
+	}
 	valid := false
 	for _, option := range s.ConfigOptions(x) {
 		if option.ID == key {
@@ -144,7 +160,13 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	}
 	state := s.currentModels()
 	switch key {
+	case "role":
+		x.Role = value
+		if value == "@none" {
+			x.Role = ""
+		}
 	case "model":
+		x.ModelOverride = value
 		x.Model = value
 		if !harness.ThinkingModeAllowed(state.ModelThinking[value], x.ThinkingMode) {
 			x.ThinkingMode = ""
@@ -165,10 +187,22 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 		if value == "default" {
 			x.ReasoningEffort = ""
 		}
+		x.EffortOverride = x.ReasoningEffort
 	case "approval":
 		x.ApprovalMode = value
 	case "subagent":
 		x.Subagents = value == "on"
+	}
+	if key == "role" || key == "model" || key == "reasoning_effort" {
+		if resolver, ok := s.Engine.(harness.SessionResolver); ok {
+			if key == "model" && x.ReasoningEffort == "" {
+				x.EffortOverride = ""
+			}
+			x, err = resolver.ResolveSession(x)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := state.ModelThinking[x.Model].ValidateSelection(x.ThinkingMode, x.ReasoningEffort); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
@@ -199,8 +233,14 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 		if p.TrustedBuiltin {
 			switch p.ToolName {
 			case "read_file", "list_directory", "search_files", "ls", "glob", "grep":
+				if x.Team != nil {
+					if !x.Team.ReadWorkspace {
+						return harness.RejectOnce, true
+					}
+					return "", false
+				}
 				return harness.AllowOnce, true
-			case "write_file", "edit_file":
+			case "write_file", "edit_file", "str_replace":
 				if x.Mode == "plan" {
 					return harness.RejectOnce, true
 				}
@@ -208,6 +248,11 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 			}
 		} else if x.Mode != "plan" && p.MCPServer == "agent-team" {
 			switch p.MCPTool {
+			case "submit_verdict":
+				if x.Team != nil && (x.Team.StepPurpose == "review" || x.Team.StepPurpose == "fact_check") {
+					return "", false
+				}
+				return harness.RejectOnce, true
 			case "send_member", "read_team_context", "read_team_result":
 				return "", false // the scoped coordinator grants one-use access
 			}
@@ -241,8 +286,32 @@ type permissionPolicy struct {
 	cacheable bool
 }
 
-func evaluatePermissionPolicy(mode harness.PermissionMode, rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) permissionPolicy {
+// Team members can use two built-in front ends for the same shell. Enforce
+// host restrictions across both names without transferring allow rules.
+func permissionAction(rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) harness.PermissionAction {
 	action, _, _ := rules.Evaluate(p, x.CWD)
+	if !x.TeamControlled() || !p.TrustedBuiltin || action == harness.PermissionActionDeny {
+		return action
+	}
+	switch p.ToolName {
+	case "bash":
+		p.ToolName = "execute"
+	case "execute":
+		p.ToolName = "bash"
+	default:
+		return action
+	}
+	if other, _, _ := rules.Evaluate(p, x.CWD); other == harness.PermissionActionDeny || other == harness.PermissionActionAsk {
+		return other
+	}
+	return action
+}
+
+func evaluatePermissionPolicy(mode harness.PermissionMode, rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) permissionPolicy {
+	return permissionPolicyForAction(mode, permissionAction(rules, x, p), x, p)
+}
+
+func permissionPolicyForAction(mode harness.PermissionMode, action harness.PermissionAction, x harness.Session, p harness.PermissionRequest) permissionPolicy {
 	if action == harness.PermissionActionDeny {
 		return permissionPolicy{decision: harness.RejectOnce}
 	}
@@ -304,7 +373,11 @@ func (s *Store) SaveConfig(ctx context.Context, x harness.Session) error {
 	if n == 0 {
 		return harness.ErrNotFound
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO harness_session_configs(session_id,approval_mode,subagents,version,reasoning_effort,thinking_mode,max_run_tokens,max_run_model_calls,max_run_tool_calls,budget_version) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET approval_mode=excluded.approval_mode,subagents=excluded.subagents,version=excluded.version,reasoning_effort=excluded.reasoning_effort,thinking_mode=excluded.thinking_mode,max_run_tokens=excluded.max_run_tokens,max_run_model_calls=excluded.max_run_model_calls,max_run_tool_calls=excluded.max_run_tool_calls,budget_version=excluded.budget_version`, x.ID, x.ApprovalMode, x.Subagents, x.ConfigVersion, x.ReasoningEffort, x.ThinkingMode, x.MaxRunTokens, x.MaxRunModelCalls, x.MaxRunToolCalls, x.BudgetVersion)
+	selection, err := json.Marshal(x.SessionSelection)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO harness_session_configs(session_id,approval_mode,subagents,version,reasoning_effort,thinking_mode,max_run_tokens,max_run_model_calls,max_run_tool_calls,budget_version,role_config) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET role_config=excluded.role_config, approval_mode=excluded.approval_mode,subagents=excluded.subagents,version=excluded.version,reasoning_effort=excluded.reasoning_effort,thinking_mode=excluded.thinking_mode,max_run_tokens=excluded.max_run_tokens,max_run_model_calls=excluded.max_run_model_calls,max_run_tool_calls=excluded.max_run_tool_calls,budget_version=excluded.budget_version`, x.ID, x.ApprovalMode, x.Subagents, x.ConfigVersion, x.ReasoningEffort, x.ThinkingMode, x.MaxRunTokens, x.MaxRunModelCalls, x.MaxRunToolCalls, x.BudgetVersion, string(selection))
 	if err != nil {
 		return err
 	}

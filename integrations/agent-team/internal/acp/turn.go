@@ -27,6 +27,17 @@ type ToolCall struct {
 type Idle struct {
 	StopReason string
 	Error      string
+	Execution  *Execution
+}
+
+func executionFromMeta(meta json.RawMessage) *Execution {
+	var fields map[string]struct {
+		Execution *Execution `json:"execution"`
+	}
+	if json.Unmarshal(meta, &fields) != nil {
+		return nil
+	}
+	return fields[ExtensionsMetaKey].Execution
 }
 
 type PermissionOption struct {
@@ -48,8 +59,21 @@ type PermissionRequest struct {
 		DeerFlow struct {
 			// MCPServer and MCPTool name the MCP origin of the tool, when the
 			// daemon reports it.
-			MCPServer string `json:"mcpServer"`
-			MCPTool   string `json:"mcpTool"`
+			CredentialForm      json.RawMessage `json:"credentialForm,omitempty"`
+			MCPServer           string          `json:"mcpServer"`
+			MCPTool             string          `json:"mcpTool"`
+			TrustedBuiltin      bool            `json:"trustedBuiltin"`
+			RequiresHuman       bool            `json:"requiresHuman"`
+			Operation           string          `json:"operation"`
+			NormalizedTarget    string          `json:"normalizedTarget"`
+			ExpectedFileVersion string          `json:"expectedFileVersion"`
+			BindingID           string          `json:"bindingId"`
+			ApprovalID          string          `json:"approvalId"`
+			ToolCallID          string          `json:"toolCallId"`
+			ExecutionRunID      string          `json:"executionRunId"`
+			ArgumentsDigest     string          `json:"argumentsDigest"`
+			ResourceIdentity    string          `json:"resourceIdentity"`
+			ConfigVersion       int64           `json:"configVersion"`
 		} `json:"io.github.omengye.deerflow/extensions"`
 	} `json:"_meta"`
 
@@ -68,8 +92,15 @@ func (p *PermissionRequest) Select(optionID string) bool {
 	return false
 }
 
-// Reject cancels the request; the member sees the tool as not approved.
+// Reject uses only the one-use rejection offered by this request.
 func (p *PermissionRequest) Reject() {
+	if id := p.Option("reject_once"); id != "" && p.Select(id) {
+		return
+	}
+	p.interrupt()
+}
+
+func (p *PermissionRequest) interrupt() {
 	p.answer(map[string]any{"outcome": map[string]string{"outcome": "cancelled"}})
 }
 
@@ -231,7 +262,7 @@ func (t *Turn) dismiss() {
 	t.permissions = nil
 	t.mu.Unlock()
 	for _, p := range pending {
-		p.Reject()
+		p.interrupt()
 	}
 }
 
@@ -273,7 +304,7 @@ func (t *Turn) apply(raw json.RawMessage) {
 		case "idle":
 			if t.running {
 				t.running = false
-				idle := &Idle{StopReason: u.StopReason}
+				idle := &Idle{StopReason: u.StopReason, Execution: executionFromMeta(u.Meta)}
 				if len(u.Error) > 0 && string(u.Error) != "null" {
 					idle.Error = string(u.Error)
 				}

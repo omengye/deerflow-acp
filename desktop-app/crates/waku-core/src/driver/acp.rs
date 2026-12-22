@@ -2793,8 +2793,7 @@ impl Drop for AcpDriver {
 mod tests {
     use super::*;
     use agent_client_protocol::schema::v1::{
-        SessionConfigSelectOption, SessionMode, SessionModeState, ToolCallUpdate,
-        ToolCallUpdateFields,
+        SessionConfigSelectOption, ToolCallUpdate, ToolCallUpdateFields,
     };
 
     #[test]
@@ -4322,31 +4321,9 @@ mod tests {
         ));
     }
 
-    fn a_recovered_provider_failure_overrides_a_clean_stop_reason() {
-        let (events, event_rx) = crossbeam_channel::unbounded();
-
-        assert!(!finish_prompt(
-            ProviderKind::DeerFlow,
-            Ok(PromptResponse::new(StopReason::EndTurn)),
-            Some("402 membership inactive".to_owned()),
-            &events
-        ));
-
-        assert!(matches!(
-            event_rx.try_recv().unwrap(),
-            DriverEvent::Error(message) if message == "402 membership inactive"
-        ));
-        assert!(matches!(
-            event_rx.try_recv().unwrap(),
-            DriverEvent::TurnFinished {
-                success: false,
-                summary: None
-            }
-        ));
-    }
-
+    // Desktop CI selects the DeerFlow contracts with `cargo test --lib deerflow`.
     #[test]
-    fn legacy_receipt_error_has_no_manual_review_instructions() {
+    fn deerflow_legacy_receipt_error_has_no_manual_review_instructions() {
         let (events, event_rx) = crossbeam_channel::unbounded();
         let error =
             agent_client_protocol::Error::new(-32010, "Uncertain tool effects require review")
@@ -4392,7 +4369,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_execution_errors_explain_recovery_without_raw_metadata() {
+    fn deerflow_waiting_execution_errors_explain_recovery_without_raw_metadata() {
         for error in [
             agent_client_protocol::Error::new(-32012, "The session has a waiting execution"),
             agent_client_protocol::Error::internal_error().data(json!({
@@ -4423,7 +4400,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_search_error_only_reports_a_stopped_turn_after_confirmed_failure() {
+    fn deerflow_pinned_search_error_only_reports_a_stopped_turn_after_confirmed_failure() {
         for status in [None, Some("waiting_input"), Some("failed")] {
             let error = agent_client_protocol::Error::new(-32014, "private-snapshot").data(json!({
                 "kind": "pinned_search_config_invalid",
@@ -4437,7 +4414,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_errors_show_safe_messages_without_execution_metadata() {
+    fn deerflow_checkpoint_errors_show_safe_messages_without_execution_metadata() {
         for (code, kind, expected) in [
             (
                 -32028,
@@ -4486,7 +4463,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_model_stream_errors_hide_execution_metadata() {
+    fn deerflow_malformed_model_stream_errors_hide_execution_metadata() {
         for error in [
             agent_client_protocol::Error::new(-32026, "upstream private detail"),
             agent_client_protocol::Error::internal_error().data(json!({
@@ -4520,7 +4497,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limited_prompt_errors_show_safe_message_without_execution_metadata() {
+    fn deerflow_rate_limited_prompt_errors_show_safe_message_without_execution_metadata() {
         for error in [
             agent_client_protocol::Error::new(-32027, "provider detail"),
             agent_client_protocol::Error::internal_error().data(json!({
@@ -4554,7 +4531,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_errors_show_safe_continuation_without_execution_metadata() {
+    fn deerflow_transport_errors_show_safe_continuation_without_execution_metadata() {
         for error in [
             agent_client_protocol::Error::new(-32033, "private proxy detail"),
             agent_client_protocol::Error::internal_error().data(json!({
@@ -4604,7 +4581,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_text_alone_does_not_reclassify_other_prompt_errors() {
+    fn deerflow_rate_limit_text_alone_does_not_reclassify_other_prompt_errors() {
         let (events, event_rx) = crossbeam_channel::unbounded();
         let error = agent_client_protocol::Error::internal_error().data(json!({
             "kind": "different_failure",
@@ -4629,7 +4606,7 @@ mod tests {
     }
 
     #[test]
-    fn token_limits_do_not_claim_context_exhaustion() {
+    fn deerflow_token_limits_do_not_claim_context_exhaustion() {
         for (limit, expected) in [
             (Some("output_tokens"), tr!("session.model_output_limit")),
             (Some("tokens"), tr!("session.run_token_budget_reached")),
@@ -4654,7 +4631,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_prompt_response_settles_the_turn() {
+    fn deerflow_typed_prompt_response_settles_the_turn() {
         let (events, event_rx) = crossbeam_channel::unbounded();
         assert!(finish_prompt(
             ProviderKind::DeerFlow,

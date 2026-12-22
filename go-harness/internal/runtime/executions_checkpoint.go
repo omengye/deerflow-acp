@@ -46,10 +46,15 @@ type ExecutionCheckpoint struct {
 	TaskWaits  []interaction.TaskWaitBinding
 }
 
+// The runner records a resume request before it commits status_running. If that
+// second write fails the original checkpoint is still live. Keep the intent
+// in the timeline, but do not treat it as evidence of execution.
+const resumeRequestStarted = adk.SessionEventExtensionPrefix + "resume.request_started"
+
 func executionNativeHead(ctx context.Context, tx *sql.Tx, sessionID string) (ExecutionNativeHead, error) {
 	var h ExecutionNativeHead
 	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&h.Sequence, &h.EventID, &data)
+	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? AND kind<>? ORDER BY seq DESC LIMIT 1`, sessionID, string(resumeRequestStarted)).Scan(&h.Sequence, &h.EventID, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return h, nil
 	}

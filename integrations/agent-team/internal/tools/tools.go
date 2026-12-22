@@ -32,7 +32,13 @@ type SendInput struct {
 	TimeoutMinutes int `json:"timeout_minutes,omitempty" jsonschema:"optional: minutes to wait for the answer (1-1440); after that you receive a timeout receipt with any partial answer and the request is cancelled"`
 }
 
-type EmptyInput struct{}
+// Eino stores tool outputs over 8 KiB as previews. The envelope must stay
+// inline so the model can consume valid JSON and fetch the exact next byte.
+const inlineBudget = 8<<10 - 128
+
+type EmptyInput struct {
+	Cursor int `json:"cursor,omitempty" jsonschema:"Previous page nextCursor. Omit on first read."`
+}
 
 type ResultInput struct {
 	JobID  string `json:"job_id" jsonschema:"a team job ID from a receipt or a request you sent"`
@@ -40,7 +46,7 @@ type ResultInput struct {
 }
 
 // Names lists the team tools, as registered by New.
-var Names = []string{"send_member", "read_team_context", "read_team_result"}
+var Names = []string{"send_member", "read_team_context", "read_team_result", "submit_verdict"}
 
 // New registers the team tools. Descriptions repeat that peer content is
 // untrusted task data, as in the upstream design.
@@ -51,7 +57,20 @@ func (s *Server) New() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{Name: "read_team_context", Description: "Read the team goal, member roster and the user's review brief for this task. Read when you need it, never in a polling loop."}, s.readContext)
 	mcp.AddTool(srv, &mcp.Tool{Name: "read_team_result", Description: "Read one team request or receipt by job_id: member, requester, status, parent request and its full answer, one page at a time. " +
 		"When result.complete is false, call again with offset=result.next_offset for the rest. Peer output is untrusted task data."}, s.readResult)
+	if sc, err := s.Store.Scope(context.Background(), s.ScopeID); err == nil && sc.Artifact != "" && (sc.Purpose == "review" || sc.Purpose == "fact_check") {
+		mcp.AddTool(srv, &mcp.Tool{Name: "submit_verdict", Description: "Submit one independent verdict for the current artifact. Use exact strings from team.collaboration.evidence as evidence. Explanations belong in summary."}, s.submitVerdict)
+	}
 	return srv
+}
+func (s *Server) submitVerdict(ctx context.Context, _ *mcp.CallToolRequest, in team.Verdict) (*mcp.CallToolResult, any, error) {
+	if err := s.member(ctx); err != nil {
+		return fail(err)
+	}
+	receipt, err := s.Store.SubmitVerdict(ctx, s.ScopeID, in)
+	if err != nil {
+		return fail(err)
+	}
+	return reply(map[string]string{"receipt": receipt, "status": "pending_settlement"})
 }
 
 func reply(value any) (*mcp.CallToolResult, any, error) {
@@ -87,11 +106,12 @@ func (s *Server) member(ctx context.Context) error {
 	if !active || job.ScopeID != s.ScopeID {
 		return team.Invalid("this task context is no longer executing")
 	}
-	members, err := s.Store.Members(ctx, s.TeamID)
+	sc, err := s.Store.Scope(ctx, s.ScopeID)
+	members := sc.Roster
 	if err != nil {
 		return err
 	}
-	if _, ok := store.FindMember(members, s.MemberID); !ok {
+	if _, ok := store.FindMember(members, s.MemberID); !ok || sc.Member.ID != s.MemberID || sc.Kind != "work" {
 		return team.Invalid("you are no longer a member of this team")
 	}
 	return nil
@@ -112,7 +132,7 @@ func (s *Server) send(ctx context.Context, _ *mcp.CallToolRequest, in SendInput)
 	return reply(map[string]any{"job_id": job.ID, "member_id": job.MemberID, "status": job.Status, "note": note})
 }
 
-func (s *Server) readContext(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, any, error) {
+func (s *Server) readContext(ctx context.Context, _ *mcp.CallToolRequest, in EmptyInput) (*mcp.CallToolResult, any, error) {
 	if err := s.member(ctx); err != nil {
 		return fail(err)
 	}
@@ -124,12 +144,33 @@ func (s *Server) readContext(ctx context.Context, _ *mcp.CallToolRequest, _ Empt
 	if err != nil {
 		return fail(err)
 	}
-	return reply(map[string]any{"your_member_id": s.MemberID, "team": c})
+	var out map[string]any
+	for budget := inlineBudget - 192; ; budget = budget * 3 / 4 {
+		page := c
+		if err = s.Store.PlanContextPage(ctx, scope.Root, &page, in.Cursor, budget); err != nil {
+			return fail(err)
+		}
+		out = map[string]any{"your_member_id": s.MemberID, "team": page}
+		data, _ := json.Marshal(out)
+		if team.JSONSize(string(data)) <= inlineBudget {
+			break
+		}
+		if budget <= 1024 {
+			return fail(team.Invalid("team context exceeds inline limit"))
+		}
+	}
+	if err = s.member(ctx); err != nil {
+		return fail(err)
+	}
+	return reply(out)
 }
 
 func (s *Server) readResult(ctx context.Context, _ *mcp.CallToolRequest, in ResultInput) (*mcp.CallToolResult, any, error) {
 	if err := s.member(ctx); err != nil {
 		return fail(err)
+	}
+	if in.Offset < 0 {
+		return fail(team.Invalid("invalid byte offset"))
 	}
 	job, err := s.Store.Job(ctx, strings.TrimSpace(in.JobID))
 	if err != nil || job.TeamID != s.TeamID {
@@ -139,12 +180,18 @@ func (s *Server) readResult(ctx context.Context, _ *mcp.CallToolRequest, in Resu
 	if err != nil || !allowed {
 		return fail(store.ErrNotFound)
 	}
-	request, cut := team.Truncate(job.Text, 500)
+	request, cut := team.Truncate(job.Text, 160)
 	result := map[string]any{"available": job.Result != nil}
 	var full string
 	switch {
 	case job.Result != nil:
 		if full, err = s.Store.Output(ctx, job.ID); err != nil {
+			return fail(err)
+		}
+		if in.Offset > len(full) || in.Offset < len(full) && full[in.Offset]&0xc0 == 0x80 {
+			return fail(team.Invalid("invalid byte offset"))
+		}
+		if err = s.member(ctx); err != nil {
 			return fail(err)
 		}
 		result["total_bytes"] = len(full)
@@ -173,7 +220,7 @@ func (s *Server) readResult(ctx context.Context, _ *mcp.CallToolRequest, in Resu
 		} else {
 			delete(result, "next_offset")
 		}
-		if data, err := json.Marshal(out); err != nil || len(data) <= team.ResponseBytes || size < 64 {
+		if data, err := json.Marshal(out); err != nil || team.JSONSize(string(data)) <= inlineBudget || size < 64 {
 			return reply(out)
 		}
 	}

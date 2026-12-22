@@ -166,7 +166,13 @@ func TestAuthenticationAndBoundedHandshake(t *testing.T) {
 }
 
 func TestPipelinedHandshakeRetainsACPBytes(t *testing.T) {
-	_, ep := startHost(t, Config{ServeACP: func(_ context.Context, in io.ReadCloser, out io.WriteCloser) error {
+	if AuthenticatedACP(t.Context()) {
+		t.Fatal("ordinary context was marked as local ACP")
+	}
+	_, ep := startHost(t, Config{ServeACP: func(ctx context.Context, in io.ReadCloser, out io.WriteCloser) error {
+		if !AuthenticatedACP(ctx) {
+			t.Error("authenticated ACP context missing")
+		}
 		_, err := io.CopyN(out, in, int64(len("{\"jsonrpc\":\"2.0\"}\n")))
 		return err
 	}})

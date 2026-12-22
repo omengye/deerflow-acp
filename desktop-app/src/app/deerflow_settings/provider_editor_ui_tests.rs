@@ -4,6 +4,7 @@ use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowOptions};
 
 #[path = "provider_editor_style_tests.rs"]
 mod control_styles;
+pub(in crate::app) use control_styles::{observe_protocol as observe_button, style as button_style};
 pub(in crate::app::deerflow_settings) use control_styles::{
     observe_protocol, record_button, record_style,
 };
@@ -113,6 +114,9 @@ fn model_settings_row_and_batch_removal(cx: &mut TestAppContext) {
             app.update(cx, |app, cx| {
                 let doc = draft();
                 app.settings_page = Some(SettingsPage::DeerFlowModels);
+                // Keep CLI discovery pending so set_language cannot wake GPUI
+                // from a real provider thread outside the test scheduler.
+                app.provider_detection_remaining = 1;
                 let state = &mut app.deerflow_settings;
                 state.section = Section::Models;
                 // Model metadata is already in flight, so selecting a row cannot access the network.

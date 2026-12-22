@@ -24,6 +24,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/internal"
+	"github.com/cloudwego/eino/internal/gmap"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -589,7 +590,7 @@ func rewriteAgenticResultBlocks(msg *schema.AgenticMessage, scope *toolResultSco
 			adk.EnsureMessageID(msg)
 			cp := *msg
 			cp.ContentBlocks = blocks
-			cp.Extra = copyStringAnyMap(msg.Extra)
+			cp.Extra = gmap.Clone(msg.Extra)
 			rewrite.message = &cp
 			rewrite.updated = true
 		}
@@ -799,21 +800,7 @@ func isOutOfRunContextError(err error) bool {
 }
 
 func markSyntheticAgenticToolResult(msg *schema.AgenticMessage) {
-	if msg.Extra == nil {
-		msg.Extra = make(map[string]any, 1)
-	}
-	msg.Extra[syntheticAgenticToolResultMarker] = true
-}
-
-func copyStringAnyMap(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]any, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
+	internal.SetMessageExtra(msg, syntheticAgenticToolResultMarker, true)
 }
 
 func createPatchedToolMessage(ctx context.Context, cfg Config, tc schema.ToolCall) (*schema.Message, error) {
@@ -1008,6 +995,7 @@ func toolResultToFunctionBlocks(result *schema.ToolResult) ([]*schema.FunctionTo
 				Image: &schema.UserInputImage{
 					URL:        derefString(p.Image.URL),
 					Base64Data: derefString(p.Image.Base64Data),
+					FileID:     derefString(p.Image.FileID),
 					MIMEType:   p.Image.MIMEType,
 				},
 				Extra: p.Extra,
@@ -1021,6 +1009,7 @@ func toolResultToFunctionBlocks(result *schema.ToolResult) ([]*schema.FunctionTo
 				Audio: &schema.UserInputAudio{
 					URL:        derefString(p.Audio.URL),
 					Base64Data: derefString(p.Audio.Base64Data),
+					FileID:     derefString(p.Audio.FileID),
 					MIMEType:   p.Audio.MIMEType,
 				},
 				Extra: p.Extra,
@@ -1034,6 +1023,7 @@ func toolResultToFunctionBlocks(result *schema.ToolResult) ([]*schema.FunctionTo
 				Video: &schema.UserInputVideo{
 					URL:        derefString(p.Video.URL),
 					Base64Data: derefString(p.Video.Base64Data),
+					FileID:     derefString(p.Video.FileID),
 					MIMEType:   p.Video.MIMEType,
 				},
 				Extra: p.Extra,
@@ -1047,6 +1037,7 @@ func toolResultToFunctionBlocks(result *schema.ToolResult) ([]*schema.FunctionTo
 				File: &schema.UserInputFile{
 					URL:        derefString(p.File.URL),
 					Base64Data: derefString(p.File.Base64Data),
+					FileID:     derefString(p.File.FileID),
 					MIMEType:   p.File.MIMEType,
 				},
 				Extra: p.Extra,

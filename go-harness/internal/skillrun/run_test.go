@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -341,6 +342,37 @@ func TestPinnedExecutionReadinessAndTermination(t *testing.T) {
 				t.Fatal("invalid execution evidence", result)
 			}
 		})
+	}
+}
+
+func TestInterpreterContinuesAfterAppAliases(t *testing.T) {
+	root := t.TempDir()
+	alias, real := filepath.Join(root, "WindowsApps"), filepath.Join(root, "Python", "bin")
+	exe := "python"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	for _, d := range []string{alias, real} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, exe), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", strings.Join([]string{".", alias, real}, string(os.PathListSeparator)))
+	cfg := harness.SandboxConfig{Enabled: true, AllowShell: true, Provider: harness.SandboxPowerShell}
+	if got, err := Interpreter(cfg); err != nil || got != filepath.Join(real, exe) {
+		t.Fatalf("Python after alias: %q %v", got, err)
+	}
+	t.Setenv("PATH", alias)
+	if _, err := Interpreter(cfg); !errors.Is(err, harness.ErrSandboxUnavailable) {
+		t.Fatalf("alias-only PATH: %v", err)
+	}
+	explicit := filepath.Join(real, exe)
+	cfg.Environment = map[string]string{"DEERFLOW_SKILL_PYTHON": explicit}
+	if got, err := Interpreter(cfg); err != nil || got != explicit {
+		t.Fatalf("configured interpreter: %q %v", got, err)
 	}
 }
 

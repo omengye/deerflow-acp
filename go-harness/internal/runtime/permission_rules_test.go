@@ -101,7 +101,8 @@ func TestPermissionRevokeDuringCacheHitCannotRestoreApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	decision, key, err := s.choosePermission(t.Context(), "owner", x, p, nil)
-	if err != nil || decision != harness.AllowAlways || !s.RevokePermissions("") {
+	removed, revokeErr := s.RevokePermissions(t.Context(), "")
+	if err != nil || decision != harness.AllowAlways || !removed || revokeErr != nil {
 		t.Fatalf("decision=%v err=%v", decision, err)
 	}
 	s.rememberPermission(t.Context(), key, p, decision)

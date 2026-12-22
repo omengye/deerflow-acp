@@ -75,7 +75,10 @@ the coordinator's active attempt, then uses the end-attempt path.
 The manifest stores the checkpoint digest, exact accepted-input digest, pinned
 session configuration digest, native session head, receipt frontier, business
 event cursor, and every outstanding native interrupt binding. The native head
-is the actual `eino_session_events.seq`, event ID, and payload digest. It is
+is the `eino_session_events.seq`, event ID, and payload digest of the last
+event other than `x.resume.request_started`. That marker only records intent.
+If the next write fails before `session.status_running`, no resumed agent has
+run and the original checkpoint can still be retried. The native head is
 separate from `harness_events.sequence`. Broker bookkeeping goes to private
 execution audit rows so collecting a permission answer does not invalidate the
 business cursor.

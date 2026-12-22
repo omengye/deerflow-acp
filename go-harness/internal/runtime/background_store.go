@@ -519,7 +519,7 @@ func (s *BackgroundExecutionStore) Load(ctx context.Context, binding background.
 }
 
 func backgroundChildPolicy(ctx context.Context, q receiptQuery, binding background.Binding, spec BackgroundExecutionSpec) (harness.Session, error) {
-	child, err := scanSession(q.QueryRowContext(ctx, `SELECT s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,c.approval_mode,c.subagents,c.version,c.reasoning_effort,c.thinking_mode,c.max_run_tokens,c.max_run_model_calls,c.max_run_tool_calls,c.budget_version FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, binding.ChildSessionID))
+	child, err := scanSession(q.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, binding.ChildSessionID))
 	if err != nil {
 		return child, err
 	}

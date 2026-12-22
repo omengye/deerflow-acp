@@ -29,6 +29,8 @@ mod provider_metadata;
 mod network;
 mod permission_rules;
 mod provider_editor;
+#[cfg(all(test, target_os = "windows"))]
+pub(super) use provider_editor::ui_tests::{button_style, observe_button};
 pub(super) mod presentation;
 mod readiness;
 mod rebase;

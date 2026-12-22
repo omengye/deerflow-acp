@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
@@ -47,32 +48,41 @@ func (s *Store) change(ctx context.Context, id string, fn func(*sql.Tx, *team.Jo
 // Freeze persists the exact prompt before it is submitted, so a retry after a
 // crash resubmits the same input under the same idempotency key.
 func (s *Store) Freeze(ctx context.Context, id, sessionID, input string) (team.Job, error) {
-	return s.FreezeWithTools(ctx, id, sessionID, input, "", "")
+	return s.freeze(ctx, id, sessionID, input, "", acp.Binding{}, team.WorkspaceIdentity{})
 }
 
-// FreezeWithTools commits a member's session binding with its first prompt.
-// Receipts reuse their own scope's grant, never the delegating member's.
-func (s *Store) FreezeWithTools(ctx context.Context, id, sessionID, input, mode, key string) (team.Job, error) {
+// FreezeManaged pins the confirmed binding, lease and first prompt in one commit.
+func (s *Store) FreezeManaged(ctx context.Context, id, input, key string, b acp.Binding, w team.WorkspaceIdentity) (team.Job, error) {
+	if !b.Valid || b.ID == "" || b.SessionID == "" || key == "" || w.Key != b.Effective.WorkspaceKey || w.NodeID != b.Effective.NodeID {
+		return team.Job{}, team.Invalid("invalid binding")
+	}
+	return s.freeze(ctx, id, b.SessionID, input, key, b, w)
+}
+func (s *Store) freeze(ctx context.Context, id, sessionID, input, key string, b acp.Binding, w team.WorkspaceIdentity) (team.Job, error) {
 	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
 		if j.Status != team.StatusQueued {
 			return false, nil
 		}
-		if mode != "" {
-			policy, err := policyTx(ctx, tx, j.Root)
+		if b.Valid {
+			sc, err := scopeTx(ctx, tx, j.ScopeID)
 			if err != nil {
 				return false, err
 			}
-			if !policy.AllowsProfileTools() || j.ID != j.ScopeID || sessionID == "" || key == "" {
-				return false, team.Invalid("member tool approval is no longer available")
+			if b.Scope != j.ScopeID || sc.Member.ID != j.MemberID || sc.Member.TeamID != j.TeamID || sc.Kind != b.Effective.ExecutionKind || sc.Connection != "" && sc.Connection != key || sc.Binding.ID != "" && sc.Binding != b {
+				return false, team.Invalid("binding mismatch")
 			}
-			j.ToolMode, j.ToolKey = mode, key
-			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET tool_mode=?,tool_key=? WHERE id=?`, mode, key, j.ID); err != nil {
-				return false, err
-			}
-			if j.ID == j.Root && policy.Access == "review" {
-				if _, err := tx.ExecContext(ctx, `UPDATE task_policies SET access='tools',revision=revision+1 WHERE root=?`, j.Root); err != nil {
+			sc.Binding = b
+			if sc.Grant.Writes() {
+				if err = lease(ctx, tx, *j, w, sc); err != nil {
 					return false, err
 				}
+			}
+			if _, err = tx.ExecContext(ctx, "UPDATE request_scopes SET binding=?,connection_key=? WHERE scope_id=?", encode(b), key, j.ScopeID); err != nil {
+				return false, err
+			}
+			j.ToolMode, j.ToolKey = b.Effective.ApprovalMode, key
+			if _, err = tx.ExecContext(ctx, "UPDATE jobs SET tool_mode=?,tool_key=? WHERE id=?", j.ToolMode, key, id); err != nil {
+				return false, err
 			}
 		}
 		j.Status, j.SessionID, j.Input, j.Error = team.StatusSubmitting, sessionID, input, ""
@@ -127,12 +137,10 @@ func (s *Store) Decide(ctx context.Context, id, decision string, version int64) 
 		if j.ApprovalVersion != version {
 			return false, team.Invalid("approval has changed")
 		}
-		if j.Decision != "" && j.Decision != decision {
+		if j.Decision != "" {
 			return false, team.Invalid("approval already decided")
 		}
-		if j.Decision == decision {
-			return false, nil
-		}
+
 		if decision != "reject" {
 			var req struct {
 				Options []struct {
@@ -178,9 +186,12 @@ func (s *Store) TakeDecision(ctx context.Context, id string, version int64) (str
 
 // Resumed clears an answered approval.
 func (s *Store) Resumed(ctx context.Context, id string) (team.Job, error) {
-	return s.change(ctx, id, func(_ *sql.Tx, j *team.Job) (bool, error) {
+	return s.change(ctx, id, func(tx *sql.Tx, j *team.Job) (bool, error) {
 		if j.Status != team.StatusWaitingInput {
 			return false, nil
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE team_approvals SET state='interrupted' WHERE job_id=? AND state='waiting'", id); err != nil {
+			return false, err
 		}
 		j.Status, j.Permission, j.Decision = team.StatusRunning, "", ""
 		return true, nil
@@ -200,21 +211,17 @@ func (s *Store) Block(ctx context.Context, id, reason string) (team.Job, error) 
 	})
 }
 
-// RecordOpenFailure counts consecutive connection attempts per desktop step.
-// A manual retry has a fresh root. Standalone CLI conversations do not belong
-// to a run and keep their normal reconnect policy.
+// RecordOpenFailure persists the retry budget per job, including direct CLI
+// assignments, nested requests and receipts that have no run_roots row.
 func (s *Store) RecordOpenFailure(ctx context.Context, id string) (int, error) {
 	var attempts int
-	err := s.db.QueryRowContext(ctx, `UPDATE run_roots SET open_failures=open_failures+1
-		WHERE root=? RETURNING open_failures`, id).Scan(&attempts)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
+	err := s.db.QueryRowContext(ctx, `UPDATE jobs SET open_failures=open_failures+1
+		WHERE id=? RETURNING open_failures`, id).Scan(&attempts)
 	return attempts, err
 }
 
 func (s *Store) ClearOpenFailures(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE run_roots SET open_failures=0 WHERE root=? AND open_failures>0`, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET open_failures=0 WHERE id=? AND open_failures>0`, id)
 	return err
 }
 
@@ -239,7 +246,7 @@ func (s *Store) Recheck(ctx context.Context) (int64, error) {
 				status = team.StatusSubmitting
 			}
 			// Cancellation is irreversible. A blocked lookup must not turn
-			// into a fresh submission on restart, including for older jobs.
+			// into a fresh submission on restart.
 			if j.SessionID == "" {
 				if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='queued',error='' WHERE id=?`, j.ID); err != nil {
 					return err
@@ -420,16 +427,21 @@ func toolCallsForJobsTx(ctx context.Context, q querier, jobIDs []string) (map[st
 
 // Output returns a job's full answer; jobs.result keeps only its excerpt.
 func (s *Store) Output(ctx context.Context, id string) (string, error) {
-	var text string
-	err := s.db.QueryRowContext(ctx, `SELECT text FROM job_outputs WHERE job_id=?`, id).Scan(&text)
-	if err == nil || !errors.Is(err, sql.ErrNoRows) {
-		return text, err
+	return outputTx(ctx, s.db, id)
+}
+
+// A short answer lives inline. A missing long answer is unavailable, never
+// a successful last page consisting solely of the excerpt.
+func outputTx(ctx context.Context, q querier, id string) (string, error) {
+	var text sql.NullString
+	var truncated bool
+	err := q.QueryRowContext(ctx, `SELECT j.result_truncated,
+		CASE WHEN j.result_truncated THEN o.text ELSE j.result END
+		FROM jobs j LEFT JOIN job_outputs o ON o.job_id=j.id WHERE j.id=?`, id).Scan(&truncated, &text)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && truncated && !text.Valid {
+		return "", ErrNotFound
 	}
-	j, err := jobTx(ctx, s.db, id)
-	if err != nil || j.Result == nil {
-		return "", err
-	}
-	return *j.Result, nil
+	return text.String, err
 }
 
 // Cancel stops a job. A queued job ends at once; a submitted one becomes
@@ -470,10 +482,26 @@ func (s *Store) Cancel(ctx context.Context, id string) (team.Job, error) {
 // The full answer is kept; receipts and listings use its excerpt.
 func (s *Store) Finish(ctx context.Context, id, status, answer, errText string) (team.Job, error) {
 	var out team.Job
+	var proof Evidence
+	if status == team.StatusCompleted {
+		var err error
+		proof, err = s.collectEvidence(ctx, id, answer)
+		if err != nil {
+			return out, err
+		}
+	}
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		j, err := jobTx(ctx, tx, id)
 		if err != nil {
 			return err
+		}
+		if !team.Terminal(j.Status) && status == team.StatusCompleted {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO job_evidence(job_id,data) VALUES(?,?)", j.ID, encode(proof)); err != nil {
+				return err
+			}
+			if err = sealVerdict(ctx, tx, j); err != nil {
+				return err
+			}
 		}
 		out, err = s.finishTx(ctx, tx, j, status, answer, errText)
 		return err
@@ -508,6 +536,16 @@ func (s *Store) finishTx(ctx context.Context, tx *sql.Tx, j team.Job, status, an
 		return j, err
 	}
 	if err := eventTx(ctx, tx, j.TeamID, j.Root, j.ID, team.EventJob, status, now); err != nil {
+		return j, err
+	}
+	sc, err := scopeTx(ctx, tx, j.ScopeID)
+	if err != nil {
+		return j, err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE team_approvals SET state='interrupted' WHERE job_id=? AND state='waiting'", j.ID); err != nil {
+		return j, err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM workspace_leases WHERE job_id=? AND attempt=? AND generation=?", j.ID, sc.Attempt, team.Identity(j.ID, sc.Binding.ID)); err != nil {
 		return j, err
 	}
 	p, err := policyTx(ctx, tx, j.Root)

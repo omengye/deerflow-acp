@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -32,7 +33,10 @@ const usage = `agent-team coordinates DeerFlow agents as a team.
 Usage:
   agent-team serve                       run the scheduler (keep it running)
   agent-team profiles                    list configured member profiles
-  agent-team team create --name N [--goal G] [--member NAME=PROFILE[:DESCRIPTION] ...]
+  agent-team profiles inspect [PROFILE] --json
+  agent-team team create --name N [--goal G] [--request-id K] [--members-json -] [--json]
+  agent-team member add TEAM --member-json - --expected-revision N --json
+  agent-team member update TEAM MEMBER --patch-json - --expected-revision N --json
   agent-team team list
   agent-team team show TEAM [--all] [--json]
   agent-team team update TEAM [--name N] [--goal G]
@@ -40,7 +44,10 @@ Usage:
   agent-team member add TEAM NAME=PROFILE[:DESCRIPTION]
   agent-team member remove TEAM MEMBER   (the member must have no unfinished jobs)
   agent-team member update TEAM MEMBER [--profile P] [--description D]
-  agent-team send TEAM MEMBER TEXT... [--request-id K] [--edit ARTIFACT] [--wait [--timeout D]]
+  agent-team send TEAM MEMBER TEXT... [--request-id K] [--grant-json - | --edit ARTIFACT] [--wait [--timeout D]]
+  agent-team task collaborate --request-id K [--thread ROOT] TEAM  (JSON on stdin)
+  agent-team task timeline ROOT
+  agent-team task restrict --run ID --expected-revision N --grant-json -
   agent-team task submit TEAM "@MEMBER task" --request-id K [--edit ARTIFACT]
   agent-team task show ROOT | task events ROOT [--after SEQ] [--limit N]
   agent-team task policy ROOT --revision N [--edit ARTIFACT]
@@ -52,12 +59,12 @@ Usage:
   agent-team cancel JOB                  cancel the task JOB belongs to
 
 Every request runs in a new, isolated member conversation. Each member uses
-its own profile, including for peer requests. Permission "allow_always"
-automatically grants all tools available on that member's host. With "ask",
-use --edit to request approval for writes to one local file.
+its own profile. Collaboration inherits tools from the role on that node.
+Host rules and independent review still apply. For standalone send, use
+--edit for one local file or --grant-json - for scoped capabilities.
 --wait prints the task's answer: the root member's last answer once every
 handoff has finished. Exit codes: 0 completed, 1 error, 3 failed,
-4 cancelled, 5 needs approval, 6 blocked, 7 timed out, 8 expired history with unknown outcome.
+4 cancelled, 5 needs approval, 6 blocked, 7 timed out.
 
 Global flag: --config PATH (default $AGENT_TEAM_CONFIG or ./agent-team.toml).
 TEAM is a team ID or name; MEMBER is a member name or ID; JOB accepts a
@@ -72,7 +79,21 @@ func main() {
 			code = exit.code
 		}
 		if err.Error() != "" {
-			fmt.Fprintln(os.Stderr, "agent-team:", err)
+			if slices.Contains(os.Args, "--json") || slices.Contains(os.Args, "collaborate") {
+				kind := "invalid_request"
+				for _, k := range []string{"revision_conflict", "request_conflict", "binding_mismatch", "node_unavailable"} {
+					if strings.Contains(err.Error(), k) {
+						kind = k
+					}
+				}
+				var revision int64
+				if _, s, ok := strings.Cut(err.Error(), "currentRevision="); ok {
+					fmt.Sscan(s, &revision)
+				}
+				_ = json.NewEncoder(os.Stderr).Encode(map[string]any{"kind": kind, "field": "", "message": err.Error(), "retryable": kind == "node_unavailable", "currentRevision": revision})
+			} else {
+				fmt.Fprintln(os.Stderr, "agent-team:", err)
+			}
 		}
 		os.Exit(code)
 	}
@@ -105,8 +126,6 @@ func run(args []string, out io.Writer) error {
 	switch args[0] {
 	case "mcp":
 		return runMCP(ctx, args[1:])
-	case "approve", "retry":
-		return fmt.Errorf("%s was removed with the persistent member conversations; use agent-team task approve, or submit the task again", args[0])
 	}
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -124,11 +143,34 @@ func run(args []string, out io.Writer) error {
 		}
 	}
 	if args[0] == "profiles" {
+		if len(args) >= 2 && args[1] == "inspect" {
+			names := cfg.ProfileNames()
+			if len(args) == 4 && args[3] == "--json" {
+				names = []string{args[2]}
+			} else if len(args) != 3 || args[2] != "--json" {
+				return errors.New("profiles inspect [PROFILE] --json")
+			}
+			profiles := map[string]any{}
+			for _, name := range names {
+				p, ok := cfg.Profiles[name]
+				if !ok {
+					return team.Invalid("unknown profile %s", name)
+				}
+				capabilities, err := service.InspectProfile(ctx, cfg, p)
+				if err != nil {
+					profiles[name] = map[string]any{"error": map[string]any{"kind": "node_unavailable", "message": err.Error(), "profile": name}}
+					continue
+				}
+				capabilities["permission"] = p.Permission
+				profiles[name] = capabilities
+			}
+			return json.NewEncoder(out).Encode(map[string]any{"profiles": profiles})
+		}
 		if len(args) == 2 && args[1] == "--json" {
 			profiles := make([]map[string]string, 0, len(cfg.Profiles))
 			for _, name := range cfg.ProfileNames() {
 				p := cfg.Profiles[name]
-				item := map[string]string{"name": name, "workspace": p.Workspace, "permission": p.Permission, "description": p.Description}
+				item := map[string]string{"name": name, "workspace": p.Workspace, "permission": p.Permission, "description": p.Description, "connectionRevision": p.ToolKey("")}
 				if p.RemoteURL != "" {
 					item["remote_url"] = p.RemoteURL
 				}
@@ -143,7 +185,7 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	defer st.Close()
-	c := &cli{cfg: cfg, st: st, out: out}
+	c := &cli{cfg: cfg, st: st, out: out, verify: service.Preflight, in: os.Stdin}
 	switch args[0] {
 	case "serve":
 		return c.serve(ctx)
@@ -211,9 +253,11 @@ func runMCP(ctx context.Context, args []string) error {
 }
 
 type cli struct {
-	cfg *config.Config
-	st  *store.Store
-	out io.Writer
+	in     io.Reader
+	verify preflight
+	cfg    *config.Config
+	st     *store.Store
+	out    io.Writer
 }
 
 func (c *cli) serve(ctx context.Context) error {
@@ -284,6 +328,7 @@ func (c *cli) create(ctx context.Context, args []string) error {
 	name := fs.String("name", "", "team name")
 	goal := fs.String("goal", "", "shared team goal")
 	key := fs.String("request-id", "", "idempotency key (default: random)")
+	input := fs.String("members-json", "", "read roster from stdin")
 	var specs multi
 	fs.Var(&specs, "member", "NAME=PROFILE[:DESCRIPTION], repeat up to 8 times (members can also be added later)")
 	if err := fs.Parse(args); err != nil {
@@ -300,12 +345,51 @@ func (c *cli) create(ctx context.Context, args []string) error {
 	if *key == "" {
 		*key = randomKey()
 	}
-	t, err := c.st.CreateTeam(ctx, *key, *name, *goal, members)
+	var data struct {
+		store.TeamOptions
+		Members []store.NewMember `json:"members"`
+	}
+	id := team.Identity("team", strings.TrimSpace(*key))
+	_, lookup := c.st.FindTeam(ctx, id)
+	if *input != "" {
+		if len(members) > 0 {
+			return team.Invalid("provide only one roster")
+		}
+		if err := c.readJSON(*input, &data); err != nil {
+			return err
+		}
+		members = data.Members
+	}
+	if errors.Is(lookup, store.ErrNotFound) {
+		var roster []team.Member
+		for _, nm := range members {
+			m, e := store.PreviewMember(id, nm)
+			if e != nil {
+				return e
+			}
+			roster = append(roster, m)
+		}
+		if err := c.verifyMembers(ctx, roster); err != nil {
+			return err
+		}
+	} else if lookup != nil {
+		return lookup
+	}
+	t, err := c.st.CreateTeam(ctx, *key, *name, *goal, members, data.TeamOptions)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
-		return json.NewEncoder(c.out).Encode(t)
+		roster, e := c.st.Members(ctx, t.ID)
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(c.out).Encode(struct {
+			team.Team
+			TeamID  string        `json:"teamId"`
+			Members []team.Member `json:"members"`
+			Created bool          `json:"created"`
+		}{t, t.ID, roster, lookup != nil})
 	}
 	fmt.Fprintf(c.out, "team %s created: %s\n", t.ID, t.Name)
 	return nil
@@ -340,6 +424,9 @@ func (c *cli) profile(name string) (config.Profile, error) {
 func (c *cli) member(ctx context.Context, args []string) error {
 	if len(args) < 1 {
 		return errors.New("member needs add, remove or update")
+	}
+	if slices.Contains(args, "--member-json") || slices.Contains(args, "--patch-json") || slices.Contains(args, "--expected-revision") {
+		return c.structuredMember(ctx, args)
 	}
 	asJSON := len(args) > 1 && args[len(args)-1] == "--json"
 	if asJSON {
@@ -582,6 +669,8 @@ func (c *cli) delete(ctx context.Context, args []string) error {
 // MEMBER may also be written as an @assignment at the start of the text.
 func (c *cli) send(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	source := fs.String("grant-json", "", "read grants from stdin")
+	asJSON := fs.Bool("json", false, "print JSON")
 	key := fs.String("request-id", "", "idempotency key (default: random)")
 	edit := fs.String("edit", "", "let the member edit this workspace-relative file")
 	wait := fs.Bool("wait", false, "wait for the task, including the member's handoffs, and print its answer")
@@ -620,9 +709,12 @@ func (c *cli) send(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	job, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: t.ID, Member: m.ID, Text: body, RequestKey: *key, Access: access, Target: *edit, WriteKey: lease})
+	job, created, err := c.submit(ctx, t, m, members, store.EnqueueRequest{TeamID: t.ID, Member: m.ID, Text: body, RequestKey: *key, Access: access, Target: *edit, WriteKey: lease}, *source)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(c.out).Encode(map[string]any{"root": job.Root, "teamRunId": job.Root, "job": job, "created": created})
 	}
 	if *wait {
 		fmt.Fprintf(os.Stderr, "job %s\n", job.ID)

@@ -41,7 +41,7 @@ const (
 )
 
 func (x Session) TeamControlled() bool {
-	return x.ApprovalMode == ApprovalTeam || x.ApprovalMode == ApprovalTeamTools
+	return x.Team != nil || x.ApprovalMode == ApprovalTeam || x.ApprovalMode == ApprovalTeamTools
 }
 
 // ConfigValue describes an allowlisted choice without exposing provider secrets.

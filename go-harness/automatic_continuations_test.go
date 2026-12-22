@@ -317,20 +317,13 @@ func waitNotificationState(t *testing.T, f *continuationFixture, want string) {
 }
 
 func TestSDKAutomaticNotificationDisabledStoppedAndQuotaZero(t *testing.T) {
-	for _, mode := range []string{"disabled", "stopped", "limit_reached", "legacy"} {
+	for _, mode := range []string{"disabled", "stopped", "limit_reached"} {
 		t.Run(mode, func(t *testing.T) {
 			limit := 2
 			if mode == "limit_reached" {
 				limit = 0
 			}
-			var f *continuationFixture
-			if mode == "legacy" {
-				f = newContinuationScenarioFixture(t, false, nil, true)
-				f.cfg.Subagents = automaticRoles(true, 2)
-				f.reopen(t)
-			} else {
-				f = newContinuationRoleFixture(t, false, automaticRoles(mode != "disabled", limit))
-			}
+			f := newContinuationRoleFixture(t, false, automaticRoles(mode != "disabled", limit))
 			if mode == "stopped" {
 				if err := f.c.Cancel(f.sess.ID); err != nil {
 					t.Fatal(err)
@@ -339,11 +332,7 @@ func TestSDKAutomaticNotificationDisabledStoppedAndQuotaZero(t *testing.T) {
 			}
 			before := f.calls.Load()
 			_, done, cancel := startContinuationUpdates(t, f, nil)
-			want := mode
-			if mode == "legacy" {
-				want = "disabled"
-			}
-			waitNotificationState(t, f, want)
+			waitNotificationState(t, f, mode)
 			cancel()
 			if err := <-done; err != nil {
 				t.Fatal(err)

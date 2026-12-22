@@ -67,6 +67,19 @@ func (s *Store) SetPolicy(ctx context.Context, root string, rev int64, access, t
 		if !active {
 			return team.Invalid("task already finished")
 		}
+		if access == "edit" && (p.Access != "edit" || p.Target != target) {
+			return team.Invalid("task policy may only be narrowed")
+		}
+		if access == "review" {
+			sc, err := scopeTx(ctx, tx, j.ScopeID)
+			if err != nil {
+				return err
+			}
+			g := team.Grant{MemberID: j.MemberID, ReadWorkspace: sc.Grant.ReadWorkspace}
+			if _, err = restrictTx(ctx, tx, sc.RunID, sc.Revision, g); err != nil {
+				return err
+			}
+		}
 		if err = reserveArtifact(ctx, tx, root, key); err != nil {
 			return err
 		}
@@ -165,69 +178,43 @@ func (s *Store) Accept(ctx context.Context, root string, rev int64, evidence, di
 	})
 }
 
-// Writable checks the original member's local artifact or gateway session.
-func (s *Store) Writable(ctx context.Context, j team.Job, target, key string) (bool, error) {
-	return writableTx(ctx, s.db, j, target, key)
-}
-
-func writableTx(ctx context.Context, q querier, j team.Job, target, key string) (bool, error) {
-	if key == "" || !team.ValidArtifactPath(target) {
+func (s *Store) ScopedResult(ctx context.Context, scope, id string) (bool, error) {
+	sc, err := scopeTx(ctx, s.db, scope)
+	if err != nil {
+		return false, err
+	}
+	if sc.Kind != "work" {
 		return false, nil
 	}
+	r, err := runForRoot(ctx, s.db, scope)
+	if err == nil {
+		var active *planStep
+		for i := range r.Steps {
+			if r.Steps[i].Root == scope {
+				active = &r.Steps[i]
+				break
+			}
+		}
+		if active == nil || active.MemberID != sc.Member.ID || active.Attempt != sc.Attempt || active.Coordinating || sc.RunID != r.ID {
+			return false, nil
+		}
+		for _, step := range r.Steps {
+			if step.Coordinating || step.Wave >= active.Wave || step.Status != team.StatusCompleted || step.Evidence.ResultID != id {
+				continue
+			}
+			task, e := taskTx(ctx, s.db, step.Root)
+			if e != nil {
+				return false, e
+			}
+			return task.Status == team.StatusCompleted && task.Unfinished == 0 && task.Answer != nil && task.Answer.ID == id, nil
+		}
+		return false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
 	var ok bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_policies p JOIN jobs r ON r.id=p.root JOIN jobs j ON j.root=r.id
-		WHERE j.id=? AND j.scope_id=r.id AND j.member_id=r.member_id AND j.status IN ('running','submitting','waiting_input')
-		AND p.cancel_requested=0 AND p.write_key=? AND (
-			(p.access='edit' AND p.target=?) OR
-			(p.access='gateway' AND j.session_id=r.session_id AND j.session_id=? AND j.session_id<>'')
-		))`, j.ID, key, target, j.SessionID).Scan(&ok)
-	return ok, err
-}
-
-// AutoApproveTool commits the one-use grant and its audit event together. Only
-// the running job or a receipt in that same member conversation can use it.
-func (s *Store) AutoApproveTool(ctx context.Context, j team.Job, key, tool string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		policy, err := policyTx(ctx, tx, j.Root)
-		if err != nil {
-			return err
-		}
-		if !policy.AllowsProfileTools() || key == "" || j.SessionID == "" {
-			return team.Invalid("member tool approval unavailable")
-		}
-		var active bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j JOIN jobs owner ON owner.id=j.scope_id
-			WHERE j.id=? AND j.team_id=? AND j.root=? AND j.member_id=? AND j.session_id=?
-			AND j.status IN ('running','submitting') AND owner.root=j.root AND owner.member_id=j.member_id
-			AND owner.session_id=j.session_id AND owner.tool_key=?)`,
-			j.ID, j.TeamID, j.Root, j.MemberID, j.SessionID, key).Scan(&active)
-		if err != nil {
-			return err
-		}
-		if !active {
-			return team.Invalid("member conversation has changed")
-		}
-		return eventTx(ctx, tx, j.TeamID, j.Root, j.ID, "allow_always", tool, s.now())
-	})
-}
-
-// AutoApprove rechecks a file-only grant under the same lock as the audit event.
-func (s *Store) AutoApprove(ctx context.Context, j team.Job, target, key, tool string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		ok, err := writableTx(ctx, tx, j, target, key)
-		if err != nil {
-			return err
-		}
-		if !ok || (tool != "write_file" && tool != "edit_file") {
-			return team.Invalid("write grant is unavailable")
-		}
-		return eventTx(ctx, tx, j.TeamID, j.Root, j.ID, "allow_always", tool, s.now())
-	})
-}
-
-func (s *Store) ScopedResult(ctx context.Context, scope, id string) (bool, error) {
-	var ok bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.id=? AND (
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.id=? AND (
 		j.scope_id=? OR j.parent_id IN (SELECT id FROM jobs WHERE scope_id=?) OR j.id IN
 		(SELECT json_extract(text,'$.result_job_id') FROM jobs WHERE scope_id=? AND kind='receipt' AND json_valid(text))))`, id, scope, scope, scope).Scan(&ok)
 	return ok, err

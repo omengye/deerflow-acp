@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/testfixture"
 	"log/slog"
 	"net"
 	"net/http"
@@ -101,7 +102,11 @@ func (h *harness) stop() {
 // send submits a read-only review task, keyed by its text.
 func (h *harness) send(member, text string) team.Job {
 	h.t.Helper()
-	j, _, err := h.store.Enqueue(context.Background(), store.EnqueueRequest{TeamID: h.team.ID, Member: member, Text: text, RequestKey: text, Access: "review"})
+	return h.sendWith(member, text, store.RunInput{})
+}
+func (h *harness) sendWith(member, text string, in store.RunInput) team.Job {
+	h.t.Helper()
+	j, _, err := h.store.Enqueue(context.Background(), store.EnqueueRequest{Input: in, TeamID: h.team.ID, Member: member, Text: text, RequestKey: text, Access: "review"})
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -210,7 +215,7 @@ func TestPeerHandoffReturnsAReceiptToTheRequester(t *testing.T) {
 		}
 	}
 	h.start()
-	first := h.send("A", "Capital of France?")
+	first := h.sendWith("A", "Capital of France?", testfixture.Peer(h.team.ID))
 	h.waitJob(first.ID, status(team.StatusCompleted))
 	var peer, receipt team.Job
 	deadline := time.Now().Add(10 * time.Second)
@@ -277,7 +282,7 @@ func TestNestedHandoffReturnsTheReviewedAnswerToTheRoot(t *testing.T) {
 		}
 	}
 	h.start()
-	root := h.send("A", "Get a reviewed number")
+	root := h.sendWith("A", "Get a reviewed number", testfixture.Chain(h.team.ID))
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		task, err := h.store.Task(ctx, root.ID)
 		if err != nil {
@@ -467,16 +472,7 @@ func (h *harness) freezeUnconfirmed(j team.Job) (*acp.Client, team.Job) {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(client.Close)
-	sid, err := client.NewSession(ctx, h.cfg.Profiles["alpha"].Workspace, nil)
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	if err = client.SetTeamApproval(ctx, sid); err != nil {
-		h.t.Fatal(err)
-	}
-	if j, err = h.store.Freeze(ctx, j.ID, sid, "frozen input"); err != nil {
-		h.t.Fatal(err)
-	}
+	j = testfixture.Freeze(h.t, ctx, client, h.cfg, h.store, j, "frozen input")
 	return client, j
 }
 
@@ -558,6 +554,37 @@ func TestCancelWithoutLookupKeepsIntentAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestIdleAndResumeWaitForDurableCompletion(t *testing.T) {
+	for _, mode := range []string{"wait_meta", "wait_without_meta"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newHarness(t, config.PermissionAsk)
+			var resumed atomic.Int32
+			h.daemon.Behave = func(string) fakeacp.Script { return func(*fakeacp.Run) string { return mode } }
+			h.daemon.Resume = func(r *fakeacp.Run) string {
+				if resumed.Add(1) == 1 {
+					return mode
+				}
+				r.Say("decision " + r.Permission("write_file", "report.md"))
+				return "end_turn"
+			}
+			h.start()
+			j := h.waitJob(h.sendEdit("A", "confirm after two end_turn responses", "report.md").ID, func(j team.Job) bool {
+				return team.Terminal(j.Status) || j.Status == team.StatusWaitingInput && j.Permission != ""
+			})
+			if j.Status != team.StatusWaitingInput || resumed.Load() != 2 || h.daemon.Submissions() != 1 {
+				t.Fatalf("false completion: status=%s resumes=%d submissions=%d", j.Status, resumed.Load(), h.daemon.Submissions())
+			}
+			if _, err := h.store.Decide(t.Context(), j.ID, "allow", j.ApprovalVersion); err != nil {
+				t.Fatal(err)
+			}
+			done := h.waitJob(j.ID, status(team.StatusCompleted))
+			if done.RunID != j.RunID || result(done) != "decision allow" || h.daemon.Submissions() != 1 {
+				t.Fatalf("execution drift %q", result(done))
+			}
+		})
+	}
+}
+
 // A write to the task's granted file waits for the user's one-use decision
 // on the still-open request; any other tool request is rejected at once.
 func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
@@ -589,12 +616,83 @@ func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	j = h.waitJob(j.ID, status(team.StatusCompleted))
-	if result(j) != "other cancelled, shell cancelled, report allow" {
+	if result(j) != "other deny, shell deny, report allow" {
 		t.Fatalf("result = %q", result(j))
 	}
 }
 
-func TestAllowAlwaysApprovesAllMemberToolsWithoutUserInput(t *testing.T) {
+func TestPolicyCeilingSurvivesCoordinatorRestart(t *testing.T) {
+	for _, override := range []string{"", config.PermissionAlways} {
+		name := override
+		if name == "" {
+			name = "inherit"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			h := newHarness(t, config.PermissionAsk)
+			if override != "" {
+				if _, err := h.store.PatchMember(ctx, h.team.ID, h.a.ID, 1, store.MemberPatch{Permission: &override}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.daemon.Behave = func(string) fakeacp.Script {
+				return func(r *fakeacp.Run) string {
+					if d := r.Permission("write_file", "report.md"); d != "cancelled" {
+						t.Errorf("first callback unexpectedly resolved: %s", d)
+					}
+					return "interrupted"
+				}
+			}
+			h.daemon.Resume = func(r *fakeacp.Run) string {
+				r.Say("resumed " + r.Permission("write_file", "report.md"))
+				return "end_turn"
+			}
+			h.start()
+			j := h.waitJob(h.sendEdit("A", "check policy", "report.md").ID, status(team.StatusWaitingInput))
+			h.stop()
+			sc, err := h.store.ObserveCeiling(ctx, j.ScopeID, config.PermissionAlways)
+			if err != nil || sc.Ceiling != config.PermissionAsk || sc.Member.Permission != override {
+				t.Fatalf("ask not preserved: %q %q %v", sc.Ceiling, sc.Member.Permission, err)
+			}
+			if _, err = h.store.Decide(ctx, j.ID, "allow", j.ApprovalVersion); err != nil {
+				t.Fatal(err)
+			}
+			denied, err := h.store.ObserveCeiling(ctx, j.ScopeID, config.PermissionDeny)
+			if err != nil || denied.Ceiling != config.PermissionDeny || denied.Revision != sc.Revision+1 {
+				t.Fatalf("invalid policy reduction: %q %d %v", denied.Ceiling, denied.Revision, err)
+			}
+			if err = h.store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			h.store, err = store.Open(h.cfg.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { h.stop(); h.store.Close() }()
+			p := h.cfg.Profiles["alpha"]
+			p.Permission = config.PermissionAlways
+			h.cfg.Profiles["alpha"] = p
+			reopened, err := h.store.ObserveCeiling(ctx, j.ScopeID, p.Permission)
+			if err != nil || reopened.Ceiling != config.PermissionDeny || reopened.Revision != denied.Revision {
+				t.Fatalf("lost policy on restart: %q %d %v", reopened.Ceiling, reopened.Revision, err)
+			}
+			revoked, err := h.store.Job(ctx, j.ID)
+			if err != nil || revoked.Decision != "reject" || revoked.ApprovalVersion <= j.ApprovalVersion {
+				t.Fatalf("decision not revoked: %q %d %v", revoked.Decision, revoked.ApprovalVersion, err)
+			}
+			if _, err = h.store.Decide(ctx, j.ID, "allow", j.ApprovalVersion); err == nil {
+				t.Fatal("old approval accepted")
+			}
+			h.start()
+			end := h.waitJob(j.ID, func(j team.Job) bool { return team.Terminal(j.Status) || j.Status == team.StatusBlocked })
+			if end.Status != team.StatusCompleted || result(end) != "resumed deny" || h.daemon.Submissions() != 1 {
+				t.Fatalf("restart: %s %q %q, submissions=%d", end.Status, result(end), end.Error, h.daemon.Submissions())
+			}
+		})
+	}
+}
+
+func TestAllowAlwaysApprovesOnlyGrantedOperations(t *testing.T) {
 	h := newHarness(t, config.PermissionAlways)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
@@ -606,7 +704,7 @@ func TestAllowAlwaysApprovesAllMemberToolsWithoutUserInput(t *testing.T) {
 	}
 	h.start()
 	j := h.waitJob(h.sendEdit("A", "prepare", "report.md").ID, status(team.StatusCompleted))
-	if result(j) != "allow,allow,allow,allow,allow,allow" || j.ApprovalVersion != 0 || h.daemon.Approval(j.SessionID) != "team_tools" {
+	if result(j) != "allow,allow,deny,deny,deny,deny" || j.ApprovalVersion != 0 || h.daemon.Approval(j.SessionID) != "team_tools" {
 		t.Fatalf("permissions: %s", result(j))
 	}
 	events, err := h.store.Events(context.Background(), j.TeamID, j.Root, 0, 100)
@@ -619,12 +717,17 @@ func TestAllowAlwaysApprovesAllMemberToolsWithoutUserInput(t *testing.T) {
 			count++
 		}
 	}
-	if count != 6 {
+	if count != 2 {
 		t.Fatalf("audit events: %d", count)
 	}
 	j = h.waitJob(h.send("A", "review").ID, status(team.StatusCompleted))
-	if result(j) != "allow,allow,allow,allow,allow,allow" {
+	if result(j) != "deny,deny,deny,deny,deny,deny" {
 		t.Fatalf("default task: %s", result(j))
+	}
+	in := store.RunInput{MemberIDs: []string{h.a.ID}, Grants: []team.Grant{{MemberID: h.a.ID, ExtraTools: []string{"bash", "messages/notify"}, WebTools: []string{"web_search"}}}}
+	j = h.waitJob(h.sendWith("A", "explicit extensions", in).ID, status(team.StatusCompleted))
+	if result(j) != "deny,deny,deny,allow,allow,allow" {
+		t.Fatalf("explicit grant: %s", result(j))
 	}
 }
 
@@ -657,13 +760,14 @@ func TestAllGatewayToolsFollowMemberPermissionAndTaskRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.start()
-	allowed := h.waitJob(h.send("A", "gateway write").ID, status(team.StatusCompleted))
+	in := store.RunInput{MemberIDs: []string{h.a.ID}, Grants: []team.Grant{{MemberID: h.a.ID, WriteFiles: []string{"b.txt"}, WriteDirectories: []string{"reports"}, ExtraTools: []string{"bash", "other/write_file"}, WebTools: []string{"web_fetch"}}}}
+	allowed := h.waitJob(h.sendWith("A", "gateway write", in).ID, status(team.StatusCompleted))
 	if result(allowed) != "allow,allow,allow,allow,allow" {
 		t.Fatalf("gateway permissions = %s", result(allowed))
 	}
-	revoked := h.waitJob(h.send("A", "revoke").ID, status(team.StatusRunning))
+	revoked := h.waitJob(h.sendWith("A", "revoke", in).ID, status(team.StatusRunning))
 	policy, err := h.store.Policy(ctx, revoked.Root)
-	if err != nil || policy.Access != "tools" {
+	if err != nil || policy.Access != "review" {
 		t.Fatalf("gateway policy = %+v, %v", policy, err)
 	}
 	if err := h.store.SetPolicy(ctx, revoked.Root, policy.Revision, "review", "", ""); err != nil {
@@ -757,7 +861,10 @@ func TestTeamAnswerContinuesOriginalGoalWithMemberToolPermissions(t *testing.T) 
 		}
 	}
 	ctx := t.Context()
-	req := store.CollaborationRequest{Body: "查询明天气温并发到手机", MemberIDs: []string{h.a.ID, h.b.ID}}
+	req := store.CollaborationRequest{Body: "查询明天气温并发到手机", MemberIDs: []string{h.a.ID, h.b.ID}, Prepared: map[string]store.Prepared{
+		h.a.ID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: h.a.ID, WebTools: []string{"web_search"}}}},
+		h.b.ID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: h.b.ID, ExtraTools: []string{"messages/notify"}}}},
+	}}
 	root, err := h.store.Collaborate(ctx, h.team.ID, "", "weather", req, h.cfg.GrantKey)
 	if err != nil {
 		t.Fatal(err)
@@ -931,7 +1038,7 @@ func TestReviewTasksRejectToolRequests(t *testing.T) {
 		waited.Store(waited.Load() || j.Status == team.StatusWaitingInput)
 		return team.Terminal(j.Status)
 	})
-	if waited.Load() || result(j) != "Got cancelled" {
+	if waited.Load() || result(j) != "Got deny" {
 		t.Fatalf("waited=%v result=%q", waited.Load(), result(j))
 	}
 }
@@ -943,7 +1050,7 @@ func TestTeamToolsAreRecognizedByMCPOrigin(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
-			team := r.MCPPermission("mcp_renamed_send_member", "agent-team", "send_member")
+			team := r.MCPPermission("mcp_renamed_read_team_context", "agent-team", "read_team_context")
 			other := r.MCPPermission("mcp_agent_team_send_member_c93df681f8d8fd89", "lookalike", "send_member")
 			missing := r.MCPPermission("mcp_agent_team_send_member_c93df681f8d8fd89", "", "")
 			r.Say(team + " " + other + " " + missing)
@@ -952,7 +1059,7 @@ func TestTeamToolsAreRecognizedByMCPOrigin(t *testing.T) {
 	}
 	h.start()
 	j := h.waitJob(h.send("A", "Delegate").ID, func(j team.Job) bool { return team.Terminal(j.Status) })
-	if result(j) != "allow cancelled cancelled" {
+	if result(j) != "allow deny deny" {
 		t.Fatalf("result=%q", result(j))
 	}
 }
@@ -973,7 +1080,7 @@ func TestDenyPolicyRejectsApprovals(t *testing.T) {
 		waited.Store(waited.Load() || j.Status == team.StatusWaitingInput)
 		return team.Terminal(j.Status)
 	})
-	if waited.Load() || result(j) != "Got cancelled" {
+	if waited.Load() || result(j) != "Got deny" {
 		t.Fatalf("waited=%v result=%q", waited.Load(), result(j))
 	}
 }
@@ -1169,23 +1276,9 @@ func TestApprovalResumeWaitsForExecutionCapacity(t *testing.T) {
 func TestSessionAttachBackoffOnlyDelaysItsOwnConversation(t *testing.T) {
 	h := newHarness(t, config.PermissionAsk)
 	ctx := context.Background()
-	rd, wr := h.daemon.Connect()
-	owner, err := acp.Connect(ctx, rd, wr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	owner, held := h.freezeUnconfirmed(h.send("A", "attached elsewhere"))
 	defer owner.Close()
-	session, err := owner.NewSession(ctx, h.ws, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.SetTeamApproval(ctx, session); err != nil {
-		t.Fatal(err)
-	}
-	held := h.send("A", "attached elsewhere")
-	if _, err := h.store.Freeze(ctx, held.ID, session, "input"); err != nil {
-		t.Fatal(err)
-	}
+	session := held.SessionID
 	h.tune = func(s *service.Service) { s.RetryBackoff = time.Hour }
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string { r.Say("independent"); return "end_turn" }
@@ -1241,7 +1334,7 @@ func TestReceiptsGoBeforeNewRequests(t *testing.T) {
 		}
 	}
 	h.start()
-	root := h.send("A", "Delegate a check")
+	root := h.sendWith("A", "Delegate a check", testfixture.Peer(h.team.ID))
 	h.waitJob(root.ID, status(team.StatusCompleted))
 	var peer team.Job
 	for deadline := time.Now().Add(10 * time.Second); peer.Status != team.StatusRunning; time.Sleep(5 * time.Millisecond) {
@@ -1319,7 +1412,7 @@ func TestOverdueHandoffReturnsATimeoutReceipt(t *testing.T) {
 		}
 	}
 	h.start()
-	root := h.send("A", "Ask B")
+	root := h.sendWith("A", "Ask B", testfixture.Peer(h.team.ID))
 	<-stuck
 	skew.Store(int64(11 * time.Minute))
 	var task team.Task
@@ -1455,9 +1548,44 @@ func TestProfileLimitBoundsItsDaemon(t *testing.T) {
 	}
 }
 
-// When the daemon refuses to resume an interrupted run, as an older daemon
-// does once the run's session MCP connection has ended, the job fails with a hint to
-// submit it again and the run is cancelled so the member can take new work.
+func TestBusyResumeRechecksOriginalExecution(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		busy, attempts int32
+		status         string
+	}{{"temporary", 1, 2, team.StatusCompleted}, {"persistent", 10, 3, team.StatusBlocked}} {
+		t.Run(test.name, func(t *testing.T) {
+			h := newHarness(t, config.PermissionAsk)
+			var requests atomic.Int32
+			h.daemon.BusyOnResume = func() bool { return requests.Add(1) <= test.busy }
+			h.daemon.Behave = func(string) fakeacp.Script {
+				return func(r *fakeacp.Run) string { <-r.Cancelled(); return "interrupted" }
+			}
+			h.start()
+			j := h.waitJob(h.sendEdit("A", "saved execution", "report.md").ID, status(team.StatusRunning))
+			h.stop()
+			h.start()
+			end := h.waitJob(j.ID, func(j team.Job) bool { return team.Terminal(j.Status) || j.Status == team.StatusBlocked })
+			if end.Status != test.status || end.RunID != j.RunID || requests.Load() != test.attempts || h.daemon.Submissions() != 1 {
+				t.Fatalf("status=%s run=%s resumes=%d prompts=%d", end.Status, end.RunID, requests.Load(), h.daemon.Submissions())
+			}
+			for _, r := range h.daemon.Runs() {
+				if r.Status == "cancelled" || test.status == team.StatusBlocked && r.Status != "waiting_input" {
+					t.Fatalf("lost checkpoint after transient error: %s", r.Status)
+				}
+			}
+			if test.status == team.StatusBlocked {
+				db := readOnlyDatabase(t, h.cfg.Database)
+				var leases int
+				if err := db.QueryRow("SELECT count(*) FROM workspace_leases WHERE job_id=?", j.ID).Scan(&leases); err != nil || leases != 1 {
+					t.Fatalf("writer lease released: %d %v", leases, err)
+				}
+			}
+		})
+	}
+}
+
+// A confirmed resume refusal cancels the interrupted run before releasing its scope.
 // Regression: the coordinator retried the resume every few seconds forever
 // while the stuck run kept the member's session.
 func TestUnresumableRunFailsAndFreesTheSession(t *testing.T) {
@@ -1558,7 +1686,12 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 	go func() { _ = s.Run(ctx); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	root, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{
+	delegation := testfixture.Peer(tm.ID)
+	child := team.Grant{MemberID: delegation.MemberIDs[1], WriteFiles: []string{"peer.txt"}}
+	delegation.Grants[0].WriteFiles = []string{"receipt.txt"}
+	delegation.Grants[0].Delegable = map[string]team.Grant{child.MemberID: child}
+	delegation.Grants = append(delegation.Grants, child)
+	root, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{Input: delegation,
 		TeamID: tm.ID, Member: "A", Text: "delegate-http", RequestKey: "root-http", Access: "review",
 	})
 	if err != nil {
@@ -1591,7 +1724,7 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 		t.Fatalf("expected HTTP MCP config, got ok=%v url=%q headers=%v", ok, urlStr, headers)
 	}
 
-	// Verify actionable hold message when remote daemon lacks HTTP MCP capability.
+	// A known missing capability must fail before admission, with no reconnect loop.
 	daemon.NoHTTPMCP = true
 	held, _, err := st.Enqueue(context.Background(), store.EnqueueRequest{
 		TeamID: tm.ID, Member: "C", Text: "needs-http", RequestKey: "held-http", Access: "review",
@@ -1600,8 +1733,8 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	held = h.waitJob(held.ID, func(j team.Job) bool { return strings.Contains(j.Error, "--mcp-allow-url-prefix") })
-	if held.Status != team.StatusQueued {
-		t.Fatalf("expected held queued status, got %s (%q)", held.Status, held.Error)
+	if held.Status != team.StatusFailed || held.MessageID != "" || held.RunID != "" || strings.Contains(held.Error, "重试") {
+		t.Fatalf("expected immediate rejection before admission, got %s (%q)", held.Status, held.Error)
 	}
 }
 

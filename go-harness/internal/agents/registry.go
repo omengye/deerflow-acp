@@ -13,6 +13,7 @@ import (
 // Spec is an immutable execution recipe. It contains model references, never
 // credentials. Resolve returns independent copies for each execution boundary.
 type Spec struct {
+	Usage           string                     `json:"usage"`
 	Name            string                     `json:"name"`
 	Description     string                     `json:"description"`
 	Instruction     string                     `json:"instruction"`
@@ -97,14 +98,21 @@ func (r *Registry) spec(name string, c harness.AgentConfig) Spec {
 	if c.TimeoutSeconds != nil {
 		timeout = *c.TimeoutSeconds
 	}
-	return Spec{Name: name, Description: c.Description, Instruction: c.SystemPrompt, Model: c.Model,
+	if c.Usage == "" {
+		c.Usage = "shared"
+	}
+	return Spec{Usage: c.Usage, Name: name, Description: c.Description, Instruction: c.SystemPrompt, Model: c.Model,
 		Tools: harness.ToolPolicy{Allowlist: c.Tools, Denylist: c.DisallowedTools}, Skills: c.Skills,
 		MaxTurns: turns, TimeoutSeconds: timeout, ModelSettings: c.ModelSettings, ReasoningEffort: c.ReasoningEffort, DelegateTo: c.DelegateTo}
 }
 
-func (r *Registry) Names() []string {
+func (r *Registry) Names() []string { return r.NamesFor("subagent") }
+func (r *Registry) NamesFor(purpose string) []string {
 	names := make([]string, 0, len(r.roles))
-	for name := range r.roles {
+	for name, spec := range r.roles {
+		if !allowedUsage(spec.Usage, purpose) {
+			continue
+		}
 		names = append(names, name)
 	}
 	slices.Sort(names)
@@ -112,8 +120,22 @@ func (r *Registry) Names() []string {
 }
 
 func (r *Registry) Resolve(name string, parent Parent) (Spec, error) {
+	return r.ResolveFor(name, parent, "subagent")
+}
+func allowedUsage(usage, purpose string) bool {
+	switch purpose {
+	case "session":
+		return usage == "shared"
+	case "team":
+		return usage != "subagent_only"
+	case "subagent":
+		return usage != "team_only"
+	}
+	return false
+}
+func (r *Registry) ResolveFor(name string, parent Parent, purpose string) (Spec, error) {
 	base, ok := r.roles[name]
-	if !ok {
+	if !ok || !allowedUsage(base.Usage, purpose) {
 		return Spec{}, fmt.Errorf("%w: unknown subagent %q", harness.ErrInvalidInput, name)
 	}
 	data, err := json.Marshal(base)

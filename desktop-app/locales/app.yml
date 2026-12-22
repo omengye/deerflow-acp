@@ -2079,7 +2079,11 @@ usage.scale_note:
 deerflow.perm_rules.remembered_title:
   en: Remembered approvals
 deerflow.perm_rules.remembered_hint:
-  en: Approvals apply only to identical calls in the same session and expire on disconnect. Revocation takes effect immediately. Add a rule below for lasting access.
+  en: Workspace approvals survive new chats and restarts in the same approval mode. Session approvals expire on disconnect. Revoke one or clear all at any time.
+deerflow.perm_rules.workspace:
+  en: "Workspace %{value}"
+deerflow.perm_rules.secret_refresh:
+  en: Update bound secrets
 deerflow.perm_rules.refresh:
   en: Refresh
 deerflow.perm_rules.clear_all:
@@ -4318,6 +4322,16 @@ deerflow.roles.temperature_hint:
   en: "0–2. Leave blank to inherit"
 deerflow.roles.tokens_hint:
   en: "1–1073741824. Leave blank to inherit. Host and root task budgets still apply"
+deerflow.roles.usage:
+  en: "Role availability"
+deerflow.roles.usage_hint:
+  en: "Roles are shared by default."
+deerflow.roles.shared:
+  en: "Shared"
+deerflow.roles.team_only:
+  en: "Team only"
+deerflow.roles.subagent_only:
+  en: "Subagents only"
 deerflow.roles.effort_hint:
   en: "Inherit or select a level supported by the role model"
 deerflow.roles.low:
@@ -4862,8 +4876,18 @@ deerflow.approvals.run:
   en: "Confirm and run"
 deerflow.approvals.cancel:
   en: "Cancel this action"
+deerflow.approvals.allow_workspace:
+  en: "Allow similar actions"
+deerflow.approvals.workspace_match_hint:
+  en: "Allow similar actions remembers this tool and its exact arguments in this workspace across chats and restarts. Revoke in Tools & permissions."
+deerflow.approvals.workspace_refresh_hint:
+  en: "Allow similar actions lets this tool run different scripts with the same secret bindings and update only those secrets. Applies across chats and restarts in this workspace. Revoke in Tools & permissions."
 deerflow.approvals.allow_session:
-  en: "Allow matching actions in this chat"
+  en: "Allow similar actions in this chat only"
+deerflow.approvals.match_hint:
+  en: "Allow similar actions automatically accepts calls with the same tool and arguments in this chat until you disconnect."
+deerflow.approvals.refresh_hint:
+  en: "Allow similar actions lets this tool run different scripts with the same secret bindings in this chat until you disconnect. Only those secrets can be updated."
 deerflow.approvals.deny_session:
   en: "Deny matching actions in this chat"
 deerflow.approvals.request:
@@ -6142,14 +6166,6 @@ deerflow.team.next:
   en: "Reviewing results and planning the next step…"
 deerflow.team.waiting_suffix:
   en: " · Waiting for %{seconds} s"
-deerflow.team.auto_allow:
-  en: "All tools allowed automatically"
-deerflow.team.writable:
-  en: "Gateway workspace is writable"
-deerflow.team.edit_access:
-  en: "Write enabled (edit)"
-deerflow.team.review_access:
-  en: "Read only (review)"
 deerflow.team.workflow:
   en: "Workflow"
 deerflow.team.steps:
@@ -6335,15 +6351,15 @@ deerflow.team.launch_command:
 deerflow.team.copied:
   en: "Remote startup command copied"
 deerflow.team.default_permissions:
-  en: "Default permissions"
+  en: "Approval limit"
 deerflow.team.ask:
   en: "Ask every time"
 deerflow.team.always:
-  en: "Always allow"
+  en: "Auto-approve"
 deerflow.team.deny:
   en: "Deny"
 deerflow.team.always_warning:
-  en: "“Always allow” automatically approves all available tool calls on this node, including commands, file operations, and MCP tools."
+  en: "Applies to all teams using this node. Only operations within the role and current grant can be auto-approved. Stricter member limits and mandatory confirmations still apply."
 deerflow.team.logs:
   en: "Recent coordinator logs"
 deerflow.team.discard:
@@ -6390,6 +6406,114 @@ deerflow.team.profile:
   en: "Assigned node (profile)"
 deerflow.team.responsibility:
   en: "Responsibilities (optional)"
+deerflow.team.preset_dev:
+  en: "Development & review"
+deerflow.team.preset_panel:
+  en: "Review panel"
+deerflow.team.preset_research:
+  en: "Research & writing"
+deerflow.team.blank:
+  en: "Blank team"
+deerflow.team.resume_preset:
+  en: "Resume team creation"
+deerflow.team.save_preset:
+  en: "Save as preset"
+deerflow.team.preset_saved:
+  en: "Preset saved without grants"
+deerflow.team.independent:
+  en: "Separate roles"
+deerflow.team.materials:
+  en: "Materials only · free"
+deerflow.team.provision:
+  en: "Creates missing local Team roles. Applied roles remain if cancelled."
+deerflow.team.unsaved:
+  en: "Finish editing unsaved settings first"
+deerflow.team.apply_pending:
+  en: "Roles saved. Retry applying them"
+deerflow.team.seat:
+  en: "Seat"
+deerflow.team.slot:
+  en: "Preset slot"
+deerflow.team.inherit_tools:
+  en: "Tool permissions are inherited from the selected subagent role."
+deerflow.team.choose_role:
+  en: "Select a subagent role"
+deerflow.team.approval_by_node:
+  en: "Approval by node"
+deerflow.team.approval_hint:
+  en: "Node and member settings apply together. Automatic approval includes permitted local commands and skill scripts. The host can still require confirmation or block an operation."
+deerflow.team.idle:
+  en: "Idle"
+deerflow.team.role_binding:
+  en: "Subagent role"
+deerflow.team.model_route:
+  en: "Model route"
+deerflow.team.reasoning:
+  en: "Reasoning effort"
+deerflow.team.replace_lead:
+  en: "Replace current lead"
+deerflow.team.temporary_lead:
+  en: "First selected member leads this turn"
+deerflow.team.missing_slots:
+  en: "Choose a free turn or add the required members"
+deerflow.team.mode_title:
+  en: "Collaboration mode"
+deerflow.team.mode_review:
+  en: "Implement & review"
+deerflow.team.mode_free:
+  en: "Free collaboration"
+deerflow.team.mode_direct:
+  en: "Direct assignment"
+deerflow.team.mode_research:
+  en: "Research & verify"
+deerflow.team.mode_panel:
+  en: "Panel review"
+deerflow.team.follow_mentions:
+  en: "Use @mentions or previous participants"
+deerflow.team.mention_hint:
+  en: "Remove @mentions to change participants"
+deerflow.team.direct_conflict:
+  en: "Direct assignment conflicts with the current participants. Check @mentions or change the mode."
+deerflow.team.auto_in_scope:
+  en: "Auto approve"
+deerflow.team.edit_named:
+  en: "Edit %{name}"
+deerflow.team.workspace_title:
+  en: "Working directory"
+deerflow.team.multi_workspace:
+  en: "Multiple workspaces"
+deerflow.team.choose_workspace:
+  en: "Choose a folder…"
+deerflow.team.switch_workspace:
+  en: "Switch directory"
+deerflow.team.workspace_confirm:
+  en: "Change the working directory for node %{node} from %{previous} to %{next}?\n\nThis affects all teams using the node. Roles with editing tools can write in the new folder and its subfolders on the next turn. The managed coordinator restarts if running."
+deerflow.team.workspace_busy:
+  en: "Finish active tasks or stop the external coordinator before switching folders."
+deerflow.team.bad_workspace:
+  en: "Choose an existing local folder."
+deerflow.team.lead_label:
+  en: "Lead"
+deerflow.team.direct_label:
+  en: "Direct"
+deerflow.team.approval_forced:
+  en: "Host requires approval"
+deerflow.team.approval_manual:
+  en: "Confirm once"
+deerflow.team.seat_worker:
+  en: "Worker"
+deerflow.team.seat_reviewer:
+  en: "Reviewer"
+deerflow.team.inspect_again:
+  en: "Refresh capabilities"
+deerflow.team.member_settings:
+  en: "Edit member"
+deerflow.team.missing_steps:
+  en: "Missing evidence"
+deerflow.team.no_edits:
+  en: "Deny requests"
+deerflow.team.inherit_choice:
+  en: "Inherit"
 deerflow.team.default_role:
   en: "Leave blank to use the node description"
 deerflow.team.confirm_add:

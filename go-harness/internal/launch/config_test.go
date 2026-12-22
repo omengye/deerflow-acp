@@ -775,7 +775,7 @@ func TestApplyCurrentExampleSkillsStartGoHarness(t *testing.T) {
 	}
 }
 
-func TestNonModelDigestDistinguishesModelAndHostEdits(t *testing.T) {
+func TestHostRestartDigestDistinguishesModelAndHostEdits(t *testing.T) {
 	path := filepath.Join(testutil.CanonicalTempDir(t), "config.yaml")
 	write := func(body string) ConfigSource {
 		t.Helper()
@@ -833,8 +833,8 @@ models:
 	if base.Revision == onlyModelChanged.Revision {
 		t.Fatal("expected Revision to change when models changed")
 	}
-	if base.NonModelDigest != onlyModelChanged.NonModelDigest {
-		t.Fatalf("expected NonModelDigest to match for model-only edit: %s vs %s", base.NonModelDigest, onlyModelChanged.NonModelDigest)
+	if base.HostRestartDigest != onlyModelChanged.HostRestartDigest {
+		t.Fatalf("expected HostRestartDigest to match for model-only edit: %s vs %s", base.HostRestartDigest, onlyModelChanged.HostRestartDigest)
 	}
 
 	nonModelChanged := write(`config_version: eino-harness-v1
@@ -858,7 +858,7 @@ models:
     model: beta-wire
     supports_vision: true
 `)
-	if nonModelChanged.NonModelDigest == onlyModelChanged.NonModelDigest {
-		t.Fatal("expected NonModelDigest to change when local_acp.max_active_runs changed")
+	if nonModelChanged.HostRestartDigest == onlyModelChanged.HostRestartDigest {
+		t.Fatal("expected HostRestartDigest to change when local_acp.max_active_runs changed")
 	}
 }

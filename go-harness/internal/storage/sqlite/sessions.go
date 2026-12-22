@@ -51,16 +51,14 @@ func (s *Store) AppendEventsTx(ctx context.Context, tx *sql.Tx, sessionID string
 			return adk.ErrDuplicateEventID
 		}
 		seen[event.EventID] = true
-		// Normalize a copy; callers retain ownership of their event envelope.
-		e := *event
-		if err := adk.NormalizeSessionEventKind(&e); err != nil {
+		if err := validateSessionWrite(event); err != nil {
 			return err
 		}
-		data, err := s.serializer.Marshal(&e)
+		data, err := s.serializer.Marshal(event)
 		if err != nil {
 			return fmt.Errorf("sqlite: encode session event: %w", err)
 		}
-		pending = append(pending, encoded{e.EventID, e.Kind, data})
+		pending = append(pending, encoded{event.EventID, event.Kind, data})
 	}
 	if len(pending) == 0 {
 		return ctx.Err()

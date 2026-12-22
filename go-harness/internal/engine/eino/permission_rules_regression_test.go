@@ -31,6 +31,15 @@ func permissionScript(name string, args []string) *scriptedModel {
 	}}
 }
 
+func rememberedRules(t *testing.T, s *hr.Service) []hr.RememberedPermission {
+	t.Helper()
+	rules, err := s.RememberedPermissions(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rules
+}
+
 func runPermissionTurn(t *testing.T, s *hr.Service, owner, id string, reply harness.PermissionDecision) int32 {
 	t.Helper()
 	var prompts atomic.Int32
@@ -60,7 +69,7 @@ func TestPermissionRegressionApprovalScope(t *testing.T) {
 			if err := s.Disconnect(ctx, "owner"); err != nil {
 				t.Fatal(err)
 			}
-			if len(s.RememberedPermissions()) != 0 {
+			if len(rememberedRules(t, s)) != 0 {
 				t.Fatal("connection approval survived disconnect")
 			}
 			b, err := s.NewSession(ctx, "second", t.TempDir())
@@ -104,7 +113,7 @@ func TestPermissionRegressionRevocation(t *testing.T) {
 			if n := runPermissionTurn(t, s, "owner", a.ID, harness.RejectOnce); n != 1 || effects.Load() != 2 {
 				t.Fatalf("different content: prompts=%d effects=%d", n, effects.Load())
 			}
-			rules := s.RememberedPermissions()
+			rules := rememberedRules(t, s)
 			if len(rules) != 1 || rules[0].SessionID != a.ID || rules[0].ID == "" {
 				t.Fatalf("unexpected approvals: %+v", rules)
 			}
@@ -112,12 +121,12 @@ func TestPermissionRegressionRevocation(t *testing.T) {
 			if op == "clear" {
 				id = ""
 			}
-			if !s.RevokePermissions(id) || len(s.RememberedPermissions()) != 0 {
+			if removed, err := s.RevokePermissions(t.Context(), id); err != nil || !removed || len(rememberedRules(t, s)) != 0 {
 				t.Fatal("revocation failed")
 			}
 			n := runPermissionTurn(t, s, "owner", a.ID, harness.RejectOnce)
-			if n != 1 || effects.Load() != 2 || len(s.RememberedPermissions()) != 0 {
-				t.Errorf("after %s: prompts=%d effects=%d restored rules=%d", op, n, effects.Load(), len(s.RememberedPermissions()))
+			if n != 1 || effects.Load() != 2 || len(rememberedRules(t, s)) != 0 {
+				t.Errorf("after %s: prompts=%d effects=%d restored rules=%d", op, n, effects.Load(), len(rememberedRules(t, s)))
 			}
 		})
 	}
@@ -302,7 +311,7 @@ func TestPermissionRegressionForcedAsk(t *testing.T) {
 		t.Fatalf("first prompt count %d", n)
 	}
 	n := runPermissionTurn(t, s, "owner", a.ID, harness.RejectOnce)
-	if n != 1 || effects.Load() != 1 || len(s.RememberedPermissions()) != 0 {
+	if n != 1 || effects.Load() != 1 || len(rememberedRules(t, s)) != 0 {
 		t.Errorf("second force-ask request: prompts=%d effects=%d", n, effects.Load())
 	}
 }
@@ -385,7 +394,7 @@ func TestPermissionRegressionDynamicMCPOrigins(t *testing.T) {
 	m := &toolMiddleware{sink: &eventSink{}, permissionMode: harness.PermissionModeDangerous,
 		permissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionDeny, Tool: "mcp:fixture/lookup"}}}
 	target := &permissionMCPTool{}
-	injected, _, err := m.BeforeAgent(t.Context(), &adk.ChatModelAgentContext[*schema.Message]{Tools: []tool.BaseTool{target}})
+	injected, _, err := m.BeforeAgent(t.Context(), &adk.ChatModelAgentContext{Tools: []tool.BaseTool{target}})
 	if err != nil {
 		t.Fatal(err)
 	}

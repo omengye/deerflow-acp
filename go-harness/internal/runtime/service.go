@@ -24,6 +24,10 @@ import (
 )
 
 type Service struct {
+	StorageDomain   string
+	TeamTools       []string
+	TeamWebStatus   func() map[string]string
+	CatalogMu       sync.RWMutex
 	Status          *statusfeed.Feed
 	CredentialVault *secrets.Vault
 	Store           *Store
@@ -174,6 +178,10 @@ func (s *Service) SetContinuationPolicies(policy string, byVersion map[int]strin
 }
 
 func (s *Service) NewSession(ctx context.Context, owner, cwd string, servers ...harness.MCPServer) (harness.Session, error) {
+	return s.NewManagedSession(ctx, owner, cwd, nil, servers...)
+}
+
+func (s *Service) NewManagedSession(ctx context.Context, owner, cwd string, managed *harness.TeamBinding, servers ...harness.MCPServer) (harness.Session, error) {
 	cwd, err := session.NormalizeWorkspace(cwd)
 	if err != nil {
 		return harness.Session{}, err
@@ -185,6 +193,11 @@ func (s *Service) NewSession(ctx context.Context, owner, cwd string, servers ...
 	x.ApprovalMode = harness.ApprovalAsk
 	x.Subagents = s.Settings.EnableSubagents && s.Settings.DefaultSubagents
 	x.ConfigVersion = 1
+	if managed != nil {
+		x.Team = managed
+		x.ApprovalMode = harness.ApprovalTeam
+		x.Subagents = false
+	}
 	if err = s.Store.SaveConfig(ctx, x); err != nil {
 		return x, errors.Join(err, s.discardNewSession(x.ID))
 	}
@@ -239,7 +252,7 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 	if invalidEffort && models.ModelThinking[x.Model].Parameter == "reasoning_effort" && x.ThinkingMode == "on" {
 		invalidThinking = true
 	}
-	if invalidEffort || invalidThinking {
+	if x.Team == nil && (invalidEffort || invalidThinking) {
 		if err = s.Store.requireNoWaitingExecution(ctx, id); err != nil {
 			return x, err
 		}
@@ -402,6 +415,9 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		return harness.RunResult{}, err
 	}
 	defer releaseSlot()
+	if err = s.validateSessionRole(x); err != nil {
+		return harness.RunResult{}, err
+	}
 	req := harness.RunRequest{Session: x, RunID: NewID(), InputID: NewID(), Input: input}
 	if s.Store.BudgetLedger != nil {
 		req.RootBudgetID = req.RunID
@@ -516,7 +532,9 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		if saveErr := s.Store.Decide(persistCtx, p.ID, decision); saveErr != nil {
 			return harness.RejectOnce, saveErr
 		}
-		s.rememberPermission(pctx, remember, p, decision)
+		if saveErr := s.rememberPermission(pctx, remember, p, decision); saveErr != nil {
+			return harness.RejectOnce, saveErr
+		}
 		return decision, err
 	}
 	result, runErr = s.Engine.Run(runCtx, req, publish, permissions)
@@ -565,6 +583,9 @@ func (s *Service) SetMode(ctx context.Context, owner, id, mode string) error {
 	x, err := s.Store.Session(ctx, id)
 	if err != nil {
 		return err
+	}
+	if x.Team != nil {
+		return harness.ErrPermissionDenied
 	}
 	x.Mode = mode
 	x.ConfigVersion++

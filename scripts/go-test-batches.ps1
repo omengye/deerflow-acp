@@ -19,7 +19,6 @@ function Get-GoTestBatches {
         $end = [Math]::Min($start + $BatchSize, $Names.Count) - 1
         [pscustomobject]@{ Names = @($Names[$start..$end]) }
     }
-    if ($Names.Count -eq 0) { [pscustomobject]@{ Names = @() } }
 }
 
 function Get-GoTestPattern {

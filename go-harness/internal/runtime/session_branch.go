@@ -660,7 +660,7 @@ func (s *Service) rewindConversationTx(ctx context.Context, tx *sql.Tx, req Conv
 		empty := []*schema.Message{}
 		events = append(events, &adk.SessionEvent[*schema.Message]{EventID: NewID(), Kind: adk.SessionEventMessagesReplaced, MessagesReplaced: &empty, Timestamp: time.Now().UTC()})
 	} else {
-		events = append(events, &adk.SessionEvent[*schema.Message]{EventID: NewID(), Kind: adk.SessionEventRollback, Rollback: &adk.SessionRollbackEvent{ToEventID: req.TargetEventID, PreviousHeadCommitEventID: state.Turns[len(state.Turns)-1].EventID}, Timestamp: time.Now().UTC()})
+		events = append(events, &adk.SessionEvent[*schema.Message]{EventID: NewID(), Kind: adk.SessionEventRollback, Rollback: &adk.SessionRollbackEvent{ToEventID: req.TargetEventID, FromEventID: state.Turns[len(state.Turns)-1].EventID}, Timestamp: time.Now().UTC()})
 	}
 	for _, event := range events {
 		data, err := sqlite.EncodeSessionEvent(event)

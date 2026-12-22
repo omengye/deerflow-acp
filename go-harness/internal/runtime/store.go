@@ -17,6 +17,7 @@ import (
 )
 
 type Store struct {
+	nodeID       string
 	db           *sql.DB
 	taskCommands sync.Map // task/attempt -> *liveTaskCommands
 	// Set during host construction before accepting work. Lifecycle writes use
@@ -31,7 +32,9 @@ type Store struct {
 func NewStore(ctx context.Context, db *sql.DB) (*Store, error) {
 	_, err := db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS harness_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS harness_session_configs (session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id),approval_mode TEXT NOT NULL DEFAULT 'ask',subagents INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS harness_session_configs (session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id),approval_mode TEXT NOT NULL DEFAULT 'ask',subagents INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1,role_config TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS harness_node_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS managed_scope ON harness_session_configs(json_extract(role_config,'$.team.scopeId')) WHERE json_extract(role_config,'$.team.scopeId') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS harness_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES harness_sessions(id), input_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_inputs (id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES harness_runs(id), content BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_prompt_submissions (session_id TEXT NOT NULL REFERENCES harness_sessions(id) ON DELETE CASCADE, submission_key TEXT NOT NULL, run_id TEXT NOT NULL, PRIMARY KEY(session_id,submission_key));
@@ -40,6 +43,10 @@ CREATE INDEX IF NOT EXISTS harness_events_session ON harness_events(session_id,s
 CREATE INDEX IF NOT EXISTS harness_events_run ON harness_events(run_id,sequence);
 CREATE INDEX IF NOT EXISTS harness_runs_session ON harness_runs(session_id,created_at,id);
 CREATE TABLE IF NOT EXISTS harness_approvals (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, run_id TEXT NOT NULL, intent BLOB NOT NULL, decision TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS harness_workspace_approvals (
+  id TEXT PRIMARY KEY, workspace TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL,
+  digest BLOB NOT NULL UNIQUE, created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS harness_tool_receipts (run_id TEXT NOT NULL REFERENCES harness_runs(id), tool_call_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES harness_sessions(id), state TEXT NOT NULL, version INTEGER NOT NULL, receipt BLOB NOT NULL, PRIMARY KEY(run_id,tool_call_id));
 CREATE INDEX IF NOT EXISTS harness_tool_receipts_session ON harness_tool_receipts(session_id,state);
 CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, version INTEGER NOT NULL, review BLOB NOT NULL, PRIMARY KEY(run_id,tool_call_id,version), FOREIGN KEY(run_id,tool_call_id) REFERENCES harness_tool_receipts(run_id,tool_call_id));
@@ -100,7 +107,14 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	if _, err = db.ExecContext(ctx, "INSERT OR IGNORE INTO harness_node_meta(key,value) VALUES('node_id',?)", NewID()); err != nil {
+		return nil, err
+	}
+	store := &Store{db: db}
+	if err = db.QueryRowContext(ctx, "SELECT value FROM harness_node_meta WHERE key='node_id'").Scan(&store.nodeID); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func NewID() string     { return rand.Text() }
@@ -115,14 +129,28 @@ func (s *Store) CreateSession(ctx context.Context, cwd, model string) (harness.S
 
 type scanner interface{ Scan(...any) error }
 
+const sessionColumns = `s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'ask'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0),COALESCE(c.role_config,'{}')`
+
+func (s *Store) capturePersonalOracle(ctx context.Context, tx *sql.Tx, id string) error {
+	var managed bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM harness_runs r JOIN harness_session_configs c ON r.session_id=c.session_id WHERE r.id=? AND (c.approval_mode IN ('team_controlled','team_tools') OR json_extract(c.role_config,'$.team') IS NOT NULL))`, id).Scan(&managed)
+	if err != nil || managed {
+		return err
+	}
+	return s.CaptureSkillOracle(ctx, tx, id)
+}
+
 func scanSession(row scanner) (harness.Session, error) {
 	var x harness.Session
-	var created, updated string
-	err := row.Scan(&x.ID, &x.CWD, &x.Title, &x.Mode, &x.Model, &created, &updated, &x.ApprovalMode, &x.Subagents, &x.ConfigVersion, &x.ReasoningEffort, &x.ThinkingMode, &x.MaxRunTokens, &x.MaxRunModelCalls, &x.MaxRunToolCalls, &x.BudgetVersion)
+	var created, updated, selection string
+	err := row.Scan(&x.ID, &x.CWD, &x.Title, &x.Mode, &x.Model, &created, &updated, &x.ApprovalMode, &x.Subagents, &x.ConfigVersion, &x.ReasoningEffort, &x.ThinkingMode, &x.MaxRunTokens, &x.MaxRunModelCalls, &x.MaxRunToolCalls, &x.BudgetVersion, &selection)
 	if errors.Is(err, sql.ErrNoRows) {
 		return x, harness.ErrNotFound
 	}
 	if err != nil {
+		return x, err
+	}
+	if err = json.Unmarshal([]byte(selection), &x.SessionSelection); err != nil {
 		return x, err
 	}
 	x.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
@@ -133,7 +161,7 @@ func scanSession(row scanner) (harness.Session, error) {
 	return x, err
 }
 func (s *Store) Session(ctx context.Context, id string) (harness.Session, error) {
-	return scanSession(s.db.QueryRowContext(ctx, `SELECT s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'ask'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0) FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, id))
+	return scanSession(s.db.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, id))
 }
 
 // ManagementSession resolves an existing foreground session without requiring
@@ -149,7 +177,7 @@ func (s *Store) List(ctx context.Context, cwd, cursor string, limit int) ([]harn
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'ask'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0) FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id WHERE (?='' OR s.cwd=?) AND s.id>?`
+	query := `SELECT ` + sessionColumns + ` FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id WHERE (?='' OR s.cwd=?) AND s.id>?`
 	if children {
 		query += ` AND NOT EXISTS(SELECT 1 FROM harness_background_specs b WHERE b.child_session_id=s.id)`
 	}
@@ -180,7 +208,7 @@ func (s *Store) ListForManagement(ctx context.Context, limit int) ([]harness.Ses
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'ask'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0) FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id`
+	query := `SELECT ` + sessionColumns + ` FROM harness_sessions s LEFT JOIN harness_session_configs c ON c.session_id=s.id`
 	if children {
 		query += ` WHERE NOT EXISTS(SELECT 1 FROM harness_background_specs b WHERE b.child_session_id=s.id)`
 	}
@@ -289,7 +317,7 @@ func (s *Store) beginRun(ctx context.Context, req harness.RunRequest, submission
 			return err
 		}
 	}
-	if s.CaptureMemoryInput != nil {
+	if s.CaptureMemoryInput != nil && !req.Session.TeamControlled() {
 		sequence, err := event.LastInsertId()
 		if err != nil {
 			return err
@@ -298,7 +326,7 @@ func (s *Store) beginRun(ctx context.Context, req harness.RunRequest, submission
 			return err
 		}
 	}
-	if s.Learning != nil {
+	if s.Learning != nil && !req.Session.TeamControlled() {
 		sequence, err := event.LastInsertId()
 		if err != nil {
 			return err
@@ -418,7 +446,7 @@ func (s *Store) Finish(ctx context.Context, id, reason string, runErr error, sco
 	}
 	if status == "completed" {
 		if s.CaptureSkillOracle != nil {
-			if err = s.CaptureSkillOracle(ctx, tx, id); err != nil {
+			if err = s.capturePersonalOracle(ctx, tx, id); err != nil {
 				return err
 			}
 		}

@@ -467,7 +467,9 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 		if !sameExecutionSource(source, savedCheckpoint.InputSource) {
 			return harness.RunResult{}, fmt.Errorf("%w: checkpoint input source changed", harness.ErrInvalidInput)
 		}
-		e, err = e.WithRoleCatalog(savedCheckpoint.Roles)
+		if req.Session.Team == nil && req.Session.Role == "" {
+			e, err = e.WithRoleCatalog(savedCheckpoint.Roles)
+		}
 		if err != nil {
 			return harness.RunResult{}, err
 		}
@@ -647,8 +649,6 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 					if err := sink.emit(context.WithoutCancel(execCtx), harness.RunEvent{Kind: "budget_exhausted", Text: "The agent reached its configured model/tool iteration limit. Send a follow-up message to continue from the existing results. Set local_acp.max_iterations to 0 (or --max-iterations=0) to remove the limit."}); err != nil {
 						runErr = errors.Join(runErr, err)
 					}
-				case errors.Is(event.Err, adk.ErrSessionBusy):
-					runErr = errors.Join(runErr, harness.ErrBusy)
 				}
 				runErr = errors.Join(runErr, withoutNativeTermination(event.Err))
 			}
@@ -720,6 +720,14 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 	}
 	checkpoints.setInterrupts(bindings, waits)
 	runErr = errors.Join(runErr, withoutNativeTermination(exitErr), exit.CheckpointErr, checkpoints.failure())
+	// Admission and checkpoint validation can fail before the first agent event.
+	// Preserve the native cause for diagnostics and the SDK sentinel for callers.
+	if errors.Is(runErr, adk.ErrSessionBusy) {
+		runErr = errors.Join(runErr, harness.ErrBusy)
+	}
+	if errors.Is(runErr, adk.ErrCheckpointStale) {
+		runErr = errors.Join(runErr, harness.ErrExecutionUnresumable)
+	}
 	var stalled *noProgressError
 	if errors.As(runErr, &stalled) {
 		result.Limit = "no_progress"

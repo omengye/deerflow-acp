@@ -289,6 +289,7 @@ fn schema_path(path: &str) -> String {
 
 const ROLE_FIELDS: &[&str] = &[
     "",
+    "/usage",
     "/description",
     "/system_prompt",
     "/model",
@@ -330,7 +331,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
             return match key {
                 "" => Some("agent_role"),
                 "/model_settings" => Some("agent_model_settings"),
-                "/description" | "/system_prompt" | "/model" | "/reasoning_effort" => {
+                "/usage" | "/description" | "/system_prompt" | "/model" | "/reasoning_effort" => {
                     Some("string")
                 }
                 "/tools" | "/disallowed_tools" => Some("tool_names"),
@@ -764,8 +765,7 @@ mod tests {
         assert!(!Capabilities::read(&changed, &Value::Null).can_save(&changed));
     }
 
-    #[test]
-    fn deerflow_nested_roles_intersect_each_field_and_guard_collection_edits() {
+    fn role_document() -> Value {
         let mut doc = document();
         doc["subagents"]["agents"] = json!({});
         doc["subagents"]["custom_agents"] = json!({"reviewer":{"model_settings":{"temperature":0},"reasoning_effort":"high","tools":[]}});
@@ -779,6 +779,51 @@ mod tests {
                 fields.push(json!({"path":path,"type":kind,"apply":"restart","operations":["validate","save"],"hash":"nested-v1"}));
             }
         }
+        doc
+    }
+
+    #[test]
+    fn role_usage_keeps_the_whole_draft_writable_and_requires_a_matching_schema() {
+        use super::super::roles::{RoleEditor, RoleKey, set_field};
+
+        let mut doc = role_document();
+        doc["subagents"]["custom_agents"]["reviewer"]["usage"] = json!("team_only");
+        for running in [true, false] {
+            let status = json!({"running":running,"config_schema":doc["config_schema"]});
+            let contract = Capabilities::read(&doc, &status);
+            assert!(contract.can_save(&doc));
+            for (collection, name) in [("agents", "bash"), ("custom_agents", "reviewer")] {
+                let key = RoleKey { collection, name: name.into() };
+                let editor = RoleEditor { selected: key.clone(), ..Default::default() };
+                for field in editor.fields(&doc) {
+                    assert!(contract.allows(&field.path), "{}", field.path);
+                }
+                let path = format!("{}/usage", key.root());
+                assert_eq!(expected_type(&schema_path(&path)), Some("string"));
+                for value in [json!("shared"), json!("team_only"), json!("subagent_only"), Value::Null] {
+                    let mut edited = doc.clone();
+                    set_field(&mut edited, &path, value.clone()).unwrap();
+                    assert_eq!(edited.pointer(&path), Some(&value));
+                    assert!(contract.can_save(&edited));
+                }
+            }
+        }
+        let mut status = json!({"running":true,"config_schema":doc["config_schema"]});
+        status["config_schema"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| field["path"] != "/subagents/custom_agents/*/usage");
+        let limited = Capabilities::read(&doc, &status);
+        assert!(!limited.allows("/subagents/custom_agents/reviewer/usage"));
+        assert!(!limited.allows("/subagents/custom_agents"));
+        assert!(!limited.can_save(&doc));
+        assert!(limited.allows("/subagents/agents/bash/usage"));
+        assert_eq!(doc["subagents"]["custom_agents"]["reviewer"]["usage"], "team_only");
+    }
+
+    #[test]
+    fn deerflow_nested_roles_intersect_each_field_and_guard_collection_edits() {
+        let mut doc = role_document();
         let original = doc.clone();
         let mut status = json!({"running":true,"config_schema":doc["config_schema"]});
         let full = Capabilities::read(&doc, &status);

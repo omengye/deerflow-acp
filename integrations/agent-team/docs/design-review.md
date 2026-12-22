@@ -66,7 +66,7 @@ Windows 上的 Agent Team 全套测试共 73 项（含子测试），全部通�
 
 **处理**
 - daemon 从已绑定工具或租约目录取得 `mcpServer` 和 `mcpTool`。`team_controlled` 审批按这两个字段把 `agent-team` 的 `send_member`、`read_team_context`、`read_team_result` 交给协调器。计划模式继续禁止委托。
-- v2 Bridge 通过 `_meta["io.github.omengye.deerflow/extensions"]` 将来源交给协调器再次校验。两端均可识别改名后的工具，缺少来源或来自其他服务器的同名工具无法获得团队工具的一次性放行。现有审批检查点的身份哈希保持兼容。
+- v2 Bridge 通过 `_meta["io.github.omengye.deerflow/extensions"]` 将来源交给协调器再次校验。两端均可识别改名后的工具，缺少来源或来自其他服务器的同名工具无法获得团队工具的一次性放行。恢复审批时重新核对绑定、授权修订和当前工具来源。
 
 `TestTeamPermissionUsesTheBoundMCPOrigin` 和 `TestTeamToolsAreRecognizedByMCPOrigin` 覆盖改名、同名异源及缺少来源。`TestPermissionRequestCarriesTheMCPOrigin`、`TestPermissionHashIgnoresTheMCPOrigin` 和 `TestLeasedToolsReportTheirMCPOrigin` 覆盖来源传递及检查点身份。原生集成测试通过真实 daemon 完成委托。
 

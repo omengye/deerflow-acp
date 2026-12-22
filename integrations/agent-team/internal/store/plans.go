@@ -24,17 +24,24 @@ type StepSpec struct {
 // The desktop supplies intent and roster references. Assignments and
 // continuation decisions are owned exclusively by the coordinator.
 type CollaborationRequest struct {
-	Body      string   `json:"body"`
-	MemberIDs []string `json:"memberIds"`
-	ReplyTo   string   `json:"replyTo,omitempty"`
+	// Only authenticated preflight may supply scopes.
+	ExpectedProfiles     map[string]string   `json:"expectedProfiles,omitempty"`
+	VerifiedRevision     int64               `json:"-"`
+	ExpectedTeamRevision int64               `json:"expectedTeamRevision,omitempty"`
+	CompletionPolicy     string              `json:"completionPolicy,omitempty"`
+	Prepared             map[string]Prepared `json:"-"`
+	Body                 string              `json:"body"`
+	MemberIDs            []string            `json:"memberIds"`
+	ReplyTo              string              `json:"replyTo,omitempty"`
 }
 
-type participant struct {
-	ID, Name, Profile string
-}
+type participant = team.Member
 
 type planStep struct {
 	StepSpec
+	Delivery                               string `json:"delivery,omitempty"`
+	Purpose, Artifact                      string
+	Evidence                               Evidence
 	Coordinating                           bool
 	Wave                                   int
 	Profile, WriteKey, Root, Status, Error string
@@ -42,13 +49,16 @@ type planStep struct {
 }
 
 type planRun struct {
-	ID, TeamID, Thread, Status string
-	Body, Mode                 string // Mode is read from pre-upgrade runs only.
-	Members                    []participant
-	Count                      *countRule
-	Note                       string
-	Brief                      team.ReviewBrief
-	Steps                      []planStep
+	ID, TeamID, Thread, Status              string
+	Body, LeadID, CompletionPolicy, ReplyTo string
+	Missing                                 []string
+	LastMissing                             string
+	Input                                   RunInput
+	Members                                 []participant
+	Count                                   *countRule
+	Note                                    string
+	Brief                                   team.ReviewBrief
+	Steps                                   []planStep
 }
 
 type GrantKey func(profile, target string) (string, error)
@@ -88,6 +98,67 @@ func threadJob(ctx context.Context, q querier, id, teamID string) (team.Job, err
 	return j, err
 }
 
+// ReplyInput supplies the same bounded request to preflight and admission.
+// Admission repeats the read in the write transaction. A reply never grants a
+// new tool or bypasses a policy reduction made while the question was open.
+func (s *Store) ReplyInput(ctx context.Context, teamID, thread string, req CollaborationRequest) (RunInput, error) {
+	var in RunInput
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		roster, err := membersTx(ctx, tx, teamID)
+		if err != nil {
+			return err
+		}
+		in, _, err = replyInput(ctx, tx, teamID, thread, req, roster, false)
+		return err
+	})
+	return in, err
+}
+
+func replyInput(ctx context.Context, tx *sql.Tx, teamID, thread string, req CollaborationRequest, roster []team.Member, admit bool) (RunInput, string, error) {
+	in := RunInput{Prepared: req.Prepared, ExpectedTeamRevision: req.ExpectedTeamRevision}
+	if thread == "" || len(req.MemberIDs) > 0 || req.ReplyTo == "" {
+		return in, "", team.Invalid("回答需要沿用原会话和参与成员")
+	}
+	prev, err := latestRun(ctx, tx, thread)
+	if err != nil {
+		return in, "", err
+	}
+	if prev.ID != req.ReplyTo || prev.Status != "needs_reply" || prev.TeamID != teamID || len(prev.Members) == 0 {
+		return in, "", team.Invalid("该问题已处理，请刷新会话")
+	}
+	if req.CompletionPolicy != "" && req.CompletionPolicy != prev.CompletionPolicy {
+		return in, "", team.Invalid("回复不能更改完成条件")
+	}
+	in.Policy = prev.CompletionPolicy
+	for _, old := range prev.Members {
+		m, ok := FindMember(roster, old.ID)
+		if !ok || m != old {
+			return in, "", team.Invalid("成员 %s 的身份或配置已变更，请确认后重新提交", old.Name)
+		}
+		var raw, prepared, ceiling string
+		if err = tx.QueryRowContext(ctx, "SELECT grant_json,prepared,ceiling FROM run_members WHERE run_id=? AND member_id=?", prev.ID, m.ID).Scan(&raw, &prepared, &ceiling); err != nil {
+			return in, "", err
+		}
+		var current team.Grant
+		var before Prepared
+		if err = json.Unmarshal([]byte(raw), &current); err != nil {
+			return in, "", err
+		}
+		if err = json.Unmarshal([]byte(prepared), &before); err != nil {
+			return in, "", err
+		}
+		if admit && before.Key != "" {
+			after := req.Prepared[m.ID]
+			if after.Key != before.Key || after.Ceiling != ceiling || after.Work.Effective != before.Work.Effective || after.Coordinate.Effective != before.Coordinate.Effective {
+				return in, "", team.Invalid("成员 %s 的节点、角色或权限已变化，请核对后重新提交", m.Name)
+			}
+		}
+		in.MemberIDs = append(in.MemberIDs, m.ID)
+		in.Grants = append(in.Grants, current)
+	}
+	return in, prev.CompletionPolicy, nil
+}
+
 func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, request CollaborationRequest, grant GrantKey) (string, error) {
 	key, err := team.Text("request id", key, team.KeyChars)
 	if err != nil {
@@ -116,20 +187,6 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		// Check after idempotent replay and in the same transaction as insertion.
-		// A second window may have answered while the card was still visible.
-		if request.ReplyTo != "" {
-			if thread == "" || len(request.MemberIDs) != 0 {
-				return team.Invalid("回答需要沿用原会话和参与成员")
-			}
-			last, err := latestRun(ctx, tx, thread)
-			if err != nil {
-				return err
-			}
-			if last.ID != request.ReplyTo || last.Status != "needs_reply" || last.TeamID != teamID {
-				return team.Invalid("该问题已处理，请刷新会话")
-			}
-		}
 		if thread != "" {
 			if _, err = threadJob(ctx, tx, thread, teamID); err != nil {
 				return err
@@ -146,11 +203,51 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 		if err != nil {
 			return err
 		}
+		var saved []team.Grant
+		if request.ReplyTo != "" {
+			previous, policy, e := replyInput(ctx, tx, teamID, thread, request, members, true)
+			if e != nil {
+				return e
+			}
+			request.MemberIDs, saved, request.CompletionPolicy = previous.MemberIDs, previous.Grants, policy
+			run.ReplyTo = request.ReplyTo
+		}
 		if err = run.initialize(ctx, tx, members, request.MemberIDs, grant); err != nil {
 			return err
 		}
+		t, err := teamTx(ctx, tx, teamID)
+		if err != nil {
+			return err
+		}
+		if request.VerifiedRevision > 0 && t.Revision != request.VerifiedRevision {
+			return conflict(t.Revision)
+		}
+		run.CompletionPolicy = request.CompletionPolicy
+		if run.CompletionPolicy == "" {
+			run.CompletionPolicy = t.CompletionPolicy
+		}
+		if len(run.Members) == 1 {
+			run.CompletionPolicy = "free"
+		}
+		run.Input = RunInput{Policy: run.CompletionPolicy, Grants: saved, Prepared: request.Prepared, ExpectedTeamRevision: request.ExpectedTeamRevision}
+		for _, m := range run.Members {
+			if request.ExpectedProfiles != nil && (request.ExpectedProfiles[m.Profile] == "" || request.ExpectedProfiles[m.Profile] != request.Prepared[m.ID].Key) {
+				return team.Invalid("节点或工作目录已变更，请刷新团队后重试")
+			}
+			if request.ReplyTo == "" && (request.VerifiedRevision > 0 || request.Prepared[m.ID].Work.RoleGrant != nil) {
+				g := request.Prepared[m.ID].Work.RoleGrant
+				if g == nil || g.MemberID != m.ID {
+					return team.Invalid("missing role grant for %s", m.Name)
+				}
+				run.Input.Grants = append(run.Input.Grants, *g)
+			}
+			run.Input.MemberIDs = append(run.Input.MemberIDs, m.ID)
+		}
 		if run.Thread == "" {
 			run.Thread = team.Identity(teamID, "user", run.requestKey(0))
+		}
+		if err = run.validatePolicy(); err != nil {
+			return err
 		}
 		// The first root must exist before the thread foreign key is created.
 		if err = s.startStep(ctx, tx, &run, 0, grant); err != nil {
@@ -200,7 +297,21 @@ func (s *Store) startStep(ctx context.Context, tx *sql.Tx, r *planRun, index int
 	if step.Target != "" {
 		access = "edit"
 	}
-	job, created, err := s.enqueueTx(ctx, tx, EnqueueRequest{TeamID: r.TeamID, Member: step.MemberID, Text: step.Text, RequestKey: r.requestKey(index),
+	kind := "work"
+	if !step.Coordinating {
+		step.Purpose = r.purpose(step.MemberID)
+		if step.Purpose == "review" || step.Purpose == "fact_check" {
+			target := r.latestArtifact()
+			if target == nil || target.Wave >= step.Wave || target.MemberID == step.MemberID || !target.Evidence.current() {
+				return team.Invalid("缺少可供独立核查的最新交付版本")
+			}
+			step.Artifact = target.Artifact
+		}
+	}
+	if step.Coordinating {
+		kind = "coordinate"
+	}
+	job, created, err := s.enqueueTx(ctx, tx, EnqueueRequest{Input: r.Input, RunID: r.ID, Kind: kind, Purpose: step.Purpose, Artifact: step.Artifact, Attempt: step.Attempt, TeamID: r.TeamID, Member: step.MemberID, Text: step.Text, RequestKey: r.requestKey(index),
 		Access: access, Target: step.Target, WriteKey: key, Brief: r.Brief})
 	if err != nil {
 		return err
@@ -303,6 +414,40 @@ func (s *Store) AdvancePlans(ctx context.Context, grant GrantKey) error {
 
 func (s *Store) advanceTx(ctx context.Context, tx *sql.Tx, r *planRun, grant GrantKey) error {
 	stopping := r.Status == team.StatusCancelling
+	// All pending assignments in a decision share an admission boundary. On
+	// validation failure retain prior results but roll back jobs, scopes and links.
+	if !stopping {
+		original := append([]planStep(nil), r.Steps...)
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT dispatch_wave"); err != nil {
+			return err
+		}
+		for i, step := range original {
+			if step.Root != "" || step.Status == "skipped" || team.Terminal(step.Status) {
+				continue
+			}
+			err := s.startStep(ctx, tx, r, i, grant)
+			if err == nil {
+				err = linkStep(ctx, tx, r, i)
+			}
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, team.ErrInvalid) {
+				return err
+			}
+			if _, e := tx.ExecContext(ctx, "ROLLBACK TO dispatch_wave"); e != nil {
+				return e
+			}
+			r.Steps = original
+			r.Steps[i].Status, r.Steps[i].Error = team.StatusFailed, err.Error()
+			r.Status = "paused"
+			_, e := tx.ExecContext(ctx, "RELEASE dispatch_wave")
+			return e
+		}
+		if _, err := tx.ExecContext(ctx, "RELEASE dispatch_wave"); err != nil {
+			return err
+		}
+	}
 	failed, active, waiting, blocked := false, false, false, false
 	for i := range r.Steps {
 		step := &r.Steps[i]
@@ -318,40 +463,18 @@ func (s *Store) advanceTx(ctx context.Context, tx *sql.Tx, r *planRun, grant Gra
 				step.Status = team.StatusCancelled
 				continue
 			}
-			if len(r.Members) == 0 && r.Mode != "parallel" && (active || failed) {
-				continue
-			}
-			// A delayed grant can conflict with another writer. Roll back
-			// any partial enqueue without losing the previous step's result.
-			if _, err := tx.ExecContext(ctx, "SAVEPOINT dispatch_step"); err != nil {
-				return err
-			}
-			err := s.startStep(ctx, tx, r, i, grant)
-			if err != nil {
-				if !errors.Is(err, team.ErrInvalid) {
-					return err
-				}
-				if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO dispatch_step"); rollbackErr != nil {
-					return rollbackErr
-				}
-				step.Status, step.Error = team.StatusFailed, err.Error()
-				failed = true
-			} else {
-				if err = linkStep(ctx, tx, r, i); err != nil {
-					return err
-				}
-				active = true
-			}
-			if _, err = tx.ExecContext(ctx, "RELEASE dispatch_step"); err != nil {
-				return err
-			}
-			continue
+			return team.Invalid("unadmitted step")
 		}
 		t, err := taskTx(ctx, tx, step.Root)
 		if err != nil {
 			return err
 		}
 		step.Status, step.Error = stageResult(t)
+		if step.Status == team.StatusCompleted && !step.Coordinating {
+			if err = r.publish(ctx, tx, step, t); err != nil {
+				return err
+			}
+		}
 		if !stopping && step.Status == team.StatusCancelled {
 			step.Status = team.StatusFailed
 		}
@@ -500,8 +623,10 @@ func (s *Store) ChangeThread(ctx context.Context, c ThreadChange, grant GrantKey
 			if c.Op == "retry" {
 				step.Root, step.Error, step.Status = "", "", "pending"
 				step.Attempt++
+				step.Artifact = ""
+				step.Evidence = Evidence{}
 			} else {
-				if step.Coordinating || r.Count != nil {
+				if step.Coordinating || r.Count != nil || r.purpose(step.MemberID) != "work" {
 					return team.Invalid("该轮必须取得有效回复才可以继续")
 				}
 				step.Status = "skipped"

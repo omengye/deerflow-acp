@@ -166,6 +166,11 @@ type MessagePartCommon struct {
 	// Base64Data represents the binary data in Base64 encoded string format.
 	Base64Data *string `json:"base64data,omitempty"`
 
+	// FileID is an opaque reference to a file hosted by the model provider.
+	// It may be a file ID or a provider-specific file URI. Support depends on the model and API.
+	// Choose exactly one of URL, Base64Data or FileID when providing media input.
+	FileID *string `json:"file_id,omitempty"`
+
 	// MIMEType is the mime type , eg."image/png",""audio/wav" etc.
 	MIMEType string `json:"mime_type,omitempty"`
 
@@ -174,7 +179,7 @@ type MessagePartCommon struct {
 }
 
 // MessageInputImage is used to represent an image part in message.
-// Choose either URL or Base64Data.
+// Choose exactly one of URL, Base64Data or FileID.
 type MessageInputImage struct {
 	MessagePartCommon
 
@@ -183,19 +188,19 @@ type MessageInputImage struct {
 }
 
 // MessageInputAudio is used to represent an audio part in message.
-// Choose either URL or Base64Data.
+// Choose exactly one of URL, Base64Data or FileID.
 type MessageInputAudio struct {
 	MessagePartCommon
 }
 
 // MessageInputVideo is used to represent a video part in message.
-// Choose either URL or Base64Data.
+// Choose exactly one of URL, Base64Data or FileID.
 type MessageInputVideo struct {
 	MessagePartCommon
 }
 
 // MessageInputFile is used to represent a file part in message.
-// Choose either URL or Base64Data.
+// Choose exactly one of URL, Base64Data or FileID.
 type MessageInputFile struct {
 	MessagePartCommon
 
@@ -554,8 +559,10 @@ type CompletionTokensDetails struct {
 
 // PromptTokenDetails provides a breakdown of prompt token usage.
 type PromptTokenDetails struct {
-	// Cached tokens present in the prompt.
+	// CachedTokens is the number of prompt tokens read from the cache.
 	CachedTokens int `json:"cached_tokens"`
+	// CacheWriteTokens is the number of prompt tokens written to the cache.
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 var _ MessagesTemplate = &Message{}
@@ -710,6 +717,8 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if mc.ImageURL == nil {
 				continue
 			}
+			imageURL := *mc.ImageURL
+			copiedMC[i].ImageURL = &imageURL
 			url, err := formatContent(mc.ImageURL.URL, vs, formatType)
 			if err != nil {
 				return nil, err
@@ -719,6 +728,8 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if mc.AudioURL == nil {
 				continue
 			}
+			audioURL := *mc.AudioURL
+			copiedMC[i].AudioURL = &audioURL
 			url, err := formatContent(mc.AudioURL.URL, vs, formatType)
 			if err != nil {
 				return nil, err
@@ -728,6 +739,8 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if mc.VideoURL == nil {
 				continue
 			}
+			videoURL := *mc.VideoURL
+			copiedMC[i].VideoURL = &videoURL
 			url, err := formatContent(mc.VideoURL.URL, vs, formatType)
 			if err != nil {
 				return nil, err
@@ -737,6 +750,8 @@ func formatMultiContent(multiContent []ChatMessagePart, vs map[string]any, forma
 			if mc.FileURL == nil {
 				continue
 			}
+			fileURL := *mc.FileURL
+			copiedMC[i].FileURL = &fileURL
 			url, err := formatContent(mc.FileURL.URL, vs, formatType)
 			if err != nil {
 				return nil, err
@@ -752,7 +767,7 @@ func formatUserInputMultiContent(userInputMultiContent []MessageInputPart, vs ma
 	copiedUIMC := make([]MessageInputPart, len(userInputMultiContent))
 	copy(copiedUIMC, userInputMultiContent)
 
-	for i, uimc := range copiedUIMC {
+	for i, uimc := range userInputMultiContent {
 		switch uimc.Type {
 		case ChatMessagePartTypeText:
 			text, err := formatContent(uimc.Text, vs, formatType)
@@ -764,78 +779,63 @@ func formatUserInputMultiContent(userInputMultiContent []MessageInputPart, vs ma
 			if uimc.Image == nil {
 				continue
 			}
-			if uimc.Image.URL != nil && *uimc.Image.URL != "" {
-				url, err := formatContent(*uimc.Image.URL, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Image.URL = &url
+			common, err := formatMessagePartSources(uimc.Image.MessagePartCommon, vs, formatType)
+			if err != nil {
+				return nil, err
 			}
-			if uimc.Image.Base64Data != nil && *uimc.Image.Base64Data != "" {
-				base64data, err := formatContent(*uimc.Image.Base64Data, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Image.Base64Data = &base64data
-			}
+			media := *uimc.Image
+			media.MessagePartCommon = common
+			copiedUIMC[i].Image = &media
 		case ChatMessagePartTypeAudioURL:
 			if uimc.Audio == nil {
 				continue
 			}
-			if uimc.Audio.URL != nil && *uimc.Audio.URL != "" {
-				url, err := formatContent(*uimc.Audio.URL, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Audio.URL = &url
+			common, err := formatMessagePartSources(uimc.Audio.MessagePartCommon, vs, formatType)
+			if err != nil {
+				return nil, err
 			}
-			if uimc.Audio.Base64Data != nil && *uimc.Audio.Base64Data != "" {
-				base64data, err := formatContent(*uimc.Audio.Base64Data, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Audio.Base64Data = &base64data
-			}
+			media := *uimc.Audio
+			media.MessagePartCommon = common
+			copiedUIMC[i].Audio = &media
 		case ChatMessagePartTypeVideoURL:
 			if uimc.Video == nil {
 				continue
 			}
-			if uimc.Video.URL != nil && *uimc.Video.URL != "" {
-				url, err := formatContent(*uimc.Video.URL, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Video.URL = &url
+			common, err := formatMessagePartSources(uimc.Video.MessagePartCommon, vs, formatType)
+			if err != nil {
+				return nil, err
 			}
-			if uimc.Video.Base64Data != nil && *uimc.Video.Base64Data != "" {
-				base64data, err := formatContent(*uimc.Video.Base64Data, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].Video.Base64Data = &base64data
-			}
+			media := *uimc.Video
+			media.MessagePartCommon = common
+			copiedUIMC[i].Video = &media
 		case ChatMessagePartTypeFileURL:
 			if uimc.File == nil {
 				continue
 			}
-			if uimc.File.URL != nil && *uimc.File.URL != "" {
-				url, err := formatContent(*uimc.File.URL, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].File.URL = &url
+			common, err := formatMessagePartSources(uimc.File.MessagePartCommon, vs, formatType)
+			if err != nil {
+				return nil, err
 			}
-			if uimc.File.Base64Data != nil && *uimc.File.Base64Data != "" {
-				base64data, err := formatContent(*uimc.File.Base64Data, vs, formatType)
-				if err != nil {
-					return nil, err
-				}
-				copiedUIMC[i].File.Base64Data = &base64data
-			}
+			media := *uimc.File
+			media.MessagePartCommon = common
+			copiedUIMC[i].File = &media
 		}
 	}
-
 	return copiedUIMC, nil
+}
+
+func formatMessagePartSources(common MessagePartCommon, vs map[string]any, formatType FormatType) (MessagePartCommon, error) {
+	for _, source := range []**string{&common.URL, &common.Base64Data, &common.FileID} {
+		if *source == nil || **source == "" {
+			continue
+		}
+		formatted, err := formatContent(**source, vs, formatType)
+		if err != nil {
+			return MessagePartCommon{}, err
+		}
+		*source = &formatted
+	}
+	return common, nil
 }
 
 // String returns the string representation of the message.
@@ -934,6 +934,9 @@ func formatMessageInputMedia[T MessageInputImage | MessageInputAudio | MessageIn
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
 		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
+		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
 		}
@@ -950,6 +953,9 @@ func formatMessageInputMedia[T MessageInputImage | MessageInputAudio | MessageIn
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
 		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
+		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
 		}
@@ -962,6 +968,9 @@ func formatMessageInputMedia[T MessageInputImage | MessageInputAudio | MessageIn
 	case *MessageInputVideo:
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
+		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
 		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
@@ -986,6 +995,9 @@ func formatMessageInputFile(file *MessageInputFile) string {
 	var parts []string
 	if file.URL != nil {
 		parts = append(parts, fmt.Sprintf("url=%s", *file.URL))
+	}
+	if file.FileID != nil {
+		parts = append(parts, fmt.Sprintf("file_id=%s", *file.FileID))
 	}
 	if file.Base64Data != nil {
 		parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*file.Base64Data)))
@@ -1030,6 +1042,9 @@ func formatMessageOutputMedia[T MessageOutputImage | MessageOutputAudio | Messag
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
 		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
+		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
 		}
@@ -1043,6 +1058,9 @@ func formatMessageOutputMedia[T MessageOutputImage | MessageOutputAudio | Messag
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
 		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
+		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
 		}
@@ -1055,6 +1073,9 @@ func formatMessageOutputMedia[T MessageOutputImage | MessageOutputAudio | Messag
 	case *MessageOutputVideo:
 		if v.URL != nil {
 			parts = append(parts, fmt.Sprintf("url=%s", *v.URL))
+		}
+		if v.FileID != nil {
+			parts = append(parts, fmt.Sprintf("file_id=%s", *v.FileID))
 		}
 		if v.Base64Data != nil {
 			parts = append(parts, fmt.Sprintf("base64[%d bytes]", len(*v.Base64Data)))
@@ -1303,6 +1324,7 @@ func concatToolCalls(chunks []ToolCall) ([]ToolCall, error) {
 
 		args.Reset()
 		toolID, toolType, toolName := "", "", "" // these field will output atomically in any chunk
+		extraList := make([]map[string]any, 0, len(v))
 
 		for _, n := range v {
 			chunk := chunks[n]
@@ -1337,12 +1359,24 @@ func concatToolCalls(chunks []ToolCall) ([]ToolCall, error) {
 					return nil, err
 				}
 			}
+
+			if len(chunk.Extra) > 0 {
+				extraList = append(extraList, chunk.Extra)
+			}
 		}
 
 		toolCall.ID = toolID
 		toolCall.Type = toolType
 		toolCall.Function.Name = toolName
 		toolCall.Function.Arguments = args.String()
+		toolCall.Extra = nil
+		if len(extraList) > 0 {
+			var err error
+			toolCall.Extra, err = concatExtra(extraList)
+			if err != nil {
+				return nil, fmt.Errorf("failed to concat tool call extra: %w", err)
+			}
+		}
 
 		merged = append(merged, toolCall)
 	}
@@ -1751,6 +1785,9 @@ func ConcatMessages(msgs []*Message) (*Message, error) {
 
 				if msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens > ret.ResponseMeta.Usage.PromptTokenDetails.CachedTokens {
 					ret.ResponseMeta.Usage.PromptTokenDetails.CachedTokens = msg.ResponseMeta.Usage.PromptTokenDetails.CachedTokens
+				}
+				if msg.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens > ret.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens {
+					ret.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens = msg.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens
 				}
 
 				if msg.ResponseMeta.Usage.CompletionTokensDetails.ReasoningTokens > ret.ResponseMeta.Usage.CompletionTokensDetails.ReasoningTokens {

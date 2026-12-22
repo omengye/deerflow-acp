@@ -35,43 +35,6 @@ func readChains(rows *sql.Rows) ([]handoffChain, error) {
 	return chains, rows.Err()
 }
 
-func migrateHandoffClocks(tx *sql.Tx) error {
-	var exists bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='handoff_clock_ns')`).Scan(&exists); err != nil || exists {
-		return err
-	}
-	if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN handoff_clock_ns INTEGER;
-		CREATE INDEX handoff_deadline ON jobs(handoff_clock_ns,team_id,root) WHERE handoff_clock_ns IS NOT NULL AND timeout_minutes>0;
-		CREATE INDEX handoff_default ON jobs(handoff_clock_ns,team_id,root) WHERE handoff_clock_ns IS NOT NULL AND timeout_minutes=0;`); err != nil {
-		return err
-	}
-	// A finished request can still be waiting for a nested delegation.
-	// Rebuild from the live trees once, in the schema upgrade transaction.
-	rows, err := tx.Query(`SELECT DISTINCT j.team_id,j.root FROM jobs j JOIN task_policies p ON p.root=j.root
-		WHERE p.cancel_requested=0 AND j.status NOT IN ('completed','failed','cancelled')`)
-	if err != nil {
-		return err
-	}
-	chains, err := readChains(rows)
-	if err != nil {
-		return err
-	}
-	for _, c := range chains {
-		_, requests, err := handoffs(context.Background(), tx, c.team, c.root)
-		if err != nil {
-			return err
-		}
-		for _, h := range requests {
-			if h.requester != "" && h.pending && !h.abandoned() {
-				if _, err := tx.Exec(`UPDATE jobs SET handoff_clock_ns=? WHERE id=?`, handoffClock(h.created, h.timeout), h.request); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
 // Constrain both arms to the partial deadline indexes. SQLite may otherwise
 // scan jobs_root to obtain the distinct roots in order.
 const dueHandoffChains = `SELECT team_id,root FROM jobs INDEXED BY handoff_deadline

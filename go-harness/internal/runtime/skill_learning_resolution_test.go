@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -450,102 +449,5 @@ func TestSkillLearningSharedLineageCannotResolveAnotherConversationsHistory(t *t
 	var remaining int
 	if err = s.Store.db.QueryRow(`SELECT count(*) FROM df_learning_pattern_revisions`).Scan(&remaining); err != nil || remaining != 0 {
 		t.Fatal("resolved shared history escaped transitive source withdrawal", remaining, err)
-	}
-}
-
-func learningResolutionLegacyQueued(t *testing.T, s *Service) string {
-	t.Helper()
-	ctx := context.Background()
-	var jobID, id, policy, model string
-	var data []byte
-	if err := s.Store.db.QueryRow(`SELECT job_id,id,payload,policy_version,model_identity FROM df_learning_consolidations ORDER BY rowid DESC LIMIT 1`).Scan(&jobID, &id, &data, &policy, &model); err != nil {
-		t.Fatal(err)
-	}
-	// Recreate the pre-policy field order; JSON object order is part of the
-	// existing digest, so a map re-encoding is not a legacy snapshot.
-	var ordered struct {
-		ID       string                                    `json:"id"`
-		Session  string                                    `json:"session"`
-		Owner    string                                    `json:"owner"`
-		Shared   bool                                      `json:"workspace_shared,omitempty"`
-		Seed     json.RawMessage                           `json:"seed"`
-		Patterns json.RawMessage                           `json:"patterns"`
-		View     harness.SkillExperienceConsolidationInput `json:"view"`
-	}
-	if err := json.Unmarshal(data, &ordered); err != nil {
-		t.Fatal(err)
-	}
-	ordered.ID = ""
-	identity, _ := json.Marshal([]any{policy, model, ordered})
-	legacyID := "lcon_" + fmt.Sprintf("%x", sha256.Sum256(identity))
-	ordered.ID = legacyID
-	payload, _ := json.Marshal(ordered)
-	sha := fmt.Sprintf("%x", sha256.Sum256(payload))
-	job, err := skillmaintenance.ReadJob(ctx, s.Store.db, jobID)
-	if err != nil || job.State != "queued" {
-		t.Fatal(job, err)
-	}
-	key, _ := json.Marshal([]string{string(job.Request.Kind), string(job.Request.OwnerKind), job.Request.OwnerKey, legacyID})
-	storageKey := "learning/" + fmt.Sprintf("%x", sha256.Sum256(key))
-	tx, err := s.Store.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE df_learning_consolidations SET id=?,payload=?,payload_sha=? WHERE id=?`, legacyID, payload, sha, id); err == nil {
-		_, err = tx.ExecContext(ctx, `UPDATE df_skill_maintenance_jobs SET reference=?,request_key=?,owner_request_key=?,input_digest=? WHERE id=?`, legacyID, storageKey, legacyID, sha, jobID)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	return jobID
-}
-
-func TestSkillLearningResolutionLegacyJobsKeepFixedSemanticsUntilNewInput(t *testing.T) {
-	s, x, registry, extractor, matcher := newMatchingTest(t)
-	ctx := context.Background()
-	extractor.observed = false
-	consolidateRelatedExtract(t, s, x, "Unverified legacy full configuration check")
-	consolidateQueued(t, s)
-	learningResolutionLegacyQueued(t, s)
-	matchingRun(t, s)
-	extractor.observed = true
-	consolidateRelatedExtract(t, s, x, "Completed legacy correction with full text")
-	consolidateQueued(t, s)
-	jobID := learningResolutionLegacyQueued(t, s)
-	matchingRun(t, s)
-	var raw []byte
-	if err := s.Store.db.QueryRow(`SELECT payload FROM df_learning_pattern_revisions WHERE revision=2`).Scan(&raw); err != nil || strings.Contains(string(raw), `"resolution_policy"`) || strings.Contains(string(raw), `"resolutions"`) {
-		t.Fatal("old paid output silently acquired new resolution semantics", string(raw), err)
-	}
-	page, err := s.Store.Learning.Patterns(ctx, x.ID, "", 10)
-	if err != nil || len(page.Patterns) != 1 || page.Patterns[0].EvidenceState != "unresolved" {
-		t.Fatal("legacy projection was upgraded without new input", page, err)
-	}
-	if _, err = s.Store.db.Exec(`UPDATE df_skill_maintenance_jobs SET state='queued',token='',lease_ns=0,retry_ns=0 WHERE id=?`, jobID); err != nil {
-		t.Fatal(err)
-	}
-	model := &consolidationTestModel{}
-	learningInFlightRestart(t, s, registry, extractor, model, matcher)
-	matchingRun(t, s)
-	job, err := skillmaintenance.ReadJob(ctx, s.Store.db, jobID)
-	if err != nil || job.State != "completed" || len(model.seen) != 0 {
-		t.Fatal("legacy saved result was invalidated or regenerated", job, model.seen, err)
-	}
-	consolidateRelatedExtract(t, s, x, "Another ordinary followup verifies the complete original task")
-	consolidateRun(t, s)
-	page, err = s.Store.Learning.Patterns(ctx, x.ID, "", 10)
-	if err != nil || len(page.Patterns) != 1 || page.Patterns[0].Revision != 3 || page.Patterns[0].EvidenceState != "insufficient_evidence" || page.Patterns[0].SupportEpisodes != 1 || page.Patterns[0].ObservedEpisodes != 1 || len(page.Patterns[0].ExperienceIDs) != 3 {
-		t.Fatal("new real input could not evolve the original legacy pattern", page, err)
-	}
-	if err = s.Store.db.QueryRow(`SELECT payload FROM df_learning_pattern_revisions WHERE revision=2`).Scan(&raw); err != nil || strings.Contains(string(raw), `"resolution_policy"`) {
-		t.Fatal("new revision rewrote legacy history", string(raw), err)
-	}
-	experienceMatch(t, s)
-	if len(matcher.seen) != 1 {
-		t.Fatal("new revision required manual rematching", matcher.seen)
 	}
 }

@@ -20,7 +20,7 @@ func versionTools(t *testing.T, cwd string, migrated bool) map[string]tool.Invok
 	if migrated {
 		configs = []harness.BuiltinToolConfig{{Name: "write_file"}, {Name: "read_file"}, {Name: "str_replace"}}
 	}
-	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, configs)
+	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, configs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

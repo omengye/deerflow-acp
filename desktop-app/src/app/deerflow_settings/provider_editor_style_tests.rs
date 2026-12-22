@@ -37,7 +37,7 @@ pub(in crate::app::deerflow_settings) fn record_button(button: Stateful<Div>) ->
 
 // Windows TestWindow has no screenshot backend. Observe the real element at paint time
 // with the same hitbox and focus identity that GPUI passes to Div::paint.
-pub(in crate::app::deerflow_settings) fn observe_protocol(
+pub(in crate::app) fn observe_protocol(
     button: Stateful<Div>,
 ) -> impl IntoElement {
     ProtocolPaint(button)
@@ -102,7 +102,7 @@ impl Element for ProtocolPaint {
     }
 }
 
-fn style(id: &str) -> Style {
+pub(in crate::app) fn style(id: &str) -> Style {
     STYLES.with_borrow(|styles| {
         styles
             .get(id)

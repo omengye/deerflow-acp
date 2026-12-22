@@ -2,15 +2,11 @@ package tests
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -52,20 +48,7 @@ func queueArrival(t *testing.T, arrivals <-chan string) string {
 }
 
 func TestExecutableRunQueueAcrossACPSessions(t *testing.T) {
-	if testing.Short() {
-		t.Skip("subprocess integration")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	binary := filepath.Join(t.TempDir(), "deerflow-acp-go")
-	if runtime.GOOS == "windows" {
-		binary += ".exe"
-	}
-	build := exec.CommandContext(ctx, "go", "build", "-p=2", "-o", binary, "./cmd/deerflow-acp-go")
-	build.Dir = ".."
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, output)
-	}
+	binary := acpExecutable(t)
 	arrivals := make(chan string, 4)
 	release := make(chan struct{}, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -253,11 +253,10 @@ func TestSkillLearningDelegatedExecutionDoesNotGenerateFromSingleRoot(t *testing
 func TestSkillLearningDelegatedExecutionSnapshotAndLiveAuthorityGuards(t *testing.T) {
 	for _, mode := range []string{"child-frontier", "child-receipt", "child-input", "binding", "child-blocked", "native-result", "parent-policy", "member-parent", "tree-parent", "new-member", "provider-output-change"} {
 		t.Run(mode, func(t *testing.T) {
-			s, x, _ := newLearningTest(t, true)
-			x = learningDelegationSession(t, s, x)
 			extractor := &learningDelegationExtractor{observed: true}
-			learningDelegationRestart(t, s, learningTestOptions(), extractor, nil, nil)
-			native := learningDelegationNativeUnconfigured(t, s)
+			s, x := newLearningSession(t, learningTestOptions(), extractor)
+			x = learningDelegationSession(t, s, x)
+			native := learningDelegationNative(t, s)
 			parent := learningTestRun(t, s, x, "Inspect delegated configuration")
 			f := learningDelegationCreate(t, s, native, parent, "guard")
 			learningTestFinish(t, s, parent, "end_turn")
@@ -374,11 +373,10 @@ func learningDelegationNativeUnconfigured(t *testing.T, s *Service) *sqlite.Stor
 func TestSkillLearningDelegatedExecutionBoundsExternalAndNoSyntheticVotes(t *testing.T) {
 	for _, mode := range []string{"synthetic-only", "external", "unknown", "failed-child", "too-many-children", "tree-unsettled", "forged-capture"} {
 		t.Run(mode, func(t *testing.T) {
-			s, x, _ := newLearningTest(t, true)
-			x = learningDelegationSession(t, s, x)
 			extractor := &learningDelegationExtractor{observed: true, syntheticOnly: mode == "synthetic-only"}
-			learningDelegationRestart(t, s, learningTestOptions(), extractor, nil, nil)
-			native := learningDelegationNativeUnconfigured(t, s)
+			s, x := newLearningSession(t, learningTestOptions(), extractor)
+			x = learningDelegationSession(t, s, x)
+			native := learningDelegationNative(t, s)
 			parent := learningTestRun(t, s, x, "Inspect actual delegated input")
 			children := 1
 			if mode == "too-many-children" {
@@ -488,17 +486,12 @@ func TestSkillLearningDelegatedExecutionBoundsExternalAndNoSyntheticVotes(t *tes
 func TestSkillLearningDelegatedExecutionRestartReadsAndRevocation(t *testing.T) {
 	for _, mode := range []string{"restart-ack", "disabled-inspection", "consent", "publication-recheck", "skill-read"} {
 		t.Run(mode, func(t *testing.T) {
-			s, x, registry, evolution, _, _, matcher := experienceDiscoveryTest(t)
+			s, x, registry, _, matcher := newMatchingTest(t)
 			x = learningDelegationSession(t, s, x)
 			extractor := &learningDelegationExtractor{observed: true}
 			o := consolidationTestOptions()
 			o.Matching = &harness.SkillGenerationModelConfig{}
 			learningDelegationRestart(t, s, o, extractor, registry, matcher)
-			// This evolution service has not started; rebuild it with the new
-			// startup-pinned learning store before enabling discovery.
-			if err := evolution.Close(); err != nil {
-				t.Fatal(err)
-			}
 			ctx := context.Background()
 			native := learningDelegationNativeUnconfigured(t, s)
 			parent := learningTestRun(t, s, x, "Inspect full configuration and validate required fields")

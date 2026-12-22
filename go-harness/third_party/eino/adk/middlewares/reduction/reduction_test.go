@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/filesystem"
@@ -35,6 +36,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/cloudwego/eino/compose"
+	internalschema "github.com/cloudwego/eino/internal/schema"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -2579,10 +2581,10 @@ func TestGetMsgClearedFlag(t *testing.T) {
 
 func TestCopyMessages(t *testing.T) {
 	t.Run("test empty messages", func(t *testing.T) {
-		result := copyMessages(nil)
+		result := internalschema.CloneMessages([]*schema.Message(nil))
 		assert.Len(t, result, 0)
 
-		result = copyMessages([]*schema.Message{})
+		result = internalschema.CloneMessages([]*schema.Message{})
 		assert.Len(t, result, 0)
 	})
 
@@ -2605,7 +2607,7 @@ func TestCopyMessages(t *testing.T) {
 			{Type: schema.ChatMessagePartTypeText, Text: "assistant gen"},
 		}
 
-		result := copyMessages([]*schema.Message{msg})
+		result := internalschema.CloneMessages([]*schema.Message{msg})
 		assert.Len(t, result, 1)
 		assert.NotEqual(t, &msg, result[0])
 		assert.Len(t, result[0].ToolCalls, 1)
@@ -3568,6 +3570,30 @@ func TestNewTypedAgenticMessage(t *testing.T) {
 	var _ adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage] = mw
 }
 
+func TestToolResultMediaSourceRoundTrip(t *testing.T) {
+	for _, source := range []string{"file_id", "base64"} {
+		t.Run(source, func(t *testing.T) {
+			common := schema.MessagePartCommon{MIMEType: "application/octet-stream"}
+			value := "provider-file-123"
+			if source == "file_id" {
+				common.FileID = &value
+			} else {
+				value = "YmluYXJ5"
+				common.Base64Data = &value
+			}
+			parts := []schema.ToolOutputPart{
+				{Type: schema.ToolPartTypeImage, Image: &schema.ToolOutputImage{MessagePartCommon: common}},
+				{Type: schema.ToolPartTypeAudio, Audio: &schema.ToolOutputAudio{MessagePartCommon: common}},
+				{Type: schema.ToolPartTypeVideo, Video: &schema.ToolOutputVideo{MessagePartCommon: common}},
+				{Type: schema.ToolPartTypeFile, File: &schema.ToolOutputFile{MessagePartCommon: common}},
+			}
+			result := &schema.FunctionToolResult{}
+			setToolResultFromOutputParts(result, parts)
+			require.Equal(t, parts, toolResultToOutputParts(result))
+		})
+	}
+}
+
 func TestBuildClearRewriteEvents(t *testing.T) {
 	assistant := schema.AssistantMessage("", []schema.ToolCall{
 		{ID: "call_1", Type: "function", Function: schema.FunctionCall{Name: "write_file", Arguments: `{"file":"a"}`}},
@@ -3662,7 +3688,7 @@ type reductionRewritePersistModel struct {
 
 func (m *reductionRewritePersistModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
 	m.calls++
-	m.inputs = append(m.inputs, copyMessages(input))
+	m.inputs = append(m.inputs, internalschema.CloneMessages(input))
 	if m.calls == 1 {
 		return schema.AssistantMessage("", []schema.ToolCall{
 			{

@@ -113,10 +113,10 @@ and codec. Size failures retain the byte count and limit in local diagnostics
 and safe error metadata. Public errors contain a short explanation; desktop
 transcripts do not display the attached execution JSON or private diagnostics.
 
-Eino remains on the alpha.35 API via a source-pinned local replacement. The
-replacement ports upstream #1232's single canonical nested checkpoint payload
-and reference reconstruction; see `third_party/eino/PATCH.md`. It is independent
-of compression and preserves old inline native checkpoints. Checkpoint writes,
+The [pinned Eino source](../../third_party/eino/PATCH.md) includes upstream
+#1232's single canonical nested checkpoint payload and reference reconstruction.
+Resume checks the saved idle event against the current session before tool
+dispatch. An advanced session makes the old checkpoint stale. Checkpoint writes,
 manifest publication and budget settlement retain their existing transaction
 boundary. A codec failure does not publish a partial checkpoint or replay tools.
 

@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS teams (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL,
 	goal TEXT NOT NULL,
-	creation_fingerprint TEXT NOT NULL DEFAULT '',
+	creation_fingerprint TEXT NOT NULL CHECK(creation_fingerprint<>''),
+ revision INTEGER NOT NULL DEFAULT 1, preset_id TEXT NOT NULL DEFAULT '', completion_policy TEXT NOT NULL DEFAULT 'free',
 	created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS members (
@@ -42,9 +43,15 @@ CREATE TABLE IF NOT EXISTS members (
 	profile TEXT NOT NULL,
 	description TEXT NOT NULL DEFAULT '',
 	removed_at TEXT NOT NULL DEFAULT '',
+ incarnation INTEGER NOT NULL DEFAULT 1,
+ seat TEXT NOT NULL DEFAULT 'worker' CHECK(seat IN ('worker','lead','reviewer')),
+ role TEXT NOT NULL DEFAULT '', slot TEXT NOT NULL DEFAULT '',
+ permission TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (team_id, id),
 	UNIQUE (team_id, name)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS team_lead ON members(team_id) WHERE seat='lead' AND removed_at='';
+CREATE UNIQUE INDEX IF NOT EXISTS team_slot ON members(team_id,slot) WHERE slot<>'' AND removed_at='';
 CREATE TABLE IF NOT EXISTS jobs (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
@@ -67,8 +74,14 @@ CREATE TABLE IF NOT EXISTS jobs (
 	decision TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	completed_at TEXT,
-	tools_used INTEGER NOT NULL DEFAULT 0
+	tools_used INTEGER NOT NULL DEFAULT 0,
+	open_failures INTEGER NOT NULL DEFAULT 0,
+ scope_id TEXT NOT NULL, profile TEXT NOT NULL DEFAULT '', tool_mode TEXT NOT NULL DEFAULT '', tool_key TEXT NOT NULL DEFAULT '',
+ approval_version INTEGER NOT NULL DEFAULT 0,timeout_minutes INTEGER NOT NULL DEFAULT 0,timed_out INTEGER NOT NULL DEFAULT 0,handoff_clock_ns INTEGER
 );
+CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(team_id,member_id,scope_id,seq) WHERE status NOT IN ('completed','failed','cancelled');
+CREATE INDEX IF NOT EXISTS handoff_deadline ON jobs(handoff_clock_ns,team_id,root) WHERE handoff_clock_ns IS NOT NULL AND timeout_minutes>0;
+CREATE INDEX IF NOT EXISTS handoff_default ON jobs(handoff_clock_ns,team_id,root) WHERE handoff_clock_ns IS NOT NULL AND timeout_minutes=0;
 CREATE INDEX IF NOT EXISTS jobs_unfinished ON jobs(status) WHERE status NOT IN ('completed','failed','cancelled');
 CREATE INDEX IF NOT EXISTS jobs_team ON jobs(team_id, seq);
 CREATE INDEX IF NOT EXISTS jobs_root ON jobs(team_id, root);
@@ -77,7 +90,7 @@ CREATE TABLE IF NOT EXISTS task_policies (
 	access TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
 	write_key TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 1,
 	cancel_requested INTEGER NOT NULL DEFAULT 0, evidence TEXT NOT NULL DEFAULT '',
-	submission TEXT NOT NULL DEFAULT ''
+	submission TEXT NOT NULL DEFAULT '',artifact_sha256 TEXT NOT NULL DEFAULT '',brief TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS task_writer ON task_policies(write_key) WHERE write_key<>'';
 CREATE TABLE IF NOT EXISTS task_artifact_leases (
@@ -146,6 +159,35 @@ CREATE INDEX IF NOT EXISTS run_roots_run ON run_roots(run_id);
 CREATE TABLE IF NOT EXISTS thread_titles (
     root TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, title TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_members(
+ run_id TEXT NOT NULL, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+ first_root TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, member_id TEXT NOT NULL,
+ seq INTEGER NOT NULL, snapshot TEXT NOT NULL, grant_json TEXT NOT NULL, prepared TEXT NOT NULL,
+ ceiling TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(run_id,member_id)
+);
+CREATE TABLE IF NOT EXISTS request_scopes(
+ scope_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+ root TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, run_id TEXT NOT NULL, member_id TEXT NOT NULL,
+ snapshot TEXT NOT NULL, grant_json TEXT NOT NULL, policy_revision INTEGER NOT NULL DEFAULT 1,
+ invalid_verdicts INTEGER NOT NULL DEFAULT 0, execution_kind TEXT NOT NULL, purpose TEXT NOT NULL, artifact TEXT NOT NULL, attempt INTEGER NOT NULL, ceiling TEXT NOT NULL DEFAULT '', binding TEXT NOT NULL DEFAULT '', connection_key TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS scopes_run ON request_scopes(run_id,member_id);
+CREATE TABLE IF NOT EXISTS team_approvals(
+ job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, approval_id TEXT NOT NULL, revision INTEGER NOT NULL,
+ version INTEGER NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, call_id TEXT NOT NULL, operation TEXT NOT NULL,target TEXT NOT NULL, PRIMARY KEY(job_id,approval_id)
+);
+CREATE TABLE IF NOT EXISTS workspace_leases(
+ workspace_key TEXT PRIMARY KEY, workspace TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id) ON DELETE CASCADE,
+ generation TEXT NOT NULL, attempt INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_evidence(
+ job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS review_verdicts(
+ job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, run_id TEXT NOT NULL, revision TEXT NOT NULL,
+ verdict TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, effective INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -176,90 +218,20 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(schema); err != nil {
+	var present, known bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'), EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_scopes')").Scan(&present, &known); err != nil || present && !known {
+		db.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("unrecognized Team schema: choose an empty database")
+	}
+	if _, err = db.Exec("BEGIN IMMEDIATE;" + schema + "COMMIT;"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("prepare database: %w", err)
 	}
-	if err = migrate(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("upgrade database: %w", err)
-	}
 	return &Store{db: db, now: func() time.Time { return time.Now().UTC() }}, nil
 }
-
-// migrate adds columns introduced after the first release.
-func migrate(db *sql.DB) error {
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, c := range []struct{ table, column, def string }{
-		{"teams", "creation_fingerprint", "TEXT NOT NULL DEFAULT ''"},
-		{"members", "removed_at", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "tools_used", "INTEGER NOT NULL DEFAULT 0"},
-		{"jobs", "scope_id", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "profile", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "tool_mode", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "tool_key", "TEXT NOT NULL DEFAULT ''"},
-		{"jobs", "approval_version", "INTEGER NOT NULL DEFAULT 0"},
-		{"jobs", "timeout_minutes", "INTEGER NOT NULL DEFAULT 0"},
-		{"jobs", "timed_out", "INTEGER NOT NULL DEFAULT 0"},
-		{"run_roots", "open_failures", "INTEGER NOT NULL DEFAULT 0"},
-		{"tombstones", "task_status", "TEXT NOT NULL DEFAULT ''"},
-		{"task_policies", "submission", "TEXT NOT NULL DEFAULT ''"},
-		{"task_policies", "artifact_sha256", "TEXT NOT NULL DEFAULT ''"},
-		{"task_policies", "brief", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		var n int
-		if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, c.table, c.column).Scan(&n); err != nil {
-			return err
-		}
-		if n == 0 {
-			if _, err := tx.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.column + ` ` + c.def); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO task_artifact_leases(artifact,root) SELECT write_key,root FROM task_policies WHERE write_key<>''`); err != nil {
-		return err
-	}
-	if err := dropLegacyMode(tx); err != nil {
-		return err
-	}
-	// Each task conversation is a queue (see Executing).
-	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS jobs_scope ON jobs(team_id, member_id, scope_id, seq) WHERE status NOT IN ('completed','failed','cancelled')`); err != nil {
-		return err
-	}
-	if err := migrateHandoffClocks(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// dropLegacyMode retires the persistent-conversation mode: every job now runs
-// in an isolated task conversation. Unfinished jobs of that mode cannot be
-// continued, so they fail with a note; their history stays readable. The
-// shared message record and public state only fed that mode.
-func dropLegacyMode(tx *sql.Tx) error {
-	now := stamp(time.Now())
-	if _, err := tx.Exec(`INSERT INTO events(team_id,root,job_id,kind,status,created_at)
-		SELECT team_id,root,id,'job','failed',? FROM jobs WHERE scope_id='' AND status NOT IN ('completed','failed','cancelled') ORDER BY seq`, now); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE jobs SET status='failed',permission='',decision='',completed_at=?,error=? WHERE scope_id='' AND status NOT IN ('completed','failed','cancelled')`,
-		now, legacyJobNote); err != nil {
-		return err
-	}
-	for _, table := range []string{"messages", "state_entries"} {
-		if _, err := tx.Exec(`DROP TABLE IF EXISTS ` + table); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-const legacyJobNote = "This request used the removed persistent member conversation mode and was not continued; submit it again as a task"
 
 func (s *Store) Close() error { return s.db.Close() }
 

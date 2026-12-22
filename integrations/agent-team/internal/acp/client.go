@@ -86,7 +86,6 @@ type Spec struct {
 
 type Client struct {
 	peer     *peer
-	cmd      *exec.Cmd
 	exited   chan struct{}
 	methods  map[string]bool
 	mcpStdio bool
@@ -125,17 +124,15 @@ func StartCommand(ctx context.Context, cmd *exec.Cmd) (*Client, error) {
 		return nil, fmt.Errorf("start ACP Bridge: %w", err)
 	}
 	c := newClient(stdout, stdin)
-	c.cmd = cmd
 	c.exited = make(chan struct{})
 	go func() {
 		<-c.peer.done
+		// Arm the timeout independently of Close. Pipe closure itself can
+		// block if a child is still holding stdout open on Windows.
+		timeout := time.AfterFunc(3*time.Second, func() { _ = cmd.Process.Kill() })
 		_ = cmd.Wait()
+		timeout.Stop()
 		close(c.exited)
-	}()
-	go func() {
-		// The Bridge exiting closes stdout, which ends the reader and peer.
-		<-c.exited
-		c.peer.close(errors.New("ACP Bridge exited"))
 	}()
 	if err = c.initialize(ctx); err != nil {
 		c.Close()
@@ -230,13 +227,8 @@ func (c *Client) Done() <-chan struct{} { return c.peer.done }
 
 func (c *Client) Close() {
 	c.peer.close(io.EOF)
-	if c.cmd != nil && c.exited != nil {
-		select {
-		case <-c.exited:
-		case <-time.After(3 * time.Second):
-			_ = c.cmd.Process.Kill()
-			<-c.exited
-		}
+	if c.exited != nil {
+		<-c.exited
 	}
 }
 
@@ -277,17 +269,6 @@ func (c *Client) SetTeamApproval(ctx context.Context, id string) error {
 	return c.setApproval(ctx, id, "team_controlled")
 }
 
-// Older gateways only relay general tool requests in ask mode. Never grant
-// a standing daemon permission: the coordinator answers each request once.
-func (c *Client) SetMemberTools(ctx context.Context, id string) (string, error) {
-	err := c.setApproval(ctx, id, "team_tools")
-	var rpc *RPCError
-	if errors.As(err, &rpc) && rpc.Code == -32602 {
-		return "ask", c.setApproval(ctx, id, "ask")
-	}
-	return "team_tools", err
-}
-
 func (c *Client) setApproval(ctx context.Context, id, mode string) error {
 	var out sessionOptions
 	if err := c.peer.call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": "approval", "type": "id", "value": mode}, &out); err != nil {
@@ -296,20 +277,6 @@ func (c *Client) setApproval(ctx context.Context, id, mode string) error {
 			return errors.Join(ErrTeamMode, err)
 		}
 		return err
-	}
-	return out.requireApproval(mode)
-}
-
-// ResumeSession attaches without replaying history. Managed sessions must
-// still be in their original approval mode after a disconnection.
-func (c *Client) ResumeSession(ctx context.Context, id, cwd string, servers []MCPServer, mode string) error {
-	params := map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": nonNil(servers)}
-	var out sessionOptions
-	if err := c.peer.call(ctx, "session/resume", params, &out); err != nil {
-		return err
-	}
-	if mode == "" {
-		mode = "team_controlled"
 	}
 	return out.requireApproval(mode)
 }
@@ -331,8 +298,15 @@ func (c *Client) Prompt(ctx context.Context, sessionID, text, key string) (strin
 	if err := c.peer.call(ctx, "session/prompt", params, &out); err != nil {
 		return "", err
 	}
-	if out.MessageID == "" {
-		return "", errors.New("session/prompt returned no message ID")
+	if RunID(out.MessageID) == "" {
+		// Keep the tracked turn attached while reconciling a malformed
+		// admission reply. Losing the live turn can strand a pending tool.
+		if key != "" && c.Supports(PromptLookupMethod) {
+			if id, err := c.LookupPrompt(ctx, sessionID, key); err == nil && RunID(id) != "" {
+				return id, nil
+			}
+		}
+		return "", errors.New("session/prompt returned no usable message ID")
 	}
 	return out.MessageID, nil
 }
@@ -361,6 +335,7 @@ func RunID(messageID string) string {
 }
 
 type Execution struct {
+	SessionID     string          `json:"sessionId"`
 	RunID         string          `json:"runId"`
 	Status        string          `json:"status"`
 	Version       int64           `json:"version"`
@@ -378,13 +353,14 @@ func (c *Client) Execution(ctx context.Context, sessionID, runID string) (Execut
 // ResumeExecution continues a saved run from its checkpoint, for example one
 // interrupted when the previous connection closed. It returns when the run
 // stops again; permission requests arrive on the tracked turn meanwhile.
-func (c *Client) ResumeExecution(ctx context.Context, sessionID, runID string, version int64) (string, error) {
+func (c *Client) ResumeExecution(ctx context.Context, sessionID, runID string, version int64) (Idle, error) {
 	var out struct {
-		StopReason string `json:"stopReason"`
+		StopReason string          `json:"stopReason"`
+		Meta       json.RawMessage `json:"_meta"`
 	}
 	params := map[string]any{"sessionId": sessionID, "runId": runID, "expectedVersion": version}
 	err := c.peer.call(ctx, ExecutionResumeMethod, params, &out)
-	return out.StopReason, err
+	return Idle{StopReason: out.StopReason, Execution: executionFromMeta(out.Meta)}, err
 }
 
 // CancelExecution ends a run that waits for input. The daemon replays no

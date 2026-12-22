@@ -40,7 +40,7 @@ func taskTx(ctx context.Context, q querier, root string) (team.Task, error) {
 		if err != nil {
 			return t, err
 		}
-		if t.Policy.Access != "" { // jobs of the removed legacy mode have no policy
+		if t.Policy.Access != "" {
 			t.Policy.Acceptance = "unverified"
 			if t.Policy.Evidence != "" {
 				t.Policy.Acceptance = "accepted"
@@ -131,7 +131,9 @@ func summarize(jobs []team.Job) team.Task {
 				waiting = waiting || j.Status == team.StatusWaitingInput
 				blocked = blocked || j.Status == team.StatusBlocked
 			}
-			if j.Status == team.StatusWaitingInput {
+			// A submitted decision can be waiting for execution capacity. Never
+			// offer that approval a second time while its callback is pending.
+			if j.Status == team.StatusWaitingInput && j.Decision == "" {
 				t.Waiting = append(t.Waiting, j)
 			}
 			if j.Status == team.StatusBlocked {

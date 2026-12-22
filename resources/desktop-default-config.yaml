@@ -51,7 +51,7 @@ local_acp:
       tool: bash
       command_pattern: '^git status$'
       note: Allow git status without arguments
-  memory_scope: global
+  memory_scope: workspace
   enable_bash: true
   tool_allowlist: null
   tool_denylist: []
@@ -118,6 +118,8 @@ summarization:
 
 memory:
   enabled: true
+  # Queue automatic extraction after each eligible turn so the reply can finish first.
+  single_user: true
   include_global: true
   mode: middleware
   injection_enabled: true

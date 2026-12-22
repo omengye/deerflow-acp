@@ -41,6 +41,7 @@ import (
 type extensionState struct {
 	Version               int                        `json:"version"`
 	TaskCommandTools      bool                       `json:"taskCommandTools,omitempty"`
+	SaveSessionImage      bool                       `json:"saveSessionImage,omitempty"`
 	Skills                []harness.SkillRef         `json:"skills"`
 	MCPGeneration         string                     `json:"mcpGeneration,omitempty"`
 	MCPResources          *harness.MCPResourceRef    `json:"mcpResources,omitempty"`
@@ -343,6 +344,10 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		memoryPolicy = fmt.Sprintf("%x", identity)
 	}
 	return func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (out einoengine.RunExtensions, err error) {
+		cfg := cfg
+		if req.RoleTools != nil {
+			cfg.ToolPolicy = *req.RoleTools
+		}
 		memoryStore := hostMemory
 		if req.Session.TeamControlled() {
 			memoryStore = nil // isolated reviews neither consume nor populate personal memory
@@ -376,6 +381,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		}
 		state.MemoryGuidanceVersion = 1
 		state.TaskCommandTools = commandPolicy.Enabled
+		state.SaveSessionImage = !readOnly && !req.Session.TeamControlled() && cfg.commandStore != nil && assetStore != nil && cfg.ToolPolicy.Allows("save_session_image")
 		if cfg.MemorySingleUser && memoryStore != nil {
 			state.MemoryWriteProtocol = personalMemoryWriteProtocol
 			if cfg.memoryInitialWriteProtocol != "" {
@@ -482,6 +488,8 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 			state.MemoryWriteProtocol = previous.MemoryWriteProtocol
 			state.TaskCommandTools = previous.TaskCommandTools
+			// Resuming an older checkpoint must not add a new write capability.
+			state.SaveSessionImage = state.SaveSessionImage && previous.SaveSessionImage
 			if previous.MemoryGuidanceVersion < 0 || previous.MemoryGuidanceVersion > 1 {
 				return out, fmt.Errorf("%w: unknown memory guidance version", harness.ErrInvalidInput)
 			}
@@ -502,6 +510,20 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		}
 		if err != nil {
 			return out, err
+		}
+		if req.RoleSkills != nil {
+			var selected = []string{}
+			for _, ref := range snapshot.Refs() {
+				if slices.Contains(req.RoleSkills, ref.Name) {
+					selected = append(selected, ref.Name)
+				}
+			}
+			original := snapshot
+			snapshot, err = original.Subset(selected)
+			original.Close()
+			if err != nil {
+				return out, err
+			}
 		}
 		var snapshotMu sync.Mutex
 		snapshots := []*skills.Snapshot{snapshot}
@@ -617,7 +639,17 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			paths, _ := json.Marshal(dirs)
 			out.ForegroundInstructionAppend += "\nAdditional workspace directories (JSON path data): " + string(paths) + ". Use absolute paths for these roots. Relative paths use the primary workspace.\n"
 		}
-		out.Tools, out.Cleanup, err = tools.ConfiguredWorkspaceFactory(ctx, req, cfg.BuiltinTools)
+		var loadImage tools.SessionImageLoader
+		if state.SaveSessionImage {
+			loadImage = func(ctx context.Context, messageIndex, imageIndex int) ([]byte, error) {
+				ref, err := cfg.commandStore.UserImage(ctx, req, messageIndex, imageIndex)
+				if err != nil {
+					return nil, err
+				}
+				return assetStore.Resolve(ctx, req.Session.ID, ref)
+			}
+		}
+		out.Tools, out.Cleanup, err = tools.ConfiguredWorkspaceFactory(ctx, req, cfg.BuiltinTools, loadImage)
 		if err != nil {
 			return out, err
 		}

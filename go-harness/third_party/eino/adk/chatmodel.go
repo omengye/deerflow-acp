@@ -19,11 +19,9 @@ package adk
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-	"reflect"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -38,6 +36,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/internal/safe"
+	internalschema "github.com/cloudwego/eino/internal/schema"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -51,18 +50,14 @@ type typedChatModelAgentExecCtx[M MessageType] struct {
 
 	failoverLastSuccessModel model.BaseModel[M]
 
-	// suppressEventSend prevents eventSenderModel from emitting AgentEvents for the current
-	// Generate call. Set to true before each rejected retry attempt and reset to false after.
-	// Invariant: any code path that emits model output events MUST check this flag.
+	// Successful Generate calls wait for ShouldRetry before ending the span or accepting output.
 	suppressEventSend  bool
+	completeGenerate   func(accepted bool, verdictErr error) error
 	retryVerdictSignal *retryVerdictSignal
 
 	afterToolCallsHook     func(ctx context.Context) error
-	sessionEvents          bool
 	timelineEvents         bool
 	internalTimelineEvents bool
-	lastModelContext       *ModelContextEvent
-	sawModelContext        bool
 }
 
 func (e *typedChatModelAgentExecCtx[M]) send(ctx context.Context, event *TypedAgentEvent[M]) {
@@ -75,103 +70,22 @@ func (e *typedChatModelAgentExecCtx[M]) send(ctx context.Context, event *TypedAg
 	if event == nil {
 		return
 	}
-	ensureTypedAgentEventMessageIDs(event)
-	sc := sessionEventContextFromContext[M](ctx)
-	if event.SessionEventVariant != nil && event.SessionEventVariant.Event != nil {
-		se := *event.SessionEventVariant.Event
-		stampSessionEventTurnID(&se, sc.turnID)
-		if se.EventID == "" {
-			gen := sc.generator
-			if gen == nil {
-				gen = DefaultSessionEventIDGenerator[M]
-			}
-			if err := prepareSessionEventEnvelope(ctx, &se, gen, sc.provider, sessionEventEnvelopeOptions{}); err != nil {
-				event.Err = err
-			}
-		} else if err := ValidateEmittedSessionEventKind(&se); err != nil {
-			event.Err = err
+	if !e.timelineEvents && !e.internalTimelineEvents {
+		event = stripSessionEventFields(event)
+		if event == nil {
+			return
 		}
-		event.SessionEventVariant.Event = &se
 	}
-	if event.SessionEventVariant != nil && event.SessionEventVariant.MessageStreamRef != nil {
-		if sc.turnID != "" {
-			event.SessionEventVariant.MessageStreamRef.TurnID = sc.turnID
-		}
+	sessionID, _ := RunnerSessionID(ctx)
+	foreign := event.SessionEventVariant.isForeignTo(sessionID)
+	if !foreign {
+		ensureTypedAgentEventMessageIDs(event)
+	}
+	sc := sessionEventContextFromContext[M](ctx)
+	if err := prepareLiveSessionEvent(ctx, event.SessionEventVariant, sc, foreign); err != nil {
+		event.Err = err
 	}
 	e.generator.trySend(event)
-}
-
-func copyModelContextEvent(event *ModelContextEvent) *ModelContextEvent {
-	if event == nil {
-		return nil
-	}
-	return &ModelContextEvent{
-		ToolInfos:         cloneToolInfos(event.ToolInfos),
-		DeferredToolInfos: cloneToolInfos(event.DeferredToolInfos),
-	}
-}
-
-func cloneToolInfos(infos []*schema.ToolInfo) []*schema.ToolInfo {
-	if infos == nil {
-		return nil
-	}
-	return append([]*schema.ToolInfo{}, infos...)
-}
-
-func modelContextEventEqual(a, b *ModelContextEvent) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return toolInfosEqual(a.ToolInfos, b.ToolInfos) &&
-		toolInfosEqual(a.DeferredToolInfos, b.DeferredToolInfos)
-}
-
-func toolInfosEqual(a, b []*schema.ToolInfo) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !toolInfoEqual(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func toolInfoEqual(a, b *schema.ToolInfo) bool {
-	if reflect.DeepEqual(a, b) {
-		return true
-	}
-	aBytes, aErr := json.Marshal(a)
-	bBytes, bErr := json.Marshal(b)
-	if aErr != nil || bErr != nil {
-		return false
-	}
-	return bytes.Equal(aBytes, bBytes)
-}
-
-func syncModelContextSessionEvent[M MessageType](ctx context.Context, state *TypedChatModelAgentState[M]) {
-	execCtx := getTypedChatModelAgentExecCtx[M](ctx)
-	if execCtx == nil || !execCtx.sessionEvents || state == nil {
-		return
-	}
-	current := &ModelContextEvent{
-		ToolInfos:         cloneToolInfos(state.ToolInfos),
-		DeferredToolInfos: cloneToolInfos(state.DeferredToolInfos),
-	}
-	changed := !execCtx.sawModelContext || !modelContextEventEqual(execCtx.lastModelContext, current)
-	if changed {
-		execCtx.send(ctx, &TypedAgentEvent[M]{
-			SessionEventVariant: &SessionEventVariant[M]{
-				Event: &SessionEvent[M]{
-					Kind:         SessionEventModelContext,
-					ModelContext: copyModelContextEvent(current),
-				},
-			},
-		})
-	}
-	execCtx.lastModelContext = copyModelContextEvent(current)
-	execCtx.sawModelContext = true
 }
 
 type chatModelAgentExecCtx = typedChatModelAgentExecCtx[*schema.Message]
@@ -189,31 +103,17 @@ func getTypedChatModelAgentExecCtx[M MessageType](ctx context.Context) *typedCha
 	return nil
 }
 
-func newTypedChatModelAgentExecCtx[M MessageType](
-	generator *AsyncGenerator[*TypedAgentEvent[M]],
-	cancelCtx *cancelContext,
-	sessionEvents bool,
-	timelineEvents bool,
-	internalTimelineEvents bool,
-) *typedChatModelAgentExecCtx[M] {
+func newTypedChatModelAgentExecCtx[M MessageType](generator *AsyncGenerator[*TypedAgentEvent[M]], cancelCtx *cancelContext, timelineEvents bool, internalTimelineEvents bool) *typedChatModelAgentExecCtx[M] {
 	return &typedChatModelAgentExecCtx[M]{
 		generator:              generator,
 		cancelCtx:              cancelCtx,
-		sessionEvents:          sessionEvents,
 		timelineEvents:         timelineEvents,
 		internalTimelineEvents: internalTimelineEvents,
 	}
 }
 
-func initTypedChatModelAgentExecCtx[M MessageType](
-	ctx context.Context,
-	generator *AsyncGenerator[*TypedAgentEvent[M]],
-	cancelCtx *cancelContext,
-	sessionEvents bool,
-	timelineEvents bool,
-	internalTimelineEvents bool,
-) (context.Context, *typedChatModelAgentExecCtx[M]) {
-	execCtx := newTypedChatModelAgentExecCtx(generator, cancelCtx, sessionEvents, timelineEvents, internalTimelineEvents)
+func initTypedChatModelAgentExecCtx[M MessageType](ctx context.Context, generator *AsyncGenerator[*TypedAgentEvent[M]], cancelCtx *cancelContext, timelineEvents bool, internalTimelineEvents bool) (context.Context, *typedChatModelAgentExecCtx[M]) {
+	execCtx := newTypedChatModelAgentExecCtx(generator, cancelCtx, timelineEvents, internalTimelineEvents)
 	ctx = withTypedChatModelAgentExecCtx(ctx, execCtx)
 	sender := startwindow.EventSender(func(parentCtx context.Context, event any) error {
 		typedEvent, ok := event.(*TypedAgentEvent[M])
@@ -234,19 +134,7 @@ type chatModelAgentRunOptions struct {
 
 	historyModifier func(context.Context, []Message) []Message
 
-	afterToolCallsHook     func(ctx context.Context) error
-	initialModelContext    *ModelContextEvent
-	sawInitialModelContext bool
-}
-
-func withInitialModelContext(event *ModelContextEvent, saw bool) AgentRunOption {
-	return WrapImplSpecificOptFn(func(t *chatModelAgentRunOptions) {
-		if !saw {
-			return
-		}
-		t.initialModelContext = copyModelContextEvent(event)
-		t.sawInitialModelContext = true
-	})
+	afterToolCallsHook func(ctx context.Context) error
 }
 
 // WithChatModelOptions sets options for the underlying chat model.
@@ -341,17 +229,6 @@ func defaultGenModelInput(ctx context.Context, instruction string, input *AgentI
 			sp = ms[0]
 		}
 
-		// Strip any existing leading system message from history to avoid
-		// duplication when session state carries the previous turn's system
-		// message. The fresh instruction (potentially re-formatted with current
-		// SessionValues) always takes precedence. A leading system reminder
-		// (re-inserted each turn by a middleware's BeforeAgent) is not a stale
-		// instruction, so it is preserved.
-		if len(inputMessages) > 0 && inputMessages[0].Role == schema.System &&
-			!isReminderExtra(inputMessages[0].Extra) {
-			inputMessages = inputMessages[1:]
-		}
-
 		msgs := make([]Message, 0, len(inputMessages)+1)
 		msgs = append(msgs, sp)
 		msgs = append(msgs, inputMessages...)
@@ -372,14 +249,6 @@ func newDefaultGenModelInput[M MessageType]() TypedGenModelInput[M] {
 		return any(TypedGenModelInput[*schema.AgenticMessage](func(_ context.Context, instruction string, input *TypedAgentInput[*schema.AgenticMessage]) ([]*schema.AgenticMessage, error) {
 			inputMessages := input.Messages
 			if instruction != "" {
-				// Strip any existing leading system message from history to avoid
-				// duplication when session state carries the previous turn's system
-				// message. A leading system reminder (re-inserted each turn by a
-				// middleware's BeforeAgent) is not a stale instruction, so it is preserved.
-				if len(inputMessages) > 0 && inputMessages[0].Role == schema.AgenticRoleTypeSystem &&
-					!isReminderExtra(inputMessages[0].Extra) {
-					inputMessages = inputMessages[1:]
-				}
 				msgs := make([]*schema.AgenticMessage, 0, len(inputMessages)+1)
 				msgs = append(msgs, schema.SystemAgenticMessage(instruction))
 				msgs = append(msgs, inputMessages...)
@@ -396,21 +265,6 @@ func newDefaultGenModelInput[M MessageType]() TypedGenModelInput[M] {
 
 const extraKeyRuntimeGeneratedSystemMessage = "_eino_adk_runtime_generated_system_message"
 
-// MessageExtraKeySystemReminder marks a system message as a middleware-injected
-// "system reminder" (e.g. the available-skills / available-agent-types / tool-search
-// reminders). Such reminders are re-inserted into the model input on every turn by a
-// middleware's BeforeAgent hook and are deliberately never persisted. They must survive
-// defaultGenModelInput's stale-leading-instruction stripping, so that strip skips any
-// leading system message carrying this key.
-const MessageExtraKeySystemReminder = "_eino_adk_system_reminder"
-
-// isReminderExtra reports whether an Extra map marks a system reminder (see
-// MessageExtraKeySystemReminder).
-func isReminderExtra(extra map[string]any) bool {
-	v, ok := extra[MessageExtraKeySystemReminder].(bool)
-	return ok && v
-}
-
 func ensureGeneratedMessageIDs[M MessageType](messages []M) {
 	for _, msg := range messages {
 		EnsureMessageID(msg)
@@ -425,31 +279,6 @@ func isSystemRoleMessage[M MessageType](msg M) bool {
 		return m.Role == schema.AgenticRoleTypeSystem
 	}
 	return false
-}
-
-func getMessageExtra[M MessageType](msg M) map[string]any {
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		return m.Extra
-	case *schema.AgenticMessage:
-		return m.Extra
-	}
-	return nil
-}
-
-func setMessageExtraField[M MessageType](msg M, key string, value any) {
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		if m.Extra == nil {
-			m.Extra = map[string]any{}
-		}
-		m.Extra[key] = value
-	case *schema.AgenticMessage:
-		if m.Extra == nil {
-			m.Extra = map[string]any{}
-		}
-		m.Extra[key] = value
-	}
 }
 
 func markRuntimeGeneratedLeadingSystem[M MessageType](inputMsgs, generatedMsgs []M) {
@@ -470,11 +299,11 @@ func markRuntimeGeneratedLeadingSystem[M MessageType](inputMsgs, generatedMsgs [
 		}
 		id := GetMessageID(msg)
 		if id == "" {
-			setMessageExtraField(msg, extraKeyRuntimeGeneratedSystemMessage, true)
+			internal.SetMessageExtra(msg, extraKeyRuntimeGeneratedSystemMessage, true)
 			continue
 		}
 		if _, ok := inputIDs[id]; !ok {
-			setMessageExtraField(msg, extraKeyRuntimeGeneratedSystemMessage, true)
+			internal.SetMessageExtra(msg, extraKeyRuntimeGeneratedSystemMessage, true)
 		} else {
 			break
 		}
@@ -1036,7 +865,7 @@ func setOutputToSession[M MessageType](ctx context.Context, msg M, msgStream *sc
 		return nil
 	}
 
-	concatenated, err := concatMessageStream(msgStream)
+	concatenated, err := internalschema.ConcatMessageStream(msgStream)
 	if err != nil {
 		return err
 	}
@@ -1076,7 +905,7 @@ type execContext struct {
 func (a *TypedChatModelAgent[M]) applyBeforeAgent(ctx context.Context, ec *execContext, agentInput *TypedAgentInput[M]) (
 	context.Context, *execContext, *TypedAgentInput[M], error) {
 
-	runCtx := &ChatModelAgentContext[M]{
+	runCtx := &TypedChatModelAgentContext[M]{
 		Instruction:    ec.instruction,
 		AgentInput:     agentInput,
 		Tools:          cloneSlice(ec.unwrappedTools),
@@ -1743,7 +1572,7 @@ func (a *TypedChatModelAgent[M]) Run(ctx context.Context, input *TypedAgentInput
 	if cancelCtxOwned && cancelCtx != nil && cancelCtx.abortOnly {
 		ctx, abortOnlyCancel = withAbortOnlyCancelContext(ctx, cancelCtx)
 	}
-	ctx, execCtx := initTypedChatModelAgentExecCtx(ctx, generator, cancelCtx, o.enableSessionEvents, o.enableTimelineEvents, o.enableInternalTimelineEvents)
+	ctx, execCtx := initTypedChatModelAgentExecCtx(ctx, generator, cancelCtx, o.enableTimelineEvents, o.enableInternalTimelineEvents)
 	execCtx.failoverLastSuccessModel = a.model
 
 	ctx, run, bc, input, err := a.getRunFunc(ctx, input)
@@ -1764,10 +1593,6 @@ func (a *TypedChatModelAgent[M]) Run(ctx context.Context, input *TypedAgentInput
 	co := getComposeOptions(opts)
 	co = append(co, compose.WithCheckPointID(bridgeCheckpointID))
 	runOps := GetImplSpecificOptions[chatModelAgentRunOptions](nil, opts...)
-	if execCtx := getTypedChatModelAgentExecCtx[M](ctx); execCtx != nil {
-		execCtx.lastModelContext = copyModelContextEvent(runOps.initialModelContext)
-		execCtx.sawModelContext = runOps.sawInitialModelContext
-	}
 
 	if bc != nil {
 		if len(bc.toolInfos) > 0 {
@@ -1836,7 +1661,7 @@ func (a *TypedChatModelAgent[M]) Resume(ctx context.Context, info *ResumeInfo, o
 	if cancelCtxOwned && cancelCtx != nil && cancelCtx.abortOnly {
 		ctx, abortOnlyCancel = withAbortOnlyCancelContext(ctx, cancelCtx)
 	}
-	ctx, execCtx := initTypedChatModelAgentExecCtx(ctx, generator, cancelCtx, o.enableSessionEvents, o.enableTimelineEvents, o.enableInternalTimelineEvents)
+	ctx, execCtx := initTypedChatModelAgentExecCtx(ctx, generator, cancelCtx, o.enableTimelineEvents, o.enableInternalTimelineEvents)
 	execCtx.failoverLastSuccessModel = a.model
 
 	ctx, run, bc, _, err := a.getRunFunc(ctx, nil)
@@ -1857,10 +1682,6 @@ func (a *TypedChatModelAgent[M]) Resume(ctx context.Context, info *ResumeInfo, o
 	co := getComposeOptions(opts)
 	co = append(co, compose.WithCheckPointID(bridgeCheckpointID))
 	resumeRunOps := GetImplSpecificOptions[chatModelAgentRunOptions](nil, opts...)
-	if execCtx := getTypedChatModelAgentExecCtx[M](ctx); execCtx != nil {
-		execCtx.lastModelContext = copyModelContextEvent(resumeRunOps.initialModelContext)
-		execCtx.sawModelContext = resumeRunOps.sawInitialModelContext
-	}
 
 	if bc != nil {
 		if len(bc.toolInfos) > 0 {

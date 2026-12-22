@@ -24,6 +24,7 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/service"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/store"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/testfixture"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/tools"
 )
 
@@ -48,9 +49,107 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+const citation = "https://research.example/source"
+
+func reportText() string {
+	return "Research report\n" + strings.Repeat("核实数据来源与报告正文。\n", 1500) + citation
+}
+
+func scriptedDesktop(t *testing.T, user string, n int, last string, tool func(string) string, tools int, pageOffset *atomic.Int64) (string, string, string) {
+	var payload struct{ Team team.Context }
+	idx := strings.LastIndex(user, "\n{\n") + 1
+	if json.Unmarshal([]byte(user[idx:]), &payload) != nil || payload.Team.Collaboration == nil {
+		t.Errorf("invalid desktop payload")
+		return "invalid", "", ""
+	}
+	c := payload.Team.Collaboration
+	prev := payload.Team.Previous
+	if c.Coordinating {
+		if tools != 0 {
+			t.Errorf("private call saw %d tools", tools)
+		}
+		if c.Goal == "desktop-research" {
+			switch len(prev) {
+			case 0:
+				return `{"action":"dispatch","assignments":[{"member":"Researcher","task":"retrieve source"}]}`, "", ""
+			case 1:
+				return `{"action":"dispatch","assignments":[{"member":"Writer","task":"publish report"}]}`, "", ""
+			case 2:
+				return `{"action":"dispatch","assignments":[{"member":"FactChecker","task":"check report"}]}`, "", ""
+			}
+		} else if len(prev) == 0 {
+			return `{"action":"dispatch","assignments":[{"member":"Proponent","task":"support"},{"member":"Critic","task":"challenge"}]}`, "", ""
+		}
+		return `{"action":"complete"}`, "", ""
+	}
+	switch c.Purpose {
+	case "research":
+		if n == 0 {
+			return "", tool("web_search"), `{"query":"verified result"}`
+		}
+		if !strings.Contains(last, citation) {
+			t.Errorf("retrieval missing source %.160s", last)
+		}
+		return "Evidence " + citation, "", ""
+	case "draft":
+		if n == 0 {
+			raw, _ := json.Marshal(map[string]string{"path": "docs/research.md", "content": reportText()})
+			return "", tool("write_file"), string(raw)
+		}
+		return reportText(), "", ""
+	case "fact_check":
+		if strings.Contains(last, "pending_settlement") {
+			return "Fact check recorded", "", ""
+		}
+		if len(prev) != 2 || !prev[1].Truncated || prev[1].ResultJobID == "" {
+			t.Error("missing report reference")
+			return "invalid", "", ""
+		}
+		if n > 0 {
+			var out struct{ Content []struct{ Text string } }
+			var page struct {
+				Result struct {
+					Text     string
+					Offset   int
+					Next     int `json:"next_offset"`
+					Complete bool
+				}
+			}
+			if json.Unmarshal([]byte(last), &out) != nil || len(out.Content) != 1 || json.Unmarshal([]byte(out.Content[0].Text), &page) != nil {
+				t.Errorf("invalid report page %.180s", last)
+				return "invalid", "", ""
+			}
+			r := page.Result
+			start := int(pageOffset.Load())
+			end := start + len(r.Text)
+			if r.Text == "" || r.Offset != start || end > len(reportText()) || reportText()[start:end] != r.Text || !r.Complete && end != r.Next || r.Complete != (end == len(reportText())) {
+				t.Error("bad report page")
+				return "invalid", "", ""
+			}
+			pageOffset.Store(int64(end))
+		}
+		if pageOffset.Load() < int64(len(reportText())) {
+			return "", tool("read_team_result"), fmt.Sprintf(`{"job_id":%q,"offset":%d}`, prev[1].ResultJobID, pageOffset.Load())
+		}
+		v, _ := json.Marshal(team.Verdict{Verdict: "pass", Summary: "Source and report verified", Evidence: c.Evidence, Revision: c.Artifact})
+		return "", tool("submit_verdict"), string(v)
+	case "con":
+		return "The costs exceed budget.", "", ""
+	case "pro":
+		return "The design improves isolation.", "", ""
+	default:
+		if strings.Contains(user, `"request": "support"`) {
+			return "Support evidence", "", ""
+		}
+		return "Counter evidence", "", ""
+	}
+}
+
 // nativeModel scripts an OpenAI-compatible chat model by the team request in
 // the latest user message.
-func nativeModel(t *testing.T, final string) *httptest.Server {
+func nativeModel(t *testing.T, final string, observers ...func(system, user, last string)) *httptest.Server {
+	var pageOffset, reportOffset atomic.Int64
+	var firstVerdict atomic.Value
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []struct {
@@ -62,7 +161,9 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 			} `json:"tools"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		lastTool := ""
 		user, toolResult := "", false
+		var system string
 		toolCount := 0
 		for _, m := range req.Messages {
 			var text string
@@ -74,13 +175,19 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 				}
 			}
 			switch m.Role {
+			case "system":
+				system += text
 			case "user":
 				user, toolResult = text, false
 				toolCount = 0
 			case "tool":
+				lastTool = text
 				toolResult = true
 				toolCount++
 			}
+		}
+		for _, observe := range observers {
+			observe(system, user, lastTool)
 		}
 		tool := func(suffix string) string {
 			for _, f := range req.Tools {
@@ -93,8 +200,254 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 		}
 		reply, call, args := "ok", "", ""
 		switch {
+		case strings.Contains(user, `"request": "batch-discovery"`):
+			switch toolCount {
+			case 0:
+				call, args = tool("tool_search"), `{"query":"batch"}`
+			case 1:
+				if !strings.Contains(lastTool, "batch0") || !strings.Contains(lastTool, "batch1") {
+					t.Errorf("missing dynamic matches: %.180s", lastTool)
+				}
+				call, args = tool("external_batch2_"), "{}"
+			case 2:
+				call, args = tool("external_batch0_"), "{}"
+			default:
+				reply = "batch settled"
+			}
+		case strings.Contains(user, `"request": "isolate-`):
+			var names []string
+			for _, f := range req.Tools {
+				names = append(names, f.Function.Name)
+			}
+			reply, call, args = isolationReply(t, user, system, lastTool, toolCount, names)
+		case strings.Contains(user, `"request": "skill-matrix-`):
+			var names []string
+			for _, tool := range req.Tools {
+				names = append(names, tool.Function.Name)
+			}
+			reply, call, args = skillMatrixReply(t, system, user, toolCount, lastTool, names)
+		case strings.Contains(user, `"request": "compile-inherited"`):
+			if !toolResult {
+				call = tool("bash")
+				args = compileFixtureArgs(t)
+			} else {
+				if !strings.Contains(lastTool, "PASS: TestSum") {
+					t.Errorf("compile and test failed: %.500s", lastTool)
+				}
+				reply = "Compiler and tests completed"
+			}
+		case strings.Contains(user, `"request": "single-`):
+			op, input := "web_search", `{"query":"verified result"}`
+			if strings.Contains(user, "single-web_fetch-") {
+				op, input = "web_fetch", `{"url":"https://research.example/source"}`
+			}
+			if strings.Contains(user, "single-write_file-") {
+				op, input = "write_file", `{"path":"docs/declined.md","content":"do not write"}`
+			}
+			for _, f := range req.Tools {
+				name := f.Function.Name
+				if name == "task" || name == "background_agent" || op != "write_file" && (name == "write_file" || name == "str_replace" || name == "edit_file") {
+					t.Errorf("unexpected %s for %s", name, op)
+				}
+			}
+			if op != "write_file" {
+				tool("web_search")
+				tool("web_fetch")
+			}
+			if !toolResult {
+				call, args = tool(op), input
+			} else if strings.Contains(user, "single-"+op+"-true") {
+				if strings.Contains(lastTool, citation) || strings.Contains(lastTool, "Fetch proof") {
+					t.Error("unexpected data after rejection")
+				}
+				reply = "The operation was declined. No change was made."
+			} else {
+				if (op == "web_search" && !strings.Contains(lastTool, citation)) || (op == "web_fetch" && !strings.Contains(lastTool, "Fetch proof")) {
+					t.Errorf("missing fixture result for %s %.120s", op, lastTool)
+				}
+				reply = "Verified " + citation
+			}
+		case strings.Contains(user, `"request": "checkpoint-pair"`):
+			switch toolCount {
+			case 0:
+				call, args = tool("write_file"), `{"path":"first.txt","content":"one"}`
+			case 1:
+				call, args = tool("write_file"), `{"path":"second.txt","content":"two"}`
+			default:
+				reply = "pair complete"
+			}
+		case strings.Contains(user, `"request": "checkpoint-read"`):
+			switch toolCount {
+			case 0:
+				call, args = tool("read_file"), `{"path":"first.txt"}`
+			case 1:
+				if !strings.Contains(lastTool, "first-visible") {
+					t.Error("first read missing")
+				}
+				call, args = tool("write_file"), `{"path":"checkpoint.txt","content":"discard"}`
+			case 2:
+				call, args = tool("read_file"), `{"path":"second.txt"}`
+			default:
+				if strings.Contains(lastTool, "second-private") {
+					t.Error("revealed revoked file")
+				}
+				reply = "reads complete"
+			}
+		case strings.Contains(user, `"request": "matrix-`):
+			reply, call, args = fileMatrixReply(t, user, toolCount, tool)
+		case strings.Contains(user, "G07-"):
+			var payload struct{ Team team.Context }
+			if err := json.Unmarshal([]byte(user[strings.LastIndex(user, "\n{\n")+1:]), &payload); err != nil || payload.Team.Collaboration == nil {
+				t.Errorf("cross-node context %v", err)
+				break
+			}
+			plan := payload.Team.Collaboration
+			withBytes := strings.Contains(user, "G07-bytes")
+			switch {
+			case plan.Coordinating:
+				if len(req.Tools) != 0 {
+					t.Error("coordinator received tools")
+				}
+				switch {
+				case strings.Contains(user, "Independent reply"):
+					reply = `{"action":"complete"}`
+				case strings.Contains(user, "Developer finished"):
+					reply = `{"action":"dispatch","assignments":[{"member":"Reviewer","task":"Read the supplied change independently"}]}`
+				default:
+					reply = `{"action":"dispatch","assignments":[{"member":"Developer","task":"Write the report"}]}`
+				}
+			case plan.Purpose == "deliverable":
+				switch toolCount {
+				case 0:
+					call, args = tool("read_file"), `{"path":"docs/report.md"}`
+				case 1:
+					if !strings.Contains(lastTool, "total 41") {
+						t.Error("wrong original file")
+					}
+					call, args = tool("str_replace"), fmt.Sprintf(`{"path":"docs/report.md","old_str":"total 41","new_str":"total 42","expected_version":"%x"}`, sha256.Sum256([]byte("total 41")))
+				default:
+					reply = "Developer finished docs/report.md"
+					if withBytes {
+						reply += "\n```file:docs/report.md\ntotal 42\n```"
+					}
+				}
+			case plan.Purpose == "review":
+				tool("read_file") // the guest reader may read only its own workspace
+				for _, f := range req.Tools {
+					switch f.Function.Name {
+					case "write_file", "edit_file", "str_replace", "send_member", "bash", "execute", "skill_run":
+						t.Errorf("guest saw %s", f.Function.Name)
+					}
+				}
+				switch toolCount {
+				case 0:
+					if len(payload.Team.Previous) == 0 {
+						t.Error("no authorized reply")
+						break
+					}
+					call, args = tool("read_team_result"), fmt.Sprintf(`{"job_id":%q,"offset":0}`, payload.Team.Previous[0].ResultJobID)
+				case 1:
+					if !strings.Contains(lastTool, "Developer finished") || strings.Contains(lastTool, "total 42") != withBytes {
+						t.Error("wrong shared report")
+					}
+					raw, _ := json.Marshal(team.Verdict{Verdict: "pass", Revision: plan.Artifact, Summary: "Independent review", Evidence: plan.Evidence})
+					call, args = tool("submit_verdict"), string(raw)
+				default:
+					if strings.Contains(lastTool, "receipt") != withBytes {
+						t.Errorf("unexpected verdict %.240s", lastTool)
+					}
+					reply = "Independent reply"
+				}
+			}
+		case strings.Contains(user, `"goal": "native-scope-check"`):
+			reply, call, args = scopeReply(t, user, toolCount, lastTool, tool)
+		case strings.Contains(user, `"goal": "proof-`):
+			reply, call, args = researchReply(t, user, toolCount, lastTool, tool)
+		case strings.Contains(user, "desktop-panel") || strings.Contains(user, "desktop-free") || strings.Contains(user, "desktop-research"):
+			reply, call, args = scriptedDesktop(t, user, toolCount, lastTool, tool, len(req.Tools), &reportOffset)
+		case strings.Contains(user, "1B-rework"):
+			reply, call, args = scriptedRework(t, user, toolCount, lastTool, tool, len(req.Tools), &pageOffset)
+		case strings.Contains(user, "1B-verify") && strings.Contains(user, `"coordinating": true`):
+			if len(req.Tools) != 0 {
+				t.Errorf("private turn received %d tools", len(req.Tools))
+			}
+			switch {
+			case strings.Contains(user, "Review recorded"):
+				reply = `{"action":"complete"}`
+			case strings.Contains(user, "Developer finished"):
+				reply = `{"action":"dispatch","assignments":[{"member":"Reviewer","task":"check-artifact"}]}`
+			default:
+				reply = `{"action":"dispatch","assignments":[{"member":"Developer","task":"phase1-develop"}]}`
+			}
+		case strings.Contains(user, "check-artifact") && strings.Contains(user, "1B-verify"):
+			repeat := strings.Contains(user, "1B-verify-repeat")
+			switch {
+			case toolCount == 0:
+				call, args = tool("read_file"), `{"path":"docs/report.md"}`
+			case toolCount == 1 || repeat && toolCount <= 3:
+				if toolCount == 1 && !strings.Contains(lastTool, "total 42") {
+					t.Errorf("readback: %q", lastTool)
+				}
+				var payload struct{ Team team.Context }
+				if err := json.Unmarshal([]byte(user[strings.Index(user, "{"):]), &payload); err != nil || payload.Team.Collaboration == nil || len(payload.Team.Collaboration.Evidence) == 0 {
+					t.Errorf("missing artifact: %v %.400s", err, user)
+					break
+				}
+				plan := payload.Team.Collaboration
+				v := team.Verdict{Verdict: "pass", Revision: plan.Artifact, Summary: "verified total 42", Evidence: plan.Evidence}
+				if toolCount == 2 || toolCount == 3 {
+					var envelope struct{ Content []struct{ Text string } }
+					var acknowledgement struct{ Receipt, Status string }
+					if json.Unmarshal([]byte(lastTool), &envelope) != nil || len(envelope.Content) != 1 || json.Unmarshal([]byte(envelope.Content[0].Text), &acknowledgement) != nil || acknowledgement.Status != "pending_settlement" || acknowledgement.Receipt == "" {
+						t.Errorf("missing verdict receipt: %.240s", lastTool)
+					}
+					if toolCount == 2 {
+						firstVerdict.Store(acknowledgement.Receipt)
+					} else {
+						if firstVerdict.Load() != acknowledgement.Receipt {
+							t.Error("same verdict produced different receipts")
+						}
+						v.Summary = "conflicting verdict"
+					}
+				}
+				raw, _ := json.Marshal(v)
+				call, args = tool("submit_verdict"), string(raw)
+			default:
+				if repeat {
+					if toolCount != 4 || !strings.Contains(lastTool, "verdict conflict") {
+						t.Errorf("conflicting verdict was not rejected: %.200s", lastTool)
+					}
+				} else if !strings.Contains(lastTool, "receipt") {
+					t.Errorf("verdict rejected: %q", lastTool)
+				}
+				reply = "Review recorded"
+			}
+		case strings.Contains(user, "phase1-develop") && toolCount == 0:
+			call, args = tool("read_file"), `{"path":"docs/report.md"}`
+		case strings.Contains(user, "phase1-develop") && toolCount == 1:
+			if !strings.Contains(lastTool, "total 41") {
+				t.Errorf("read before replace failed: %q", lastTool)
+			}
+			call, args = tool("str_replace"), fmt.Sprintf(`{"path":"docs/report.md","old_str":"total 41","new_str":"total 42","expected_version":"%x"}`, sha256.Sum256([]byte("total 41")))
+		case strings.Contains(user, "phase1-develop"):
+			reply = "Developer finished"
+		case strings.Contains(user, "phase1-check") && toolCount == 0:
+			for _, f := range req.Tools {
+				switch f.Function.Name {
+				case "task", "background_agent", "str_replace", "write_file", "bash", "edit_file", "web_search":
+					t.Errorf("reviewer saw %s", f.Function.Name)
+				}
+			}
+			call, args = tool("read_file"), `{"path":"docs/report.md"}`
+		case strings.Contains(user, "phase1-check"):
+			if !strings.Contains(lastTool, "total 42") {
+				t.Errorf("review did not see updated file: %q", lastTool)
+			}
+			reply = "Read back total 42"
 		case strings.Contains(user, "Team result receipt"):
 			switch {
+			case strings.Contains(user, `"status": "timed_out"`):
+				reply = "Timed out."
 			case strings.Contains(user, `"result": "C verified 42."`):
 				reply = "B reviewed 42."
 			case strings.Contains(user, `"result": "B reviewed 42."`):
@@ -175,7 +528,15 @@ func nativeModel(t *testing.T, final string) *httptest.Server {
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		}
 		if call != "" {
-			send(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"index": 0, "id": "call-" + call, "type": "function", "function": map[string]any{"name": call, "arguments": args}}}}, nil)
+			id := "call-" + call
+			if strings.Contains(user, "native-scope-check") || strings.Contains(user, "1B-rework") || strings.Contains(user, "1B-verify-repeat") || strings.Contains(user, "desktop-research") || strings.Contains(user, "checkpoint-") || strings.Contains(user, "skill-matrix-") {
+				id = fmt.Sprintf("call-%s-%d", call, toolCount)
+			}
+			calls := []any{map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": call, "arguments": args}}}
+			if strings.Contains(user, `"request": "batch-discovery"`) && toolCount == 2 {
+				calls = append(calls, map[string]any{"index": 1, "id": "other-batch-call", "type": "function", "function": map[string]any{"name": tool("external_batch1_"), "arguments": "{}"}})
+			}
+			send(map[string]any{"role": "assistant", "tool_calls": calls}, nil)
 			send(map[string]any{}, "tool_calls")
 		} else {
 			send(map[string]any{"role": "assistant", "content": reply}, nil)
@@ -198,14 +559,13 @@ func TestNativeTeamGatewayIntegration(t *testing.T) {
 	testNativeTeam(t, true)
 }
 
-func testNativeTeam(t *testing.T, gateway bool) {
+func nativeFixture(t *testing.T, final, custom string, observers ...func(system, user, last string)) (*config.Config, *store.Store) {
 	t.Helper()
 	bridge, daemon := os.Getenv("DEERFLOW_TEST_BRIDGE"), os.Getenv("DEERFLOW_TEST_GO_DAEMON")
 	if bridge == "" || daemon == "" || testing.Short() {
 		t.Skip("set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_DAEMON")
 	}
-	final := "Final: Paris. " + strings.Repeat("核实依据。", 1000) // longer than a receipt excerpt
-	model := nativeModel(t, final)
+	model := nativeModel(t, final, observers...)
 	t.Cleanup(model.Close)
 
 	dir := t.TempDir()
@@ -219,6 +579,7 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: dangerous\n  session_cleanup_enabled: false\n" +
 		"models:\n  - name: fixture\n    provider: openai\n    model: fixture\n    api_key: fixture-only-key\n    base_url: " + model.URL + "/v1\n    context_window: 131072\n" +
 		"default_model: fixture\nsubagents:\n  enabled: false\nskills:\n  enabled: false\nsummarization:\n  enabled: false\nmemory:\n  enabled: false\n"
+	yaml = strings.Replace(yaml, "skills:\n  enabled: false", custom+"skills:\n  enabled: false", 1)
 	if err := os.WriteFile(daemonConfig, []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +605,14 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	return cfg, st
+}
+
+func testNativeTeam(t *testing.T, gateway bool) {
+	t.Helper()
+	final := "Final: Paris. " + strings.Repeat("核实依据。", 1000)
+	cfg, st := nativeFixture(t, final, "")
+	ws := cfg.Profiles["member"].Workspace
 	ctx := context.Background()
 	tm, err := st.CreateTeam(ctx, "native", "Native", "Answer with checked facts", []store.NewMember{{Name: "A", Profile: "member"}, {Name: "B", Profile: "member"}, {Name: "C", Profile: "member"}})
 	if err != nil {
@@ -301,15 +670,32 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		t.Fatalf("unconfirmed write not retained: %q %v", data, err)
 	}
 
-	// A delegates to B through the team tool, which needs no approval.
-	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-handoff", RequestKey: "handoff", Access: "review"})
+	// Explicit delegation passes through the same one-use approval channel.
+	approveDelegate := func(root string) bool {
+		jobs, _ := st.Jobs(ctx, tm.ID)
+		for _, j := range jobs {
+			if j.Root == root && j.Status == team.StatusWaitingInput {
+				if !strings.Contains(j.Permission, "send_member") {
+					t.Fatalf("unexpected permission: %s", j.Permission)
+				}
+				if j.Decision == "" {
+					if _, err := st.Decide(ctx, j.ID, "allow_once", j.ApprovalVersion); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true
+			}
+		}
+		return false
+	}
+	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "native-handoff", RequestKey: "handoff", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var task team.Task
 	until("the handoff task", func() bool {
 		task, _ = st.Task(ctx, root.ID)
-		return task.Status != team.StatusRunning
+		return !approveDelegate(root.ID) && task.Status != team.StatusWaitingInput && task.Status != team.StatusRunning
 	})
 	if task.Status != team.StatusCompleted || task.Answer.Kind != team.KindReceipt {
 		t.Fatalf("handoff task = %s, answer %+v", task.Status, task.Answer)
@@ -318,19 +704,23 @@ func testNativeTeam(t *testing.T, gateway bool) {
 		t.Fatalf("answer has %d of %d bytes", len(answer), len(final))
 	}
 	events, _ := st.Events(ctx, tm.ID, root.ID, 0, 500)
+	asked := 0
 	for _, e := range events {
 		if e.Status == team.StatusWaitingInput {
-			t.Fatalf("job %s waited for approval of a team tool", e.JobID)
+			asked++
 		}
 	}
+	if asked != 1 {
+		t.Fatalf("delegation approval count %d", asked)
+	}
 
-	nested, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "nested", Access: "review"})
+	nested, _, err := st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Chain(tm.ID), TeamID: tm.ID, Member: "A", Text: "native-nested", RequestKey: "nested", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	until("the nested handoff", func() bool {
 		task, err = st.Task(ctx, nested.ID)
-		return err == nil && task.Status != team.StatusRunning
+		return err == nil && !approveDelegate(nested.ID) && task.Status != team.StatusWaitingInput && task.Status != team.StatusRunning
 	})
 	if task.Status != team.StatusCompleted || task.Jobs != 5 || task.Answer == nil || result(*task.Answer) != "A accepted 42." {
 		t.Fatalf("nested status=%s jobs=%d answer=%+v", task.Status, task.Jobs, task.Answer)
@@ -609,21 +999,12 @@ func nativeUnconfirmedCancellation(t *testing.T, cfg *config.Config, st *store.S
 		t.Fatal(err)
 	}
 	defer client.Close()
-	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: teamID, Member: "C", Text: "Read the team context", RequestKey: "lost", Access: "review"})
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: teamID, Member: "C", Text: "Read the team context", RequestKey: "lost", Access: "edit", Target: "admitted-once.txt", WriteKey: "admitted-once.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	servers := []acp.MCPServer{{Name: "agent-team", Command: cfg.MCPCommand, Args: []string{"mcp", "--db", cfg.Database, "--team", teamID, "--member", j.MemberID, "--scope", j.ID}}}
-	sid, err := client.NewSession(ctx, profile.Workspace, servers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = client.SetTeamApproval(ctx, sid); err != nil {
-		t.Fatal(err)
-	}
-	if j, err = st.Freeze(ctx, j.ID, sid, "native-lost-admission"); err != nil {
-		t.Fatal(err)
-	}
+	j = testfixture.Freeze(t, ctx, client, cfg, st, j, "native-lost-admission")
+	sid := j.SessionID
 	if id, err := client.LookupPrompt(ctx, sid, j.ID); id != "" || err != nil {
 		t.Fatalf("unsubmitted key: %q, %v", id, err)
 	}
@@ -757,7 +1138,7 @@ description = "Remote gateway member"
 bridge = %q
 remote_url = %q
 token_env = %q
-permission = "deny"
+permission = "allow_always"
 start_timeout_seconds = 90
 `, filepath.Join(dir, "team-remote.sqlite3"), mcpAddr, mcpURL, bridge, gwURL, tokenEnv)
 	if err := os.WriteFile(tomlPath, []byte(tomlBody), 0o600); err != nil {
@@ -790,7 +1171,7 @@ start_timeout_seconds = 90
 	t.Cleanup(func() { stopNow(); haltNow(); <-done })
 
 	req, _, err := st.Enqueue(ctx, store.EnqueueRequest{
-		TeamID: tm.ID, Member: "A", Text: "native-remote-handoff", RequestKey: "remote-1", Access: "review",
+		Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "native-remote-handoff", RequestKey: "remote-1", Access: "review",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -816,14 +1197,9 @@ start_timeout_seconds = 90
 		t.Fatalf("remote answer = %q, want %q", answer, "Remote verified: "+final)
 	}
 
-	// The desktop changes only the profile permission while serve is running.
-	// Use the composer entry point without a file grant or a local workspace.
-	updated := strings.Replace(tomlBody, `permission = "deny"`, `permission = "allow_always"`, 1)
-	if err := os.WriteFile(tomlPath, []byte(updated), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Remote writes require an explicit grant, resolved only on the gateway.
 	root, err := st.Collaborate(ctx, tm.ID, "", "remote-files", store.CollaborationRequest{
-		Body: "gateway-files", MemberIDs: []string{req.MemberID},
+		Body: "gateway-files", MemberIDs: []string{req.MemberID}, Prepared: map[string]store.Prepared{req.MemberID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: req.MemberID, WriteFiles: []string{"reports/result.txt"}, ExtraTools: []string{"task_note"}}}}},
 	}, cfg.GrantKey)
 	if err != nil {
 		t.Fatal(err)
@@ -834,7 +1210,7 @@ start_timeout_seconds = 90
 			break
 		}
 	}
-	if err != nil || task.Status != team.StatusCompleted || task.Policy.Access != "tools" {
+	if err != nil || task.Status != team.StatusCompleted || task.Policy.Access != "review" {
 		t.Fatalf("gateway file task = %+v, %v\n%s", task, err, logs.String())
 	}
 	if data, err := os.ReadFile(filepath.Join(ws, "reports", "result.txt")); err != nil || string(data) != "edited" {
@@ -854,10 +1230,9 @@ start_timeout_seconds = 90
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The older gateway's dangerous policy handles task notes locally.
 	want := "write_file,edit_file,task_note"
-	if owner.ToolMode == "ask" {
-		want = "write_file,edit_file"
+	if owner.ToolMode != "team_tools" {
+		t.Fatalf("mode %s", owner.ToolMode)
 	}
 	if strings.Join(approved, ",") != want {
 		t.Fatalf("gateway approvals = %v", approved)

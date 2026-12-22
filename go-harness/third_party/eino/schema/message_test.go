@@ -157,7 +157,8 @@ func TestConcatMessage(t *testing.T) {
 					CompletionTokens: 15,
 					PromptTokens:     30,
 					PromptTokenDetails: PromptTokenDetails{
-						CachedTokens: 15,
+						CachedTokens:     15,
+						CacheWriteTokens: 12,
 					},
 					CompletionTokensDetails: CompletionTokensDetails{
 						ReasoningTokens: 8,
@@ -179,7 +180,8 @@ func TestConcatMessage(t *testing.T) {
 						CompletionTokens: 10,
 						PromptTokens:     20,
 						PromptTokenDetails: PromptTokenDetails{
-							CachedTokens: 10,
+							CachedTokens:     10,
+							CacheWriteTokens: 12,
 						},
 						CompletionTokensDetails: CompletionTokensDetails{
 							ReasoningTokens: 5,
@@ -201,7 +203,8 @@ func TestConcatMessage(t *testing.T) {
 						CompletionTokens: 15,
 						PromptTokens:     30,
 						PromptTokenDetails: PromptTokenDetails{
-							CachedTokens: 15,
+							CachedTokens:     15,
+							CacheWriteTokens: 8,
 						},
 						CompletionTokensDetails: CompletionTokensDetails{
 							ReasoningTokens: 8,
@@ -1252,6 +1255,164 @@ func TestConcatToolCalls(t *testing.T) {
 		assert.NoError(t, err)
 		assert.EqualValues(t, expectedToolCall, tc)
 	})
+
+	t.Run("extra_in_later_chunk", func(t *testing.T) {
+		givenToolCalls := []ToolCall{
+			{
+				Index: generic.PtrOf(0),
+				ID:    "tool_call_id_0",
+				Type:  "function",
+				Function: FunctionCall{
+					Name:      "tool_name_0",
+					Arguments: `{"arg0": "`,
+				},
+			},
+			{
+				Index: generic.PtrOf(1),
+				ID:    "tool_call_id_1",
+				Type:  "function",
+				Function: FunctionCall{
+					Name:      "tool_name_1",
+					Arguments: `{"arg1": 1}`,
+				},
+			},
+			{
+				Index: generic.PtrOf(0),
+				Function: FunctionCall{
+					Arguments: `value"}`,
+				},
+				Extra: map[string]any{
+					"signature": "sig_value",
+				},
+			},
+		}
+
+		expectedToolCalls := []ToolCall{
+			{
+				Index: generic.PtrOf(0),
+				ID:    "tool_call_id_0",
+				Type:  "function",
+				Function: FunctionCall{
+					Name:      "tool_name_0",
+					Arguments: `{"arg0": "value"}`,
+				},
+				Extra: map[string]any{
+					"signature": "sig_value",
+				},
+			},
+			{
+				Index: generic.PtrOf(1),
+				ID:    "tool_call_id_1",
+				Type:  "function",
+				Function: FunctionCall{
+					Name:      "tool_name_1",
+					Arguments: `{"arg1": 1}`,
+				},
+			},
+		}
+
+		tc, err := concatToolCalls(givenToolCalls)
+		assert.NoError(t, err)
+		assert.EqualValues(t, expectedToolCalls, tc)
+	})
+
+	t.Run("input_extra_not_modified", func(t *testing.T) {
+		extra0 := map[string]any{"signature": "sig_0"}
+		extra1 := map[string]any{"signature": "sig_1"}
+		givenToolCalls := []ToolCall{
+			{
+				Index: generic.PtrOf(0),
+				ID:    "tool_call_id",
+				Type:  "function",
+				Function: FunctionCall{
+					Name: "tool_name",
+				},
+				Extra: extra0,
+			},
+			{
+				Index: generic.PtrOf(0),
+				Function: FunctionCall{
+					Arguments: "call me please",
+				},
+				Extra: extra1,
+			},
+		}
+
+		tc, err := concatToolCalls(givenToolCalls)
+		assert.NoError(t, err)
+		assert.Len(t, tc, 1)
+		assert.EqualValues(t, map[string]any{"signature": "sig_0sig_1"}, tc[0].Extra)
+		assert.EqualValues(t, map[string]any{"signature": "sig_0"}, extra0)
+		assert.EqualValues(t, map[string]any{"signature": "sig_1"}, extra1)
+
+		tc[0].Extra["signature"] = "mutated"
+		assert.EqualValues(t, "sig_0", extra0["signature"])
+		assert.EqualValues(t, "sig_1", extra1["signature"])
+	})
+
+	t.Run("extra_string_fragments_concatenated", func(t *testing.T) {
+		givenToolCalls := []ToolCall{
+			{
+				Index: generic.PtrOf(0),
+				ID:    "tool_call_id",
+				Type:  "function",
+				Function: FunctionCall{
+					Name: "tool_name",
+				},
+				Extra: map[string]any{
+					"signature": "sig_part_0",
+				},
+			},
+			{
+				Index: generic.PtrOf(0),
+				Function: FunctionCall{
+					Arguments: "call me please",
+				},
+				Extra: map[string]any{
+					"signature": "_sig_part_1",
+				},
+			},
+			{
+				Index: generic.PtrOf(0),
+				Extra: map[string]any{
+					"signature": "_sig_part_2",
+				},
+			},
+		}
+
+		tc, err := concatToolCalls(givenToolCalls)
+		assert.NoError(t, err)
+		assert.Len(t, tc, 1)
+		assert.EqualValues(t, map[string]any{"signature": "sig_part_0_sig_part_1_sig_part_2"}, tc[0].Extra)
+	})
+
+	t.Run("incompatible_extra_types", func(t *testing.T) {
+		givenToolCalls := []ToolCall{
+			{
+				Index: generic.PtrOf(0),
+				ID:    "tool_call_id",
+				Type:  "function",
+				Function: FunctionCall{
+					Name: "tool_name",
+				},
+				Extra: map[string]any{
+					"signature": "sig_value",
+				},
+			},
+			{
+				Index: generic.PtrOf(0),
+				Function: FunctionCall{
+					Arguments: "call me please",
+				},
+				Extra: map[string]any{
+					"signature": 42,
+				},
+			},
+		}
+
+		_, err := concatToolCalls(givenToolCalls)
+		assert.ErrorContains(t, err, "failed to concat tool call extra")
+	})
 }
 
 func TestFormatMultiContent(t *testing.T) {
@@ -1363,6 +1524,73 @@ func TestFormatUserInputMultiContent(t *testing.T) {
 			assert.Equal(t, "", *out[0].Image.Base64Data)
 		}
 	})
+}
+
+func TestFormatDoesNotMutateTemplate(t *testing.T) {
+	makeStrPtr := func(s string) *string { return &s }
+	msg := &Message{
+		Role:    User,
+		Content: "hello {name}",
+		MultiContent: []ChatMessagePart{
+			{Type: ChatMessagePartTypeText, Text: "caption {id}"},
+			{Type: ChatMessagePartTypeImageURL, ImageURL: &ChatMessageImageURL{URL: "http://img/{id}.png"}},
+			{Type: ChatMessagePartTypeAudioURL, AudioURL: &ChatMessageAudioURL{URL: "http://audio/{id}.wav"}},
+			{Type: ChatMessagePartTypeVideoURL, VideoURL: &ChatMessageVideoURL{URL: "http://video/{id}.mp4"}},
+			{Type: ChatMessagePartTypeFileURL, FileURL: &ChatMessageFileURL{URL: "http://file/{id}.txt"}},
+		},
+		UserInputMultiContent: []MessageInputPart{
+			{Type: ChatMessagePartTypeText, Text: "user {id}"},
+			{Type: ChatMessagePartTypeImageURL, Image: &MessageInputImage{MessagePartCommon: MessagePartCommon{URL: makeStrPtr("http://uimg/{id}.png"), Base64Data: makeStrPtr("img-{id}")}}},
+			{Type: ChatMessagePartTypeAudioURL, Audio: &MessageInputAudio{MessagePartCommon: MessagePartCommon{URL: makeStrPtr("http://uaudio/{id}.wav"), Base64Data: makeStrPtr("audio-{id}")}}},
+			{Type: ChatMessagePartTypeVideoURL, Video: &MessageInputVideo{MessagePartCommon: MessagePartCommon{URL: makeStrPtr("http://uvideo/{id}.mp4"), Base64Data: makeStrPtr("video-{id}")}}},
+			{Type: ChatMessagePartTypeFileURL, File: &MessageInputFile{MessagePartCommon: MessagePartCommon{URL: makeStrPtr("http://ufile/{id}.txt"), Base64Data: makeStrPtr("file-{id}")}}},
+		},
+	}
+	first, err := msg.Format(context.Background(), map[string]any{"name": "a", "id": "1"}, FString)
+	assert.NoError(t, err)
+	second, err := msg.Format(context.Background(), map[string]any{"name": "b", "id": "2"}, FString)
+	assert.NoError(t, err)
+
+	assert.Equal(t, "hello {name}", msg.Content)
+	assert.Equal(t, "caption {id}", msg.MultiContent[0].Text)
+	assert.Equal(t, "user {id}", msg.UserInputMultiContent[0].Text)
+	assert.Equal(t, []string{"http://img/{id}.png", "http://audio/{id}.wav", "http://video/{id}.mp4", "http://file/{id}.txt"}, []string{msg.MultiContent[1].ImageURL.URL, msg.MultiContent[2].AudioURL.URL, msg.MultiContent[3].VideoURL.URL, msg.MultiContent[4].FileURL.URL})
+	assert.Equal(t, []string{"http://uimg/{id}.png", "img-{id}", "http://uaudio/{id}.wav", "audio-{id}", "http://uvideo/{id}.mp4", "video-{id}", "http://ufile/{id}.txt", "file-{id}"}, []string{*msg.UserInputMultiContent[1].Image.URL, *msg.UserInputMultiContent[1].Image.Base64Data, *msg.UserInputMultiContent[2].Audio.URL, *msg.UserInputMultiContent[2].Audio.Base64Data, *msg.UserInputMultiContent[3].Video.URL, *msg.UserInputMultiContent[3].Video.Base64Data, *msg.UserInputMultiContent[4].File.URL, *msg.UserInputMultiContent[4].File.Base64Data})
+	assert.NotSame(t, msg.MultiContent[1].ImageURL, first[0].MultiContent[1].ImageURL)
+	assert.NotSame(t, msg.UserInputMultiContent[1].Image, first[0].UserInputMultiContent[1].Image)
+	assert.Equal(t, "hello b", second[0].Content)
+	assert.Equal(t, "http://img/2.png", second[0].MultiContent[1].ImageURL.URL)
+	assert.Equal(t, "http://uimg/2.png", *second[0].UserInputMultiContent[1].Image.URL)
+	assert.Equal(t, "img-2", *second[0].UserInputMultiContent[1].Image.Base64Data)
+	assert.Equal(t, "http://img/1.png", first[0].MultiContent[1].ImageURL.URL)
+}
+
+func TestFormatSharedTemplateRace(t *testing.T) {
+	makeStrPtr := func(s string) *string { return &s }
+	msg := &Message{
+		Role: User,
+		MultiContent: []ChatMessagePart{
+			{Type: ChatMessagePartTypeImageURL, ImageURL: &ChatMessageImageURL{URL: "http://img/{id}.png"}},
+		},
+		UserInputMultiContent: []MessageInputPart{
+			{Type: ChatMessagePartTypeImageURL, Image: &MessageInputImage{MessagePartCommon: MessagePartCommon{URL: makeStrPtr("http://img/{id}.png")}}},
+		},
+	}
+	var wg sync.WaitGroup
+	for _, id := range []string{"0", "1", "2", "3", "4", "5", "6", "7"} {
+		wg.Add(1)
+		id := id
+		go func() {
+			defer wg.Done()
+			out, err := msg.Format(context.Background(), map[string]any{"id": id}, FString)
+			if assert.NoError(t, err) {
+				want := "http://img/" + id + ".png"
+				assert.Equal(t, want, out[0].MultiContent[0].ImageURL.URL)
+				assert.Equal(t, want, *out[0].UserInputMultiContent[0].Image.URL)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestConcatToolResults(t *testing.T) {
@@ -1759,7 +1987,7 @@ func TestConcatToolResults(t *testing.T) {
 		assert.Contains(t, err.Error(), "conflicting")
 		assert.Contains(t, err.Error(), "file")
 	})
-	
+
 	t.Run("same_chunk_text_merged", func(t *testing.T) {
 		chunks := []*ToolResult{
 			{
@@ -2176,6 +2404,20 @@ func TestConvToolOutputPartToMessageInputPart(t *testing.T) {
 		_, err := convToolOutputPartToMessageInputPart(toolPart)
 		assert.Error(t, err)
 		assert.ErrorContains(t, err, "file content is nil")
+	})
+
+	t.Run("tool search result part", func(t *testing.T) {
+		searchResult := &ToolSearchResult{Tools: []*ToolInfo{{Name: "get_weather"}}}
+		toolPart := ToolOutputPart{
+			Type:             ToolPartTypeToolSearchResult,
+			ToolSearchResult: searchResult,
+			Extra:            map[string]any{"search_key": "search_value"},
+		}
+		result, err := convToolOutputPartToMessageInputPart(toolPart)
+		assert.NoError(t, err)
+		assert.Equal(t, ChatMessagePartTypeToolSearchResult, result.Type)
+		assert.Equal(t, searchResult, result.ToolSearchResult)
+		assert.Equal(t, map[string]any{"search_key": "search_value"}, result.Extra)
 	})
 
 	t.Run("unknown type", func(t *testing.T) {

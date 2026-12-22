@@ -134,11 +134,12 @@ func run(args []string) (err error) {
 	hostCfg.DataDir = client.DataDirectory()
 	var importedMu sync.RWMutex
 	hostCfg.Manage = func(ctx context.Context, request localhost.ManagementRequest) (any, error) {
-		if request.Operation == "models.reload" {
+		if request.Operation == "models.reload" || request.Operation == "roles.reload" {
 			return handleModelsReload(ctx, request, configPath, explicit, startupDefaults, startupMaxConnections, hostCfg.MaxConnections, *acpRevision, &importedMu, &imported, client)
 		}
 		data, err := client.ManageLocal(ctx, request)
 		if err == nil && (request.Operation == "daemon.status" || request.Operation == "daemon.drain" || request.Operation == "daemon.resume") {
+			data.(map[string]any)["team_node_id"] = client.TeamNodeID()
 			data.(map[string]any)["diagnostics_log"] = diagnostic.Status()
 			data.(map[string]any)["acp_agents_revision"] = *acpRevision
 		}
@@ -196,9 +197,13 @@ func handleModelsReload(
 	imported *launch.ConfigSource,
 	client *deerflow.Client,
 ) (any, error) {
+	roles := request.Operation == "roles.reload"
 	for key := range request.Fields {
+		if roles && (key == "expectedAppliedRevision" || key == "savedRevision") {
+			continue
+		}
 		if key != "operation" && key != "expected_acp_agents_revision" {
-			return nil, &localhost.ManagementError{Code: "invalid_request", Message: "unsupported models.reload parameter: " + key}
+			return nil, &localhost.ManagementError{Code: "invalid_request", Message: "unsupported " + request.Operation + " parameter: " + key}
 		}
 	}
 	if raw, ok := request.Fields["expected_acp_agents_revision"]; ok {
@@ -213,6 +218,8 @@ func handleModelsReload(
 	if configPath == "" {
 		return nil, &localhost.ManagementError{Code: "restart_required", Message: "当前服务未使用配置文件，需要重启才能应用修改"}
 	}
+	importedMu.Lock()
+	defer importedMu.Unlock()
 	nextCfg := startupDefaults
 	nextMaxConnections := startupMaxConnections
 	nextImported, err := launch.ApplyConfig(configPath, &nextCfg, &nextMaxConnections, explicit)
@@ -225,10 +232,17 @@ func handleModelsReload(
 		return nil, &localhost.ManagementError{Code: "invalid_request", Message: "set DEERFLOW_MODEL or --model"}
 	}
 
-	importedMu.Lock()
-	defer importedMu.Unlock()
-	if nextMaxConnections != currentMaxConnections || imported.NonModelDigest == "" || nextImported.NonModelDigest != imported.NonModelDigest {
-		return nil, &localhost.ManagementError{Code: "restart_required", Message: "检测到非模型配置变更，需要等待任务完成后重启服务"}
+	if roles {
+		var expected, saved string
+		if json.Unmarshal(request.Fields["expectedAppliedRevision"], &expected) != nil || json.Unmarshal(request.Fields["savedRevision"], &saved) != nil || expected == "" || saved == "" {
+			return nil, &localhost.ManagementError{Code: "invalid_request", Message: "roles.reload requires expectedAppliedRevision and savedRevision"}
+		}
+		if imported.Revision != expected || nextImported.Revision != saved {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "配置修订已变化，请重新读取"}
+		}
+	}
+	if nextMaxConnections != currentMaxConnections || imported.HostRestartDigest == "" || nextImported.HostRestartDigest != imported.HostRestartDigest || roles && nextImported.ModelDigest != imported.ModelDigest || !roles && nextImported.RoleCatalogDigest != imported.RoleCatalogDigest {
+		return nil, &localhost.ManagementError{Code: "restart_required", Message: "检测到其他配置变更，需要统一应用配置"}
 	}
 	if err := client.ReloadModels(ctx, nextCfg); err != nil {
 		return nil, err
@@ -236,6 +250,8 @@ func handleModelsReload(
 	*imported = nextImported
 	return map[string]any{
 		"reloaded":        true,
+		"catalogRevision": client.TeamCatalogRevision(),
+		"roleRevisions":   client.TeamRoleRevisions(),
 		"config_revision": nextImported.Revision,
 		"default_model":   nextCfg.Model,
 		"model_count":     len(nextCfg.Models),

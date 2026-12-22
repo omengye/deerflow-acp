@@ -11,6 +11,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 	"io"
 	"net/http"
 	"strconv"
@@ -35,6 +37,7 @@ type Daemon struct {
 	// RefuseResume makes resume fail as the real daemon does for a run whose
 	// client MCP connection ended: the run stays waiting until cancelled.
 	RefuseResume string
+	BusyOnResume func() bool
 	// NoTeamMode rejects the team-controlled approval mode, like a daemon
 	// that predates it.
 	NoTeamMode bool
@@ -61,6 +64,8 @@ type session struct {
 	owner    *Conn
 	running  *Run
 	approval string
+	marker   acp.Marker
+	binding  acp.Binding
 }
 
 func (s *session) options() map[string]any {
@@ -308,6 +313,12 @@ func (c *Conn) serve() {
 				}})
 				return
 			}
+			if f.Method == acp.ExecutionResumeMethod && c.d.BusyOnResume != nil && c.d.BusyOnResume() {
+				c.send(map[string]any{"id": f.ID, "error": map[string]any{
+					"code": -32000, "message": "busy", "data": map[string]string{"kind": "session_busy"},
+				}})
+				return
+			}
 			result, code, msg := c.handle(f.Method, f.Params)
 			if code != 0 {
 				c.send(map[string]any{"id": f.ID, "error": map[string]any{"code": code, "message": msg}})
@@ -351,6 +362,13 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 		Prompt          []map[string]any `json:"prompt"`
 		Key             string           `json:"idempotencyKey"`
 		ExpectedVersion int64            `json:"expectedVersion"`
+		Meta            map[string]struct {
+			Marker acp.Marker `json:"teamSession"`
+		} `json:"_meta"`
+		acp.Marker
+		Selections                                        []acp.Selection
+		Selection                                         acp.Selection
+		StepPurpose, ArtifactRevision, ExpectedPlanDigest string
 	}
 	_ = json.Unmarshal(raw, &p)
 	switch method {
@@ -358,6 +376,7 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 		meta := map[string]any{}
 		if !d.NoExtensions {
 			meta["io.github.omengye.deerflow/extensions"] = map[string]any{
+				"team":             map[string]string{"capabilitiesMethod": "_deerflow/team/capabilities", "resolveMethod": "_deerflow/team/resolve", "bindingMethod": "_deerflow/team/binding", "discardMethod": "_deerflow/team/discard", "bindMethod": "_deerflow/team/bind"},
 				"promptSubmission": map[string]any{"version": 1, "lookupMethod": "_deerflow/prompts/lookup"},
 				"executions":       map[string]any{"version": 1, "getMethod": "_deerflow/executions/get", "resumeMethod": "_deerflow/executions/resume", "cancelMethod": "_deerflow/executions/cancel"},
 				"history":          map[string]any{"listMethod": "_deerflow/history/list"},
@@ -368,12 +387,79 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 			mcpCaps["http"] = map[string]any{}
 		}
 		return map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{}, "mcp": mcpCaps}}, "_meta": meta}, 0, ""
+	case "_deerflow/team/capabilities":
+		return map[string]any{"nodeId": "fake-node", "workspaceKey": team.Identity(p.Cwd), "storageDomain": "fake", "supportedScopes": []string{"readWorkspace", "writeFiles", "writeDirectories", "webTools", "extraTools", "delegateTo"}}, 0, ""
+	case "_deerflow/team/resolve":
+		var items []acp.Resolution
+		for _, in := range p.Selections {
+			items = append(items, fakeResolution(p.Cwd, in))
+		}
+		return map[string]any{"items": items}, 0, ""
+	case "_deerflow/team/discard":
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		s := d.sessions[p.SessionID]
+		if s == nil || s.owner != c || p.Scope == "" || s.marker != p.Marker {
+			return nil, -32602, "wrong owner"
+		}
+		for _, run := range d.runs {
+			if run.Session == s.id {
+				return nil, -32602, "session was used"
+			}
+		}
+		delete(d.sessions, s.id)
+		return map[string]any{"sessionId": s.id, "discarded": true}, 0, ""
+	case "_deerflow/team/bind", "_deerflow/team/binding":
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for _, s := range d.sessions {
+			if s.marker.Scope != p.Scope || s.marker.Request != p.Request || p.SessionID != "" && p.SessionID != s.id {
+				continue
+			}
+			if method == "_deerflow/team/binding" {
+				if p.Proof != s.marker.Proof {
+					return nil, -32602, "wrong owner"
+				}
+				return s.binding, 0, ""
+			}
+			res := fakeResolution(s.cwd, p.Selection)
+			if s.owner != c || res.PlanDigest != p.ExpectedPlanDigest {
+				return nil, -32602, "binding mismatch"
+			}
+			res.Effective.Purpose = p.StepPurpose
+			res.Effective.Artifact = p.ArtifactRevision
+			s.approval = res.Effective.ApprovalMode
+			s.binding = acp.Binding{Resolution: res, SessionID: s.id, Scope: p.Scope, ID: "binding-" + s.id, Digest: team.Identity(s.id, res.PlanDigest), Resource: "resource-" + s.id, Version: 2, Valid: true}
+			return s.binding, 0, ""
+		}
+		return nil, -32002, "session missing"
 	case "session/new":
 		d.mu.Lock()
 		s := &session{id: d.id("s"), cwd: p.Cwd, mcp: p.MCP, owner: c, approval: "ask"}
+		s.marker = p.Meta[acp.ExtensionsMetaKey].Marker
+		s.binding = acp.Binding{SessionID: s.id, Scope: s.marker.Scope, Version: 1}
+		out := s.options()
+		if s.marker.Scope != "" {
+			if d.NoTeamMode {
+				d.mu.Unlock()
+				return map[string]any{"sessionId": "unmanaged"}, 0, ""
+			}
+			for _, existing := range d.sessions {
+				if existing.marker.Scope == s.marker.Scope {
+					if existing.marker != s.marker {
+						d.mu.Unlock()
+						return nil, -32602, "owner mismatch"
+					}
+					s = existing
+					s.owner = c
+					break
+				}
+			}
+
+			out["_meta"] = map[string]any{acp.ExtensionsMetaKey: map[string]any{"teamSession": map[string]any{"scopeId": s.marker.Scope, "executionKind": s.marker.Kind, "bindRequestId": s.marker.Request, "configVersion": 1, "managed": true}}}
+		}
 		d.sessions[s.id] = s
 		d.mu.Unlock()
-		out := s.options()
 		out["sessionId"] = s.id
 		return out, 0, ""
 	case "session/set_config_option":
@@ -402,6 +488,9 @@ func (c *Conn) handle(method string, raw json.RawMessage) (any, int, string) {
 		}
 		if s.owner != nil && s.owner != c {
 			return nil, -32603, "session is attached elsewhere"
+		}
+		if s.marker != p.Meta[acp.ExtensionsMetaKey].Marker {
+			return nil, -32602, "owner mismatch"
 		}
 		s.owner, s.mcp = c, p.MCP
 		return s.options(), 0, ""
@@ -544,10 +633,23 @@ func (c *Conn) resume(sessionID, runID string, version int64) (any, int, string)
 	}
 	reason := script(r)
 	r.finish(reason)
+	if reason == "wait_meta" || reason == "wait_without_meta" {
+		return r.waitResult(reason), 0, ""
+	}
 	if r.Interrupted() {
 		return nil, -32603, "connection closed"
 	}
 	return map[string]any{"stopReason": reason}, 0, ""
+}
+
+func (r *Run) waitResult(reason string) map[string]any {
+	out := map[string]any{"stopReason": "end_turn"}
+	if reason == "wait_meta" {
+		r.d.mu.Lock()
+		defer r.d.mu.Unlock()
+		out["_meta"] = map[string]any{acp.ExtensionsMetaKey: map[string]any{"execution": acp.Execution{RunID: r.ID, SessionID: r.Session, Status: "waiting_input", Version: r.Version, Resumable: true}}}
+	}
+	return out
 }
 
 func (r *Run) finish(reason string) {
@@ -558,6 +660,8 @@ func (r *Run) finish(reason string) {
 		return
 	}
 	switch reason {
+	case "wait_meta", "wait_without_meta":
+		r.Status = "waiting_input"
 	case "end_turn":
 		r.Status = "completed"
 	case "cancelled":
@@ -579,7 +683,13 @@ func (r *Run) finish(reason string) {
 	// Like the Bridge, only a session/prompt turn reports idle; a resumed
 	// execution answers its extension request instead.
 	if !resumed {
-		conn.update(r.Session, map[string]any{"sessionUpdate": "state_update", "state": "idle", "stopReason": reason})
+		idle := map[string]any{"sessionUpdate": "state_update", "state": "idle", "stopReason": reason}
+		if reason == "wait_meta" || reason == "wait_without_meta" {
+			for key, v := range r.waitResult(reason) {
+				idle[key] = v
+			}
+		}
+		conn.update(r.Session, idle)
 	}
 }
 
@@ -704,6 +814,7 @@ func (r *Run) Permission(title string, path ...string) string {
 		"sessionId": r.Session, "title": title,
 		"options": []map[string]string{{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, {"optionId": "always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
 	}
+	params["_meta"] = r.approvalMeta(title, "", "", path)
 	if len(path) > 0 {
 		params["subject"] = map[string]any{"type": "tool_call", "toolCall": map[string]any{"title": title, "rawInput": map[string]string{"path": path[0]}}}
 	}
@@ -729,7 +840,7 @@ func (r *Run) MCPPermission(title, server, tool string) string {
 	params := map[string]any{
 		"sessionId": r.Session, "title": title,
 		"options": []map[string]string{{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
-		"_meta":   map[string]any{"io.github.omengye.deerflow/extensions": map[string]string{"mcpServer": server, "mcpTool": tool}},
+		"_meta":   r.approvalMeta(title, server, tool, nil),
 	}
 	raw, ok := r.conn.request("session/request_permission", params)
 	if !ok {
@@ -835,4 +946,29 @@ func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		clone.Header.Set(hdr.Name, hdr.Value)
 	}
 	return h.base.RoundTrip(clone)
+}
+func fakeResolution(cwd string, in acp.Selection) acp.Resolution {
+	mode := "team_controlled"
+	if in.Writes() || len(in.WebTools)+len(in.DelegateTo) > 0 {
+		mode = "team_tools"
+	}
+	model := in.Model
+	if model == "" {
+		model = "fake"
+	}
+	raw, _ := json.Marshal(in)
+	return acp.Resolution{Effective: acp.Effective{NodeID: "fake-node", WorkspaceKey: team.Identity(cwd), Role: in.Role, RoleRevision: "role", Model: model, RouteRevision: "route", ReasoningEffort: in.ReasoningEffort, ApprovalMode: mode, ExecutionKind: in.ExecutionKind}, PlanDigest: team.Identity(string(raw), cwd)}
+}
+
+func (r *Run) approvalMeta(op, server, tool string, path []string) map[string]any {
+	r.d.mu.Lock()
+	defer r.d.mu.Unlock()
+	b := r.d.sessions[r.Session].binding
+	id := r.d.id("approval")
+	m := map[string]any{"bindingId": b.ID, "resourceIdentity": b.Resource, "approvalId": id, "executionRunId": r.ID, "configVersion": b.Version, "toolCallId": "call" + id, "operation": op, "argumentsDigest": "args" + id, "trustedBuiltin": server == "", "mcpServer": server, "mcpTool": tool}
+	if len(path) > 0 {
+		m["normalizedTarget"] = path[0]
+		m["expectedFileVersion"] = "v1"
+	}
+	return map[string]any{acp.ExtensionsMetaKey: m}
 }

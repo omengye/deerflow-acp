@@ -283,7 +283,13 @@ fn rewrite_message_workspace(
     };
     if !matches!(
         request.method.as_ref(),
-        "session/new" | "session/load" | "session/resume" | "session/list" | "session/fork"
+        "session/new"
+            | "session/load"
+            | "session/resume"
+            | "session/list"
+            | "session/fork"
+            | "_deerflow/team/capabilities"
+            | "_deerflow/team/resolve"
     ) {
         return Ok(());
     }
@@ -402,6 +408,18 @@ mod tests {
             return None;
         };
         params.get("cwd").and_then(serde_json::Value::as_str)
+    }
+
+    #[test]
+    fn team_probes_use_gateway_workspace() {
+        for method in ["_deerflow/team/capabilities", "_deerflow/team/resolve"] {
+            let mut frame = session_request(method, "/client");
+            rewrite_workspace(&mut frame, "/gateway").unwrap();
+            assert_eq!(cwd(&frame), Some("/gateway"));
+        }
+        let mut frame = session_request("_deerflow/team/bind", "/client");
+        rewrite_workspace(&mut frame, "/gateway").unwrap();
+        assert_eq!(cwd(&frame), Some("/client"));
     }
 
     #[test]

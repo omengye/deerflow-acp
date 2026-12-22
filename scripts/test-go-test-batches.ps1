@@ -18,7 +18,7 @@ foreach ($size in @(0, 1, 32, 33, 266)) {
     $batches = @(Get-GoTestBatches -Names $names)
     $flattened = @($batches | ForEach-Object { $_.Names })
     Assert-Batch (($flattened -join ',') -ceq ($names -join ',')) "Inventory changed at size $size"
-    Assert-Batch ($batches.Count -eq [Math]::Max(1, [Math]::Ceiling($size / 32))) "Wrong batch count at $size"
+    Assert-Batch ($batches.Count -eq [Math]::Ceiling($size / 32)) "Wrong batch count at $size"
     foreach ($batch in $batches) {
         Assert-Batch ($batch.Names.Count -le 32) 'Oversized batch'
         $pattern = Get-GoTestPattern -Names $batch.Names
@@ -83,7 +83,10 @@ function go {
     if ($args[0] -eq 'version') { 'go version fixture'; return }
     if ($args[0] -eq 'list') { 'fixture/pkg'; return }
     $fixtureTests = if ($batchFixtureState.mode -eq 'race') { 'TestSkillConcurrent'; 'TestTwo' } else { 'TestOne'; 'TestTwo' }
-    if ($args -contains '-list=^(Test|Example|Fuzz)') { $fixtureTests; "ok`tfixture/pkg`t0.01s"; return }
+    if ($args -contains '-list=^(Test|Example|Fuzz)') {
+        if ($batchFixtureState.mode -eq 'empty') { '? fixture/pkg [no test files]'; return }
+        $fixtureTests; "ok`tfixture/pkg`t0.01s"; return
+    }
     Assert-Batch ((Get-Location).Path -eq (Join-Path $fixture 'go-harness')) 'Runner used wrong module directory'
     Assert-Batch ($args -contains '-p=1' -and $args -contains '-count=1' -and $args -contains '-json') 'Runner lost serial uncached JSON flags'
     $pattern = (($args | Where-Object { $_ -like '-run=*' }) -replace '^-run=', '')
@@ -119,6 +122,10 @@ try {
     $manifestPath = @(Get-ChildItem (Join-Path $fixture '.build-cache/go-tests') -Filter manifest.json -Recurse)[0].FullName
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     Assert-Batch ($manifest.status -eq 'passed' -and $manifest.packages[0].batches[1].results.TestTwo -eq 'skip') 'Manifest lost skip evidence'
+    $batchFixtureState.mode = 'empty'
+    $batchFixtureState.invocations.Clear()
+    & $entry
+    Assert-Batch ($batchFixtureState.invocations.Count -eq 0) 'Empty package triggered a second go test'
     foreach ($case in @(@('missing', 'Missing'), @('failed_test', 'Go test failed'), @('duplicate', 'Duplicate'), @('exit', 'failed (exit 42)'))) {
         $batchFixtureState.mode = $case[0]
         Assert-BatchFailure { & $entry -BatchSize 1 } $case[1]

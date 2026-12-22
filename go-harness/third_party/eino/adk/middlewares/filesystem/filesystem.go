@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -536,7 +535,7 @@ type typedFilesystemMiddleware[M adk.MessageType] struct {
 	additionalTools       []tool.BaseTool
 }
 
-func (m *typedFilesystemMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.ChatModelAgentContext[M]) (context.Context, *adk.ChatModelAgentContext[M], error) {
+func (m *typedFilesystemMiddleware[M]) BeforeAgent(ctx context.Context, runCtx *adk.TypedChatModelAgentContext[M]) (context.Context, *adk.TypedChatModelAgentContext[M], error) {
 	if runCtx == nil {
 		return ctx, runCtx, nil
 	}
@@ -1126,6 +1125,7 @@ func newGlobTool(fs filesystem.Backend, name string, desc string) (tool.BaseTool
 		for _, fi := range infos {
 			paths = append(paths, fi.Path)
 		}
+		sort.Strings(paths)
 		return strings.Join(paths, "\n"), nil
 	})
 }
@@ -1229,7 +1229,10 @@ func newGrepTool(fs filesystem.Backend, name string, desc string) (tool.BaseTool
 		}
 
 		sort.SliceStable(matches, func(i, j int) bool {
-			return filepath.Base(matches[i].Path) < filepath.Base(matches[j].Path)
+			if matches[i].Path != matches[j].Path {
+				return matches[i].Path < matches[j].Path
+			}
+			return matches[i].Line < matches[j].Line
 		})
 
 		switch input.OutputMode {

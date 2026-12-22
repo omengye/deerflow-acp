@@ -1,0 +1,91 @@
+package store
+
+import (
+	"testing"
+
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
+)
+
+func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
+	job := team.Job{TeamID: "team", MemberID: "dev", SessionID: "session", ScopeID: "scope", RunID: "run", ToolKey: "node"}
+	scope := Scope{
+		Kind: "work", Ceiling: "allow_always", Connection: job.ToolKey,
+		Member:  team.Member{ID: job.MemberID, TeamID: job.TeamID, Seat: "worker"},
+		Grant:   team.Grant{MemberID: job.MemberID, WriteFiles: []string{"docs/plan.md"}},
+		Binding: acp.Binding{Valid: true, Scope: job.ScopeID, SessionID: job.SessionID, ID: "binding", Version: 1, Resource: "resource"},
+	}
+	req := acp.PermissionRequest{SessionID: job.SessionID}
+	m := &req.Meta.DeerFlow
+	m.BindingID, m.ConfigVersion, m.ResourceIdentity = scope.Binding.ID, scope.Binding.Version, scope.Binding.Resource
+	m.ToolCallID, m.ApprovalID, m.ArgumentsDigest, m.ExecutionRunID = "call", "approval", "args", job.RunID
+	m.TrustedBuiltin, m.Operation, m.NormalizedTarget, m.ExpectedFileVersion = true, "write_file", "docs/plan.md", "v"
+	check := func(want string) {
+		t.Helper()
+		if got := authorization(scope, job, &req); got != want {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+	}
+	check("allow_always")
+	m.RequiresHuman = true
+	check("ask")
+	m.NormalizedTarget = "docs/other.md"
+	check("deny")
+	m.RequiresHuman = false
+	check("deny")
+	m.NormalizedTarget = "docs/plan.md"
+	scope.Member.Seat = "reviewer"
+	check("deny")
+	scope.Purpose = "work"
+	scope.Binding.Effective.Purpose = "work"
+	check("allow_always")
+	for _, step := range []string{"review", "fact_check"} {
+		scope.Purpose = step
+		scope.Binding.Effective.Purpose = step
+		check("deny")
+	}
+	scope.Purpose = ""
+	scope.Binding.Effective.Purpose = ""
+	scope.Member.Seat = "worker"
+	m.Operation = "web_search"
+	check("deny")
+	m.Operation = "write_file"
+	scope.Grant.WriteFiles = nil
+	check("deny")
+
+	// The inherited workspace covers valid file paths only. It does
+	// not change the policy ceiling, role, version or tool requirements.
+	scope.Grant.WriteDirectories = []string{"."}
+	for _, path := range []string{"README.md", "src/nested/main.go"} {
+		m.NormalizedTarget = path
+		check("allow_always")
+	}
+	for _, path := range []string{"", ".", "/elsewhere", "../outside", "src/../outside", "C:/other", "dir\\file"} {
+		m.NormalizedTarget = path
+		check("deny")
+	}
+	m.NormalizedTarget = "src/nested/main.go"
+	for _, limit := range []string{"deny", "ask", "allow_always"} {
+		scope.Ceiling = limit
+		check(limit)
+	}
+	m.RequiresHuman = true
+	check("ask")
+	m.RequiresHuman = false
+	m.ExpectedFileVersion = ""
+	check("deny")
+	m.ExpectedFileVersion = "v"
+	scope.Member.Seat = "reviewer"
+	check("deny")
+	scope.Member.Seat = "worker"
+	for _, op := range []string{"web_search", "web_fetch", "bash", "delete_path"} {
+		m.Operation = op
+		check("deny")
+	}
+	m.TrustedBuiltin, m.MCPServer, m.MCPTool = false, "reports", "publish"
+	check("deny")
+	scope.Grant.MCPServers = []string{"reports"}
+	check("allow_always")
+	m.MCPServer = "spoof"
+	check("deny")
+}

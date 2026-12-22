@@ -15,7 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
+
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -94,12 +94,6 @@ var errHTTPMCPDisabled = errors.New("member daemon does not support streamable H
 // teamServer names the team tool server in member sessions.
 const teamServer = "agent-team"
 
-// The origin comes from the daemon's bound MCP tool.
-func isTeamTool(req *acp.PermissionRequest) bool {
-	origin := req.Meta.DeerFlow
-	return origin.MCPServer == teamServer && slices.Contains(tools.Names, origin.MCPTool)
-}
-
 // BridgeDialer starts `deerflow-acp --protocol v2` for a profile.
 func BridgeDialer(cfg *config.Config) Dialer {
 	return bridgeDial(cfg, nil)
@@ -107,6 +101,21 @@ func BridgeDialer(cfg *config.Config) Dialer {
 
 func (s *Service) bridgeDialer() Dialer {
 	return bridgeDial(s.cfg, s.effectiveMCPURL)
+}
+
+func InspectProfile(ctx context.Context, cfg *config.Config, p config.Profile) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.StartTimeout())
+	defer cancel()
+	client, err := BridgeDialer(cfg)(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Close()
+	cwd := p.Workspace
+	if cwd == "" {
+		cwd = "/remote"
+	}
+	return client.TeamCapabilities(ctx, cwd)
 }
 
 func bridgeDial(cfg *config.Config, resolveMCPURL func(config.Profile) string) Dialer {
@@ -120,6 +129,7 @@ func bridgeDial(cfg *config.Config, resolveMCPURL func(config.Profile) string) D
 			if err != nil {
 				return nil, err
 			}
+			defer f.Close() // The child inherits the log handle when it starts.
 			stderr = f
 		}
 		dir := p.Workspace
@@ -520,17 +530,9 @@ func (s *Service) mcpServers(m team.Member, p config.Profile, scope string) []ac
 	return []acp.MCPServer{{Type: "stdio", Name: teamServer, Command: s.cfg.MCPCommand, Args: args}}
 }
 
-// session attaches the conversation of a task scope on this connection. The
-// scope's first job starts in team-controlled mode. Later jobs must find
-// the mode frozen for that specific scope. A conversation that is gone
-// is never replaced, since its earlier turns cannot be recovered.
-func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.Profile, owner team.Job) (string, error) {
-	sessionID, scope := owner.SessionID, owner.ID
+func (s *Service) session(ctx context.Context, c *conn, p config.Profile, owner team.Job, sc *store.Scope, w *team.WorkspaceIdentity) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if sessionID != "" && c.open[sessionID] {
-		return sessionID, nil
-	}
 	if timeout := p.StartTimeout(); timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -541,35 +543,10 @@ func (s *Service) session(ctx context.Context, c *conn, m team.Member, p config.
 			return "", team.Invalid("成员工作目录不可用，请检查路径 %s", p.Workspace)
 		}
 	}
-	if p.UsesHTTPMCP(s.cfg) && !c.client.SupportsHTTPMCP() {
+	if sc.Kind == "work" && (p.UsesHTTPMCP(s.cfg) || len(p.ExternalMCP) > 0) && !c.client.SupportsHTTPMCP() {
 		return "", errHTTPMCPDisabled
 	}
-	cwd := p.Workspace
-	if cwd == "" {
-		cwd = "/remote"
-	}
-	servers := s.mcpServers(m, p, scope)
-	if sessionID != "" {
-		err := c.client.ResumeSession(ctx, sessionID, cwd, servers, owner.ToolMode)
-		if err == nil {
-			c.open[sessionID] = true
-			return sessionID, nil
-		}
-		if errors.Is(err, acp.ErrTeamMode) {
-			_ = c.client.CloseSession(ctx, sessionID)
-		}
-		return "", err
-	}
-	id, err := c.client.NewSession(ctx, cwd, servers)
-	if err != nil {
-		return "", err
-	}
-	if err = c.client.SetTeamApproval(ctx, id); err != nil {
-		_ = c.client.CloseSession(ctx, id)
-		return "", fmt.Errorf("isolated session requires team-controlled approval: %w", err)
-	}
-	c.open[id] = true
-	return id, nil
+	return s.managed(ctx, c, p, owner, sc, w)
 }
 
 // release detaches an idle task conversation so the desktop can open it.

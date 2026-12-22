@@ -43,7 +43,7 @@ type commandSecretSchema struct {
 	Script         string                     `json:"script,omitempty" jsonschema:"description=Shell script only when the host explicitly enables scripts; do not combine with executable"`
 	TimeoutSeconds int64                      `json:"timeout_seconds,omitempty" jsonschema:"description=Optional shorter execution timeout; zero uses host policy"`
 	Secrets        map[string]string          `json:"secrets,omitempty" jsonschema_description:"Optional map from environment variable to vault secret name, for example {GITHUB_TOKEN: GITHUB_TOKEN}. A string secret becomes the variable value; a file secret becomes the path of a private file. Reference secrets only through these variables and never paste values into commands. Known values in output appear as [secret:NAME]."`
-	SecretOut      bool                       `json:"secret_out,omitempty" jsonschema_description:"Set DEERFLOW_SECRET_OUT to a private directory. After the command ends, each file written there and named like a secret (for example $DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
+	SecretOut      bool                       `json:"secret_out,omitempty" jsonschema_description:"Omit when only using existing secrets. Enable only to save a new or refreshed secret via the private DEERFLOW_SECRET_OUT directory. After the command ends, each file written there and named like a secret (for example $DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
 }
 
 type powerShellCommandInput struct {
@@ -56,7 +56,7 @@ type powerShellSecretInput struct {
 	Script         string                     `json:"script" jsonschema:"description=Nonempty PowerShell script to execute in the workspace; use PowerShell syntax"`
 	TimeoutSeconds int64                      `json:"timeout_seconds,omitempty" jsonschema:"description=Optional shorter execution timeout; zero uses host policy"`
 	Secrets        map[string]string          `json:"secrets,omitempty" jsonschema_description:"Optional map from environment variable to vault secret name, for example {GITHUB_TOKEN: GITHUB_TOKEN}. A string secret becomes the variable value; a file secret becomes the path of a private file. Reference secrets only through these variables and never paste values into commands. Known values in output appear as [secret:NAME]. In PowerShell read them as $env:NAME."`
-	SecretOut      bool                       `json:"secret_out,omitempty" jsonschema_description:"Set DEERFLOW_SECRET_OUT to a private directory. After the command ends, each file written there and named like a secret (for example $env:DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
+	SecretOut      bool                       `json:"secret_out,omitempty" jsonschema_description:"Omit when only using existing secrets. Enable only to save a new or refreshed secret via the private DEERFLOW_SECRET_OUT directory. After the command ends, each file written there and named like a secret (for example $env:DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
 }
 
 type commandTool struct {
@@ -222,7 +222,10 @@ func (t *commandTool) InvokableRun(ctx context.Context, args string, _ ...tool.O
 	if err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}
-	result, report, runErr := ExecuteWithSecrets(ctx, t.backend, in.request(), SecretRequest{Credential: in.Credential, Vault: t.vault, Bindings: in.Secrets, WriteBack: in.SecretOut, Actor: t.info.Name})
+	result, report, runErr := ExecuteWithSecrets(ctx, t.backend, in.request(), SecretRequest{
+		Credential: in.Credential, Vault: t.vault, Bindings: in.Secrets, WriteBack: in.SecretOut,
+		Actor: t.info.Name, Writable: secrets.WriteBackFilter(ctx),
+	})
 	data, marshalErr := json.Marshal(commandOutput{CommandSnapshot: result, Secrets: report})
 	output := string(data)
 	if err := errors.Join(runErr, marshalErr); err != nil {

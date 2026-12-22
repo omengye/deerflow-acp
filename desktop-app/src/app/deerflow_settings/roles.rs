@@ -5,6 +5,7 @@ use super::*;
 pub(super) const NAME_PATH: &str = "/subagents/custom_agents";
 const BUILTINS: &[&str] = &["general-purpose", "bash"];
 const KEYS: &[&str] = &[
+    "usage",
     "description",
     "system_prompt",
     "model",
@@ -161,6 +162,17 @@ impl RoleEditor {
                 crate::i18n::label("deerflow.roles.instructions_default")
             },
             Kind::Multiline,
+        );
+        add(
+            "usage",
+            crate::i18n::label("deerflow.roles.usage"),
+            crate::i18n::label("deerflow.roles.usage_hint"),
+            Kind::OptionalChoice(&[
+                ("", "common.inherit"),
+                ("shared", "deerflow.roles.shared"),
+                ("team_only", "deerflow.roles.team_only"),
+                ("subagent_only", "deerflow.roles.subagent_only"),
+            ]),
         );
         add(
             "model",
@@ -566,7 +578,11 @@ mod tests {
             name: "bash".into(),
         };
         let fields = editor.fields(&doc);
-        assert_eq!(fields.len(), 11);
+        assert_eq!(fields.len(), 12);
+        assert!(fields.iter().any(|field| {
+            field.path == "/subagents/agents/bash/usage"
+                && matches!(field.kind, Kind::OptionalChoice(_))
+        }));
         assert!(fields.iter().all(|field| !field.path.ends_with("/max_turns")));
         assert!(!fields.iter().any(|field| matches!(field.kind, Kind::Json)));
         assert!(

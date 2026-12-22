@@ -40,6 +40,7 @@ type Message struct {
 }
 
 type Session struct {
+	SessionSelection
 	ID               string    `json:"id"`
 	CWD              string    `json:"cwd"`
 	Title            string    `json:"title,omitempty"`
@@ -69,8 +70,10 @@ type RetentionPolicy struct {
 }
 
 type RunRequest struct {
-	Session Session
-	RunID   string
+	RoleSkills []string    `json:"-"`
+	RoleTools  *ToolPolicy `json:"-"`
+	Session    Session
+	RunID      string
 	// RootBudgetID binds this logical execution and its delegated work to the
 	// host-owned durable budget. Callers cannot supply a new policy on resume.
 	RootBudgetID string
@@ -178,16 +181,27 @@ type PermissionRequest struct {
 	MCPTool   string `json:"mcpTool,omitempty"`
 	// OnceOnly limits the live prompt without changing persisted request identity.
 	OnceOnly bool `json:"-"`
+	// CanRefreshSecrets is set only by the live permission broker. It permits
+	// offering a separate, binding-limited grant instead of blanket approval.
+	CanRefreshSecrets bool `json:"-"`
+	// Offered only on eligible foreground requests from the local desktop.
+	CanRememberWorkspace bool `json:"-"`
+	RequiresHuman        bool `json:"requiresHuman,omitempty"`
 }
 
 type PermissionDecision string
 
 const (
-	AllowOnce           PermissionDecision = "allow_once"
-	AllowAlways         PermissionDecision = "allow_always"
-	RejectOnce          PermissionDecision = "reject_once"
-	RejectAlways        PermissionDecision = "reject_always"
-	PermissionCancelled PermissionDecision = "cancelled"
+	AllowOnce          PermissionDecision = "allow_once"
+	AllowAlways        PermissionDecision = "allow_always"
+	AllowSecretRefresh PermissionDecision = "allow_secret_refresh"
+	// These describe live user choices only. The broker converts them into
+	// the existing per-call decisions before handing them to the engine.
+	AllowWorkspace              PermissionDecision = "allow_workspace"
+	AllowWorkspaceSecretRefresh PermissionDecision = "allow_workspace_secret_refresh"
+	RejectOnce                  PermissionDecision = "reject_once"
+	RejectAlways                PermissionDecision = "reject_always"
+	PermissionCancelled         PermissionDecision = "cancelled"
 )
 
 type PermissionHandler func(context.Context, PermissionRequest) (PermissionDecision, error)

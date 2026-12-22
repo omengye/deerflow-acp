@@ -91,8 +91,10 @@ func (p *peer) close(err error) {
 		p.err = err
 		p.mu.Unlock()
 		close(p.done)
-		_ = p.reader.Close()
+		// Signal EOF first. On Windows closing a pipe reader can wait for a
+		// synchronous read whose writer is still waiting for our input.
 		_ = p.writer.Close()
+		_ = p.reader.Close()
 	})
 }
 

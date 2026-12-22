@@ -161,6 +161,24 @@ func (s *smoke) route() {
 	s.waku.rpc(obj{"type": "closeSession"}, session, runtime)
 	s.log("Waku selected alternate model endpoint and credential", obj{})
 }
+func (s *smoke) runLegacyMCP() {
+	s.startWaku(uuid(), "waku-legacy-mcp")
+	s.configure(true)
+	s.waku.deerflow("start")
+	s.settled()
+	a := s.acp("acp-legacy-mcp")
+	state := filepath.Join(s.workspace, "legacy-mcp-fixture")
+	server := obj{"name": "desktop-fixture", "command": s.executable, "args": []any{"--mcp-fixture"},
+		"env": []any{obj{"name": "ACP_MCP_FIXTURE_STATE", "value": state}}}
+	response := a.call("session/new", obj{"cwd": s.workspace, "mcpServers": []any{server}})
+	need(!exists(state+".pid"), "legacy configuration launched an unlisted MCP executable")
+	failure, _ := response["error"].(obj)
+	data, _ := failure["data"].(obj)
+	need(failure["code"] == float64(-32602) && data["kind"] == "mcp_launch_denied", "expected MCP launch denial, got %v", response)
+	session := str(a.rpc("session/new", obj{"cwd": s.workspace, "mcpServers": []any{}})["sessionId"])
+	a.rpc("session/close", obj{"sessionId": session})
+	s.log("Legacy MCP without an allowlist rejects client executables and accepts ordinary sessions", obj{})
+}
 func (s *smoke) mcp(a *acpClient) {
 	effect := filepath.Join(s.workspace, "client-mcp-effect.txt")
 	secret := uuid()
@@ -250,12 +268,20 @@ func (s *smoke) startChat(session string, cursor any) (string, any) {
 		skill = skill || object(object(v)["function"])["name"] == "skill"
 	}
 	need(skill, "bundled skills not exposed")
+	// Single-user extraction runs after turnFinished. A late request from a
+	// previous chat (including the clipboard fixture) cannot satisfy this check.
 	extraction := false
-	for _, r := range s.fake.since(start) {
-		// The tracked Generate API now consumes a stream for memory extraction.
-		for _, v := range array(r["messages"]) {
-			m := object(v)
-			extraction = extraction || (m["role"] == "system" && strings.Contains(messageText(m), "Extract only durable facts"))
+	deadline := time.Now().Add(10 * time.Second)
+	for !extraction && time.Now().Before(deadline) {
+		for _, r := range s.fake.since(start) {
+			messages := array(r["messages"])
+			if len(messages) >= 2 && strings.Contains(messageText(object(messages[0])), "Extract only durable facts") && strings.Contains(messageText(object(messages[1])), marker) {
+				extraction = true
+				break
+			}
+		}
+		if !extraction {
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	need(extraction, "configured memory extraction did not run")
@@ -430,6 +456,8 @@ func (s *smoke) run() {
 	token := uuid()
 	wakuProcess := s.startWaku(token, "waku-daemon")
 	saved := s.configure(true)
+	object(array(saved["models"])[0])["supports_vision"] = true
+	s.waku.deerflow("save", saved)
 	saved = s.startupRecovery()
 	s.preparePythonSkill()
 	w := s.waku
@@ -445,11 +473,8 @@ func (s *smoke) run() {
 	generation := state["applied_generation"]
 	a := s.acp("acp-before-apply")
 	s.route()
-	if !s.legacy {
-		s.mcp(a)
-	} else {
-		s.log("Legacy enabled client MCP with empty allowlist loaded", obj{})
-	}
+	s.pastedImages()
+	s.mcp(a)
 	original := str(a.rpc("session/new", obj{"cwd": s.workspace, "mcpServers": []any{}})["sessionId"])
 	probe := str(a.rpc("session/new", obj{"cwd": s.workspace, "mcpServers": []any{}})["sessionId"])
 	a.rpc("session/close", obj{"sessionId": probe})
@@ -468,6 +493,7 @@ func (s *smoke) run() {
 	approvalRuntime, approvalCursor := s.startApproval(approvalSession, nil)
 	s.writeTurn(approvalSession, approvalRuntime, "full-access.txt", "", "", false, false)
 	s.toolFailureQuestion(approvalSession, approvalRuntime)
+	s.secretRefreshApproval(approvalSession, approvalRuntime, false)
 	s.setApproval(approvalSession, approvalRuntime, "ask")
 	s.cancelThenChat(approvalSession, approvalRuntime)
 	s.writeTurn(approvalSession, approvalRuntime, "ask-rejected.txt", "reject_once", "", false, false)

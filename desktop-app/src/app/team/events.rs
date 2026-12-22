@@ -77,9 +77,6 @@ pub(super) enum TeamStreamSignal {
         job_id: String,
         status: String,
     },
-    Disconnected {
-        endpoint_missing: bool,
-    },
 }
 
 pub(super) fn events_endpoint_path(db_path: &Path) -> PathBuf {
@@ -187,29 +184,16 @@ fn run_stream_loop(
 ) {
     let mut backoff = INITIAL_BACKOFF;
     let mut was_connected = false;
-    let mut reported_missing = false;
 
-    while !should_stop(&control) {
+    while !tx.is_closed() && !should_stop(&control) {
         let Some(endpoint) = read_events_endpoint(&db_path) else {
-            if was_connected || !reported_missing {
-                was_connected = false;
-                reported_missing = true;
-                if tx
-                    .unbounded_send(TeamStreamSignal::Disconnected {
-                        endpoint_missing: true,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            was_connected = false;
             if wait_backoff(&control, backoff) {
                 break;
             }
             backoff = (backoff * 2).min(MAX_BACKOFF);
             continue;
         };
-        reported_missing = false;
 
         match stream_once(&endpoint, &control, &tx, &mut was_connected) {
             Ok(()) => {
@@ -219,13 +203,6 @@ fn run_stream_loop(
                 if was_connected {
                     was_connected = false;
                     backoff = INITIAL_BACKOFF;
-                }
-                let endpoint_missing = read_events_endpoint(&db_path).is_none();
-                if tx
-                    .unbounded_send(TeamStreamSignal::Disconnected { endpoint_missing })
-                    .is_err()
-                {
-                    break;
                 }
                 if wait_backoff(&control, backoff) {
                     break;

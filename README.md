@@ -202,7 +202,7 @@ Waku 桌面发行构建使用 `-Configuration Release -CreateZip`，要求干净
 
 ## 开发验证
 
-当前使用 Eino `v0.10.0-alpha.35` 和 Go `1.26.8`，版本配置见 [go.mod](go-harness/go.mod)。子代理、技能管理与原生 Go 交付的范围见[实施方案](docs/eino-subagents-skill-evolution-plan.md)和[实施记录](docs/eino-subagents-skill-evolution-status.md)。桌面发行包需要单独验收。
+当前使用 Eino 0.10 的固定提交 [`221b8559`](go-harness/third_party/eino/PATCH.md) 和 Go `1.26.8`，版本配置见 [go.mod](go-harness/go.mod)。子代理、技能管理与原生 Go 交付的范围见[实施方案](docs/eino-subagents-skill-evolution-plan.md)和[实施记录](docs/eino-subagents-skill-evolution-status.md)。桌面发行包需要单独验收。
 
 可以先运行 [Harness 行为测试](go-harness/internal/engine/eino/testdata/behavior-evals/README.md)。它用模拟模型和工具驱动实际的 SQLite 会话、检查点和预算逻辑，覆盖审批等待中重启、工具执行中断、上下文超限和重复调用等场景，无需模型密钥。MCP 资源重建在本地模拟服务中有测试覆盖，外部 MCP 服务和桌面真实交互仍需单独验收。
 

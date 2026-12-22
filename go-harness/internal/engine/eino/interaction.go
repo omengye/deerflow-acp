@@ -265,7 +265,7 @@ func (m *toolMiddleware) governedPermission(ctx context.Context, tc *adk.ToolCon
 		if err != nil {
 			return "", err
 		}
-		if decision != harness.AllowOnce && decision != harness.AllowAlways && decision != harness.RejectOnce && decision != harness.RejectAlways {
+		if decision != harness.AllowOnce && decision != harness.AllowAlways && decision != harness.AllowSecretRefresh && decision != harness.RejectOnce && decision != harness.RejectAlways {
 			return "", fmt.Errorf("%w: permission grant has no definitive decision", harness.ErrInvalidInput)
 		}
 		if err = m.admitTool(ctx, tc, args, &saved); err != nil {

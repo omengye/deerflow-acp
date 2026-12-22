@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub struct ProfileInfo {
     pub name: String,
     #[serde(default)]
+    pub connection_revision: String,
+    #[serde(default)]
     pub workspace: String,
     #[serde(default)]
     pub permission: String,
@@ -21,6 +23,12 @@ pub struct ProfileInfo {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamInfo {
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub completion_policy: String,
+    #[serde(default)]
+    pub preset_id: String,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -32,6 +40,20 @@ pub struct TeamInfo {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberInfo {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub seat: String,
+    #[serde(default)]
+    pub slot: String,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub incarnation: i64,
     pub team_id: String,
     pub id: String,
     pub name: String,
@@ -115,6 +137,10 @@ where
 #[serde(rename_all = "camelCase")]
 pub struct PermissionPrompt {
     #[serde(default)]
+    pub approval: serde_json::Value,
+    #[serde(default)]
+    pub policy_revision: i64,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -142,32 +168,6 @@ pub struct TeamShowResponse {
     pub members: Vec<MemberInfo>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub jobs: Vec<JobInfo>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewBrief {
-    #[serde(default)]
-    pub materials: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub criteria: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskPolicy {
-    #[serde(default)]
-    pub review_brief: Option<ReviewBrief>,
-    #[serde(default)]
-    pub access: String,
-    #[serde(default)]
-    pub target: String,
-    #[serde(default)]
-    pub revision: i64,
-    #[serde(default)]
-    pub cancel_requested: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -264,8 +264,6 @@ pub struct TaskInfo {
     pub unfinished: usize,
     #[serde(default)]
     pub history_expired: bool,
-    #[serde(default)]
-    pub policy: TaskPolicy,
     #[serde(default)]
     pub cursor: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -373,8 +371,14 @@ pub struct ThreadIndex {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Turn {
+    #[serde(default, rename = "leadId")]
+    pub lead_id: String,
+    #[serde(default, rename = "completionPolicy")]
+    pub completion_policy: String,
+    #[serde(default)]
+    pub missing: Vec<String>,
     pub id: String,
-    #[serde(default, rename = "memberIds")]
+    #[serde(rename = "memberIds")]
     pub member_ids: Vec<String>,
     pub body: String,
     pub status: String,
@@ -406,7 +410,8 @@ impl Turn {
             return "";
         }
         if let Some(rest) = text.strip_prefix(question)
-            && (question.ends_with(['?', '？', '。', '!', '！']) || rest.starts_with(char::is_whitespace))
+            && (question.ends_with(['?', '？', '。', '!', '！'])
+                || rest.starts_with(char::is_whitespace))
         {
             return rest.trim_start();
         }
@@ -422,6 +427,21 @@ impl Turn {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stage {
+    #[serde(default)]
+    pub effective_config: serde_json::Value,
+    #[serde(default)]
+    pub step_purpose: String,
+    #[serde(default)]
+    pub artifact_revision: String,
+    #[serde(default)]
+    pub policy_revision: i64,
+    #[serde(default)]
+    pub participant: Option<MemberInfo>,
+    #[cfg(test)]
+    #[serde(default)]
+    pub grant: serde_json::Value,
+    #[serde(default)]
+    pub evidence: serde_json::Value,
     pub member_id: String,
     pub index: usize,
     #[serde(default)]
@@ -440,6 +460,12 @@ pub struct Stage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Collaboration {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub expected_profiles: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_team_revision: Option<i64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub completion_policy: String,
     pub body: String,
     pub member_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,6 +482,11 @@ pub struct TeamCliClient {
     bin: std::path::PathBuf,
     config_path: std::path::PathBuf,
     tokens: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TeamCliClient {
@@ -524,6 +555,12 @@ impl TeamCliClient {
                     code = format!("{:?}", output.status.code())
                 )
             };
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&detail) {
+                let err = value.get("error").unwrap_or(&value);
+                if let Some(msg) = err["message"].as_str() {
+                    bail!("{} · {msg}", err["kind"].as_str().unwrap_or("agent-team"))
+                }
+            }
             bail!("{detail}");
         }
         Ok(stdout)
@@ -556,16 +593,46 @@ impl TeamCliClient {
         self.run_json(&["team", "show", team_id_or_name, "--json"])
     }
 
-    pub fn create_team(&self, name: &str, request_id: &str) -> anyhow::Result<TeamInfo> {
-        self.run_json(&[
-            "team",
-            "create",
-            "--name",
-            name,
-            "--request-id",
-            request_id,
-            "--json",
-        ])
+    pub fn inspect(&self, profile: &str) -> anyhow::Result<serde_json::Value> {
+        #[cfg(test)]
+        PROBES.with(|n| n.set(n.get() + 1));
+        let mut response: serde_json::Value =
+            self.run_json(&["profiles", "inspect", profile, "--json"])?;
+        let data = response["profiles"][profile].take();
+        if let Some(message) = data["error"]["message"].as_str() {
+            bail!("{message}")
+        }
+        if !data["nodeId"].is_string() || !data["catalogRevision"].is_string() {
+            bail!("Invalid node capabilities")
+        }
+        Ok(data)
+    }
+
+    pub fn create_team(
+        &self,
+        name: &str,
+        goal: &str,
+        request_id: &str,
+        roster: &serde_json::Value,
+    ) -> anyhow::Result<TeamInfo> {
+        let bytes = serde_json::to_vec(roster)?;
+        let out = self.run_with_input(
+            &[
+                "team",
+                "create",
+                "--name",
+                name,
+                "--goal",
+                goal,
+                "--request-id",
+                request_id,
+                "--members-json",
+                "-",
+                "--json",
+            ],
+            Some(&bytes),
+        )?;
+        Ok(serde_json::from_str(&out)?)
     }
 
     pub fn update_team(
@@ -593,8 +660,22 @@ impl TeamCliClient {
         Ok(())
     }
 
-    pub fn add_member(&self, team_id: &str, spec: &str) -> anyhow::Result<MemberAddEnvelope> {
-        self.run_json(&["member", "add", team_id, spec, "--json"])
+    pub fn save_member(
+        &self,
+        team_id: &str,
+        revision: i64,
+        member: Option<&str>,
+        spec: &serde_json::Value,
+    ) -> anyhow::Result<MemberAddEnvelope> {
+        let rev = revision.to_string();
+        let mut args = if let Some(id) = member {
+            vec!["member", "update", team_id, id, "--patch-json", "-"]
+        } else {
+            vec!["member", "add", team_id, "--member-json", "-"]
+        };
+        args.extend(["--expected-revision", &rev, "--json"]);
+        let out = self.run_with_input(&args, Some(&serde_json::to_vec(spec)?))?;
+        Ok(serde_json::from_str(&out)?)
     }
 
     pub fn remove_member(
@@ -710,14 +791,20 @@ mod tests {
     #[test]
     fn reply_card_keeps_member_context_and_sends_the_original_turn_id() {
         let mut turn: Turn = serde_json::from_str(
-            r#"{"id":"r1","body":"查明天气温","status":"needs_reply","note":"哪个城市？","steps":[]}"#,
+            r#"{"memberIds":["m"],"id":"r1","body":"查明天气温","status":"needs_reply","note":"哪个城市？","steps":[]}"#,
         ).unwrap();
         assert_eq!(turn.question(), Some("哪个城市？"));
-        assert_eq!(turn.member_text("哪个城市？ 提供城市名称即可。"), "提供城市名称即可。");
+        assert_eq!(
+            turn.member_text("哪个城市？ 提供城市名称即可。"),
+            "提供城市名称即可。"
+        );
         assert_eq!(turn.member_text("需要定位。哪个城市？"), "需要定位。");
         assert_eq!(turn.member_text("哪个城市？"), "");
         assert_eq!(turn.member_text("还有几天？"), "还有几天？");
         let reply = Collaboration {
+            expected_profiles: BTreeMap::new(),
+            expected_team_revision: None,
+            completion_policy: String::new(),
             body: "杭州 @home".into(),
             member_ids: vec![],
             reply_to: Some(turn.id.clone()),
@@ -761,13 +848,6 @@ mod tests {
                 "jobs": 2,
                 "unfinished": 0,
                 "outcomes": {"completed": 2},
-                "policy": {
-                    "access": "edit",
-                    "target": "docs/arch.md",
-                    "revision": 3,
-                    "acceptance": "unverified",
-                    "reviewBrief": {"materials": "PR #12", "version": "v2", "criteria": "一致"}
-                },
                 "steps": [
                     {"id": "j-1", "kind": "send", "memberId": "m-1", "status": "completed", "profile": "desktop"},
                     {"id": "j-2", "parentId": "j-1", "kind": "handoff", "memberId": "m-2", "status": "completed", "toolsUsed": true, "profile": "worker-gpu", "reason": "远端构建"}
@@ -777,18 +857,7 @@ mod tests {
         let task_env: TaskEnvelope = serde_json::from_str(task_json).unwrap();
         assert_eq!(task_env.task.outcomes["completed"], 2);
         assert_eq!(task_env.task.answer.as_ref().unwrap().result, "核查完成");
-        assert_eq!(task_env.task.policy.revision, 3);
         assert_eq!(task_env.task.steps.len(), 2);
-        assert_eq!(
-            task_env
-                .task
-                .policy
-                .review_brief
-                .as_ref()
-                .unwrap()
-                .materials,
-            "PR #12"
-        );
         assert!(task_env.task.steps[1].tool_calls.is_empty());
 
         let rich_json = r#"{
@@ -831,19 +900,22 @@ mod tests {
         assert_eq!(rich.task.steps[0].tool_calls.len(), 2);
         assert_eq!(rich.task.steps[0].tool_calls[0].name, "read_file");
         assert_eq!(rich.task.steps[0].tool_calls[0].summary, "README.md");
-        assert_eq!(rich.task.steps[0].tool_calls[1].receipt_state, "not_executed");
+        assert_eq!(
+            rich.task.steps[0].tool_calls[1].receipt_state,
+            "not_executed"
+        );
         assert_eq!(rich.task.steps[0].tool_calls[1].error, "permission denied");
     }
 
     #[test]
-    fn reads_waiting_and_paused_turns_without_requiring_legacy_verification() {
+    fn reads_waiting_and_paused_turns_with_frozen_participants() {
         let waiting: Turn = serde_json::from_str(
-            r#"{"id":"r","body":"go","status":"running","planning":true,"planningSince":"2026-12-11T08:51:04Z","waitReason":"正在重连","steps":[]}"#,
+            r#"{"memberIds":["m"],"id":"r","body":"go","status":"running","planning":true,"planningSince":"2026-12-11T08:51:04Z","waitReason":"正在重连","steps":[]}"#,
         ).unwrap();
         assert_eq!(waiting.wait_reason, "正在重连");
         assert!(!waiting.planning_since.is_empty());
         let paused: Turn = serde_json::from_str(
-            r#"{"id":"r","body":"go","status":"paused","steps":[{"memberId":"m","index":0,"attempt":1,"coordinating":true,"restartProfile":"desktop","status":"failed","error":"启动被拒绝"}]}"#,
+            r#"{"memberIds":["m"],"id":"r","body":"go","status":"paused","steps":[{"memberId":"m","index":0,"attempt":1,"coordinating":true,"restartProfile":"desktop","status":"failed","error":"启动被拒绝"}]}"#,
         ).unwrap();
         assert!(!paused.planning);
         assert_eq!(paused.steps[0].restart_profile, "desktop");

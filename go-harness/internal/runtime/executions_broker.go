@@ -201,7 +201,7 @@ func (s *Store) RecordPermissionGrantTx(ctx context.Context, tx *sql.Tx, lease E
 		return grant, err
 	}
 	switch decision {
-	case harness.AllowOnce, harness.AllowAlways, harness.RejectOnce, harness.RejectAlways:
+	case harness.AllowOnce, harness.AllowAlways, harness.AllowSecretRefresh, harness.RejectOnce, harness.RejectAlways:
 	default:
 		return grant, executionInvalid("disconnect or cancellation cannot authorize an intent")
 	}
@@ -291,7 +291,7 @@ func (s *Store) ValidatePermissionGrantTx(ctx context.Context, tx *sql.Tx, lease
 // ConsumePermissionGrantTx MUST share the tool_execute/terminal-denial SQL
 // transaction. It is not a separate preflight check. No non-Tx form is exposed.
 // The caller must not invoke any tool unless both that transaction commits and
-// the returned decision is allow_once/allow_always.
+// the returned decision permits that dispatch and its write-back scope.
 func (s *Store) ConsumePermissionGrantTx(ctx context.Context, tx *sql.Tx, lease ExecutionLease, grant PermissionGrant, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 	decision, err := s.ValidatePermissionGrantTx(ctx, tx, lease, grant, p)
 	if err != nil {

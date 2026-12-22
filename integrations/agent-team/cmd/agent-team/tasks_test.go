@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/testfixture"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,7 +169,7 @@ func start(t *testing.T, st *store.Store, id string) {
 func TestWaitFollowsTheHandoffToTheFinalAnswer(t *testing.T) {
 	c, out, tm, m := testCLI(t)
 	ctx := context.Background()
-	root, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "capital?", RequestKey: "u", Access: "review"})
+	root, _, _ := c.st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "capital?", RequestKey: "u", Access: "review"})
 	done := make(chan error, 1)
 	go func() { done <- c.waitTask(ctx, root.ID, 0) }()
 	start(t, c.st, root.ID)
@@ -209,7 +209,8 @@ func TestWaitDeliversTimeoutAnswerBeforeReconciliation(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	c.st.SetClock(func() time.Time { return now })
-	edit := store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "prepare report", RequestKey: "edit", Access: "edit", Target: "report.md", WriteKey: "canonical/report.md"}
+	edit := store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "prepare report", RequestKey: "edit", Access: "edit", Target: "report.md", WriteKey: "canonical/report.md"}
+	edit.Input.Grants[0].WriteFiles = []string{"report.md"}
 	root, _, err := c.st.Enqueue(ctx, edit)
 	if err != nil {
 		t.Fatal(err)
@@ -289,7 +290,7 @@ func TestSendWaitAfterRetentionReturnsTheChainOutcome(t *testing.T) {
 			c, out, tm, members := testCLI(t)
 			ctx := context.Background()
 			c.st.SetClock(func() time.Time { return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC) })
-			root, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "old", Access: "review"})
+			root, _, err := c.st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "old", Access: "review"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -323,36 +324,14 @@ func TestSendWaitAfterRetentionReturnsTheChainOutcome(t *testing.T) {
 					t.Fatalf("wait = %v, want code %d", err, tc.code)
 				}
 			}
-			check(c.send(ctx, []string{tm.Name, "A", "check", "--request-id", "old", "--wait"}))
+			raw, _ := json.Marshal(testfixture.Peer(tm.ID))
+			c.in = bytes.NewReader(raw)
+			check(c.send(ctx, []string{"--grant-json", "-", tm.Name, "A", "check", "--request-id", "old", "--wait"}))
 			check(c.wait(ctx, []string{root.ID[:8]}))
 			if jobs, err := c.st.Jobs(ctx, tm.ID); err != nil || len(jobs) != 0 || out.Len() != 0 {
 				t.Fatalf("replayed expired job or printed unavailable answer: jobs=%d stdout=%q err=%v", len(jobs), out, err)
 			}
 		})
-	}
-}
-
-func TestWaitAfterUpgradingLegacyTombstones(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.sqlite3")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.Exec(`CREATE TABLE tombstones(id TEXT PRIMARY KEY,team_id TEXT,member_id TEXT,root TEXT,fingerprint TEXT,status TEXT,purged_at TEXT);
-		INSERT INTO tombstones VALUES('1234567890','team','member','1234567890','key','completed','2020-01-01')`)
-	db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	c := &cli{st: st, out: &bytes.Buffer{}}
-	var exit exitError
-	if err = c.wait(context.Background(), []string{"123456"}); !errors.As(err, &exit) || exit.code != exitHistoryExpired || !strings.Contains(exit.msg, "final task status unavailable") {
-		t.Fatalf("legacy wait = %v", err)
 	}
 }
 
@@ -363,7 +342,9 @@ func TestSendSubmitsTasksAndCancelStopsTheChain(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
 	c.cfg = &config.Config{Profiles: map[string]config.Profile{"p": {Workspace: ws}}}
-	if err := c.send(ctx, []string{tm.Name, "A", "review", "this", "--request-id", "r"}); err != nil {
+	raw, _ := json.Marshal(testfixture.Peer(tm.ID))
+	c.in = bytes.NewReader(raw)
+	if err := c.send(ctx, []string{"--grant-json", "-", tm.Name, "A", "review", "this", "--request-id", "r"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.send(ctx, []string{tm.Name, "@B", "fix it", "--request-id", "e", "--edit", "notes.md"}); err != nil {
@@ -388,10 +369,5 @@ func TestSendSubmitsTasksAndCancelStopsTheChain(t *testing.T) {
 	}
 	if j, _ := c.st.Job(ctx, review.Root); j.Status != team.StatusCancelling {
 		t.Fatalf("running root %s", j.Status)
-	}
-	for _, removed := range []string{"approve", "retry"} {
-		if err = run([]string{"--config", "/nonexistent.toml", removed, "x"}, out); err == nil || !strings.Contains(err.Error(), "was removed") {
-			t.Fatalf("%s still runs", removed)
-		}
 	}
 }

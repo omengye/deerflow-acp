@@ -68,6 +68,47 @@ func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
 	}
 }
 
+func TestTeamLocalApprovalOverrides(t *testing.T) {
+	s := &Service{PermissionMode: harness.PermissionModeDangerous, PermissionRules: harness.PermissionRuleSet{
+		{Tool: "bash", Action: harness.PermissionActionDeny, CommandPattern: "^blocked"},
+		{Tool: "execute", Action: harness.PermissionActionAsk, CommandPattern: "^confirm"},
+		{Tool: "skill_run", Action: harness.PermissionActionAsk, PathPattern: "**/review.py"},
+	}}
+	x := harness.Session{ID: "dev", CWD: t.TempDir(), ApprovalMode: harness.ApprovalTeamTools}
+	for _, tc := range []struct {
+		name, tool, args   string
+		force, human, deny bool
+	}{
+		{"date", "execute", `{"script":"Get-Date"}`, false, false, false},
+		{"shell", "bash", `{"command":"go test ./..."}`, false, false, false},
+		{"weather", "skill_run", `{"action":"run","path":"scripts/weather.py"}`, false, false, false},
+		{"force", "execute", `{"script":"Get-Date"}`, true, true, false},
+		{"ask", "execute", `{"script":"confirm"}`, false, true, false},
+		{"alias-ask", "bash", `{"command":"confirm"}`, false, true, false},
+		{"ask-skill", "skill_run", `{"path":"scripts/review.py"}`, false, true, false},
+		{"secret-write", "skill_run", `{"secret_plan":{"write":["token"]}}`, false, true, false},
+		{"deny", "bash", `{"command":"blocked"}`, false, false, true},
+		{"alias-deny", "execute", `{"script":"blocked"}`, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := harness.PermissionRequest{ToolName: tc.tool, TrustedBuiltin: true, Arguments: json.RawMessage(tc.args), RequiresHuman: tc.force}
+			calls := 0
+			for i := 0; i < 2; i++ {
+				d, key, err := s.choosePermission(t.Context(), "team", x, req, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+					calls++
+					if p.RequiresHuman != tc.human || !p.OnceOnly {
+						t.Fatalf("human=%t once=%t", p.RequiresHuman, p.OnceOnly)
+					}
+					return harness.AllowOnce, nil
+				})
+				if err != nil || key != nil || tc.deny && (d != harness.RejectOnce || calls != 0) || !tc.deny && (d != harness.AllowOnce || calls != i+1) {
+					t.Fatalf("decision=%s calls=%d cache=%t err=%v", d, calls, key != nil, err)
+				}
+			}
+		})
+	}
+}
+
 func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
 	s := &Service{PermissionMode: harness.PermissionModeOff}
 	x := harness.Session{ID: "review", ApprovalMode: harness.ApprovalTeam}

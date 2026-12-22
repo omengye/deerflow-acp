@@ -18,7 +18,9 @@ runs:
         go vet ./...
     - working-directory: integrations/buzz
       shell: bash
-      run: go test -race -count=1 -timeout=5m ./...
+      # This step has no Bridge fixture. The native case runs above on Linux
+      # and in build.ps1 on Windows.
+      run: go test -race -skip '^TestNativeReleaseBuzzIntegration$' -count=1 -timeout=5m ./...
     - name: Package Windows
       if: runner.os == 'Windows'
       working-directory: integrations/buzz

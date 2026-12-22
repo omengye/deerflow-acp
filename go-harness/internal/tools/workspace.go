@@ -47,10 +47,10 @@ type searchInput struct {
 // WorkspaceFactory pins one directory handle for the entire run. The engine
 // must call cleanup after all model and tool work has terminated.
 func WorkspaceFactory(ctx context.Context, req harness.RunRequest) ([]tool.BaseTool, func() error, error) {
-	return ConfiguredWorkspaceFactory(ctx, req, nil)
+	return ConfiguredWorkspaceFactory(ctx, req, nil, nil)
 }
 
-func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig) ([]tool.BaseTool, func() error, error) {
+func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]tool.BaseTool, func() error, error) {
 	cwd, err := session.NormalizeWorkspace(req.Session.CWD)
 	if err != nil {
 		return nil, nil, err
@@ -82,6 +82,11 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 	result, err := workspaceTools(ctx, req, paths)
 	if err == nil && len(configured) > 0 {
 		result, err = migratedWorkspaceTools(ctx, req, paths, result, configured)
+	}
+	if err == nil && loadImage != nil && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly {
+		var save tool.InvokableTool
+		save, err = saveSessionImageTool(paths, loadImage)
+		result = append(result, save)
 	}
 	if err != nil {
 		_ = root.Close()
@@ -420,7 +425,11 @@ func writeRootFile(ctx context.Context, root *os.Root, path, content string) err
 	} else if !os.IsNotExist(statErr) {
 		return harness.MarkToolNotExecuted(statErr)
 	}
-	if err = root.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	return publishWorkspaceFile(ctx, root, path, mode, strings.NewReader(content), false)
+}
+
+func publishWorkspaceFile(ctx context.Context, root *os.Root, path string, mode os.FileMode, content io.Reader, createOnly bool) error {
+	if err := root.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 	// Atomic replacement avoids leaving a truncated file on interrupted writes.
@@ -430,7 +439,7 @@ func writeRootFile(ctx context.Context, root *os.Root, path, content string) err
 		return err
 	}
 	defer root.Remove(tmp)
-	_, writeErr := io.WriteString(f, content)
+	_, writeErr := io.Copy(f, content)
 	if writeErr == nil {
 		writeErr = f.Sync()
 	}
@@ -443,6 +452,10 @@ func writeRootFile(ctx context.Context, root *os.Root, path, content string) err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
+	}
+	if createOnly {
+		// Publish the complete file without replacing a concurrent creator.
+		return root.Link(tmp, path)
 	}
 	return root.Rename(tmp, path)
 }

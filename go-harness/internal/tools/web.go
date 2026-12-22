@@ -25,6 +25,8 @@ import (
 
 type webSearchInput = websearch.Request
 type webFetchInput struct {
+	Offset     int    `json:"offset,omitempty" jsonschema_description:"Zero-based character offset. Continue a truncated page using its next_offset with the same URL and options. Each call fetches the page again."`
+	TextOnly   bool   `json:"text_only,omitempty" jsonschema_description:"For local HTML, keep link labels but omit link URLs to fit more of the page. Useful for navigation-heavy pages."`
 	Credential string `json:"credential,omitempty" jsonschema:"enum=basic,enum=bearer" jsonschema_description:"Use a vault credential for the URL origin. Choose basic for username/password or bearer for a key."`
 	Account    string `json:"account,omitempty" jsonschema_description:"Optional public account label for this service credential."`
 	URL        string `json:"url"`
@@ -196,6 +198,9 @@ func (s *webService) search(ctx context.Context, in webSearchInput) (string, err
 }
 
 func (s *webService) fetch(ctx context.Context, in webFetchInput) (string, error) {
+	if in.Offset < 0 {
+		return "", harness.MarkToolNotExecuted(errors.New("web_fetch offset must be non-negative"))
+	}
 	if in.Provider != "" && in.Provider != "local" && in.Provider != "deepseek" {
 		return "", errors.New("fetch provider must be local or deepseek")
 	}
@@ -262,20 +267,12 @@ func (s *webService) fetch(ctx context.Context, in webFetchInput) (string, error
 		if err != nil {
 			return "", err
 		}
-		limit := s.config.MaxOutputChars
-		if limit == 0 {
-			limit = 4096
-		}
 		content = secrets.MaskOutput(content)
-		return "Source: " + in.URL + "\nProvider: deepseek\n\n" + truncateRunes(content, limit), nil
+		return "Source: " + in.URL + "\nProvider: deepseek\n\n" + s.fetchPage(content, in.Offset), nil
 	}
 	body, contentType, finalURL, err := s.get(ctx, in.URL, headers)
 	if err != nil {
 		return "", err
-	}
-	limit := s.config.MaxOutputChars
-	if limit == 0 {
-		limit = 4096
 	}
 	text := ""
 	if strings.Contains(contentType, "html") || strings.Contains(strings.ToLower(string(body[:min(len(body), 256)])), "<html") {
@@ -287,7 +284,7 @@ func (s *webService) fetch(ctx context.Context, in webFetchInput) (string, error
 		if err != nil {
 			return "", errors.New("HTML could not be parsed")
 		}
-		text = readableMarkdown(document, finalURL)
+		text = readableMarkdown(document, finalURL, in.TextOnly)
 	} else if strings.HasPrefix(contentType, "text/") || strings.Contains(contentType, "json") || contentType == "" {
 		text = string(body)
 	} else {
@@ -301,11 +298,26 @@ func (s *webService) fetch(ctx context.Context, in webFetchInput) (string, error
 	// be sliced into an unrecognized plaintext prefix.
 	text = secrets.MaskOutput(output.Mask(text))
 	finalURL = output.Mask(finalURL)
-	runes := []rune(text)
-	if len(runes) > limit {
-		text = string(runes[:limit]) + "\n\n[truncated]"
+	return "Source: " + finalURL + "\n\n" + s.fetchPage(text, in.Offset), nil
+}
+
+// Slice the already masked text. Offsets refer to Unicode characters in
+// the page body and never include the source header or pagination marker.
+func (s *webService) fetchPage(text string, offset int) string {
+	limit := s.config.MaxOutputChars
+	if limit <= 0 {
+		limit = 4096
 	}
-	return "Source: " + finalURL + "\n\n" + text, nil
+	runes := []rune(text)
+	if offset >= len(runes) {
+		return "[end of page]"
+	}
+	end := offset + min(limit, len(runes)-offset)
+	page := string(runes[offset:end])
+	if end < len(runes) {
+		page += fmt.Sprintf("\n\n[truncated] next_offset=%d", end)
+	}
+	return page
 }
 
 var duckToken = regexp.MustCompile(`(?:vqd\s*=\s*["']|[?&]vqd=)([A-Za-z0-9_-]+)`)
@@ -474,7 +486,7 @@ func validQuery(query string) error {
 	return nil
 }
 
-func readableMarkdown(document *html.Node, base string) string {
+func readableMarkdown(document *html.Node, base string, textOnly bool) string {
 	var title string
 	selected := document
 	var find func(*html.Node)
@@ -502,7 +514,7 @@ func readableMarkdown(document *html.Node, base string) string {
 			return
 		}
 		if n.Type == html.ElementNode {
-			if n.Data == "a" {
+			if n.Data == "a" && !textOnly {
 				for _, attr := range n.Attr {
 					if attr.Key == "href" {
 						href, err := url.Parse(attr.Val)

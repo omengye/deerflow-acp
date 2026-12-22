@@ -48,10 +48,28 @@ jobs:
       # One module check and runner self-test per OS, independent of shard count.
       - run: go mod verify
         if: matrix.shard == 'runtime' || matrix.shard == 'all'
-      - name: Verify Eino checkpoint compatibility patch
+      - name: Verify Eino checkpoint references and BatchTools dispatch
         if: env.SCOPE == 'full' || env.SCOPE == 'regression' || matrix.shard == 'packages'
         working-directory: go-harness/third_party/eino
-        run: go test -mod=readonly ./adk -run '^TestCheckpointPatch' -count=1 -timeout=2m
+        shell: pwsh
+        run: |
+          $checks = @(
+            'TestRunnerCheckpointDoesNotDuplicateChatModelState'
+            'TestAttack_RunnerCheckpointCompactionKeepsNonCanonicalData'
+            'TestAttack_RunnerCheckpointRejectsBrokenCompactedReference'
+            'TestBatchToolsResumePendingOnly'
+          )
+          $pattern = '^(' + ($checks -join '|') + ')$'
+          $results = go test -mod=readonly -count=1 -timeout=2m -json -run $pattern ./adk ./compose
+          if ($LASTEXITCODE) {
+            $results | Write-Output
+            exit $LASTEXITCODE
+          }
+          $passed = $results | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.Action -eq 'pass' } | ForEach-Object { $_.Test }
+          foreach ($check in $checks) {
+            if ($check -notin $passed) { throw "Missing Eino regression: $check" }
+          }
       - name: Test regression runner
         if: (matrix.shard == 'runtime' || matrix.shard == 'all') && (github.event_name != 'release' || runner.os != 'Windows')
         shell: pwsh
@@ -161,14 +179,9 @@ jobs:
         if: env.PORTABLE == 'true'
         working-directory: bridge
         run: cargo test --locked
-      - name: Build Go daemon for Bridge startup verification
+      - name: Build Go daemon for integration fixtures
+        if: inputs.buzz || inputs.team
         run: go build -o ../bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }} ./cmd/deerflow-acpd-go
-      - name: Verify Go daemon through Rust Bridge
-        if: env.PORTABLE == 'true'
-        env:
-          DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp${{ runner.os == 'Windows' && '.exe' || '' }}
-          DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: go test -count=1 -run TestExistingRustBridge -timeout=5m ./cmd/deerflow-acpd-go
       - name: Assemble Windows Go ACP package
         if: env.PORTABLE == 'true' && runner.os == 'Windows'
         working-directory: ${{ github.workspace }}
@@ -217,6 +230,29 @@ jobs:
           "$bridge" --runtime-dir "$runtime" --status
           "$bridge" --runtime-dir "$runtime" --stop-daemon
           trap - EXIT
+      - name: Verify packaged Bridge, daemon and direct stdio
+        if: env.PORTABLE == 'true'
+        shell: pwsh
+        run: |
+          $platform = if ($IsWindows) { 'windows' } else { 'linux' }
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          $package = Join-Path $env:GITHUB_WORKSPACE "dist/go-acp/$platform-x64-ci"
+          $env:DEERFLOW_TEST_BRIDGE = Join-Path $package "deerflow-acp$suffix"
+          $env:DEERFLOW_TEST_GO_DAEMON = Join-Path $package "deerflow-acpd$suffix"
+          $env:DEERFLOW_TEST_GO_STDIO = Join-Path $package "deerflow-acp-go$suffix"
+          $results = go test -count=1 -json -run '^TestExistingRustBridge' -timeout=5m ./cmd/deerflow-acpd-go
+          if ($LASTEXITCODE) {
+            $results | Write-Output
+            exit $LASTEXITCODE
+          }
+          $events = $results | ForEach-Object { $_ | ConvertFrom-Json }
+          $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -and $_.Test -notlike '*/*' } | ForEach-Object Test)
+          $skipped = @($events | Where-Object Action -eq 'skip' | ForEach-Object Test)
+          if ($skipped.Count) { throw "Packaged checks skipped: $skipped" }
+          foreach ($name in 'PortableDataBinding', 'RenamedStandaloneGoStdio', 'DirectStdioNegotiatesWithoutProtocolFlag') {
+            if ("TestExistingRustBridge$name" -notin $passed) { throw "Missing packaged check: $name" }
+          }
+          Write-Host "Packaged Bridge checks passed: $($passed.Count)"
       - uses: ./.github/actions/agent-team
         if: inputs.team
       - uses: ./.github/actions/buzz

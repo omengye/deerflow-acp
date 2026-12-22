@@ -77,7 +77,8 @@ try {
         if ($Daily -and ($deferred.Count -or $samples.Count)) {
             Write-Host "$packageName selected=$($names.Count) deferred=$($deferred.Count) sampled=$($samples.Count)"
         }
-        if ($Daily -and -not $names.Count -and $deferred.Count) { continue }
+        # The inventory command has already built and vetted the package.
+        # Keep its manifest entry, but do not launch a second empty test run.
         foreach ($batch in @(Get-GoTestBatches -Names $names -BatchSize $BatchSize)) {
             $batchIndex = $packageRecord.batches.Count
             $pattern = Get-GoTestPattern -Names $batch.Names -Samples $samples

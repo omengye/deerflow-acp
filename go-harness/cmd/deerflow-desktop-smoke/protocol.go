@@ -310,6 +310,11 @@ type acpClient struct {
 }
 
 func (a *acpClient) rpc(method string, params obj) obj {
+	m := a.call(method, params)
+	need(m["error"] == nil, "ACP %s failed: %v", method, m["error"])
+	return object(m["result"])
+}
+func (a *acpClient) call(method string, params obj) obj {
 	a.sequence++
 	id := a.sequence
 	a.process.send(obj{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -326,8 +331,7 @@ func (a *acpClient) rpc(method string, params obj) obj {
 			a.updates = append(a.updates, m["params"])
 		}
 		if m["id"] == float64(id) && (m["result"] != nil || m["error"] != nil) {
-			need(m["error"] == nil, "ACP %s failed: %v", method, m["error"])
-			return object(m["result"])
+			return m
 		}
 	}
 }

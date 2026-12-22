@@ -66,6 +66,11 @@ func (s *Service) SetSessionBudget(ctx context.Context, owner string, request ha
 	if err := s.Coordinator.Authorize(request.SessionID, owner); err != nil {
 		return harness.SessionBudget{}, err
 	}
+	if x, err := s.Store.Session(ctx, request.SessionID); err != nil {
+		return harness.SessionBudget{}, err
+	} else if x.Team != nil {
+		return harness.SessionBudget{}, harness.ErrPermissionDenied
+	}
 	if prior, found, err := s.Store.savedSessionBudgetChange(ctx, request); found || err != nil {
 		return prior, err
 	}

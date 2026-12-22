@@ -31,3 +31,34 @@ func TestWebFetchInheritsUnifiedProxy(t *testing.T) {
 		t.Fatal(content, err)
 	}
 }
+
+func TestWebFetchReadablePages(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<article><a href="/large-navigation-url">北京</a><p>通州晴转多云</p></article>`)
+	}))
+	defer origin.Close()
+	s, err := newWebService(harness.BuiltinToolConfig{Name: "web_fetch", MaxOutputChars: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.client.CloseIdleConnections()
+	in := webFetchInput{URL: origin.URL, TextOnly: true}
+	body, err := s.fetch(t.Context(), in)
+	if err != nil || !strings.Contains(body, "北京\n\n通州\n\n[truncated] next_offset=6") {
+		t.Fatalf("first page %q, %v", body, err)
+	}
+	in.Offset = 6
+	body, err = s.fetch(t.Context(), in)
+	if err != nil || !strings.HasSuffix(body, "晴转多云") {
+		t.Fatalf("second page %q, %v", body, err)
+	}
+	in.Offset = 100
+	if body, err = s.fetch(t.Context(), in); err != nil || !strings.HasSuffix(body, "[end of page]") {
+		t.Fatalf("end %q, %v", body, err)
+	}
+	in.Offset = -1
+	if _, err = s.fetch(t.Context(), in); err == nil {
+		t.Fatal("negative offset accepted")
+	}
+}

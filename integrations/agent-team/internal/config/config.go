@@ -82,13 +82,16 @@ type Profile struct {
 	TokenEnv string `toml:"token_env"`
 	// MCPURL optionally overrides the coordinator's mcp_url for this profile
 	// (useful when different hosts reach the coordinator over different addresses).
-	MCPURL     string   `toml:"mcp_url"`
-	Config     string   `toml:"config"`
-	RuntimeDir string   `toml:"runtime_dir"`
-	DataDir    string   `toml:"data_dir"`
-	Daemon     string   `toml:"daemon"`
-	Args       []string `toml:"args"`
-	Env        []string `toml:"env"`
+	// ExternalMCP exposes administrator-configured Streamable HTTP catalogs.
+	// They still require daemon transport approval and per-tool grants.
+	ExternalMCP map[string]string `toml:"external_mcp"`
+	MCPURL      string            `toml:"mcp_url"`
+	Config      string            `toml:"config"`
+	RuntimeDir  string            `toml:"runtime_dir"`
+	DataDir     string            `toml:"data_dir"`
+	Daemon      string            `toml:"daemon"`
+	Args        []string          `toml:"args"`
+	Env         []string          `toml:"env"`
 	// Workspace is the session working directory; members of a team that
 	// share files should share a workspace.
 	Workspace string `toml:"workspace"`
@@ -225,6 +228,18 @@ func (c *Config) normalize() error {
 			return fmt.Errorf("profile name %q must use letters, digits, '.', '_' or '-'", name)
 		}
 		p.Name = name
+		seenServices := make(map[string]bool, len(p.ExternalMCP))
+		for server, endpoint := range p.ExternalMCP {
+			key := strings.ToLower(server)
+			if !profileName.MatchString(server) || key == "agent-team" || seenServices[key] {
+				return fmt.Errorf("profile %q invalid or reserved external MCP server %q", name, server)
+			}
+			seenServices[key] = true
+			normalized, err := normalizeMCPURL(endpoint)
+			if err != nil || normalized != endpoint {
+				return fmt.Errorf("profile %q external MCP server %q needs a canonical HTTP(S) endpoint without credentials or query", name, server)
+			}
+		}
 		for _, f := range []*string{&p.DesktopRoot, &p.Bridge, &p.Config, &p.RuntimeDir, &p.DataDir, &p.Daemon, &p.Workspace, &p.BridgeLog} {
 			*f = c.resolve(*f)
 		}
@@ -290,8 +305,6 @@ func (c *Config) normalize() error {
 		case "":
 			p.Permission = PermissionAsk
 		case PermissionAsk, PermissionAlways, PermissionDeny:
-		case "allow_once":
-			return fmt.Errorf("profile %q: permission allow_once was removed with the persistent member conversations; use ask (each write needs a one-use approval) or deny", name)
 		default:
 			return fmt.Errorf("profile %q permission must be ask, allow_always or deny", name)
 		}
@@ -345,18 +358,22 @@ func (p Profile) IsRemote() bool {
 // ToolKey pins an automatic grant to the member's original connection.
 // Permission is intentionally reloaded separately before each tool call.
 func (p Profile) ToolKey(sessionID string) string {
-	return team.Identity(p.Name, p.RemoteURL, p.Bridge, p.TokenEnv, p.Workspace,
+	parts := []string{p.Name, p.RemoteURL, p.Bridge, p.TokenEnv, p.Workspace,
 		p.DesktopRoot, p.Config, p.Daemon, p.RuntimeDir, p.DataDir, p.MCPURL,
-		strings.Join(p.Args, "\x00"), strings.Join(p.Env, "\x00"), sessionID)
+		strings.Join(p.Args, "\x00"), strings.Join(p.Env, "\x00"), sessionID}
+	for _, name := range p.ExternalMCPNames() {
+		parts = append(parts, name, p.ExternalMCP[name])
+	}
+	return team.Identity(parts...)
 }
 
-// GatewayKey verifies pre-upgrade, file-only grants on resumed runs.
-func (p Profile) GatewayKey(sessionID string) string {
-	if !p.IsRemote() {
-		return ""
+func (p Profile) ExternalMCPNames() []string {
+	names := make([]string, 0, len(p.ExternalMCP))
+	for name := range p.ExternalMCP {
+		names = append(names, name)
 	}
-	return "gateway:" + team.Identity(p.Name, p.RemoteURL, p.Bridge, p.TokenEnv, p.Workspace,
-		strings.Join(p.Args, "\x00"), strings.Join(p.Env, "\x00"), sessionID)
+	sort.Strings(names)
+	return names
 }
 
 // EffectiveMCPURL returns the HTTP MCP base URL used for this profile.

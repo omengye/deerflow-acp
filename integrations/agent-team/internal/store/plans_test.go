@@ -2,8 +2,10 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,6 +44,84 @@ func planContext(t *testing.T, st *store.Store, id string) team.Context {
 		t.Fatal(err)
 	}
 	return shared
+}
+
+func TestImplementationTextAndFileHandoff(t *testing.T) {
+	for _, mode := range []string{"text", "files", "unspecified"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			st, _, _ := open(t)
+			tm, err := st.CreateTeam(ctx, "weather", "Weather", "", []store.NewMember{
+				{Name: "Lead", Seat: "lead", Slot: "product-manager", Profile: "p"},
+				{Name: "Dev", Slot: "developer", Profile: "p"},
+				{Name: "Review", Seat: "reviewer", Slot: "reviewer", Profile: "p"},
+			}, store.TeamOptions{CompletionPolicy: "implementation_review"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ms, err := st.Members(ctx, tm.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dev := ms[1].ID
+			grant := &team.Grant{MemberID: dev, WriteDirectories: []string{"."}}
+			root, err := st.Collaborate(ctx, tm.ID, "", "query", store.CollaborationRequest{Body: "北京通州天气", Prepared: map[string]store.Prepared{dev: {Work: acp.Resolution{RoleGrant: grant}}}}, testGrant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const review = `{"action":"dispatch","assignments":[{"member":"Review","task":"Verify sources"}]}`
+			const textTask = `{"action":"dispatch","assignments":[{"member":"Dev","delivery":"text","task":"Look up the weather"}]}`
+			assign := textTask
+			if mode == "files" {
+				assign = `{"action":"dispatch","assignments":[{"member":"Dev","delivery":"files","task":"Save the forecast"}]}`
+			}
+			if mode == "unspecified" {
+				assign = `{"action":"dispatch","assignments":[{"member":"Dev","task":"Look up the weather"}]}`
+			}
+			reply(t, st, root, assign)
+			first := pendingJob(t, st)
+			answer := strings.Repeat("a", team.ResultBytes+1) + " 北京通州 https://weather.example/forecast"
+			reply(t, st, first.ID, answer)
+			reply(t, st, pendingJob(t, st).ID, review)
+			if mode != "text" {
+				retry := pendingJob(t, st)
+				c := planContext(t, st, retry.ID).Collaboration
+				if !c.Coordinating || len(c.Missing) == 0 {
+					t.Fatal("missing evidence was not sent back to the lead")
+				}
+				reply(t, st, retry.ID, textTask)
+				if mode == "files" {
+					turns, err := st.Timeline(ctx, root)
+					if err != nil || len(turns) != 1 || turns[0].Status != "paused" || !strings.Contains(strings.Join(turns[0].Missing, ","), "文件交付不能改为文字交付") {
+						t.Fatalf("file downgrade accepted: %+v %v", turns, err)
+					}
+					return
+				}
+				first = pendingJob(t, st)
+				reply(t, st, first.ID, answer)
+				reply(t, st, pendingJob(t, st).ID, review)
+			}
+			verify := pendingJob(t, st)
+			c := planContext(t, st, verify.ID).Collaboration
+			if c.Purpose != "review" || c.Artifact == "" || c.Delivery != "text" || len(c.Missing) != 0 || !strings.Contains(strings.Join(c.Evidence, ","), first.ID) {
+				t.Fatalf("wrong review target: %+v", c)
+			}
+			turns, err := st.Timeline(ctx, root)
+			if err != nil || len(turns) != 1 {
+				t.Fatal(err)
+			}
+			steps := turns[0].Steps
+			a := steps[len(steps)-2]
+			if a.Artifact != c.Artifact || a.Evidence.TextDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(answer))) || a.Evidence.Written {
+				t.Fatalf("full reply was not bound: %+v", a.Evidence)
+			}
+			reply(t, st, verify.ID, "looks fine")
+			reply(t, st, pendingJob(t, st).ID, `{"action":"complete"}`)
+			if got := planContext(t, st, pendingJob(t, st).ID).Collaboration; len(got.Missing) == 0 {
+				t.Fatal("accepted an unstructured review")
+			}
+		})
+	}
 }
 
 func TestDynamicAssignmentsShareOnlyActualRepliesAndKeepOneThread(t *testing.T) {
@@ -196,6 +276,83 @@ func TestSmartRetrySkipCancelAndIndependentAssignments(t *testing.T) {
 	}
 	if n, err := st.Purge(ctx, time.Now().Add(time.Hour)); err != nil || n != 5 {
 		t.Fatalf("purge %d %v", n, err)
+	}
+}
+
+func TestCollaborationRejectsToolOverrides(t *testing.T) {
+	for _, key := range []string{"approvalLimit", "grants", "prepared", "roleGrant", "extraTools", "readWorkspace", "inheritRole"} {
+		var req store.CollaborationRequest
+		if team.DecodeRequest(strings.NewReader(fmt.Sprintf(`{"body":"x","%s":null}`, key)), &req) == nil {
+			t.Errorf("accepted %s", key)
+		}
+	}
+}
+func TestNodeCeilingAndWorkspaceRevision(t *testing.T) {
+	ctx := t.Context()
+	st, tm, ms := open(t)
+	m := ms[0]
+	req := store.CollaborationRequest{
+		Body: "test", MemberIDs: []string{m.ID},
+		Prepared:         map[string]store.Prepared{m.ID: {Key: "node-b", Ceiling: "ask", Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: m.ID, WriteFiles: []string{"result.md"}}}}},
+		ExpectedProfiles: map[string]string{m.Profile: "node-a"},
+	}
+	submit := func() error {
+		_, err := st.Collaborate(ctx, tm.ID, "", "test", req, testGrant)
+		return err
+	}
+	if err := submit(); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("accepted a different workspace: %v", err)
+	}
+	req.ExpectedProfiles[m.Profile] = "node-b"
+	if err := submit(); err != nil {
+		t.Fatal(err)
+	}
+	sc, err := st.ObserveCeiling(ctx, pendingJob(t, st).ScopeID, "allow_always")
+	if err != nil || sc.Ceiling != "ask" || !sc.Grant.ContainsPath("result.md") || sc.Grant.ContainsPath("other.md") {
+		t.Fatalf("incorrect turn ceiling or grant: %+v %v", sc, err)
+	}
+	req.ExpectedProfiles[m.Profile] = "node-c"
+	if err := submit(); err == nil {
+		t.Fatal("replayed a different workspace")
+	}
+}
+
+func TestReplyCannotEscalateOrChangeIdentity(t *testing.T) {
+	ctx := t.Context()
+	st, tm, m := open(t)
+	req := store.CollaborationRequest{Body: "Clarify", MemberIDs: []string{m[0].ID, m[1].ID}, Prepared: map[string]store.Prepared{m[0].ID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: m[0].ID, WebTools: []string{"web_search"}}}}}}
+	root, err := st.Collaborate(ctx, tm.ID, "", "q", req, testGrant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply(t, st, pendingJob(t, st).ID, `{"action":"ask","message":"Which city?"}`)
+	turns, err := st.Timeline(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := store.CollaborationRequest{Body: "Hangzhou", ReplyTo: turns[0].ID}
+	scope, err := st.ReplyInput(ctx, tm.ID, root, answer)
+	if err != nil || len(scope.Grants) != 2 || len(scope.Grants[0].WebTools) != 1 {
+		t.Fatalf("missing scope %+v %v", scope, err)
+	}
+	if _, err = st.Restrict(ctx, turns[0].ID, 1, team.Grant{MemberID: m[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	scope, err = st.ReplyInput(ctx, tm.ID, root, answer)
+	if err != nil || len(scope.Grants) != 2 || len(scope.Grants[0].WebTools) != 0 {
+		t.Fatal("reply restored revoked grant", err)
+	}
+	if _, err = st.RemoveMember(ctx, tm.ID, m[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.AddMember(ctx, tm.ID, store.NewMember{Name: m[0].Name, Profile: m[0].Profile}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Collaborate(ctx, tm.ID, root, "stale", answer, testGrant); err == nil {
+		t.Fatal("replacement answered an earlier question")
+	}
+	if turns, err = st.Timeline(ctx, root); err != nil || len(turns) != 1 {
+		t.Fatal("invalid reply created a turn")
 	}
 }
 

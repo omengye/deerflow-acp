@@ -90,7 +90,7 @@ func TestNativeTemplatesInitializeSaveAndLaunch(t *testing.T) {
 				wantConnections := 16
 				if desktop {
 					wantConnections = 15
-					if !cfg.Sandbox.Enabled || !cfg.Sandbox.AllowShell || !cfg.HostToolsAllowed || cfg.MemoryScope != harness.MemoryScope("global") || cfg.SkillLearning == nil || cfg.SkillDiscovery == nil {
+					if !cfg.Sandbox.Enabled || !cfg.Sandbox.AllowShell || !cfg.HostToolsAllowed || cfg.MemoryScope != harness.MemoryScope("workspace") || !cfg.MemorySingleUser || cfg.SkillLearning == nil || cfg.SkillDiscovery == nil {
 						t.Fatal("desktop capabilities require extra non-model configuration")
 					}
 					if cfg.SkillGeneration == nil || cfg.SkillGeneration.Model.Route.Model != cfg.Model {

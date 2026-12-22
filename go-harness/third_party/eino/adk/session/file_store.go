@@ -30,17 +30,26 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/internal"
 	"github.com/cloudwego/eino/schema"
 )
 
 // FileStoreConfig configures FileStore.
+//
+// Experimental: intended for local experiments and testing only.
+// Do not use FileStore in online or production environments.
 type FileStoreConfig struct {
 	// EventSerializer encodes typed session events before storage. Defaults to
 	// schema.HumanReadableSerializer. Output must not contain raw CR/LF bytes.
+	// The default serializer is experimental and intended for debugging/testing.
 	EventSerializer schema.Serializer
 }
 
 // FileStore is a process-local, file-backed implementation of adk.SessionEventStore.
+//
+// Experimental: intended for local experiments and testing only.
+// Do not use FileStore in online or production environments.
+//
 // Each session is stored as one event log file under the configured directory:
 //
 //	<root>/<url.PathEscape(sessionID)>.evlog
@@ -81,7 +90,8 @@ type fileSessionIndex struct {
 	eventIDToLine map[string]int
 }
 
-// NewFileStore creates a file-backed SessionEventStore rooted at dir.
+// NewFileStore creates an experimental file-backed SessionEventStore rooted at dir.
+// Do not use the returned store in online or production environments.
 func NewFileStore[M adk.MessageType](dir string, cfg *FileStoreConfig) (*FileStore[M], error) {
 	if dir == "" {
 		return nil, errorsNewEmptyFileStoreDir()
@@ -123,13 +133,13 @@ func (s *FileStore[M]) AppendEvents(_ context.Context, sessionID string, events 
 		if e == nil || e.EventID == "" {
 			return adk.ErrInvalidEventID
 		}
+		if err = internal.ValidateMessageReplacement(e.MessagesReplaced, e.Kind == adk.SessionEventMessagesReplaced); err != nil {
+			return err
+		}
 		if _, dup := seen[e.EventID]; dup {
 			return adk.ErrDuplicateEventID
 		}
 		seen[e.EventID] = struct{}{}
-		if normalizeErr := adk.NormalizeSessionEventKind(e); normalizeErr != nil {
-			return normalizeErr
-		}
 		data, marshalErr := s.serializer.Marshal(e)
 		if marshalErr != nil {
 			return marshalErr
@@ -433,9 +443,6 @@ func readFileEventAt(f *os.File, offset int64, lineNo int) (fileEvent, error) {
 func (s *FileStore[M]) decodeFileEvent(src fileEvent) (*adk.SessionEvent[M], error) {
 	var event adk.SessionEvent[M]
 	if err := s.serializer.Unmarshal(src.data, &event); err != nil {
-		return nil, err
-	}
-	if err := adk.NormalizeSessionEventKind(&event); err != nil {
 		return nil, err
 	}
 	if event.EventID != src.eventID || event.Kind != src.kind {

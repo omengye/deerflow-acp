@@ -28,7 +28,7 @@ func (e *autoPatchLearningEvaluator) Evaluate(ctx context.Context, in harness.Sk
 	}
 	e.calls++
 	passed, code := true, ""
-	if in.Variant == "base" && (in.Case.Kind == "targeted" && e.mode != "unchanged" && e.mode != "regression-only" || in.Case.Kind == "regression" && e.mode == "regression-only") {
+	if in.Variant == "base" && in.Case.Kind == "targeted" && e.mode != "unchanged" {
 		passed, code = false, "assertion_failed"
 	}
 	if e.mode == "baseline-timeout" && in.Variant == "base" && in.Case.Kind == "targeted" {
@@ -119,7 +119,7 @@ func autoPatchLearningProposal(t *testing.T, e *evolution.Service, discovery har
 }
 
 func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
-	for _, mode := range []string{"on", "imported", "new-skill", "description", "unchanged", "regression-only", "baseline-timeout", "regression", "receipt", "consent", "daily-shared", "observing-same-target", "atomic-observation"} {
+	for _, mode := range []string{"on", "imported", "new-skill", "description", "unchanged", "baseline-timeout", "regression", "receipt", "consent", "observing-same-target", "atomic-observation"} {
 		t.Run(mode, func(t *testing.T) {
 			s, x, r, e, g, _, matcher := experienceDiscoveryTest(t)
 			ctx := context.Background()
@@ -189,27 +189,19 @@ func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
 				if _, err := s.SetSkillLearningControl(ctx, "owner", x.ID, harness.SkillLearningControlRequest{Contribute: false, ExpectedEpoch: control.Epoch}); err != nil {
 					t.Fatal(err)
 				}
-			case "daily-shared", "observing-same-target":
-				// A preexisting nonlearning observation uses the same daily and
-				// per-target limits. Isolate quota lookup without another model job.
-				count, status := 2, "passed"
-				if mode == "observing-same-target" {
-					count, status = 1, "observing"
-					if _, err := s.Store.db.Exec(`UPDATE df_skill_auto_patch_scan SET monitor_cursor='zzzz'`); err != nil {
-						t.Fatal(err)
-					}
+			case "observing-same-target":
+				// A live observation for this target blocks a second publication.
+				// Keep the synthetic row out of the observation monitor.
+				if _, err := s.Store.db.Exec(`UPDATE df_skill_auto_patch_scan SET monitor_cursor='zzzz'`); err != nil {
+					t.Fatal(err)
 				}
-				for i := range count {
-					// Copy the already valid proposal row solely to satisfy the
-					// observation FK; it has no generation job or publish authority.
-					id := fmt.Sprintf("quota-fixture-%d", i)
-					if _, err := s.Store.db.Exec(`INSERT INTO df_skill_proposals(id,source_key,name,status,state_version,request_key,request_sha,payload)
+				const id = "observation-fixture"
+				if _, err := s.Store.db.Exec(`INSERT INTO df_skill_proposals(id,source_key,name,status,state_version,request_key,request_sha,payload)
  SELECT ?,source_key,name,'rejected',state_version,?,request_sha,payload FROM df_skill_proposals WHERE id=?`, id, id, p.ID); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := s.Store.db.Exec(`INSERT INTO df_skill_auto_patch_observations(proposal_id,source_key,name,status,started_ns,payload,payload_sha) VALUES(?,?,?,?,?,?,?)`, id, p.Target.SourceIdentity, p.SkillName, status, time.Now().UTC().UnixNano(), []byte("fixture"), "fixture"); err != nil {
-						t.Fatal(err)
-					}
+					t.Fatal(err)
+				}
+				if _, err := s.Store.db.Exec(`INSERT INTO df_skill_auto_patch_observations(proposal_id,source_key,name,status,started_ns,payload,payload_sha) VALUES(?,?,?,'observing',?,?,?)`, id, p.Target.SourceIdentity, p.SkillName, time.Now().UTC().UnixNano(), []byte("fixture"), "fixture"); err != nil {
+					t.Fatal(err)
 				}
 			case "atomic-observation":
 				if _, err := s.Store.db.Exec(`CREATE TRIGGER fail_learning_observation BEFORE INSERT ON df_skill_auto_patch_observations BEGIN SELECT RAISE(ABORT,'fixture observation fault'); END`); err != nil {
@@ -228,7 +220,7 @@ func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
 			} else if getErr != nil {
 				t.Fatal(getErr)
 			}
-			published := mode == "on" || mode == "imported" || mode == "daily-shared"
+			published := mode == "on" || mode == "imported"
 			if mode != "consent" && (got.Status == "published") != published {
 				t.Fatal("automatic admission", mode, got)
 			}
@@ -262,12 +254,6 @@ func TestSkillLearningAutoPatchAdmissionAndRevocation(t *testing.T) {
 				t.Fatal("observation/publication not atomic", observations, err)
 			}
 			if published {
-				// Admission fixtures have no observation payload and are not history.
-				if mode == "daily-shared" {
-					if _, err := s.Store.db.Exec(`DELETE FROM df_skill_auto_patch_observations WHERE proposal_id LIKE 'quota-fixture-%'`); err != nil {
-						t.Fatal(err)
-					}
-				}
 				page, err := e.QueryAutoPatch(ctx, harness.SkillQuery{Limit: 10})
 				if err != nil || len(page.Observations) != 1 {
 					t.Fatal(page, err)

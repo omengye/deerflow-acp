@@ -64,10 +64,13 @@ func (c *cli) taskCommand(ctx context.Context, args []string) error {
 	}
 	op := args[0]
 	switch op {
+	case "restrict":
+		return c.restrict(ctx, args[1:])
 	case "threads", "timeline", "collaborate", "rename", "delete", "stop", "retry", "skip":
 		return c.threadCommand(ctx, op, args[1:], os.Stdin)
 	}
 	fs := flag.NewFlagSet("task "+op, flag.ContinueOnError)
+	source := fs.String("grant-json", "", "read grants from stdin")
 	edit := fs.String("edit", "", "relative artifact path")
 	key := fs.String("request-id", "", "stable submission ID")
 	memberID := fs.String("member-id", "", "explicit roster ID selected by the desktop")
@@ -121,7 +124,7 @@ func (c *cli) taskCommand(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		j, created, err := c.st.Enqueue(ctx, store.EnqueueRequest{TeamID: t.ID, Member: m.ID, Text: body, RequestKey: *key, Access: access, Target: *edit, WriteKey: lease, Brief: brief})
+		j, created, err := c.submit(ctx, t, m, members, store.EnqueueRequest{TeamID: t.ID, Member: m.ID, Text: body, RequestKey: *key, Access: access, Target: *edit, WriteKey: lease, Brief: brief}, *source)
 		if err != nil {
 			return err
 		}

@@ -8,9 +8,10 @@ runs:
       shell: bash
       run: |
         go mod verify
-        go test -count=1 -timeout=3m ./...
+        # Native cases need the packaged coordinator. Run them once below.
+        go test -skip '^TestNativeTeam' -count=1 -timeout=3m ./...
         go vet ./...
-        go test -race -count=1 -timeout=5m ./...
+        go test -race -skip '^TestNativeTeam' -count=1 -timeout=5m ./...
     - name: Build executable
       env:
         CGO_ENABLED: '0'
@@ -28,7 +29,18 @@ runs:
         DEERFLOW_TEST_TEAM_MCP: ${{ github.workspace }}/dist/agent-team/${{ runner.os == 'Windows' && 'windows' || 'linux' }}-x64/agent-team${{ runner.os == 'Windows' && '.exe' || '' }}
       working-directory: integrations/agent-team
       shell: bash
-      run: go test -count=1 -run TestNativeTeam -v -timeout=8m ./internal/service
+      run: |
+        for binary in "$DEERFLOW_TEST_BRIDGE" "$DEERFLOW_TEST_GO_DAEMON" "$DEERFLOW_TEST_TEAM_MCP"; do
+          test -f "$binary" || exit 1
+        done
+        set -o pipefail
+        log="$(mktemp)"
+        trap 'rm -f "$log"' EXIT
+        go test -count=1 -run '^TestNativeTeam' -v -timeout=8m ./internal/acp ./internal/service | tee "$log"
+        for scenario in Integration GatewayIntegration RemoteHTTPMCPIntegration RoleRecovery CLI1A CLI1B ReworkAndPagination ManagedBinding FileMatrix ModelRouting Checkpoint WriterLease SkillPolicy TransportBoundary SessionOptions ToolIsolation ReviewBoundary StopRace PublicationBoundary DiscoveryRestart HandoffRestart ResearchBoundary ResultScope InheritedTools; do
+          grep -q "^--- PASS: TestNativeTeam$scenario " "$log" || exit 1
+        done
+        ! grep -Eq '^[[:space:]]*--- SKIP:' "$log"
     - uses: actions/upload-artifact@v4
       with:
         name: agent-team-${{ runner.os }}-x64

@@ -15,7 +15,7 @@ import (
 )
 
 func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
-	for _, scenario := range []string{"streaming-only", "task_status", "task_status_failed", "task_cancel", "task_wait", "task_status_missing"} {
+	for _, scenario := range []string{"task_status", "task_status_failed", "task_cancel", "task_wait", "task_status_missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			var childCalls atomic.Int32
 			var target atomic.Value
@@ -46,7 +46,9 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 						http.Error(w, `{"error":{"message":"fixture model request rejected"}}`, http.StatusBadRequest)
 						return
 					}
-					if scenario == "streaming-only" && !req.Stream {
+					// Require a streaming child on the same turn that we inspect below.
+					if scenario == "task_status" && !req.Stream {
+						t.Error("background child made a non-stream request")
 						http.Error(w, `{"error":{"message":"Non-stream chat request is currently not supported"}}`, http.StatusBadRequest)
 						return
 					}
@@ -120,9 +122,6 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 			}
 			if task.Status != wantStatus || childCalls.Load() != 1 || wantStatus == "completed" && !strings.Contains(string(task.Result), "BG-CHILD-OK") {
 				t.Fatalf("child calls=%d task=%+v", childCalls.Load(), task)
-			}
-			if scenario == "streaming-only" {
-				return
 			}
 			target.Store(task.ID)
 			second, err := c.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "INSPECT_PREVIOUS_TURN"}}, nil, nil)

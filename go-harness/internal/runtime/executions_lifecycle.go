@@ -121,7 +121,7 @@ func (s *Store) endExecutionAttemptTx(ctx context.Context, tx *sql.Tx, lease Exe
 	}
 	if status == harness.ExecutionCompleted {
 		if s.CaptureSkillOracle != nil {
-			if err = s.CaptureSkillOracle(ctx, tx, row.State.RunID); err != nil {
+			if err = s.capturePersonalOracle(ctx, tx, row.State.RunID); err != nil {
 				return row.State, err
 			}
 		}

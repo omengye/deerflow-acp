@@ -138,6 +138,57 @@ func historyHorizon(ctx context.Context, tx *sql.Tx, req harness.RunRequest) (in
 	return horizon, err
 }
 
+// UserImage selects only visible user input. Event order survives forks and
+// rollback, unlike asset creation order, which also includes model/tool output.
+func (s *Store) UserImage(ctx context.Context, req harness.RunRequest, messageIndex, imageIndex int) (harness.AssetRef, error) {
+	var empty harness.AssetRef
+	if messageIndex < 1 || imageIndex < 1 || imageIndex > harness.MaxInputImagesPerTurn {
+		return empty, fmt.Errorf("%w: message_index starts at 1 and image_index must be 1..%d", harness.ErrInvalidInput, harness.MaxInputImagesPerTurn)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return empty, err
+	}
+	defer tx.Rollback()
+	horizon, err := historyHorizon(ctx, tx, req)
+	if err != nil {
+		return empty, err
+	}
+	var raw []byte
+	err = tx.QueryRowContext(ctx, `SELECT e.event FROM harness_events e
+		WHERE e.session_id=? AND e.sequence<=?
+		AND json_extract(e.event,'$.kind')='user_message'
+		AND COALESCE(json_extract(e.event,'$.agentName'),'') IN ('','deerflow')
+		AND NOT EXISTS (SELECT 1 FROM harness_conversation_hidden_events h
+			WHERE h.session_id=e.session_id AND e.sequence BETWEEN h.first_sequence AND h.last_sequence)
+		AND EXISTS (SELECT 1 FROM json_each(e.event,'$.content') p WHERE json_extract(p.value,'$.type')='image')
+		ORDER BY e.sequence DESC LIMIT 1 OFFSET ?`, req.Session.ID, horizon, messageIndex-1).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return empty, fmt.Errorf("%w: no user message with images at message_index %d in this session", harness.ErrNotFound, messageIndex)
+	}
+	if err != nil {
+		return empty, err
+	}
+	var event harness.RunEvent
+	if err = json.Unmarshal(raw, &event); err != nil {
+		return empty, err
+	}
+	count := 0
+	for _, part := range event.Content {
+		if part.Type != "image" {
+			continue
+		}
+		count++
+		if count == imageIndex {
+			if part.Asset == nil || part.Asset.Kind != harness.AssetImage || part.Asset.SessionID != req.Session.ID || part.URI != harness.AssetURI(*part.Asset) {
+				return empty, harness.ErrPermissionDenied
+			}
+			return *part.Asset, nil
+		}
+	}
+	return empty, fmt.Errorf("%w: message_index %d has %d image(s), requested image_index %d", harness.ErrNotFound, messageIndex, count, imageIndex)
+}
+
 func historyChunk(id int64, role, text string, offset, size int) (harness.TaskHistoryEntry, error) {
 	runes := []rune(text)
 	if offset < 0 || offset > len(runes) {

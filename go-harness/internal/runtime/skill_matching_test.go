@@ -67,8 +67,10 @@ func newMatchingTest(t *testing.T) (*Service, harness.Session, *skills.Registry,
 
 func newMatchingTestSources(t *testing.T, global, readOnly bool) (*Service, harness.Session, *skills.Registry, *consolidationTestExtractor, *matchingTestModel) {
 	t.Helper()
-	s, x, _ := newLearningTest(t, true)
-	_ = s.Store.Learning.Close()
+	options := consolidationTestOptions()
+	options.Matching = &harness.SkillGenerationModelConfig{}
+	extractor, consolidator, matcher := &consolidationTestExtractor{observed: true}, &consolidationTestModel{}, &matchingTestModel{}
+	s, x := newLearningSession(t, options, extractor)
 	root := filepath.Join(x.CWD, "skills")
 	if err := os.MkdirAll(filepath.Join(root, "json-check"), 0700); err != nil {
 		t.Fatal(err)
@@ -99,24 +101,12 @@ func newMatchingTestSources(t *testing.T, global, readOnly bool) (*Service, harn
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := consolidationTestOptions()
-	options.Matching = &harness.SkillGenerationModelConfig{}
-	l, err := learning.New(context.Background(), s.Store.db, options)
-	if err != nil {
+	if err = s.Store.Learning.ConfigureConsolidation(consolidator); err != nil {
 		t.Fatal(err)
 	}
-	extractor, consolidator, matcher := &consolidationTestExtractor{observed: true}, &consolidationTestModel{}, &matchingTestModel{}
-	if err = l.Configure(context.Background(), extractor, nil); err != nil {
+	if err = s.Store.Learning.ConfigureMatching(matcher, access); err != nil {
 		t.Fatal(err)
 	}
-	if err = l.ConfigureConsolidation(consolidator); err != nil {
-		t.Fatal(err)
-	}
-	if err = l.ConfigureMatching(matcher, access); err != nil {
-		t.Fatal(err)
-	}
-	s.Store.Learning = l
-	t.Cleanup(func() { _ = l.Close() })
 	return s, x, r, extractor, matcher
 }
 

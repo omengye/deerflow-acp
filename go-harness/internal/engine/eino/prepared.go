@@ -124,6 +124,15 @@ func (p *PreparedAttempt) BudgetFailure() error {
 func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name string, pinned json.RawMessage, savedContract string, b *runBudget, sink *eventSink, ioLifecycle *runIO, permissions harness.PermissionHandler, role ...*agents.Spec) (*PreparedAttempt, error) {
 	p := &PreparedAttempt{ctx: ctx, budget: b, io: ioLifecycle, sink: sink}
 	snap := e.modelSnapshot()
+	var top agents.Spec
+	var topErr error
+	hostPolicy := e.config.ToolPolicy
+	if len(role) == 0 && (req.Session.Team != nil || req.Session.Role != "") {
+		e, top, topErr = e.withSessionRole(snap, &req)
+		if topErr != nil {
+			return p, topErr
+		}
+	}
 	catalog, catalogErr := agents.Snapshot(snap.Subagents)
 	if catalogErr != nil {
 		return p, catalogErr
@@ -159,7 +168,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	}
 	tools := append([]tool.BaseTool(nil), e.config.Tools...)
 	extensions := RunExtensions{}
-	if e.config.ExtensionFactory != nil {
+	if e.config.ExtensionFactory != nil && !req.Session.Coordinates() {
 		var err error
 		extensions, err = e.config.ExtensionFactory(ctx, req, append(json.RawMessage(nil), pinned...))
 		if extensions.Cleanup != nil {
@@ -174,7 +183,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		tools = append(tools, extensions.Tools...)
 	}
 	p.State = append(json.RawMessage(nil), extensions.State...)
-	if e.config.ToolFactory != nil {
+	if e.config.ToolFactory != nil && !req.Session.Coordinates() {
 		more, cleanup, err := e.config.ToolFactory(ctx, req)
 		if cleanup != nil {
 			p.cleanups = append(p.cleanups, func() error {
@@ -232,7 +241,9 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if info == nil || info.Name == "" {
 			return p, errors.New("tool name is required")
 		}
-		if !e.config.ToolPolicy.Allows(info.Name) {
+		builtin := toolidentity.IsBuiltin(t, info.Name)
+		origin, _ := originOf(t, info.Name)
+		if !allowSessionTool(req.Session, hostPolicy, e.config.ToolPolicy, info.Name, builtin, origin.Server, origin.Original) {
 			continue
 		}
 		if info.Name == "task" {
@@ -367,7 +378,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
+	mw := &toolMiddleware{sessionPolicy: sessionTools(req.Session, hostPolicy, e.config.ToolPolicy), sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)
@@ -430,8 +441,8 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		}
 		return false
 	}
-	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
-	delegationEnabled := !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
+	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{settings: top.ModelSettings, io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
+	delegationEnabled := !req.Session.TeamControlled() && !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
 	var children []adk.Agent
 	if snap.Roles != nil && delegationEnabled {
 		children, err = e.prepareRoleAgents(ctx, req, chatModel, tools, extensions, b, sink, ioLifecycle, permissions, media)
@@ -447,7 +458,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		retryPolicy = goalRetryPolicy(retryPolicy, e.config.GoalStore, req, goal, metered, e.config.GoalAutoContinue, sink)
 	}
 	node := compose.ToolsNodeConfig{Tools: tools, UnknownToolsHandler: unavailableToolHandler}
-	handlers = withMCPDiscovery(handlers, &node, extensions, e.config.ToolPolicy)
+	handlers = withMCPDiscovery(handlers, &node, extensions, e.config.ToolPolicy, sessionTools(req.Session, hostPolicy, e.config.ToolPolicy))
 	p.Agent, err = deep.New(ctx, &deep.Config{
 		Name: name, Description: "DeerFlow workspace assistant", Instruction: e.config.Instruction + extensions.InstructionAppend + extensions.ForegroundInstructionAppend + toolFailureInstruction + stoppedToolInstruction(ctx) + media.imageGenerationInstruction(),
 		ChatModel: chatModel, MaxIteration: nativeMaxIterations(e.config.MaxIterations),

@@ -29,7 +29,15 @@ func (e *Engine) prepareRoleAgents(ctx context.Context, req harness.RunRequest, 
 		parentModel = snap.Model
 	}
 	parent := agents.Parent{Model: parentModel, Tools: e.config.ToolPolicy, Skills: extensions.SkillNames, MaxTurns: e.config.MaxIterations}
-	return e.roleAgents(snap.Roles.Names(), parent, parentChat, 1, &roleResources{req, available, extensions, budget, sink, lifecycle, permissions, parentMedia})
+	names := snap.Roles.Names()
+	if req.Session.Role != "" {
+		spec, err := snap.Roles.ResolveFor(req.Session.Role, agents.Parent{}, "session")
+		if err != nil {
+			return nil, err
+		}
+		names = slices.DeleteFunc(names, func(name string) bool { return !slices.Contains(spec.DelegateTo, name) })
+	}
+	return e.roleAgents(names, parent, parentChat, 1, &roleResources{req, available, extensions, budget, sink, lifecycle, permissions, parentMedia})
 }
 
 type roleResources struct {
@@ -244,7 +252,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		// Background capabilities currently belong to the attached parent.
 		// A role never borrows that TaskActor to create or manage siblings.
 		switch info.Name {
-		case "task_note", "history_search", "history_read", "skill_edit", "skill_inspect", "remember_memory", "forget_memory", "get_memory_state":
+		case "task_note", "history_search", "history_read", "save_session_image", "skill_edit", "skill_inspect", "remember_memory", "forget_memory", "get_memory_state":
 			// A delegated role never borrows the parent's conversation authority.
 			return nil
 		case "background_agent", "task_status", "task_wait", "task_cancel":

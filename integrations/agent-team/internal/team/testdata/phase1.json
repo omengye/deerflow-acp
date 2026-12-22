@@ -1,0 +1,63 @@
+{
+  "nodes": [
+    {
+      "nodeId": "node-a",
+      "workspaceKey": "a",
+      "storageDomain": "node-a",
+      "localRoot": "c:/project"
+    },
+    {
+      "nodeId": "node-b",
+      "workspaceKey": "b",
+      "storageDomain": "node-b",
+      "localRoot": "c:/project/src"
+    },
+    {
+      "nodeId": "node-c",
+      "workspaceKey": "c",
+      "storageDomain": "node-c",
+      "localRoot": "c:/project-b"
+    },
+    {
+      "nodeId": "remote-a",
+      "workspaceKey": "m1",
+      "storageDomain": "share",
+      "explicitDomain": true
+    },
+    {
+      "nodeId": "remote-b",
+      "workspaceKey": "m2",
+      "storageDomain": "share",
+      "explicitDomain": true
+    }
+  ],
+  "grants": [
+    {
+      "memberId": "dev",
+      "writeFiles": [
+        "docs/report.md"
+      ],
+      "writeDirectories": [
+        "src"
+      ]
+    },
+    {
+      "memberId": "review",
+      "readWorkspace": false
+    },
+    {
+      "memberId": "research",
+      "webTools": [
+        "web_search"
+      ]
+    }
+  ],
+  "verdict": {
+    "verdict": "pass",
+    "artifact_revision": "r1",
+    "summary": "Checked the assigned file",
+    "evidence": [
+      "docs/report.md@1"
+    ]
+  }
+}

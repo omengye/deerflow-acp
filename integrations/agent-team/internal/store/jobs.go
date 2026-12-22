@@ -96,17 +96,21 @@ func (s *Store) Unfinished(ctx context.Context) ([]team.Job, error) {
 }
 
 type EnqueueRequest struct {
-	TeamID         string
-	Member         string // target member ID or name
-	SourceMemberID string // empty when the user sends the request
-	Text           string
-	RequestKey     string
-	SourceScope    string // immutable binding of a member's team tool process
-	Access         string // user requests only: review or edit
-	Target         string
-	WriteKey       string // canonical identity on the execution host
-	Brief          team.ReviewBrief
-	TimeoutMinutes int // peer requests only: 0 uses the coordinator's default
+	VerifiedRevision               int64
+	Input                          RunInput
+	RunID, Kind, Purpose, Artifact string
+	Attempt                        int
+	TeamID                         string
+	Member                         string // target member ID or name
+	SourceMemberID                 string // empty when the user sends the request
+	Text                           string
+	RequestKey                     string
+	SourceScope                    string // immutable binding of a member's team tool process
+	Access                         string // user requests only: review or edit
+	Target                         string
+	WriteKey                       string // canonical identity on the execution host
+	Brief                          team.ReviewBrief
+	TimeoutMinutes                 int // peer requests only: 0 uses the coordinator's default
 }
 
 // Enqueue adds a member request. A user request starts a task with its own
@@ -183,7 +187,7 @@ func (s *Store) enqueueTx(ctx context.Context, tx *sql.Tx, r EnqueueRequest) (te
 		id := team.Identity(r.TeamID, sourceKey, key)
 		intent := fingerprint(target.ID, text)
 		if r.SourceMemberID == "" {
-			intent = team.Identity(intent, r.Access, r.Target, r.WriteKey)
+			intent = team.Identity(intent, r.Access, r.Target, r.WriteKey, encode(r.Input))
 			if brief != "" {
 				intent = team.Identity(intent, brief)
 			}
@@ -215,6 +219,15 @@ func (s *Store) enqueueTx(ctx context.Context, tx *sql.Tx, r EnqueueRequest) (te
 			}
 			out = team.Job{ID: id, TeamID: r.TeamID, MemberID: gone.memberID, SourceMemberID: r.SourceMemberID, Kind: team.KindRequest, Root: gone.root, Text: text, Status: gone.status}
 			return nil
+		}
+		if r.VerifiedRevision > 0 {
+			t, err := teamTx(ctx, tx, r.TeamID)
+			if err != nil {
+				return err
+			}
+			if t.Revision != r.VerifiedRevision {
+				return conflict(t.Revision)
+			}
 		}
 		// Every request owns a new conversation, named by its own ID.
 		root, parent, scope := id, "", id
@@ -277,6 +290,9 @@ func (s *Store) enqueueTx(ctx context.Context, tx *sql.Tx, r EnqueueRequest) (te
 			if _, err := tx.ExecContext(ctx, `INSERT INTO task_policies(root,access,target,write_key,submission,brief) VALUES(?,?,?,?,?,?)`, root, r.Access, r.Target, r.WriteKey, intent, brief); err != nil {
 				return fmt.Errorf("reserve task artifact: %w", err)
 			}
+		}
+		if err := addScope(ctx, tx, r, members, target, id, root); err != nil {
+			return err
 		}
 		if err := eventTx(ctx, tx, r.TeamID, root, id, team.EventJob, team.StatusQueued, now); err != nil {
 			return err

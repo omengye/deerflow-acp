@@ -81,6 +81,57 @@ func TestTaskNotesCASCapacityAndScope(t *testing.T) {
 	}
 }
 
+func TestUserImageVisibleInputOnly(t *testing.T) {
+	s, db, req := taskContextFixture(t)
+	ctx := t.Context()
+	part := func(id string) harness.Content {
+		ref := harness.AssetRef{ID: id, SessionID: req.Session.ID, Kind: harness.AssetImage}
+		return harness.Content{Type: "image", Asset: &ref, URI: harness.AssetURI(ref)}
+	}
+	add := func(kind string, content ...harness.Content) int64 {
+		e, err := s.Append(ctx, harness.RunEvent{SessionID: req.Session.ID, Kind: kind, Content: content})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.Sequence
+	}
+	add("user_message", part("older"))
+	add("user_message", part("first"), harness.Content{Type: "text", Text: "second one please"}, part("second"))
+	add("text_delta", part("assistant"))
+	hidden := add("user_message", part("rolled-back"))
+	if _, err := db.DB().ExecContext(ctx, `INSERT INTO harness_conversation_hidden_events VALUES(?,?,?)`, req.Session.ID, hidden, hidden); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginRun(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		message, image int
+		want           string
+	}{{1, 1, "first"}, {1, 2, "second"}, {2, 1, "older"}} {
+		ref, err := s.UserImage(ctx, req, tc.message, tc.image)
+		if err != nil || ref.ID != tc.want {
+			t.Fatal(tc, ref, err)
+		}
+	}
+	for _, pair := range [][2]int{{0, 1}, {1, 0}, {-1, 2}, {1, 3}, {3, 1}} {
+		if _, err := s.UserImage(ctx, req, pair[0], pair[1]); err == nil {
+			t.Fatal("out-of-range image accepted", pair)
+		}
+	}
+	foreign := part("another")
+	foreign.Asset.SessionID = "other"
+	foreign.URI = harness.AssetURI(*foreign.Asset)
+	add("user_message", foreign)
+	if _, err := s.UserImage(ctx, req, 1, 1); !errors.Is(err, harness.ErrPermissionDenied) {
+		t.Fatal("foreign attachment accepted", err)
+	}
+	req.RunID = NewID()
+	if _, err := s.UserImage(ctx, req, 2, 1); !errors.Is(err, harness.ErrPermissionDenied) {
+		t.Fatal("outside active run", err)
+	}
+}
+
 func TestTaskHistoryScopeHorizonAndUnicode(t *testing.T) {
 	s, _, req := taskContextFixture(t)
 	ctx := context.Background()

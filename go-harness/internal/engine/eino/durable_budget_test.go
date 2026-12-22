@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -164,9 +165,22 @@ func TestDurableBudgetFailedResumeChargesWithOriginalCheckpoint(t *testing.T) {
 	if err = ledger.BeginAttempt(context.Background(), scope); err != nil {
 		t.Fatal(err)
 	}
-	result, err := e.Resume(durablebudget.WithScope(context.Background(), scope), req, key, nil, nil)
-	if err != nil || result.Limit != "model_calls" || fake.calls != 2 {
-		t.Fatalf("old checkpoint reset quota: result=%+v calls=%d err=%v", result, fake.calls, err)
+	// The failed attempt advanced session history. The saved bytes are useful
+	// for diagnostics, but must never authorize a replay of that attempt.
+	_, err = e.Resume(durablebudget.WithScope(t.Context(), scope), req, key, nil, nil)
+	if !errors.Is(err, harness.ErrExecutionUnresumable) || !errors.Is(err, adk.ErrCheckpointStale) || fake.calls != 2 {
+		t.Fatalf("stale checkpoint retry: calls=%d err=%v", fake.calls, err)
+	}
+	_, err = ledger.ReserveModel(t.Context(), scope, durablebudget.ModelRequest{
+		OperationID: "after-stale-retry", Digest: "probe", InputTokens: 1, MaxOutputTokens: 40,
+	})
+	var limit *durablebudget.LimitError
+	if !errors.As(err, &limit) || limit.Resource != "model_calls" {
+		t.Fatalf("old checkpoint reset quota: %v", err)
+	}
+	third, err := ledger.Snapshot(t.Context(), scope.RootBudgetID)
+	if err != nil || third.ModelCalls != second.ModelCalls || third.SpentTokens != second.SpentTokens || third.HeldTokens != 0 {
+		t.Fatalf("stale retry changed charges: second=%+v third=%+v err=%v", second, third, err)
 	}
 }
 

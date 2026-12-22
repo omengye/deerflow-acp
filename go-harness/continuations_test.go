@@ -38,10 +38,6 @@ func newContinuationFixture(t *testing.T, write bool, modelLimit ...int) *contin
 }
 
 func newContinuationRoleFixture(t *testing.T, write bool, roles *harness.SubagentsConfig, modelLimit ...int) *continuationFixture {
-	return newContinuationScenarioFixture(t, write, roles, false, modelLimit...)
-}
-
-func newContinuationScenarioFixture(t *testing.T, write bool, roles *harness.SubagentsConfig, legacy bool, modelLimit ...int) *continuationFixture {
 	t.Helper()
 	f := &continuationFixture{}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -150,9 +146,6 @@ func newContinuationScenarioFixture(t *testing.T, write bool, roles *harness.Sub
 	if err != nil {
 		t.Fatal(err)
 	}
-	if legacy {
-		useLegacyRoleGraph(t, f.c)
-	}
 	t.Cleanup(func() {
 		if f.c != nil {
 			if err := f.c.Close(); err != nil {
@@ -249,16 +242,6 @@ func TestSDKNotificationContinuationPinsRolesAcrossConfigChange(t *testing.T) {
 	var invocations int
 	if err = f.c.store.DB().QueryRowContext(f.ctx, `SELECT COUNT(*) FROM harness_agent_invocations`).Scan(&invocations); err != nil || invocations != 2 {
 		t.Fatalf("invocations=%d err=%v", invocations, err)
-	}
-}
-
-func TestSDKLegacyNotificationAfterEnablingConfiguredRoles(t *testing.T) {
-	f := newContinuationScenarioFixture(t, false, nil, true)
-	f.cfg.Subagents = &harness.SubagentsConfig{}
-	f.reopen(t)
-	result, err := f.c.ProcessBackgroundNotification(f.ctx, f.sess.ID, f.note.ID, nil, nil)
-	if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted {
-		t.Fatalf("legacy continuation=%+v err=%v", result, err)
 	}
 }
 

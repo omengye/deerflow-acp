@@ -83,6 +83,26 @@ func ValidateInput(in Input) error {
 	return nil
 }
 
+// A WindowsApps execution alias can hide an installed Python farther down
+// PATH. Only probe absolute entries, never the current project directory.
+func findPython(searchPath string) string {
+	for _, dir := range filepath.SplitList(searchPath) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		dir = filepath.Clean(dir)
+		if strings.EqualFold(filepath.Base(dir), "WindowsApps") {
+			continue
+		}
+		for _, name := range []string{"python", "python3"} {
+			if found, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return found
+			}
+		}
+	}
+	return ""
+}
+
 func Interpreter(cfg harness.SandboxConfig) (string, error) {
 	if !cfg.Enabled {
 		return "", harness.ErrSandboxDisabled
@@ -93,12 +113,7 @@ func Interpreter(cfg harness.SandboxConfig) (string, error) {
 			return "", harness.ErrPermissionDenied
 		}
 		if value == "" {
-			for _, name := range []string{"python", "python3"} {
-				if found, err := exec.LookPath(name); err == nil && !strings.Contains(strings.ToLower(found), "windowsapps") {
-					value = found
-					break
-				}
-			}
+			value = findPython(os.Getenv("PATH"))
 		}
 		if !filepath.IsAbs(value) {
 			return "", harness.ErrSandboxUnavailable

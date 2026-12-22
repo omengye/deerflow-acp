@@ -20,17 +20,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/eino-contrib/jsonschema"
 	"gopkg.in/yaml.v3"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/internal"
 	adkfs "github.com/cloudwego/eino/adk/middlewares/filesystem"
-	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -247,6 +247,16 @@ func topicSelectionToolInfo() *schema.ToolInfo {
 	}
 }
 
+func topicSelectionJSONSchema() *jsonschema.Schema {
+	reflector := &jsonschema.Reflector{
+		Anonymous:      true,
+		DoNotReference: true,
+	}
+	result := reflector.Reflect(&topicSelectionResp{})
+	result.Version = ""
+	return result
+}
+
 func parseTopicSelectionFromToolCall[M adk.MessageType](msg M, valid map[string]struct{}) ([]string, error) {
 	toolCalls := messageToolCalls(msg)
 	if len(toolCalls) == 0 {
@@ -316,43 +326,6 @@ func isAssistantRole[M adk.MessageType](msg M) bool {
 	}
 }
 
-func concatMessageStream[M adk.MessageType](r *schema.StreamReader[M]) (M, error) {
-	var chunks []M
-	for {
-		chunk, err := r.Recv()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			var zero M
-			return zero, err
-		}
-		chunks = append(chunks, chunk)
-	}
-
-	var zero M
-	if len(chunks) == 0 {
-		return zero, nil
-	}
-
-	switch any(zero).(type) {
-	case *schema.Message:
-		msg, err := schema.ConcatMessages(any(chunks).([]*schema.Message))
-		if err != nil {
-			return zero, err
-		}
-		return any(msg).(M), nil
-	case *schema.AgenticMessage:
-		msg, err := schema.ConcatAgenticMessages(any(chunks).([]*schema.AgenticMessage))
-		if err != nil {
-			return zero, err
-		}
-		return any(msg).(M), nil
-	default:
-		panic("unreachable")
-	}
-}
-
 func userMessageTextContent[M adk.MessageType](msg M) string {
 	switch m := any(msg).(type) {
 	case *schema.Message:
@@ -388,39 +361,84 @@ func userMessageTextContent[M adk.MessageType](msg M) string {
 	}
 }
 
-func getMsgExtra[M adk.MessageType](msg M) map[string]any {
+func assistantTextContent[M adk.MessageType](msg M) string {
 	switch m := any(msg).(type) {
 	case *schema.Message:
 		if m == nil {
-			return nil
+			return ""
 		}
-		return m.Extra
+		return m.Content
 	case *schema.AgenticMessage:
 		if m == nil {
-			return nil
+			return ""
 		}
-		return m.Extra
+		parts := make([]string, 0, len(m.ContentBlocks))
+		for _, block := range m.ContentBlocks {
+			if block != nil && block.AssistantGenText != nil {
+				parts = append(parts, block.AssistantGenText.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
 	default:
 		panic("unreachable")
 	}
 }
 
-func copyAndSetMsgExtra[M adk.MessageType](msg M, key string, value any) {
-	existing := getMsgExtra(msg)
-	newExtra := make(map[string]any, len(existing)+1)
-	for k, v := range existing {
-		newExtra[k] = v
+func parseTopicSelectionFromContent[M adk.MessageType](msg M, valid map[string]struct{}) ([]string, error) {
+	content := assistantTextContent(msg)
+	if content == "" {
+		return nil, fmt.Errorf("empty response content")
 	}
-	newExtra[key] = value
 
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		m.Extra = newExtra
-	case *schema.AgenticMessage:
-		m.Extra = newExtra
-	default:
-		panic("unreachable")
+	jsonStr := extractJSON(content)
+	if jsonStr == "" {
+		return nil, fmt.Errorf("no JSON found in response content")
 	}
+
+	var parsed topicSelectionResp
+	if err := json.Unmarshal([]byte(jsonStr), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse JSON from content: %w", err)
+	}
+
+	selected := normalizeSelected(parsed.SelectedMemories)
+	filtered := make([]string, 0, len(selected))
+	for _, path := range selected {
+		if _, ok := valid[path]; ok {
+			filtered = append(filtered, path)
+		}
+	}
+	return filtered, nil
+}
+
+func extractJSON(s string) string {
+	s = strings.TrimSpace(s)
+
+	if start := strings.Index(s, "```json"); start != -1 {
+		body := s[start+7:]
+		if end := strings.Index(body, "```"); end != -1 {
+			return strings.TrimSpace(body[:end])
+		}
+	}
+	if start := strings.Index(s, "```"); start != -1 {
+		body := s[start+3:]
+		if newline := strings.IndexByte(body, '\n'); newline != -1 {
+			body = body[newline+1:]
+		}
+		if end := strings.Index(body, "```"); end != -1 {
+			candidate := strings.TrimSpace(body[:end])
+			if strings.HasPrefix(candidate, "{") {
+				return candidate
+			}
+		}
+	}
+
+	if start := strings.IndexByte(s, '{'); start != -1 {
+		candidate := s[start:]
+		if end := strings.LastIndexByte(candidate, '}'); end != -1 {
+			return candidate[:end+1]
+		}
+	}
+	return ""
 }
 
 func makeUserMsg[M adk.MessageType](text string) M {
@@ -442,23 +460,6 @@ func makeSystemMsg[M adk.MessageType](text string) M {
 		return any(schema.SystemMessage(text)).(M)
 	case *schema.AgenticMessage:
 		return any(schema.SystemAgenticMessage(text)).(M)
-	default:
-		panic("unreachable")
-	}
-}
-
-func makeToolChoiceForced[M adk.MessageType](name string) model.Option {
-	var zero M
-	switch any(zero).(type) {
-	case *schema.Message:
-		return model.WithToolChoice(schema.ToolChoiceForced, name)
-	case *schema.AgenticMessage:
-		return model.WithAgenticToolChoice(&schema.AgenticToolChoice{
-			Type: schema.ToolChoiceForced,
-			Forced: &schema.AgenticForcedToolChoice{
-				Tools: []*schema.AllowedTool{{FunctionName: name}},
-			},
-		})
 	default:
 		panic("unreachable")
 	}
@@ -577,7 +578,7 @@ func isTopicMemoryMessage[M adk.MessageType](m M) bool {
 	if isNilMessage(m) || !isUserRole(m) {
 		return false
 	}
-	if extra := getMsgExtra(m); extra != nil {
+	if extra := internal.GetMessageExtra(m); extra != nil {
 		if v, ok := extra[memoryExtraKey]; ok {
 			if isTopicMemoryExtra(v) {
 				return true
@@ -592,7 +593,7 @@ func isMemoryIndexMessage[M adk.MessageType](m M) bool {
 	if isNilMessage(m) || !isUserRole(m) {
 		return false
 	}
-	if extra := getMsgExtra(m); extra != nil {
+	if extra := internal.GetMessageExtra(m); extra != nil {
 		if v, ok := extra[memoryExtraKey]; ok {
 			if isMemoryIndexExtra(v) {
 				return true
@@ -628,13 +629,15 @@ func isMemoryIndexExtra(v any) bool {
 
 func newMemoryMessage[M adk.MessageType](content string) M {
 	msg := makeUserMsg[M](content)
-	copyAndSetMsgExtra(msg, memoryExtraKey, &memoryExtra{Type: "memory"})
+	meta := &memoryExtra{Type: "memory"}
+	internal.SetMessageExtra(msg, memoryExtraKey, meta)
 	return msg
 }
 
 func newMemoryIndexMessage[M adk.MessageType](content string) M {
 	msg := makeUserMsg[M](content)
-	copyAndSetMsgExtra(msg, memoryExtraKey, &memoryExtra{Type: "memory_index"})
+	meta := &memoryExtra{Type: "memory_index"}
+	internal.SetMessageExtra(msg, memoryExtraKey, meta)
 	return msg
 }
 
@@ -650,7 +653,7 @@ func ensureMemoryMsgUnchanged[M adk.MessageType](state *adk.TypedChatModelAgentS
 		if !isTopicMemoryMessage(m) {
 			continue
 		}
-		extra := getMsgExtra(m)
+		extra := internal.GetMessageExtra(m)
 		if userMessageTextContent(m) != expectedContent || extra == nil || extra[memoryExtraKey] == nil {
 			out.Messages[i] = newMemoryMessage[M](expectedContent)
 			changed = true
@@ -700,7 +703,7 @@ func isPathWithinMemoryDir(memDir string, filePath string) bool {
 func getWriteCursorFromMessages[M adk.MessageType](msgs []M) int {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
-		extra := getMsgExtra(m)
+		extra := internal.GetMessageExtra(m)
 		if isNilMessage(m) || extra == nil {
 			continue
 		}
@@ -739,10 +742,11 @@ func markWriteCursor[M adk.MessageType](state *adk.TypedChatModelAgentState[M], 
 		return state
 	}
 
-	copyAndSetMsgExtra(last, memoryExtraKey, &memoryExtra{
+	meta := &memoryExtra{
 		Type:   "write_cursor",
 		Cursor: cursor,
-	})
+	}
+	internal.SetMessageExtra(last, memoryExtraKey, meta)
 
 	return state
 }
@@ -894,9 +898,17 @@ func (m *middleware[M]) resolveSessionID(ctx context.Context, state *adk.TypedCh
 
 func (m *middleware[M]) sendTopicMemoryEvent(ctx context.Context, msgs []M, memMsg M) {
 	var beforeID string
-	if len(msgs) > 0 && !isNilMessage(msgs[len(msgs)-1]) {
-		beforeID = adk.GetMessageID(msgs[len(msgs)-1])
+	if idx := lastUserQueryMessageIndex(msgs); idx >= 0 {
+		beforeID = adk.GetMessageID(msgs[idx])
 	}
+	m.sendTopicMemoryInsertedEvent(ctx, memMsg, beforeID)
+}
+
+func (m *middleware[M]) appendTopicMemoryEvent(ctx context.Context, memMsg M) {
+	m.sendTopicMemoryInsertedEvent(ctx, memMsg, "")
+}
+
+func (m *middleware[M]) sendTopicMemoryInsertedEvent(ctx context.Context, memMsg M, beforeID string) {
 	if sendEventErr := adk.TypedSendEvent(ctx, &adk.TypedAgentEvent[M]{
 		SessionEventVariant: &adk.SessionEventVariant[M]{
 			Event: &adk.SessionEvent[M]{

@@ -70,12 +70,12 @@ func autoPatchTriggerSuite() harness.SkillBehaviorSuite {
 }
 
 func TestSkillTriggerLearningDescriptionPublicationRequiresIndependentEvidence(t *testing.T) {
-	for _, mode := range []string{"description-only", "negative-improvement", "body-and-trigger", "body-without-improvement", "no-trigger-improvement", "positive-fail", "negative-fail", "baseline-timeout", "consent", "receipt"} {
+	for _, mode := range []string{"description-only", "negative-improvement", "body-and-trigger", "no-trigger-improvement", "positive-fail", "negative-fail", "baseline-timeout", "consent", "receipt"} {
 		t.Run(mode, func(t *testing.T) {
 			s, x, r, e, g, _, matcher := experienceDiscoveryTest(t)
 			ctx := context.Background()
 			adoptLearningBase(t, r)
-			g.descriptionOnly = mode != "body-and-trigger" && mode != "body-without-improvement"
+			g.descriptionOnly = mode != "body-and-trigger"
 			matcher.relation = "trigger_mismatch"
 			evaluator := &autoPatchTriggerEvaluator{mode: mode}
 			if err := e.ConfigureBehavior(evaluator, harness.SkillBehaviorOptions{Suites: []harness.SkillBehaviorSuite{autoPatchTriggerSuite()}}); err != nil {
@@ -150,6 +150,8 @@ func TestSkillTriggerLearningDescriptionPublicationRequiresIndependentEvidence(t
 }
 
 func TestSkillTriggerLearningPendingRestartFencesSuiteAndEvaluator(t *testing.T) {
+	// A changed environment queues revalidation and mutates the proposal.
+	// Each restart must begin with its own pristine pending review.
 	for _, mode := range []string{"competitor-change", "prompt-change", "evaluator-change", "suite-v1", "original"} {
 		t.Run(mode, func(t *testing.T) {
 			s, x, r, e, g, v, matcher := experienceDiscoveryTest(t)

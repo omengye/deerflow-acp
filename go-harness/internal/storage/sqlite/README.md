@@ -36,10 +36,12 @@ ownership policy.
 - `WaitForTaskVersion` polls committed state every 25 ms; this observes changes
   from other connections and lease expiry without relying on process-local wakeups.
 
-Task lifecycle semantics follow CloudWeGo Eino `v0.10.0-alpha.35`'s provider
-contract and reference state machine. The tests invoke its public conformance
-suites directly, with additional atomicity, rollback, cross-connection CAS,
-reopen and child-process abrupt-exit cases.
+Task lifecycle semantics follow the [pinned Eino source](../../../third_party/eino/PATCH.md).
+Eino now keeps its conformance helpers in private test files. The SQLite tests
+adapt those six contracts for sessions, serialization, tasks, task events,
+notification delivery and notification writes. The notification tests advance
+a local clock to expire a lease. Additional cases cover atomicity, rollback,
+cross-connection CAS, reopening the database and abrupt child-process exit.
 
 The module's SQLite driver version and toolchain are pinned by the repository's
 `go.mod`. Run `go test ./internal/storage/sqlite` from `go-harness/`.

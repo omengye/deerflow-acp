@@ -30,6 +30,24 @@ func processAlive(pid int) bool {
 	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
 }
 
+func TestPowerShellPreservesSystemDrive(t *testing.T) {
+	cwd := t.TempDir()
+	drive := filepath.VolumeName(os.Getenv("SystemRoot"))
+	if drive == "" {
+		t.Fatal("missing Windows system volume")
+	}
+	t.Setenv("SystemDrive", drive)
+	b := newTestBackend(t, harness.SandboxConfig{Enabled: true, Provider: harness.SandboxPowerShell, AllowShell: true}, cwd)
+	cmd := harness.CommandRequest{Script: `Get-Date | Out-Null; [Console]::Write($env:SystemDrive)`}
+	s := waitTask(t, b, launchTask(t, b, cmd).ID)
+	if s.State != harness.CommandCompleted || s.Stdout.Text != drive {
+		t.Fatalf("PowerShell state %s, SystemDrive %q, want %q", s.State, s.Stdout.Text, drive)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "%SystemDrive%")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected Windows cache path in workspace: %v", err)
+	}
+}
+
 func TestWindowsJobResourceLimits(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Limits.MemoryBytes = 256 << 20

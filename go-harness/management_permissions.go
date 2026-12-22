@@ -6,13 +6,13 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 )
 
-func (c *Client) managementPermissions(_ context.Context, request localhost.ManagementRequest) (any, error) {
+func (c *Client) managementPermissions(ctx context.Context, request localhost.ManagementRequest) (any, error) {
+	result := map[string]any{}
 	switch request.Operation {
 	case "permissions.remembered.list":
 		if len(request.Fields) != 1 {
 			return nil, managementInvalid("permissions.remembered.list accepts only operation")
 		}
-		return map[string]any{"rules": c.service.RememberedPermissions()}, nil
 	case "permissions.remembered.delete":
 		if len(request.Fields) != 2 {
 			return nil, managementInvalid("permissions.remembered.delete requires only id")
@@ -21,15 +21,25 @@ func (c *Client) managementPermissions(_ context.Context, request localhost.Mana
 		if err != nil {
 			return nil, err
 		}
-		removed := c.service.RevokePermissions(id)
-		return map[string]any{"removed": removed, "rules": c.service.RememberedPermissions()}, nil
+		removed, err := c.service.RevokePermissions(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		result["removed"] = removed
 	case "permissions.remembered.clear":
 		if len(request.Fields) != 1 {
 			return nil, managementInvalid("permissions.remembered.clear accepts only operation")
 		}
-		c.service.RevokePermissions("")
-		return map[string]any{"rules": c.service.RememberedPermissions()}, nil
+		if _, err := c.service.RevokePermissions(ctx, ""); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, managementInvalid("unsupported permissions management operation")
 	}
+	rules, err := c.service.RememberedPermissions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result["rules"] = rules
+	return result, nil
 }

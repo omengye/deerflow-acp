@@ -16,9 +16,45 @@ fn permission_label(option: &PermissionOption) -> &str {
     match (option.id.as_str(), option.allow) {
         ("allow_once", true) => crate::i18n::label("deerflow.approvals.run"),
         ("reject_once", false) => crate::i18n::label("deerflow.approvals.cancel"),
-        ("allow_always", true) => crate::i18n::label("deerflow.approvals.allow_session"),
+        ("allow_workspace" | "allow_workspace_secret_refresh", true) => {
+            crate::i18n::label("deerflow.approvals.allow_workspace")
+        }
+        ("allow_always" | "allow_secret_refresh", true) => {
+            crate::i18n::label("deerflow.approvals.allow_session")
+        }
         ("reject_always", false) => crate::i18n::label("deerflow.approvals.deny_session"),
         _ => &option.label,
+    }
+}
+
+// Use only scopes advertised by the live request. A one-off approval or
+// credential form must never manufacture a remembered choice on the client.
+fn workspace_allow(option: &PermissionOption) -> bool {
+    option.allow
+        && option.credential_form.is_none()
+        && matches!(option.id.as_str(), "allow_workspace" | "allow_workspace_secret_refresh")
+}
+
+fn session_allow(option: &PermissionOption) -> bool {
+    option.allow
+        && option.credential_form.is_none()
+        && matches!(option.id.as_str(), "allow_always" | "allow_secret_refresh")
+}
+
+fn permission_hint(options: &[PermissionOption]) -> &'static str {
+    match options
+        .iter()
+        .find(|o| workspace_allow(o))
+        .or_else(|| options.iter().find(|o| session_allow(o)))
+        .map(|o| o.id.as_str())
+    {
+        Some("allow_workspace_secret_refresh") => {
+            crate::i18n::label("deerflow.approvals.workspace_refresh_hint")
+        }
+        Some("allow_workspace") => crate::i18n::label("deerflow.approvals.workspace_match_hint"),
+        Some("allow_secret_refresh") => crate::i18n::label("deerflow.approvals.refresh_hint"),
+        Some("allow_always") => crate::i18n::label("deerflow.approvals.match_hint"),
+        _ => crate::i18n::label("deerflow.approvals.single"),
     }
 }
 
@@ -181,10 +217,14 @@ impl Waku {
         let theme = Theme::current(cx);
         let session = self.state.selected_session;
         let mut actions = div().flex().flex_wrap().gap(px(8.0));
+        let has_workspace = permission.options.iter().any(workspace_allow);
+        let in_menu = |option: &PermissionOption| {
+            option.id == "reject_always" || (has_workspace && session_allow(option))
+        };
         for option in permission
             .options
             .iter()
-            .filter(|option| !matches!(option.id.as_str(), "allow_always" | "reject_always"))
+            .filter(|option| !in_menu(option))
         {
             let request = permission.request_id.clone();
             let option_id = option.id.clone();
@@ -203,7 +243,7 @@ impl Waku {
                 self,
                 id,
                 permission_label(option).to_owned(),
-                option.allow,
+                option.allow && !workspace_allow(option) && !session_allow(option),
                 false,
                 cx,
                 respond,
@@ -226,14 +266,11 @@ impl Waku {
                 theme,
             ))
             .child(actions)
-            .child(task_text(
-                crate::i18n::label("deerflow.approvals.single"),
-                theme,
-            ));
+            .child(task_text(permission_hint(&permission.options), theme).whitespace_normal());
         let policies: Vec<_> = permission
             .options
             .iter()
-            .filter(|option| matches!(option.id.as_str(), "allow_always" | "reject_always"))
+            .filter(|option| in_menu(option))
             .cloned()
             .collect();
         if !policies.is_empty() {
@@ -535,11 +572,14 @@ mod tests {
     }
 
     #[test]
-    fn approval_labels_distinguish_once_from_session_policy() {
+    fn approval_labels_distinguish_once_session_and_workspace() {
         for (id, allow, label) in [
             ("allow_once", true, crate::i18n::label("deerflow.approvals.run")),
             ("reject_once", false, crate::i18n::label("deerflow.approvals.cancel")),
             ("allow_always", true, crate::i18n::label("deerflow.approvals.allow_session")),
+            ("allow_secret_refresh", true, crate::i18n::label("deerflow.approvals.allow_session")),
+            ("allow_workspace", true, crate::i18n::label("deerflow.approvals.allow_workspace")),
+            ("allow_workspace_secret_refresh", true, crate::i18n::label("deerflow.approvals.allow_workspace")),
             ("reject_always", false, crate::i18n::label("deerflow.approvals.deny_session")),
             ("custom", true, "Provider label"),
         ] {
@@ -553,6 +593,35 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn approval_hint_tracks_only_the_offered_allowance() {
+        let mut option = PermissionOption {
+            credential_form: None,
+            id: "allow_once".into(),
+            label: "Allow".into(),
+            allow: true,
+        };
+        for (id, hint, remembered) in [
+            ("allow_once", "deerflow.approvals.single", false),
+            ("allow_always", "deerflow.approvals.match_hint", true),
+            ("allow_secret_refresh", "deerflow.approvals.refresh_hint", true),
+            ("allow_workspace", "deerflow.approvals.workspace_match_hint", true),
+            ("allow_workspace_secret_refresh", "deerflow.approvals.workspace_refresh_hint", true),
+            ("custom", "deerflow.approvals.single", false),
+        ] {
+            option.id = id.into();
+            assert_eq!(workspace_allow(&option) || session_allow(&option), remembered);
+            assert_eq!(permission_hint(std::slice::from_ref(&option)), crate::i18n::label(hint));
+        }
+        option.id = "allow_secret_refresh".into();
+        let mut durable = option.clone();
+        durable.id = "allow_workspace_secret_refresh".into();
+        assert_eq!(
+            permission_hint(&[option, durable]),
+            crate::i18n::label("deerflow.approvals.workspace_refresh_hint")
+        );
     }
 
     #[test]

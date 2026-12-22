@@ -2,6 +2,7 @@ package deerflow
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,7 +92,9 @@ func TestSkillLearningMatchingSDKLifecycleSharedDispatcherAndBudget(t *testing.T
 				}
 				cfg.SkillGeneration = &harness.SkillGenerationOptions{Model: harness.SkillGenerationModelConfig{Route: route}, Policy: budget, Sources: []string{"project"}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			// Opening the store and running all three stages can be slow under -race.
+			// Bound the whole scenario by the configured job budget.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(budget.MaxJobSeconds)*time.Second)
 			defer cancel()
 			c, err := Open(ctx, cfg)
 			if err != nil {
@@ -111,13 +114,24 @@ func TestSkillLearningMatchingSDKLifecycleSharedDispatcherAndBudget(t *testing.T
 				t.Fatal(err)
 			}
 			var jobState, jobCode string
-			deadline := time.Now().Add(10 * time.Second)
-			for time.Now().Before(deadline) {
-				_ = c.store.DB().QueryRow(`SELECT j.state,j.error_code FROM df_learning_matches m JOIN df_skill_maintenance_jobs j ON j.id=m.job_id WHERE m.session_id=?`, x.ID).Scan(&jobState, &jobCode)
-				if jobState == "completed" || jobState == "failed" {
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				err = c.store.DB().QueryRowContext(ctx, `SELECT j.state,j.error_code FROM df_learning_matches m JOIN df_skill_maintenance_jobs j ON j.id=m.job_id WHERE m.session_id=?`, x.ID).Scan(&jobState, &jobCode)
+				if err != nil && err != sql.ErrNoRows {
+					t.Fatal("query matching job", err)
+				}
+				if jobState == "completed" {
 					break
 				}
-				time.Sleep(20 * time.Millisecond)
+				if jobState == "failed" {
+					t.Fatal("matching job failed", jobCode)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("waiting for matching job", jobState, jobCode, ctx.Err())
+				case <-tick.C:
+				}
 			}
 			page, err := c.SkillExperienceMatches(ctx, x.ID, "", 10)
 			want, wantCalls := 1, int32(1)

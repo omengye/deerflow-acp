@@ -19,6 +19,37 @@ func writeTOML(t *testing.T, body string) string {
 	return path
 }
 
+func TestExternalMCPIdentity(t *testing.T) {
+	load := func(name, url string) (*config.Config, error) {
+		return config.Load(writeTOML(t, `[profiles.local]
+bridge="bridge"
+runtime_dir="runtime"
+workspace="workspace"
+external_mcp={"`+name+`"="`+url+`"}
+`))
+	}
+	for _, name := range []string{"agent-team", "Agent-Team", "a/b", ""} {
+		if _, err := load(name, "https://reports.example/mcp"); err == nil {
+			t.Fatalf("accepted reserved name %q", name)
+		}
+	}
+	for _, url := range []string{"https://user@reports.example/mcp", "https://reports.example/mcp?key=private", "file:///demo"} {
+		if _, err := load("external", url); err == nil {
+			t.Fatal("accepted unsafe endpoint")
+		}
+	}
+	cfg, err := load("external", "https://reports.example/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Profiles["local"]
+	before := p.ToolKey("id")
+	p.ExternalMCP["external"] = "https://reports.example/other"
+	if before == p.ToolKey("id") || strings.Contains(strings.Join(p.BridgeArgs("coordinator", ""), " "), "reports.example") {
+		t.Fatal("resource not pinned or transport implicitly allowed")
+	}
+}
+
 func TestAlwaysPermissionAndRemoteGrant(t *testing.T) {
 	path := writeTOML(t, `
 mcp_listen = "127.0.0.1:9090"

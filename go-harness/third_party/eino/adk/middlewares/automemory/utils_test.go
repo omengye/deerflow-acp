@@ -17,74 +17,166 @@
 package automemory
 
 import (
+	"context"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/adk/internal/startwindow"
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
-func TestConcatMessageStream_MultipleChunks(t *testing.T) {
-	chunks := []*schema.Message{
-		{Role: schema.Assistant, Content: "hello "},
-		{Role: schema.Assistant, Content: "world"},
+func TestSendTopicMemoryEventAnchorsBeforeLastUserQuery(t *testing.T) {
+	user := schema.UserMessage("question")
+	assistant := schema.AssistantMessage("working", nil)
+	toolResult := schema.ToolMessage("done", "call-1")
+	for _, msg := range []*schema.Message{user, assistant, toolResult} {
+		adk.EnsureMessageID(msg)
 	}
-	r := schema.StreamReaderFromArray(chunks)
 
-	msg, err := concatMessageStream(r)
-	require.NoError(t, err)
-	require.NotNil(t, msg)
-	assert.Equal(t, schema.Assistant, msg.Role)
-	assert.Equal(t, "hello world", msg.Content)
+	var captured *adk.TypedAgentEvent[*schema.Message]
+	parentCtx := startwindow.WithSender(context.Background(), func(_ context.Context, event any) error {
+		var ok bool
+		captured, ok = event.(*adk.TypedAgentEvent[*schema.Message])
+		require.True(t, ok)
+		return nil
+	})
+	sendCtx, _ := startwindow.Open(parentCtx)
+	defer startwindow.Signal(sendCtx)
+
+	m := &middleware[*schema.Message]{}
+	m.sendTopicMemoryEvent(
+		sendCtx,
+		[]*schema.Message{user, assistant, toolResult},
+		newMemoryMessage[*schema.Message]("memory"),
+	)
+
+	require.NotNil(t, captured)
+	require.NotNil(t, captured.SessionEventVariant)
+	require.NotNil(t, captured.SessionEventVariant.Event)
+	require.NotNil(t, captured.SessionEventVariant.Event.MessageInserted)
+	assert.Equal(
+		t,
+		adk.GetMessageID(user),
+		captured.SessionEventVariant.Event.MessageInserted.BeforeMessageID,
+	)
 }
 
-func TestConcatMessageStream_SingleChunk(t *testing.T) {
-	chunks := []*schema.Message{
-		{Role: schema.Assistant, Content: "only one"},
-	}
-	r := schema.StreamReaderFromArray(chunks)
+func TestAppendTopicMemoryEventUsesEmptyAnchor(t *testing.T) {
+	var captured *adk.TypedAgentEvent[*schema.Message]
+	parentCtx := startwindow.WithSender(context.Background(), func(_ context.Context, event any) error {
+		var ok bool
+		captured, ok = event.(*adk.TypedAgentEvent[*schema.Message])
+		require.True(t, ok)
+		return nil
+	})
+	sendCtx, _ := startwindow.Open(parentCtx)
+	defer startwindow.Signal(sendCtx)
 
-	msg, err := concatMessageStream(r)
-	require.NoError(t, err)
-	require.NotNil(t, msg)
-	assert.Equal(t, "only one", msg.Content)
+	m := &middleware[*schema.Message]{}
+	m.appendTopicMemoryEvent(sendCtx, newMemoryMessage[*schema.Message]("memory"))
+
+	require.NotNil(t, captured)
+	require.NotNil(t, captured.SessionEventVariant)
+	require.NotNil(t, captured.SessionEventVariant.Event)
+	require.NotNil(t, captured.SessionEventVariant.Event.MessageInserted)
+	assert.Empty(t, captured.SessionEventVariant.Event.MessageInserted.BeforeMessageID)
 }
 
-func TestConcatMessageStream_EmptyStream(t *testing.T) {
-	r := schema.StreamReaderFromArray([]*schema.Message{})
+func TestParseTopicSelectionFromContent(t *testing.T) {
+	valid := map[string]struct{}{
+		"debugging.md": {},
+		"patterns.md":  {},
+	}
 
-	msg, err := concatMessageStream(r)
-	require.NoError(t, err)
-	assert.Nil(t, msg)
+	tests := []struct {
+		name    string
+		content string
+		want    []string
+		wantErr string
+	}{
+		{
+			name:    "pure JSON",
+			content: `{"selected_memories":["debugging.md","missing.md"]}`,
+			want:    []string{"debugging.md"},
+		},
+		{
+			name:    "markdown code block",
+			content: "Result:\n```json\n{\"selected_memories\":[\"patterns.md\"]}\n```",
+			want:    []string{"patterns.md"},
+		},
+		{
+			name:    "empty selection",
+			content: `{"selected_memories":[]}`,
+			want:    []string{},
+		},
+		{
+			name:    "no JSON",
+			content: "No relevant memory.",
+			wantErr: "no JSON found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := &schema.Message{Role: schema.Assistant, Content: tt.content}
+			got, err := parseTopicSelectionFromContent(msg, valid)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
-func TestConcatMessageStream_ConcatError(t *testing.T) {
-	chunks := []*schema.Message{
-		{Role: schema.Assistant, Content: "a"},
-		{Role: schema.User, Content: "b"},
-	}
-	r := schema.StreamReaderFromArray(chunks)
+func TestTopicSelectionJSONSchema(t *testing.T) {
+	result := topicSelectionJSONSchema()
+	require.NotNil(t, result)
+	assert.Equal(t, "object", result.Type)
 
-	msg, err := concatMessageStream(r)
-	require.Error(t, err)
-	assert.Nil(t, msg)
-	assert.Contains(t, err.Error(), "different roles")
+	selected, ok := result.Properties.Get("selected_memories")
+	require.True(t, ok)
+	assert.Equal(t, "array", selected.Type)
 }
 
-func TestConcatMessageStream_WithToolCalls(t *testing.T) {
-	chunks := []*schema.Message{
-		{Role: schema.Assistant, Content: "thinking..."},
-		{Role: schema.Assistant, ToolCalls: []schema.ToolCall{
-			{ID: "call_1", Type: "function", Function: schema.FunctionCall{Name: "search", Arguments: `{"q":"test"}`}},
-		}},
-	}
-	r := schema.StreamReaderFromArray(chunks)
+// Embedding fixedModel supplies the unused Generate endpoint.
+type emptyTopicSelectionModel struct {
+	fixedModel
+	writer *schema.StreamWriter[*schema.Message]
+}
 
-	msg, err := concatMessageStream(r)
-	require.NoError(t, err)
-	require.NotNil(t, msg)
-	assert.Equal(t, "thinking...", msg.Content)
-	require.Len(t, msg.ToolCalls, 1)
-	assert.Equal(t, "search", msg.ToolCalls[0].Function.Name)
+func (m *emptyTopicSelectionModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	r, w := schema.Pipe[*schema.Message](1)
+	m.writer = w
+	w.Send(nil, io.EOF)
+	return r, nil
+}
+
+func TestTopicSelectionEmptyStream(t *testing.T) {
+	for _, mode := range []TopicSelectionOutputMode{"", TopicSelectionOutputModeJSONObject} {
+		name := string(mode)
+		if name == "" {
+			name = "plain"
+		}
+		t.Run(name, func(t *testing.T) {
+			selectionModel := &emptyTopicSelectionModel{}
+			mw := &middleware[*schema.Message]{topicSelectionModel: selectionModel}
+			var err error
+			if mode == "" {
+				_, err = mw.selectTopicPlain(context.Background(), "question", nil, 1)
+			} else {
+				_, err = mw.selectTopicWithResponseFormat(context.Background(), mode, "question", nil, 1)
+			}
+			require.ErrorContains(t, err, "empty response content")
+			require.NotNil(t, selectionModel.writer)
+			defer selectionModel.writer.Close()
+			assert.True(t, selectionModel.writer.Send(nil, nil), "topic selection must close the consumed stream")
+		})
+	}
 }

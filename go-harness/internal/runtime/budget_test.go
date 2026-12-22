@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,19 +17,7 @@ import (
 func budgetService(t *testing.T, limits harness.BudgetLimits, config budget.Config) (*Service, *sqlite.Store, *budget.Ledger, harness.Session) {
 	t.Helper()
 	ctx := context.Background()
-	native, err := sqlite.Open(filepath.Join(t.TempDir(), "db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := native.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	store, err := NewStore(ctx, native.DB())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store, native := newSessionTestStore(t)
 	ledger, err := budget.New(native.DB(), config)
 	if err != nil {
 		t.Fatal(err)

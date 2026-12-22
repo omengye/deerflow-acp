@@ -144,7 +144,7 @@ func TestMiddleware_IndexInjection_Empty(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -176,7 +176,7 @@ func TestMiddleware_IndexInjection_ChineseInstruction(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -204,7 +204,7 @@ func TestMiddleware_IndexInjection_CustomInstructionKeepsDirectoryManifest(t *te
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -223,11 +223,15 @@ func TestMiddleware_IndexInjection_CustomInstructionKeepsDirectoryManifest(t *te
 func TestMiddleware_IndexInjection_CustomInstructionErrorReportsRenderStage(t *testing.T) {
 	ctx := context.Background()
 	b := NewInMemoryBackend()
+	now := time.Now()
+	b.put("/mem/MEMORY.md", "- [notes.md](notes.md) - notes\n", now)
+	b.put("/mem/notes.md", "some notes", now)
 	var stages []ErrorStage
 
 	mw, err := New(ctx, &Config[*schema.Message]{
 		MemoryDirectory: "/mem",
 		MemoryBackend:   b,
+		Model:           &responseFormatSelectionModel{plainOutput: `{"selected_memories":["notes.md"]}`},
 		GenInstruction: func(ctx context.Context) (string, error) {
 			return "", fmt.Errorf("custom instruction failed")
 		},
@@ -237,7 +241,7 @@ func TestMiddleware_IndexInjection_CustomInstructionErrorReportsRenderStage(t *t
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -246,6 +250,7 @@ func TestMiddleware_IndexInjection_CustomInstructionErrorReportsRenderStage(t *t
 	require.NoError(t, err)
 	require.Equal(t, "base", out.Instruction)
 	require.Equal(t, []ErrorStage{OnErrorStageRenderInstruction}, stages)
+	require.Len(t, out.AgentInput.Messages, 1)
 }
 
 func TestNew_DoesNotMutateConfig(t *testing.T) {
@@ -301,7 +306,7 @@ func TestMiddleware_TopicSelection_InsertsMemoryMessage(t *testing.T) {
 	require.NoError(t, err)
 
 	in := &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to run tests?")}}
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  in,
 	}
@@ -332,7 +337,7 @@ func TestMiddleware_MemoryDirectory_IndexAndTopicSelection(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How should I run tests?")}},
 	}
@@ -373,7 +378,7 @@ func TestMiddleware_TopicSelection_AsyncInjectsInBeforeModel(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to run tests?")}},
 	}
@@ -389,9 +394,48 @@ func TestMiddleware_TopicSelection_AsyncInjectsInBeforeModel(t *testing.T) {
 		_, next, err := mw.BeforeModelRewriteState(ctx2, st, nil)
 		require.NoError(t, err)
 		st = next
-		last := st.Messages[len(st.Messages)-1]
-		return len(st.Messages) == 2 && last.Extra != nil && last.Extra["__eino_automemory__"] != nil
+		return len(st.Messages) == 2 && isTopicMemoryMessage(st.Messages[1])
 	}, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, schema.User, st.Messages[0].Role)
+	require.Contains(t, st.Messages[0].Content, "How to run tests?")
+	requireTopicMemoryMessage(t, st.Messages[1], "Contents of /mem/debugging.md")
+}
+
+func TestMiddleware_TopicSelection_AsyncAppendsAtReadyBoundary(t *testing.T) {
+	ctx := context.Background()
+	mw, err := New(ctx, &Config[*schema.Message]{
+		MemoryDirectory: "/mem",
+		MemoryBackend:   NewInMemoryBackend(),
+		Model:           &fixedModel{out: `{"selected_memories":[]}`},
+		Read:            &ReadConfig[*schema.Message]{Mode: ReadModeAsync},
+	})
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	close(done)
+	ctx = context.WithValue(ctx, ctxKeySelectionFuture{}, &selectionFuture{
+		done:    done,
+		content: "selected memory",
+	})
+	state := &adk.ChatModelAgentState{Messages: []*schema.Message{
+		schema.SystemMessage("system"),
+		schema.UserMessage("question"),
+		schema.AssistantMessage("", []schema.ToolCall{{
+			ID: "call-1",
+			Function: schema.FunctionCall{
+				Name:      "tool",
+				Arguments: `{}`,
+			},
+		}}),
+		schema.ToolMessage("result", "call-1"),
+	}}
+
+	_, next, err := mw.BeforeModelRewriteState(ctx, state, nil)
+	require.NoError(t, err)
+	require.Len(t, next.Messages, len(state.Messages)+1)
+	require.Equal(t, state.Messages, next.Messages[:len(state.Messages)])
+	require.True(t, isTopicMemoryMessage(next.Messages[len(next.Messages)-1]))
+	require.Equal(t, "selected memory", next.Messages[len(next.Messages)-1].Content)
 }
 
 func TestMiddleware_BeforeModelRewriteState_PreservesToolInfos(t *testing.T) {
@@ -410,7 +454,7 @@ func TestMiddleware_BeforeModelRewriteState_PreservesToolInfos(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to run tests?")}},
 	}
@@ -434,8 +478,7 @@ func TestMiddleware_BeforeModelRewriteState_PreservesToolInfos(t *testing.T) {
 		_, next, err := mw.BeforeModelRewriteState(ctx2, st, nil)
 		require.NoError(t, err)
 		st = next
-		last := st.Messages[len(st.Messages)-1]
-		return len(st.Messages) == 2 && last.Extra != nil && last.Extra["__eino_automemory__"] != nil
+		return len(st.Messages) == 2 && isTopicMemoryMessage(st.Messages[1])
 	}, 2*time.Second, 10*time.Millisecond)
 
 	require.Equal(t, toolInfos, st.ToolInfos)
@@ -661,6 +704,28 @@ func lastBusinessUserBeforePrompt(input []*schema.Message, promptIdx int) string
 	return "unknown"
 }
 
+func TestToolInfoOverrideMiddleware_ExtractionToolInfoTakesPrecedence(t *testing.T) {
+	mainSearch := &schema.ToolInfo{Name: "search", Desc: "main search"}
+	mainRead := &schema.ToolInfo{Name: "read_file", Desc: "main filesystem"}
+	extractionRead := &schema.ToolInfo{Name: "read_file", Desc: "memory filesystem"}
+	extractionWrite := &schema.ToolInfo{Name: "write_file", Desc: "memory filesystem"}
+
+	mw := &toolInfoOverrideMiddleware[*schema.Message]{
+		toolInfos: []*schema.ToolInfo{mainSearch, mainRead},
+	}
+	state := &adk.ChatModelAgentState{
+		ToolInfos: []*schema.ToolInfo{extractionRead, extractionWrite},
+	}
+
+	_, got, err := mw.BeforeModelRewriteState(context.Background(), state, nil)
+	require.NoError(t, err)
+	require.Equal(t, []*schema.ToolInfo{
+		mainSearch,
+		extractionRead,
+		extractionWrite,
+	}, got.ToolInfos)
+}
+
 func TestMiddleware_TopicSelection_SmallCandidateSetUsesModel(t *testing.T) {
 	ctx := context.Background()
 	b := NewInMemoryBackend()
@@ -684,7 +749,7 @@ func TestMiddleware_TopicSelection_SmallCandidateSetUsesModel(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to run tests?")}},
 	}
@@ -723,7 +788,7 @@ func TestMiddleware_TopicSelection_DisabledSkipsSelectionAndReminder(t *testing.
 			})
 			require.NoError(t, err)
 
-			runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+			runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 				Instruction: "base",
 				AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to debug?")}},
 			}
@@ -1096,7 +1161,7 @@ func TestMiddleware_BeforeAgent_GenInstructionRendersAndIndexInjectedOnce(t *tes
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -1108,7 +1173,7 @@ func TestMiddleware_BeforeAgent_GenInstructionRendersAndIndexInjectedOnce(t *tes
 	require.Equal(t, 1, countMemoryIndexMessages(out1.AgentInput.Messages))
 
 	// Same turn with already-injected index reminder should not duplicate the reminder.
-	_, out2, err := mw.BeforeAgent(ctx, &adk.ChatModelAgentContext[*schema.Message]{
+	_, out2, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: out1.Instruction,
 		AgentInput:  &adk.AgentInput{Messages: out1.AgentInput.Messages},
 	})
@@ -1120,7 +1185,7 @@ func TestMiddleware_BeforeAgent_GenInstructionRendersAndIndexInjectedOnce(t *tes
 	// A later business user message in the same session should not get another MEMORY.md reminder.
 	nextMessages := append([]*schema.Message{}, out2.AgentInput.Messages...)
 	nextMessages = append(nextMessages, schema.AssistantMessage("ack", nil), schema.UserMessage("next turn"))
-	_, out3, err := mw.BeforeAgent(ctx, &adk.ChatModelAgentContext[*schema.Message]{
+	_, out3, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: out2.Instruction,
 		AgentInput:  &adk.AgentInput{Messages: nextMessages},
 	})
@@ -1151,7 +1216,7 @@ func TestMiddleware_BeforeAgent_TopicMemoryInjectedOncePerSession(t *testing.T) 
 	})
 	require.NoError(t, err)
 
-	_, out1, err := mw.BeforeAgent(ctx, &adk.ChatModelAgentContext[*schema.Message]{
+	_, out1, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to debug?")}},
 	})
@@ -1162,7 +1227,7 @@ func TestMiddleware_BeforeAgent_TopicMemoryInjectedOncePerSession(t *testing.T) 
 
 	nextMessages := append([]*schema.Message{}, out1.AgentInput.Messages...)
 	nextMessages = append(nextMessages, schema.AssistantMessage("ack", nil), schema.UserMessage("How to debug again?"))
-	_, out2, err := mw.BeforeAgent(ctx, &adk.ChatModelAgentContext[*schema.Message]{
+	_, out2, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: out1.Instruction,
 		AgentInput:  &adk.AgentInput{Messages: nextMessages},
 	})
@@ -1203,7 +1268,7 @@ func TestMiddleware_BeforeAgent_InjectsInstructionWhenMessagesAlreadyContainMemo
 	require.NoError(t, err)
 
 	memMsg := newMemoryMessage[*schema.Message]("<!-- automemory -->\n<system-reminder>\n<topic-memory-1>\nContents of /mem/preloaded.md (saved now):\npreloaded\n</topic-memory-1>\n</system-reminder>")
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi"), memMsg}},
 	}
@@ -1234,7 +1299,7 @@ func TestMiddleware_BeforeAgent_DistributedCursorSyncIntoMessageExtra(t *testing
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput: &adk.AgentInput{Messages: []adk.Message{
 			schema.UserMessage("hi"),
@@ -1267,7 +1332,7 @@ func TestMiddleware_BeforeAgent_WriteCursorDoesNotBlockInstructionInjection(t *t
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput: &adk.AgentInput{Messages: []adk.Message{
 			schema.AssistantMessage("ack", nil),
@@ -1306,7 +1371,7 @@ func TestMiddleware_TopicSelection_ToolCallParsingAndFiltering(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How to debug?")}},
 	}
@@ -1336,7 +1401,7 @@ func TestMiddleware_TopicSelection_AsyncProtectsMemoryMessageFromMutation(t *tes
 	})
 	require.NoError(t, err)
 
-	ctx2, _, err := mw.BeforeAgent(ctx, &adk.ChatModelAgentContext[*schema.Message]{
+	ctx2, _, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	})
@@ -1468,7 +1533,7 @@ func TestMiddleware_BeforeAgent_RelativeMemoryDirReadsResolvedDirectoryAfterCWDC
 	other := t.TempDir()
 	require.NoError(t, os.Chdir(other))
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("hi")}},
 	}
@@ -1505,7 +1570,7 @@ func TestMiddleware_TopicSelection_IgnoresOutOfBoundsCandidatePaths(t *testing.T
 	})
 	require.NoError(t, err)
 
-	runCtx := &adk.ChatModelAgentContext[*schema.Message]{
+	runCtx := &adk.TypedChatModelAgentContext[*schema.Message]{
 		Instruction: "base",
 		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("show memories")}},
 	}
@@ -1575,4 +1640,107 @@ func TestMiddleware_AfterAgent_AsyncSetsPendingSnapshotWhenLockHeld(t *testing.T
 	topic, err := b.Read(ctx, &ReadRequest{FilePath: "/mem/topic.md"})
 	require.NoError(t, err)
 	require.Equal(t, "remember pending", topic.Content)
+}
+
+type responseFormatSelectionModel struct {
+	formats      []*schema.ResponseFormat
+	plainOutput  string
+	schemaOutput string
+	schemaErr    error
+	objectOutput string
+}
+
+func (m *responseFormatSelectionModel) Generate(_ context.Context, _ []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	responseFormat := model.GetCommonOptions(nil, opts...).ResponseFormat
+	m.formats = append(m.formats, responseFormat)
+
+	if responseFormat == nil {
+		return schema.AssistantMessage(m.plainOutput, nil), nil
+	}
+	switch responseFormat.Type {
+	case schema.ResponseFormatTypeJSONSchema:
+		if m.schemaErr != nil {
+			return nil, m.schemaErr
+		}
+		return schema.AssistantMessage(m.schemaOutput, nil), nil
+	case schema.ResponseFormatTypeJSONObject:
+		return schema.AssistantMessage(m.objectOutput, nil), nil
+	default:
+		return nil, fmt.Errorf("unexpected response format: %q", responseFormat.Type)
+	}
+}
+
+func (m *responseFormatSelectionModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	msg, err := m.Generate(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return schema.StreamReaderFromArray([]*schema.Message{msg}), nil
+}
+
+func TestMiddleware_TopicSelection_ResponseFormatFallback(t *testing.T) {
+	ctx := context.Background()
+	backend := NewInMemoryBackend()
+	now := time.Now()
+	backend.put("/mem/MEMORY.md", "- [debugging.md](debugging.md) - notes\n", now)
+	backend.put("/mem/debugging.md", "debug notes", now)
+
+	selectionModel := &responseFormatSelectionModel{
+		plainOutput:  "not JSON",
+		schemaErr:    fmt.Errorf("json_schema unsupported"),
+		objectOutput: `{"selected_memories":["debugging.md"]}`,
+	}
+	mw, err := New(ctx, &Config[*schema.Message]{
+		MemoryDirectory: "/mem",
+		MemoryBackend:   backend,
+		Model:           selectionModel,
+		Read:            &ReadConfig[*schema.Message]{Mode: ReadModeSync},
+	})
+	require.NoError(t, err)
+
+	_, out, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
+		Instruction: "base",
+		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How do I debug?")}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, countTopicMemoryMessages(out.AgentInput.Messages))
+	require.Len(t, selectionModel.formats, 3)
+	require.Nil(t, selectionModel.formats[0])
+	require.Equal(t, schema.ResponseFormatTypeJSONSchema, selectionModel.formats[1].Type)
+	require.NotNil(t, selectionModel.formats[1].JSONSchema)
+	require.NotNil(t, selectionModel.formats[1].JSONSchema.Schema)
+	require.Equal(t, schema.ResponseFormatTypeJSONObject, selectionModel.formats[2].Type)
+}
+
+func TestMiddleware_TopicSelection_FixedOutputMode(t *testing.T) {
+	ctx := context.Background()
+	backend := NewInMemoryBackend()
+	now := time.Now()
+	backend.put("/mem/MEMORY.md", "- [debugging.md](debugging.md) - notes\n", now)
+	backend.put("/mem/debugging.md", "debug notes", now)
+
+	selectionModel := &responseFormatSelectionModel{
+		objectOutput: `{"selected_memories":["debugging.md"]}`,
+	}
+	mw, err := New(ctx, &Config[*schema.Message]{
+		MemoryDirectory: "/mem",
+		MemoryBackend:   backend,
+		Model:           selectionModel,
+		Read: &ReadConfig[*schema.Message]{
+			Mode: ReadModeSync,
+			TopicSelection: &TopicSelectionConfig{
+				OutputMode: TopicSelectionOutputModeJSONObject,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	_, out, err := mw.BeforeAgent(ctx, &adk.TypedChatModelAgentContext[*schema.Message]{
+		Instruction: "base",
+		AgentInput:  &adk.AgentInput{Messages: []adk.Message{schema.UserMessage("How do I debug?")}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, countTopicMemoryMessages(out.AgentInput.Messages))
+	require.Len(t, selectionModel.formats, 1)
+	require.Equal(t, schema.ResponseFormatTypeJSONObject, selectionModel.formats[0].Type)
 }

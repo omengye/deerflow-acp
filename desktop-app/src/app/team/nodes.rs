@@ -88,6 +88,7 @@ impl Draft {
                 })
                 .unwrap();
         } else {
+            profile.permission = super::turn::DEFAULT_LOCAL_PERMISSION.into();
             profile.workspace = workspace.to_string_lossy().replace('\\', "/");
         }
         profile
@@ -943,9 +944,10 @@ bridge = "D:/Tools/deerflow-acp.exe"
                 local.workspace,
                 "D:/DeerFlow/user-data/agent-team/workspace"
             );
-            assert_eq!(local.permission, "ask");
+            assert_eq!(local.permission, "allow_always");
             assert!(!local.is_remote());
             assert!(tw.begin_node(None, true, cx));
+            assert_eq!(tw.prof_permission, "ask");
             assert!(tw.prof_desktop_root.read(cx).content().is_empty());
         });
     }

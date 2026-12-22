@@ -74,6 +74,9 @@ fn overview_is_separate_from_login_and_conversations(cx: &mut TestAppContext) {
         cx.open_window(WindowOptions::default(), |window, cx| {
             let (app, _) = Waku::build_window(window, cx, daemon);
             app.update(cx, |app, cx| {
+                // Keep CLI discovery pending during the language change. A real
+                // provider thread cannot signal the GPUI test scheduler.
+                app.provider_detection_remaining = 1;
                 app.set_language(crate::i18n::AppLanguage::SimplifiedChinese, window, cx);
                 app.open_settings_page(SettingsPage::Channels, cx);
             });

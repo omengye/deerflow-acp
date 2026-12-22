@@ -57,9 +57,10 @@ impl Workflows {
     }
 
     pub(super) fn sync_reply(&mut self, cx: &mut App) {
-        let question = self.timeline.last().and_then(|turn| {
-            turn.question().map(|text| (&turn.id, text))
-        });
+        let question = self
+            .timeline
+            .last()
+            .and_then(|turn| turn.question().map(|text| (&turn.id, text)));
         if self.pending_reply.as_ref().map(|p| &p.request_id) == question.map(|(id, _)| id) {
             return;
         }
@@ -78,7 +79,8 @@ impl Workflows {
         let draft = question
             .and_then(|(id, _)| self.reply_drafts.remove(id))
             .unwrap_or_default();
-        self.reply_input.update(cx, |i, cx| i.set_content(draft, cx));
+        self.reply_input
+            .update(cx, |i, cx| i.set_content(draft, cx));
     }
 }
 
@@ -90,14 +92,7 @@ impl TeamWorkbench {
             return false;
         };
         let missing = |id: &str| !detail.members.iter().any(|m| !m.removed && m.id == id);
-        if last.member_ids.is_empty() {
-            // Older coordinators only return public steps.
-            last.steps
-                .iter()
-                .any(|s| !s.member_id.is_empty() && missing(&s.member_id))
-        } else {
-            last.member_ids.iter().any(|id| missing(id))
-        }
+        last.member_ids.is_empty() || last.member_ids.iter().any(|id| missing(id))
     }
 
     pub(super) fn participants(&self, cx: &App) -> Result<Vec<String>, String> {
@@ -105,10 +100,49 @@ impl TeamWorkbench {
             self.composer_input.read(cx).content(),
             &self.active_members(),
         )?;
+        match &self.setup.audience {
+            turn::Audience::One(id) => {
+                if !self.active_members().iter().any(|m| &m.id == id)
+                    || ids.iter().any(|other| other != id)
+                {
+                    return Err(crate::i18n::label("deerflow.team.direct_conflict").into());
+                }
+                return Ok(vec![id.clone()]);
+            }
+            turn::Audience::All if ids.is_empty() => {
+                return Ok(self.active_members().iter().map(|m| m.id.clone()).collect());
+            }
+            _ => {}
+        }
         if ids.is_empty() && self.needs_reselection() {
             return Err(crate::i18n::label("deerflow.team.choose_again").to_owned());
         }
+        if ids.is_empty()
+            && let Some(last) = self.work.timeline.last()
+        {
+            return Ok(last.member_ids.clone());
+        }
         Ok(ids)
+    }
+
+    pub(super) fn missing_slots(&self, ids: &[String]) -> Vec<&'static str> {
+        if self.setup.free || ids.len() < 2 {
+            return vec![];
+        }
+        let policy = self
+            .selected_team()
+            .map_or("free", |t| t.completion_policy.as_str());
+        let active = self.active_members();
+        super::presets::required(policy)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|slot| {
+                !active
+                    .iter()
+                    .any(|m| ids.contains(&m.id) && m.slot == *slot)
+            })
+            .collect()
     }
 
     pub(super) fn running(&self) -> bool {
@@ -130,7 +164,9 @@ impl TeamWorkbench {
         if let Some(reply) = self.work.pending_reply.take() {
             let answer = self.work.reply_input.read(cx).content();
             if !answer.is_empty() {
-                self.work.reply_drafts.insert(reply.request_id, answer.to_owned());
+                self.work
+                    .reply_drafts
+                    .insert(reply.request_id, answer.to_owned());
             }
         }
         if let Some(team) = self.selected_team_id.clone() {
@@ -166,6 +202,7 @@ impl TeamWorkbench {
         self.work.coordination_detail = None;
         self.work.detail = None;
         self.work.submission = None;
+        self.setup.clear_run();
         self.work.timeline.clear();
         self.work.picker.clear();
         self.escape_stop.clear();
@@ -351,13 +388,39 @@ impl Waku {
                 }
             }
         };
+        let members = tw.active_members();
+        let member_ids = if !replying && member_ids.is_empty() {
+            members.iter().map(|m| m.id.clone()).collect()
+        } else {
+            member_ids
+        };
+        if !replying && let Err(message) = tw.check_turn(&member_ids) {
+            tw.error = Some(message);
+            cx.notify();
+            return;
+        }
         let request = Collaboration {
+            expected_team_revision: tw
+                .selected_team()
+                .map(|t| t.revision)
+                .filter(|r| *r > 0 && !replying),
+            expected_profiles: tw
+                .turn_profiles(&member_ids)
+                .into_iter()
+                .map(|p| (p.name, p.connection_revision))
+                .collect(),
+            completion_policy: if replying {
+                String::new()
+            } else {
+                tw.turn_policy(&member_ids).into()
+            },
             body: body.clone(),
             member_ids,
             reply_to,
         };
         let root = tw.selected_task_root.clone().unwrap_or_default();
-        let fingerprint = serde_json::to_string(&request).expect("serializable task");
+        let fingerprint =
+            serde_json::to_string(&(&team_id, &root, &request)).expect("serializable task");
         let request_id = match tw.work.submission.as_ref() {
             Some((old, id)) if old == &fingerprint => id.clone(),
             _ => format!("waku-{}", Uuid::new_v4()),
@@ -393,12 +456,8 @@ impl Waku {
                     ) {
                         supervisor.start(&bin, &paths.config_path, &tokens)?;
                     }
-                    TeamCliClient::new(bin, paths.config_path, tokens).collaborate(
-                        &team_id,
-                        &root,
-                        &request_id,
-                        &request,
-                    )
+                    let cli = TeamCliClient::new(bin, paths.config_path, tokens);
+                    cli.collaborate(&team_id, &root, &request_id, &request)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -407,11 +466,14 @@ impl Waku {
                     return;
                 }
                 if replying {
-                    tw.work.reply_input.update(cx, |i, _| i.set_read_only(false));
+                    tw.work
+                        .reply_input
+                        .update(cx, |i, _| i.set_read_only(false));
                 }
                 match result {
                     Ok(res) => {
                         tw.work.submission = None;
+                        tw.setup.clear_run();
                         tw.work.fresh = false;
                         tw.work.restore = None;
                         tw.selected_task_root = Some(res.root);
@@ -464,7 +526,9 @@ impl Waku {
             if let Some((index, teams)) = result {
                 let _ = this.update(cx, |this, cx| {
                     let tw = &mut this.team_workbench;
-                    if tw.requests.generation == generation && this.workspace_page != WorkspacePage::Team {
+                    if tw.requests.generation == generation
+                        && this.workspace_page != WorkspacePage::Team
+                    {
                         tw.supervisor.observe_service(index.running);
                         tw.pending_approval_count = index
                             .threads
@@ -645,7 +709,10 @@ impl Waku {
                         std::thread::sleep(Duration::from_millis(300));
                         status = request("status")?;
                     }
-                    if let Some(error) = crate::app::deerflow_settings::localized_apply_error(&status).filter(|e| !e.is_empty()) {
+                    if let Some(error) =
+                        crate::app::deerflow_settings::localized_apply_error(&status)
+                            .filter(|e| !e.is_empty())
+                    {
                         anyhow::bail!(tr!("deerflow.team.startup_failed", error = error));
                     }
                     if status["running"] != true

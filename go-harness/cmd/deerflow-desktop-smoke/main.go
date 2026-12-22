@@ -298,7 +298,7 @@ func main() {
 		}
 	}
 	var packagePath, cache, python string
-	var fixture, legacy, rateLimitOnly, userInputOnly, mcpOnly bool
+	var fixture, legacy, rateLimitOnly, userInputOnly, mcpOnly, approvalOnly bool
 	flag.StringVar(&packagePath, "package", "", "fresh extracted Windows Go desktop package")
 	// The fixture intentionally has no Git on PATH. Keep its ordinary chat
 	// workspace outside the source checkout so it cannot inherit repository refs.
@@ -308,9 +308,16 @@ func main() {
 	flag.BoolVar(&legacy, "legacy-empty-mcp-policy", false, "verify legacy enabled MCP with no executable allowlist")
 	flag.BoolVar(&rateLimitOnly, "rate-limit-only", false, "validate packaged model 429 retry and desktop errors using only isolated local fixtures")
 	flag.BoolVar(&userInputOnly, "user-input-only", false, "validate packaged desktop questions, answers and cancellation using only isolated local fixtures")
+	flag.BoolVar(&approvalOnly, "approval-only", false, "verify Full Access, remembered approvals and revocation with an isolated local vault")
 	flag.StringVar(&python, "python", "", "optional operator-selected python.exe for pinned skill execution smoke; never installed or bundled")
 	flag.Parse()
-	if rateLimitOnly && userInputOnly || mcpOnly && (userInputOnly || rateLimitOnly) {
+	focused := 0
+	for _, enabled := range []bool{mcpOnly, legacy, rateLimitOnly, userInputOnly, approvalOnly} {
+		if enabled {
+			focused++
+		}
+	}
+	if focused > 1 {
 		fmt.Fprintln(os.Stderr, "select only one focused smoke mode")
 		os.Exit(2)
 	}
@@ -358,6 +365,10 @@ func main() {
 		s.prepare()
 		if mcpOnly {
 			s.runHotMCP()
+		} else if legacy {
+			s.runLegacyMCP()
+		} else if approvalOnly {
+			s.runApprovals()
 		} else if userInputOnly {
 			s.runUserInput()
 		} else if rateLimitOnly {

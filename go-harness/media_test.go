@@ -32,6 +32,86 @@ func imageFixture(t *testing.T) string {
 	return base64.StdEncoding.EncodeToString(output.Bytes())
 }
 
+func TestSDKSaveSessionImageAfterReopen(t *testing.T) {
+	data := imageFixture(t)
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tools []struct{ Function struct{ Name string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		offered := false
+		for _, item := range body.Tools {
+			offered = offered || item.Function.Name == "save_session_image"
+		}
+		n := calls.Add(1)
+		if offered != (n > 1) {
+			t.Errorf("call %d save_session_image offered=%v", n, offered)
+		}
+		if n == 2 || n == 4 {
+			memoryStage0Completion(t, w, "", "save_session_image", map[string]any{"path": "saved.png"})
+			return
+		}
+		memoryStage0Completion(t, w, "ok", "", nil)
+	}))
+	defer provider.Close()
+	ctx := t.Context()
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "vision", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Media: harness.MediaConfig{VisionModels: []string{"vision"}}, PermissionMode: harness.PermissionModeDangerous}
+	workspace := t.TempDir()
+	c, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	session, err := c.NewSession(ctx, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Run(ctx, session.ID, []harness.Content{{Type: "image", Data: data, MimeType: "image/png"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err = c.LoadSession(ctx, session.ID, workspace, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAsk); err != nil {
+		t.Fatal(err)
+	}
+	for _, decision := range []harness.PermissionDecision{harness.RejectOnce, harness.AllowOnce} {
+		var approvals atomic.Int32
+		_, err = c.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "Save the last image."}}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+			if p.ToolName != "save_session_image" || !p.TrustedBuiltin || !bytes.Contains(p.Arguments, []byte("saved.png")) {
+				t.Errorf("unexpected approval request: %+v", p)
+			}
+			approvals.Add(1)
+			return decision, nil
+		})
+		if err != nil || approvals.Load() != 1 {
+			t.Fatalf("%s: approvals %d, err %v", decision, approvals.Load(), err)
+		}
+		saved, err := os.ReadFile(filepath.Join(workspace, "saved.png"))
+		if decision == harness.RejectOnce && !os.IsNotExist(err) {
+			t.Fatal("rejection did not prevent write", err)
+		}
+		if decision == harness.AllowOnce && (err != nil || base64.StdEncoding.EncodeToString(saved) != data) {
+			t.Fatal("incorrect saved image", err)
+		}
+	}
+	assertNoStoredBase64(t, c, data)
+}
+
 func TestSDKMediaHydratesForProviderButPersistsOnlyReferences(t *testing.T) {
 	data := imageFixture(t)
 	var calls atomic.Int32

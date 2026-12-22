@@ -60,33 +60,41 @@ func (e *learningTestExtractor) Extract(ctx context.Context, input harness.Skill
 
 func newLearningTest(t *testing.T, enabled bool) (*Service, harness.Session, *learningTestExtractor) {
 	t.Helper()
+	var options *harness.SkillLearningOptions
+	if enabled {
+		options = learningTestOptions()
+	}
+	e := &learningTestExtractor{}
+	s, x := newLearningSession(t, options, e)
+	return s, x, e
+}
+
+// Install the final extractor and policy at first open. Reopening a disposable
+// default store would also start an unrelated maintenance epoch.
+func newLearningSession(t *testing.T, options *harness.SkillLearningOptions, extractor harness.SkillExperienceExtractor) (*Service, harness.Session) {
+	t.Helper()
 	s := newSessionTestService(t)
 	ledger, err := budget.New(s.Store.db, budget.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Store.BudgetLedger, s.Store.BudgetLimits = ledger, harness.DefaultBudgetLimits()
-	var options *harness.SkillLearningOptions
-	if enabled {
-		options = learningTestOptions()
-	}
 	l, err := learning.New(context.Background(), s.Store.db, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Store.Learning = l
-	e := &learningTestExtractor{}
-	if enabled {
-		if err = l.Configure(context.Background(), e, nil); err != nil {
+	t.Cleanup(func() { _ = l.Close() })
+	if options != nil {
+		if err = l.Configure(context.Background(), extractor, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { _ = l.Close() })
 	x, err := s.NewSession(context.Background(), "owner", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, x, e
+	return s, x
 }
 
 func learningTestRun(t *testing.T, s *Service, x harness.Session, text string) harness.RunRequest {

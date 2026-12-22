@@ -288,6 +288,17 @@ func (s *Service) DeleteExpiredSession(ctx context.Context, id string, now time.
 // admitted, resource release and purge finish under a bounded cleanup context
 // even if the client disconnects while waiting for its response.
 func (s *Service) DeleteAttachedSession(ctx context.Context, owner, id string) (bool, error) {
+	return s.deleteAttachedSession(ctx, owner, id, false)
+}
+
+// DiscardUnusedTeamSession is only for an authenticated binding failure.
+// Never follow a detached session or remove evidence of an admitted prompt.
+func (s *Service) DiscardUnusedTeamSession(ctx context.Context, owner, id string) error {
+	_, err := s.deleteAttachedSession(ctx, owner, id, true)
+	return err
+}
+
+func (s *Service) deleteAttachedSession(ctx context.Context, owner, id string, unusedTeamOnly bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -298,10 +309,24 @@ func (s *Service) DeleteAttachedSession(ctx context.Context, owner, id string) (
 		check, cancel := context.WithDeadlineCause(check, memoryDeadline, harness.ErrBusy)
 		defer cancel()
 		return s.Store.afterMemoryExtraction(check, func() error {
+			if unusedTeamOnly {
+				// ReserveOwnerCleanup fences prompt admission through the purge.
+				x, err := s.Store.Session(check, id)
+				if err != nil || x.Team == nil {
+					return harness.ErrPermissionDenied
+				}
+				var started bool
+				if err := s.Store.db.QueryRowContext(check, "SELECT EXISTS(SELECT 1 FROM harness_runs WHERE session_id=?)", id).Scan(&started); err != nil {
+					return err
+				}
+				if started {
+					return harness.ErrPermissionDenied
+				}
+			}
 			return s.Store.checkSessionDeletion(check, id)
 		})
 	})
-	if errors.Is(err, harness.ErrNotAttached) {
+	if !unusedTeamOnly && errors.Is(err, harness.ErrNotAttached) {
 		return s.DeleteSession(ctx, id)
 	}
 	if err != nil {

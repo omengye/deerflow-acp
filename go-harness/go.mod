@@ -1,6 +1,6 @@
 module github.com/omengye/deerflow-acp/go-harness
 
-// alpha.35 API with the canonical nested checkpoint fix from upstream #1232.
+// Eino alpha/10 pinned at 221b8559e1e0cb33ec789801f18462083d15fd80 with BatchTools.
 replace github.com/cloudwego/eino => ./third_party/eino
 
 go 1.26.0
@@ -8,7 +8,8 @@ go 1.26.0
 toolchain go1.26.8
 
 require (
-	github.com/cloudwego/eino v0.10.0-alpha.35
+	github.com/HugoSmits86/nativewebp v1.3.0
+	github.com/cloudwego/eino v0.10.0-alpha.29.0.20261208112232-221b8559e1e0
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
 	github.com/coder/acp-go-sdk v0.13.5
 	github.com/gorilla/websocket v1.5.0
@@ -18,6 +19,7 @@ require (
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/segmentio/encoding v0.5.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
+	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/sjson v1.2.5
 	go.yaml.in/yaml/v3 v3.0.5
 	modernc.org/sqlite v1.60.0
@@ -63,7 +65,6 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/sirupsen/logrus v1.9.3 // indirect
 	github.com/slongfield/pyfmt v0.0.0-20220222012616-ea85ff4c361f // indirect
-	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/tidwall/gjson v1.18.0 // indirect
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
@@ -73,11 +74,12 @@ require (
 	golang.org/x/arch v0.11.0 // indirect
 	golang.org/x/crypto v0.40.0 // indirect
 	golang.org/x/exp v0.0.0-20230713183714-613f0c0eb8a1 // indirect
+	golang.org/x/image v0.46.0
 	golang.org/x/net v0.41.0
 	golang.org/x/oauth2 v0.35.0 // indirect
 	golang.org/x/sync v0.23.0
 	golang.org/x/sys v0.48.0
-	golang.org/x/text v0.27.0
+	golang.org/x/text v0.42.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/libc v1.77.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

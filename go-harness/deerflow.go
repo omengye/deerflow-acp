@@ -44,6 +44,7 @@ import (
 )
 
 type Config struct {
+	StorageDomain          string
 	ProviderOwnsKey        bool   // A linked provider supplies its own credential, including an empty one.
 	RuntimeProfile         string // Host-selected portable user-data; empty for standalone SDK clients.
 	EvolutionMigrationID   string // Internal startup journal identity.
@@ -772,6 +773,12 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			if err != nil {
 				return out, err
 			}
+			// Team sessions have no personal foreground agent. Keep the
+			// scheduling, credential and background-agent instructions out
+			// of the prompt as well as removing the tools themselves.
+			if req.Session.Team != nil {
+				return out, nil
+			}
 			tools, err := background.ToolsForRun(ctx, req, out.State)
 			out.Tools = append(out.Tools, tools...)
 			if err != nil {
@@ -809,6 +816,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		return nil, err
 	}
 	liveService = service
+	service.StorageDomain = cfg.StorageDomain
+	service.TeamTools = teamTools(cfg)
+	service.TeamWebStatus = func() map[string]string { return teamWebStatus(cfg) }
 	service.PermissionMode = cfg.PermissionMode
 	service.PermissionRules = slices.Clone(cfg.PermissionRules)
 	service.CredentialVault = cfg.secretVault
@@ -898,6 +908,85 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 
 // DataDirectory identifies the canonical state directory owned by this client.
 func (c *Client) DataDirectory() string { return c.dataDir }
+
+// Expose availability only. Probing a node must not contact a provider,
+// reveal its credentials or enqueue a provider configuration request.
+// Only advertise adapters enabled by this node. Workspace primitives are
+// always constructed by ConfiguredWorkspaceFactory.
+func teamTools(cfg Config) []string {
+	names := []string{"read_file", "list_directory", "search_files", "write_file", "edit_file", "skill", "read_skill_file", "skill_inspect", "write_todos", "task_note"}
+	for _, t := range cfg.BuiltinTools {
+		switch t.Name {
+		case "ls", "grep", "glob", "str_replace", "image_search":
+		case "bash":
+			if !cfg.Sandbox.Enabled || !cfg.Sandbox.AllowShell {
+				continue
+			}
+		case "host_opencli":
+			if !cfg.HostToolsAllowed {
+				continue
+			}
+		default:
+			continue
+		}
+		names = append(names, t.Name)
+	}
+	if cfg.Sandbox.Enabled {
+		names = append(names, "execute", "skill_run")
+	}
+	return names
+}
+
+func teamWebStatus(cfg Config) map[string]string {
+	out := map[string]string{"web_search": "disabled", "web_fetch": "disabled"}
+	if cfg.search == nil {
+		return out
+	}
+	status, err := cfg.search.Status()
+	for _, tool := range cfg.BuiltinTools {
+		name := tool.Name
+		if _, ok := out[name]; !ok || !cfg.ToolPolicy.Allows(name) {
+			continue
+		}
+		if err != nil {
+			out[name] = "configuration_unavailable"
+			continue
+		}
+		provider := status.DefaultProvider
+		if name == "web_fetch" {
+			if status.FetchProvider == "local" {
+				out[name] = "ready"
+				continue
+			}
+			provider = status.FetchProvider
+		}
+		out[name] = "provider_not_configured"
+		for _, p := range status.Providers {
+			if p.Name == provider && p.Configured {
+				out[name] = "ready"
+				break
+			}
+		}
+	}
+	return out
+}
+
+// TeamRoleRevisions publishes only the node's effective role identifiers.
+func (c *Client) TeamRoleRevisions() map[string]string {
+	result := map[string]string{}
+	if c.engine != nil {
+		for _, r := range c.engine.SessionRoles(true) {
+			result[r.Value] = r.Revision
+		}
+	}
+	return result
+}
+
+func (c *Client) TeamNodeID() string { return c.service.TeamNodeID() }
+
+func (c *Client) TeamCatalogRevision() string {
+	return hr.RoleCatalogRevision(c.TeamRoleRevisions())
+}
 
 // ReloadModels validates and atomically applies updated model catalog settings
 // without draining or interrupting active runs.
@@ -1000,6 +1089,8 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 			Media:                 media,
 			ContextWindows:        contextWindows,
 		}
+		c.service.CatalogMu.Lock()
+		defer c.service.CatalogMu.Unlock()
 		if err := c.engine.ReloadModels(ctx, einoCfg); err != nil {
 			return err
 		}

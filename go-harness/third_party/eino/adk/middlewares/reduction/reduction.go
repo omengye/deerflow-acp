@@ -34,6 +34,8 @@ import (
 	"github.com/cloudwego/eino/adk/filesystem"
 	"github.com/cloudwego/eino/adk/internal"
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/internal/gmap"
+	internalschema "github.com/cloudwego/eino/internal/schema"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -1187,7 +1189,7 @@ func (t *typedToolReductionMiddleware[M]) applyClearRewriteGeneric(ctx context.C
 	editTarget = append(editTarget, state.Messages[:start]...)
 
 	if clearAtLeastTokens > 0 {
-		needProcessPart = copyMessagesGeneric(state.Messages[start:end])
+		needProcessPart = internalschema.CloneMessages(state.Messages[start:end])
 	} else {
 		needProcessPart = state.Messages[start:end]
 	}
@@ -1372,7 +1374,7 @@ func sameStringSlice(a, b []string) bool {
 }
 
 func cloneMessageWithFreshID[M adk.MessageType](msg M) M {
-	cloned := copyMessagesGeneric([]M{msg})[0]
+	cloned := internalschema.CloneMessage(msg)
 	switch m := any(cloned).(type) {
 	case *schema.Message:
 		if m.Extra != nil {
@@ -1439,7 +1441,7 @@ func ensureMessageIDsOnCopiedMessages[M adk.MessageType](msgs []M) []M {
 			continue
 		}
 		if copied == nil {
-			copied = copyMessagesGeneric(msgs)
+			copied = internalschema.CloneMessages(msgs)
 		}
 		adk.EnsureMessageID(copied[i])
 	}
@@ -1569,30 +1571,13 @@ func isToolResultOnlyMsg[M adk.MessageType](msg M) bool {
 
 // getMsgClearedFlagGeneric checks if a message has the cleared flag set.
 func getMsgClearedFlagGeneric[M adk.MessageType](msg M) bool {
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		return getMsgClearedFlag(m)
-	case *schema.AgenticMessage:
-		if m.Extra == nil {
-			return false
-		}
-		v, ok := m.Extra[msgClearedFlag].(bool)
-		return ok && v
-	}
-	return false
+	v, ok := internal.GetMessageExtra(msg)[msgClearedFlag].(bool)
+	return ok && v
 }
 
 // setMsgClearedFlagGeneric sets the cleared flag on a message.
 func setMsgClearedFlagGeneric[M adk.MessageType](msg M) {
-	switch m := any(msg).(type) {
-	case *schema.Message:
-		setMsgClearedFlag(m)
-	case *schema.AgenticMessage:
-		if m.Extra == nil {
-			m.Extra = make(map[string]any)
-		}
-		m.Extra[msgClearedFlag] = true
-	}
+	internal.SetMessageExtra(msg, msgClearedFlag, true)
 }
 
 // getToolCallsGeneric extracts tool call info from an assistant message.
@@ -1699,103 +1684,6 @@ func setToolResultContent[M adk.MessageType](msg M, toolResult *schema.ToolResul
 			return
 		}
 	}
-}
-
-// copyMessagesGeneric deep-copies a slice of messages.
-func copyMessagesGeneric[M adk.MessageType](msgs []M) []M {
-	var zero M
-	switch any(zero).(type) {
-	case *schema.Message:
-		origMsgs := any(msgs).([]*schema.Message)
-		copied := copyMessages(origMsgs)
-		return any(copied).([]M)
-	case *schema.AgenticMessage:
-		origMsgs := any(msgs).([]*schema.AgenticMessage)
-		copied := copyAgenticMessages(origMsgs)
-		return any(copied).([]M)
-	}
-	panic("unreachable")
-}
-
-func copyAgenticMessages(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
-	resp := make([]*schema.AgenticMessage, len(msgs))
-	for i, msg := range msgs {
-		if msg == nil {
-			continue
-		}
-		copied := &schema.AgenticMessage{
-			Role:         msg.Role,
-			ResponseMeta: msg.ResponseMeta,
-		}
-		if msg.ContentBlocks != nil {
-			copied.ContentBlocks = make([]*schema.ContentBlock, len(msg.ContentBlocks))
-			for j, block := range msg.ContentBlocks {
-				if block == nil {
-					continue
-				}
-				cb := *block
-				// Deep copy mutable sub-fields
-				if block.FunctionToolCall != nil {
-					ftc := *block.FunctionToolCall
-					cb.FunctionToolCall = &ftc
-				}
-				if block.FunctionToolResult != nil {
-					ftr := *block.FunctionToolResult
-					if block.FunctionToolResult.Content != nil {
-						ftr.Content = make([]*schema.FunctionToolResultContentBlock, len(block.FunctionToolResult.Content))
-						for k, rb := range block.FunctionToolResult.Content {
-							if rb != nil {
-								rbCopy := *rb // shallow copy: Image/Audio/Video/File sub-fields are not deep-copied.
-								// This is safe because the clear logic replaces entire blocks rather than
-								// mutating media fields in-place. Custom ClearHandlers should follow the same pattern.
-								if rb.Text != nil {
-									t := *rb.Text
-									rbCopy.Text = &t
-								}
-								rbCopy.Extra = cloneStringAnyMap(rb.Extra)
-								ftr.Content[k] = &rbCopy
-							}
-						}
-					}
-					cb.FunctionToolResult = &ftr
-				}
-				cb.Extra = cloneStringAnyMap(block.Extra)
-				copied.ContentBlocks[j] = &cb
-			}
-		}
-		copied.Extra = cloneStringAnyMap(msg.Extra)
-		resp[i] = copied
-	}
-	return resp
-}
-
-func copyMessages(msgs []*schema.Message) []*schema.Message {
-	resp := make([]*schema.Message, len(msgs))
-	for i, msg := range msgs {
-		if msg == nil {
-			continue
-		}
-		copied := &schema.Message{
-			Role:                     msg.Role,
-			Content:                  msg.Content,
-			MultiContent:             msg.MultiContent,
-			UserInputMultiContent:    msg.UserInputMultiContent,
-			AssistantGenMultiContent: msg.AssistantGenMultiContent,
-			Name:                     msg.Name,
-			ToolCalls:                nil,
-			ToolCallID:               msg.ToolCallID,
-			ToolName:                 msg.ToolName,
-			ResponseMeta:             msg.ResponseMeta,
-			ReasoningContent:         msg.ReasoningContent,
-			Extra:                    nil,
-		}
-		if msg.ToolCalls != nil {
-			copied.ToolCalls = append(make([]schema.ToolCall, 0, len(msg.ToolCalls)), msg.ToolCalls...)
-		}
-		copied.Extra = cloneStringAnyMap(msg.Extra)
-		resp[i] = copied
-	}
-	return resp
 }
 
 // defaultTokenCounter estimates tokens, which treats one token as ~4 characters of text for common English text.
@@ -2108,10 +1996,7 @@ func getMsgClearedFlag(msg *schema.Message) (offloaded bool) {
 }
 
 func setMsgClearedFlag(msg *schema.Message) {
-	if msg.Extra == nil {
-		msg.Extra = make(map[string]any)
-	}
-	msg.Extra[msgClearedFlag] = true
+	internal.SetMessageExtra(msg, msgClearedFlag, true)
 }
 
 func toolResultFromMessage(msg *schema.Message) (result *schema.ToolResult, fromContent bool, err error) {
@@ -2138,7 +2023,7 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 		return schema.ToolOutputPart{
 			Type:  schema.ToolPartTypeText,
 			Text:  msgPart.Text,
-			Extra: cloneStringAnyMap(msgPart.Extra),
+			Extra: gmap.Clone(msgPart.Extra),
 		}, nil
 	case schema.ChatMessagePartTypeImageURL:
 		return schema.ToolOutputPart{
@@ -2146,7 +2031,7 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 			Image: &schema.ToolOutputImage{
 				MessagePartCommon: cloneMessagePartCommon(msgPart.Image.MessagePartCommon),
 			},
-			Extra: cloneStringAnyMap(msgPart.Extra),
+			Extra: gmap.Clone(msgPart.Extra),
 		}, nil
 	case schema.ChatMessagePartTypeAudioURL:
 		return schema.ToolOutputPart{
@@ -2154,7 +2039,7 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 			Audio: &schema.ToolOutputAudio{
 				MessagePartCommon: cloneMessagePartCommon(msgPart.Audio.MessagePartCommon),
 			},
-			Extra: cloneStringAnyMap(msgPart.Extra),
+			Extra: gmap.Clone(msgPart.Extra),
 		}, nil
 	case schema.ChatMessagePartTypeVideoURL:
 		return schema.ToolOutputPart{
@@ -2162,7 +2047,7 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 			Video: &schema.ToolOutputVideo{
 				MessagePartCommon: cloneMessagePartCommon(msgPart.Video.MessagePartCommon),
 			},
-			Extra: cloneStringAnyMap(msgPart.Extra),
+			Extra: gmap.Clone(msgPart.Extra),
 		}, nil
 	case schema.ChatMessagePartTypeFileURL:
 		return schema.ToolOutputPart{
@@ -2170,7 +2055,7 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 			File: &schema.ToolOutputFile{
 				MessagePartCommon: cloneMessagePartCommon(msgPart.File.MessagePartCommon),
 			},
-			Extra: cloneStringAnyMap(msgPart.Extra),
+			Extra: gmap.Clone(msgPart.Extra),
 		}, nil
 	default:
 		return schema.ToolOutputPart{}, fmt.Errorf("unknown msg part type: %v", msgPart.Type)
@@ -2180,7 +2065,8 @@ func convMessageInputPartToToolOutputPart(msgPart schema.MessageInputPart) (sche
 func cloneMessagePartCommon(common schema.MessagePartCommon) schema.MessagePartCommon {
 	common.URL = cloneStringPtr(common.URL)
 	common.Base64Data = cloneStringPtr(common.Base64Data)
-	common.Extra = cloneStringAnyMap(common.Extra)
+	common.FileID = cloneStringPtr(common.FileID)
+	common.Extra = gmap.Clone(common.Extra)
 	return common
 }
 
@@ -2190,17 +2076,6 @@ func cloneStringPtr(value *string) *string {
 	}
 	cloned := *value
 	return &cloned
-}
-
-func cloneStringAnyMap(source map[string]any) map[string]any {
-	if source == nil {
-		return nil
-	}
-	cloned := make(map[string]any, len(source))
-	for key, value := range source {
-		cloned[key] = value
-	}
-	return cloned
 }
 
 // toolResultToOutputParts converts a FunctionToolResult's Content blocks to ToolOutputPart slice.
@@ -2214,7 +2089,7 @@ func toolResultToOutputParts(f *schema.FunctionToolResult) []schema.ToolOutputPa
 			parts = append(parts, schema.ToolOutputPart{
 				Type:  schema.ToolPartTypeText,
 				Text:  block.Text.Text,
-				Extra: cloneStringAnyMap(block.Extra),
+				Extra: gmap.Clone(block.Extra),
 			})
 		} else if block.Image != nil {
 			parts = append(parts, schema.ToolOutputPart{
@@ -2222,9 +2097,10 @@ func toolResultToOutputParts(f *schema.FunctionToolResult) []schema.ToolOutputPa
 				Image: &schema.ToolOutputImage{MessagePartCommon: schema.MessagePartCommon{
 					URL:        strPtr(block.Image.URL),
 					Base64Data: strPtr(block.Image.Base64Data),
+					FileID:     strPtr(block.Image.FileID),
 					MIMEType:   block.Image.MIMEType,
 				}},
-				Extra: cloneStringAnyMap(block.Extra),
+				Extra: gmap.Clone(block.Extra),
 			})
 		} else if block.Audio != nil {
 			parts = append(parts, schema.ToolOutputPart{
@@ -2232,9 +2108,10 @@ func toolResultToOutputParts(f *schema.FunctionToolResult) []schema.ToolOutputPa
 				Audio: &schema.ToolOutputAudio{MessagePartCommon: schema.MessagePartCommon{
 					URL:        strPtr(block.Audio.URL),
 					Base64Data: strPtr(block.Audio.Base64Data),
+					FileID:     strPtr(block.Audio.FileID),
 					MIMEType:   block.Audio.MIMEType,
 				}},
-				Extra: cloneStringAnyMap(block.Extra),
+				Extra: gmap.Clone(block.Extra),
 			})
 		} else if block.Video != nil {
 			parts = append(parts, schema.ToolOutputPart{
@@ -2242,9 +2119,10 @@ func toolResultToOutputParts(f *schema.FunctionToolResult) []schema.ToolOutputPa
 				Video: &schema.ToolOutputVideo{MessagePartCommon: schema.MessagePartCommon{
 					URL:        strPtr(block.Video.URL),
 					Base64Data: strPtr(block.Video.Base64Data),
+					FileID:     strPtr(block.Video.FileID),
 					MIMEType:   block.Video.MIMEType,
 				}},
-				Extra: cloneStringAnyMap(block.Extra),
+				Extra: gmap.Clone(block.Extra),
 			})
 		} else if block.File != nil {
 			parts = append(parts, schema.ToolOutputPart{
@@ -2252,9 +2130,10 @@ func toolResultToOutputParts(f *schema.FunctionToolResult) []schema.ToolOutputPa
 				File: &schema.ToolOutputFile{MessagePartCommon: schema.MessagePartCommon{
 					URL:        strPtr(block.File.URL),
 					Base64Data: strPtr(block.File.Base64Data),
+					FileID:     strPtr(block.File.FileID),
 					MIMEType:   block.File.MIMEType,
 				}},
-				Extra: cloneStringAnyMap(block.Extra),
+				Extra: gmap.Clone(block.Extra),
 			})
 		}
 	}
@@ -2271,7 +2150,7 @@ func setToolResultFromOutputParts(f *schema.FunctionToolResult, parts []schema.T
 			newBlocks = append(newBlocks, &schema.FunctionToolResultContentBlock{
 				Type:  schema.FunctionToolResultContentBlockTypeText,
 				Text:  &schema.UserInputText{Text: part.Text},
-				Extra: cloneStringAnyMap(part.Extra),
+				Extra: gmap.Clone(part.Extra),
 			})
 		case schema.ToolPartTypeImage:
 			if part.Image != nil {
@@ -2280,9 +2159,10 @@ func setToolResultFromOutputParts(f *schema.FunctionToolResult, parts []schema.T
 					Image: &schema.UserInputImage{
 						URL:        ptrStr(part.Image.URL),
 						Base64Data: ptrStr(part.Image.Base64Data),
+						FileID:     ptrStr(part.Image.FileID),
 						MIMEType:   part.Image.MIMEType,
 					},
-					Extra: cloneStringAnyMap(part.Extra),
+					Extra: gmap.Clone(part.Extra),
 				})
 			}
 		case schema.ToolPartTypeAudio:
@@ -2292,9 +2172,10 @@ func setToolResultFromOutputParts(f *schema.FunctionToolResult, parts []schema.T
 					Audio: &schema.UserInputAudio{
 						URL:        ptrStr(part.Audio.URL),
 						Base64Data: ptrStr(part.Audio.Base64Data),
+						FileID:     ptrStr(part.Audio.FileID),
 						MIMEType:   part.Audio.MIMEType,
 					},
-					Extra: cloneStringAnyMap(part.Extra),
+					Extra: gmap.Clone(part.Extra),
 				})
 			}
 		case schema.ToolPartTypeVideo:
@@ -2304,9 +2185,10 @@ func setToolResultFromOutputParts(f *schema.FunctionToolResult, parts []schema.T
 					Video: &schema.UserInputVideo{
 						URL:        ptrStr(part.Video.URL),
 						Base64Data: ptrStr(part.Video.Base64Data),
+						FileID:     ptrStr(part.Video.FileID),
 						MIMEType:   part.Video.MIMEType,
 					},
-					Extra: cloneStringAnyMap(part.Extra),
+					Extra: gmap.Clone(part.Extra),
 				})
 			}
 		case schema.ToolPartTypeFile:
@@ -2316,9 +2198,10 @@ func setToolResultFromOutputParts(f *schema.FunctionToolResult, parts []schema.T
 					File: &schema.UserInputFile{
 						URL:        ptrStr(part.File.URL),
 						Base64Data: ptrStr(part.File.Base64Data),
+						FileID:     ptrStr(part.File.FileID),
 						MIMEType:   part.File.MIMEType,
 					},
-					Extra: cloneStringAnyMap(part.Extra),
+					Extra: gmap.Clone(part.Extra),
 				})
 			}
 		}

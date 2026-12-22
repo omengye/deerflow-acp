@@ -54,22 +54,7 @@ func (c *cli) threadCommand(ctx context.Context, op string, args []string, in io
 	}
 	switch op {
 	case "collaborate":
-		data, err := io.ReadAll(io.LimitReader(in, 1<<20+1))
-		if err != nil {
-			return err
-		}
-		if len(data) > 1<<20 {
-			return errors.New("request exceeds 1 MiB")
-		}
-		var request store.CollaborationRequest
-		if err = json.Unmarshal(data, &request); err != nil {
-			return err
-		}
-		root, err := c.st.Collaborate(ctx, fs.Arg(0), *thread, *key, request, c.cfg.GrantKey)
-		if err != nil {
-			return err
-		}
-		return enc.Encode(map[string]string{"root": root})
+		return c.collaborate(ctx, fs.Arg(0), *thread, *key, in)
 	case "timeline":
 		turns, err := c.st.Timeline(ctx, fs.Arg(0))
 		if err != nil {

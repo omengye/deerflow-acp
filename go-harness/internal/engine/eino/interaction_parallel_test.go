@@ -2,9 +2,11 @@ package eino
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -157,6 +159,25 @@ func (f *parallelPermissionFixture) assertCompleted(t *testing.T, checkpointID s
 		if starts[id] != 1 || executes[id] != 1 || ends[id] != 1 {
 			t.Fatalf("duplicate/missing receipt lifecycle for %s: start=%d execute=%d end=%d", id, starts[id], executes[id], ends[id])
 		}
+	}
+}
+
+func TestNativeResumeRejectsReplacedHistoryBeforeToolDispatch(t *testing.T) {
+	f := newParallelPermissionFixture(t, "stale-resume")
+	f.approveAll(t)
+	empty := []*schema.Message{}
+	if err := f.store.AppendEvents(t.Context(), f.req.Session.ID, []*adk.SessionEvent[*schema.Message]{
+		{EventID: "history-edit", Kind: adk.SessionEventMessagesReplaced, MessagesReplaced: &empty},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithExecutionHooks(durablebudget.WithScope(t.Context(), f.scope), f.hooks)
+	_, err := f.engine.Resume(ctx, f.req, f.staged.ID, f.emit, nil)
+	if !errors.Is(err, adk.ErrCheckpointStale) || !errors.Is(err, harness.ErrExecutionUnresumable) {
+		t.Fatalf("stale checkpoint was not reported to both layers: %v", err)
+	}
+	if f.tool.calls.Load() != 0 || f.model.calls != 1 || f.staged.Remove {
+		t.Fatalf("stale checkpoint dispatched or deleted: tools=%d model=%d deleted=%t", f.tool.calls.Load(), f.model.calls, f.staged.Remove)
 	}
 }
 

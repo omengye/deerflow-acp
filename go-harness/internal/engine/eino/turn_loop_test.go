@@ -85,12 +85,19 @@ func (s *failingDeleteCheckpoints) Delete(context.Context, string) error { retur
 func TestTurnLoopDoesNotHideCheckpointCleanupFailure(t *testing.T) {
 	failure := errors.New("checkpoint deletion failed")
 	store := &failingDeleteCheckpoints{memoryCheckpoints: &memoryCheckpoints{items: make(map[string][]byte)}, failure: failure}
-	fake := &scriptedModel{stream: func(context.Context, int, []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+	started := make(chan struct{})
+	fake := waitingModel(started, func(context.Context) (*schema.StreamReader[*schema.Message], error) {
 		return textStream("done"), nil
-	}}
+	})
 	e := newTestEngine(t, Config{ChatModel: fake, CheckpointStore: store})
-	if _, err := e.Run(context.Background(), request("delete-error"), nil, nil); !errors.Is(err, failure) {
+	// Only a completed resume retires an existing checkpoint.
+	previous := canceledCheckpoint(t, e, started, "delete-error")
+	key := CheckpointID("delete-error")
+	if _, err := e.Resume(t.Context(), request("delete-error"), key, nil, allowTool); !errors.Is(err, failure) {
 		t.Fatalf("checkpoint failure hidden: %v", err)
+	}
+	if got, ok, err := store.Get(t.Context(), key); err != nil || !ok || !bytes.Equal(got, previous) {
+		t.Fatalf("failed cleanup lost checkpoint: found=%v err=%v", ok, err)
 	}
 }
 
@@ -494,4 +501,120 @@ func TestTurnLoopRepeatedCancellationKeepsUpdatedCheckpoint(t *testing.T) {
 	if _, found, err := e.config.CheckpointStore.Get(context.Background(), key); err != nil || found {
 		t.Fatalf("completed checkpoint retained: found=%v err=%v", found, err)
 	}
+}
+
+type hookSessionStore struct {
+	adk.SessionEventStore[*schema.Message]
+	onLoad atomic.Pointer[func() error]
+}
+
+func (s *hookSessionStore) LoadEvents(ctx context.Context, id string, req *adk.LoadSessionEventsRequest) (*adk.LoadSessionEventsResult[*schema.Message], error) {
+	if fn := s.onLoad.Load(); fn != nil && *fn != nil {
+		if err := (*fn)(); err != nil {
+			return nil, err
+		}
+	}
+	return s.SessionEventStore.LoadEvents(ctx, id, req)
+}
+
+func TestTurnLoopResumeCancelBeforeConsumePreservesCheckpoint(t *testing.T) {
+	sessions := &hookSessionStore{SessionEventStore: einosession.NewInMemoryStore[*schema.Message](nil)}
+	started := make(chan struct{})
+	fake := waitingModel(started, func(context.Context) (*schema.StreamReader[*schema.Message], error) {
+		return textStream("resumed"), nil
+	})
+	e := newTestEngine(t, Config{ChatModel: fake, SessionStore: sessions})
+	previous := canceledCheckpoint(t, e, started, "cancel-before-consume")
+	key := CheckpointID("cancel-before-consume")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelOnLoad := func() error {
+		cancel()
+		return context.Canceled
+	}
+	sessions.onLoad.Store(&cancelOnLoad)
+
+	result, err := e.Resume(ctx, request("cancelled-resume"), key, nil, nil)
+	if err != nil || result.StopReason != "cancelled" || fake.calls != 1 {
+		t.Fatalf("cancelled resume before consume: result=%+v calls=%d err=%v", result, fake.calls, err)
+	}
+	current, found, err := e.config.CheckpointStore.Get(context.Background(), key)
+	if err != nil || !found || !bytes.Equal(current, previous) {
+		t.Fatalf("cancelled resume mutated checkpoint: found=%v err=%v", found, err)
+	}
+
+	sessions.onLoad.Store(nil)
+	result, err = e.Resume(context.Background(), request("recovered-resume"), key, nil, nil)
+	if err != nil || result.StopReason != "end_turn" || fake.calls != 2 {
+		t.Fatalf("resume after pre-consume cancel: result=%+v calls=%d err=%v", result, fake.calls, err)
+	}
+	if _, found, err := e.config.CheckpointStore.Get(context.Background(), key); err != nil || found {
+		t.Fatalf("completed checkpoint retained: found=%v err=%v", found, err)
+	}
+}
+
+func TestCheckedCheckpointsIgnoresNonResumablePayloads(t *testing.T) {
+	encodeNative := func(t *testing.T, cp nativeTurnCheckpointFixture) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(cp); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	key := CheckpointID("stage-guard")
+	previous := []byte("original-envelope")
+	cases := []struct {
+		name    string
+		payload []byte
+	}{
+		{"with_resume_items", encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: true, RunnerCheckpoint: []byte("runner"), CanceledItems: []turnItem{{InputID: "a"}}, ResumeItems: []turnItem{{InputID: "b"}}})},
+		{"with_unhandled_items", encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: true, RunnerCheckpoint: []byte("runner"), CanceledItems: []turnItem{{InputID: "a"}}, UnhandledItems: []turnItem{{InputID: "b"}}})},
+		{"without_runner_state", encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: false, CanceledItems: []turnItem{{InputID: "a"}}})},
+		{"empty_runner_bytes", encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: true, RunnerCheckpoint: nil, CanceledItems: []turnItem{{InputID: "a"}}})},
+		{"wrong_canceled_count", encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: true, RunnerCheckpoint: []byte("runner"), CanceledItems: nil})},
+		{"corrupt_gob", []byte("not-gob")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &memoryCheckpoints{items: map[string][]byte{key: append([]byte(nil), previous...)}}
+			cc := &checkedCheckpoints{inner: store, key: key, budget: &runBudget{}}
+			cc.allowWrites()
+			if err := cc.Set(ctx, key, tc.payload); err != nil {
+				t.Fatalf("Set error: %v", err)
+			}
+			if err := cc.commit(ctx, false); err != nil {
+				t.Fatalf("commit error: %v", err)
+			}
+			got, found, err := store.Get(ctx, key)
+			if err != nil || !found || !bytes.Equal(got, previous) {
+				t.Fatalf("non-resumable payload overwrote checkpoint: found=%v got=%q err=%v", found, got, err)
+			}
+		})
+	}
+
+	t.Run("valid_resumable", func(t *testing.T) {
+		ctx := context.Background()
+		store := &memoryCheckpoints{items: map[string][]byte{key: append([]byte(nil), previous...)}}
+		cc := &checkedCheckpoints{inner: store, key: key, budget: &runBudget{}}
+		cc.allowWrites()
+		payload := encodeNative(t, nativeTurnCheckpointFixture{HasRunnerState: true, RunnerCheckpoint: []byte("runner"), CanceledItems: []turnItem{{InputID: "a"}}})
+		if err := cc.Set(ctx, key, payload); err != nil {
+			t.Fatalf("Set error: %v", err)
+		}
+		if err := cc.commit(ctx, false); err != nil {
+			t.Fatalf("commit error: %v", err)
+		}
+		got, found, err := store.Get(ctx, key)
+		if err != nil || !found || bytes.Equal(got, previous) {
+			t.Fatalf("valid payload not committed: found=%v err=%v", found, err)
+		}
+		saved, err := decodeCheckpointEnvelope(got)
+		if err != nil || !bytes.Equal(saved.Native, payload) {
+			t.Fatalf("committed envelope mismatch: err=%v", err)
+		}
+	})
 }

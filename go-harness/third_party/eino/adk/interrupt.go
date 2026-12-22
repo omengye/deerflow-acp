@@ -129,16 +129,6 @@ func StatefulInterrupt(ctx context.Context, info any, state any) *AgentEvent {
 	return TypedStatefulInterrupt[*schema.Message](ctx, info, state)
 }
 
-// InterruptSignalFromEvent returns the internal interrupt signal carried by an
-// interrupt event as an error. Nil events, events without actions, and
-// non-interrupt events return nil.
-func InterruptSignalFromEvent[M MessageType](event *TypedAgentEvent[M]) error {
-	if event == nil || event.Action == nil || event.Action.Interrupted == nil {
-		return nil
-	}
-	return event.Action.internalInterrupted
-}
-
 // TypedCompositeInterrupt creates a typed interrupt event that aggregates sub-interrupt signals.
 // It is the generic counterpart of CompositeInterrupt; see CompositeInterrupt for full documentation.
 func TypedCompositeInterrupt[M MessageType](ctx context.Context, info any, state any,
@@ -230,7 +220,10 @@ func init() {
 type serialization struct {
 	RunCtx *runContext
 	// deprecated: still keep it here for backward compatibility
-	Info                      *InterruptInfo
+	Info *InterruptInfo
+	// InfoDataSourceInterruptID identifies the InterruptID2State entry whose
+	// checkpoint bytes must be restored into ChatModelAgentInterruptInfo.Data.
+	// It is empty when Info.Data is stored inline.
 	InfoDataSourceInterruptID string
 	EnableStreaming           bool
 	InterruptID2Address       map[string]Address
@@ -247,10 +240,15 @@ func runnerLoadCheckPointImpl(store CheckPointStore, ctx context.Context, checkp
 		return nil, nil, nil, fmt.Errorf("checkpoint[%s] not exist", checkpointID)
 	}
 
+	return runnerLoadCheckPointBytes(ctx, data)
+}
+
+func runnerLoadCheckPointBytes(ctx context.Context, data []byte) (
+	context.Context, *runContext, *ResumeInfo, error) {
 	data = preprocessADKCheckpoint(data)
 
 	s := &serialization{}
-	err = gob.NewDecoder(bytes.NewReader(data)).Decode(s)
+	err := gob.NewDecoder(bytes.NewReader(data)).Decode(s)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to decode checkpoint: %w", err)
 	}

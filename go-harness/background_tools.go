@@ -107,7 +107,20 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 		for _, ref := range extension.Skills {
 			skills = append(skills, ref.Name)
 		}
-		resolve = func(name string) (agents.Spec, error) { return engine.ResolveRole(name, req.Session.Model, skills) }
+		resolve = func(name string) (agents.Spec, error) {
+			if req.Session.TeamControlled() {
+				return agents.Spec{}, harness.ErrPermissionDenied
+			}
+			if req.Session.Role != "" {
+				parent, err := engine.ResolveRole(req.Session.Role, req.Session.Model, skills)
+				if err != nil {
+					return agents.Spec{}, err
+				}
+				parent.Model = req.Session.Model
+				return engine.ResolveDescendant(name, parent, 1)
+			}
+			return engine.ResolveRole(name, req.Session.Model, skills)
+		}
 		policy = policies.policy
 	}
 	tools, err := newBackgroundTools(ctx, req, state, policy, h.service, h.AuthorizeTaskAccess, resolve)

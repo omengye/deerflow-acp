@@ -27,6 +27,7 @@ type mcpBatchKey struct{}
 type mcpInvocationKey struct{}
 
 type mcpDiscovery struct {
+	sessionPolicy *sessionToolPolicy
 	adk.BaseChatModelAgentMiddleware
 	lease         *mcp.Lease
 	policy        harness.ToolPolicy
@@ -34,11 +35,14 @@ type mcpDiscovery struct {
 	origin        string
 }
 
-func withMCPDiscovery(handlers []adk.ChatModelAgentMiddleware, node *compose.ToolsNodeConfig, ext RunExtensions, policy harness.ToolPolicy) []adk.ChatModelAgentMiddleware {
+func withMCPDiscovery(handlers []adk.ChatModelAgentMiddleware, node *compose.ToolsNodeConfig, ext RunExtensions, policy harness.ToolPolicy, restriction ...*sessionToolPolicy) []adk.ChatModelAgentMiddleware {
 	if ext.MCP == nil {
 		return handlers
 	}
 	d := &mcpDiscovery{lease: ext.MCP, policy: policy, full: ext.MCPExposure == "full", restore: ext.MCPHostRestore, origin: ext.MCPOrigin}
+	if len(restriction) > 0 {
+		d.sessionPolicy = restriction[0]
+	}
 	node.BatchTools = d.batch
 	return append([]adk.ChatModelAgentMiddleware{d}, handlers...)
 }
@@ -58,11 +62,11 @@ func (d *mcpDiscovery) directory() []mcp.CatalogServer {
 	for _, s := range d.lease.Catalog() {
 		var allowed []mcp.CatalogTool
 		for _, t := range s.Tools {
-			if d.policy.Allows(t.Name) {
+			if (d.sessionPolicy == nil && d.policy.Allows(t.Name)) || (d.sessionPolicy != nil && d.sessionPolicy.allows(t.Name, false, t.Server, t.Original)) {
 				allowed = append(allowed, t)
 			}
 		}
-		if len(allowed) == 0 && d.policy.Allowlist != nil {
+		if len(allowed) == 0 && (d.sessionPolicy != nil || d.policy.Allowlist != nil) {
 			continue
 		}
 		s.Tools = allowed
@@ -71,7 +75,7 @@ func (d *mcpDiscovery) directory() []mcp.CatalogServer {
 	return out
 }
 
-func (d *mcpDiscovery) BeforeAgent(ctx context.Context, in *adk.ChatModelAgentContext[*schema.Message]) (context.Context, *adk.ChatModelAgentContext[*schema.Message], error) {
+func (d *mcpDiscovery) BeforeAgent(ctx context.Context, in *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
 	i := &mcpInvocation{base: map[string]bool{}, selected: map[string]bool{}}
 	out := *in
 	out.Tools = slices.Clone(in.Tools)
@@ -95,11 +99,15 @@ func (d *mcpDiscovery) BeforeAgent(ctx context.Context, in *adk.ChatModelAgentCo
 	}
 	i.search = i.search || count > directMCPTools
 	for _, name := range []string{"tool_search", "mcp_discover"} {
-		if len(servers) > 0 && d.policy.Allows(name) {
+		if len(servers) > 0 && d.discoveryAllowed(name) {
 			out.Tools = append(out.Tools, &mcpDiscoveryTool{Native: toolidentity.Builtin(name), name: name, discovery: d})
 		}
 	}
 	return context.WithValue(ctx, mcpInvocationKey{}, i), &out, nil
+}
+
+func (d *mcpDiscovery) discoveryAllowed(name string) bool {
+	return d.policy.Allows(name) && d.sessionPolicy.allows(name, true, "", "")
 }
 
 type mcpDiscoveryTool struct {
@@ -269,7 +277,7 @@ func (d *mcpDiscovery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 			if i.base[c.Name] {
 				return ctx, nil, fmt.Errorf("duplicate MCP tool %q", c.Name)
 			}
-			if c.HasDefinition() && (d.full || !i.search || !d.policy.Allows("tool_search") || i.selected[c.Name]) {
+			if c.HasDefinition() && (d.full || !i.search || !d.discoveryAllowed("tool_search") || i.selected[c.Name]) {
 				info, err := c.Definition()
 				if err != nil {
 					return ctx, nil, err
@@ -280,7 +288,7 @@ func (d *mcpDiscovery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 		}
 	}
 	for _, name := range []string{"tool_search", "mcp_discover"} {
-		if len(servers) == 0 || !d.policy.Allows(name) || (name == "tool_search" && (!i.search || d.full) && !cold) || (name == "mcp_discover" && !cold) {
+		if len(servers) == 0 || !d.discoveryAllowed(name) || (name == "tool_search" && (!i.search || d.full) && !cold) || (name == "mcp_discover" && !cold) {
 			continue
 		}
 		meta, _ := (&mcpDiscoveryTool{name: name}).Info(ctx)
@@ -351,16 +359,22 @@ func (d *mcpDiscovery) batch(ctx context.Context, msg *schema.Message, calls []s
 		name := call.Function.Name
 		pin, ok := pins[name]
 		if name == "tool_search" || name == "mcp_discover" {
-			available[name] = ok && pin.Name == name && base[name] && d.policy.Allows(name)
+			available[name] = ok && pin.Name == name && base[name] && d.discoveryAllowed(name)
 			continue
 		}
 		if !ok || batch[name] != nil {
 			continue
 		}
-		if pin.Name != name || !d.policy.Allows(name) || base[name] {
+		if pin.Name != name || (d.sessionPolicy == nil && !d.policy.Allows(name)) || base[name] {
 			return ctx, nil, harness.ErrPermissionDenied
 		}
 		adapter, real, err := d.lease.Pin(ctx, pin)
+		if err != nil && d.sessionPolicy != nil && pin.Server == "agent-team" {
+			b := d.sessionPolicy.session.Team
+			if b != nil && b.ExecutionKind == "work" && b.BindingID != "" && b.ResourceIdentity != "" {
+				adapter, real, err = d.lease.RestoreTeamPin(ctx, d.origin, pin)
+			}
+		}
 		if err != nil && d.restore {
 			adapter, real, err = d.lease.RestorePin(ctx, d.origin, pin)
 		}
@@ -370,6 +384,12 @@ func (d *mcpDiscovery) batch(ctx context.Context, msg *schema.Message, calls []s
 			}
 			continue
 		} // unknown-tool middleware records a no-effect refusal
+		if d.sessionPolicy != nil {
+			origin, ok := originOf(adapter, name)
+			if !ok || origin.Server != real.Server || !d.sessionPolicy.allows(name, false, origin.Server, origin.Original) {
+				return ctx, nil, harness.ErrPermissionDenied
+			}
+		}
 		pins[name] = real
 		available[name] = true
 		batch[name] = adapter

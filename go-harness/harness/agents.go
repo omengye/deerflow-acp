@@ -32,6 +32,7 @@ type AgentModelSettings struct {
 }
 
 type AgentConfig struct {
+	Usage           string   `json:"usage,omitempty" yaml:"usage,omitempty"`
 	Description     string   `json:"description,omitempty" yaml:"description,omitempty"`
 	SystemPrompt    string   `json:"system_prompt,omitempty" yaml:"system_prompt,omitempty"`
 	Model           string   `json:"model,omitempty" yaml:"model,omitempty"`
@@ -97,6 +98,11 @@ func (c SubagentsConfig) Validate(models map[string]bool) error {
 		for _, name := range names {
 			agent := collection.roles[name]
 			path := "subagents." + collection.name + "." + name
+			switch agent.Usage {
+			case "", "shared", "subagent_only", "team_only":
+			default:
+				return fmt.Errorf("%s.usage: expected shared, subagent_only or team_only", path)
+			}
 			if !collection.custom && name != "general-purpose" && name != "bash" {
 				return fmt.Errorf("%s: unknown builtin role; define custom roles in custom_agents", path)
 			}

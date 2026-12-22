@@ -8,12 +8,18 @@ pub(super) mod config_file;
 mod config_save;
 pub(super) mod events;
 mod modal;
+#[cfg(test)]
+mod native_flow;
 mod nodes;
 pub(super) mod paths;
 mod planner;
+mod presets;
+mod setup;
 pub(super) mod supervisor;
+mod turn;
 pub(super) mod view;
 mod workflows;
+mod workspace;
 
 use client::{
     JobInfo, JobResultDetail, ProfileInfo, Stage, TaskInfo, TeamCliClient, TeamInfo,
@@ -25,7 +31,6 @@ use futures::StreamExt as _;
 use paths::TeamPaths;
 use supervisor::{ServeState, TeamSupervisor};
 
-const LEGACY_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const STATE_REFRESH_COALESCE: Duration = Duration::from_millis(80);
 pub(super) const PROCESS_DRAWER_WIDTH: f32 = 380.0;
 pub(super) const PROCESS_DRAWER_DOCK_MIN_CHAT_WIDTH: f32 = 520.0;
@@ -69,6 +74,11 @@ pub(super) enum TeamConfirm {
         team_id: String,
         name: String,
     },
+    Workspace {
+        team_id: String,
+        profile: ProfileInfo,
+        path: std::path::PathBuf,
+    },
     RemoveMember {
         team_id: String,
         member_id: String,
@@ -83,6 +93,16 @@ impl TeamConfirm {
         };
         match self {
             Self::DeleteTeam { team_id, name } => team.id == *team_id && team.name == *name,
+            Self::Workspace {
+                team_id, profile, ..
+            } => {
+                team.id == *team_id
+                    && tw.profiles.contains(profile)
+                    && tw
+                        .active_members()
+                        .iter()
+                        .any(|m| m.profile == profile.name)
+            }
             Self::RemoveMember {
                 team_id,
                 member_id,
@@ -290,6 +310,7 @@ impl ConfigEditor {
 }
 
 pub(super) struct TeamWorkbench {
+    setup: setup::Setup,
     pub(super) paths: TeamPaths,
     pub(super) supervisor: TeamSupervisor,
     pub(super) serve_state: ServeState,
@@ -343,10 +364,8 @@ pub(super) struct TeamWorkbench {
     pub(super) modal_member_desc: Entity<TextInput>,
     requests: TeamRequests,
     event_stream: Option<TeamEventStream>,
-    pub(super) event_stream_connected: bool,
     pub(super) live_tool_calls: HashMap<String, Vec<ToolCallInfo>>,
     pub(super) pending_state_refresh: bool,
-    pub(super) legacy_fallback_polling: bool,
     pub(super) error: Option<String>,
     pub(super) notice: Option<String>,
     pub(super) roster_scroll: ScrollHandle,
@@ -502,12 +521,11 @@ impl TeamWorkbench {
             modal_member_name,
             modal_member_profile: None,
             modal_member_desc,
+            setup: setup::Setup::new(window, cx),
             requests: TeamRequests::default(),
             event_stream: None,
-            event_stream_connected: false,
             live_tool_calls: HashMap::new(),
             pending_state_refresh: false,
-            legacy_fallback_polling: false,
             error: None,
             notice: None,
             roster_scroll: ScrollHandle::new(),
@@ -570,6 +588,34 @@ impl TeamWorkbench {
     pub(super) fn selected_team(&self) -> Option<&TeamInfo> {
         let id = self.selected_team_id.as_deref()?;
         self.teams.iter().find(|team| team.id == id)
+    }
+
+    // A node can keep its display name when the connection changes. A
+    // refresh invalidates its selections without starting a probe.
+    fn apply_profiles(&mut self, next: Vec<ProfileInfo>, cx: &mut App) {
+        if self.profiles == next {
+            return;
+        }
+        let changed = |name: &str| {
+            self.profiles.iter().find(|p| p.name == name) != next.iter().find(|p| p.name == name)
+        };
+        let selected = self.modal_member_profile.as_deref().is_some_and(changed);
+        let affected = self.active_members().iter().any(|m| changed(&m.profile));
+        if selected {
+            self.setup.reset_node(cx);
+            self.setup.probe_error = None;
+        }
+        if affected || selected {
+            self.setup.clear_run();
+        }
+        self.profiles = next;
+    }
+
+    fn accepts_probe(&self, ticket: u64, identity: &ProfileInfo) -> bool {
+        self.setup.probe_generation == ticket
+            && self.add_member_team_id.is_some()
+            && self.modal_member_profile.as_deref() == Some(identity.name.as_str())
+            && self.profiles.iter().any(|p| p == identity)
     }
 
     // A refresh may select a fallback team or remove a member while a dialog is open.
@@ -672,7 +718,11 @@ impl TeamWorkbench {
     }
 
     pub(super) fn merge_live_tool_calls_into_timeline(&mut self) {
-        merge_live_tool_calls(&mut self.work.timeline, &mut self.task_snapshot, &mut self.live_tool_calls);
+        merge_live_tool_calls(
+            &mut self.work.timeline,
+            &mut self.task_snapshot,
+            &mut self.live_tool_calls,
+        );
     }
 }
 
@@ -802,11 +852,7 @@ impl Waku {
         cx.notify();
     }
 
-    pub(super) fn set_team_roster_collapsed(
-        &mut self,
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn set_team_roster_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         if self.state.team_roster_collapsed != collapsed {
             self.state.team_roster_collapsed = collapsed;
             self.save();
@@ -875,7 +921,6 @@ impl Waku {
         if let Some(mut old) = self.team_workbench.event_stream.take() {
             old.stop();
         }
-        self.team_workbench.event_stream_connected = false;
         let (stream, mut rx) = TeamEventStream::start(db_path);
         self.team_workbench.event_stream = Some(stream);
         cx.spawn(async move |this, cx| {
@@ -906,16 +951,12 @@ impl Waku {
             if let Some(mut stream) = self.team_workbench.event_stream.take() {
                 stream.stop();
             }
-            self.team_workbench.event_stream_connected = false;
-            self.team_workbench.legacy_fallback_polling = false;
         }
     }
 
     fn handle_team_stream_signal(&mut self, signal: TeamStreamSignal, cx: &mut Context<Self>) {
         match signal {
             TeamStreamSignal::Connected => {
-                self.team_workbench.event_stream_connected = true;
-                self.team_workbench.legacy_fallback_polling = false;
                 if self.workspace_page == WorkspacePage::Team {
                     self.team_refresh_all(true, cx);
                 } else {
@@ -923,7 +964,6 @@ impl Waku {
                 }
             }
             TeamStreamSignal::Snapshot(jobs) => {
-                self.team_workbench.event_stream_connected = true;
                 self.team_workbench.live_tool_calls.clear();
                 for job in jobs {
                     self.team_workbench
@@ -947,20 +987,13 @@ impl Waku {
             TeamStreamSignal::StateChanged { job_id, .. } => {
                 if !job_id.is_empty() {
                     self.team_workbench.job_outputs.remove(&job_id);
-                    if self.workspace_page == WorkspacePage::Team && self.team_workbench.expanded_steps.contains(&job_id) {
+                    if self.workspace_page == WorkspacePage::Team
+                        && self.team_workbench.expanded_steps.contains(&job_id)
+                    {
                         self.team_ensure_step_output_loaded(job_id, cx);
                     }
                 }
                 self.schedule_team_state_refresh(cx);
-            }
-            TeamStreamSignal::Disconnected { endpoint_missing } => {
-                self.team_workbench.event_stream_connected = false;
-                if endpoint_missing
-                    && matches!(self.team_workbench.serve_state, ServeState::RunningExternal)
-                    && (self.workspace_page == WorkspacePage::Team || self.team_workbench.has_active_threads())
-                {
-                    self.start_legacy_fallback_polling(cx);
-                }
             }
         }
     }
@@ -980,47 +1013,6 @@ impl Waku {
                     this.team_index(cx);
                 }
             });
-        })
-        .detach();
-    }
-
-    /// Fallback polling ONLY for legacy external `agent-team serve` binaries that
-    /// predate the local SSE endpoint. Stops immediately once SSE connects or idle.
-    fn start_legacy_fallback_polling(&mut self, cx: &mut Context<Self>) {
-        if self.team_workbench.legacy_fallback_polling {
-            return;
-        }
-        self.team_workbench.legacy_fallback_polling = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(LEGACY_FALLBACK_POLL_INTERVAL)
-                    .await;
-                let keep = this
-                    .update(cx, |this, cx| {
-                        let tw = &mut this.team_workbench;
-                        if tw.event_stream_connected
-                            || !matches!(tw.serve_state, ServeState::RunningExternal)
-                        {
-                            tw.legacy_fallback_polling = false;
-                            return false;
-                        }
-                        if this.workspace_page != WorkspacePage::Team {
-                            if tw.has_active_threads() {
-                                this.team_index(cx);
-                                return true;
-                            }
-                            tw.legacy_fallback_polling = false;
-                            return false;
-                        }
-                        this.team_refresh_all(true, cx);
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
         })
         .detach();
     }
@@ -1085,6 +1077,7 @@ impl Waku {
                                 .values()
                                 .map(|p| ProfileInfo {
                                     name: p.name.clone(),
+                                    connection_revision: String::new(),
                                     workspace: p.workspace.clone(),
                                     permission: p.permission.clone(),
                                     description: p.description.clone(),
@@ -1214,8 +1207,8 @@ impl Waku {
                                         || old.steps.last().map(|s| &s.status)
                                             != new.steps.last().map(|s| &s.status)
                                 });
-                            let following = new_activity
-                                && work.rows.is_scrolled_to_end().unwrap_or(true);
+                            let following =
+                                new_activity && work.rows.is_scrolled_to_end().unwrap_or(true);
                             work.rows.remeasure_items(count - 1..count);
                             if following {
                                 work.rows.scroll_to_end();
@@ -1239,7 +1232,7 @@ impl Waku {
                         this.team_workbench.work.sync_reply(cx);
                         this.team_workbench.serve_state = payload.serve_state;
                         this.team_workbench.serve_logs = payload.serve_logs;
-                        this.team_workbench.profiles = payload.profiles;
+                        this.team_workbench.apply_profiles(payload.profiles, cx);
                         this.team_workbench.teams = payload.teams;
                         this.team_workbench.selected_team_id = payload.selected_team_id;
                         this.team_workbench.team_detail = payload.team_detail;
@@ -1251,7 +1244,9 @@ impl Waku {
                         if this.settings_page != Some(SettingsPage::Team) {
                             this.team_workbench.config_doc = payload.config_doc;
                         }
-                        if this.workspace_page == WorkspacePage::Team || this.team_workbench.has_active_threads() {
+                        if this.workspace_page == WorkspacePage::Team
+                            || this.team_workbench.has_active_threads()
+                        {
                             this.ensure_team_event_stream(cx);
                         }
                         if let Some(ans) = payload.answer_output {
@@ -1475,7 +1470,11 @@ impl Waku {
         }
     }
 
-    pub(super) fn team_ensure_step_output_loaded(&mut self, job_id: String, cx: &mut Context<Self>) {
+    pub(super) fn team_ensure_step_output_loaded(
+        &mut self,
+        job_id: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.team_workbench.job_outputs.contains_key(&job_id)
             || self.team_workbench.loading_job_outputs.contains(&job_id)
         {
@@ -1559,6 +1558,7 @@ impl Waku {
         tw.modal_team_goal
             .update(cx, |i, cx| i.set_content(goal, cx));
         let focus = tw.modal_team_name.read(cx).focus();
+        self.team_load_presets(cx);
         self.team_workbench
             .modal_focus
             .enter(Some(focus), window, cx);
@@ -1618,6 +1618,11 @@ impl Waku {
         cx.notify();
 
         let creating = matches!(editor, TeamEditor::Create { .. });
+        let mut draft = self.team_workbench.setup.draft.clone();
+        draft.name = name.clone();
+        draft.goal = goal.clone();
+        let settings_busy = self.has_unsaved_deerflow_settings();
+        let daemon = self.daemon.client();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1628,7 +1633,24 @@ impl Waku {
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
                     match editor {
-                        TeamEditor::Create { request_id } => cli.create_team(&name, &request_id),
+                        TeamEditor::Create { request_id } => presets::create(
+                            &paths,
+                            &cli,
+                            draft,
+                            request_id,
+                            settings_busy,
+                            |op, input| match daemon.request(
+                                Uuid::nil(),
+                                Uuid::nil(),
+                                waku_client::Command::DeerFlow {
+                                    operation: op.to_owned(),
+                                    input,
+                                },
+                            )? {
+                                waku_client::ResponsePayload::DeerFlow { data } => Ok(data),
+                                _ => anyhow::bail!("Unexpected configuration response"),
+                            },
+                        ),
                         TeamEditor::Edit(original) => cli.update_team(&original, &name, &goal),
                     }
                 })
@@ -1655,6 +1677,9 @@ impl Waku {
                         let message = tr!("deerflow.team.save_failed", err = err);
                         if this.team_workbench.team_editor.is_some() {
                             this.team_workbench.modal_error = Some(message);
+                            if creating {
+                                this.team_refresh_creation_progress(cx);
+                            }
                         } else {
                             this.team_workbench.error = Some(message);
                         }
@@ -1715,6 +1740,9 @@ impl Waku {
         }
         match confirm {
             TeamConfirm::DeleteTeam { team_id, .. } => self.team_delete_team(team_id, cx),
+            TeamConfirm::Workspace { profile, path, .. } => {
+                self.team_apply_workspace(profile, path, cx)
+            }
             TeamConfirm::RemoveMember {
                 team_id, member_id, ..
             } => {
@@ -1788,7 +1816,20 @@ impl Waku {
         let Some(team) = self.team_workbench.selected_team() else {
             return;
         };
+        let revision = team.revision;
         self.team_workbench.add_member_team_id = Some(team.id.clone());
+        let setup = &mut self.team_workbench.setup;
+        setup.revision = revision;
+        setup.editing = None;
+        setup.seat = "worker".into();
+        setup.role.clear();
+        setup.replace_lead = false;
+        for field in [&setup.slot, &setup.model, &setup.effort] {
+            field.update(cx, |i, cx| i.clear(cx));
+        }
+        self.team_workbench
+            .modal_member_name
+            .update(cx, |i, _| i.set_read_only(false));
         self.team_workbench.modal_error = None;
         let default_name = profile.as_deref().map(|base| {
             let members = self.team_workbench.active_members();
@@ -1815,8 +1856,11 @@ impl Waku {
             self.team_workbench.modal_member_profile =
                 self.team_workbench.profiles.first().map(|p| p.name.clone());
         }
+        self.team_probe_member(cx);
         let focus = self.team_workbench.modal_member_name.read(cx).focus();
-        self.team_workbench.modal_focus.enter(Some(focus), window, cx);
+        self.team_workbench
+            .modal_focus
+            .enter(Some(focus), window, cx);
         cx.notify();
     }
 
@@ -1840,15 +1884,21 @@ impl Waku {
             let members = self.team_workbench.active_members();
             if name.is_empty() {
                 Some(crate::i18n::label("deerflow.team.member_required").to_owned())
-            } else if members.len() >= MAX_TEAM_MEMBERS {
+            } else if self.team_workbench.setup.editing.is_none()
+                && members.len() >= MAX_TEAM_MEMBERS
+            {
                 Some(tr!(
                     "deerflow.team.limit",
                     MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
                 ))
-            } else if members
-                .iter()
-                .any(|m| m.name.to_lowercase() == name.to_lowercase())
-            {
+            } else if members.iter().any(|m| {
+                self.team_workbench
+                    .setup
+                    .editing
+                    .as_ref()
+                    .is_none_or(|old| old.id != m.id)
+                    && m.name.to_lowercase() == name.to_lowercase()
+            }) {
                 Some(tr!("deerflow.team.duplicate", name = name))
             } else if self.team_workbench.modal_member_profile.is_none() {
                 Some(crate::i18n::label("deerflow.team.select_node").to_owned())
@@ -1871,11 +1921,35 @@ impl Waku {
             .content()
             .trim()
             .to_owned();
-        let spec = if desc.is_empty() {
-            format!("{name}={profile}")
+        let setup = &self.team_workbench.setup;
+        let revision = setup.revision;
+        if !setup.valid_role() {
+            self.team_workbench.modal_error =
+                Some(crate::i18n::label("deerflow.team.choose_role").into());
+            cx.notify();
+            return;
+        }
+        // Existing approval ceilings are independent of the role tool policy.
+        let permission = setup.editing.as_ref().map_or("", |m| m.permission.as_str());
+        let member = setup.editing.as_ref().map(|m| m.id.clone());
+        let mut spec = serde_json::json!({"profile":profile,"description":desc,"slot":setup.slot.read(cx).content().trim(),
+            "role":setup.role,"seat":setup.seat,"permission":permission,
+            "model":setup.model.read(cx).content().trim(),"reasoningEffort":setup.effort.read(cx).content().trim()});
+        if member.is_some() {
+            spec["replaceLead"] = serde_json::json!(setup.replace_lead && setup.seat == "lead");
         } else {
-            format!("{name}={profile}:{desc}")
-        };
+            spec["name"] = serde_json::json!(name);
+        }
+        let editing = member.is_some();
+        if let Some(m) = &setup.editing
+            && spec
+                == serde_json::json!({"profile":m.profile,"description":m.description,"slot":m.slot,
+                "role":m.role,"seat":m.seat,"permission":m.permission,"model":m.model,
+                "reasoningEffort":m.reasoning_effort,"replaceLead":false})
+        {
+            self.dismiss_team_modal(cx);
+            return;
+        }
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
@@ -1892,7 +1966,7 @@ impl Waku {
                     })?;
                     let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
                     let cli = TeamCliClient::new(bin, paths.config_path.clone(), tokens);
-                    cli.add_member(&team_id, &spec)
+                    cli.save_member(&team_id, revision, member.as_deref(), &spec)
                 })
                 .await;
 
@@ -1902,10 +1976,14 @@ impl Waku {
                 }
                 match res {
                     Ok(added) => {
+                        this.team_workbench.setup.clear_run();
                         this.team_workbench.add_member_team_id = None;
                         this.team_workbench.modal_error = None;
-                        this.team_workbench.notice =
-                            Some(tr!("deerflow.team.member_added", name = added.member.name));
+                        this.team_workbench.notice = Some(if editing {
+                            tr!("deerflow.team.updated", name = added.member.name)
+                        } else {
+                            tr!("deerflow.team.member_added", name = added.member.name)
+                        });
                         this.team_refresh_all(false, cx);
                     }
                     Err(err) => {
@@ -2099,6 +2177,23 @@ impl Waku {
             return;
         }
 
+        self.save_team_document(
+            doc,
+            Some((original_tokens, tokens)),
+            restart_serve,
+            None,
+            cx,
+        );
+    }
+
+    fn save_team_document(
+        &mut self,
+        doc: TeamConfigDoc,
+        changes: Option<(BTreeMap<String, String>, BTreeMap<String, String>)>,
+        restart_serve: bool,
+        workspace: Option<ProfileInfo>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(generation) = self.team_workbench.requests.begin(false) else {
             return;
         };
@@ -2120,6 +2215,21 @@ impl Waku {
                     let bin = paths.agent_team_bin.as_ref().ok_or_else(|| {
                         anyhow::anyhow!(crate::i18n::label("deerflow.team.cannot_validate"))
                     })?;
+                    let (original_tokens, tokens) = match changes {
+                        Some(pair) => pair,
+                        None => {
+                            let tokens = load_tokens(&paths.tokens_path)?;
+                            (tokens.clone(), tokens)
+                        }
+                    };
+                    if let Some(profile) = workspace.as_ref() {
+                        let cli = TeamCliClient::new(
+                            bin.clone(),
+                            paths.config_path.clone(),
+                            tokens.clone(),
+                        );
+                        workspace::verify_switch(&cli, profile, &doc, &supervisor, restart_serve)?;
+                    }
                     let mut restore_service = false;
                     let saved = config_save::save_checked(
                         &paths,
@@ -2136,6 +2246,11 @@ impl Waku {
                             }
                             let state = supervisor.snapshot().0;
                             if matches!(state, ServeState::RunningExternal) {
+                                if workspace.is_some() {
+                                    anyhow::bail!(crate::i18n::label(
+                                        "deerflow.team.workspace_busy"
+                                    ));
+                                }
                                 return Ok(());
                             }
                             restore_service = matches!(state, ServeState::RunningManaged { .. });
@@ -2180,7 +2295,7 @@ impl Waku {
                         this.sync_config_drawer_inputs(cx);
                         this.team_workbench.serve_state = serve_state;
                         this.team_workbench.serve_logs = serve_logs;
-                        this.team_workbench.profiles = profiles;
+                        this.team_workbench.apply_profiles(profiles, cx);
                         this.team_workbench.notice = Some(
                             if matches!(
                                 this.team_workbench.serve_state,
@@ -2198,7 +2313,6 @@ impl Waku {
                         if let Some(mut old) = this.team_workbench.event_stream.take() {
                             old.stop();
                         }
-                        this.team_workbench.event_stream_connected = false;
                         this.kick_team_event_stream(cx);
                         this.team_refresh_all(false, cx);
                     }
@@ -2239,6 +2353,59 @@ mod tests {
     }
 
     #[gpui::test]
+    fn participant_selection_and_required_slots(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let team = TeamInfo {
+                id: "team".into(),
+                revision: 7,
+                completion_policy: "implementation_review".into(),
+                ..Default::default()
+            };
+            tw.selected_team_id = Some(team.id.clone());
+            tw.teams.push(team.clone());
+            let dev = client::MemberInfo {
+                id: "a".into(),
+                name: "Dev".into(),
+                slot: "developer".into(),
+                role: "implementer".into(),
+                permission: "ask".into(),
+                ..Default::default()
+            };
+            let reviewer = client::MemberInfo {
+                id: "b".into(),
+                name: "Review".into(),
+                slot: "reviewer".into(),
+                seat: "reviewer".into(),
+                permission: "ask".into(),
+                ..Default::default()
+            };
+            let lead = client::MemberInfo {
+                id: "c".into(),
+                name: "Lead".into(),
+                seat: "lead".into(),
+                ..Default::default()
+            };
+            tw.team_detail = Some(TeamShowResponse {
+                team,
+                members: vec![dev.clone(), reviewer.clone(), lead],
+                ..Default::default()
+            });
+            tw.composer_input
+                .update(cx, |i, cx| i.set_content("@Dev @Review @Dev task", cx));
+            let ids = tw.participants(cx).unwrap();
+            assert_eq!(ids, ["a", "b"]);
+            assert!(tw.missing_slots(&ids).is_empty());
+            assert_eq!(tw.missing_slots(&["a".into(), "c".into()]), ["reviewer"]);
+            assert!(tw.missing_slots(&["b".into()]).is_empty());
+            tw.composer_input
+                .update(cx, |i, cx| i.set_content("@Review check", cx));
+            assert_eq!(tw.participants(cx).unwrap(), ["b"]);
+            assert_eq!(tw.turn_policy(&["b".into()]), "free");
+        });
+    }
+
+    #[gpui::test]
     fn history_needs_explicit_participants_after_removal(cx: &mut gpui::TestAppContext) {
         cx.add_empty_window().update(|window, cx| {
             let mut tw = TeamWorkbench::new(window, cx);
@@ -2274,7 +2441,7 @@ mod tests {
             tw.work.timeline[0].member_ids = vec!["current".into()];
             tw.composer_input.update(cx, |input, cx| input.set_content("继续", cx));
             assert!(!tw.needs_reselection());
-            assert!(tw.participants(cx).unwrap().is_empty());
+            assert_eq!(tw.participants(cx).unwrap(), ["current"]);
             tw.team_detail.as_mut().unwrap().members[1].removed = true;
             assert!(tw.participants(cx).is_err());
         });
@@ -2349,6 +2516,77 @@ mod tests {
     }
 
     #[gpui::test]
+    fn roles_are_bound_to_the_selected_node(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let s = &mut tw.setup;
+            s.capabilities = serde_json::json!({"roles":[
+                {"value":"team","usage":"team_only","roleRevision":"1"},
+                {"value":"shared","usage":"shared","roleRevision":"2"},
+                {"value":"private","usage":"subagent_only","roleRevision":"3"}
+            ]});
+            assert_eq!(s.roles().count(), 2);
+            assert!(!s.valid_role());
+            s.role = "private".into();
+            assert!(!s.valid_role());
+            s.role = "team".into();
+            assert!(s.valid_role());
+            s.reset_node(cx);
+            assert!(s.role.is_empty() && !s.valid_role());
+        })
+    }
+
+    #[gpui::test]
+    fn stale_node_results_and_quiet_refresh(cx: &mut gpui::TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut tw = TeamWorkbench::new(window, cx);
+            let a = ProfileInfo {
+                name: "local".into(),
+                connection_revision: "first".into(),
+                ..Default::default()
+            };
+            let b = ProfileInfo {
+                name: "remote".into(),
+                remote_url: "https://example.test/one".into(),
+                ..Default::default()
+            };
+            tw.apply_profiles(vec![a.clone(), b.clone()], cx);
+            tw.add_member_team_id = Some("team".into());
+            tw.modal_member_profile = Some(a.name.clone());
+            let old = tw.setup.probe_generation;
+            assert!(tw.accepts_probe(old, &a));
+            tw.modal_member_profile = Some(b.name.clone());
+            tw.setup.reset_node(cx);
+            let ticket = tw.setup.probe_generation;
+            assert!(!tw.accepts_probe(old, &a));
+            assert!(tw.accepts_probe(ticket, &b));
+            tw.setup.capabilities = serde_json::json!({"nodeId":"original"});
+            tw.setup.role = "chosen".into();
+            let probes = client::PROBES.with(|n| n.get());
+            for _ in 0..100 {
+                tw.apply_profiles(vec![a.clone(), b.clone()], cx);
+                assert!(tw.profile_is_remote(&b.name));
+                assert!(tw.accepts_probe(ticket, &b));
+                assert_eq!(tw.setup.capabilities["nodeId"], "original");
+                assert_eq!(tw.setup.role, "chosen");
+            }
+            let mut replacement = b.clone();
+            replacement.remote_url = "https://example.test/two".into();
+            tw.apply_profiles(vec![a.clone(), replacement], cx);
+            assert!(!tw.accepts_probe(ticket, &b));
+            assert!(tw.setup.capabilities.is_null());
+            assert!(tw.setup.role.is_empty());
+            tw.modal_member_profile = Some(a.name.clone());
+            let local_ticket = tw.setup.probe_generation;
+            let mut local = a.clone();
+            local.connection_revision = "second".into();
+            tw.apply_profiles(vec![local], cx);
+            assert!(!tw.accepts_probe(local_ticket, &a));
+            assert_eq!(probes, client::PROBES.with(|n| n.get()));
+        });
+    }
+
+    #[gpui::test]
     fn team_modals_expire_on_switch_or_refresh_fallback(cx: &mut gpui::TestAppContext) {
         cx.add_empty_window().update(|window, cx| {
             let mut tw = TeamWorkbench::new(window, cx);
@@ -2372,7 +2610,10 @@ mod tests {
             tw.add_member_team_id = Some("beta".into());
             tw.discard_stale_team_modals();
             assert!(tw.add_member_team_id.is_some());
-            assert_eq!(tw.modal_fallback_focus().as_ref(), Some(&tw.modal_focus.cancel));
+            assert_eq!(
+                tw.modal_fallback_focus().as_ref(),
+                Some(&tw.modal_focus.cancel)
+            );
             tw.selected_team_id = Some("alpha".into());
             tw.discard_stale_team_modals();
             assert!(tw.add_member_team_id.is_none());
@@ -2606,6 +2847,9 @@ mod tests {
     #[test]
     fn merge_live_tool_calls_preserves_fresher_running_calls_and_prunes_terminal() {
         let mut timeline = vec![client::Turn {
+            lead_id: String::new(),
+            completion_policy: String::new(),
+            missing: vec![],
             id: "r1".into(),
             member_ids: vec!["m1".into()],
             body: "go".into(),
@@ -2615,6 +2859,13 @@ mod tests {
             wait_reason: String::new(),
             note: String::new(),
             steps: vec![Stage {
+                effective_config: Default::default(),
+                step_purpose: String::new(),
+                artifact_revision: String::new(),
+                policy_revision: 0,
+                participant: None,
+                grant: Default::default(),
+                evidence: Default::default(),
                 member_id: "m1".into(),
                 index: 0,
                 coordinating: false,

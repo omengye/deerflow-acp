@@ -16,12 +16,11 @@ import (
 // Exit codes of send --wait and wait, so scripts can tell the
 // outcome of a task apart from a usage error (1).
 const (
-	exitFailed         = 3
-	exitCancelled      = 4
-	exitApproval       = 5
-	exitBlocked        = 6
-	exitTimeout        = 7
-	exitHistoryExpired = 8
+	exitFailed    = 3
+	exitCancelled = 4
+	exitApproval  = 5
+	exitBlocked   = 6
+	exitTimeout   = 7
 )
 
 // exitError ends the program with a code after its message, if any.
@@ -93,7 +92,7 @@ func reportExpired(t team.Task) error {
 	case team.StatusCancelled:
 		return exitError{exitCancelled, msg + " (cancelled)"}
 	default:
-		return exitError{exitHistoryExpired, msg + " (final task status unavailable)"}
+		return fmt.Errorf("invalid retained outcome for task %s", short(t.Root))
 	}
 }
 

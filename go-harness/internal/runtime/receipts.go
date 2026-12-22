@@ -111,7 +111,7 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 				if err != nil {
 					return e, err
 				}
-				if e.Kind == "tool_execute" && decision != harness.AllowOnce && decision != harness.AllowAlways {
+				if e.Kind == "tool_execute" && decision != harness.AllowOnce && decision != harness.AllowAlways && decision != harness.AllowSecretRefresh {
 					return e, harness.ErrPermissionDenied
 				}
 			}

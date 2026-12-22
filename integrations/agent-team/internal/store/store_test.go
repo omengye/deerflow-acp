@@ -37,6 +37,39 @@ func open(t *testing.T) (*store.Store, team.Team, []team.Member) {
 // the task conversation its sender is executing.
 func fill(t *testing.T, st *store.Store, r store.EnqueueRequest) store.EnqueueRequest {
 	t.Helper()
+	if r.SourceMemberID == "" && r.Access != "edit" {
+		switch t.Name() {
+		case "TestCancelWholeChainRacesWithAdmissionAndLateDelegation", "TestEveryRequestIsAnIsolatedTask", "TestConcurrentTasksOfAMemberDelegateSeparately", "TestPeerRequestsShareABoundedChain", "TestFinishReturnsPeerResultsAsReceipts", "TestHandoffWaitsForSiblingAndWorkDelegatedFromAReceipt", "TestCannotRemoveRequesterBeforeReceiptSettles", "TestLongAnswersAreKeptWhole", "TestOnlyUnfinishedPeerRequestsAreBounded", "TestTaskAnswerWaitsForTheWholeChain", "TestOverdueHandoffsTimeOut", "TestOpenIndexesOnlyUnsettledHandoffDeadlines":
+			roster, err := st.Members(context.Background(), r.TeamID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sender, _ := store.FindMember(roster, r.Member)
+			var grants []team.Grant
+			for _, m := range roster {
+				r.Input.MemberIDs = append(r.Input.MemberIDs, m.ID)
+				g := team.Grant{MemberID: m.ID}
+				for _, other := range roster {
+					if other.ID != m.ID {
+						g.DelegateTo = append(g.DelegateTo, other.ID)
+					}
+				}
+				grants = append(grants, g)
+			}
+			for i, g := range grants {
+				if g.MemberID == sender.ID {
+					sub := map[string]team.Grant{}
+					for _, child := range grants {
+						if child.MemberID != sender.ID {
+							sub[child.MemberID] = child
+						}
+					}
+					grants[i].Delegable = sub
+				}
+			}
+			r.Input.Grants = grants
+		}
+	}
 	if r.SourceMemberID == "" && r.Access == "" {
 		r.Access = "review"
 	}
@@ -97,42 +130,6 @@ func TestCreateTeamRetriesUseOriginalIntent(t *testing.T) {
 	}
 	if got, err := st.Members(ctx, tm.ID); err != nil || len(got) != 2 {
 		t.Fatalf("replay changed roster: %v, %v", got, err)
-	}
-}
-
-func TestLegacyTeamReplayRequiresMatchBeforePinning(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "legacy.sqlite3")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := team.Identity("team", "legacy")
-	if _, err = db.Exec("CREATE TABLE teams(id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL, created_at TEXT NOT NULL)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec("INSERT INTO teams VALUES(?,?,?,?)", id, "Old", "Goal", "2026-01-01T00:00:00Z"); err != nil {
-		t.Fatal(err)
-	}
-	if err = db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if _, err = st.CreateTeam(ctx, "legacy", "Different", "Goal", nil); !errors.Is(err, team.ErrInvalid) {
-		t.Fatalf("accepted mismatched legacy replay: %v", err)
-	}
-	if _, err = st.CreateTeam(ctx, "legacy", "Old", "Goal", nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = st.AddMember(ctx, id, store.NewMember{Name: "new", Profile: "desktop"}); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := st.CreateTeam(ctx, "legacy", "Old", "Goal", nil); err != nil || got.ID != id {
-		t.Fatalf("verified legacy replay: %v, %v", got, err)
 	}
 }
 
@@ -413,7 +410,7 @@ func TestReturningMemberKeepsItsID(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("add back = %v %v", created, err)
 	}
-	if back.ID != m[2].ID {
+	if back.ID != m[2].ID || back.Incarnation != m[2].Incarnation+1 {
 		t.Fatalf("returning member = %+v", back)
 	}
 	members, _ := st.Members(ctx, tm.ID)
@@ -445,7 +442,7 @@ func TestAddMemberStopsAtTheLimit(t *testing.T) {
 
 // The result of a request sent by a member who has since left is kept but
 // not returned as a receipt, which would have no one to run it.
-func TestNoReceiptForARemovedRequester(t *testing.T) {
+func TestCannotRemoveRequesterBeforeReceiptSettles(t *testing.T) {
 	st, tm, m := open(t)
 	ctx := context.Background()
 	root := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "C", Text: "start", RequestKey: "u"})
@@ -454,17 +451,21 @@ func TestNoReceiptForARemovedRequester(t *testing.T) {
 	if _, err := st.Finish(ctx, root.ID, team.StatusCompleted, "Asked B.", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RemoveMember(ctx, tm.ID, "C"); err != nil {
-		t.Fatal(err)
+	if _, err := st.RemoveMember(ctx, tm.ID, "C"); !errors.Is(err, team.ErrInvalid) {
+		t.Fatalf("removed live requester: %v", err)
 	}
 	if _, err := st.Finish(ctx, peer.ID, team.StatusCompleted, "checked", ""); err != nil {
 		t.Fatal(err)
 	}
-	jobs, _ := st.Jobs(ctx, tm.ID)
-	for _, j := range jobs {
-		if j.Kind == team.KindReceipt {
-			t.Fatalf("receipt queued for a removed member: %+v", j)
-		}
+	receipt, err := st.Job(ctx, team.Identity(peer.ID, "receipt"))
+	if err != nil || receipt.ScopeID != root.ID || receipt.MemberID != m[2].ID {
+		t.Fatalf("receipt owner: %+v, %v", receipt, err)
+	}
+	if _, err = st.Finish(ctx, receipt.ID, team.StatusCompleted, "ok", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.RemoveMember(ctx, tm.ID, "C"); err != nil {
+		t.Fatal(err)
 	}
 	if j, _ := st.Job(ctx, peer.ID); j.Status != team.StatusCompleted || *j.Result != "checked" {
 		t.Fatalf("peer job = %s", j.Status)
@@ -476,7 +477,7 @@ func TestNoReceiptForARemovedRequester(t *testing.T) {
 			skipped++
 		}
 	}
-	if skipped != 1 {
+	if skipped != 0 {
 		t.Fatalf("skipped receipt recorded %d times", skipped)
 	}
 }
@@ -502,74 +503,6 @@ func TestProfileChangeNeedsAnIdleMember(t *testing.T) {
 	}
 	if members, _ := st.Members(ctx, tm.ID); members[0].Profile != "q" || members[0].Description != desc {
 		t.Fatalf("stored member = %+v", members[0])
-	}
-}
-
-// A database created before members could leave, and before every request
-// ran as an isolated task, is upgraded in place: its history stays readable
-// and its unfinished requests of the removed mode end with a note.
-func TestOpenUpgradesAnOlderDatabase(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "team.sqlite3")
-	st, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tm, err := st.CreateTeam(context.Background(), "k", "T", "goal", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}, {Name: "C", Profile: "p"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "historical task", RequestKey: "old"})
-	if _, err = st.Finish(context.Background(), old.ID, team.StatusCompleted, "historical answer", ""); err != nil {
-		t.Fatal(err)
-	}
-	stuck := enqueue(t, st, store.EnqueueRequest{TeamID: tm.ID, Member: "B", Text: "unfinished task", RequestKey: "stuck"})
-	st.Close()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec(`ALTER TABLE members DROP COLUMN removed_at`); err != nil {
-		t.Fatal(err)
-	}
-	for _, migration := range []string{`DROP INDEX jobs_scope`, `DROP TABLE task_artifact_leases`, `DROP TABLE task_policies`, `ALTER TABLE jobs DROP COLUMN scope_id`, `ALTER TABLE jobs DROP COLUMN approval_version`, `ALTER TABLE jobs DROP COLUMN profile`,
-		`ALTER TABLE teams ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0`, `ALTER TABLE members ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
-		`CREATE TABLE messages (seq INTEGER PRIMARY KEY, text TEXT)`, `CREATE TABLE state_entries (id TEXT PRIMARY KEY)`} {
-		if _, err = db.Exec(migration); err != nil {
-			t.Fatal(err)
-		}
-	}
-	db.Close()
-	if st, err = store.Open(path); err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	db, err = sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tables int
-	if err = db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('messages','state_entries')`).Scan(&tables); err != nil || tables != 0 {
-		t.Fatalf("legacy tables left: %d %v", tables, err)
-	}
-	db.Close()
-	snapshot, err := st.Task(context.Background(), old.ID)
-	if err != nil || snapshot.Status != team.StatusCompleted || snapshot.Policy.Access != "" || snapshot.Answer == nil || snapshot.Answer.Result == nil || *snapshot.Answer.Result != "historical answer" {
-		t.Fatalf("upgraded history %+v %v", snapshot, err)
-	}
-	if j, err := st.Job(context.Background(), stuck.ID); err != nil || j.Status != team.StatusFailed || !strings.Contains(j.Error, "submit it again") {
-		t.Fatalf("unfinished legacy job %+v %v", j, err)
-	}
-	if unfinished, _ := st.Unfinished(context.Background()); len(unfinished) != 0 {
-		t.Fatalf("legacy jobs left for the scheduler: %+v", unfinished)
-	}
-	if _, err = st.CreateTeam(context.Background(), "k2", "T2", "goal", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}}); err != nil {
-		t.Fatalf("create after upgrade: %v", err)
-	}
-	if _, err = st.RemoveMember(context.Background(), tm.ID, "C"); err != nil {
-		t.Fatal(err)
-	}
-	if members, _ := st.Members(context.Background(), tm.ID); len(members) != 2 {
-		t.Fatalf("members after upgrade = %d", len(members))
 	}
 }
 
@@ -782,9 +715,6 @@ func TestOpenIndexesOnlyUnsettledHandoffDeadlines(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`DROP INDEX handoff_deadline; DROP INDEX handoff_default; ALTER TABLE jobs DROP COLUMN handoff_clock_ns`); err != nil {
-		t.Fatal(err)
-	}
 	st, err = store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -792,7 +722,7 @@ func TestOpenIndexesOnlyUnsettledHandoffDeadlines(t *testing.T) {
 	defer st.Close()
 	var total int
 	if err := db.QueryRow(`SELECT count(*) FROM jobs WHERE handoff_clock_ns IS NOT NULL`).Scan(&total); err != nil || total != 2 {
-		t.Fatalf("indexed %d handoffs after upgrade, want 2: %v", total, err)
+		t.Fatalf("indexed %d handoffs after reopen, want 2: %v", total, err)
 	}
 	now = now.Add(time.Minute)
 	st.SetClock(func() time.Time { return now })

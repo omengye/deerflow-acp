@@ -127,7 +127,7 @@ frontiers cannot be resumed by releasing a suspension.
 
 ## Eino JSON resume boundary
 
-Eino alpha.35's native background executor decodes pending resume JSON into
+Eino's native background executor decodes pending resume JSON into
 maps containing `json.Number`. The engine adapter accepts this representation
 only with exactly the permission resume fields and a positive integral version,
 and only when it matches a trusted target from the attempt's hooks. The broker

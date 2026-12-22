@@ -31,11 +31,11 @@ import (
 // ConfigSource identifies the native configuration file loaded by the daemon.
 // Its digest lets the desktop distinguish saved configuration from applied state.
 type ConfigSource struct {
-	Path           string
-	Revision       string
-	NonModelDigest string
-	Subagents      AppliedSubagentSettings
-	Settings       AppliedSettings
+	Path                                              string
+	Revision                                          string
+	ModelDigest, RoleCatalogDigest, HostRestartDigest string
+	Subagents                                         AppliedSubagentSettings
+	Settings                                          AppliedSettings
 }
 
 // ApplyModelKeyFallback retains the legacy CLI environment defaults, while
@@ -86,29 +86,30 @@ type runtimeDocument struct {
 		ExtensionsConfigPath string   `yaml:"extensions_config_path"`
 	} `yaml:"api"`
 	LocalACP struct {
-		ModelName              string    `yaml:"model_name"`
-		MaxActiveConnections   *int      `yaml:"max_active_connections"`
-		MaxActiveRuns          *int      `yaml:"max_active_runs"`
-		QueueTimeoutSeconds    *float64  `yaml:"queue_timeout_seconds"`
-		MemoryScope            string    `yaml:"memory_scope"`
+		StorageDomain          string                    `yaml:"storage_domain"`
+		ModelName              string                    `yaml:"model_name"`
+		MaxActiveConnections   *int                      `yaml:"max_active_connections"`
+		MaxActiveRuns          *int                      `yaml:"max_active_runs"`
+		QueueTimeoutSeconds    *float64                  `yaml:"queue_timeout_seconds"`
+		MemoryScope            string                    `yaml:"memory_scope"`
 		PermissionMode         string                    `yaml:"permission_mode"`
 		PermissionRules        harness.PermissionRuleSet `yaml:"permission_rules"`
 		ToolAllowlist          *[]string                 `yaml:"tool_allowlist"`
-		ToolDenylist           []string  `yaml:"tool_denylist"`
-		GoalAutoContinue       bool      `yaml:"goal_auto_continue"`
-		RunTimeoutSeconds      *float64  `yaml:"run_timeout_seconds"`
-		MaxRunTokens           *int64    `yaml:"max_run_tokens"`
-		MaxIterations          *int      `yaml:"max_iterations"`
-		MaxModelCalls          *int      `yaml:"max_model_calls"`
-		MaxToolCalls           *int      `yaml:"max_tool_calls"`
-		PromptOverlay          string    `yaml:"prompt_overlay"`
-		PromptOverlayFile      string    `yaml:"prompt_overlay_file"`
-		EnableBash             bool      `yaml:"enable_bash"`
-		AcceptClientMCPServers bool      `yaml:"accept_client_mcp_servers"`
-		SessionCleanupEnabled  *bool     `yaml:"session_cleanup_enabled"`
-		InactiveRetentionDays  *int      `yaml:"inactive_session_retention_days"`
-		ClosedRetentionDays    *int      `yaml:"closed_session_retention_days"`
-		CleanupIntervalSeconds *float64  `yaml:"session_cleanup_interval_seconds"`
+		ToolDenylist           []string                  `yaml:"tool_denylist"`
+		GoalAutoContinue       bool                      `yaml:"goal_auto_continue"`
+		RunTimeoutSeconds      *float64                  `yaml:"run_timeout_seconds"`
+		MaxRunTokens           *int64                    `yaml:"max_run_tokens"`
+		MaxIterations          *int                      `yaml:"max_iterations"`
+		MaxModelCalls          *int                      `yaml:"max_model_calls"`
+		MaxToolCalls           *int                      `yaml:"max_tool_calls"`
+		PromptOverlay          string                    `yaml:"prompt_overlay"`
+		PromptOverlayFile      string                    `yaml:"prompt_overlay_file"`
+		EnableBash             bool                      `yaml:"enable_bash"`
+		AcceptClientMCPServers bool                      `yaml:"accept_client_mcp_servers"`
+		SessionCleanupEnabled  *bool                     `yaml:"session_cleanup_enabled"`
+		InactiveRetentionDays  *int                      `yaml:"inactive_session_retention_days"`
+		ClosedRetentionDays    *int                      `yaml:"closed_session_retention_days"`
+		CleanupIntervalSeconds *float64                  `yaml:"session_cleanup_interval_seconds"`
 	} `yaml:"local_acp"`
 	Sandbox struct {
 		Use            string `yaml:"use"`
@@ -298,6 +299,10 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			cfg.Sandbox.Provider = harness.SandboxPowerShell
 			cfg.Sandbox.AllowShell = true
 		}
+	}
+	cfg.StorageDomain = strings.TrimSpace(source.LocalACP.StorageDomain)
+	if len(cfg.StorageDomain) > 128 || strings.ContainsAny(cfg.StorageDomain, "\x00\r\n") {
+		return result, fmt.Errorf("invalid local_acp.storage_domain")
 	}
 	mode := harness.PermissionMode(source.LocalACP.PermissionMode)
 	if mode == "" {
@@ -726,7 +731,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	}
 	result.Path = abs
 	result.Revision = fmt.Sprintf("%x", sha256.Sum256(raw))
-	result.NonModelDigest, err = nonModelDigest(native)
+	err = result.computeDigests(native)
 	if err != nil {
 		return result, err
 	}
@@ -735,31 +740,40 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	return result, nil
 }
 
-func nonModelDigest(document map[string]any) (string, error) {
-	cloned, _ := cloneJSONSafe(document).(map[string]any)
-	if cloned == nil {
-		cloned = map[string]any{}
-	}
-	delete(cloned, "models")
-	delete(cloned, "model_providers")
-	delete(cloned, "default_model")
-	if localACP, ok := cloned["local_acp"].(map[string]any); ok {
-		delete(localACP, "model_name")
-		if len(localACP) == 0 {
-			delete(cloned, "local_acp")
+func (result *ConfigSource) computeDigests(document map[string]any) error {
+	host, _ := cloneJSONSafe(document).(map[string]any)
+	models, roles := map[string]any{}, map[string]any{}
+	extract := func(section string, dest map[string]any, fields ...string) {
+		src := host
+		if section != "" {
+			src, _ = host[section].(map[string]any)
+		}
+		for _, key := range fields {
+			if value, ok := src[key]; ok {
+				dest[section+"/"+key] = value
+				delete(src, key)
+			}
+		}
+		if section != "" && src != nil && len(src) == 0 {
+			delete(host, section)
 		}
 	}
-	if apiDoc, ok := cloned["api"].(map[string]any); ok {
-		delete(apiDoc, "model_name")
-		if len(apiDoc) == 0 {
-			delete(cloned, "api")
+	extract("", models, "models", "model_providers", "default_model", "model_name")
+	for _, key := range []string{"api", "local_acp"} {
+		extract(key, models, "model_name")
+	}
+	extract("subagents", roles, "agents", "custom_agents")
+	for _, item := range []struct {
+		area   map[string]any
+		target *string
+	}{{models, &result.ModelDigest}, {roles, &result.RoleCatalogDigest}, {host, &result.HostRestartDigest}} {
+		raw, err := json.Marshal(item.area)
+		if err != nil {
+			return err
 		}
+		*item.target = fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
-	encoded, err := json.Marshal(cloned)
-	if err != nil {
-		return "", fmt.Errorf("hash non-model config: %w", err)
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(encoded)), nil
+	return nil
 }
 
 func cloneJSONSafe(value any) any {

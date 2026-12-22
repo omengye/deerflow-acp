@@ -14,10 +14,10 @@ import (
 	"time"
 )
 
-func TestRenamedStandaloneGoStdio(t *testing.T) {
-	direct := os.Getenv("DEERFLOW_TEST_STDIO")
+func TestExistingRustBridgeRenamedStandaloneGoStdio(t *testing.T) {
+	direct := os.Getenv("DEERFLOW_TEST_GO_STDIO")
 	if testing.Short() || direct == "" {
-		t.Skip("set DEERFLOW_TEST_STDIO to the standalone Go executable")
+		t.Skip("set DEERFLOW_TEST_GO_STDIO to the standalone Go executable")
 	}
 	dir := t.TempDir()
 	program := copyPortableBinary(t, direct, dir, "deerflow-acp"+filepath.Ext(direct))
@@ -43,10 +43,10 @@ func TestRenamedStandaloneGoStdio(t *testing.T) {
 }
 
 // Exercise the shipped direct command with its sibling Bridge and no daemon.
-func TestDirectStdioNegotiatesWithoutProtocolFlag(t *testing.T) {
-	bridge, direct := os.Getenv("DEERFLOW_TEST_BRIDGE"), os.Getenv("DEERFLOW_TEST_STDIO")
+func TestExistingRustBridgeDirectStdioNegotiatesWithoutProtocolFlag(t *testing.T) {
+	bridge, direct := os.Getenv("DEERFLOW_TEST_BRIDGE"), os.Getenv("DEERFLOW_TEST_GO_STDIO")
 	if testing.Short() || bridge == "" || direct == "" {
-		t.Skip("set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_STDIO to matching release binaries")
+		t.Skip("set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_STDIO to matching release binaries")
 	}
 	dir := t.TempDir()
 	copyPortableBinary(t, bridge, dir, "deerflow-acp"+filepath.Ext(bridge))

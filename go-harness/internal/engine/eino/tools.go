@@ -24,6 +24,7 @@ import (
 )
 
 type toolMiddleware struct {
+	sessionPolicy *sessionToolPolicy
 	adk.BaseChatModelAgentMiddleware
 	externalRole     *ExternalRole
 	sink             *eventSink
@@ -56,7 +57,7 @@ type toolMiddleware struct {
 
 // Run after tool-providing middleware so a role's allowlist also governs
 // dynamically injected tools, not just ToolsNodeConfig.
-func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAgentContext[*schema.Message]) (context.Context, *adk.ChatModelAgentContext[*schema.Message], error) {
+func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
 	if m.trusted == nil {
 		m.trusted = make(map[string]bool)
 	}
@@ -83,6 +84,20 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 		// Filter per invocation rather than mutating that shared tool set.
 		if delegated && info.Name == "ask_user_question" && toolidentity.IsBuiltin(t, info.Name) {
 			continue
+		}
+		if m.sessionPolicy != nil {
+			origin, _ := originOf(t, info.Name)
+			builtin := toolidentity.IsBuiltin(t, info.Name)
+			// These names are reserved when the engine assembles the graph.
+			// Only its own middleware may add them afterwards. MCP adapters
+			// still need their server and original name authorized.
+			switch info.Name {
+			case "skill", "write_todos", "task":
+				builtin = m.trusted[info.Name] && origin.Server == "" && origin.Original == ""
+			}
+			if !m.sessionPolicy.allows(info.Name, builtin, origin.Server, origin.Original) {
+				continue
+			}
 		}
 		if m.policy != nil && !m.policy.Allows(info.Name) {
 			continue
@@ -121,7 +136,17 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 	return context.WithValue(ctx, availableToolsKey{}, available), &copy, nil
 }
 
-func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args string) (startErr error) {
+func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args string) error {
+	return m.startTool(ctx, tc, args, nil)
+}
+
+// Dispatch restrictions are local to a single invokable call. They must not
+// leak between concurrent calls or be reconstructed from model arguments alone.
+type toolDispatch struct {
+	refreshBindings map[string]string
+}
+
+func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, args string, dispatch *toolDispatch) (startErr error) {
 	arguments := json.RawMessage(args)
 	if !json.Valid(arguments) {
 		return errors.New("tool arguments are not valid JSON")
@@ -130,6 +155,9 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
 	}
 	request := m.requestFor(ctx, tc, arguments)
+	if !m.sessionPolicy.allows(tc.Name, request.TrustedBuiltin, request.MCPServer, request.MCPTool) {
+		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
+	}
 	native := m.nativeDelegation(ctx, tc)
 	// Waiting for an existing child is normally part of orchestration. Explicit
 	// rules still apply at both native boundaries, before any child is started.
@@ -274,6 +302,15 @@ func (m *toolMiddleware) start(ctx context.Context, tc *adk.ToolContext, args st
 		}
 		switch decision {
 		case harness.AllowOnce, harness.AllowAlways:
+		case harness.AllowSecretRefresh:
+			if dispatch == nil || secrets.Disallowed(ctx) || m.teamControlled || m.readOnly ||
+				m.sink.request.Session.ApprovalMode != harness.ApprovalAllowAlways {
+				return harness.ErrPermissionDenied
+			}
+			dispatch.refreshBindings = secrets.RefreshBindings(request)
+			if dispatch.refreshBindings == nil {
+				return harness.ErrPermissionDenied
+			}
 		case harness.PermissionCancelled:
 			return context.Canceled
 		default:
@@ -613,7 +650,8 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			}
 			return failedToolModelText("", failure), nil
 		}
-		if err := m.start(ctx, tc, args); err != nil {
+		var dispatch toolDispatch
+		if err := m.startTool(ctx, tc, args, &dispatch); err != nil {
 			if m.toolStartDenied(err) {
 				if m.externalRole != nil {
 					return "", err
@@ -621,6 +659,9 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 				return "Tool permission denied; no operation was performed.", nil
 			}
 			return "", err
+		}
+		if dispatch.refreshBindings != nil {
+			ctx = secrets.RestrictWriteBack(ctx, dispatch.refreshBindings)
 		}
 		var externalReservation *modelReservation
 		var externalCommit func(context.Context) error

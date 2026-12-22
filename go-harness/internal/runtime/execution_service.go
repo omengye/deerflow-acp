@@ -177,7 +177,13 @@ func (a *executionAttempt) publish(emit harness.EventHandler) harness.EventHandl
 
 func (s *Service) runDurableNew(ctx context.Context, owner string, req harness.RunRequest, prepared *assets.Prepared, emit harness.EventHandler, approve harness.PermissionHandler, submission *PromptSubmission) (harness.RunResult, error) {
 	lease := ExecutionLease{Scope: foregroundBudgetScope(req), OwnerID: owner, InputID: req.InputID}
-	if err := s.Store.beginRun(withExecutionLease(ctx, lease), req, submission, prepared); err != nil {
+	s.CatalogMu.RLock()
+	admissionErr := s.validateSessionRole(req.Session)
+	if admissionErr == nil {
+		admissionErr = s.Store.beginRun(withExecutionLease(ctx, lease), req, submission, prepared)
+	}
+	s.CatalogMu.RUnlock()
+	if err := admissionErr; err != nil {
 		if prepared != nil {
 			err = errors.Join(err, prepared.Finish(false))
 		}
@@ -199,7 +205,16 @@ func (s *Service) driveExecution(ctx context.Context, req harness.RunRequest, le
 		return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
 	}
 	for {
-		result, err := s.executeAttempt(ctx, req, lease, bindings, emit, approve)
+		var result harness.RunResult
+		var err error
+		transport, _ := ctx.Value(transportCancellationKey{}).(bool)
+		if transport && lease.Scope.Fence == 1 && req.Session.Team != nil && req.Session.Team.BindingID != "" {
+			first, release := teamAdmissionContext(ctx, teamCheckpointGrace)
+			result, err = s.executeAttempt(first, req, lease, bindings, teamAdmissionEvents(ctx, emit), teamAdmissionPermission(ctx, approve))
+			release()
+		} else {
+			result, err = s.executeAttempt(ctx, req, lease, bindings, emit, approve)
+		}
 		if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionWaitingInput || result.StopReason != "waiting_input" {
 			if result.StopReason == "waiting_input" {
 				result.StopReason = "end_turn"
@@ -281,6 +296,9 @@ func (s *Service) executeAttempt(ctx context.Context, req harness.RunRequest, le
 	// connection exists. A disconnect cancels the process and leaves its outer
 	// started receipt uncertain; it cannot resume that remote prompt in place.
 	livePermission := func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+		if inputSource != nil {
+			ctx = context.WithValue(ctx, workspaceApprovalsKey{}, false)
+		}
 		return s.executionPermission(ctx, lease.OwnerID, req.Session, p, approve)
 	}
 	if lease.Scope.Fence == 1 {
@@ -436,9 +454,10 @@ func (s *Service) finishExecutionAttempt(ctx context.Context, lease ExecutionLea
 }
 
 type executionAnswer struct {
-	intent   harness.PermissionRequest
-	version  int64
-	decision harness.PermissionDecision
+	intent        harness.PermissionRequest
+	version       int64
+	decision      harness.PermissionDecision
+	skipWorkspace bool
 }
 
 // Permission I/O occurs while the previous budget attempt is ended. Only after
@@ -461,7 +480,8 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 		if err = executionResumeReadiness(ctx, tx, row); err != nil {
 			return err
 		}
-		if _, err = s.executionInputSourceTx(ctx, tx, row); err != nil {
+		source, err := s.executionInputSourceTx(ctx, tx, row)
+		if err != nil {
 			return err
 		}
 		config = row.Config
@@ -481,11 +501,16 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 				}
 				continue
 			}
-			answers = append(answers, executionAnswer{intent: p, version: version})
+			// Background continuations and child roles can both be resumed
+			// from a foreground connection. Neither inherits its permissions.
+			answers = append(answers, executionAnswer{intent: p, version: version, skipWorkspace: source != nil || b.RoleID != ""})
 		}
 		return nil
 	})
 	if err != nil {
+		return
+	}
+	if err = s.validateSessionRole(config); err != nil {
 		return
 	}
 	for i := range answers {
@@ -495,7 +520,11 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 		if err = s.Coordinator.Authorize(sessionID, owner); err != nil {
 			return
 		}
-		answers[i].decision, err = s.executionPermission(ctx, owner, config, answers[i].intent, approve)
+		approvalCtx := ctx
+		if answers[i].skipWorkspace {
+			approvalCtx = context.WithValue(ctx, workspaceApprovalsKey{}, false)
+		}
+		answers[i].decision, err = s.executionPermission(approvalCtx, owner, config, answers[i].intent, approve)
 		if err != nil {
 			return
 		}
@@ -510,6 +539,8 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 	if err = s.Coordinator.Authorize(sessionID, owner); err != nil {
 		return
 	}
+	s.CatalogMu.RLock()
+	defer s.CatalogMu.RUnlock()
 	err = withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
 		var err error
 		row, err := readExecution(ctx, tx, sessionID, request.RunID)
@@ -517,6 +548,9 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 			return err
 		}
 		if _, err = s.executionInputSourceTx(ctx, tx, row); err != nil {
+			return err
+		}
+		if err = s.validateSessionRole(config); err != nil {
 			return err
 		}
 		lease, err = s.Store.ClaimExecutionResumeTx(ctx, tx, sessionID, owner, request, NewID())
@@ -540,7 +574,9 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 func (s *Service) executionPermission(ctx context.Context, owner string, config harness.Session, p harness.PermissionRequest, approve harness.PermissionHandler) (harness.PermissionDecision, error) {
 	decision, remember, err := s.choosePermission(ctx, owner, config, p, approve)
 	if err == nil {
-		s.rememberPermission(ctx, remember, p, decision)
+		if err = s.rememberPermission(ctx, remember, p, decision); err != nil {
+			return harness.RejectOnce, err
+		}
 	}
 	return decision, err
 }
@@ -553,7 +589,7 @@ func (s *Service) waitingExecutionResult(ctx context.Context, owner, sessionID, 
 		return harness.RunResult{}, errors.Join(cause, err)
 	}
 	result := harness.RunResult{StopReason: "end_turn", Execution: &state}
-	if ctx.Err() != nil && !disconnectedExecution(ctx) && state.Status == harness.ExecutionWaitingInput {
+	if (ctx.Err() != nil && !disconnectedExecution(ctx) || errors.Is(cause, errRoleChanged)) && state.Status == harness.ExecutionWaitingInput {
 		err = withExecutionTransaction(persist, s.Store, func(tx *sql.Tx) error {
 			var err error
 			state, err = s.Store.CancelExecutionTx(persist, tx, sessionID, owner, harness.CancelExecutionRequest{RunID: runID, ExpectedVersion: state.Version})

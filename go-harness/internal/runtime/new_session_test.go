@@ -3,25 +3,70 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
 
-func newSessionTestService(t *testing.T) *Service {
+// Reuse only the bytes of a closed, empty database. Every fixture has its
+// own on-disk WAL, node identity, database handles and real Store startup.
+// Tests of first-open migrations continue to open a blank file directly.
+var sessionSchema struct {
+	sync.Once
+	data []byte
+	err  error
+}
+
+func emptySessionDB(path string) ([]byte, error) {
+	db, err := sqlite.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = NewStore(context.Background(), db.DB()); err == nil {
+		_, err = db.DB().Exec("DELETE FROM harness_node_meta WHERE key='node_id'")
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+func newSessionTestStore(t *testing.T) (*Store, *sqlite.Store) {
 	t.Helper()
-	native, err := sqlite.Open(filepath.Join(t.TempDir(), "db"))
+	sessionSchema.Do(func() {
+		sessionSchema.data, sessionSchema.err = emptySessionDB(filepath.Join(t.TempDir(), "schema.db"))
+	})
+	if sessionSchema.err != nil {
+		t.Fatal(sessionSchema.err)
+	}
+	path := filepath.Join(t.TempDir(), "db")
+	if err := os.WriteFile(path, sessionSchema.data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	native, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = native.Close() })
+	t.Cleanup(func() {
+		if err := native.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	store, err := NewStore(context.Background(), native.DB())
 	if err != nil {
 		t.Fatal(err)
 	}
+	return store, native
+}
+
+func newSessionTestService(t *testing.T) *Service {
+	t.Helper()
+	store, _ := newSessionTestStore(t)
 	return NewService(store, nil, "test")
 }
 

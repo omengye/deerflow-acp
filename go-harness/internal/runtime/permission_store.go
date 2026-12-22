@@ -7,14 +7,16 @@ import (
 	"sort"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
 
-// The connection's exact decisions are the sole source for both reuse and
-// revocation. Never turn an interactive choice into a configured matcher.
+// Session-only choices belong to this connection. Keep a distinct namespace
+// for binding-limited refreshes so they cannot match ordinary approvals.
 type permissionKey struct {
 	owner, session, workspace string
 	version                   int64
 	digest                    [sha256.Size]byte
+	refresh                   bool
 }
 
 func approvalKey(owner string, x harness.Session, p harness.PermissionRequest) (permissionKey, error) {
@@ -25,7 +27,24 @@ func approvalKey(owner string, x harness.Session, p harness.PermissionRequest) (
 	if err != nil {
 		return permissionKey{}, err
 	}
-	return permissionKey{owner, x.ID, x.CWD, x.ConfigVersion, sha256.Sum256(raw)}, nil
+	return permissionKey{owner, x.ID, x.CWD, x.ConfigVersion, sha256.Sum256(raw), p.CanRefreshSecrets}, nil
+}
+
+// Full Access already authorizes the script and named reads. The extra
+// permission covers only write-back to those same names, never new targets.
+func refreshBindings(x harness.Session, p harness.PermissionRequest, action harness.PermissionAction) map[string]string {
+	if x.ApprovalMode != harness.ApprovalAllowAlways || x.Mode == "plan" || x.TeamControlled() ||
+		action == harness.PermissionActionAsk || action == harness.PermissionActionDeny {
+		return nil
+	}
+	bindings := secrets.RefreshBindings(p)
+	if bindings == nil {
+		return nil
+	}
+	if sensitive, _ := harness.IsSensitiveWorkspace(x.CWD); sensitive {
+		return nil
+	}
+	return bindings
 }
 
 type permissionChoice struct {
@@ -33,41 +52,68 @@ type permissionChoice struct {
 	decision harness.PermissionDecision
 }
 
+type pendingPermission struct {
+	session   permissionKey
+	workspace *workspacePermission
+}
+
 // RememberedPermission is safe to show in the local settings UI. Neither the
 // original arguments nor an argument digest are exposed.
 type RememberedPermission struct {
 	ID        string                   `json:"id"`
-	SessionID string                   `json:"session_id"`
+	SessionID string                   `json:"session_id,omitempty"`
+	Workspace string                   `json:"workspace,omitempty"`
 	Tool      string                   `json:"tool"`
 	Action    harness.PermissionAction `json:"action"`
+	Scope     string                   `json:"scope,omitempty"`
 }
 
-func (s *Service) RememberedPermissions() []RememberedPermission {
+func (s *Service) RememberedPermissions(ctx context.Context) ([]RememberedPermission, error) {
+	list := make([]RememberedPermission, 0)
+	if s.Store != nil {
+		saved, err := s.Store.workspacePermissions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, saved...)
+	}
+	firstSession := len(list)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	list := make([]RememberedPermission, 0)
 	for key, choice := range s.decisions {
-		if choice.decision == harness.AllowAlways {
-			list = append(list, RememberedPermission{choice.id, key.session, choice.tool, harness.PermissionActionAllow})
+		if choice.decision == harness.AllowAlways || choice.decision == harness.AllowSecretRefresh {
+			item := RememberedPermission{ID: choice.id, SessionID: key.session, Tool: choice.tool, Action: harness.PermissionActionAllow}
+			if key.refresh {
+				item.Scope = "secret_refresh"
+			}
+			list = append(list, item)
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	return list
+	sessions := list[firstSession:]
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].ID < sessions[j].ID })
+	return list, nil
 }
 
 // RevokePermissions removes one allowance or all allowances if id is empty.
 // User rejections remain in force until the connection or configuration changes.
-func (s *Service) RevokePermissions(id string) bool {
+func (s *Service) RevokePermissions(ctx context.Context, id string) (bool, error) {
+	removed := false
+	if s.Store != nil {
+		var err error
+		removed, err = s.Store.revokeWorkspacePermissions(ctx, id)
+		if err != nil {
+			return false, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	removed := false
 	for key, choice := range s.decisions {
-		if choice.decision == harness.AllowAlways && (id == "" || choice.id == id) {
+		if (choice.decision == harness.AllowAlways || choice.decision == harness.AllowSecretRefresh) && (id == "" || choice.id == id) {
 			delete(s.decisions, key)
 			removed = true
 		}
 	}
-	return removed
+	return removed, nil
 }
 
 func (s *Service) clearDecisions(owner, id string) {
@@ -82,12 +128,43 @@ func (s *Service) clearDecisions(owner, id string) {
 
 // Only a fresh, interactive answer may populate the cache. In particular a
 // concurrent revocation cannot be undone when a cache hit finishes.
-func (s *Service) choosePermission(ctx context.Context, owner string, x harness.Session, p harness.PermissionRequest, approve harness.PermissionHandler) (harness.PermissionDecision, *permissionKey, error) {
-	policy := evaluatePermissionPolicy(s.PermissionMode, s.PermissionRules, x, p)
-	var remember *permissionKey
+func (s *Service) choosePermission(ctx context.Context, owner string, x harness.Session, p harness.PermissionRequest, approve harness.PermissionHandler) (harness.PermissionDecision, *pendingPermission, error) {
+	if x.TeamControlled() {
+		if err := s.validateSessionRole(x); err != nil {
+			return harness.RejectOnce, nil, err
+		}
+	}
+	action := permissionAction(s.PermissionRules, x, p)
+	if x.TeamControlled() {
+		sensitive, _ := harness.IsSensitiveWorkspace(x.CWD)
+		// The coordinator checks the current grant and approval ceiling for
+		// every local tool call, including shell commands and skill scripts.
+		// Host review requirements always override that ceiling.
+		external := x.Team != nil && !p.TrustedBuiltin && p.MCPServer != "" && p.MCPServer != "agent-team" && len(x.Team.MCPServers) > 0
+		p.RequiresHuman = p.RequiresHuman || external && action != harness.PermissionActionAllow || action == harness.PermissionActionAsk || sensitive || harness.ExplicitApprovalForSession(x, p)
+	}
+	policy := permissionPolicyForAction(s.PermissionMode, action, x, p)
+	var remember *pendingPermission
+	var workspace *workspacePermission
 	decision := policy.decision
-	if policy.cacheable {
-		key, err := approvalKey(owner, x, p)
+	p.CanRefreshSecrets, p.CanRememberWorkspace = false, false
+	var bindings map[string]string
+	if decision == "" && !policy.cacheable {
+		bindings = refreshBindings(x, p, action)
+		p.CanRefreshSecrets = bindings != nil
+	}
+	if policy.cacheable || p.CanRefreshSecrets {
+		identity := p
+		if p.CanRefreshSecrets {
+			// Canonicalize only the cache key. The approval, checkpoint and
+			// execution receipt remain bound to the full original arguments.
+			raw, err := json.Marshal(bindings)
+			if err != nil {
+				return "", nil, err
+			}
+			identity.Arguments = raw
+		}
+		key, err := approvalKey(owner, x, identity)
 		if err != nil {
 			return "", nil, err
 		}
@@ -97,7 +174,30 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 		if found {
 			decision = choice.decision
 		} else {
-			remember = &key
+			remember = &pendingPermission{session: key}
+			if approve != nil {
+				workspace, err = s.workspacePermission(ctx, x, identity)
+				if err != nil {
+					return harness.RejectOnce, nil, err
+				}
+			}
+			if workspace != nil {
+				found, err = s.Store.hasWorkspacePermission(ctx, workspace)
+				if err != nil {
+					return harness.RejectOnce, nil, err
+				}
+				if found {
+					// Do not copy this into the connection cache. A revocation
+					// must take effect on the next call in every open session.
+					remember = nil
+					decision = harness.AllowAlways
+					if p.CanRefreshSecrets {
+						decision = harness.AllowSecretRefresh
+					}
+				} else {
+					p.CanRememberWorkspace = true
+				}
+			}
 		}
 	} else {
 		p.OnceOnly = true
@@ -110,31 +210,53 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 		return harness.PermissionCancelled, nil, ctx.Err()
 	}
 	switch decision {
+	case harness.AllowWorkspace, harness.AllowWorkspaceSecretRefresh:
+		if !p.CanRememberWorkspace || remember == nil || workspace == nil ||
+			(decision == harness.AllowWorkspaceSecretRefresh) != p.CanRefreshSecrets {
+			return harness.RejectOnce, nil, harness.ErrPermissionDenied
+		}
+		remember.workspace = workspace
+		decision = harness.AllowAlways
+		if p.CanRefreshSecrets {
+			decision = harness.AllowSecretRefresh
+		}
+	case harness.AllowSecretRefresh:
+		if !p.CanRefreshSecrets {
+			return harness.RejectOnce, nil, harness.ErrPermissionDenied
+		}
 	case harness.AllowAlways:
 		if x.TeamControlled() {
 			decision = harness.RejectOnce
-		} else if p.OnceOnly {
+		} else if !policy.cacheable {
 			decision = harness.AllowOnce
 		}
 	case harness.RejectAlways:
-		if p.OnceOnly {
+		if !policy.cacheable {
 			decision = harness.RejectOnce
 		}
 	case harness.AllowOnce, harness.RejectOnce, harness.PermissionCancelled:
 	default:
 		return harness.RejectOnce, nil, executionInvalid("invalid permission decision")
 	}
+	if x.Team != nil && decision == harness.AllowOnce {
+		if err := s.validateSessionRole(x); err != nil {
+			return harness.RejectOnce, nil, err
+		}
+	}
 	return decision, remember, nil
 }
 
-func (s *Service) rememberPermission(ctx context.Context, key *permissionKey, p harness.PermissionRequest, decision harness.PermissionDecision) {
-	if key == nil || decision != harness.AllowAlways && decision != harness.RejectAlways {
-		return
+func (s *Service) rememberPermission(ctx context.Context, key *pendingPermission, p harness.PermissionRequest, decision harness.PermissionDecision) error {
+	if key == nil || decision != harness.AllowAlways && decision != harness.RejectAlways && decision != harness.AllowSecretRefresh {
+		return nil
+	}
+	if key.workspace != nil {
+		return s.Store.saveWorkspacePermission(ctx, key.workspace)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	if s.decisions == nil {
 		s.decisions = make(map[permissionKey]permissionChoice)
@@ -143,5 +265,6 @@ func (s *Service) rememberPermission(ctx context.Context, key *permissionKey, p 
 	if p.MCPServer != "" && p.MCPTool != "" {
 		name = "mcp:" + p.MCPServer + "/" + p.MCPTool
 	}
-	s.decisions[*key] = permissionChoice{NewID(), name, decision}
+	s.decisions[key.session] = permissionChoice{NewID(), name, decision}
+	return nil
 }

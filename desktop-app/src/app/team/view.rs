@@ -1,21 +1,47 @@
+mod composer;
+#[cfg(test)]
+mod keyboard_tests;
+use super::turn::{policy_name, seat_name};
 mod node_settings;
+mod setup;
 
 use super::super::composer::{
     composer_card, composer_controls, composer_send_button, composer_spinner_button,
     composer_stack, composer_stop_button, composer_toolbar,
 };
-use super::super::deerflow_settings::df_button;
+use super::super::deerflow_settings::{self, SettingsButtonStyle};
 use super::super::*;
+use super::supervisor::ServeState;
 use super::{
     ConfigEditor, MAX_TEAM_MEMBERS, ProcessDrawerMode, TeamComposerAction, TeamConfirm,
     team_process_drawer_mode,
 };
-use super::supervisor::ServeState;
 
 use crate::ui::ActivationExt;
 use gpui::{ClipboardItem, hsla};
 
 const MEMBER_COLUMN_WIDTH: f32 = 264.0;
+
+// Selection already uses the accent color. The keyboard ring also changes
+// thickness so the current target remains distinct on selected controls.
+fn df_button<E: 'static>(
+    id: impl Into<gpui::ElementId>,
+    label: impl IntoElement,
+    disabled: bool,
+    style: impl Into<SettingsButtonStyle>,
+    theme: Theme,
+    cx: &mut Context<E>,
+    action: impl Fn(&mut E, &mut Window, &mut Context<E>) + 'static,
+) -> Stateful<Div> {
+    deerflow_settings::df_button(id, label, disabled, style, theme, cx, action)
+        .focus_visible(|s| s.border_2().border_color(theme.accent))
+}
+
+fn approval_button(button: Stateful<Div>) -> impl IntoElement {
+    #[cfg(all(test, target_os = "windows"))]
+    let button = deerflow_settings::observe_button(button);
+    button
+}
 
 impl Waku {
     pub(in super::super) fn render_team_workspace(
@@ -284,37 +310,32 @@ impl Waku {
                 ),
             )
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("team-serve-status-pill")
-                            .h(px(29.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .bg(theme.raised)
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .cursor_default()
-                            .hover(|el| el.bg(theme.overlay))
-                            .tab_index(0)
-                            .focus_visible(|el| el.border_color(theme.accent))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_activation(cx, |this, _, cx| this.team_toggle_serve(cx))
-                            .child(div().size(px(7.0)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(sp(12.5))
-                                    .text_color(theme.text_secondary)
-                                    .child(serve_label),
-                            ),
-                    ),
+                div().flex_none().flex().items_center().gap(px(8.0)).child(
+                    div()
+                        .id("team-serve-status-pill")
+                        .h(px(29.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .bg(theme.raised)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .cursor_default()
+                        .hover(|el| el.bg(theme.overlay))
+                        .tab_index(0)
+                        .focus_visible(|el| el.border_color(theme.accent))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_activation(cx, |this, _, cx| this.team_toggle_serve(cx))
+                        .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .text_size(sp(12.5))
+                                .text_color(theme.text_secondary)
+                                .child(serve_label),
+                        ),
+                ),
             )
             .children(right_window_controls)
             .into_any_element()
@@ -465,7 +486,14 @@ impl Waku {
             );
         } else {
             for member in &members {
-                let selected = participants.contains(&member.id);
+                let edit_member = (**member).clone();
+                let selected = participants.contains(&member.id)
+                    || participants.is_empty() && tw.composer_input.read(cx).content().is_empty();
+                let node = if tw.profile_is_remote(&member.profile) {
+                    tr!("deerflow.team.remote_at", node = member.profile)
+                } else {
+                    tr!("deerflow.team.local_at", node = member.profile)
+                };
                 let active_step = tw.work.timeline.last().and_then(|turn| {
                     turn.steps.iter().find(|s| {
                         s.member_id == member.id
@@ -475,7 +503,7 @@ impl Waku {
                             )
                     })
                 });
-                let is_remote = tw.profile_is_remote(&member.profile);
+
                 let initial: String = member
                     .name
                     .chars()
@@ -493,11 +521,7 @@ impl Waku {
                         .py(px(7.0))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(if selected {
-                            theme.accent
-                        } else {
-                            gpui::transparent_black()
-                        })
+                        .border_color(gpui::transparent_black())
                         .bg(if selected {
                             theme.sidebar_item_background
                         } else {
@@ -509,7 +533,7 @@ impl Waku {
                         .cursor_default()
                         .hover(|el| el.bg(theme.sidebar_item_background))
                         .tab_index(0)
-                        .focus_visible(|el| el.border_color(theme.accent))
+                        .focus_visible(|el| el.border_color(theme.text_secondary))
                         .on_activation(cx, move |this, window, cx| {
                             this.insert_team_member(&name, window, cx)
                         })
@@ -549,49 +573,69 @@ impl Waku {
                                         )
                                         .child(
                                             div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme.overlay)
-                                                .text_size(sp(10.5))
-                                                .text_color(if is_remote {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_tertiary
-                                                })
-                                                .child(if is_remote {
-                                                    tr!(
-                                                        "deerflow.team.remote_at",
-                                                        node = member.profile
-                                                    )
-                                                } else {
-                                                    tr!(
-                                                        "deerflow.team.local_at",
-                                                        node = member.profile
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .when_some(active_step, |col, s| {
-                                    col.child(
-                                        div()
-                                            .text_size(sp(11.5))
-                                            .text_color(job_status_color(theme, &s.status))
-                                            .child(job_status_label(&s.status)),
-                                    )
-                                })
-                                .when(
-                                    active_step.is_none() && !member.description.trim().is_empty(),
-                                    |col| {
-                                        col.child(
-                                            div()
-                                                .truncate()
+                                                .flex_none()
                                                 .text_size(sp(11.5))
                                                 .text_color(theme.text_tertiary)
-                                                .child(member.description.clone()),
-                                        )
-                                    },
+                                                .child(seat_name(&member.seat)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(sp(11.5))
+                                        .text_color(theme.text_secondary)
+                                        .child(
+                                            if member.role.is_empty() && member.permission == "deny"
+                                            {
+                                                crate::i18n::label("deerflow.team.materials")
+                                                    .to_owned()
+                                            } else if member.role.is_empty() {
+                                                crate::i18n::label("deerflow.team.choose_role")
+                                                    .to_owned()
+                                            } else {
+                                                member.role.clone()
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(sp(11.5))
+                                        .text_color(active_step.map_or(theme.text_tertiary, |s| {
+                                            job_status_color(theme, &s.status)
+                                        }))
+                                        .child(active_step.map_or(
+                                            crate::i18n::label("deerflow.team.idle"),
+                                            |s| job_status_label(&s.status),
+                                        )),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "team-member-settings-{}",
+                                    member.id
+                                )))
+                                .px(px(5.))
+                                .py(px(3.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(gpui::transparent_black())
+                                .tab_index(0)
+                                .focus_visible(|el| el.border_color(theme.accent))
+                                .text_size(sp(12.))
+                                .text_color(theme.accent)
+                                .tooltip(Tooltip::text(format!(
+                                    "{} · {} · {}",
+                                    crate::i18n::label("deerflow.team.member_settings"),
+                                    member.role,
+                                    node
+                                )))
+                                .child(icon("icons/pencil.svg", 14., theme.text_secondary))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_activation(cx, move |this, window, cx| {
+                                    this.team_edit_member(edit_member.clone(), window, cx)
+                                }),
                         )
                         .child(
                             div()
@@ -850,7 +894,9 @@ impl Waku {
                         .size_full(),
                     )
                     .child(scrollbar::vertical(&tw.work.rows, &tw.timeline_scrollbar))
-                    .when(!overlay_open, |el| el.child(team_selection_input(selection))),
+                    .when(!overlay_open, |el| {
+                        el.child(team_selection_input(selection))
+                    }),
             );
         }
         if let Some(reply) = &tw.work.pending_reply
@@ -968,9 +1014,7 @@ impl Waku {
                 )),
             SharedString::from(format!("{row_id}-user-ctx")),
             &user_menu,
-            move |_| {
-                team_copy_menu_items(&user_body, &selection, Some(composer_input.clone()))
-            },
+            move |_| team_copy_menu_items(&user_body, &selection, Some(composer_input.clone())),
         );
         let mut inner = div()
             .w_full()
@@ -981,7 +1025,14 @@ impl Waku {
             .gap(px(16.0))
             .text_color(theme.text)
             // Match local chat so a horizontal flex pass can't measure the Markdown at zero width.
-            .child(div().w_full().flex().flex_col().items_end().child(user_bubble));
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .child(user_bubble),
+            );
         for step in &turn.steps {
             let step_index = step.index;
             let author = if step.coordinating {
@@ -1040,7 +1091,6 @@ impl Waku {
                             .border_0()
                             .bg(gpui::transparent_black())
                             .text_color(theme.text_tertiary)
-                            .hover(|el| el.bg(theme.overlay).text_color(theme.text))
                     }),
                 );
             }
@@ -1122,7 +1172,13 @@ impl Waku {
                     ));
                 }
             }
-            let mut block = div().w_full().min_w_0().flex().flex_col().gap(px(7.)).child(heading);
+            let mut block = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(heading);
             let mut copy_parts = Vec::new();
             let mut body_area = div()
                 .id(SharedString::from(format!("{key}-body")))
@@ -1132,6 +1188,42 @@ impl Waku {
                 .flex_col()
                 .gap(px(8.));
             if let Some(task) = step.task.as_ref() {
+                if let Some(m) = &step.participant {
+                    let actual = &step.effective_config;
+                    let mut summary = vec![seat_name(&m.seat).to_owned(), m.role.clone()];
+                    if let Some(model) = actual["model"].as_str().filter(|s| !s.is_empty()) {
+                        summary.push(model.into())
+                    }
+                    let mut summary = summary
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if !step.artifact_revision.is_empty() {
+                        summary.push_str(&format!(
+                            " · {}",
+                            step.artifact_revision.chars().take(12).collect::<String>()
+                        ))
+                    }
+                    if let Some(v) = step.evidence["verdict"]["verdict"].as_str() {
+                        summary.push_str(&format!(" · {v}"))
+                    }
+                    let audit = format!(
+                        "{} · v{}\n{} · {}",
+                        step.step_purpose,
+                        step.policy_revision,
+                        actual["modelSource"].as_str().unwrap_or_default(),
+                        actual["reasoningEffort"].as_str().unwrap_or_default()
+                    );
+                    block = block.child(
+                        div()
+                            .text_color(theme.text_secondary)
+                            .text_size(sp(12.))
+                            .id(SharedString::from(format!("{key}-audit")))
+                            .tooltip(Tooltip::text(audit))
+                            .child(summary),
+                    );
+                }
                 block = block.children(self.render_approval_banners(task, &theme, busy, cx));
                 if let Some(answer) = &task.answer {
                     let output = tw
@@ -1150,15 +1242,15 @@ impl Waku {
                             tw.selection.clone(),
                         );
                         let streaming = matches!(step.status.as_str(), "running" | "in_progress");
-                        body_area = body_area.child(
-                            div().w_full().min_w_0().child(self.render_team_markdown(
+                        body_area = body_area.child(div().w_full().min_w_0().child(
+                            self.render_team_markdown(
                                 &format!("{row_id}-{key}-answer"),
                                 output,
                                 streaming,
                                 &theme,
                                 &body_ctx,
-                            )),
-                        );
+                            ),
+                        ));
                     }
                 }
             }
@@ -1226,6 +1318,35 @@ impl Waku {
                     .child(status),
             );
         }
+        if !turn.completion_policy.is_empty() {
+            inner = inner.child(
+                div()
+                    .text_size(sp(12.))
+                    .text_color(theme.text_secondary)
+                    .child(format!(
+                        "{} · {} {}",
+                        if turn.member_ids.len() == 1 {
+                            crate::i18n::label("deerflow.team.mode_direct")
+                        } else {
+                            policy_name(&turn.completion_policy)
+                        },
+                        crate::i18n::label("deerflow.team.lead_label"),
+                        tw.member_name(&turn.lead_id)
+                    )),
+            );
+        }
+        if !turn.missing.is_empty() {
+            inner = inner.child(
+                div()
+                    .text_size(sp(12.))
+                    .text_color(theme.warning)
+                    .child(format!(
+                        "{} · {}",
+                        crate::i18n::label("deerflow.team.missing_steps"),
+                        turn.missing.join(" · ")
+                    )),
+            );
+        }
         if !turn.note.is_empty() && !(latest && turn.question().is_some()) {
             let note_text = turn.note.clone();
             let note_selection = tw.selection.clone();
@@ -1288,14 +1409,7 @@ impl Waku {
         } else {
             format!("@{}", tw.member_name(&stage.member_id))
         };
-        let (access_label, writable) = match task.policy.access.as_str() {
-            "tools" => (crate::i18n::label("deerflow.team.auto_allow"), true),
-            "gateway" => (crate::i18n::label("deerflow.team.writable"), true),
-            "edit" => (crate::i18n::label("deerflow.team.edit_access"), true),
-            _ => (crate::i18n::label("deerflow.team.review_access"), false),
-        };
         let step_count = task.steps.len().max(task.jobs);
-        let target = task.policy.target.trim();
         let root_id_cancel = task.root.clone();
 
         let palette = MarkdownPalette::from_theme(theme);
@@ -1400,43 +1514,10 @@ impl Waku {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme.overlay)
-                                    .text_size(sp(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if writable {
-                                        theme.warning
-                                    } else {
-                                        theme.success
-                                    })
-                                    .child(access_label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .text_color(theme.text_tertiary)
-                                    .child(tr!("deerflow.team.steps", step_count = step_count)),
-                            )
-                            .when(!target.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(sp(11.5))
-                                        .text_color(theme.text_secondary)
-                                        .child(target.to_owned()),
-                                )
-                            }),
+                            .text_size(sp(11.5))
+                            .text_color(theme.text_tertiary)
+                            .child(tr!("deerflow.team.steps", step_count = step_count)),
                     )
                     .when(task.unfinished > 0, |row| {
                         row.child(df_button(
@@ -1495,6 +1576,19 @@ impl Waku {
                 .map(|p| p.description.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&waiting_job.text);
+            let actual = prompt.as_ref().map(|p| {
+                format!(
+                    "{} · {} · {} · v{}",
+                    p.approval["operation"].as_str().unwrap_or_default(),
+                    p.approval["normalizedTarget"].as_str().unwrap_or_default(),
+                    if p.approval["requiresHuman"] == true {
+                        crate::i18n::label("deerflow.team.approval_forced")
+                    } else {
+                        crate::i18n::label("deerflow.team.approval_manual")
+                    },
+                    p.policy_revision
+                )
+            });
             let subject = prompt
                 .as_ref()
                 .filter(|p| !p.subject.is_null())
@@ -1513,11 +1607,16 @@ impl Waku {
             if let Some(perm) = prompt.as_ref()
                 && !perm.options.is_empty()
             {
-                for (opt_idx, option) in perm.options.iter().enumerate() {
+                for (opt_idx, option) in perm
+                    .options
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.kind == "allow_once")
+                {
                     let jid = waiting_job.id.clone();
                     let oid = option.option_id.clone();
                     let is_primary = option.kind.contains("allow");
-                    buttons = buttons.child(df_button(
+                    buttons = buttons.child(approval_button(df_button(
                         SharedString::from(format!("team-approve-{idx}-{opt_idx}-{}", task.root)),
                         option.name.clone(),
                         busy,
@@ -1533,29 +1632,10 @@ impl Waku {
                                 cx,
                             );
                         },
-                    ));
+                    )));
                 }
-            } else {
-                let jid = waiting_job.id.clone();
-                buttons = buttons.child(df_button(
-                    SharedString::from(format!("team-approve-default-{idx}-{}", task.root)),
-                    crate::i18n::label("deerflow.team.allow_once"),
-                    busy,
-                    true,
-                    *theme,
-                    cx,
-                    move |this, _, cx| {
-                        this.team_approve_job(
-                            jid.clone(),
-                            version,
-                            Some("allow-once".to_owned()),
-                            false,
-                            cx,
-                        );
-                    },
-                ));
             }
-            buttons = buttons.child(df_button(
+            buttons = buttons.child(approval_button(df_button(
                 SharedString::from(format!("team-reject-{idx}-{}", task.root)),
                 crate::i18n::label("common.deny"),
                 busy,
@@ -1565,7 +1645,7 @@ impl Waku {
                 move |this, _, cx| {
                     this.team_approve_job(job_id_reject.clone(), version, None, true, cx);
                 },
-            ));
+            )));
 
             cards.push(
                 div()
@@ -1602,6 +1682,14 @@ impl Waku {
                                     .child(format!("v{version}")),
                             ),
                     )
+                    .when_some(actual, |card, detail| {
+                        card.child(
+                            div()
+                                .text_size(sp(12.))
+                                .text_color(theme.text_secondary)
+                                .child(detail),
+                        )
+                    })
                     .when_some(subject, |card, subj| {
                         card.child(
                             div()
@@ -1710,7 +1798,13 @@ impl Waku {
                         .flex()
                         .items_center()
                         .gap(px(7.0))
-                        .child(div().size(px(7.0)).flex_none().rounded_full().bg(status_color))
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(status_color),
+                        )
                         .child(
                             div()
                                 .min_w_0()
@@ -1755,10 +1849,7 @@ impl Waku {
                                 )
                                 .when_some(tool_summary, |row, (label, color)| {
                                     row.child(
-                                        div()
-                                            .text_size(sp(11.0))
-                                            .text_color(color)
-                                            .child(label),
+                                        div().text_size(sp(11.0)).text_color(color).child(label),
                                     )
                                 })
                                 .when(tool_calls.is_empty() && step.tools_used, |row| {
@@ -1791,7 +1882,8 @@ impl Waku {
                 let reason_text = tr!("deerflow.team.reason", reason = step.reason.trim());
                 let reason_copy = reason_text.clone();
                 let reason_selection = tw.drawer_selection.clone();
-                let reason_menu = self.team_menu_handle(format!("team-step-reason-menu-{}", step.id), cx);
+                let reason_menu =
+                    self.team_menu_handle(format!("team-step-reason-menu-{}", step.id), cx);
                 card = card.child(context_menu(
                     div()
                         .id(SharedString::from(format!("team-step-reason-{}", step.id)))
@@ -1930,11 +2022,6 @@ impl Waku {
         let escape_stop_armed = tw
             .escape_stop_target()
             .is_some_and(|target| tw.escape_stop.is_armed_for(&target, Instant::now()));
-        let team_name = tw
-            .selected_team()
-            .map_or(crate::i18n::label("settings.team"), |team| {
-                team.name.as_str()
-            });
         let picking = !tw.work.picker.is_empty();
         let hint = match &parsed {
             _ if needs_nodes => crate::i18n::label("deerflow.team.configure_node").to_owned(),
@@ -1951,65 +2038,98 @@ impl Waku {
             Err(message) if !body.trim().is_empty() => message.clone(),
             _ => crate::i18n::label("deerflow.team.auto_select").to_owned(),
         };
-        let tools = composer_controls([
-            div()
-                .min_w_0()
-                .max_w_full()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .px(px(4.))
-                .gap(px(6.))
-                .text_color(theme.text)
-                .child(icon("icons/users.svg", 14., theme.text_secondary))
-                .child(div().min_w_0().truncate().child(team_name.to_owned()))
-                .into_any_element(),
-            div()
-                .id("team-target-summary")
-                .min_w_0()
-                .max_w_full()
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .px(px(5.))
-                .text_color(if parsed.is_err() && !picking && !body.trim().is_empty() {
-                    theme.warning
-                } else {
-                    theme.text_secondary
-                })
-                .tooltip(Tooltip::text(hint.clone()))
-                .child(div().min_w_0().truncate().child(hint))
-                .into_any_element(),
-        ])
-        .when(reselect && parsed.is_err(), |row| {
-            row.child(df_button(
-                "team-reselect-members",
-                crate::i18n::label("deerflow.team.reselect"),
-                busy,
-                false,
-                *theme,
-                cx,
-                |this, window, cx| this.team_choose_participants(window, cx),
-            ))
-        })
-        .when(
-            (needs_members || needs_nodes) && !tw.work.timeline.is_empty(),
-            |row| {
+        let members = tw.active_members();
+        let mut ids = parsed.clone().unwrap_or_default();
+        if ids.is_empty() {
+            ids = members.iter().map(|m| m.id.clone()).collect()
+        }
+        let issue = tw.check_turn(&ids).err();
+        let can_send = can_send && issue.is_none();
+        let lead = members
+            .iter()
+            .find(|m| m.seat == "lead" && ids.contains(&m.id))
+            .map(|m| &m.id);
+        let mut summary = vec![if parsed.as_ref().is_ok_and(Vec::is_empty)
+            && !needs_nodes
+            && !needs_members
+        {
+            ids.iter()
+                .map(|id| tw.member_name(id))
+                .collect::<Vec<_>>()
+                .join(crate::i18n::label("deerflow.list_separator"))
+        } else {
+            hint
+        }];
+        if ids.len() > 1 {
+            let title = crate::i18n::label(if lead.is_some() {
+                "deerflow.team.lead_label"
+            } else {
+                "deerflow.team.temporary_lead"
+            });
+            if let Some(id) = lead.or(ids.first()) {
+                summary.push(format!("{} {}", title, tw.member_name(id)));
+            }
+        }
+        let detail = summary.join(" · ");
+        let warning = !needs_nodes && !needs_members && parsed.is_ok() && !tw.running() && !picking;
+        let message = issue.as_deref().filter(|_| warning).unwrap_or(&detail);
+        let preview = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(12.))
+            .pt(px(6.))
+            .min_w_0()
+            .child(
+                div()
+                    .id("team-target-summary")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sp(12.))
+                    .text_color(
+                        if warning && issue.is_some()
+                            || parsed.is_err() && !picking && !body.trim().is_empty()
+                        {
+                            theme.warning
+                        } else {
+                            theme.text_tertiary
+                        },
+                    )
+                    .tooltip(Tooltip::text(detail.clone()))
+                    .child(message.to_owned()),
+            );
+        let tools = self
+            .team_turn_controls(&ids, theme, busy, cx)
+            .when(reselect && parsed.is_err(), |row| {
                 row.child(df_button(
-                    "team-history-add-member",
-                    if needs_nodes {
-                        crate::i18n::label("deerflow.team.configure")
-                    } else {
-                        crate::i18n::label("deerflow.team.add_member")
-                    },
+                    "team-reselect-members",
+                    crate::i18n::label("deerflow.team.reselect"),
                     busy,
                     false,
                     *theme,
                     cx,
-                    |this, window, cx| this.team_open_add_member_modal(None, window, cx),
+                    |this, window, cx| this.team_choose_participants(window, cx),
                 ))
-            },
-        );
+            })
+            .when(
+                (needs_members || needs_nodes) && !tw.work.timeline.is_empty(),
+                |row| {
+                    row.child(df_button(
+                        "team-history-add-member",
+                        if needs_nodes {
+                            crate::i18n::label("deerflow.team.configure")
+                        } else {
+                            crate::i18n::label("deerflow.team.add_member")
+                        },
+                        busy,
+                        false,
+                        *theme,
+                        cx,
+                        |this, window, cx| this.team_open_add_member_modal(None, window, cx),
+                    ))
+                },
+            );
         let action = match action_state {
             TeamComposerAction::Preparing => {
                 composer_spinner_button("team-composer-preparing", theme)
@@ -2144,7 +2264,10 @@ impl Waku {
             width,
             None,
             None,
-            panel.child(field).child(composer_toolbar(tools, action)),
+            panel
+                .child(field)
+                .child(preview)
+                .child(composer_toolbar(tools, action)),
         )
         .mb(px(16.))
         .into_any_element()
@@ -2157,10 +2280,7 @@ impl Waku {
         self.team_workbench.escape_stop.clear();
         let action = self.team_workbench.work.timeline.last().and_then(|turn| {
             if turn.id.is_empty() {
-                self.team_workbench
-                    .selected_task_root
-                    .clone()
-                    .map(Err)
+                self.team_workbench.selected_task_root.clone().map(Err)
             } else if turn.status != "cancelling" {
                 Some(Ok(turn.id.clone()))
             } else {
@@ -2174,10 +2294,7 @@ impl Waku {
         }
     }
 
-    fn render_thread_dialog(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn render_thread_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tw = &self.team_workbench;
         let (thread, delete) = tw.work.dialog.as_ref()?;
         let theme = Theme::current(cx);
@@ -2267,7 +2384,9 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tw = &self.team_workbench;
-        let handle = self.team_menu_handle("team-selector", cx).with_tab_trigger();
+        let handle = self
+            .team_menu_handle("team-selector", cx)
+            .with_tab_trigger();
         let weak = cx.entity().downgrade();
         let teams: Vec<(String, String)> = tw
             .teams
@@ -2283,7 +2402,11 @@ impl Waku {
             .rounded(px(7.0))
             .border_1()
             .border_color(theme.border_strong)
-            .bg(if handle.is_open() { theme.overlay } else { theme.raised })
+            .bg(if handle.is_open() {
+                theme.overlay
+            } else {
+                theme.raised
+            })
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -2316,9 +2439,8 @@ impl Waku {
                     let team_id = id.clone();
                     items.push(
                         MenuItem::new(name.clone(), move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.team_select_team(team_id.clone(), cx)
-                            });
+                            let _ = weak
+                                .update(cx, |this, cx| this.team_select_team(team_id.clone(), cx));
                         })
                         .selected(selected_id.as_deref() == Some(id.as_str())),
                     );
@@ -2398,6 +2520,16 @@ impl Waku {
         let tw = &self.team_workbench;
         let confirm = tw.confirm.as_ref()?;
         let (title, detail, action) = match confirm {
+            TeamConfirm::Workspace { profile, path, .. } => (
+                crate::i18n::label("deerflow.team.workspace_title"),
+                tr!(
+                    "deerflow.team.workspace_confirm",
+                    node = profile.name,
+                    previous = profile.workspace,
+                    next = path.display()
+                ),
+                crate::i18n::label("deerflow.team.switch_workspace"),
+            ),
             TeamConfirm::DeleteTeam { name, .. } => (
                 crate::i18n::label("deerflow.team.delete_team"),
                 tr!("deerflow.team.delete_hint", name = name),
@@ -2465,12 +2597,7 @@ impl Waku {
             );
         Some(
             tw.modal_focus
-                .surface(
-                    "team-confirm-dialog",
-                    None,
-                    Self::dismiss_team_modal,
-                    cx,
-                )
+                .surface("team-confirm-dialog", None, Self::dismiss_team_modal, cx)
                 .bg(team_scrim(theme))
                 .on_click(cx.listener(|this, _, _, cx| this.dismiss_team_modal(cx)))
                 .child(card)
@@ -2602,9 +2729,10 @@ impl Waku {
                             ),
                     ),
             )
-            .when_some(self.render_team_status_banners(&theme, true, cx), |col, banner| {
-                col.child(banner)
-            })
+            .when_some(
+                self.render_team_status_banners(&theme, true, cx),
+                |col, banner| col.child(banner),
+            )
             .when(tw.paths.agent_team_bin.is_none(), |col| {
                 col.child(self.render_missing_binary_banner(&theme, true, cx))
             })
@@ -2775,7 +2903,9 @@ impl Waku {
 
         let modal = div()
             .id("team-create-modal-card")
-            .w(px(400.0))
+            .w(px(510.))
+            .max_h(gpui::relative(0.88))
+            .overflow_y_scroll()
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(theme.surface)
@@ -2801,21 +2931,20 @@ impl Waku {
                 tw.modal_team_name.clone(),
                 theme,
             ))
-            .when(editing, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(sp(12.0))
-                                .text_color(theme.text_secondary)
-                                .child(crate::i18n::label("deerflow.team.goal")),
-                        )
-                        .child(render_input_frame(tw.modal_team_goal.clone(), theme).h(px(96.0))),
-                )
-            })
+            .child(self.preset_controls(editing, theme, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(sp(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(crate::i18n::label("deerflow.team.goal")),
+                    )
+                    .child(render_input_frame(tw.modal_team_goal.clone(), theme).h(px(96.0))),
+            )
             .child(
                 div()
                     .text_size(sp(12.0))
@@ -2899,7 +3028,12 @@ impl Waku {
                 *theme,
                 cx,
                 move |this, _, cx| {
+                    if this.team_workbench.modal_member_profile.as_ref() == Some(&pname) {
+                        return;
+                    }
                     this.team_workbench.modal_member_profile = Some(pname.clone());
+                    this.team_workbench.setup.reset_node(cx);
+                    this.team_probe_member(cx);
                     cx.notify();
                 },
             ));
@@ -2907,7 +3041,9 @@ impl Waku {
 
         let modal = div()
             .id("team-add-member-modal-card")
-            .w(px(420.0))
+            .w(px(520.))
+            .max_h(gpui::relative(0.88))
+            .overflow_y_scroll()
             .p(px(18.0))
             .rounded(px(12.0))
             .bg(theme.surface)
@@ -2922,11 +3058,15 @@ impl Waku {
                     .text_size(sp(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text)
-                    .child(tr!(
-                        "deerflow.team.add_count",
-                        count = tw.active_members().len(),
-                        MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
-                    )),
+                    .child(if let Some(m) = &tw.setup.editing {
+                        tr!("deerflow.team.edit_named", name = m.name)
+                    } else {
+                        tr!(
+                            "deerflow.team.add_count",
+                            count = tw.active_members().len(),
+                            MAX_TEAM_MEMBERS = MAX_TEAM_MEMBERS
+                        )
+                    }),
             )
             .child(labeled_field(
                 crate::i18n::label("deerflow.team.member_name"),
@@ -2944,19 +3084,14 @@ impl Waku {
                             .text_color(theme.text_secondary)
                             .child(crate::i18n::label("deerflow.team.profile")),
                     )
-                    .child(profile_buttons),
+                    .when(tw.profiles.len() > 1, |col| col.child(profile_buttons)),
             )
             .child(labeled_field(
                 crate::i18n::label("deerflow.team.responsibility"),
                 tw.modal_member_desc.clone(),
                 theme,
             ))
-            .child(
-                div()
-                    .text_size(sp(12.0))
-                    .text_color(theme.text_tertiary)
-                    .child(crate::i18n::label("deerflow.team.default_role")),
-            )
+            .child(self.member_controls(theme, cx))
             .children(modal_error_line(tw.modal_error.as_deref(), theme))
             .child(
                 div()
@@ -2979,7 +3114,11 @@ impl Waku {
                     .child(
                         df_button(
                             "team-add-member-submit",
-                            crate::i18n::label("deerflow.team.confirm_add"),
+                            if tw.setup.editing.is_some() {
+                                crate::i18n::label("deerflow.save.save")
+                            } else {
+                                crate::i18n::label("deerflow.team.confirm_add")
+                            },
                             busy,
                             true,
                             *theme,
@@ -3297,7 +3436,13 @@ fn render_step_tool_calls(
                 .child(status_label),
         );
 
-        let mut row = div().w_full().min_w_0().flex().flex_col().gap(px(2.0)).child(top);
+        let mut row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(top);
         if !call.error.trim().is_empty() {
             let err_text = call.error.clone();
             row = row.child(

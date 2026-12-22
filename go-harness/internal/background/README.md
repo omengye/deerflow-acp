@@ -156,7 +156,7 @@ deadline error, keep storage/resources alive and call it again to wait. A
 cleanup error returns `ErrBackgroundUncertain` and persists a quarantine that
 also prevents another task from reusing that child after restart.
 
-Eino alpha.35 stops native heartbeats after explicit user cancellation. Cleanup
+The pinned Eino executor stops native heartbeats after explicit user cancellation. Cleanup
 must therefore join within the remaining native and budget leases to publish a
 normal canceled result. Expiry follows the native recovery policy; retry tasks
 remain pending with their cancel intent, and live local cleanup prevents child

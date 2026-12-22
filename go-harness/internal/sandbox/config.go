@@ -210,7 +210,9 @@ func validEnvName(s string) bool {
 }
 func environment(overrides map[string]string) []string {
 	values := map[string]string{}
-	for _, key := range []string{"PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "LANG", "LC_ALL"} {
+	// Windows can create a literal %SystemDrive%\ProgramData cache under
+	// the working directory when the child lacks its system volume.
+	for _, key := range []string{"PATH", "SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "LANG", "LC_ALL"} {
 		if v := os.Getenv(key); v != "" {
 			values[key] = v
 		}

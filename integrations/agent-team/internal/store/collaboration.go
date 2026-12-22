@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 	"slices"
@@ -23,8 +23,9 @@ type countRule struct {
 }
 
 type assignment struct {
-	Member string `json:"member"`
-	Task   string `json:"task"`
+	Member   string `json:"member"`
+	Task     string `json:"task"`
+	Delivery string `json:"delivery,omitempty"`
 }
 
 // Only this schema is accepted from the private coordination turn. It cannot
@@ -78,9 +79,12 @@ func (r *planRun) initialize(ctx context.Context, tx *sql.Tx, roster []team.Memb
 			return err
 		}
 		if _, exists := r.member(id); exists {
-			continue
+			return team.Invalid("duplicate participant")
 		}
-		r.Members = append(r.Members, participant{ID: m.ID, Name: m.Name, Profile: m.Profile})
+		r.Members = append(r.Members, m)
+		if r.LeadID == "" || m.Seat == "lead" {
+			r.LeadID = m.ID
+		}
 	}
 	if len(r.Members) == 1 {
 		text := r.Body
@@ -116,7 +120,8 @@ func (r *planRun) assign(m participant, text string, wave int, coordinating bool
 }
 
 func (r *planRun) coordinate(wave int) {
-	r.assign(r.Members[0], "Evaluate the original goal against the recorded replies and decide the next action.", wave, true)
+	leader, _ := r.member(r.LeadID)
+	r.assign(leader, "Evaluate the original goal against the recorded replies and decide the next action.", wave, true)
 }
 
 func (r *planRun) ask(message string) {
@@ -130,19 +135,23 @@ func (r *planRun) pause(reason string) {
 	r.Status = "paused"
 }
 
-func decodeDecision(raw string) (decision, error) {
-	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "~~~") || strings.HasPrefix(raw, "```") {
-		first, rest, ok := strings.Cut(raw, "\n")
-		if !ok || !strings.HasSuffix(rest, first[:3]) {
-			return decision{}, errors.New("协调回复的结构不完整")
-		}
-		raw = strings.TrimSpace(strings.TrimSuffix(rest, first[:3]))
+// Give the coordinator one chance to correct a premature dispatch or
+// completion. A second decision without intervening work must not spin.
+func (r *planRun) correct(missing []string, replies int) {
+	reason := strings.Join(missing, "、")
+	last := len(r.Steps) - 1
+	r.Missing = missing
+	if r.LastMissing == reason || replies >= maxReplies || last > 0 && r.Steps[last-1].Coordinating {
+		r.pause("尚未完成：" + reason)
+		return
 	}
+	r.LastMissing = reason
+	r.coordinate(r.Steps[last].Wave + 1)
+}
+
+func decodeDecision(raw string) (decision, error) {
 	var d decision
-	dec := json.NewDecoder(strings.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&d); err != nil || !json.Valid([]byte(raw)) {
+	if err := team.DecodeRequest(strings.NewReader(raw), &d); err != nil {
 		return d, errors.New("协调器未返回有效的调度指令，请重试")
 	}
 	d.Message = strings.TrimSpace(d.Message)
@@ -160,6 +169,10 @@ func (r *planRun) next(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	if len(r.Members) == 1 {
+		if r.missingEvidence(); len(r.Missing) != 0 {
+			r.pause(strings.Join(r.Missing, "、"))
+			return nil
+		}
 		r.Status = team.StatusCompleted
 		return nil
 	}
@@ -203,8 +216,9 @@ func (r *planRun) next(ctx context.Context, tx *sql.Tx) error {
 		}
 		r.ask(d.Message)
 	case "complete":
-		if replies == 0 {
-			r.pause("还没有成员实际执行任务，请重试")
+		r.missingEvidence()
+		if len(r.Missing) > 0 {
+			r.correct(r.Missing, replies)
 			return nil
 		}
 		r.Status, r.Note = team.StatusCompleted, d.Message
@@ -228,13 +242,23 @@ func (r *planRun) next(ctx context.Context, tx *sql.Tx) error {
 				r.pause("协调器给出的任务内容无效，请重试")
 				return nil
 			}
+			if err := r.checkDelivery(m, a.Delivery); err != nil {
+				r.correct([]string{err.Error()}, replies)
+				return nil
+			}
 			selected = append(selected, m)
 		}
+		if err := r.checkWave(selected); err != nil {
+			r.correct([]string{err.Error()}, replies)
+			return nil
+		}
+		r.Missing = nil
 		for i, m := range selected {
 			r.assign(m, strings.TrimSpace(d.Assignments[i].Task), last.Wave+1, false)
+			r.Steps[len(r.Steps)-1].Delivery = d.Assignments[i].Delivery
 		}
 	case "count":
-		if replies > 0 || !r.startCount(d) {
+		if r.CompletionPolicy != "free" || replies > 0 || !r.startCount(d) {
 			r.pause("轮流报数的参与成员或数值范围无效，请重试")
 		}
 	default:

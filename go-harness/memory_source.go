@@ -10,6 +10,9 @@ import (
 
 func memoryInputCapture(store *memory.Store, cfg Config) func(context.Context, *sql.Tx, harness.RunRequest, int64, []byte) error {
 	return func(ctx context.Context, tx *sql.Tx, req harness.RunRequest, sequence int64, raw []byte) error {
+		if req.Session.TeamControlled() {
+			return nil
+		}
 		enabled := cfg.MemoryEnabled == nil || *cfg.MemoryEnabled
 		writable := enabled && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly
 		var kinds []harness.MemoryScope

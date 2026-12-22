@@ -3,6 +3,7 @@ package tools_test
 import (
 	"context"
 	"encoding/json"
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/testfixture"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -138,7 +139,7 @@ func TestReadTeamResultPagesTheFullAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "summarise", RequestKey: "root", Access: "review"})
+	root, _, err := st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "summarise", RequestKey: "root", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestHTTPHandlerAuthAndTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "r", Access: "review"})
+	j, _, err := st.Enqueue(ctx, store.EnqueueRequest{Input: testfixture.Peer(tm.ID), TeamID: tm.ID, Member: "A", Text: "check", RequestKey: "r", Access: "review"})
 	if err != nil {
 		t.Fatal(err)
 	}

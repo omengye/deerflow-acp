@@ -28,15 +28,16 @@ import (
 // Runtime.BeginRun commits the actual accepted content before Engine.Run.
 // An explicit resume never substitutes new prompt text for the interrupted item.
 type turnItem struct {
-	InputID, SessionID                      string
-	ConfigVersion                           int64
-	Model, Mode, ApprovalMode               string
-	Subagents                               bool
-	Workspace, Contract                     string
-	RootBudgetID                            string
-	SourceKind, SourceSHA, SourceContentSHA string
-	ReasoningEffort                         string `json:",omitempty"`
-	ThinkingMode                            string `json:",omitempty"`
+	RoleRevision, BindingDigest, RouteRevision string `json:",omitempty"`
+	InputID, SessionID                         string
+	ConfigVersion                              int64
+	Model, Mode, ApprovalMode                  string
+	Subagents                                  bool
+	Workspace, Contract                        string
+	RootBudgetID                               string
+	SourceKind, SourceSHA, SourceContentSHA    string
+	ReasoningEffort                            string `json:",omitempty"`
+	ThinkingMode                               string `json:",omitempty"`
 }
 
 func itemFor(req harness.RunRequest) turnItem {
@@ -44,7 +45,11 @@ func itemFor(req harness.RunRequest) turnItem {
 	if inputID == "" {
 		inputID = req.RunID
 	}
-	return turnItem{InputID: inputID, SessionID: req.Session.ID, ConfigVersion: req.Session.ConfigVersion, Model: req.Session.Model, ReasoningEffort: req.Session.ReasoningEffort, ThinkingMode: req.Session.ThinkingMode, Mode: req.Session.Mode, ApprovalMode: req.Session.ApprovalMode, Subagents: req.Session.Subagents, Workspace: req.Session.CWD, RootBudgetID: req.RootBudgetID}
+	binding := ""
+	if req.Session.Team != nil {
+		binding = req.Session.Team.BindingDigest
+	}
+	return turnItem{RoleRevision: req.Session.RoleRevision, BindingDigest: binding, RouteRevision: req.Session.RouteRevision, InputID: inputID, SessionID: req.Session.ID, ConfigVersion: req.Session.ConfigVersion, Model: req.Session.Model, ReasoningEffort: req.Session.ReasoningEffort, ThinkingMode: req.Session.ThinkingMode, Mode: req.Session.Mode, ApprovalMode: req.Session.ApprovalMode, Subagents: req.Session.Subagents, Workspace: req.Session.CWD, RootBudgetID: req.RootBudgetID}
 }
 
 func (e *Engine) executionContract(infos []*schema.ToolInfo, extension json.RawMessage, legacyOutput int, trusted ...map[string]bool) (string, error) {
@@ -147,7 +152,6 @@ func (e *Engine) turnLoop(ctx context.Context, req harness.RunRequest, resumeID,
 			if len(items) != 1 || items[0] != item {
 				return nil, fmt.Errorf("%w: unexpected persisted input identity", harness.ErrInvalidInput)
 			}
-			checkpoints.allowWrites()
 			return &adk.GenInputResult[turnItem, *schema.Message]{Input: &adk.AgentInput{Messages: input, EnableStreaming: true}, Consumed: items}, nil
 		},
 		GenResume: func(_ context.Context, _ *adk.TurnLoop[turnItem, *schema.Message], interrupted, unhandled, newItems []turnItem) (*adk.GenResumeResult[turnItem, *schema.Message], error) {
@@ -172,13 +176,16 @@ func (e *Engine) turnLoop(ctx context.Context, req harness.RunRequest, resumeID,
 			if previous != item {
 				return nil, fmt.Errorf("%w: checkpoint session or policy changed", harness.ErrInvalidInput)
 			}
-			checkpoints.allowWrites()
-			return &adk.GenResumeResult[turnItem, *schema.Message]{Consumed: []turnItem{item}, Decision: adk.TurnLoopResumeDecisionResume, ResumeParams: params}, nil
+			return &adk.GenResumeResult[turnItem, *schema.Message]{Consumed: []turnItem{item}, ResumeParams: params}, nil
 		},
 		PrepareAgent: func(context.Context, *adk.TurnLoop[turnItem, *schema.Message], []turnItem) (adk.Agent, error) {
 			return agent, nil
 		},
 		OnAgentEvents: func(_ context.Context, tc *adk.TurnContext[turnItem, *schema.Message], events *adk.AsyncIterator[*adk.AgentEvent]) error {
+			// Permit checkpoint mutations only after TurnLoop has entered agent
+			// execution (and on resume, after runner.resumeInternal consumed the
+			// loaded checkpoint), so pre-start cancellations never overwrite it.
+			checkpoints.allowWrites()
 			err := consume(events)
 			// One accepted foreground input owns this invocation. Background
 			// notifications will be admitted explicitly by the runtime scheduler.
@@ -217,6 +224,25 @@ func (s *checkpointEnvelope) interruptedContract() string {
 		return ""
 	}
 	return outer.CanceledItems[0].Contract
+}
+
+// Native TurnLoop can persist pending resume items or empty-state envelopes
+// when stopped before the runner produces resumable state. DeerFlow's
+// GenResume only accepts a single interrupted item with runner state and
+// no queued unhandled or resume items.
+func isResumableTurnCheckpoint(data []byte) bool {
+	var outer struct {
+		RunnerCheckpoint []byte
+		HasRunnerState   bool
+		UnhandledItems   []turnItem
+		ResumeItems      []turnItem
+		CanceledItems    []turnItem
+	}
+	if gob.NewDecoder(bytes.NewReader(data)).Decode(&outer) != nil {
+		return false
+	}
+	return outer.HasRunnerState && len(outer.RunnerCheckpoint) > 0 &&
+		len(outer.CanceledItems) == 1 && len(outer.UnhandledItems) == 0 && len(outer.ResumeItems) == 0
 }
 
 func decodeCheckpointEnvelope(data []byte) (*checkpointEnvelope, error) {
@@ -331,6 +357,9 @@ func (s *checkedCheckpoints) stage(key string, data []byte, remove bool) error {
 		err := fmt.Errorf("unexpected checkpoint mutation: %q", key)
 		s.err = errors.Join(s.err, err)
 		return err
+	}
+	if !remove && !isResumableTurnCheckpoint(data) {
+		return nil
 	}
 	s.pending, s.delete, s.data = true, remove, append([]byte(nil), data...)
 	return nil

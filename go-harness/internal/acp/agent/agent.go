@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
@@ -33,6 +35,7 @@ type Agent struct {
 	used           bool
 	capabilities   acp.ClientCapabilities
 	v2Bridge       atomic.Bool
+	localACP       bool
 	workspaceRoots session.WorkspaceRoots
 	resourceHashes map[string][32]byte
 	userInputSlot  chan struct{}
@@ -55,6 +58,7 @@ func New(service *hr.Service, in io.ReadCloser, out io.WriteCloser) *Agent {
 }
 
 func (a *Agent) Serve(ctx context.Context) error {
+	a.localACP = localhost.AuthenticatedACP(ctx)
 	updatesCtx, stopUpdates := context.WithCancel(ctx)
 	a.mu.Lock()
 	a.updatesCtx = updatesCtx
@@ -173,7 +177,7 @@ func mapError(err error) (mapped error) {
 	case errors.Is(err, harness.ErrTaskTreeStopped):
 		return &protocol.Error{Code: executionConflictCode, Message: "This execution has been stopped. Read its current state before continuing.", Data: map[string]any{"kind": "execution_stopped", "getMethod": getExecutionMethod, "automaticReplay": false}}
 	case errors.Is(err, harness.ErrBusy):
-		return rpcError(protocol.ServerBusy, "Session is busy")
+		return &protocol.Error{Code: protocol.ServerBusy, Message: "Session is busy", Data: map[string]any{"kind": "session_busy", "getMethod": getExecutionMethod}}
 	case errors.Is(err, harness.ErrQueueTimeout):
 		return rpcError(protocol.ServerBusy, "Run queue timeout")
 	case errors.Is(err, harness.ErrAttachedElsewhere):
@@ -264,6 +268,9 @@ func (a *Agent) mapAgentError(err error) error {
 
 func (a *Agent) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	ctx = a.workspaceRoots.Context(a.userInputContext(ctx))
+	if a.localACP && a.v2Bridge.Load() && (method == "session/prompt" || method == resumeExecutionMethod) {
+		ctx = hr.WithWorkspaceApprovals(ctx)
+	}
 	result, err := a.handle(ctx, method, raw)
 	return result, a.mapAgentError(err)
 }
@@ -295,6 +302,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 			(!bridge || clientDF["runtimeStatusBridge"] == true)
 		httpMCP, sseMCP := a.service.MCPCapabilities()
 		response := map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "deerflow-go", "title": "DeerFlow Go Harness", "version": "0.1.0-dev"}, "authMethods": []any{}, "agentCapabilities": map[string]any{"loadSession": true, "promptCapabilities": map[string]bool{"image": a.service.ImageInputEnabled(), "audio": a.service.AudioInputEnabled(), "embeddedContext": a.service.Assets != nil}, "mcpCapabilities": map[string]bool{"http": httpMCP, "sse": sseMCP}, "sessionCapabilities": map[string]any{"additionalDirectories": map[string]any{}, "list": map[string]any{}, "close": map[string]any{}, "resume": map[string]any{}, "delete": map[string]any{}}}, "_meta": map[string]any{"deerflow": map[string]any{"toolReceipts": receiptCapabilities(), "history": map[string]any{"version": 1, "listMethod": historyListMethod}, "artifacts": map[string]any{"version": 1, "listMethod": listArtifactsMethod}}}}
+		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["team"] = teamMethods
 		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["goals"] = map[string]any{"version": 1, "command": "/goal", "maxAutoContinuations": 3}
 		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["sessionBudget"] = sessionBudgetCapabilities()
 		response["_meta"].(map[string]any)["deerflow"].(map[string]any)["v2Submission"] = map[string]int{"version": 1}
@@ -342,6 +350,8 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		return nil, rpcError(protocol.InvalidRequest, "initialize must complete first")
 	}
 	switch method {
+	case teamCapabilities, teamResolve, teamBind, teamBinding, teamDiscard:
+		return a.teamRequest(ctx, method, raw)
 	case lookupPromptMethod:
 		return a.lookupPrompt(ctx, raw)
 	case syncSessionMethod:
@@ -396,7 +406,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
-		x, err := a.service.NewSession(ctx, a.owner, req.Cwd, servers...)
+		x, err := a.createSession(ctx, raw, req.Cwd, servers, len(dirs))
 		if err != nil {
 			return nil, err
 		}
@@ -435,6 +445,9 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		}
 		servers, err := a.mcpServers(raw, method == "session/resume")
 		if err != nil {
+			return nil, err
+		}
+		if err = a.checkTeamAttachment(ctx, raw, sessionID, servers, len(dirs)); err != nil {
 			return nil, err
 		}
 		x, err := a.service.Load(ctx, a.owner, sessionID, cwd, method == "session/load", a.replayEmitter(), servers...)
@@ -596,6 +609,9 @@ func (a *Agent) sessionResponse(x harness.Session, includeID bool, replayThrough
 	r["configOptions"] = a.service.ConfigOptions(x)
 	if includeID {
 		r["sessionId"] = x.ID
+		if x.Team != nil {
+			r["_meta"] = map[string]any{"deerflow": map[string]any{"teamSession": teamSessionMeta(x)}}
+		}
 	} else if a.v2Bridge.Load() {
 		info := map[string]any{"sessionUpdate": "session_info_update", "updatedAt": x.UpdatedAt.Format(time.RFC3339Nano)}
 		// A resume snapshot can update the timestamp without replacing a client's local title.
@@ -915,9 +931,24 @@ func (a *Agent) enrollApprovedTool(ctx context.Context, p harness.PermissionRequ
 }
 
 func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionRequest, enrollmentOnly bool) (harness.PermissionDecision, error) {
-	options := []map[string]string{{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow identical calls in this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject identical calls in this session", "kind": "reject_always"}}
 	call := map[string]any{"toolCallId": p.ToolCallID, "title": p.ToolName, "status": "pending", "rawInput": p.Arguments}
-	meta := map[string]any{"approvalId": p.ID, "configVersion": p.ConfigVersion}
+	meta := map[string]any{"approvalId": p.ID, "configVersion": p.ConfigVersion, "executionRunId": p.RunID, "toolCallId": p.ToolCallID, "operation": p.ToolName, "trustedBuiltin": p.TrustedBuiltin, "requiresHuman": p.RequiresHuman, "argumentsDigest": teamHash(p.Arguments)}
+	if p.SessionID != "" && a.service != nil && a.service.Store != nil {
+		x, err := a.service.Store.Session(ctx, p.SessionID)
+		if err != nil {
+			return harness.RejectOnce, err
+		}
+		if x.Team != nil {
+			meta["bindingId"], meta["resourceIdentity"] = x.Team.BindingID, x.Team.ResourceIdentity
+			if p.TrustedBuiltin {
+				target, version, err := hr.TeamTarget(x, p)
+				if err != nil {
+					return harness.RejectOnce, nil
+				}
+				meta["normalizedTarget"], meta["expectedFileVersion"] = target, version
+			}
+		}
+	}
 	if p.MCPServer != "" && p.MCPTool != "" {
 		meta["mcpServer"], meta["mcpTool"] = p.MCPServer, p.MCPTool
 	}
@@ -944,17 +975,40 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 	if enrollmentOnly && enrollment == nil {
 		return harness.AllowOnce, nil
 	}
-	if p.OnceOnly || explicit || enrollment != nil {
-		options = []map[string]string{options[0], options[2]}
+	allow := map[string]string{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}
+	reject := map[string]string{"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}
+	options := []map[string]string{allow, reject}
+	refresh := p.CanRefreshSecrets && !p.OnceOnly && explicit && enrollment == nil && !enrollmentOnly
+	if !p.OnceOnly && !explicit && enrollment == nil {
+		options = []map[string]string{
+			allow, {"optionId": "allow_always", "name": "Allow identical calls in this session", "kind": "allow_always"},
+			reject, {"optionId": "reject_always", "name": "Reject identical calls in this session", "kind": "reject_always"},
+		}
+	} else if refresh {
+		options = []map[string]string{allow, {
+			"optionId": string(harness.AllowSecretRefresh), "kind": "allow_always",
+			"name": "Allow this tool to update only the same bound secrets across commands in this session",
+		}, reject}
+	}
+	if p.CanRememberWorkspace && !p.OnceOnly && enrollment == nil && !enrollmentOnly && (!explicit || refresh) {
+		id, name := harness.AllowWorkspace, "Allow identical calls in this workspace across sessions and restarts"
+		if refresh {
+			id, name = harness.AllowWorkspaceSecretRefresh, "Allow this tool to update only the same bound secrets across commands, sessions and restarts in this workspace"
+		}
+		// Keep the session-only choice first for clients that select by kind.
+		options = slices.Insert(options, 2, map[string]string{"optionId": string(id), "kind": "allow_always", "name": name})
 	}
 	if explicit || enrollment != nil {
 		detail := "本次凭据授权 · " + p.ToolName + "\n"
+		if refresh {
+			detail = "命令请求写回密钥库 · " + p.ToolName + "\n"
+		}
 		if enrollment != nil {
 			detail = "填写本次调用缺少的服务凭据 · " + p.ToolName + "\n"
 		}
 		if scope := p.CredentialScope; scope != nil {
-			options[0]["name"] = "允许本次"
-			options[1]["name"] = "拒绝本次"
+			allow["name"] = "允许本次"
+			reject["name"] = "拒绝本次"
 			detail += "调用方  " + scope.Consumer + "\n服务  " + scope.Service + "\n账号别名  " + scope.Account + "\n"
 		} else if p.CredentialTarget != "" {
 			detail += "服务  " + p.CredentialTarget + "\n"
@@ -1006,13 +1060,10 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 			return harness.RejectOnce, err
 		}
 	}
-	if (p.OnceOnly || explicit || enrollment != nil) && (decision == harness.AllowAlways || decision == harness.RejectAlways) {
-		return harness.RejectOnce, harness.ErrPermissionDenied
+	for _, option := range options {
+		if option["optionId"] == response.Outcome.OptionID {
+			return decision, nil
+		}
 	}
-	switch decision {
-	case harness.AllowOnce, harness.AllowAlways, harness.RejectOnce, harness.RejectAlways:
-		return decision, nil
-	default:
-		return harness.RejectOnce, fmt.Errorf("unknown permission option")
-	}
+	return harness.RejectOnce, harness.ErrPermissionDenied
 }

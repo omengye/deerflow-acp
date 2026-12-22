@@ -29,7 +29,7 @@ func TestMigratedWorkspaceOperationsAndBoundaries(t *testing.T) {
 	for _, name := range []string{"ls", "read_file", "glob", "grep", "write_file", "str_replace", "move_path", "delete_path"} {
 		configs = append(configs, harness.BuiltinToolConfig{Name: name})
 	}
-	items, closeTools, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{CWD: cwd}}, configs)
+	items, closeTools, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{CWD: cwd}}, configs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestMigratedWorkspaceOperationsAndBoundaries(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cwd, "moved")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	readOnly, cleanup, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{CWD: cwd, Mode: "plan"}}, configs)
+	readOnly, cleanup, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{CWD: cwd, Mode: "plan"}}, configs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestMigratedWorkspaceSymlinkMutationBoundary(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(cwd, "link")); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, []harness.BuiltinToolConfig{{Name: "delete_path"}})
+	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, []harness.BuiltinToolConfig{{Name: "delete_path"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestWorkspacePreMutationRejectionsCarryEvidence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "existing.txt"), []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, []harness.BuiltinToolConfig{{Name: "write_file"}, {Name: "str_replace"}, {Name: "move_path"}, {Name: "delete_path"}})
+	items, cleanup, err := ConfiguredWorkspaceFactory(context.Background(), harness.RunRequest{Session: harness.Session{CWD: cwd}}, []harness.BuiltinToolConfig{{Name: "write_file"}, {Name: "str_replace"}, {Name: "move_path"}, {Name: "delete_path"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,7 @@ func TestAdditionalWorkspaceRootsProtectPrimaryAndReturnReadablePaths(t *testing
 	ctx := roots.Context(context.Background())
 
 	configs := []harness.BuiltinToolConfig{{Name: "ls"}, {Name: "read_file"}, {Name: "glob"}, {Name: "grep"}, {Name: "move_path"}, {Name: "delete_path"}}
-	items, closeTools, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{ID: "sess-1", CWD: cwd}}, configs)
+	items, closeTools, err := ConfiguredWorkspaceFactory(ctx, harness.RunRequest{Session: harness.Session{ID: "sess-1", CWD: cwd}}, configs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

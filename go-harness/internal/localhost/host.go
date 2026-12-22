@@ -314,10 +314,17 @@ func (h *Host) handle(conn net.Conn) {
 		_ = conn.SetDeadline(time.Time{})
 		// The reader may already contain an ACP frame sent in the handshake
 		// packet. Passing conn directly would silently discard those bytes.
-		_ = h.cfg.ServeACP(h.ctx, bufferedConnection{Reader: reader, Closer: conn}, conn)
+		_ = h.cfg.ServeACP(context.WithValue(h.ctx, localACPKey{}, true), bufferedConnection{Reader: reader, Closer: conn}, conn)
 	default:
 		_, _ = io.WriteString(conn, "ERROR unsupported-command\n")
 	}
+}
+
+type localACPKey struct{}
+
+// AuthenticatedACP identifies connections admitted by the local token handshake.
+func AuthenticatedACP(ctx context.Context) bool {
+	return ctx.Value(localACPKey{}) == true
 }
 
 type bufferedConnection struct {

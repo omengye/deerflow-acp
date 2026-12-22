@@ -44,9 +44,6 @@ func newExecutionFixture(t *testing.T) *executionFixture {
 	t.Helper()
 	ctx := context.Background()
 	service := newSessionTestService(t)
-	if err := migrateExecutions(ctx, service.Store.db); err != nil {
-		t.Fatal(err)
-	}
 	x, err := service.NewSession(ctx, "owner", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +313,37 @@ func TestExecutionDisconnectRevokesGrantAndRequiresFreshAuthorization(t *testing
 	}
 	fresh := f.grant(t, next)
 	mustExecutionTx(t, f, func(tx *sql.Tx) error { return f.dispatch(tx, next, fresh) })
+}
+
+func TestExecutionResumeIntentDoesNotConsumeCheckpoint(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%t", advanced), func(t *testing.T) {
+			f := newExecutionFixture(t)
+			ctx := t.Context()
+			appendEvent := func(kind string) {
+				t.Helper()
+				if _, err := f.s.db.ExecContext(ctx, `INSERT INTO eino_session_events(session_id,event_id,kind,payload) VALUES(?,?,?,'{}')`, f.req.Session.ID, NewID(), kind); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendEvent("session.status_idle")
+			f.pending(t)
+			waiting := f.suspend(t)
+			appendEvent("x.resume.request_started")
+			if advanced {
+				appendEvent("session.status_running")
+			}
+			// Even multiple abandoned requests must never mask an intervening write.
+			appendEvent("x.resume.request_started")
+			err := executionTx(ctx, f.s, func(tx *sql.Tx) error {
+				_, err := f.s.ClaimExecutionResumeTx(ctx, tx, f.req.Session.ID, "new", harness.ResumeExecutionRequest{RunID: f.req.RunID, ExpectedVersion: waiting.Version}, NewID())
+				return err
+			})
+			if advanced && !errors.Is(err, harness.ErrExecutionUnresumable) || !advanced && err != nil {
+				t.Fatalf("running=%t, claim error %v", advanced, err)
+			}
+		})
+	}
 }
 
 func TestExecutionResumeRejectsCheckpointInputNativeAndReceiptDrift(t *testing.T) {
