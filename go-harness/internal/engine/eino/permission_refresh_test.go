@@ -34,7 +34,7 @@ func TestPermissionRefreshRestrictsInitialAndCachedCommand(t *testing.T) {
 		`{"script":"two","secrets":{"AUTH":"TOKEN"},"secret_out":true,"timeout_seconds":5}`,
 		`{"script":"three","secrets":{"AUTH":"TOKEN"},"secret_out":true}`,
 	}
-	s, x, db := runtimeWithDurableInteractionMode(t, permissionScript("execute", args), &receiptEffectTool{}, false, harness.PermissionModeDangerous)
+	s, x, db := runtimeWithDurableInteractionMode(t, permissionScript("execute", args), &receiptEffectTool{}, false, harness.PermissionModeAuto)
 	vault, err := secrets.Open(ctx, db.DB(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestPermissionRefreshRestrictsInitialAndCachedCommand(t *testing.T) {
 	cfg := &s.Engine.(*Engine).config
 	cfg.Secrets = vault
 	cfg.Tools[0] = command
-	if _, err = s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err = s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}
 	for i, script := range []string{"one", "two"} {

@@ -73,6 +73,7 @@ func TestACPExecutionDisconnectResumeAndCancel(t *testing.T) {
 			}))
 			defer provider.Close()
 			f := newFixture(t, nil)
+			f.service.PermissionMode = harness.PermissionModeAsk
 			ctx := context.Background()
 			ledger, err := budget.New(f.db.DB(), budget.Config{})
 			if err != nil {

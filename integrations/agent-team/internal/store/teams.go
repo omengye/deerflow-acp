@@ -33,7 +33,7 @@ type TeamOptions struct {
 var roleName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 func validateMember(m team.Member) error {
-	if m.Role != "" && !roleName.MatchString(m.Role) || m.Slot != "" && !roleName.MatchString(m.Slot) || !slices.Contains([]string{"lead", "worker", "reviewer"}, m.Seat) || !slices.Contains([]string{"", "allow_always", "ask", "deny"}, m.Permission) {
+	if m.Role != "" && !roleName.MatchString(m.Role) || m.Slot != "" && !roleName.MatchString(m.Slot) || !slices.Contains([]string{"lead", "worker", "reviewer"}, m.Seat) || !slices.Contains([]string{"", "ask", "auto", "full_access", "deny"}, m.Permission) {
 		return team.Invalid("invalid role, slot, seat or permission")
 	}
 	for _, x := range []string{m.Model, m.ReasoningEffort} {

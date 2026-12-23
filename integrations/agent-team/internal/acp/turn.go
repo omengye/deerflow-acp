@@ -63,6 +63,8 @@ type PermissionRequest struct {
 			MCPServer           string          `json:"mcpServer"`
 			MCPTool             string          `json:"mcpTool"`
 			TrustedBuiltin      bool            `json:"trustedBuiltin"`
+			CanRemember         bool            `json:"canRemember,omitempty"`
+			Risk                string          `json:"risk,omitempty"`
 			RequiresHuman       bool            `json:"requiresHuman"`
 			Operation           string          `json:"operation"`
 			NormalizedTarget    string          `json:"normalizedTarget"`

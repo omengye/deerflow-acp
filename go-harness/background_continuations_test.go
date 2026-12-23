@@ -178,7 +178,7 @@ func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool,
 	if siblings {
 		count++
 	}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeDangerous,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}},
 		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{AutoContinue: &automatic, MaxDepth: &depth, MaxTasksPerRoot: &count, MaxConcurrent: &concurrent, CustomAgents: map[string]harness.AgentConfig{
 			"parent": {Description: "parent", SystemPrompt: "PINNED_PARENT_POLICY", Model: "parent", DelegateTo: []string{"leaf"}},
 			"leaf":   {Description: "leaf", SystemPrompt: "Leaf", Model: "leaf", Tools: []string{}},

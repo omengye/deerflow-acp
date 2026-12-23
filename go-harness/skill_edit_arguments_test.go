@@ -23,7 +23,7 @@ func TestInstalledSkillEditReferenceNameRecovery(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeAuto
 			path := filepath.Join(workspace, "skills", "research", "guide.txt")
 			var calls, approvals atomic.Int32
 			var editID string

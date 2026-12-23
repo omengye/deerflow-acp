@@ -190,7 +190,7 @@ func (s *Service) NewManagedSession(ctx context.Context, owner, cwd string, mana
 	if err != nil {
 		return x, err
 	}
-	x.ApprovalMode = harness.ApprovalAsk
+	x.ApprovalMode = s.PermissionMode.DefaultApproval()
 	x.Subagents = s.Settings.EnableSubagents && s.Settings.DefaultSubagents
 	x.ConfigVersion = 1
 	if managed != nil {
@@ -415,6 +415,9 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		return harness.RunResult{}, err
 	}
 	defer releaseSlot()
+	if err = s.checkAutomation(ctx, x); err != nil {
+		return harness.RunResult{}, err
+	}
 	if err = s.validateSessionRole(x); err != nil {
 		return harness.RunResult{}, err
 	}
@@ -644,4 +647,23 @@ func resolveToolPermission(ctx context.Context, p harness.PermissionRequest, dec
 		}
 	}
 	return decision, nil
+}
+
+func (s *Service) checkAutomation(ctx context.Context, x harness.Session) error {
+	if x.AutomationScope == "" {
+		return nil
+	}
+	return withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
+		return s.Store.checkAutomationTx(ctx, tx, x)
+	})
+}
+
+func (s *Store) checkAutomationTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
+	if x.AutomationScope == "" {
+		return nil
+	}
+	if s.CheckAutomationTx == nil {
+		return harness.ErrPermissionDenied
+	}
+	return s.CheckAutomationTx(ctx, tx, x)
 }

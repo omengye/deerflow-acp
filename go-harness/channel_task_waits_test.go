@@ -34,7 +34,7 @@ func testChannelTaskWaitFinishesOnce(t *testing.T, plugin string, owners []strin
 			f := automaticUpdatesFixture(t, false, gate)
 			defer releaseChild()
 			d := setupChannelPluginFixture(t, f.c, f.sess.CWD, plugin)
-			if _, err := f.c.channels.SetPermissions(f.ctx, d.Instance, d.Revision, harness.ApprovalAllowAlways); err != nil {
+			if _, err := f.c.channels.SetPermissions(f.ctx, d.Instance, d.Revision, harness.ApprovalFullAccess); err != nil {
 				t.Fatal(err)
 			}
 			db := f.c.store.DB()
@@ -47,7 +47,7 @@ func testChannelTaskWaitFinishesOnce(t *testing.T, plugin string, owners []strin
 VALUES(?,?,'question',?,?,'reply-token','delegate then write','queued','final-answer',?,1)`, d.Instance, d.Account, d.Conversation, d.Sender, d.Workspace); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = tx.Exec(`INSERT INTO harness_channel_admissions VALUES(?,?,'question',?)`, d.Instance, d.Account, harness.ApprovalAllowAlways); err != nil {
+			if _, err = tx.Exec(`INSERT INTO harness_channel_admissions VALUES(?,?,'question',?)`, d.Instance, d.Account, harness.ApprovalFullAccess); err != nil {
 				t.Fatal(err)
 			}
 			if err = tx.Commit(); err != nil {
@@ -116,7 +116,8 @@ VALUES(?,?,'question',?,?,'reply-token','delegate then write','queued','final-an
 			if owner == "permission_changed" {
 				var busy *channels.UserError
 				for {
-					_, err = f.c.channels.SetPermissions(f.ctx, d.Instance, d.Revision+1, harness.ApprovalReadOnly)
+					readOnly := true
+					_, err = f.c.channels.UpdatePermissions(f.ctx, d.Instance, d.Revision+1, channels.PermissionUpdate{Approval: harness.ApprovalAuto, ReadOnly: &readOnly})
 					if err == nil {
 						break
 					}
@@ -189,7 +190,7 @@ VALUES(?,?,'question',?,?,'reply-token','delegate then write','queued','final-an
 	}
 }
 
-func TestGlobalSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
+func TestAutoSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
 	gate := make(chan struct{})
 	releaseChild := sync.OnceFunc(func() { close(gate) })
 	f := automaticUpdatesFixture(t, false, gate)
@@ -200,9 +201,9 @@ func TestGlobalSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Session created under global policy (ApprovalMode == "ask" or "global")
-	// resumed under FullAccess ("allow_always") must allow task wait continuation.
-	x.ApprovalMode = harness.ApprovalGlobal
+	// A session created under Auto
+	// resumed under FullAccess ("full_access") must allow task wait continuation.
+	x.ApprovalMode = harness.ApprovalAuto
 	if err = f.c.service.Store.SaveConfig(f.ctx, x); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestGlobalSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
 	blocked, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
 		SessionID: x.ID,
 		RunID:     "run-wait",
-		Approval:  harness.ApprovalReadOnly,
+		Approval:  "read_only:" + harness.ApprovalAuto,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -240,7 +241,7 @@ func TestGlobalSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
 	out, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
 		SessionID: x.ID,
 		RunID:     "run-wait",
-		Approval:  harness.ApprovalAllowAlways,
+		Approval:  harness.ApprovalFullAccess,
 	})
 	if err != nil {
 		t.Fatal(err)

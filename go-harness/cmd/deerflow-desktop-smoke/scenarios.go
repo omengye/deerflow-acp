@@ -244,7 +244,7 @@ func history(requests []obj, marker string, prior bool) obj {
 func (s *smoke) startChat(session string, cursor any) (string, any) {
 	runtime := uuid()
 	marker := "smoke-turn-" + runtime
-	need(s.waku.rpc(obj{"type": "start", "options": s.options("ask", "smoke-local", cursor)}, session, runtime)["type"] == "started", "chat runtime did not start")
+	need(s.waku.rpc(obj{"type": "start", "options": s.options("auto", "smoke-local", cursor)}, session, runtime)["type"] == "started", "chat runtime did not start")
 	actual := s.waku.event(runtime, "connected", nil, nil)
 	if cursor != nil {
 		need(string(jsonBytes(actual)) == string(jsonBytes(cursor)), "reconnect changed native session")
@@ -344,7 +344,7 @@ func (s *smoke) startApproval(session string, cursor any) (string, any) {
 	if mode == nil {
 		mode = s.waku.event(runtime, "toolApprovalChanged", nil, nil)
 	}
-	expected := "allow_always"
+	expected := "full_access"
 	if cursor != nil {
 		expected = "ask"
 	}
@@ -493,20 +493,14 @@ func (s *smoke) run() {
 	approvalRuntime, approvalCursor := s.startApproval(approvalSession, nil)
 	s.writeTurn(approvalSession, approvalRuntime, "full-access.txt", "", "", false, false)
 	s.toolFailureQuestion(approvalSession, approvalRuntime)
-	s.secretRefreshApproval(approvalSession, approvalRuntime, false)
+	s.checkApprovalModes(approvalSession, approvalRuntime)
 	s.setApproval(approvalSession, approvalRuntime, "ask")
 	s.cancelThenChat(approvalSession, approvalRuntime)
 	s.writeTurn(approvalSession, approvalRuntime, "ask-rejected.txt", "reject_once", "", false, false)
 	s.writeTurn(approvalSession, approvalRuntime, "ask-allowed-once.txt", "allow_once", "", false, false)
-	allowed := s.writeTurn(approvalSession, approvalRuntime, "ask-allowed-always.txt", "allow_always", "", false, false)
-	s.writeTurn(approvalSession, approvalRuntime, "ask-allowed-always.txt", "", allowed, false, false)
-	s.setApproval(approvalSession, approvalRuntime, "ask")
-	s.writeTurn(approvalSession, approvalRuntime, "ask-allowed-always.txt", "reject_once", allowed, false, false)
-	rejected := s.writeTurn(approvalSession, approvalRuntime, "ask-rejected-always.txt", "reject_always", "", false, false)
-	s.writeTurn(approvalSession, approvalRuntime, "ask-rejected-always.txt", "", rejected, true, false)
-	s.setApproval(approvalSession, approvalRuntime, "ask")
-	s.writeTurn(approvalSession, approvalRuntime, "ask-rejected-always.txt", "allow_once", rejected, false, false)
-	s.log("Explicit Ask clears allow-always and reject-always caches", obj{})
+	allowed := s.writeTurn(approvalSession, approvalRuntime, "ask-repeat.txt", "allow_once", "", false, false)
+	s.writeTurn(approvalSession, approvalRuntime, "ask-repeat.txt", "reject_once", allowed, false, false)
+	s.log("Ask confirms identical operations independently", obj{})
 	changed := clone(saved)
 	object(array(changed["models"])[0])["display_name"] = "Applied smoke model"
 	applied := w.deerflow("save-and-apply", changed)
@@ -573,6 +567,7 @@ func (s *smoke) run() {
 	s.textAttachment(session, current, false)
 	w.rpc(obj{"type": "closeSession"}, session, current)
 	approvalRuntime, _ = s.startApproval(approvalSession, approvalCursor)
+	s.checkRestoredApproval(approvalSession, approvalRuntime)
 	s.writeTurn(approvalSession, approvalRuntime, "restored-ask-rejected.txt", "reject_once", "", false, true)
 	w.rpc(obj{"type": "closeSession"}, approvalSession, approvalRuntime)
 	after.process.stop()

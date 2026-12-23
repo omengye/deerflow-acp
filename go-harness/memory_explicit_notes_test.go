@@ -29,7 +29,7 @@ func TestExplicitNoteLifecycleThroughTool(t *testing.T) {
 	}
 	var current atomic.Int32
 	var called atomic.Bool
-	c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+	c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeFullAccess}, func(w http.ResponseWriter, r *http.Request) {
 		v := turns[current.Load()]
 		if v.tool != "" && !called.Swap(true) {
 			args := map[string]any{"scope": v.scope, "key": v.key, "category": v.category, "evidence": v.quote, "evidence_source": v.source, "expected_revision": v.rev}

@@ -93,7 +93,7 @@ func TestMCPModelDefinitionsAndOriginalNameDispatch(t *testing.T) {
 				}
 				return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: fmt.Sprintf("call-%d", step), Type: "function", Function: schema.FunctionCall{Name: name, Arguments: args}}}}}), nil
 			}
-			engine := newTestEngine(t, Config{ChatModel: fake, Model: "fixture", MaxIterations: 4, PermissionMode: harness.PermissionModeDangerous, ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
+			engine := newTestEngine(t, Config{ChatModel: fake, Model: "fixture", MaxIterations: 4, PermissionMode: harness.PermissionModeAuto, ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
 				return RunExtensions{MCP: lease, MCPExposure: "auto"}, nil
 			}})
 			_, err = engine.Run(ctx, req, func(context.Context, harness.RunEvent) error { return nil }, func(_ context.Context, r harness.PermissionRequest) (harness.PermissionDecision, error) {

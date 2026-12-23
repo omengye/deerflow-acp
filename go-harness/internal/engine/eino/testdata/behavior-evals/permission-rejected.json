@@ -2,7 +2,7 @@
   "name": "permission-rejected",
   "category": "permissions",
   "description": "A rejected permission prevents the effect and tells the model, which ends the turn normally.",
-  "permissionMode": "all",
+  "permissionMode": "ask",
   "tools": [
     {
       "name": "delete_files",

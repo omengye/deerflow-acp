@@ -15,7 +15,7 @@ func ExplicitApproval(p PermissionRequest) bool {
 // ExplicitApprovalForSession allows a Full Access session to use named vault
 // secrets at dispatch. Write-back and destructive operations keep their review.
 func ExplicitApprovalForSession(session Session, p PermissionRequest) bool {
-	allowNamedReads := session.ApprovalMode == ApprovalAllowAlways && session.Mode != "plan"
+	allowNamedReads := session.ApprovalMode == ApprovalFullAccess && session.Mode != "plan"
 	return ExplicitSkillEditApproval(p) || explicitSecretApproval(p, allowNamedReads)
 }
 

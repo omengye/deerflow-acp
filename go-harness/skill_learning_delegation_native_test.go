@@ -37,7 +37,7 @@ func TestSkillLearningNativeDelegatedPipelineAutomaticReviewAndPublication(t *te
 			}
 			cfg.Provider, cfg.Model, cfg.APIKey, cfg.BaseURL = "openai", "foreground", "fixture-only", server.URL+"/v1"
 			cfg.DisableSubagents, cfg.BackgroundWorkers = false, 1
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeFullAccess
 			cfg.ToolPolicy.Allowlist = []string{"task", "background_agent", "skill", "read_file"}
 			cfg.ModelRoutes = map[string]harness.ModelRoute{"worker": route("child")}
 			cfg.ModelOutputLimits = fixtureModelOutputLimits(512, cfg.Model, "worker")

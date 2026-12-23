@@ -3,14 +3,17 @@ package harness
 // SessionSelection stores the user's choices separately from the resolved
 // Session.Model and Session.ReasoningEffort. It never contains a system prompt.
 type SessionSelection struct {
-	Role           string       `json:"role,omitempty"`
-	RoleRevision   string       `json:"roleRevision,omitempty"`
-	ModelOverride  string       `json:"modelOverride,omitempty"`
-	EffortOverride string       `json:"effortOverride,omitempty"`
-	ModelSource    string       `json:"modelSource,omitempty"`
-	EffortSource   string       `json:"effortSource,omitempty"`
-	RouteRevision  string       `json:"routeRevision,omitempty"`
-	Team           *TeamBinding `json:"team,omitempty"`
+	// AutomationScope is pinned by the host, never by the model or ACP client.
+	AutomationScope string       `json:"automationScope,omitempty"`
+	ReadOnly        bool         `json:"readOnly,omitempty"`
+	Role            string       `json:"role,omitempty"`
+	RoleRevision    string       `json:"roleRevision,omitempty"`
+	ModelOverride   string       `json:"modelOverride,omitempty"`
+	EffortOverride  string       `json:"effortOverride,omitempty"`
+	ModelSource     string       `json:"modelSource,omitempty"`
+	EffortSource    string       `json:"effortSource,omitempty"`
+	RouteRevision   string       `json:"routeRevision,omitempty"`
+	Team            *TeamBinding `json:"team,omitempty"`
 }
 
 type TeamBinding struct {

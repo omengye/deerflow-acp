@@ -12,8 +12,7 @@ type ToolArgumentPreparer interface {
 	PrepareToolArguments(context.Context, string) (string, error)
 }
 
-// ExplicitSkillEditApproval cannot be disabled by broad session/deployment
-// grants. Invalid arguments fail closed as requiring explicit confirmation.
+// ExplicitSkillEditApproval marks changes to an installed skill as high risk.
 func ExplicitSkillEditApproval(p PermissionRequest) bool {
 	if p.ToolName != "skill_edit" {
 		return false

@@ -66,7 +66,7 @@ func TestACPForegroundSteeringAfterToolApproval(t *testing.T) {
 	limits := harness.BudgetLimits{MaxModelCalls: 4, MaxToolCalls: 4, MaxTokens: 100000}
 	client, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture"),
-		APIKey:            "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeDangerous})
+		APIKey:            "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAsk})
 	if err != nil {
 		t.Fatal(err)
 	}

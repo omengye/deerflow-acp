@@ -204,7 +204,10 @@ func nativeCLIFlow(t *testing.T, scenario string) {
 	defer model.Close()
 	write(yaml, `config_version: eino-harness-v1
 local_acp:
-  permission_mode: dangerous
+  permission_mode: auto
+  permission_rules:
+    - action: ask
+      tool: str_replace
   session_cleanup_enabled: false
 models:
   - name: fixture
@@ -257,7 +260,7 @@ config = %q
 runtime_dir = %q
 data_dir = %q
 workspace = %q
-permission = "ask"
+permission = "auto"
 start_timeout_seconds = 45
 `, filepath.Join(dir, "team.db"), cli, bridge, daemon, yaml, rt, data, ws))
 	defer func() { _ = exec.Command(bridge, "--stop-daemon", "--config", yaml, "--runtime-dir", rt).Run() }()

@@ -69,7 +69,7 @@ func TestGoOpenCLIPermissionAndVisibility(t *testing.T) {
 				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
 			}))
 			defer provider.Close()
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, HostToolsAllowed: scenario != "disabled", BuiltinTools: []harness.BuiltinToolConfig{{Name: "host_opencli", Executable: exe, AllowedSites: []string{"web"}}}, PermissionMode: harness.PermissionModeDangerous}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, HostToolsAllowed: scenario != "disabled", BuiltinTools: []harness.BuiltinToolConfig{{Name: "host_opencli", Executable: exe, AllowedSites: []string{"web"}}}, PermissionMode: harness.PermissionModeAuto}
 			if scenario == "denied_by_host" {
 				cfg.ToolPolicy.Denylist = []string{"host_opencli"}
 			}
@@ -88,7 +88,7 @@ func TestGoOpenCLIPermissionAndVisibility(t *testing.T) {
 				}
 			}
 			if scenario == "read_only" {
-				if _, err := client.SetConfigOption(context.Background(), session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+				if err := client.service.SetAutomationApproval(context.Background(), client.owner, session.ID, "task:"+session.ID, harness.ApprovalAuto, true); err != nil {
 					t.Fatal(err)
 				}
 			}

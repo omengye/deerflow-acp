@@ -66,7 +66,7 @@ func TestTextAttachmentNativeToolRoundTripAndReopen(t *testing.T) {
 		fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
 	}))
 	defer provider.Close()
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeDangerous}
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeAuto}
 	ctx := context.Background()
 	client, err := Open(ctx, cfg)
 	if err != nil {
@@ -77,7 +77,7 @@ func TestTextAttachmentNativeToolRoundTripAndReopen(t *testing.T) {
 		_ = client.Close()
 		t.Fatal(err)
 	}
-	if _, err = client.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = client.SetMode(ctx, x.ID, "plan"); err != nil {
 		_ = client.Close()
 		t.Fatal(err)
 	}

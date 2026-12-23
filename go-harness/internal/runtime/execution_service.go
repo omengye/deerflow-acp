@@ -510,6 +510,9 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 	if err != nil {
 		return
 	}
+	if err = s.checkAutomation(ctx, config); err != nil {
+		return
+	}
 	if err = s.validateSessionRole(config); err != nil {
 		return
 	}

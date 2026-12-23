@@ -122,7 +122,7 @@ func Defaults() Config {
 	c.Deerflow.Protocol = "v2"
 	c.Deerflow.Workspace = "."
 	c.Deerflow.Timeout = 120
-	c.Deerflow.PermissionPolicy = "deny"
+	c.Deerflow.PermissionPolicy = "auto"
 	c.Adapter.ReceiveMode = "auto"
 	c.Adapter.PollInterval = 4
 	c.Adapter.MaxPages = 20
@@ -340,11 +340,11 @@ func (c *Config) Validate(secret, auth string) error {
 	if c.Deerflow.Protocol != "v2" {
 		return errors.New("native Buzz adapter requires deerflow.protocol=v2 and the Rust deerflow-acp Bridge")
 	}
-	if c.Deerflow.PermissionPolicy != "deny" && c.Deerflow.PermissionPolicy != "allow_once" {
-		return errors.New("deerflow.permission_policy must be deny or allow_once")
+	if c.Deerflow.PermissionPolicy != "ask" && c.Deerflow.PermissionPolicy != "auto" && c.Deerflow.PermissionPolicy != "full_access" {
+		return errors.New("deerflow.permission_policy must be ask, auto or full_access")
 	}
-	if c.Deerflow.PermissionPolicy == "allow_once" && c.Buzz.AllowAnySender {
-		return errors.New("allow_once tool approval requires an explicit sender allowlist")
+	if c.Deerflow.PermissionPolicy != "ask" && c.Buzz.AllowAnySender {
+		return errors.New("automatic tool approval requires an explicit sender allowlist")
 	}
 	if c.Deerflow.ScheduleFullAccess && (c.Buzz.AllowAnySender || len(c.Buzz.AllowedPubkeys) == 0) {
 		return errors.New("schedule_full_access requires an explicit sender allowlist and allow_any_sender=false")

@@ -45,7 +45,7 @@ func newSkillRunTool(snapshot *skills.Snapshot, backend harness.CommandBackend, 
 func (t *skillRunTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 func (t *skillRunTool) authorized(ctx context.Context, name string) (string, error) {
-	if t.req.Session.Mode == "plan" || t.req.Session.ApprovalMode == harness.ApprovalReadOnly || compose.GetToolCallID(ctx) == "" {
+	if t.req.Session.Mode == "plan" || t.req.Session.IsReadOnly() || compose.GetToolCallID(ctx) == "" {
 		return "", harness.ErrPermissionDenied
 	}
 	scope, ok := budget.ScopeFromContext(ctx)

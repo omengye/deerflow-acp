@@ -6,4 +6,5 @@ max_active = 4
 description = "当前桌面的 DeerFlow daemon"
 desktop_root = ".."
 workspace = "../user-data/agent-team/workspace"
-permission = "ask"
+# Ceiling only. New conversations use Auto.
+permission = "full_access"

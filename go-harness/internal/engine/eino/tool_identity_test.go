@@ -44,7 +44,7 @@ func TestDangerousPolicyRequiresHostIdentityBeforeEffect(t *testing.T) {
 				}}
 				var effects, approvals atomic.Int32
 				underlying := &namedEffectTool{&receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "mutated", nil }}, name}
-				s, session, _ := runtimeWithDurableInteractionMode(t, fake, underlying, child, harness.PermissionModeDangerous)
+				s, session, _ := runtimeWithDurableInteractionMode(t, fake, underlying, child, harness.PermissionModeAuto)
 				result, err := s.Run(context.Background(), "owner", session.ID, []harness.Content{{Type: "text", Text: "inspect"}}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 					if p.TrustedBuiltin {
 						t.Errorf("external tool acquired native identity: %+v", p)
@@ -61,7 +61,7 @@ func TestDangerousPolicyRequiresHostIdentityBeforeEffect(t *testing.T) {
 }
 
 func TestPermissionContractBindsToolProvenance(t *testing.T) {
-	e := &Engine{config: Config{PermissionMode: harness.PermissionModeDangerous}}
+	e := &Engine{config: Config{PermissionMode: harness.PermissionModeAuto}}
 	a, err := e.executionContract(nil, nil, 0, map[string]bool{"read_file": true})
 	if err != nil {
 		t.Fatal(err)
@@ -78,13 +78,13 @@ func TestDirectSearchUpgradeChecksOnlyAffectedExecutions(t *testing.T) {
 		p.bindContract("role")
 		return p
 	}
-	for _, mode := range []harness.PermissionMode{harness.PermissionModeOff, harness.PermissionModeAll, harness.PermissionModeDangerous} {
+	for _, mode := range []harness.PermissionMode{harness.PermissionModeFullAccess, harness.PermissionModeAsk, harness.PermissionModeAuto} {
 		for _, builtin := range []bool{false, true} {
 			old := newAttempt()
 			for _, saved := range []string{old.Contract, old.resumeContracts[0]} {
 				next := newAttempt()
 				err := next.bindSearchPolicy(mode, builtin, saved)
-				if mode == harness.PermissionModeDangerous && builtin {
+				if mode == harness.PermissionModeAuto && builtin {
 					if !errors.Is(err, harness.ErrPinnedExecutionResourcesInvalid) {
 						t.Fatalf("expected outdated policy to end the run: %v", err)
 					}
@@ -114,7 +114,7 @@ func TestTrustedBuiltinPermissionRequiresMatchingIdentity(t *testing.T) {
 				}
 				return textStream("done"), nil
 			}}
-			s, session, _ := runtimeWithDurableInteractionMode(t, fake, underlying, false, harness.PermissionModeDangerous)
+			s, session, _ := runtimeWithDurableInteractionMode(t, fake, underlying, false, harness.PermissionModeAuto)
 			_, err := s.Run(context.Background(), "owner", session.ID, []harness.Content{{Type: "text", Text: "inspect"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 				approvals.Add(1)
 				return harness.RejectOnce, nil

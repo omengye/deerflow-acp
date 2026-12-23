@@ -133,13 +133,13 @@ func TestNativeTeamFileMatrix(t *testing.T) {
 			}
 			cfg, st := nativeFixture(t, "ok", extra)
 			p := cfg.Profiles["member"]
-			p.Permission = config.PermissionAlways
+			p.Permission = config.PermissionAuto
 			cfg.Profiles[p.Name] = p
 			yaml, err := os.ReadFile(p.Config)
 			if err != nil {
 				t.Fatal(err)
 			}
-			text := strings.Replace(string(yaml), "  permission_mode: dangerous", `  permission_mode: dangerous
+			text := strings.Replace(string(yaml), "  permission_mode: auto", `  permission_mode: auto
   permission_rules:
     - action: ask
       tool: write_file
@@ -154,7 +154,7 @@ func TestNativeTeamFileMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
-			tm, err := st.CreateTeam(ctx, "matrix", "Matrix", "", []store.NewMember{{Name: "A", Profile: p.Name, Permission: config.PermissionAlways}})
+			tm, err := st.CreateTeam(ctx, "matrix", "Matrix", "", []store.NewMember{{Name: "A", Profile: p.Name, Permission: config.PermissionFull}})
 			if err != nil {
 				cancel()
 				t.Fatal(err)
@@ -232,7 +232,7 @@ func TestNativeTeamFileMatrix(t *testing.T) {
 							t.Fatalf("job %v %s", err, j.Error)
 						}
 						if j.Status == team.StatusWaitingInput && j.Decision == "" {
-							if !tc.Human || prompted || !strings.Contains(j.Permission, `"requiresHuman":true`) {
+							if !tc.Human || prompted || !strings.Contains(j.Permission, `"risk":"high"`) {
 								t.Fatalf("unexpected approval: %s", tc.Name)
 							}
 							if _, err = os.Stat(target); !os.IsNotExist(err) {

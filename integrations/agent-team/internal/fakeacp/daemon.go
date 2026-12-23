@@ -965,7 +965,7 @@ func (r *Run) approvalMeta(op, server, tool string, path []string) map[string]an
 	defer r.d.mu.Unlock()
 	b := r.d.sessions[r.Session].binding
 	id := r.d.id("approval")
-	m := map[string]any{"bindingId": b.ID, "resourceIdentity": b.Resource, "approvalId": id, "executionRunId": r.ID, "configVersion": b.Version, "toolCallId": "call" + id, "operation": op, "argumentsDigest": "args" + id, "trustedBuiltin": server == "", "mcpServer": server, "mcpTool": tool}
+	m := map[string]any{"risk": "low", "bindingId": b.ID, "resourceIdentity": b.Resource, "approvalId": id, "executionRunId": r.ID, "configVersion": b.Version, "toolCallId": "call" + id, "operation": op, "argumentsDigest": "args" + id, "trustedBuiltin": server == "", "mcpServer": server, "mcpTool": tool}
 	if len(path) > 0 {
 		m["normalizedTarget"] = path[0]
 		m["expectedFileVersion"] = "v1"

@@ -17,7 +17,7 @@ func TestLoginWaitsPreserveAttemptAndBindingEnablesFullAccess(t *testing.T) {
 	if err := m.persist(ctx, i); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err == nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err == nil {
 		t.Fatal("Full Access was granted before account binding")
 	}
 	polls, starts := 0, 0
@@ -58,7 +58,7 @@ func TestLoginWaitsPreserveAttemptAndBindingEnablesFullAccess(t *testing.T) {
 	if i.auth.Owner != "owner" || i.login != "" || fullAccessAuthorized(i.cfg, i.auth) {
 		t.Fatal("login did not bind the account independently of Full Access")
 	}
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal("bound account cannot authorize Full Access", err)
 	}
 	if !fullAccessAuthorized(i.cfg, i.auth) {

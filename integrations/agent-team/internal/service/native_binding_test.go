@@ -33,7 +33,7 @@ func TestNativeTeamManagedBinding(t *testing.T) {
 				}
 			}
 			daemonConfig := filepath.Join(dir, "config.yaml")
-			yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: dangerous\n  session_cleanup_enabled: false\n" +
+			yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: auto\n  session_cleanup_enabled: false\n" +
 				"models:\n  - name: fixture\n    provider: openai\n    model: fixture\n    api_key: fixture-only-key\n    base_url: " + model.URL + "/v1\n    context_window: 131072\n" +
 				"default_model: fixture\nsubagents:\n  enabled: false\n  custom_agents:\n    verifier:\n      description: Check files\n      usage: team_only\n      system_prompt: Verify files\n      tools: [read_file]\n      skills: []\nskills:\n  enabled: false\nsummarization:\n  enabled: false\nmemory:\n  enabled: false\n"
 			if err := os.WriteFile(daemonConfig, []byte(yaml), 0o600); err != nil {

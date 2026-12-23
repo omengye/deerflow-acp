@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-
 	"fmt"
 	"slices"
 
@@ -87,16 +86,64 @@ func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 	case !m.TrustedBuiltin && m.MCPServer != "" && m.MCPTool != "":
 		allowed = !ReviewOnly(sc.Member, sc.Purpose) && (slices.Contains(g.ExtraTools, m.MCPServer+"/"+m.MCPTool) || slices.Contains(g.MCPServers, m.MCPServer))
 	}
-	if basic && !m.RequiresHuman {
-		return "allow_always"
-	}
-	if !(allowed || basic) || sc.Ceiling == "deny" || sc.Ceiling == "" {
+	if !(allowed || basic) || sc.Ceiling == "" {
 		return "deny"
 	}
-	if m.RequiresHuman {
+	// A material-only member may still inspect its assigned material. Never
+	// treat a missing risk assessment from an older node as a low-risk call.
+	switch sc.Ceiling {
+	case "deny":
+		if basic && !m.RequiresHuman && m.Risk == "low" {
+			return "allow_once"
+		}
+		return "deny"
+	case "ask":
 		return "ask"
+	case "auto":
+		if m.RequiresHuman || m.Risk != "low" {
+			return "ask"
+		}
+	case "full_access":
+		if m.RequiresHuman {
+			return "ask"
+		}
+	default:
+		return "deny"
 	}
-	return sc.Ceiling
+	return "allow_once"
+}
+
+// Only the coordinator offers this option. The node always receives the
+// original one-use answer after its live role, scope and grant are verified.
+const rememberTeam = "remember_team"
+
+func teamApprovalKey(sc Scope, req *acp.PermissionRequest) string {
+	m, e := req.Meta.DeerFlow, sc.Binding.Effective
+	if !m.CanRemember || !m.TrustedBuiltin || m.RequiresHuman || m.MCPServer != "" ||
+		m.MCPTool != "" || m.ArgumentsDigest == "" || (m.Risk != "low" && m.Risk != "high") ||
+		e.NodeID == "" || e.WorkspaceKey == "" || sc.Connection == "" {
+		return ""
+	}
+	for _, o := range req.Options {
+		if o.OptionID == rememberTeam {
+			return ""
+		}
+	}
+	// Exclude per-run identifiers. Workspace, member incarnation, role and
+	// effective rights must all match. Never store raw arguments in this table.
+	profile := sc.Prepared.Key // preflight ToolKey excludes the ephemeral session ID
+	if profile == "" {
+		profile = sc.Connection
+	}
+	return team.Identity("team-approval-v1", sc.Member.TeamID, encode(sc.Member),
+		profile, e.NodeID, e.WorkspaceKey, e.Role, e.RoleRevision,
+		e.ToolPolicyDigest, e.SkillPolicyDigest, sc.Ceiling, sc.Purpose, encode(sc.Grant),
+		m.Operation, m.Risk, m.ArgumentsDigest, m.NormalizedTarget, m.ExpectedFileVersion)
+}
+
+func (s *Store) ClearApprovals(ctx context.Context, teamID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM team_remembered_approvals WHERE team_id=?", teamID)
+	return err
 }
 
 // Authorize is the serialization point shared with restrict and cancellation.
@@ -122,12 +169,17 @@ func (s *Store) Authorize(ctx context.Context, id string, req *acp.PermissionReq
 		if once == "" || once == req.Option("reject_once") || req.Option("reject_once") == "" {
 			mode = "deny"
 		}
+		key := ""
+		if mode == "ask" {
+			key = teamApprovalKey(sc, req)
+		}
 		digest := team.Identity(j.ID, j.RunID, j.ScopeID, fmt.Sprint(sc.Attempt), encode(m), encode(req.Options))
 		if version > 0 {
 			if j.Status != team.StatusWaitingInput || j.Decision == "" {
 				return false, nil
 			}
-			if j.ApprovalVersion == version && mode != "deny" && j.Decision == once {
+			save := key != "" && j.Decision == rememberTeam
+			if j.ApprovalVersion == version && mode != "deny" && (j.Decision == once || save) {
 				result = once
 			}
 			res, err := tx.ExecContext(ctx, `UPDATE team_approvals SET state=? WHERE job_id=? AND approval_id=? AND version=? AND revision=? AND digest=? AND state='waiting'`, "sending:"+result, id, m.ApprovalID, version, sc.Revision, digest)
@@ -136,6 +188,10 @@ func (s *Store) Authorize(ctx context.Context, id string, req *acp.PermissionReq
 			}
 			if n, _ := res.RowsAffected(); n != 1 {
 				result = "reject"
+			} else if save && result == once {
+				if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO team_remembered_approvals(team_id,digest) VALUES(?,?)", j.TeamID, key); err != nil {
+					return false, err
+				}
 			}
 			j.Status, j.Permission, j.Decision = team.StatusRunning, "", ""
 			return true, eventTx(ctx, tx, j.TeamID, j.Root, id, "approval", "sending:"+result, s.now())
@@ -143,7 +199,16 @@ func (s *Store) Authorize(ctx context.Context, id string, req *acp.PermissionReq
 		if j.Status != team.StatusRunning {
 			return false, nil
 		}
-		if mode == "allow_always" {
+		if key != "" {
+			var remembered bool
+			if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM team_remembered_approvals WHERE team_id=? AND digest=?)", j.TeamID, key).Scan(&remembered); err != nil {
+				return false, err
+			}
+			if remembered {
+				mode = "allow_once"
+			}
+		}
+		if mode == "allow_once" {
 			result = once
 		}
 		state := "sending:" + result
@@ -167,11 +232,14 @@ func (s *Store) Authorize(ctx context.Context, id string, req *acp.PermissionReq
 					opts = append(opts, o)
 				}
 			}
+			if key != "" {
+				opts = append(opts, acp.PermissionOption{Kind: rememberTeam, OptionID: rememberTeam, Name: "Remember identical calls for this member and workspace"})
+			}
 			j.Permission = encode(map[string]any{"title": m.Operation, "description": req.Description, "subject": req.Subject, "options": opts, "approval": m, "policyRevision": sc.Revision, "scopeId": sc.ID, "attempt": sc.Attempt})
 			j.Status, j.Decision, j.ApprovalVersion = team.StatusWaitingInput, "", pending
 		}
-		if mode == "allow_always" {
-			if err = eventTx(ctx, tx, j.TeamID, j.Root, id, "allow_always", m.Operation, s.now()); err != nil {
+		if mode == "allow_once" {
+			if err = eventTx(ctx, tx, j.TeamID, j.Root, id, "auto_approved", m.Operation, s.now()); err != nil {
 				return false, err
 			}
 		}

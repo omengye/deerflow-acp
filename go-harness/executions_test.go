@@ -35,7 +35,7 @@ func TestSDKExecutionCheckpointReopenApproveDenyCancel(t *testing.T) {
 			defer provider.Close()
 			ctx := context.Background()
 			limits := harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 1, MaxTokens: 10000}
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Budget: &limits}
+			cfg := Config{PermissionMode: harness.PermissionModeAsk, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Budget: &limits}
 			c, err := Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)

@@ -142,9 +142,9 @@ func mobileCredentialAcrossClients(t *testing.T, version int) {
 	}
 	provider, seen := secretProvider(t, []secretToolStep{{"execute", map[string]any{"executable": exe, "args": []string{"-test.run=^TestSecretCommandFixtureChild$"}, "credential": binding}}})
 	root, workspace := t.TempDir(), testutil.CanonicalTempDir(t)
-	cfg := Config{DataDir: root, Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeOff, Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Environment: map[string]string{"DEERFLOW_SECRET_COMMAND_FIXTURE": "1"}, Limits: harness.CommandLimits{Timeout: 15 * time.Second}}}
+	cfg := Config{DataDir: root, Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeFullAccess, Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Environment: map[string]string{"DEERFLOW_SECRET_COMMAND_FIXTURE": "1"}, Limits: harness.CommandLimits{Timeout: 15 * time.Second}}}
 	if version == 2 {
-		cfg.PermissionMode = harness.PermissionModeDangerous
+		cfg.PermissionMode = harness.PermissionModeAuto
 	}
 	scope, _ := secrets.NewCredentialScope("tool:execute", "https://mobile.example", "default")
 	u, k := scope.Names()
@@ -227,7 +227,7 @@ func mobileCredentialAcrossClients(t *testing.T, version int) {
 			if err = wire.peer.Call(ctx, "session/new", map[string]any{"cwd": workspace, "mcpServers": []any{}}, &sess); err != nil {
 				t.Fatal(err)
 			}
-			approval := harness.ApprovalAllowAlways
+			approval := harness.ApprovalFullAccess
 			if version == 2 && mode == "enroll" {
 				// The command decision and missing key share one interaction.
 				approval = harness.ApprovalAsk

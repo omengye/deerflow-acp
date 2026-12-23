@@ -51,7 +51,7 @@ func TestWorkspacePermissionReopenAndRevoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		s = NewService(store, nil, "test")
-		s.PermissionMode = harness.PermissionModeDangerous
+		s.PermissionMode = harness.PermissionModeAuto
 	}
 	reopen()
 	defer func() {
@@ -59,7 +59,7 @@ func TestWorkspacePermissionReopenAndRevoke(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	x := harness.Session{ID: "one", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAllowAlways, ConfigVersion: 5}
+	x := harness.Session{ID: "one", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAuto, ConfigVersion: 5}
 	p := harness.PermissionRequest{ID: "original", SessionID: x.ID, ToolName: "execute", TrustedBuiltin: true, ConfigVersion: 5,
 		Arguments: json.RawMessage(`{"script":"private-first","secret_out":true,"secrets":{"API":"VAULT_NAME"}}`)}
 	check := func(who harness.Session, req harness.PermissionRequest, reply, want harness.PermissionDecision, offer bool) {
@@ -86,7 +86,7 @@ func TestWorkspacePermissionReopenAndRevoke(t *testing.T) {
 	check(x, changed, harness.RejectOnce, harness.RejectOnce, true)
 	other = x
 	other.ApprovalMode = harness.ApprovalAsk
-	check(other, p, harness.RejectOnce, harness.RejectOnce, false)
+	check(other, p, harness.RejectOnce, harness.RejectOnce, true)
 	s.PermissionRules = harness.PermissionRuleSet{{Tool: "execute", Action: harness.PermissionActionAsk}}
 	check(x, p, harness.RejectOnce, harness.RejectOnce, false)
 	s.PermissionRules[0].Action = harness.PermissionActionDeny
@@ -121,7 +121,7 @@ func TestWorkspacePermissionReopenAndRevoke(t *testing.T) {
 func TestWorkspacePermissionExactMatchingAndSessionOverrides(t *testing.T) {
 	ctx := WithWorkspaceApprovals(t.Context())
 	s := newSessionTestService(t)
-	s.PermissionMode = harness.PermissionModeDangerous
+	s.PermissionMode = harness.PermissionModeAuto
 	x := harness.Session{ID: "one", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAsk}
 	p := harness.PermissionRequest{ToolName: "write_file", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"a","content":"private"}`)}
 	check := func(who harness.Session, req harness.PermissionRequest, reply, want harness.PermissionDecision, offer bool) {
@@ -142,8 +142,8 @@ func TestWorkspacePermissionExactMatchingAndSessionOverrides(t *testing.T) {
 	different := p
 	different.Arguments = json.RawMessage(`{"path":"a","content":"another"}`)
 	check(x, different, harness.RejectOnce, harness.RejectOnce, true)
-	y.ApprovalMode = harness.ApprovalGlobal
-	check(y, p, harness.RejectOnce, harness.RejectOnce, true)
+	y.ApprovalMode = harness.ApprovalAuto
+	check(y, p, "", harness.AllowOnce, false)
 	y = x
 	y.CWD = t.TempDir()
 	check(y, p, harness.RejectOnce, harness.RejectOnce, true)
@@ -186,7 +186,7 @@ func TestWorkspacePermissionExactMatchingAndSessionOverrides(t *testing.T) {
 
 func TestWorkspacePermissionRejectsForgedChoicesAndStorageFailures(t *testing.T) {
 	s := newSessionTestService(t)
-	s.PermissionMode = harness.PermissionModeDangerous
+	s.PermissionMode = harness.PermissionModeAuto
 	ctx := WithWorkspaceApprovals(t.Context())
 	x := harness.Session{ID: "one", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAsk}
 	p := harness.PermissionRequest{ToolName: "write_file", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"a"}`), CanRememberWorkspace: true}
@@ -201,7 +201,7 @@ func TestWorkspacePermissionRejectsForgedChoicesAndStorageFailures(t *testing.T)
 	}
 	forged(t.Context(), harness.AllowWorkspace)
 	forged(ctx, harness.AllowWorkspaceSecretRefresh)
-	x.ApprovalMode = harness.ApprovalAllowAlways
+	x.ApprovalMode = harness.ApprovalAuto
 	p.ToolName = "execute"
 	p.Arguments = json.RawMessage(`{"secret_out":true,"secrets":{"AUTH":"NAME"},"script":"test"}`)
 	forged(ctx, harness.AllowWorkspace)
@@ -219,5 +219,90 @@ func TestWorkspacePermissionRejectsForgedChoicesAndStorageFailures(t *testing.T)
 	}
 	if rules, err := s.RememberedPermissions(ctx); err != nil || len(rules) != 0 {
 		t.Fatalf("unexpected stored grant %+v err=%v", rules, err)
+	}
+}
+
+func TestInteractiveRememberedHighRisk(t *testing.T) {
+	ctx := WithWorkspaceApprovals(t.Context())
+	path := filepath.Join(t.TempDir(), "harness.db")
+	var native *sqlite.Store
+	var s *Service
+	reopen := func() {
+		t.Helper()
+		if native != nil {
+			if err := native.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var err error
+		native, err = sqlite.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewStore(ctx, native.DB())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s = NewService(store, nil, "test")
+		s.PermissionMode = harness.PermissionModeAuto
+	}
+	reopen()
+	defer func() {
+		if err := native.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	x := harness.Session{ID: "a", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAuto}
+	p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"script":"Remove-Item temp.txt"}`)}
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowWorkspace, harness.AllowAlways, true)
+	reopen()
+	x.ID = "b"
+	checkWorkspacePermission(t, s, ctx, x, p, "", harness.AllowAlways, false)
+	q := p
+	q.Arguments = json.RawMessage(`{"script":"Remove-Item other.txt"}`)
+	checkWorkspacePermission(t, s, ctx, x, q, harness.RejectOnce, harness.RejectOnce, true)
+	s.PermissionRules = harness.PermissionRuleSet{{Tool: "bash", Action: harness.PermissionActionDeny}}
+	checkWorkspacePermission(t, s, ctx, x, p, "", harness.RejectOnce, false)
+	s.PermissionRules = nil
+	if removed, err := s.RevokePermissions(ctx, ""); err != nil || !removed {
+		t.Fatal(removed, err)
+	}
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowOnce, harness.AllowOnce, true)
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowAlways, harness.AllowAlways, true)
+	checkWorkspacePermission(t, s, ctx, x, p, "", harness.AllowAlways, false)
+}
+
+func TestWorkspacePermissionAutomationIsolation(t *testing.T) {
+	s := newSessionTestService(t)
+	ctx := WithWorkspaceApprovals(t.Context())
+	x := harness.Session{ID: "one", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAuto, SessionSelection: harness.SessionSelection{AutomationScope: "channel:wechat:binding"}}
+	p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"script":"Remove-Item temp.txt"}`)}
+	checkWorkspacePermission(t, s, t.Context(), x, p, harness.PermissionCancelled, harness.PermissionCancelled, false)
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowWorkspace, harness.AllowAlways, true)
+	x.ID = "reopened"
+	checkWorkspacePermission(t, s, t.Context(), x, p, "", harness.AllowAlways, false)
+	checkWorkspacePermission(t, s, context.WithValue(ctx, workspaceApprovalsKey{}, false), x, p, harness.RejectOnce, harness.RejectOnce, false)
+	for _, scope := range []string{"", "channel:wechat:new", "channel:feishu:binding", "schedule:daily", "schedule:second"} {
+		y := x
+		y.AutomationScope = scope
+		checkWorkspacePermission(t, s, ctx, y, p, harness.RejectOnce, harness.RejectOnce, true)
+	}
+	if removed, err := s.RevokePermissions(ctx, ""); err != nil || !removed {
+		t.Fatal(removed, err)
+	}
+	checkWorkspacePermission(t, s, t.Context(), x, p, harness.RejectOnce, harness.RejectOnce, false)
+}
+
+func TestSecretRefreshNeverWidensAskOrHighRiskCommands(t *testing.T) {
+	s := newSessionTestService(t)
+	ctx := WithWorkspaceApprovals(t.Context())
+	x := harness.Session{ID: "secret", CWD: t.TempDir(), Mode: "default"}
+	for _, mode := range []string{harness.ApprovalAsk, harness.ApprovalAuto} {
+		x.ApprovalMode = mode
+		p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"script":"Remove-Item old.txt","secret_out":true,"secrets":{"API":"TOKEN"}}`)}
+		checkWorkspacePermission(t, s, ctx, x, p, harness.AllowWorkspaceSecretRefresh, harness.AllowSecretRefresh, true)
+		checkWorkspacePermission(t, s, ctx, x, p, "", harness.AllowSecretRefresh, false)
+		p.Arguments = json.RawMessage(`{"script":"Remove-Item other.txt","secret_out":true,"secrets":{"API":"TOKEN"}}`)
+		checkWorkspacePermission(t, s, ctx, x, p, harness.RejectOnce, harness.RejectOnce, true)
 	}
 }

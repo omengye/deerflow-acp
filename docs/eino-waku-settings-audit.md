@@ -121,7 +121,7 @@
 
 | 字段 | 当前消费依据 | 实施决定 |
 | --- | --- | --- |
-| `/runtime/permission_mode` | `PermissionMode.RequiresPermission` | 保留 all/dangerous/off |
+| `/runtime/permission_mode` | `PermissionMode.RequiresPermission` | Ask / Auto（默认） / Full Access |
 | `/runtime/enable_bash`、`/sandbox/allow_host_bash` | Windows Go 命令工具与宿主授权联合映射 | 保留实际联动，命名说明为命令/PowerShell；冲突在保存及启动时同样报错 |
 | `/sandbox/allow_host_tools` | `HostToolsAllowed` 门控 host_opencli | 保留；不能借开关安装工具或扩大命令白名单 |
 | `/runtime/tool_allowlist`、`tool_denylist` | `cfg.ToolPolicy`，运行装配和执行时再次核验 | 保留；null/空数组语义一致 |

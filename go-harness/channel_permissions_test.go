@@ -16,8 +16,8 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
-	for _, mode := range []harness.PermissionMode{harness.PermissionModeOff, harness.PermissionModeDangerous, harness.PermissionModeAll} {
+func TestChannelModesNativeToolsAndDesktopResume(t *testing.T) {
+	for _, mode := range []harness.PermissionMode{harness.PermissionModeFullAccess, harness.PermissionModeAuto, harness.PermissionModeAsk} {
 		for _, existing := range []bool{false, true} {
 			name := string(mode) + "/new"
 			if existing {
@@ -25,7 +25,8 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				workspace, cfg := skillFixture(t)
-				cfg.PermissionMode = mode
+				cfg.PermissionMode = harness.PermissionModeAuto
+				cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}
 				cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 				calls := []struct{ name, args, evidence string }{
 					{"skill", `{"skill":"research"}`, "BODY_ONLY_AFTER_LOAD"},
@@ -76,15 +77,16 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if x.ApprovalMode != harness.ApprovalAsk {
-						t.Fatal("fixture did not start with old channel approval")
+					// Exercise an existing channel whose previous policy was Ask.
+					if _, err = c.service.SetConfigOption(ctx, "previous-owner", x.ID, "approval", harness.ApprovalAsk); err != nil {
+						t.Fatal(err)
 					}
 					sessionID = x.ID
 					if err = c.service.Disconnect(ctx, "previous-owner"); err != nil {
 						t.Fatal(err)
 					}
 				}
-				out, err := c.channelRun(ctx, sessionID, workspace, "Load research, inspect it, list the directory, then write the fixture file.", harness.ApprovalGlobal, func(id string) error {
+				out, err := c.channelRun(ctx, sessionID, workspace, "Load research, inspect it, list the directory, then write the fixture file.", string(mode), func(id string) error {
 					if sessionID != "" && sessionID != id {
 						t.Error("existing channel session was replaced")
 					}
@@ -97,17 +99,17 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 				if !strings.Contains(out.Text, "工具调用摘要") || !strings.Contains(out.Text, "skill") || strings.Contains(out.Text+out.Attention, "approved fixture") {
 					t.Fatalf("missing or unsafe tool feedback: %+v", out)
 				}
-				if mode != harness.PermissionModeOff {
+				if mode != harness.PermissionModeFullAccess {
 					before, err := c.service.Store.Execution(ctx, sessionID, "")
 					if err != nil {
 						t.Fatal(err)
 					}
 					count := modelCalls.Load()
-					followup, err := c.channelRun(ctx, sessionID, workspace, "hi", harness.ApprovalGlobal, func(string) error { return nil })
+					followup, err := c.channelRun(ctx, sessionID, workspace, "hi", string(mode), func(string) error { return nil })
 					if err != nil || followup.Status != "needs_attention" || !strings.Contains(followup.Attention, before.WaitingInputs[0].ToolName) || !strings.Contains(followup.Attention, "/new") || modelCalls.Load() != count {
 						t.Fatalf("waiting follow-up lost feedback or reran: %+v %v", followup, err)
 					}
-					fresh, err := c.channelRun(ctx, sessionID, workspace, "/new", harness.ApprovalGlobal, func(id string) error {
+					fresh, err := c.channelRun(ctx, sessionID, workspace, "/new", string(mode), func(id string) error {
 						if id == sessionID {
 							t.Error("/new reused waiting session")
 						}
@@ -123,16 +125,16 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 				}
 				// A desktop owner must be able to attach after the channel releases it.
 				x, err := c.LoadSession(ctx, sessionID, workspace, false, nil)
-				if err != nil || x.ApprovalMode != harness.ApprovalGlobal {
+				if err != nil || x.ApprovalMode != string(mode) {
 					t.Fatalf("session=%+v err=%v", x, err)
 				}
 				state, err := c.Execution(ctx, sessionID, "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == harness.PermissionModeOff {
+				if mode == harness.PermissionModeFullAccess {
 					if out.Status != "completed" || state.Status != harness.ExecutionCompleted {
-						t.Fatalf("global off blocked: %+v %+v", out, state)
+						t.Fatalf("Full Access blocked: %+v %+v", out, state)
 					}
 				} else {
 					if out.Status != "needs_attention" || state.Status != harness.ExecutionWaitingInput || !state.Resumable {
@@ -146,7 +148,7 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 						t.Fatal(err)
 					}
 					want := 0
-					if mode == harness.PermissionModeDangerous {
+					if mode == harness.PermissionModeAuto {
 						want = 3
 					}
 					if completed != want {
@@ -158,13 +160,13 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 					approvals := 0
 					resumed, err := c.ResumeExecution(ctx, sessionID, harness.ResumeExecutionRequest{RunID: state.RunID, ExpectedVersion: state.Version}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 						approvals++
-						if mode == harness.PermissionModeDangerous && p.ToolName != "write_file" {
+						if mode == harness.PermissionModeAuto && p.ToolName != "write_file" {
 							t.Errorf("read unexpectedly required approval: %s", p.ToolName)
 						}
 						return harness.AllowOnce, nil
 					})
 					wantApprovals := 1
-					if mode == harness.PermissionModeAll {
+					if mode == harness.PermissionModeAsk {
 						wantApprovals = len(calls)
 					}
 					if err != nil || resumed.Execution == nil || resumed.Execution.Status != harness.ExecutionCompleted || approvals != wantApprovals {
@@ -182,7 +184,7 @@ func TestChannelGlobalPolicyNativeToolsAndDesktopResume(t *testing.T) {
 
 func TestChannelWaitingWebFetchFeedbackSurvivesRestart(t *testing.T) {
 	workspace, cfg := skillFixture(t)
-	cfg.PermissionMode = harness.PermissionModeDangerous
+	cfg.PermissionMode = harness.PermissionModeAuto
 	cfg.BuiltinTools = []harness.BuiltinToolConfig{{Name: "web_fetch"}}
 	var calls atomic.Int64
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +203,7 @@ func TestChannelWaitingWebFetchFeedbackSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var id string
-	first, err := c.channelRun(ctx, "", workspace, "check health", harness.ApprovalGlobal, func(value string) error { id = value; return nil })
+	first, err := c.channelRun(ctx, "", workspace, "check health", harness.ApprovalAsk, func(value string) error { id = value; return nil })
 	if err != nil || first.Status != "needs_attention" || !strings.Contains(first.Attention, "web_fetch") || strings.Contains(first.Text+first.Attention, "DO-NOT-FORWARD") {
 		c.Close()
 		t.Fatal(first, err)
@@ -219,7 +221,7 @@ func TestChannelWaitingWebFetchFeedbackSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	followup, err := c.channelRun(ctx, id, workspace, "hi", harness.ApprovalGlobal, func(value string) error {
+	followup, err := c.channelRun(ctx, id, workspace, "hi", harness.ApprovalAsk, func(value string) error {
 		if value != id {
 			t.Error("waiting session replaced")
 		}

@@ -82,6 +82,9 @@ func (a *Agent) createSession(ctx context.Context, raw json.RawMessage, cwd stri
 		return empty, err
 	}
 	if m == nil {
+		if a.localACP && a.v2Bridge.Load() {
+			ctx = hr.WithWorkspaceApprovals(ctx)
+		}
 		return a.service.NewSession(ctx, a.owner, cwd, servers...)
 	}
 	if additional != 0 || !validTeamResources(m.Kind, servers) {

@@ -120,9 +120,6 @@ func (s service) snapshot() (map[string]any, error) {
 			runtime["run_timeout_seconds"] = value
 		}
 	}
-	if runtime["permission_mode"] == false {
-		runtime["permission_mode"] = "off"
-	}
 	for _, key := range []string{"permission_mode", "memory_scope"} {
 		if runtime[key] == "" {
 			runtime[key] = runtimeDefaults[key]

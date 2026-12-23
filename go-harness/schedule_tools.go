@@ -92,7 +92,7 @@ func (t *scheduleTool) authorize(ctx context.Context, full bool) error {
 	if err := t.client.service.AuthorizeTaskAccess(ctx, actor); err != nil {
 		return err
 	}
-	if full && (t.run.Session.Mode == "plan" || t.run.Session.ApprovalMode == harness.ApprovalReadOnly || t.run.Session.ApprovalMode == harness.ApprovalRejectAlways) {
+	if full && (t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly()) {
 		return harness.ErrPermissionDenied
 	}
 	return t.client.authorizeScheduleSource(ctx, t.source, full)
@@ -144,7 +144,7 @@ func (t *scheduleTool) read(ctx context.Context, in scheduleReadInput) (any, err
 	case "status":
 		zone := automation.DefaultTimezone()
 		loc, _ := time.LoadLocation(zone)
-		return map[string]any{"scheduler": s.Status(), "now": time.Now().In(loc).Format(time.RFC3339), "default_timezone": zone, "default_approval": "allow_always", "can_manage": t.authorize(ctx, true) == nil, "source": t.source.Kind}, nil
+		return map[string]any{"scheduler": s.Status(), "now": time.Now().In(loc).Format(time.RFC3339), "default_timezone": zone, "default_approval": t.defaultApproval(), "can_manage": t.authorize(ctx, true) == nil, "source": t.source.Kind}, nil
 	case "preview":
 		if in.Timing == nil {
 			return nil, automation.ErrInvalid
@@ -175,6 +175,16 @@ func (t *scheduleTool) read(ctx context.Context, in scheduleReadInput) (any, err
 		return nil, automation.ErrInvalid
 	}
 }
+
+// Approving creation does not confer permanent unattended Full Access.
+func (t *scheduleTool) defaultApproval() string {
+	mode := harness.LimitApproval(t.client.service.PermissionMode.DefaultApproval(), harness.ApprovalAuto)
+	if t.run.Session.ApprovalMode == harness.ApprovalAsk {
+		return harness.ApprovalAsk
+	}
+	return mode
+}
+
 func (t *scheduleTool) write(ctx context.Context, in scheduleWriteInput) (any, error) {
 	if err := t.authorize(ctx, true); err != nil {
 		return nil, err
@@ -184,7 +194,7 @@ func (t *scheduleTool) write(ctx context.Context, in scheduleWriteInput) (any, e
 		if in.Timing == nil || strings.TrimSpace(in.RequestID) == "" || len(in.RequestID) > 128 || in.ID != "" || in.ExpectedRevision != 0 || in.Rearm {
 			return nil, automation.ErrInvalid
 		}
-		spec := automation.Spec{Name: in.Name, Prompt: in.Prompt, Workspace: t.source.Workspace, Source: &t.source, Approval: harness.ApprovalAllowAlways, Kind: in.Timing.Kind, At: in.Timing.At, EverySeconds: in.Timing.EverySeconds, Cron: in.Timing.Cron, Timezone: in.Timing.Timezone}
+		spec := automation.Spec{Name: in.Name, Prompt: in.Prompt, Workspace: t.source.Workspace, Source: &t.source, Approval: t.defaultApproval(), Kind: in.Timing.Kind, At: in.Timing.At, EverySeconds: in.Timing.EverySeconds, Cron: in.Timing.Cron, Timezone: in.Timing.Timezone}
 		if in.ReuseSession != nil {
 			spec.ReuseSession = *in.ReuseSession
 		}

@@ -39,7 +39,8 @@ func TestPluginPermissionsIgnoreOnlyPullSends(t *testing.T) {
 	if err := m.PullClaim(ctx, i.id, "bot", "external"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalReadOnly); err != nil {
+	readOnly := true
+	if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: harness.ApprovalAuto, ReadOnly: &readOnly}); err != nil {
 		t.Fatal("adapter send blocked plugin settings", err)
 	}
 	if err := m.PullAck(ctx, i.id, "bot", "external", "delivered"); err != nil {
@@ -49,7 +50,7 @@ func TestPluginPermissionsIgnoreOnlyPullSends(t *testing.T) {
 	if _, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='sending' WHERE id='schedule-plugin'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalGlobal); err == nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAuto); err == nil {
 		t.Fatal("plugin send did not block plugin settings")
 	}
 }

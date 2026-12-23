@@ -398,6 +398,11 @@ func (s *BackgroundExecutionStore) CheckParentPolicyTx(ctx context.Context, tx *
 		}
 		return s.CheckParentPolicyTx(ctx, tx, parentBinding, parentSpec)
 	}
+	// Only the root owns the channel or schedule. Detached children must
+	// recheck that authority even when the parent config version is unchanged.
+	if s.store != nil {
+		return s.store.checkAutomationTx(ctx, tx, parent)
+	}
 	return nil
 }
 

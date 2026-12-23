@@ -51,7 +51,7 @@ func TestReloadModelsDuringActiveRun(t *testing.T) {
 	workspace := t.TempDir()
 	cfg := Config{
 		DataDir:        t.TempDir(),
-		PermissionMode: harness.PermissionModeAll,
+		PermissionMode: harness.PermissionModeAsk,
 		Provider:       "openai",
 		Model:          "old-model",
 		BaseURL:        oldProvider.URL + "/v1",

@@ -31,7 +31,7 @@ func TaskContextTools(store harness.TaskContextStore, req harness.RunRequest) ([
 			v, err := store.TaskNotes(ctx, req)
 			return v, harness.MarkToolNoEffect(err)
 		case "set":
-			if req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly {
+			if req.Session.Mode == "plan" || req.Session.IsReadOnly() {
 				return nil, harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
 			}
 			return store.SetTaskNote(ctx, req, in.Key, in.Content, in.ExpectedRevision)

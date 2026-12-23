@@ -119,7 +119,7 @@ func (t *secretTool) authorize(ctx context.Context, manage bool) error {
 	if _, active, err := einoengine.CurrentRole(ctx); err != nil || active {
 		return harness.ErrPermissionDenied
 	}
-	if manage && (t.run.Session.Mode == "plan" || t.run.Session.ApprovalMode == harness.ApprovalReadOnly || t.run.Session.ApprovalMode == harness.ApprovalRejectAlways) {
+	if manage && (t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly()) {
 		return fmt.Errorf("%w: this session only allows reading secret metadata", harness.ErrPermissionDenied)
 	}
 	return nil

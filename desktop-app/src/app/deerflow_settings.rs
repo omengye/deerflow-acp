@@ -742,6 +742,17 @@ impl Waku {
         }
     }
 
+    fn apply_approval_default(&mut self, status: &Value) {
+        if status["running"] == true
+            && let Some(mode) =
+                status["applied_settings"]["fields"]["/runtime/permission_mode"]["value"]
+                    .as_str()
+                    .and_then(RuntimeMode::from_deerflow_approval)
+        {
+            self.team_workbench.default_approval = mode;
+        }
+    }
+
     pub(super) fn auto_start_deerflow(&mut self, cx: &mut Context<Self>) {
         // A remote Waku daemon is managed outside this desktop process.
         if self.daemon.is_remote() {
@@ -777,6 +788,7 @@ impl Waku {
                         // overwrite the newer startup state when it returns.
                         this.deerflow_settings.status_generation += 1;
                         this.deerflow_settings.status_pending = false;
+                        this.apply_approval_default(&status);
                         this.deerflow_settings.set_status(status);
                         this.deerflow_settings.error = None;
                         this.deerflow_settings.refresh_after_start = true;
@@ -1184,6 +1196,7 @@ impl Waku {
                                 );
                             }
                             if let Some(status) = application {
+                                this.apply_approval_default(&status);
                                 this.deerflow_settings.set_status(status);
                                 if hot_reloaded {
                                     this.deerflow_settings.needs_apply = false;
@@ -1251,6 +1264,7 @@ impl Waku {
                         "apply" | "start" | "stop" | "cancel-apply" => {
                             let hot_reloaded =
                                 operation == "apply" && data["hot_reloaded"] == true;
+                            this.apply_approval_default(&data);
                             this.deerflow_settings.set_status(data);
                             if hot_reloaded {
                                 this.deerflow_settings.needs_apply = false;
@@ -1360,6 +1374,7 @@ impl Waku {
                             this.deerflow_settings.confirm_manage = None;
                             this.deerflow_settings.permission_rules.remembered_loaded = false;
                         }
+                        this.apply_approval_default(&status);
                         this.deerflow_settings.set_status(status);
                         if this.deerflow_settings.section == Section::Tools
                             && !this.deerflow_settings.permission_rules.remembered_loaded
@@ -2141,9 +2156,9 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                 crate::i18n::label("deerflow.tools.approval"),
                 crate::i18n::label("deerflow.tools.approval_hint"),
                 Kind::Choice(&[
-                    ("all", "deerflow.tools.always"),
-                    ("dangerous", "deerflow.tools.dangerous"),
-                    ("off", "deerflow.tools.never"),
+                    ("ask", "deerflow.tools.approval_ask"),
+                    ("auto", "deerflow.tools.approval_auto"),
+                    ("full_access", "deerflow.tools.approval_full_access"),
                 ]),
             );
             for (path, label, hint) in [

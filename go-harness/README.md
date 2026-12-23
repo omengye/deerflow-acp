@@ -127,14 +127,21 @@ can call `Client.ArchiveExpiredSessions` for a single sweep. The legacy
 rewind keep their stricter history checks: pending, started or uncertain receipts
 can still block those operations even after ordinary conversation can continue.
 
-Native workspace tools provide read, list, search, write, and edit. Plan and
-read_only modes allow trusted local reads by default. Fine-grained
-`local_acp.permission_rules` apply in deny, ask, then allow order. A rule cannot
-override session restrictions. An ask rule requires a fresh, one-use decision.
+Desktop, SDK and ACP sessions default to `auto`, which allows ordinary Bash and PowerShell
+commands and prompts for high-risk tool calls. `ask` prompts for each eligible
+call without a matching approval. `full_access` skips approval within the
+session's authority. Native workspace tools provide read, list, search, write,
+and edit. Plan mode limits tools to trusted reads. Host deny rules and team
+role limits apply in all modes. A host ask rule enforces a one-use decision
+in Ask and Auto. Set `local_acp.permission_mode` to change the default for new
+sessions. New channel bindings and tasks created by tools start at most at
+Auto. Local management can authorize Full Access for a specific source.
 An `allow_always` reply applies only to identical calls from the same tool
 origin in that session, workspace and connection. Changing session settings,
-revoking the approval or disconnecting clears it. To grant lasting access,
-configure an explicit rule. `os.Root` constrains file operations including
+revoking the approval or disconnecting clears it. The authenticated desktop
+can also offer `allow_workspace` for exact built-in calls across restarts.
+Grants for scheduled tasks and channels are scoped to a single task or channel
+binding. Revoke these grants in the desktop permissions settings. `os.Root` constrains file operations including
 symlink traversal.
 Command execution is disabled by default. Explicit command providers include
 local argv, PowerShell, WSL2 and Docker; both executables share

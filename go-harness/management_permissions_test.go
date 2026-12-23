@@ -27,7 +27,7 @@ func TestManagementPermissionsRememberedListDeleteClear(t *testing.T) {
 		}
 		return harness.RunResult{StopReason: "end_turn"}, emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: "call", ToolName: "bash", Status: "completed"})
 	})
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Engine: engine, PermissionMode: harness.PermissionModeDangerous})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Engine: engine, PermissionMode: harness.PermissionModeAsk})
 	if err != nil {
 		t.Fatal(err)
 	}

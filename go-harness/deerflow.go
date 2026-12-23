@@ -102,8 +102,7 @@ type Config struct {
 	Search             harness.SearchConfig
 	SearchSettingsPath string
 	search             *websearch.Manager
-	// PermissionMode follows local_acp.permission_mode when set. Empty keeps
-	// the original Go SDK behavior for existing embedders.
+	// PermissionMode is the default for new sessions. Empty selects Auto.
 	PermissionMode harness.PermissionMode
 	// PermissionRules layers fine-grained Deny > Ask > Allow rules over
 	// PermissionMode (matching tools, MCP origins, command prefix/regex, paths).
@@ -453,6 +452,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if err != nil {
 		return nil, err
 	}
+	business.CheckAutomationTx = checkAutomationTx
 	vault, err := secrets.Open(ctx, store.DB(), runtimepaths.SecretVault(cfg.DataDir))
 	if err != nil {
 		return nil, fmt.Errorf("open secret vault: %w", err)

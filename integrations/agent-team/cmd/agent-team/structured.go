@@ -208,7 +208,11 @@ func (c *cli) collaborate(ctx context.Context, ref, thread, key string, in io.Re
 		if len(ids) == 1 {
 			policy = "free"
 		}
-		input := store.RunInput{MemberIDs: ids, Inherit: true, Policy: policy}
+		approval, err := team.ThreadApproval(req.Approval)
+		if err != nil {
+			return err
+		}
+		input := store.RunInput{MemberIDs: ids, Inherit: true, Policy: policy, Approval: approval}
 		if req.ReplyTo != "" {
 			input, err = c.st.ReplyInput(ctx, t.ID, thread, req)
 			if err != nil {

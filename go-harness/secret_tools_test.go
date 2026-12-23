@@ -297,7 +297,6 @@ func TestSecretManageIsDeniedInReadOnlySessions(t *testing.T) {
 	for _, session := range []harness.Session{
 		{ID: "plan", Mode: "plan"},
 		{ID: "read-only", Mode: "default", ApprovalMode: harness.ApprovalReadOnly},
-		{ID: "reject-always", Mode: "default", ApprovalMode: harness.ApprovalRejectAlways},
 	} {
 		t.Run(session.ID, func(t *testing.T) {
 			session.CWD = testutil.CanonicalTempDir(t)
@@ -503,7 +502,7 @@ func TestSecretVaultEndToEndKeepsValuesOutOfModelAndDisk(t *testing.T) {
 		{"execute", map[string]any{"executable": exe, "args": []string{"-test.run=^TestSecretCommandFixtureChild$"}, "secrets": map[string]string{"FIXTURE_TOKEN": "REFRESHED_TOKEN"}}},
 	})
 	dataDir := t.TempDir()
-	c, err := Open(ctx, Config{DataDir: dataDir, Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeDangerous, DisableSubagents: true,
+	c, err := Open(ctx, Config{DataDir: dataDir, Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAuto, DisableSubagents: true,
 		Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Environment: map[string]string{"DEERFLOW_SECRET_COMMAND_FIXTURE": "1"}, Limits: harness.CommandLimits{Timeout: 30 * time.Second}}})
 	if err != nil {
 		t.Fatal(err)
@@ -518,7 +517,7 @@ func TestSecretVaultEndToEndKeepsValuesOutOfModelAndDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err := c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	var events []harness.RunEvent
@@ -560,19 +559,8 @@ func TestSecretVaultEndToEndKeepsValuesOutOfModelAndDisk(t *testing.T) {
 			}
 		}
 	}
-	// Only deleting the source and writing the refreshed token back require review.
-	if len(approvals) != 2 || approvals[0].ToolCallID != "call-0" || approvals[1].ToolCallID != "call-2" {
-		t.Fatal("expected approval only for source deletion and command write-back")
-	}
-	if !strings.Contains(string(approvals[1].Arguments), `"FIXTURE_TOKEN":"API_TOKEN"`) {
-		t.Fatal("write-back approval omitted the named input")
-	}
-	for _, request := range approvals {
-		for _, value := range []string{token, other, refreshed} {
-			if strings.Contains(string(request.Arguments), value) {
-				t.Fatalf("%s approval shows a value", request.ToolName)
-			}
-		}
+	if len(approvals) != 0 {
+		t.Fatal("Full Access unexpectedly requested confirmation")
 	}
 	for _, event := range events {
 		data, _ := json.Marshal(event)
@@ -604,10 +592,9 @@ func TestSecretVaultEndToEndKeepsValuesOutOfModelAndDisk(t *testing.T) {
 	assertNoSecretBytes(t, dataDir, token, other, refreshed)
 }
 
-// Channel conversations require approval for secret_manage under global mode,
-// allow set under allow_always, and reject it under read_only.
+// Auto waits for confirmation. Full Access still respects the independent read-only restriction.
 func TestSecretToolsInChannelConversation(t *testing.T) {
-	for _, approval := range []string{harness.ApprovalGlobal, harness.ApprovalAllowAlways, harness.ApprovalReadOnly} {
+	for _, approval := range []string{harness.ApprovalAuto, harness.ApprovalFullAccess, harness.ApprovalReadOnly} {
 		t.Run(approval, func(t *testing.T) {
 			ctx := context.Background()
 			token := randomTestSecret(t, "wechat-")
@@ -616,21 +603,26 @@ func TestSecretToolsInChannelConversation(t *testing.T) {
 				{"secret_read", map[string]any{"action": "get", "name": "SERVICE_TOKEN"}},
 			})
 			dataDir := t.TempDir()
-			c, err := Open(ctx, Config{DataDir: dataDir, Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeDangerous, DisableSubagents: true})
+			c, err := Open(ctx, Config{DataDir: dataDir, Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAuto, DisableSubagents: true})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer c.Close()
 			workspace := t.TempDir()
 			d := setupChannelCommandFixture(t, c, workspace)
-			if approval != harness.ApprovalGlobal {
-				if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, approval); err != nil {
+			if approval != harness.ApprovalAuto {
+				readOnly := approval == harness.ApprovalReadOnly
+				if _, err = c.channels.UpdatePermissions(ctx, d.Instance, d.Revision, channels.PermissionUpdate{Approval: harness.ApprovalFullAccess, ReadOnly: &readOnly}); err != nil {
 					t.Fatal(err)
 				}
 				d.Revision++
 			}
+			policy := approval
+			if approval == harness.ApprovalReadOnly {
+				policy = "read_only:" + harness.ApprovalFullAccess
+			}
 			d.MessageID = "message-secret"
-			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Save this token for the service", approval, func(string) error { return nil })
+			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Save this token for the service", policy, func(string) error { return nil })
 			if err != nil {
 				t.Fatal(out, err)
 			}
@@ -644,9 +636,9 @@ func TestSecretToolsInChannelConversation(t *testing.T) {
 				}
 			}
 			meta, getErr := c.secrets.Get(ctx, "SERVICE_TOKEN", false)
-			if approval == harness.ApprovalGlobal {
+			if approval == harness.ApprovalAuto {
 				if out.Status != "needs_attention" || !errors.Is(getErr, secrets.ErrNotFound) {
-					t.Fatalf("global channel did not pause for secret_manage approval: status=%s err=%v", out.Status, getErr)
+					t.Fatalf("Auto channel did not pause for secret_manage approval: status=%s err=%v", out.Status, getErr)
 				}
 				return
 			}

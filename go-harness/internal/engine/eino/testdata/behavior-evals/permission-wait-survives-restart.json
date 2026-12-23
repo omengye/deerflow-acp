@@ -2,7 +2,7 @@
   "name": "permission-wait-survives-restart",
   "category": "permissions",
   "description": "A pending permission wait survives a process restart and can be resumed without re-running the model step that requested it.",
-  "permissionMode": "all",
+  "permissionMode": "ask",
   "tools": [
     {
       "name": "publish",

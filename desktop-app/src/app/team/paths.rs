@@ -290,8 +290,8 @@ mod tests {
         assert!(written.contains("mcp_listen = \"127.0.0.1:19830\""));
         assert!(written.contains("[profiles.desktop]"));
         assert!(written.contains("desktop_root = "));
-        assert!(written.contains("permission = \"allow_always\""));
-        let limited = written.replace("allow_always", "ask");
+        assert!(written.contains("permission = \"full_access\""));
+        let limited = written.replace("full_access", "ask");
         std::fs::write(&paths.config_path, &limited).unwrap();
         paths.ensure_initialized().unwrap();
         assert_eq!(

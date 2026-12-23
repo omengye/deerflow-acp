@@ -48,9 +48,9 @@ func TestConfigPolicies(t *testing.T) {
 			c.Buzz.AllowedPubkeys = nil
 			c.Observability.Owner, _ = nostr.GetPublicKey(ownerSecret)
 		}, testSecret, "", true},
-		{"public deny", func(c *Config) { c.Buzz.AllowAnySender = true }, testSecret, "", true},
-		{"public allow", func(c *Config) { c.Buzz.AllowAnySender = true; c.Deerflow.PermissionPolicy = "allow_once" }, testSecret, "", false},
-		{"allow once", func(c *Config) { c.Deerflow.PermissionPolicy = "allow_once" }, testSecret, "", true},
+		{"public ask", func(c *Config) { c.Buzz.AllowAnySender = true; c.Deerflow.PermissionPolicy = "ask" }, testSecret, "", true},
+		{"public allow", func(c *Config) { c.Buzz.AllowAnySender = true; c.Deerflow.PermissionPolicy = "full_access" }, testSecret, "", false},
+		{"full access", func(c *Config) { c.Deerflow.PermissionPolicy = "full_access" }, testSecret, "", true},
 		{"schedule grant", func(c *Config) { c.Deerflow.ScheduleFullAccess = true }, testSecret, "", true},
 		{"public schedule grant", func(c *Config) { c.Deerflow.ScheduleFullAccess = true; c.Buzz.AllowAnySender = true }, testSecret, "", false},
 		{"allow always", func(c *Config) { c.Deerflow.PermissionPolicy = "allow_always" }, testSecret, "", false},

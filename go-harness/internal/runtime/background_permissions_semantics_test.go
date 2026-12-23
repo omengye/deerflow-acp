@@ -10,7 +10,7 @@ import (
 )
 
 func TestBackgroundPermissionInheritedPolicyGrant(t *testing.T) {
-	for _, policy := range []string{"plan", "read_only", "allow_always", "reject_always"} {
+	for _, policy := range []string{"plan", "read_only", "full_access"} {
 		t.Run(policy, func(t *testing.T) {
 			ctx := context.Background()
 			f := newBackgroundPermissionFixture(t, func(host *backgroundHostFixture) {
@@ -30,7 +30,7 @@ func TestBackgroundPermissionInheritedPolicyGrant(t *testing.T) {
 				host.scope.Binding = host.binding
 			})
 			f.pending(t, "one")
-			want, configured := configuredPermission(f.spec.Parent, f.requests[0])
+			want, configured := (&Service{}).configuredPermission(f.spec.Parent, f.requests[0])
 			if !configured || want == "" {
 				t.Fatal("fixture has no predetermined policy", want, configured)
 			}
@@ -67,13 +67,24 @@ func TestBackgroundDeploymentPermissionModes(t *testing.T) {
 		tool        string
 		wantHandled bool
 	}{
-		{"off-write", harness.PermissionModeOff, "write_file", true},
-		{"dangerous-unknown-read", harness.PermissionModeDangerous, "read_file", false},
-		{"dangerous-write", harness.PermissionModeDangerous, "write_file", false},
-		{"all-read", harness.PermissionModeAll, "read_file", false},
+		{"off-write", harness.PermissionModeFullAccess, "write_file", true},
+		{"dangerous-unknown-read", harness.PermissionModeAuto, "read_file", false},
+		{"dangerous-write", harness.PermissionModeAuto, "write_file", false},
+		{"all-read", harness.PermissionModeAsk, "read_file", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newBackgroundPermissionFixture(t)
+			f := newBackgroundPermissionFixture(t, func(host *backgroundHostFixture) {
+				host.spec.Parent.ApprovalMode = string(tc.mode)
+				if err := host.store.SaveConfig(t.Context(), host.spec.Parent); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				host.binding.ExecutionContract, err = host.spec.Contract()
+				if err != nil {
+					t.Fatal(err)
+				}
+				host.scope.Binding = host.binding
+			})
 			f.permissions.PermissionMode = tc.mode
 			f.pending(t, "one", tc.tool)
 			decision, handled, err := f.attempt.ResolvePolicyPermission(context.Background(), f.requests[0], f.intents[0])
@@ -282,7 +293,7 @@ func TestBackgroundPermissionPublicAlwaysIsRejected(t *testing.T) {
 func TestBackgroundPermissionPolicyGrantRollbackBeforeDispatch(t *testing.T) {
 	ctx := context.Background()
 	f := newBackgroundPermissionFixture(t, func(host *backgroundHostFixture) {
-		host.spec.Parent.ApprovalMode = harness.ApprovalAllowAlways
+		host.spec.Parent.ApprovalMode = harness.ApprovalFullAccess
 		if err := host.store.SaveConfig(ctx, host.spec.Parent); err != nil {
 			t.Fatal(err)
 		}

@@ -59,7 +59,7 @@ func TestNativeTeamTransportBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, st := nativeFixture(t, "ok", "")
 			p := cfg.Profiles["member"]
-			p.Permission = config.PermissionAlways
+			p.Permission = config.PermissionFull
 			cfg.Profiles[p.Name] = p
 			var injected, unknown atomic.Bool
 			var prompts atomic.Int32
@@ -153,7 +153,7 @@ func TestNativeTeamTransportBoundary(t *testing.T) {
 				}()
 				return acp.Connect(c, input, writer)
 			}
-			tm, err := st.CreateTeam(ctx, "wire", "Transport", "", []store.NewMember{{Name: "A", Profile: p.Name, Permission: config.PermissionAlways}})
+			tm, err := st.CreateTeam(ctx, "wire", "Transport", "", []store.NewMember{{Name: "A", Profile: p.Name, Permission: config.PermissionFull}})
 			if err != nil {
 				t.Fatal(err)
 			}

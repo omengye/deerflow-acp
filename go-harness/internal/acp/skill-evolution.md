@@ -29,10 +29,11 @@ candidate and job. `get` accepts only the returned `proposal_id` and never
 starts another evaluation. Another session or role cannot inspect the candidate
 through this tool.
 
-The trusted builtin candidate tool needs no tool-approval prompt, even under
-permission mode `all`. External tools named `skill_manage` do not receive this
-exemption. Command tools, `skill_run`, direct file edits and external effects
-retain their independent permission checks.
+Ask prompts for unremembered calls to the built-in `skill_manage` tool.
+Auto normally allows candidate submission and status checks. Full Access
+skips the prompt within the permitted scope. External tools named
+`skill_manage` do not inherit the built-in tool's trust. Command tools,
+`skill_run`, direct file edits and external effects have independent checks.
 
 ## Candidate results
 

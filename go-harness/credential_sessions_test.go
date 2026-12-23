@@ -35,14 +35,14 @@ func TestDesktopCredentialFollowsCommandPolicyAcrossSessions(t *testing.T) {
 	provider, seen := secretProvider(t, []secretToolStep{{"execute", map[string]any{"executable": exe, "args": []string{"-test.run=^TestSecretCommandFixtureChild$"}, "credential": map[string]string{"service": "ssh://SERVICE.example:22/", "username_env": "FIXTURE_OTHER", "key_env": "FIXTURE_TOKEN"}}}})
 	root := t.TempDir()
 	ws := testutil.CanonicalTempDir(t)
-	cfg := Config{DataDir: root, Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeDangerous, DisableSubagents: true, Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Environment: map[string]string{"DEERFLOW_SECRET_COMMAND_FIXTURE": "1"}, Limits: harness.CommandLimits{Timeout: 30 * time.Second}}}
+	cfg := Config{DataDir: root, Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAuto, DisableSubagents: true, Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Environment: map[string]string{"DEERFLOW_SECRET_COMMAND_FIXTURE": "1"}, Limits: harness.CommandLimits{Timeout: 30 * time.Second}}}
 	for i, tc := range []struct {
 		mode                          string
 		decision                      harness.PermissionDecision
 		wantApprovals, wantExecutions int
 	}{
-		{harness.ApprovalAllowAlways, "", 0, 1},
-		{harness.ApprovalAllowAlways, "", 0, 1},
+		{harness.ApprovalFullAccess, "", 0, 1},
+		{harness.ApprovalAuto, harness.AllowOnce, 1, 1},
 		{harness.ApprovalAsk, harness.AllowOnce, 1, 1},
 		{harness.ApprovalAsk, harness.RejectOnce, 1, 0},
 	} {
@@ -122,7 +122,7 @@ func TestInvalidCredentialCommandsReturnErrorsBeforeInteraction(t *testing.T) {
 	})
 	cfg := Config{
 		DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1",
-		PermissionMode: harness.PermissionModeDangerous, DisableSubagents: true,
+		PermissionMode: harness.PermissionModeAuto, DisableSubagents: true,
 		Sandbox: harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}, Limits: harness.CommandLimits{Timeout: 30 * time.Second}},
 	}
 	c, err := Open(ctx, cfg)
@@ -172,7 +172,7 @@ func TestDesktopCredentialSkillApprovalBindsOptionalAcrossResume(t *testing.T) {
 	cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 	cfg.Sandbox = harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{py}, Environment: map[string]string{"DEERFLOW_SKILL_PYTHON": py}}
 	cfg.Provider, cfg.Model, cfg.BaseURL, cfg.APIKey = "openai", "fixture", provider.URL+"/v1", "fixture"
-	cfg.PermissionMode = harness.PermissionModeOff
+	cfg.PermissionMode = harness.PermissionModeFullAccess
 	prompts := 0
 	user, key := randomTestSecret(t, "user-"), randomTestSecret(t, "key-")
 	ctx := secrets.WithCredentialPrompt(context.Background(), func(context.Context, secrets.CredentialScope, secrets.CredentialFields) (secrets.CredentialPair, error) {
@@ -189,7 +189,7 @@ func TestDesktopCredentialSkillApprovalBindsOptionalAcrossResume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+		if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAuto); err != nil {
 			t.Fatal(err)
 		}
 		confirmations := 0

@@ -129,13 +129,14 @@ pub(super) fn policy(item: &Value) -> &'static str {
     if item["bound"] != true {
         return "—";
     }
-    match item["approval"].as_str() {
-        Some("allow_always") => "Full Access",
-        Some("read_only") => crate::i18n::label("deerflow.channels.read_only"),
-        Some("global") => crate::i18n::label("deerflow.channels.short_global"),
-        _ if item["legacy_policy"] == true => crate::i18n::label("deerflow.channels.legacy"),
-        _ => crate::i18n::label("deerflow.channels.short_global"),
+    if item["read_only"] == true {
+        return crate::i18n::label("deerflow.channels.read_only");
     }
+    item["approval"]
+        .as_str()
+        .and_then(RuntimeMode::from_deerflow_approval)
+        .map(crate::app::deerflow_approval::mode_label)
+        .unwrap_or("—")
 }
 
 pub(super) fn binding(item: &Value) -> &'static str {
@@ -519,7 +520,10 @@ impl Waku {
             .text_size(sp(12.5))
             .truncate()
             .text_color(
-                if item["approval"] == "allow_always" && item["bound"] == true {
+                if item["approval"] == "full_access"
+                    && item["read_only"] != true
+                    && item["bound"] == true
+                {
                     theme.accent
                 } else {
                     theme.text_secondary

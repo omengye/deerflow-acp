@@ -374,15 +374,8 @@ impl Waku {
             .selected_session()
             .is_some_and(|session| session.provider == ProviderKind::DeerFlow)
         {
-            return Some(
-                div().px(px(20.0)).pb(px(8.0)).child(
-                    div()
-                        .w_full()
-                        .max_w(px(CONTENT_MAX_WIDTH))
-                        .mx_auto()
-                        .child(self.render_deerflow_permission_card(permission, "composer", cx)),
-                ),
-            );
+            // The workspace renders the shared tool approval dialog.
+            return None;
         }
         let theme = Theme::current(cx);
         let request_id = permission.request_id.clone();

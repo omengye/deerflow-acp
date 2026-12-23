@@ -17,9 +17,10 @@ fn node_icon(remote: bool) -> &'static str {
 
 fn permission_text(value: &str) -> &'static str {
     match value {
-        "allow_always" => crate::i18n::label("deerflow.team.always"),
+        "full_access" => "Full Access",
+        "auto" => "Auto",
         "deny" => crate::i18n::label("deerflow.team.deny"),
-        _ => crate::i18n::label("deerflow.team.ask"),
+        _ => "Ask",
     }
 }
 
@@ -340,7 +341,7 @@ impl Waku {
             crate::i18n::label("deerflow.team.local")
         };
         let permission = permission_text(&row.permission);
-        let permission_color = if row.permission == "allow_always" {
+        let permission_color = if row.permission == "full_access" {
             theme.accent
         } else {
             theme.text_secondary
@@ -765,7 +766,7 @@ impl Waku {
                             .child(crate::i18n::label("deerflow.team.default_permissions")),
                     )
                     .child(div().flex().flex_wrap().gap(px(6.)).children(
-                        ["ask", "allow_always", "deny"].into_iter().map(|perm| {
+                        ["ask", "auto", "full_access"].into_iter().map(|perm| {
                             let selected = tw.prof_permission == perm;
                             df_button(
                                 SharedString::from(format!("team-cfg-perm-{perm}")),
@@ -788,7 +789,7 @@ impl Waku {
                             )
                         }),
                     ))
-                    .when(tw.prof_permission == "allow_always", |d| {
+                    .when(tw.prof_permission == "full_access", |d| {
                         d.child(
                             div()
                                 .text_size(sp(12.))

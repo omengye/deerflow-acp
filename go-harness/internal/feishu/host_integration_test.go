@@ -92,7 +92,7 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 	var runs atomic.Int32
 	host, err := channels.New(ctx, db.DB(), func(_ context.Context, _, _, prompt, approval string, bind func(string) error) (automation.Outcome, error) {
 		runs.Add(1)
-		if prompt != "hello" || approval != "global" {
+		if prompt != "hello" || approval != "auto" {
 			t.Errorf("unexpected task: %q, %q", prompt, approval)
 		}
 		return automation.Outcome{Text: "completed on host", Status: "completed", SessionID: "test-session"}, bind("test-session")

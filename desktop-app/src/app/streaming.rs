@@ -507,11 +507,22 @@ impl Waku {
                 if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.request_id == request_id) {
                     runtime.pending_local_permission = None;
                 }
-                if runtime.pending_permission.as_ref().is_some_and(|p| p.request_id == request_id) {
-                    runtime.pending_permission = None;
+                runtime
+                    .permission_queue
+                    .retain(|p| p.request_id != request_id);
+                if runtime
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    runtime.pending_permission = runtime.permission_queue.pop_front();
                     self.credential_submissions.remove(&session_id);
                     if let Some(session) = self.state.session_mut(session_id) {
-                        session.status = SessionStatus::Working;
+                        session.status = if runtime.pending_permission.is_some() {
+                            SessionStatus::Waiting
+                        } else {
+                            SessionStatus::Working
+                        };
                     }
                 }
             }
@@ -523,16 +534,27 @@ impl Waku {
                 options,
             } => {
                 if self.accepts_turn_output(session_id) {
-                    if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.request_id != request_id) {
-                        runtime.pending_local_permission = None;
-                    }
-                    runtime.pending_permission = Some(PendingPermission {
+                    let incoming = PendingPermission {
                         request_id,
                         external_acp_parent_id,
                         title,
                         detail,
                         options,
-                    });
+                    };
+                    if runtime.pending_permission.is_none() {
+                        runtime.pending_local_permission = None;
+                        runtime.pending_permission = Some(incoming);
+                    } else if !runtime
+                        .pending_permission
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == incoming.request_id)
+                        && !runtime
+                            .permission_queue
+                            .iter()
+                            .any(|p| p.request_id == incoming.request_id)
+                    {
+                        runtime.permission_queue.push_back(incoming);
+                    }
                     if let Some(session) = self.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }
@@ -811,6 +833,7 @@ impl Waku {
                     },
                 );
                 runtime.pending_permission = None;
+                runtime.permission_queue.clear();
                 runtime.pending_user_input = None;
                 runtime.pending_computer_approval = None;
                 runtime.driver.cancel_computer_use();
@@ -893,6 +916,7 @@ impl Waku {
                 self.complete_turn_blocks(session_id);
                 runtime.stream_phase = None;
                 runtime.pending_permission = None;
+                runtime.permission_queue.clear();
                 runtime.pending_user_input = None;
                 runtime.pending_computer_approval = None;
                 runtime.driver.cancel_computer_use();

@@ -71,7 +71,7 @@ func (c *Client) continueChannelRun(ctx context.Context, d channels.Dispatch, wa
 		_, err := c.service.CancelExecution(ctx, owner, sessionID, harness.CancelExecutionRequest{RunID: runID, ExpectedVersion: state.Version})
 		return nil, err
 	}
-	if wait.Approval == harness.ApprovalReadOnly || (x.ApprovalMode != wait.Approval && !(x.ApprovalMode == harness.ApprovalGlobal && wait.Approval == harness.ApprovalAllowAlways)) {
+	if !channelResumeAllowed(x, wait.Approval) {
 		out.Text = "恢复受阻：渠道当前权限与原任务不一致。请在桌面检查会话 " + sessionID
 		return out, nil
 	}

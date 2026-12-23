@@ -9,23 +9,88 @@ pub(super) struct PendingApproval {
     sent: bool,
 }
 
-fn approval_value(mode: RuntimeMode) -> Option<&'static str> {
-    match mode {
-        RuntimeMode::FullAccess => Some("allow_always"),
-        RuntimeMode::Ask => Some("ask"),
-        _ => None,
+fn approval_runtime_mode(value: &str) -> Option<RuntimeMode> {
+    match value {
+        "off" => Some(RuntimeMode::FullAccess),
+        _ => RuntimeMode::from_deerflow_approval(value),
     }
 }
 
-fn approval_runtime_mode(value: &str) -> Option<RuntimeMode> {
-    match value {
-        "allow_always" | "off" => Some(RuntimeMode::FullAccess),
-        "global" | "ask" | "reject_always" | "read_only" => Some(RuntimeMode::Ask),
-        _ => None,
+pub(super) fn mode_description(mode: RuntimeMode) -> &'static str {
+    crate::i18n::label(match mode {
+        RuntimeMode::FullAccess => "deerflow.approval.full_description",
+        RuntimeMode::Auto => "deerflow.approval.auto_description",
+        _ => "deerflow.approval.ask_description",
+    })
+}
+
+pub(super) fn mode_label(mode: RuntimeMode) -> &'static str {
+    match mode {
+        RuntimeMode::Ask => "Ask",
+        RuntimeMode::FullAccess => "Full Access",
+        _ => "Auto",
     }
+}
+
+/// Both approval surfaces use the active workspace as their backdrop.
+/// Keep long commands scrollable without displacing the decision controls.
+pub(super) fn approval_dialog(card: impl IntoElement, theme: Theme, count: usize) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::hsla(
+            0.,
+            0.,
+            0.,
+            if theme.is_dark { 0.34 } else { 0.16 },
+        ))
+        .child(
+            div()
+                .id("deerflow-approval-dialog")
+                .occlude()
+                .w_full()
+                .max_w(px(640.))
+                .max_h(gpui::relative(0.85))
+                .p(px(12.))
+                .rounded(px(12.))
+                .bg(theme.surface)
+                .overflow_y_scroll()
+                .when(count > 1, |view| {
+                    view.child(
+                        div()
+                            .mb(px(6.))
+                            .text_size(sp(12.))
+                            .text_color(theme.text_secondary)
+                            .child(format!(
+                                "{} · 1 / {count}",
+                                crate::i18n::label("deerflow.approvals.request")
+                            )),
+                    )
+                })
+                .child(card),
+        )
 }
 
 impl Waku {
+    pub(super) fn tool_approval_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.selected_session()?.provider != ProviderKind::DeerFlow {
+            return None;
+        }
+        let runtime = self.selected_runtime()?;
+        let p = runtime.pending_permission.as_ref()?;
+        if runtime.pending_user_input.is_some() || runtime.pending_computer_approval.is_some() {
+            return None;
+        }
+        Some(approval_dialog(
+            self.render_deerflow_permission_card(p, "composer", cx),
+            Theme::current(cx),
+            1 + runtime.permission_queue.len(),
+        ))
+    }
+
     pub(super) fn block_during_deerflow_approval(&mut self, cx: &mut Context<Self>) -> bool {
         if self.selected_session().is_some_and(|session| {
             self.pending_deerflow_approvals.contains_key(&session.id)
@@ -58,7 +123,7 @@ impl Waku {
     }
 
     pub(super) fn set_deerflow_tool_approval(&mut self, mode: RuntimeMode, cx: &mut Context<Self>) {
-        if approval_value(mode).is_none() {
+        if mode.deerflow_approval().is_none() {
             return;
         }
         let Some(session) = self.selected_session() else {
@@ -136,7 +201,7 @@ impl Waku {
         }
         pending.sent = true;
         let request = *pending;
-        let value = approval_value(request.mode).unwrap().to_owned();
+        let value = request.mode.deerflow_approval().unwrap().to_owned();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -152,7 +217,7 @@ impl Waku {
                 }
                 this.pending_deerflow_approvals.remove(&session_id);
                 match result {
-                    Ok(value) if Some(value.as_str()) == approval_value(request.mode) => {
+                    Ok(value) if Some(value.as_str()) == request.mode.deerflow_approval() => {
                         this.record_deerflow_approval(session_id, value);
                         this.state.last_runtime_mode = request.mode;
                         this.save();
@@ -180,21 +245,16 @@ impl Waku {
             || self.submission_preparations.contains(&session_id)
             || self.idle_runtime_starts.contains(&session_id);
         let disabled = confirmed == Some("off");
-        let rejecting = confirmed == Some("reject_always");
-        let read_only = confirmed == Some("read_only");
-        let global = confirmed == Some("global");
         let label = if pending {
             crate::i18n::label("deerflow.approval.switching").to_owned()
         } else {
             let label = match confirmed {
                 Some("off") => crate::i18n::label("deerflow.approval.disabled"),
-                Some("reject_always") => crate::i18n::label("deerflow.approval.reject"),
-                Some("read_only") => crate::i18n::label("deerflow.approval.read_only"),
-                Some("global") => crate::i18n::label("deerflow.approval.inherit"),
-                Some("ask") => crate::i18n::label("deerflow.approval.ask"),
-                Some("allow_always") => crate::i18n::label("mode.full_access"),
-                _ if session.runtime_mode == RuntimeMode::Ask => crate::i18n::label("deerflow.approval.ask"),
-                _ => crate::i18n::label("mode.full_access"),
+                _ => mode_label(
+                    confirmed
+                        .and_then(approval_runtime_mode)
+                        .unwrap_or(session.runtime_mode),
+                ),
             };
             if confirmed.is_none() && session.provider_cursor.is_some() {
                 tr!("deerflow.approval.pending", label = label)
@@ -218,26 +278,17 @@ impl Waku {
             &handle,
             MenuAlign::AboveLeft,
             move |_| {
-                let mut items = vec![MenuItem::Header(crate::i18n::label("deerflow.approval.title").into())];
-                for (mode, label) in [
-                    (
-                        RuntimeMode::FullAccess,
-                        crate::i18n::label("deerflow.approval.full_description"),
-                    ),
-                    (RuntimeMode::Ask, crate::i18n::label("deerflow.approval.ask_description")),
-                ] {
+                let mut items = vec![MenuItem::Header(
+                    crate::i18n::label("deerflow.approval.title").into(),
+                )];
+                for mode in RuntimeMode::DEERFLOW_MODES {
+                    let label = mode_description(mode);
                     let weak = weak.clone();
                     items.push(
                         MenuItem::new(label, move |_, cx| {
                             let _ = weak.update(cx, |this, cx| this.set_runtime_mode(mode, cx));
                         })
-                        .selected(
-                            !disabled
-                                && !rejecting
-                                && !read_only
-                                && !global
-                                && selected_mode == mode,
-                        )
+                        .selected(!disabled && selected_mode == mode)
                         .disabled(busy || pending || disabled),
                     );
                 }
@@ -267,7 +318,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn global_approval_is_not_full_access() {
-        assert_eq!(approval_runtime_mode("global"), Some(RuntimeMode::Ask));
+    fn deerflow_modes_round_trip_and_default_to_auto() {
+        assert_eq!(RuntimeMode::default(), RuntimeMode::Auto);
+        for (mode, value) in
+            RuntimeMode::DEERFLOW_MODES
+                .into_iter()
+                .zip(["ask", "auto", "full_access"])
+        {
+            assert_eq!(mode.deerflow_approval(), Some(value));
+            assert_eq!(approval_runtime_mode(value), Some(mode));
+        }
+        assert_eq!(approval_runtime_mode("unknown"), None);
+        assert_eq!(approval_runtime_mode("global"), None);
     }
 }

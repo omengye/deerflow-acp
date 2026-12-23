@@ -46,6 +46,12 @@ func Preflight(ctx context.Context, cfg *config.Config, roster []team.Member, in
 	if err != nil {
 		return nil, err
 	}
+	if central {
+		in.Approval, err = team.ThreadApproval(in.Approval)
+		if err != nil {
+			return nil, err
+		}
+	}
 	grouped := map[string][]team.Member{}
 	lead := ""
 	for _, id := range in.MemberIDs {
@@ -71,7 +77,7 @@ func Preflight(ctx context.Context, cfg *config.Config, roster []team.Member, in
 			defer c.Close()
 			var batch []acp.Selection
 			for _, m := range ms {
-				cap := team.Ceiling(p.Permission, m.Permission)
+				cap := team.Ceiling(p.Permission, m.Permission, in.Approval)
 				work := selection(m, cap, "work", grants[m.ID])
 				if central {
 					work.Seat = executionSeat(m, store.StepPurpose(in.Policy, m))

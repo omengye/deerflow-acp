@@ -80,7 +80,7 @@ func TestSDKTaskTreeInvocationUsageAcrossBackgroundContinuation(t *testing.T) {
 	defer provider.Close()
 	depth, count, concurrent := 3, 3, 1
 	automatic := false
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeDangerous,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto,
 		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{AutoContinue: &automatic, MaxDepth: &depth, MaxTasksPerRoot: &count, MaxConcurrent: &concurrent, CustomAgents: map[string]harness.AgentConfig{
 			"host":   {Description: "host", SystemPrompt: "Host", Model: "host", DelegateTo: []string{"parent"}},
 			"parent": {Description: "parent", SystemPrompt: "Parent", Model: "parent", DelegateTo: []string{"leaf"}},

@@ -83,7 +83,7 @@ func TestLargeWorkspaceReadStaysBoundedThroughNativeCompaction(t *testing.T) {
 			return textStream("Finished after reading the file"), nil
 		}
 	}}
-	engine := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, ToolFactory: tools.WorkspaceFactory, ToolOutputStore: outputs, PermissionMode: harness.PermissionModeOff, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 7, ContextTokens: 2_000_000, KeepRecentMessages: 1}})
+	engine := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, ToolFactory: tools.WorkspaceFactory, ToolOutputStore: outputs, PermissionMode: harness.PermissionModeFullAccess, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 7, ContextTokens: 2_000_000, KeepRecentMessages: 1}})
 	var largeEvent bool
 	for i, prompt := range []string{"first", "second", "read the large file"} {
 		req := request(string(rune('a' + i)))

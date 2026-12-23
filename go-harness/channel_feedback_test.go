@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
@@ -31,7 +32,7 @@ func checkChannelNewSession(t *testing.T, workspace, canonicalWorkspace string) 
 	defer c.Close()
 	var current string
 	bind := func(id string) error { current = id; return nil }
-	old, err := c.channelRun(ctx, "", workspace, "hello", harness.ApprovalGlobal, bind)
+	old, err := c.channelRun(ctx, "", workspace, "hello", harness.ApprovalAuto, bind)
 	if err != nil || calls != 1 {
 		t.Fatal(old, err, calls)
 	}
@@ -39,12 +40,12 @@ func checkChannelNewSession(t *testing.T, workspace, canonicalWorkspace string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := c.channelRun(ctx, current, workspace, " \n/new\t", harness.ApprovalGlobal, bind)
+	created, err := c.channelRun(ctx, current, workspace, " \n/new\t", harness.ApprovalAuto, bind)
 	if err != nil || created.Status != "completed" || created.SessionID == old.SessionID || created.SessionID != current || calls != 1 {
 		t.Fatal(created, err, calls)
 	}
 	x, err := c.service.Store.Session(ctx, current)
-	if err != nil || x.ApprovalMode != harness.ApprovalGlobal || x.CWD != canonicalWorkspace {
+	if err != nil || x.ApprovalMode != harness.ApprovalAuto || x.CWD != canonicalWorkspace {
 		t.Fatalf("new session=%+v want canonical cwd=%q (input=%q) err=%v", x, canonicalWorkspace, workspace, err)
 	}
 	var n int
@@ -55,11 +56,11 @@ func checkChannelNewSession(t *testing.T, workspace, canonicalWorkspace string) 
 	if err != nil || len(retained) != len(history) {
 		t.Fatal("old history changed", err)
 	}
-	if _, err = c.channelRun(ctx, current, workspace, "/new explain this command", harness.ApprovalGlobal, bind); err != nil || calls != 2 {
+	if _, err = c.channelRun(ctx, current, workspace, "/new explain this command", harness.ApprovalAuto, bind); err != nil || calls != 2 {
 		t.Fatal("non-exact command intercepted", err, calls)
 	}
 	unchanged := current
-	failed, err := c.channelRun(ctx, current, workspace, "/new", harness.ApprovalGlobal, func(string) error { return errors.New("bind failure") })
+	failed, err := c.channelRun(ctx, current, workspace, "/new", harness.ApprovalAuto, func(string) error { return errors.New("bind failure") })
 	if err == nil || failed.Status == "completed" || current != unchanged || calls != 2 {
 		t.Fatal("failed binding reported success", failed, err)
 	}
@@ -111,14 +112,65 @@ func TestChannelModelOutageWithoutCheckpointAllowsNextMessage(t *testing.T) {
 	defer client.Close()
 	workspace := testutil.CanonicalTempDir(t)
 	bind := func(string) error { return nil }
-	failed, err := client.channelRun(ctx, "", workspace, "question", harness.ApprovalGlobal, bind)
+	failed, err := client.channelRun(ctx, "", workspace, "question", harness.ApprovalAuto, bind)
 	if !errors.Is(err, harness.ErrModelUnavailable) || failed.RunID == "" || failed.SessionID == "" ||
 		!strings.Contains(failed.Attention, "模型服务暂时不可用") || !strings.Contains(failed.Attention, failed.SessionID) ||
 		strings.Contains(failed.Attention, privateDetail) || strings.Contains(failed.Attention, "打开任务") {
 		t.Fatalf("unexpected channel failure: %+v, %v", failed, err)
 	}
-	next, err := client.channelRun(ctx, failed.SessionID, workspace, "question", harness.ApprovalGlobal, bind)
+	next, err := client.channelRun(ctx, failed.SessionID, workspace, "question", harness.ApprovalAuto, bind)
 	if err != nil || calls != 2 || next.SessionID != failed.SessionID || next.RunID == failed.RunID || next.Status != "completed" || next.Text != "ok" {
 		t.Fatalf("second message: %+v, calls=%d, error=%v", next, calls, err)
+	}
+}
+
+func TestChannelPinsAuthorityBeforePublishingSession(t *testing.T) {
+	ctx := t.Context()
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), PermissionMode: harness.PermissionModeFullAccess, Engine: engineFunc(func(context.Context, harness.RunRequest, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {
+		t.Fatal("unexpected model call")
+		return harness.RunResult{}, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	dir := testutil.CanonicalTempDir(t)
+	d := setupChannelCommandFixture(t, c, dir)
+	if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalFullAccess); err != nil {
+		t.Fatal(err)
+	}
+	for _, prompt := range []string{"/new", "hello"} {
+		out, err := c.channelRun(channels.WithDispatch(ctx, d), "", dir, prompt, harness.ApprovalAuto, func(string) error {
+			t.Fatal("stale dispatch received a session")
+			return nil
+		})
+		if !errors.Is(err, harness.ErrPermissionDenied) || out.SessionID != "" {
+			t.Fatal(prompt, out, err)
+		}
+	}
+	d.Revision++
+	d.MessageID = "new"
+	bound := false
+	_, err = c.channelRun(channels.WithDispatch(ctx, d), "", dir, "/new", harness.ApprovalAuto, func(id string) error {
+		bound = true
+		x, err := c.service.Store.Session(ctx, id)
+		if err != nil {
+			return err
+		}
+		if x.ApprovalMode != harness.ApprovalAuto || !strings.HasPrefix(x.AutomationScope, "channel:") {
+			t.Fatal("unexpected session approval", x.ApprovalMode, x.AutomationScope)
+		}
+		// The desktop opens this session without the original dispatch context.
+		source, err := c.scheduleSource(ctx, harness.RunRequest{Session: x, RunID: "desktop-resume"})
+		if err != nil {
+			return err
+		}
+		if source.Kind != d.Instance || source.Sender != d.Sender || source.Grant != "" {
+			t.Fatal("lost channel source or upgraded queued Auto", source.Kind)
+		}
+		return nil
+	})
+	if err != nil || !bound {
+		t.Fatal("new channel session", err)
 	}
 }

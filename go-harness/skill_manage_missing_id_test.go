@@ -42,7 +42,7 @@ func TestSkillManageGetWithoutIDFailsWithRecoveryGuidance(t *testing.T) {
 	defer server.Close()
 	cfg.Provider, cfg.Model, cfg.BaseURL, cfg.APIKey = "openai", "fixture", server.URL+"/v1", "fixture"
 	cfg.SkillProposalSources = []string{"project"}
-	cfg.PermissionMode = harness.PermissionModeOff
+	cfg.PermissionMode = harness.PermissionModeFullAccess
 	cfg.SkillValidator = skillValidatorFunc(func(context.Context, harness.SkillValidationInput) (harness.SkillValidationReport, error) {
 		t.Error("invalid get reached review")
 		return harness.SkillValidationReport{}, nil

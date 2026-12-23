@@ -120,7 +120,7 @@ func TestNativeTeamResearchBoundary(t *testing.T) {
 	}))
 	defer server.Close()
 	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionAlways
+	p.Permission = config.PermissionFull
 	cfg.Profiles[p.Name] = p
 	raw, err := os.ReadFile(p.Config)
 	if err != nil {
@@ -138,7 +138,7 @@ search:
 	ctx, cancel := context.WithTimeout(t.Context(), 110*time.Second)
 	defer cancel()
 	tm, err := st.CreateTeam(ctx, "proof", "Research", "", []store.NewMember{
-		{Name: "Researcher", Seat: "lead", Slot: "researcher", Profile: p.Name, Permission: config.PermissionAlways},
+		{Name: "Researcher", Seat: "lead", Slot: "researcher", Profile: p.Name, Permission: config.PermissionFull},
 		{Name: "Writer", Slot: "writer", Profile: p.Name},
 		{Name: "FactChecker", Seat: "reviewer", Slot: "fact_checker", Profile: p.Name, Permission: config.PermissionDeny},
 	}, store.TeamOptions{CompletionPolicy: "research_check"})

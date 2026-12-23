@@ -47,7 +47,7 @@ func TestAskUserQuestionDoesNotRequireToolApproval(t *testing.T) {
 				assertQuestionAnswer(t, messages)
 				return textStream("I will use staging after the backup."), nil
 			}}
-			e := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAll})
+			e := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAsk})
 			req := request("user-question")
 			if readOnly {
 				req.Session.Mode, req.Session.ApprovalMode = "plan", harness.ApprovalReadOnly
@@ -99,7 +99,7 @@ func TestAskUserQuestionCapabilityAndExternalIdentity(t *testing.T) {
 			return textStream("Denied."), nil
 		}}
 		underlying := &namedEffectTool{receiptEffectTool: &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "changed", nil }}, name: "ask_user_question"}
-		e := newTestEngine(t, Config{ChatModel: fake, Tools: []tool.BaseTool{underlying}, PermissionMode: harness.PermissionModeAll})
+		e := newTestEngine(t, Config{ChatModel: fake, Tools: []tool.BaseTool{underlying}, PermissionMode: harness.PermissionModeAsk})
 		result, err := e.Run(context.Background(), request("external-question"), nil, func(_ context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
 			approvals.Add(1)
 			if req.TrustedBuiltin {
@@ -127,7 +127,7 @@ func TestAskUserQuestionDurableAnswerDoesNotAuthorizeEffects(t *testing.T) {
 			return textStream("The operation still requires its own permission."), nil
 		}
 	}}
-	s, session, native := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "changed", nil }}, false, harness.PermissionModeAll)
+	s, session, native := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "changed", nil }}, false, harness.PermissionModeAsk)
 	ctx := interaction.WithUserInput(context.Background(), func(_ context.Context, req harness.UserInputRequest) (harness.UserInputResponse, error) {
 		return questionReply(req), nil
 	})
@@ -242,7 +242,7 @@ func TestAskUserQuestionDelegatedRolesReturnQuestionsToRoot(t *testing.T) {
 					return textStream("Use staging."), nil
 				}
 			}}
-			config := Config{ChatModel: fake, PermissionMode: harness.PermissionModeAll}
+			config := Config{ChatModel: fake, PermissionMode: harness.PermissionModeAsk}
 			if configured {
 				config.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": {Description: "inspect", SystemPrompt: "confirm needed information", Tools: []string{"ask_user_question", "write_todos"}}}}
 			}

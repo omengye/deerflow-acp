@@ -32,7 +32,7 @@ func TestTeamPermissionUsesTheBoundMCPOrigin(t *testing.T) {
 }
 
 func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeOff}
+	s := &Service{PermissionMode: harness.PermissionModeFullAccess}
 	x := harness.Session{ID: "member", ApprovalMode: harness.ApprovalTeamTools}
 	calls := 0
 	for _, req := range []harness.PermissionRequest{
@@ -69,7 +69,7 @@ func TestTeamToolsRoutesRestrictedCallsToTheCoordinator(t *testing.T) {
 }
 
 func TestTeamLocalApprovalOverrides(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous, PermissionRules: harness.PermissionRuleSet{
+	s := &Service{PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{
 		{Tool: "bash", Action: harness.PermissionActionDeny, CommandPattern: "^blocked"},
 		{Tool: "execute", Action: harness.PermissionActionAsk, CommandPattern: "^confirm"},
 		{Tool: "skill_run", Action: harness.PermissionActionAsk, PathPattern: "**/review.py"},
@@ -81,7 +81,7 @@ func TestTeamLocalApprovalOverrides(t *testing.T) {
 	}{
 		{"date", "execute", `{"script":"Get-Date"}`, false, false, false},
 		{"shell", "bash", `{"command":"go test ./..."}`, false, false, false},
-		{"weather", "skill_run", `{"action":"run","path":"scripts/weather.py"}`, false, false, false},
+		{"weather", "skill_run", `{"action":"run","path":"scripts/weather.py"}`, false, true, false},
 		{"force", "execute", `{"script":"Get-Date"}`, true, true, false},
 		{"ask", "execute", `{"script":"confirm"}`, false, true, false},
 		{"alias-ask", "bash", `{"command":"confirm"}`, false, true, false},
@@ -96,7 +96,7 @@ func TestTeamLocalApprovalOverrides(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				d, key, err := s.choosePermission(t.Context(), "team", x, req, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 					calls++
-					if p.RequiresHuman != tc.human || !p.OnceOnly {
+					if (p.Risk == harness.RiskHigh) != tc.human || p.RequiresHuman != tc.force || !p.OnceOnly {
 						t.Fatalf("human=%t once=%t", p.RequiresHuman, p.OnceOnly)
 					}
 					return harness.AllowOnce, nil
@@ -110,7 +110,7 @@ func TestTeamLocalApprovalOverrides(t *testing.T) {
 }
 
 func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeOff}
+	s := &Service{PermissionMode: harness.PermissionModeFullAccess}
 	x := harness.Session{ID: "review", ApprovalMode: harness.ApprovalTeam}
 	for _, tool := range []string{"bash", "search_memory", "task_create", "skill_edit", "history_read"} {
 		if d, fixed := s.configuredPermission(x, harness.PermissionRequest{ToolName: tool, TrustedBuiltin: true}); !fixed || d != harness.RejectOnce {
@@ -147,9 +147,9 @@ func TestTeamSessionEnforcesOneUseWithHostApprovalsOff(t *testing.T) {
 
 func TestInstalledEditRequiresExplicitApproval(t *testing.T) {
 	p := harness.PermissionRequest{ToolName: "skill_edit", Arguments: json.RawMessage(`{"action":"apply","edit_id":"fixed"}`)}
-	for _, mode := range []harness.PermissionMode{harness.PermissionModeOff, harness.PermissionModeAll, harness.PermissionModeDangerous} {
+	for _, mode := range []harness.PermissionMode{harness.PermissionModeFullAccess, harness.PermissionModeAsk, harness.PermissionModeAuto} {
 		s := &Service{PermissionMode: mode}
-		x := harness.Session{ID: "session", ApprovalMode: harness.ApprovalAllowAlways}
+		x := harness.Session{ID: "session", ApprovalMode: harness.ApprovalAuto}
 		if d, handled := s.configuredPermission(x, p); handled {
 			t.Fatalf("auto-approved %s: %s", mode, d)
 		}

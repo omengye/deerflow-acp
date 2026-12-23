@@ -576,6 +576,10 @@ func TestExistingRustBridgeV2Lifecycle(t *testing.T) {
 	if calls := modelCalls.Load(); calls != 2 {
 		t.Fatalf("two inserted prompts and a retry produced %d model calls", calls)
 	}
+	// A normal workspace write is automatic in Auto. Exercise the
+	// reverse permission exchange explicitly on the session under test.
+	selected := client.request(t, "session/set_config_option", map[string]any{"sessionId": first, "configId": "approval", "type": "id", "value": "ask"})
+	requireBridgeConfig(t, selected, "approval", "ask")
 	client.approve = true
 	permissionStart := len(client.seen)
 	client.request(t, "session/prompt", map[string]any{"sessionId": first, "prompt": []any{map[string]string{"type": "text", "text": "write-permission"}}})
@@ -817,13 +821,13 @@ func TestExistingRustBridgeV2QueuedPrompts(t *testing.T) {
 	if err := json.Unmarshal(raw, &session); err != nil || session.ID == "" {
 		t.Fatalf("invalid new session: %s", raw)
 	}
-	requireBridgeConfig(t, raw, "approval", "ask")
-	configured := client.request(t, "session/set_config_option", map[string]any{"sessionId": session.ID, "configId": "approval", "type": "id", "value": "read_only"})
-	requireBridgeConfig(t, configured, "approval", "read_only")
+	requireBridgeConfig(t, raw, "approval", "auto")
+	configured := client.request(t, "session/set_config_option", map[string]any{"sessionId": session.ID, "configId": "approval", "type": "id", "value": "ask"})
+	requireBridgeConfig(t, configured, "approval", "ask")
 	client.request(t, "session/close", map[string]any{"sessionId": session.ID})
 	start := len(client.seen)
 	resumeResult := client.request(t, "session/resume", map[string]any{"sessionId": session.ID, "cwd": workspace, "replayFrom": map[string]string{"type": "start"}})
-	requireBridgeConfig(t, resumeResult, "approval", "read_only")
+	requireBridgeConfig(t, resumeResult, "approval", "ask")
 	requireResumeSync(t, client.seen[start:], session.ID, true)
 
 	requireModelInput := func(want string) {

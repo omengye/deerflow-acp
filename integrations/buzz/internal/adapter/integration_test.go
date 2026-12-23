@@ -96,7 +96,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for _, policy := range []string{"deny", "allow_once"} {
+	for _, policy := range []string{"ask", "auto", "full_access"} {
 		t.Run(policy, func(t *testing.T) {
 			a, _ := offlineApp(t)
 			a.Config.Deerflow.Command = bridge
@@ -121,10 +121,10 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 					return []byte(`{"accepted":true}`), nil
 				}
 				sends++
-				if policy == "allow_once" && !strings.Contains(input, "Done.") {
+				if policy != "ask" && !strings.Contains(input, "Done.") {
 					t.Error("missing native model response", input)
 				}
-				if policy == "deny" && !strings.Contains(input, "permission was declined") {
+				if policy == "ask" && !strings.Contains(input, "permission was declined") {
 					t.Error("missing permission denial", input)
 				}
 				return []byte(`{"accepted":true,"event_id":"` + strings.Repeat("c", 64) + `"}`), nil
@@ -142,10 +142,10 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 				t.Fatal(counts, sends, reactions, detail, diagnostics.String())
 			}
 			_, e := os.Stat(filepath.Join(a.Config.Deerflow.Workspace, "buzz-result.txt"))
-			if policy == "allow_once" && e != nil {
+			if policy != "ask" && e != nil {
 				t.Fatal("approved tool did not run", e)
 			}
-			if policy == "deny" && !os.IsNotExist(e) {
+			if policy == "ask" && !os.IsNotExist(e) {
 				t.Fatal("denied tool wrote a file", e)
 			}
 			previous := calls.Load()
@@ -169,7 +169,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 		a, _ := offlineApp(t)
 		a.Config.Deerflow.Command = bridge
 		a.Config.Deerflow.Args = []string{"--protocol", "v2", "--no-auto-start", "--config", configPath, "--runtime-dir", runtimeDir}
-		a.Config.Deerflow.PermissionPolicy = "deny"
+		a.Config.Deerflow.PermissionPolicy = "auto"
 		a.Config.Deerflow.ScheduleFullAccess = true
 		a.Config.Deerflow.Timeout = 10
 		a.Config.Deerflow.PromptTimeout = 30
@@ -205,7 +205,7 @@ func TestNativeReleaseBuzzIntegration(t *testing.T) {
 			_ = a.State.db.QueryRow(`SELECT COALESCE(last_error,'') FROM inbox_messages WHERE message_key=?`, m.ID).Scan(&detail)
 			t.Fatal(items, err, replies, counts, detail)
 		}
-		if items[0].Spec.Approval != "allow_always" || items[0].Spec.Source.Kind != "buzz" || items[0].Spec.Source.Sender != m.Author {
+		if items[0].Spec.Approval != "auto" || items[0].Spec.Source.Kind != "buzz" || items[0].Spec.Source.Sender != m.Author {
 			t.Fatal(items)
 		}
 		deadline := time.Now().Add(25 * time.Second)

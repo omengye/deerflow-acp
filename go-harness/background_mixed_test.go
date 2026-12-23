@@ -129,11 +129,12 @@ func runMixedRoleTree(t *testing.T, modes string, restart bool, options ...bool)
 	}
 	depth, concurrent, count := 3, 1, 3
 	limits := harness.BudgetLimits{MaxModelCalls: 30, MaxToolCalls: 12, MaxTokens: 100000}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeOff, Budget: &limits,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(128, names...),
 		ModelRoutes:       map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrent, MaxTasksPerRoot: &count, CustomAgents: map[string]harness.AgentConfig{}}}
 	if restart {
-		cfg.PermissionMode = harness.PermissionModeDangerous
+		cfg.PermissionMode = harness.PermissionModeAuto
+		cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}
 	}
 	for i, name := range names[1:] {
 		cfg.ModelRoutes[name] = harness.ModelRoute{Provider: "openai", Model: name, APIKey: "fixture", BaseURL: provider.URL + "/v1"}

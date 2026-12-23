@@ -76,7 +76,7 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			limits := harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 2, MaxTokens: 100000}
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeOff, Budget: &limits,
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeFullAccess, Budget: &limits,
 				ModelOutputLimits: fixtureModelOutputLimits(128, "parent", "child"),
 				ModelRoutes:       map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", BaseURL: provider.URL + "/v1", APIKey: "fixture"}},
 				Subagents:         &harness.SubagentsConfig{MaxConcurrent: &limit, CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "work", SystemPrompt: "Complete the delegated task", Model: "child", Tools: []string{}}}},

@@ -307,7 +307,7 @@ func TestNodeCeilingAndWorkspaceRevision(t *testing.T) {
 	if err := submit(); err != nil {
 		t.Fatal(err)
 	}
-	sc, err := st.ObserveCeiling(ctx, pendingJob(t, st).ScopeID, "allow_always")
+	sc, err := st.ObserveCeiling(ctx, pendingJob(t, st).ScopeID, "full_access")
 	if err != nil || sc.Ceiling != "ask" || !sc.Grant.ContainsPath("result.md") || sc.Grant.ContainsPath("other.md") {
 		t.Fatalf("incorrect turn ceiling or grant: %+v %v", sc, err)
 	}

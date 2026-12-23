@@ -168,10 +168,6 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 		}
 		return v, ErrCorrupt
 	}
-	// Legacy omitted grants retain the dispatcher's historical read-only fallback.
-	if v.Spec.Approval == "" {
-		v.Spec.Approval = "read_only"
-	}
 	if ms != 0 {
 		v.Next = time.UnixMilli(ms).UTC()
 	}

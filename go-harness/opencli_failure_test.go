@@ -91,7 +91,7 @@ func TestOpenCLIFailureKeepsConversationUsable(t *testing.T) {
 				fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", chunk)
 			}))
 			defer provider.Close()
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, HostToolsAllowed: true, BuiltinTools: []harness.BuiltinToolConfig{{Name: "host_opencli", Executable: executable, AllowedSites: []string{"web"}, Timeout: 3}}, PermissionMode: harness.PermissionModeDangerous}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, HostToolsAllowed: true, BuiltinTools: []harness.BuiltinToolConfig{{Name: "host_opencli", Executable: executable, AllowedSites: []string{"web"}, Timeout: 3}}, PermissionMode: harness.PermissionModeAuto}
 			client, err := Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -107,7 +107,7 @@ func TestOpenCLIFailureKeepsConversationUsable(t *testing.T) {
 				}
 			}
 			if scenario == "missing_read_only" {
-				if _, err := client.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+				if err := client.service.SetAutomationApproval(ctx, client.owner, session.ID, "task:"+session.ID, harness.ApprovalAuto, true); err != nil {
 					t.Fatal(err)
 				}
 			}

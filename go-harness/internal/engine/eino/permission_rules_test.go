@@ -56,7 +56,7 @@ func TestPermissionRulesEnforcedInToolMiddleware(t *testing.T) {
 		ChatModel:      fake,
 		Model:          "fixture",
 		Tools:          []tool.BaseTool{readTool, bashTool},
-		PermissionMode: harness.PermissionModeDangerous,
+		PermissionMode: harness.PermissionModeAuto,
 		PermissionRules: harness.PermissionRuleSet{
 			{Action: harness.PermissionActionDeny, Tool: "read_file", PathPattern: "**/.env", Note: "block env files"},
 			{Action: harness.PermissionActionAllow, Tool: "bash", CommandPrefix: "git status"},

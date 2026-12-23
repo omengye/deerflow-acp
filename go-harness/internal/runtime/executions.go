@@ -223,7 +223,10 @@ func (s *Store) CheckExecutionEffectTx(ctx context.Context, tx *sql.Tx, scope bu
 	if err == nil && row.SourceKind != "" {
 		err = validateExecutionConfig(ctx, tx, row)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return s.checkAutomationTx(ctx, tx, row.Config)
 }
 
 func (s *Store) requireNoWaitingExecution(ctx context.Context, sessionID string) error {

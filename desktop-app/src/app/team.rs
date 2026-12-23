@@ -310,6 +310,7 @@ impl ConfigEditor {
 }
 
 pub(super) struct TeamWorkbench {
+    pub(super) default_approval: RuntimeMode,
     setup: setup::Setup,
     pub(super) paths: TeamPaths,
     pub(super) supervisor: TeamSupervisor,
@@ -481,6 +482,7 @@ impl TeamWorkbench {
             job_outputs: HashMap::new(),
             loading_job_outputs: HashSet::new(),
             composer_input,
+            default_approval: RuntimeMode::Auto,
             work: workflows::Workflows::new(window, cx),
             modal_focus: modal::ModalFocus::new(cx),
             confirm: None,
@@ -1333,6 +1335,47 @@ impl Waku {
                     }
                     Err(err) => {
                         this.team_workbench.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn team_clear_approvals(&mut self, cx: &mut Context<Self>) {
+        let Some(team_id) = self.team_workbench.selected_team_id.clone() else {
+            return;
+        };
+        let Some(generation) = self.team_workbench.requests.begin(false) else {
+            return;
+        };
+        let paths = self.team_workbench.paths.clone();
+        self.team_workbench.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bin = paths.agent_team_bin.ok_or_else(|| {
+                        anyhow::anyhow!(crate::i18n::label("deerflow.team.missing"))
+                    })?;
+                    let tokens = load_tokens(&paths.tokens_path).unwrap_or_default();
+                    TeamCliClient::new(bin, paths.config_path, tokens).clear_approvals(&team_id)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.team_workbench.requests.finish(false, generation) {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.team_workbench.notice =
+                            Some(crate::i18n::label("deerflow.team.approvals_cleared").to_owned())
+                    }
+                    Err(err) => {
+                        this.team_workbench.error =
+                            Some(tr!("deerflow.team.approval_failed", err = err))
                     }
                 }
                 cx.notify();
@@ -2847,6 +2890,7 @@ mod tests {
     #[test]
     fn merge_live_tool_calls_preserves_fresher_running_calls_and_prunes_terminal() {
         let mut timeline = vec![client::Turn {
+            approval: "auto".into(),
             lead_id: String::new(),
             completion_policy: String::new(),
             missing: vec![],

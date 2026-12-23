@@ -29,7 +29,8 @@ local_acp:
   # No default task/queue wall-clock limit; individual calls remain bounded.
   queue_timeout_seconds: 0
   run_timeout_seconds: 0
-  permission_mode: dangerous
+  # New sessions use ask, auto or full_access. Explicit restrictions still apply.
+  permission_mode: auto
   # Optional fine-grained Deny > Ask > Allow rules layered over permission_mode.
   # Supports tool (exact, wildcard, or mcp:<server>/<tool>), command_prefix,
   # command_pattern (RE2 regex), and path_pattern (glob).
@@ -53,14 +54,8 @@ local_acp:
   closed_session_retention_days: 30
   session_cleanup_interval_seconds: 3600
 
-# Legacy iLink settings, imported once into the channel store. New installations
-# use Settings > Channels or channel.* management; never put bot tokens in YAML.
-# See docs/channel-plugins.md. New channels inherit global tool permissions.
-wechat:
-  enabled: false
-  workspace: ""
-  allowed_users: []
-  approval: read_only
+# Manage sender bindings and channel approvals in Settings > Channels.
+# See docs/channel-plugins.md. Never put bot tokens in YAML.
 
 models:
   - name: qwen3.6-plus

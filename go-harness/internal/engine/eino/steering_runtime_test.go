@@ -63,7 +63,7 @@ func TestSteeringAppliesAtNextModelInputAndSurvivesReload(t *testing.T) {
 			}
 		}
 		return "read", nil
-	}}, false, harness.PermissionModeAll)
+	}}, false, harness.PermissionModeAsk)
 	var mu sync.Mutex
 	notified := map[string]bool{}
 	done := make(chan steeringRunResult, 1)
@@ -172,7 +172,7 @@ func TestSteeringDuringFinalStreamIsRejectedWithoutNewTurn(t *testing.T) {
 		}
 		return textStream("done"), nil
 	}}
-	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { return "unused", nil }}, false, harness.PermissionModeOff)
+	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { return "unused", nil }}, false, harness.PermissionModeFullAccess)
 	done := make(chan steeringRunResult, 1)
 	go func() {
 		result, err := s.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "finish"}}, nil, nil)
@@ -210,7 +210,7 @@ func TestSteeringWaitingApprovalDoesNotGrantPermission(t *testing.T) {
 	permissionReached, release := make(chan struct{}), make(chan struct{})
 	var effects atomic.Int32
 	fake := toolScript()
-	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "effect", nil }}, false, harness.PermissionModeAll)
+	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "effect", nil }}, false, harness.PermissionModeAsk)
 	done := make(chan steeringRunResult, 1)
 	go func() {
 		result, err := s.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "inspect"}}, nil, func(ctx context.Context, _ harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -263,7 +263,7 @@ func TestSteeringCancelledBeforeNextModelIsRejectedAndNotified(t *testing.T) {
 	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) {
 		t.Error("cancelled permission executed its tool")
 		return "effect", nil
-	}}, false, harness.PermissionModeAll)
+	}}, false, harness.PermissionModeAsk)
 	notified := make(chan harness.SteeringRecord, 8)
 	done := make(chan steeringRunResult, 1)
 	go func() {

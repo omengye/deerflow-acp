@@ -128,7 +128,7 @@ func TestNativeTeamSkillPolicy(t *testing.T) {
       usage: team_only
 `)
 	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionAlways
+	p.Permission = config.PermissionFull
 	cfg.Profiles[p.Name] = p
 	for _, c := range []string{"green", "blue"} {
 		dir := filepath.Join(filepath.Dir(p.Config), "skills", "custom", "fixture-"+c)
@@ -169,7 +169,7 @@ func TestNativeTeamSkillPolicy(t *testing.T) {
 			if name == "ungranted" {
 				role = "inherit"
 			}
-			tm, err := st.CreateTeam(ctx, name, name, "", []store.NewMember{{Name: "Member", Role: role, Profile: p.Name, Permission: config.PermissionAlways}})
+			tm, err := st.CreateTeam(ctx, name, name, "", []store.NewMember{{Name: "Member", Role: role, Profile: p.Name, Permission: config.PermissionFull}})
 			if err != nil {
 				t.Fatal(err)
 			}

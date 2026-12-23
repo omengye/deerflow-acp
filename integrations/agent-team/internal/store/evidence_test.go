@@ -18,7 +18,7 @@ func TestInheritedWorkToolsAcrossPolicies(t *testing.T) {
 		t.Run(policy, func(t *testing.T) {
 			r := planRun{CompletionPolicy: policy, Input: RunInput{Policy: policy}}
 			for _, slot := range slots {
-				m := team.Member{ID: slot, Slot: slot, Seat: "worker", Permission: "allow_always"}
+				m := team.Member{ID: slot, Slot: slot, Seat: "worker", Permission: "full_access"}
 				if slot == "reviewer" || slot == "fact_checker" {
 					m.Seat = "reviewer"
 				}

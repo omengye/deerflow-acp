@@ -111,14 +111,15 @@ const (
 )
 
 type Scheduler struct {
-	db      *sql.DB
-	run     Runner
-	cancel  context.CancelFunc
-	done    chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	claimMu sync.Mutex
-	workers sync.WaitGroup
+	DefaultApproval harness.PermissionMode
+	db              *sql.DB
+	run             Runner
+	cancel          context.CancelFunc
+	done            chan struct{}
+	once            sync.Once
+	mu              sync.Mutex
+	claimMu         sync.Mutex
+	workers         sync.WaitGroup
 	// slots bounds concurrently executing occurrences across all schedules.
 	slots chan struct{}
 	// busy reserves the workspace of every claimed occurrence in this process,
@@ -434,9 +435,9 @@ func validateSpec(spec *Spec) error {
 		return fmt.Errorf("%w: name, absolute workspace and prompt are required", ErrInvalid)
 	}
 	if spec.Approval == "" {
-		spec.Approval = "allow_always"
+		spec.Approval = harness.ApprovalAuto
 	}
-	if spec.Approval != "read_only" && spec.Approval != "ask" && spec.Approval != "allow_always" {
+	if !harness.ValidApproval(spec.Approval) {
 		return fmt.Errorf("%w: invalid approval mode", ErrInvalid)
 	}
 	if spec.PauseAfterFailures < 0 || spec.PauseAfterFailures > 100 {
@@ -454,6 +455,9 @@ func validateSpec(spec *Spec) error {
 func (s *Scheduler) create(ctx context.Context, spec Spec, key string) (Schedule, error) {
 	if spec.ID != "" {
 		return Schedule{}, fmt.Errorf("%w: name, absolute workspace and prompt are required", ErrInvalid)
+	}
+	if spec.Approval == "" {
+		spec.Approval = s.DefaultApproval.DefaultApproval()
 	}
 	if err := validateSpec(&spec); err != nil {
 		return Schedule{}, err

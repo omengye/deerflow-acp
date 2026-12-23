@@ -308,7 +308,7 @@ func main() {
 	flag.BoolVar(&legacy, "legacy-empty-mcp-policy", false, "verify legacy enabled MCP with no executable allowlist")
 	flag.BoolVar(&rateLimitOnly, "rate-limit-only", false, "validate packaged model 429 retry and desktop errors using only isolated local fixtures")
 	flag.BoolVar(&userInputOnly, "user-input-only", false, "validate packaged desktop questions, answers and cancellation using only isolated local fixtures")
-	flag.BoolVar(&approvalOnly, "approval-only", false, "verify Full Access, remembered approvals and revocation with an isolated local vault")
+	flag.BoolVar(&approvalOnly, "approval-only", false, "verify Ask, Auto and Full Access using an isolated workspace and vault")
 	flag.StringVar(&python, "python", "", "optional operator-selected python.exe for pinned skill execution smoke; never installed or bundled")
 	flag.Parse()
 	focused := 0

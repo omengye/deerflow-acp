@@ -68,7 +68,7 @@ func TestTaskContextNativeStreamingCompactionAndReopen(t *testing.T) {
 		return schema.StreamReaderFromArray([]*schema.Message{schema.AssistantMessage("", []schema.ToolCall{{ID: fmt.Sprint(steps), Type: "function", Function: schema.FunctionCall{Name: name, Arguments: args}}})}), nil
 	}}}
 	makeEngine := func() *Engine {
-		return newTestEngine(t, Config{ChatModel: fake, Model: "fixture", TaskContextStore: store, SessionStore: db, CheckpointStore: db, PermissionMode: harness.PermissionModeOff, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 6, KeepRecentMessages: 2}})
+		return newTestEngine(t, Config{ChatModel: fake, Model: "fixture", TaskContextStore: store, SessionStore: db, CheckpointStore: db, PermissionMode: harness.PermissionModeFullAccess, Compaction: harness.CompactionConfig{Enabled: true, ContextMessages: 6, KeepRecentMessages: 2}})
 	}
 	e := makeEngine()
 	run := func(id string) {
@@ -122,7 +122,7 @@ func TestTaskContextPolicyDeniesToolsAndInjection(t *testing.T) {
 		return textStream("ok"), nil
 	}}}
 	store := &deniedTaskContext{}
-	e := newTestEngine(t, Config{ChatModel: fake, TaskContextStore: store, ToolPolicy: harness.ToolPolicy{Allowlist: []string{}}, PermissionMode: harness.PermissionModeOff})
+	e := newTestEngine(t, Config{ChatModel: fake, TaskContextStore: store, ToolPolicy: harness.ToolPolicy{Allowlist: []string{}}, PermissionMode: harness.PermissionModeFullAccess})
 	if _, err := e.Run(context.Background(), request("denied-context"), nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestTaskContextDoesNotLeakIntoDelegatedRole(t *testing.T) {
 		}
 		return textStream("done"), nil
 	}}}
-	e, err := New(ctx, Config{ChatModel: fake, Model: "fixture", TaskContextStore: store, PermissionMode: harness.PermissionModeOff})
+	e, err := New(ctx, Config{ChatModel: fake, Model: "fixture", TaskContextStore: store, PermissionMode: harness.PermissionModeFullAccess})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestTaskContextGenerateCollectsStream(t *testing.T) {
 		b, _ := json.Marshal(got)
 		t.Fatal(string(b), err)
 	}
-	e := newTestEngine(t, Config{ChatModel: fake, TaskContextStore: store, PermissionMode: harness.PermissionModeOff})
+	e := newTestEngine(t, Config{ChatModel: fake, TaskContextStore: store, PermissionMode: harness.PermissionModeFullAccess})
 	p, err := e.PrepareAttempt(ctx, req, "deerflow", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -134,7 +134,10 @@ impl ProfileDoc {
         {
             bail!(crate::i18n::label("deerflow.team.node_invalid"));
         }
-        if !matches!(self.permission.trim(), "" | "ask" | "allow_always" | "deny") {
+        if !matches!(
+            self.permission.trim(),
+            "" | "ask" | "auto" | "full_access" | "deny"
+        ) {
             bail!(crate::i18n::label("deerflow.team.policy_invalid"));
         }
         if self.is_remote() {
@@ -598,7 +601,7 @@ permission = "ask"
         .unwrap();
         let default = Path::new("D:/Desktop/deerflow-acp.exe");
         let profile = doc.profiles.get_mut("gentoo").unwrap();
-        profile.permission = "allow_always".into();
+        profile.permission = "full_access".into();
         profile
             .configure_remote("https://gentoo/acp", Some(default))
             .unwrap();
@@ -608,7 +611,7 @@ permission = "ask"
             saved.profiles["gentoo"].bridge,
             "D:/Custom Bridge/deerflow-acp.exe"
         );
-        assert_eq!(saved.profiles["gentoo"].permission, "allow_always");
+        assert_eq!(saved.profiles["gentoo"].permission, "full_access");
 
         let mut new = ProfileDoc::default();
         assert!(new.configure_remote("https://gentoo/acp", None).is_err());
@@ -640,7 +643,7 @@ token_env = "GPU_NODE_TOKEN"
 mcp_url = "http://192.168.1.10:19830/mcp"
 args = ["--mcp-allow-url-prefix", "http://192.168.1.10:19830/mcp"]
 env = ["HTTP_PROXY=http://127.0.0.1:7890"]
-permission = "allow_always"
+permission = "full_access"
 "#;
 
         let parsed = TeamConfigDoc::parse(input).unwrap();

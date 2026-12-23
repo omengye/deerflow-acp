@@ -16,7 +16,7 @@ func (s *smoke) schedules() {
 	data := object(snapshot["data"])
 	need(len(array(data["items"])) == 0 && object(data["status"])["running"] == true, "isolated scheduler not ready")
 	instance := object(snapshot["runtime"])["instance_id"]
-	name, content := "schedule-full-access.txt", "scheduled Full Access fixture\n"
+	name, content := "schedule-auto.txt", "scheduled Auto fixture\n"
 	path := filepath.Join(s.workspace, name)
 	need(!exists(path), "schedule fixture already exists")
 	marker, callID := s.fake.plan("write_file", obj{"path": name, "content": content})
@@ -38,7 +38,7 @@ func (s *smoke) schedules() {
 	need(str(id) != "", "native creation returned no task ID")
 	visible := object(call(obj{"operation": "schedule.snapshot"})["data"])
 	need(len(array(visible["items"])) == 1 && object(object(array(visible["items"])[0])["spec"])["id"] == id, "conversation-created task is not visible to settings")
-	need(object(item["spec"])["approval"] == "allow_always", "new schedule did not default to Full Access")
+	need(object(item["spec"])["approval"] == "auto", "new schedule did not default to Auto")
 	timing := obj{"kind": "once", "at": time.Now().Add(10 * time.Second).Format(time.RFC3339), "timezone": "Asia/Shanghai"}
 	preview := call(obj{"operation": "schedule.preview", "timing": timing, "expected_instance_id": instance})
 	need(preview["ok"] == true && str(object(preview["data"])["next_local"]) != "", "schedule preview failed")
@@ -57,7 +57,7 @@ func (s *smoke) schedules() {
 		time.Sleep(200 * time.Millisecond)
 	}
 	need(len(history) == 1 && object(object(history[0])["outcome"])["status"] == "completed", "rescheduled task failed to execute: %v", data)
-	need(exists(path) && read(path) == content && toolResult(s.fake.since(modelStart), callID) != nil, "Full Access schedule did not complete the authorized write without prompting")
+	need(exists(path) && read(path) == content && toolResult(s.fake.since(modelStart), callID) != nil, "Auto schedule did not complete the authorized write without prompting")
 	item = object(array(data["items"])[0])
 	need(item["pause_reason"] == "exhausted" && item["paused"] == true && str(object(object(history[0])["outcome"])["session_id"]) != "", "ended schedule lost state or session")
 	rearmed := call(obj{"operation": "schedule.reschedule", "id": id, "expected_revision": item["revision"], "rearm": true,
@@ -73,5 +73,5 @@ func (s *smoke) schedules() {
 	need(deleted["ok"] == true, "delete schedule failed")
 	data = object(call(obj{"operation": "schedule.snapshot", "id": id})["data"])
 	need(len(array(data["items"])) == 0 && len(array(data["history"])) == 1, "delete lost history or retained plan")
-	s.log("Native conversation schedule creation and settings preview/reschedule/conflict/execute/rearm/pause/delete through Waku and Go", obj{"default_approval": "allow_always", "history_preserved": true, "authorized_write_without_prompt": true, "model_tool_receipt": true})
+	s.log("Native conversation schedule creation and settings preview/reschedule/conflict/execute/rearm/pause/delete through Waku and Go", obj{"default_approval": "auto", "history_preserved": true, "authorized_write_without_prompt": true, "model_tool_receipt": true})
 }

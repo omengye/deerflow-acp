@@ -269,7 +269,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		}
 		trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
 		origins.bind(t, info.Name, trusted[info.Name])
-		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
+		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.IsReadOnly()
 		return nil
 	}
 	for _, t := range available {
@@ -379,7 +379,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	handlers = append(handlers,
 		&outputContinuationHistory{},
 		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: providerCircuitKey(snap, spec.Model), modelName: spec.Model},
-		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, origins: origins, mcp: extensions.MCP, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
+		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, origins: origins, mcp: extensions.MCP, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.IsReadOnly(), durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
 	node := compose.ToolsNodeConfig{Tools: selected, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, spec.Tools)
 	child, err := deep.New(ctx, &deep.Config{

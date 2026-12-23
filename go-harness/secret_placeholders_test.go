@@ -39,7 +39,7 @@ func TestWebFetchUsesScopedCredentialWithoutExtraApproval(t *testing.T) {
 	defer target.Close()
 	step := secretToolStep{"web_fetch", map[string]any{"url": target.URL, "credential": "bearer"}}
 	provider, seen := secretProvider(t, []secretToolStep{step, step})
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeDangerous, BuiltinTools: []harness.BuiltinToolConfig{{Name: "web_fetch"}}}
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeAuto, BuiltinTools: []harness.BuiltinToolConfig{{Name: "web_fetch"}}}
 	var forms atomic.Int32
 	ctx := secrets.WithCredentialPrompt(t.Context(), func(_ context.Context, s secrets.CredentialScope, fields secrets.CredentialFields) (secrets.CredentialPair, error) {
 		if s.Service != target.URL || s.Consumer != "tool:web_fetch" || fields != secrets.KeyField {
@@ -57,7 +57,7 @@ func TestWebFetchUsesScopedCredentialWithoutExtraApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.SetConfigOption(ctx, sess.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err := c.SetConfigOption(ctx, sess.ID, "approval", harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Run(ctx, sess.ID, []harness.Content{{Type: "text", Text: "Fetch the test service twice."}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -79,10 +79,10 @@ func TestWebFetchUsesScopedCredentialWithoutExtraApproval(t *testing.T) {
 
 func TestSecretPlaceholderReachesOnlyTheMCPServer(t *testing.T) {
 	t.Run("full_access", func(t *testing.T) {
-		testMCPSecretPlaceholder(t, harness.ApprovalAllowAlways, harness.PermissionModeDangerous, false)
+		testMCPSecretPlaceholder(t, harness.ApprovalFullAccess, harness.PermissionModeAuto, false)
 	})
-	t.Run("global_with_tool_approvals_off", func(t *testing.T) {
-		testMCPSecretPlaceholder(t, harness.ApprovalGlobal, harness.PermissionModeOff, true)
+	t.Run("auto_overrides_full_access_default", func(t *testing.T) {
+		testMCPSecretPlaceholder(t, harness.ApprovalAuto, harness.PermissionModeFullAccess, true)
 	})
 }
 
@@ -207,8 +207,8 @@ func testMCPSecretPlaceholder(t *testing.T, approval string, permissionMode harn
 		t.Fatalf("model saw %q", got)
 	}
 	if wantNamedApproval {
-		if len(approvals) != 1 || !strings.HasPrefix(approvals[0].ToolName, "mcp_fixture_lookup_") || !strings.Contains(string(approvals[0].Arguments), "{{secret:API_TOKEN}}") || strings.Contains(string(approvals[0].Arguments), token) {
-			t.Fatal("expected one approval identifying the named secret by reference")
+		if len(approvals) != 3 || !strings.HasPrefix(approvals[0].ToolName, "mcp_fixture_lookup_") || !strings.Contains(string(approvals[0].Arguments), "{{secret:API_TOKEN}}") || strings.Contains(string(approvals[0].Arguments), token) {
+			t.Fatalf("expected approvals for the named secret and both MCP credential uses, got %d", len(approvals))
 		}
 	} else if len(approvals) != 0 {
 		t.Fatalf("Full Access requested %d approvals for stored secrets", len(approvals))
@@ -261,7 +261,7 @@ func TestExplicitSecretApprovalGuardsHighRiskSecretOperations(t *testing.T) {
 			if got := harness.ExplicitSecretApproval(request); got != tc.wantDefault {
 				t.Errorf("default explicit approval = %t, want %t", got, tc.wantDefault)
 			}
-			fullAccess := harness.Session{ApprovalMode: harness.ApprovalAllowAlways}
+			fullAccess := harness.Session{ApprovalMode: harness.ApprovalFullAccess}
 			if got := harness.ExplicitApprovalForSession(fullAccess, request); got != tc.wantFull {
 				t.Errorf("Full Access explicit approval = %t, want %t", got, tc.wantFull)
 			}
@@ -327,7 +327,7 @@ func TestRealBuiltinToolsCarryNativeIdentity(t *testing.T) {
 	}
 }
 
-func TestAllowAlwaysSessionStillPromptsForExplicitSecretOperations(t *testing.T) {
+func TestAutoStillPromptsForExplicitSecretOperations(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	token := randomTestSecret(t, "allow-always-")
@@ -356,7 +356,7 @@ func TestAllowAlwaysSessionStillPromptsForExplicitSecretOperations(t *testing.T)
 	}))
 	t.Cleanup(provider.Close)
 
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeOff, DisableSubagents: true})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, DisableSubagents: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestAllowAlwaysSessionStillPromptsForExplicitSecretOperations(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err := c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}
 	var approvals []harness.PermissionRequest
@@ -382,7 +382,7 @@ func TestAllowAlwaysSessionStillPromptsForExplicitSecretOperations(t *testing.T)
 		t.Fatal(result, err)
 	}
 	if len(approvals) != 2 {
-		t.Fatalf("expected 2 explicit approval prompts despite ApprovalAllowAlways + AllowAlways decision, got %d: %+v", len(approvals), approvals)
+		t.Fatalf("expected 2 explicit approval prompts despite session remember decision, got %d: %+v", len(approvals), approvals)
 	}
 	if meta, err := c.secrets.Get(ctx, "GUARDED_TOKEN", false); err != nil || meta.DeletedAt == nil {
 		t.Fatalf("GUARDED_TOKEN should remain soft-deleted after rejected restore, got meta=%+v err=%v", meta, err)

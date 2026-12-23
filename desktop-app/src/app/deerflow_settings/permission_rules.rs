@@ -69,7 +69,13 @@ pub(super) fn rule_summary(rule: &Value) -> String {
     } else if let Some(session) = rule["session_id"].as_str().filter(|v| !v.is_empty()) {
         parts.push(session.chars().take(8).collect());
     }
-    if rule["scope"] == "secret_refresh" {
+    let scope = rule["scope"].as_str().unwrap_or_default();
+    if scope.starts_with("channel:") {
+        parts.push(crate::i18n::label("deerflow.perm_rules.channel").to_owned());
+    } else if scope.starts_with("schedule:") {
+        parts.push(crate::i18n::label("deerflow.perm_rules.schedule").to_owned());
+    }
+    if scope.ends_with("secret_refresh") {
         parts.push(crate::i18n::label("deerflow.perm_rules.secret_refresh").to_owned());
     }
     if let Some(prefix) = rule["command_prefix"].as_str().filter(|v| !v.is_empty()) {

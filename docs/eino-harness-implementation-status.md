@@ -392,6 +392,8 @@ assets/runtime/ACP、engine 以及根 SDK/launch/tools 分别通过限定包 rac
 
 ## 第三十七阶段 Python 权限模式
 
+> 本节记录当时的实现。当前 Go 服务、桌面和集成使用 `ask`、`auto`（默认）和 `full_access`，配置说明见 [README](../README.md)。
+
 - 核对 Python `LocalACPCapabilityPolicy.requires_permission` 与 `ACPPermissionBroker._known_decision`：`off` 所有工具免询问，`dangerous` 依工具名称分类，`all` 所有工具受审批规则约束。只有需审批工具才应用会话 `allow_always`/`reject_always` 和按工具记住的决定；因此 Python 的 `all` 并非每次调用都强制弹窗，会话允许或先前的“总是允许”仍可跳过询问。Go 保持 `plan`/`read_only` 的更严格本地约束。
 - Go `Config.PermissionMode` 与 Python `local_acp.permission_mode` 已支持 `off`、`dangerous`、`all`；Python 未填时默认 `dangerous`，独立 Go SDK 未填时保持旧有的每工具询问行为。前台普通/持久化与后台权限路径共用该分类。Eino 原生 `write_todos` 和 Skills `skill` 也按模式进入工具审批。
 - Eino 原生 `task` 自有子 Agent 中断状态，不能在其外层套第二层持久化权限中断。`all` 下对 `task` 入口使用当前会话权限回调，并在进入子 Agent 前完成一条无外部副作用的授权边界回执；子 Agent 的实际工具仍由独立的持久化审批和回执保护。子 Agent 中断恢复时，Eino 原生状态只重用已批准的同一次 `task` 入口。若客户端恰在入口审批过程中断连，该次 prompt 会取消，入口审批不会跨连接保留；真实编辑器对此仍需联调。

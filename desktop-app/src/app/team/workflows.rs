@@ -3,11 +3,13 @@ use super::*;
 
 #[derive(Default)]
 struct Draft {
+    approval: Option<RuntimeMode>,
     body: String,
     scroll: Option<ListOffset>,
 }
 
 pub(in super::super) struct Workflows {
+    pub(super) approval: Option<RuntimeMode>,
     pub threads: Vec<ThreadInfo>,
     pub timeline: Vec<Turn>,
     pub rows: ListState,
@@ -30,6 +32,7 @@ pub(in super::super) struct Workflows {
 impl Workflows {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            approval: None,
             threads: Vec::new(),
             timeline: Vec::new(),
             coordination_detail: None,
@@ -175,6 +178,7 @@ impl TeamWorkbench {
             self.work.drafts.insert(
                 (team, root),
                 Draft {
+                    approval: self.work.approval,
                     body: self.composer_input.read(cx).content().to_owned(),
                     scroll: Some(self.work.rows.logical_scroll_top()),
                 },
@@ -212,6 +216,7 @@ impl TeamWorkbench {
         self.expanded_steps.clear();
         self.work.rows.reset(0);
         self.work.restore = draft.scroll;
+        self.work.approval = draft.approval;
         self.composer_input
             .update(cx, |i, cx| i.set_content(draft.body, cx));
     }
@@ -400,6 +405,14 @@ impl Waku {
             return;
         }
         let request = Collaboration {
+            approval: if replying {
+                String::new()
+            } else {
+                tw.approval_mode()
+                    .deerflow_approval()
+                    .unwrap_or("auto")
+                    .into()
+            },
             expected_team_revision: tw
                 .selected_team()
                 .map(|t| t.revision)

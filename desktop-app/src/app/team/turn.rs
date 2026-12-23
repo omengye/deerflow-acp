@@ -11,16 +11,8 @@ pub(super) enum Audience {
     One(String),
 }
 
-pub(super) const DEFAULT_LOCAL_PERMISSION: &str = "allow_always";
-
-/// Default to automatic approval only after the node has advertised support.
-/// An empty member override follows a stricter node without widening it.
-pub(super) fn default_member_permission(node: Option<&str>) -> &'static str {
-    match node {
-        Some("allow_always") => "allow_always",
-        _ => "",
-    }
-}
+// This is a ceiling. A new thread still starts in Auto.
+pub(super) const DEFAULT_LOCAL_PERMISSION: &str = "full_access";
 
 pub(super) fn policy_name(policy: &str) -> &'static str {
     label(match policy {
@@ -37,23 +29,16 @@ pub(super) fn seat_name(seat: &str) -> &'static str {
         _ => "deerflow.team.seat_worker",
     })
 }
-pub(super) fn permission_name(limit: &str) -> &'static str {
-    label(match limit {
-        "deny" => "deerflow.team.no_edits",
-        "ask" => "deerflow.team.ask",
-        "allow_always" => "deerflow.team.auto_in_scope",
-        _ => "deerflow.team.inherit_choice",
-    })
-}
 pub(super) fn ceiling(node: &str, member: &str) -> Option<&'static str> {
-    match (node, member) {
-        ("deny", "" | "deny" | "ask" | "allow_always") | ("ask" | "allow_always", "deny") => {
-            Some("deny")
-        }
-        ("ask", "" | "ask" | "allow_always") | ("allow_always", "ask") => Some("ask"),
-        ("allow_always", "" | "allow_always") => Some("allow_always"),
-        _ => None,
-    }
+    const CAPS: [&str; 4] = ["deny", "ask", "auto", "full_access"];
+    let rank = |cap: &str| CAPS.iter().position(|v| *v == cap);
+    let node = rank(node)?;
+    let cap = if member.is_empty() {
+        node
+    } else {
+        node.min(rank(member)?)
+    };
+    Some(CAPS[cap])
 }
 
 impl TeamWorkbench {
@@ -86,15 +71,38 @@ impl TeamWorkbench {
         ceiling(&node.permission, &member.permission)
     }
 
-    pub(super) fn approval_label(&self, ids: &[String]) -> &'static str {
-        let members = self.active_members();
-        let mut limits = members
-            .iter()
+    pub(super) fn approval_mode(&self) -> RuntimeMode {
+        self.work
+            .approval
+            .or_else(|| {
+                self.work
+                    .timeline
+                    .last()
+                    .and_then(|turn| RuntimeMode::from_deerflow_approval(&turn.approval))
+            })
+            .unwrap_or(self.default_approval)
+    }
+
+    pub(super) fn approval_label(&self, ids: &[String]) -> String {
+        let selected = self.approval_mode();
+        let requested = selected.deerflow_approval().unwrap_or("auto");
+        let mut values = self
+            .active_members()
+            .into_iter()
             .filter(|m| ids.contains(&m.id))
-            .map(|m| self.member_ceiling(m));
-        match limits.next() {
-            Some(Some(first)) if limits.all(|l| l == Some(first)) => permission_name(first),
-            _ => label("deerflow.team.approval_by_node"),
+            .filter_map(|m| self.member_ceiling(&m))
+            .filter(|cap| *cap != "deny")
+            .filter_map(|cap| ceiling(cap, requested));
+        let label = crate::app::deerflow_approval::mode_label(selected);
+        match values.next() {
+            Some(first) if values.any(|v| v != first) => format!(
+                "{} · {}",
+                label,
+                crate::i18n::label("deerflow.team.approval_by_node")
+            ),
+            Some("ask") if requested != "ask" => format!("{label} → Ask"),
+            Some("auto") if requested == "full_access" => format!("{label} → Auto"),
+            _ => label.to_owned(),
         }
     }
 
@@ -136,10 +144,14 @@ mod tests {
     use super::*;
     #[test]
     fn approval_follows_node_without_widening_existing_limits() {
-        assert_eq!(ceiling("allow_always", ""), Some("allow_always"));
-        assert_eq!(ceiling("allow_always", "ask"), Some("ask"));
-        assert_eq!(ceiling("ask", "allow_always"), Some("ask"));
-        assert_eq!(ceiling("deny", "allow_always"), Some("deny"));
+        assert_eq!(ceiling("full_access", ""), Some("full_access"));
+        assert_eq!(ceiling("full_access", "ask"), Some("ask"));
+        assert_eq!(ceiling("ask", "full_access"), Some("ask"));
+        assert_eq!(ceiling("deny", "full_access"), Some("deny"));
+        assert_eq!(ceiling("auto", "full_access"), Some("auto"));
+        assert_eq!(ceiling("full_access", "auto"), Some("auto"));
+        assert_eq!(ceiling("auto", "ask"), Some("ask"));
         assert_eq!(ceiling("unknown", ""), None);
+        assert_eq!(ceiling("auto", "unknown"), None);
     }
 }

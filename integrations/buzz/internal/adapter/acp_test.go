@@ -56,6 +56,17 @@ func TestHelperProcess(t *testing.T) {
 				continue
 			}
 			send(m.ID, map[string]any{"protocolVersion": 2, "capabilities": map[string]any{"session": map[string]any{"prompt": map[string]any{"image": map[string]any{}}}}})
+		case "session/set_config_option":
+			var in struct {
+				Value string `json:"value"`
+			}
+			if json.Unmarshal(m.Params, &in) != nil {
+				return
+			}
+			if mode == "mismatch" {
+				in.Value = "invalid"
+			}
+			send(m.ID, map[string]any{"configOptions": []map[string]string{{"configId": "approval", "currentValue": in.Value}}})
 		case "session/new":
 			send(m.ID, map[string]string{"sessionId": "session"})
 		case "session/resume":
@@ -92,7 +103,29 @@ func TestHelperProcess(t *testing.T) {
 				params := map[string]any{"sessionId": "session", "options": []map[string]string{{"kind": "allow_always", "optionId": "always"}, {"kind": "allow_once", "optionId": "once"}}}
 				if strings.HasPrefix(mode, "permission-v2-") {
 					params["title"] = "schedule_manage"
-					params["subject"] = map[string]any{"type": "tool_call", "toolCall": map[string]string{"title": strings.TrimPrefix(mode, "permission-v2-")}}
+					op := strings.TrimPrefix(mode, "permission-v2-")
+					params["subject"] = map[string]any{"type": "tool_call", "toolCall": map[string]string{"title": "schedule_manage", "toolCallId": "call"}}
+					meta := map[string]any{"operation": op, "trustedBuiltin": true, "toolCallId": "call"}
+					switch op {
+					case "mcp", "external", "mismatch", "requires_human", "ask":
+						meta["operation"] = "schedule_manage"
+						if op == "mcp" {
+							meta["trustedBuiltin"] = false
+							meta["mcpServer"] = "other"
+						}
+						if op == "external" {
+							meta["externalAcpParentId"] = "other"
+						}
+						if op == "mismatch" {
+							meta["toolCallId"] = "other"
+						}
+						if op == "requires_human" {
+							meta["requiresHuman"] = true
+						}
+					}
+					if op != "missing" {
+						params["_meta"] = map[string]any{"io.github.omengye.deerflow/extensions": meta}
+					}
 				}
 				_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": "permission", "method": "session/request_permission", "params": params})
 				if !scanner.Scan() {
@@ -180,39 +213,50 @@ func TestACPUncertainFailures(t *testing.T) {
 	}
 }
 func TestACPPermissionPolicy(t *testing.T) {
-	for _, policy := range []string{"deny", "allow_once"} {
+	for _, policy := range []string{"ask", "auto", "full_access"} {
 		t.Run(policy, func(t *testing.T) {
 			a := fakeACP(t, "permission")
 			a.Config.Deerflow.PermissionPolicy = policy
-			if e := a.Open(context.Background()); e != nil {
-				t.Fatal(e)
+			ctx := context.Background()
+			if err := a.Open(ctx); err != nil {
+				t.Fatal(err)
 			}
-			body, e := a.Prompt(context.Background(), "session", nil, nil)
-			if policy == "deny" {
-				var failure *PromptError
-				if !errors.As(e, &failure) || failure.Uncertain || !strings.Contains(failure.Detail, "permission was declined") {
-					t.Fatal("permission denial not reported", e)
-				}
-				return
+			id, err := a.AttachOrCreate(ctx, "")
+			if err != nil {
+				t.Fatal(err)
 			}
-			if e != nil || body != "selected:once" {
-				t.Fatal(body, e)
+			_, err = a.Prompt(ctx, id, nil, nil)
+			var failure *PromptError
+			if !errors.As(err, &failure) || failure.Uncertain || !strings.Contains(failure.Detail, "permission was declined") {
+				t.Fatal(err)
 			}
 		})
 	}
+	a := fakeACP(t, "mismatch")
+	if err := a.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.AttachOrCreate(context.Background(), ""); err == nil {
+		t.Fatal("accepted unconfirmed mode")
+	}
 }
 
-func TestACPV2SchedulePermissionUsesSubjectNotDisplayTitle(t *testing.T) {
+func TestACPV2SchedulePermissionRequiresBuiltinIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		grant, allowed bool
 	}{
 		{"schedule_manage", true, true}, {"schedule_manage", false, false},
-		{"schedule_read", false, true}, {"write_file", true, false},
+		{"schedule_read", false, false}, {"write_file", true, false},
+		{"mcp", true, false}, {"external", true, false}, {"mismatch", true, false},
+		{"requires_human", true, false}, {"ask", true, false}, {"missing", true, false},
 	} {
 		t.Run(fmt.Sprint(tc.name, tc.grant), func(t *testing.T) {
 			a := fakeACP(t, "permission-v2-"+tc.name)
 			a.Config.Deerflow.ScheduleFullAccess = tc.grant
+			if tc.name == "ask" {
+				a.Config.Deerflow.PermissionPolicy = "ask"
+			}
 			if err := a.Open(context.Background()); err != nil {
 				t.Fatal(err)
 			}

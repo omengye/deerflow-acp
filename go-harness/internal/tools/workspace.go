@@ -83,7 +83,7 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 	if err == nil && len(configured) > 0 {
 		result, err = migratedWorkspaceTools(ctx, req, paths, result, configured)
 	}
-	if err == nil && loadImage != nil && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly {
+	if err == nil && loadImage != nil && req.Session.Mode != "plan" && !req.Session.IsReadOnly() {
 		var save tool.InvokableTool
 		save, err = saveSessionImageTool(paths, loadImage)
 		result = append(result, save)

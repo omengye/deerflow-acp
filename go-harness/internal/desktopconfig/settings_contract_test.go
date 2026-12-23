@@ -28,7 +28,7 @@ func TestSettingsContractSaveIsConsumedByNativeLaunch(t *testing.T) {
 	runtime["max_run_tokens"] = 50000
 	runtime["max_model_calls"] = 25
 	runtime["max_tool_calls"] = 80
-	runtime["permission_mode"] = "all"
+	runtime["permission_mode"] = "ask"
 	runtime["memory_scope"] = "session"
 	runtime["tool_allowlist"] = []string{}
 	runtime["tool_denylist"] = []string{"bash"}
@@ -57,7 +57,7 @@ func TestSettingsContractSaveIsConsumedByNativeLaunch(t *testing.T) {
 	if cfg.Retention.Enabled || cfg.Retention.InactiveDays != 30 || cfg.Retention.ClosedDays != 30 || cfg.Retention.CheckInterval != time.Hour {
 		t.Fatal("hidden host retention was changed by settings save")
 	}
-	if cfg.PermissionMode != harness.PermissionModeAll || cfg.MemoryScope != harness.MemorySession || cfg.MemoryMode != "middleware" || cfg.MemoryEnabled == nil || !*cfg.MemoryEnabled || !cfg.MemoryExtraction || cfg.MemoryInjectionEnabled == nil || *cfg.MemoryInjectionEnabled || cfg.MemoryRetrievalEnabled == nil || *cfg.MemoryRetrievalEnabled {
+	if cfg.PermissionMode != harness.PermissionModeAsk || cfg.MemoryScope != harness.MemorySession || cfg.MemoryMode != "middleware" || cfg.MemoryEnabled == nil || !*cfg.MemoryEnabled || !cfg.MemoryExtraction || cfg.MemoryInjectionEnabled == nil || *cfg.MemoryInjectionEnabled || cfg.MemoryRetrievalEnabled == nil || *cfg.MemoryRetrievalEnabled {
 		t.Fatal("saved permissions/memory not consumed")
 	}
 	if cfg.ToolPolicy.Allowlist == nil || len(cfg.ToolPolicy.Allowlist) != 0 || !reflect.DeepEqual(cfg.ToolPolicy.Denylist, []string{"bash"}) || !strings.Contains(cfg.Instruction, runtime["prompt_overlay"].(string)) {
@@ -225,7 +225,7 @@ func TestSettingsContractLegacyFallbacksSurviveUnrelatedSave(t *testing.T) {
 	if _, err := launch.ApplyConfig(options.Config, &cfg, &connections, nil); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Budget.Timeout != 750*time.Millisecond || cfg.PermissionMode != harness.PermissionModeDangerous || cfg.MemoryScope != harness.MemoryWorkspace || cfg.MemoryMode != "middleware" || cfg.MemoryRetrievalEnabled == nil || *cfg.MemoryRetrievalEnabled {
+	if cfg.Budget.Timeout != 750*time.Millisecond || cfg.PermissionMode != harness.PermissionModeAuto || cfg.MemoryScope != harness.MemoryWorkspace || cfg.MemoryMode != "middleware" || cfg.MemoryRetrievalEnabled == nil || *cfg.MemoryRetrievalEnabled {
 		t.Fatal("unrelated save changed fallback values")
 	}
 }

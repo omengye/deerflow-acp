@@ -339,7 +339,7 @@ start_timeout_seconds = 60
 bridge = %q
 remote_url = %q
 token_env = %q
-permission = "allow_always"
+permission = "full_access"
 start_timeout_seconds = 60
 `, bridge, "http://"+ready.Addr+"/acp", fixtureToken)
 	spec += fmt.Sprintf(`

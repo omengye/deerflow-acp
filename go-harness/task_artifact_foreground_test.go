@@ -68,7 +68,7 @@ func TestSDKForegroundArtifactAttributionCheckpointAndPaging(t *testing.T) {
 		}
 	}))
 	defer provider.Close()
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAll,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAsk,
 		ModelRoutes: map[string]harness.ModelRoute{"writer": {Provider: "openai", Model: "writer", BaseURL: provider.URL + "/v1", APIKey: "fixture"}},
 		Subagents:   &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"writer": {Description: "writer", SystemPrompt: "Publish outputs", Model: "writer", Tools: []string{"present_files"}}}},
 	}

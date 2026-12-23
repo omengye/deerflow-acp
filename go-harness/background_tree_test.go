@@ -88,12 +88,13 @@ func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool) {
 	defer cancel()
 	depth, concurrency, taskLimit := 3, 1, 3
 	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeOff, Budget: &limits,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(128, "parent", "one", "two", "three"),
 		ModelRoutes:       map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrency, MaxTasksPerRoot: &taskLimit, CustomAgents: map[string]harness.AgentConfig{}},
 	}
 	if restart || mixed {
-		cfg.PermissionMode = harness.PermissionModeDangerous
+		cfg.PermissionMode = harness.PermissionModeAuto
+		cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}
 	}
 	for _, name := range []string{"one", "two", "three"} {
 		cfg.ModelRoutes[name] = harness.ModelRoute{Provider: "openai", Model: name, BaseURL: provider.URL + "/v1", APIKey: "fixture"}

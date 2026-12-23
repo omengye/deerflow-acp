@@ -178,7 +178,7 @@ Example `schedule-request.json`:
     "kind": "cron",
     "cron": "0 9 * * 1-5",
     "timezone": "Asia/Shanghai",
-    "approval": "read_only"
+    "approval": "ask"
   }
 }
 ```
@@ -213,17 +213,15 @@ are bundled. Intervals must be 60 seconds to one year. At most 200 schedules exi
   desktop-owned session is stolen.
 - `timezone` defaults to the host zone: `DEERFLOW_TIMEZONE`, then `TZ`, then
   `/etc/localtime`, else `Asia/Shanghai`. `schedule.status` reports it.
-- Newly created schedules default to Full Access (`approval: "allow_always"`).
-  Creating a schedule through the trusted host interface or an authorized Agent
-  scheduling tool authorizes its enabled
-  tools without ordinary per-call approval. Explicit `read_only` and `ask` are
-  respected; `ask` may suspend for desktop approval. Existing schedules are never
-  upgraded, including legacy omitted approval (read-only). Editing time does not
-  change permissions. Tool enable/deny rules and dedicated skill approval gates
-  still apply; Full Access does not imply filesystem isolation.
+- Schedules accept `ask`, `auto` (default) and `full_access`. The local management
+  API uses the configured global default when approval is omitted. Tasks created
+  through a conversation are capped at Auto and respect an Ask setting.
+  Unremembered high-risk operations wait for desktop confirmation in Auto.
+  A remembered approval is limited to the same schedule. Full Access bypasses
+  tool prompts subject to host restrictions. Editing timing preserves the mode.
 - The native page displays cards, actual permissions, plan status, next planned
   time with timezone offset, and recent execution/history with session links.
-  It supports time edits, pause/resume and deletion, not creation or run-now.
+  It supports approval and timing edits, pause/resume and deletion.
   Saving takes effect once without a second confirmation; only deletion asks
   for confirmation. Drafts survive refresh/navigation and cannot overwrite a
   newer revision. Unavailable service is not presented as an empty task list.

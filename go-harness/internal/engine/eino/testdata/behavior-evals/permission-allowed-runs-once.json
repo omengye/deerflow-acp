@@ -2,7 +2,7 @@
   "name": "permission-allowed-runs-once",
   "category": "permissions",
   "description": "An approved permission runs the effect exactly once and returns its result to the model.",
-  "permissionMode": "all",
+  "permissionMode": "ask",
   "tools": [
     {
       "name": "send_email",

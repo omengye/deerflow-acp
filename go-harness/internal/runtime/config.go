@@ -91,17 +91,17 @@ func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
 	}
 	approval := x.ApprovalMode
 	if approval == "" {
-		approval = harness.ApprovalAsk
+		approval = harness.ApprovalAuto
 	}
 	options = append(options, harness.ConfigOption{ID: "approval", Name: "Tool approval", Type: "select", CurrentValue: approval, Options: []harness.ConfigValue{
-		{Value: harness.ApprovalGlobal, Name: "Follow global policy", Description: "Inherit the host tool classification; restricted tools still require approval."},
-		{Value: harness.ApprovalAsk, Name: "Ask before restricted tools"},
-		{Value: harness.ApprovalAllowAlways, Name: "Allow tools in this session", Description: "Explicitly authorize tool requests; server startup policy and plan mode still apply."},
-		{Value: harness.ApprovalRejectAlways, Name: "Reject restricted tools"},
-		{Value: harness.ApprovalReadOnly, Name: "Local read-only tools", Description: "Trusted built-in workspace and memory inspection tools are permitted."},
-		{Value: harness.ApprovalTeam, Name: "Team task approvals", Description: "The attached coordinator authorizes individual tool calls."},
-		{Value: harness.ApprovalTeamTools, Name: "Team member tools", Description: "Route tool approvals to the attached team coordinator."},
+		{Value: harness.ApprovalAsk, Name: "Ask", Description: "Ask before calls without a remembered approval."},
+		{Value: harness.ApprovalAuto, Name: "Auto", Description: "Confirm high-risk operations; allow ordinary shell commands."},
+		{Value: harness.ApprovalFullAccess, Name: "Full Access", Description: "Run allowed tools without confirmation."},
 	}})
+	if x.TeamControlled() || x.AutomationScope != "" {
+		// Managed sessions can report their current value but cannot change the source.
+		options[len(options)-1].Options = []harness.ConfigValue{{Value: approval, Name: approval}}
+	}
 	if s.Settings.EnableSubagents {
 		value := "off"
 		if x.Subagents {
@@ -124,6 +124,42 @@ func (s *Service) ConfigOptions(x harness.Session) []harness.ConfigOption {
 	return options
 }
 
+// SetAutomationApproval is the only way to bind a channel or scheduler policy.
+// Avoid bumping the config version on each message with an unchanged policy.
+func (s *Service) SetAutomationApproval(ctx context.Context, owner, id, scope, mode string, readOnly bool) error {
+	if scope == "" || !harness.ValidApproval(mode) {
+		return harness.ErrInvalidInput
+	}
+	ctx, release, err := s.Coordinator.Begin(ctx, id, owner)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err = s.recoverIdleExecution(ctx, id, ""); err != nil {
+		return err
+	}
+	if err = s.Store.requireNoWaitingExecution(ctx, id); err != nil {
+		return err
+	}
+	x, err := s.Store.Session(ctx, id)
+	if err != nil {
+		return err
+	}
+	if x.TeamControlled() {
+		return harness.ErrPermissionDenied
+	}
+	if x.AutomationScope == scope && x.ApprovalMode == mode && x.ReadOnly == readOnly {
+		return nil
+	}
+	x.AutomationScope, x.ApprovalMode, x.ReadOnly = scope, mode, readOnly
+	x.ConfigVersion++
+	if err = s.Store.SaveConfig(ctx, x); err != nil {
+		return err
+	}
+	s.clearDecisions(owner, id)
+	return nil
+}
+
 func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value string) ([]harness.ConfigOption, error) {
 	ctx, release, err := s.Coordinator.Begin(ctx, id, owner)
 	if err != nil {
@@ -139,6 +175,9 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 	x, err := s.Store.Session(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if key == "approval" && x.AutomationScope != "" {
+		return nil, fmt.Errorf("%w: change this approval mode in the channel or scheduled task settings", harness.ErrPermissionDenied)
 	}
 	if x.Team != nil {
 		return nil, harness.ErrPermissionDenied
@@ -218,7 +257,7 @@ func (s *Service) SetConfigOption(ctx context.Context, owner, id, key, value str
 // Permission policy is applied before cached user choices. MCP annotations and
 // namespaced tool names cannot impersonate these reserved built-in local tools.
 func configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {
-	if !x.TeamControlled() && (x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly) {
+	if !x.TeamControlled() && (x.Mode == "plan" || x.IsReadOnly()) {
 		if !p.TrustedBuiltin {
 			return harness.RejectOnce, true
 		}
@@ -263,19 +302,6 @@ func configuredPermission(x harness.Session, p harness.PermissionRequest) (harne
 		}
 		return harness.RejectOnce, true
 	}
-	if harness.ExplicitApprovalForSession(x, p) && x.ApprovalMode != harness.ApprovalRejectAlways {
-		return "", false
-	}
-	switch x.ApprovalMode {
-	case harness.ApprovalGlobal:
-		// The host classifier already admitted unrestricted tools. Remaining
-		// requests still need a human decision, not a blanket session grant.
-		return "", false
-	case harness.ApprovalAllowAlways:
-		return harness.AllowOnce, true
-	case harness.ApprovalRejectAlways:
-		return harness.RejectOnce, true
-	}
 	return "", false
 }
 
@@ -290,7 +316,7 @@ type permissionPolicy struct {
 // host restrictions across both names without transferring allow rules.
 func permissionAction(rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) harness.PermissionAction {
 	action, _, _ := rules.Evaluate(p, x.CWD)
-	if !x.TeamControlled() || !p.TrustedBuiltin || action == harness.PermissionActionDeny {
+	if (!x.TeamControlled() && !x.UsesSessionApproval()) || !p.TrustedBuiltin || action == harness.PermissionActionDeny {
 		return action
 	}
 	switch p.ToolName {
@@ -311,38 +337,45 @@ func evaluatePermissionPolicy(mode harness.PermissionMode, rules harness.Permiss
 	return permissionPolicyForAction(mode, permissionAction(rules, x, p), x, p)
 }
 
+// Forced prompts and sensitive credentials never become permanent approvals.
+func canRememberCall(x harness.Session, p harness.PermissionRequest, action harness.PermissionAction) bool {
+	if p.OnceOnly || p.RequiresHuman || p.CredentialScope != nil || p.CredentialTarget != "" ||
+		harness.ExplicitApproval(p) || x.Mode == "plan" ||
+		action == harness.PermissionActionAsk || action == harness.PermissionActionDeny {
+		return false
+	}
+	sensitive, _ := harness.IsSensitiveWorkspace(x.CWD)
+	return !sensitive
+}
+
 func permissionPolicyForAction(mode harness.PermissionMode, action harness.PermissionAction, x harness.Session, p harness.PermissionRequest) permissionPolicy {
 	if action == harness.PermissionActionDeny {
 		return permissionPolicy{decision: harness.RejectOnce}
 	}
 	base, _ := configuredPermission(x, p)
-	if x.Mode == "plan" || x.ApprovalMode == harness.ApprovalReadOnly || x.TeamControlled() {
+	if ((x.Mode == "plan" || x.IsReadOnly()) && (!x.UsesSessionApproval() || base == harness.RejectOnce)) || x.TeamControlled() {
 		if action == harness.PermissionActionAsk && base == harness.AllowOnce {
 			return permissionPolicy{}
 		}
 		return permissionPolicy{decision: base}
 	}
-	explicit := harness.ExplicitApproval(p)
-	required := mode.RequiresToolPermission(p.ToolName, p.TrustedBuiltin)
-	if x.ApprovalMode == harness.ApprovalRejectAlways && (required || explicit || action == harness.PermissionActionAsk) {
+	// An automatic decision never creates a remembered grant.
+	approval := x.ApprovalMode
+	if approval == "" {
+		approval = mode.DefaultApproval()
+	}
+	switch approval {
+	case harness.ApprovalFullAccess:
+		return permissionPolicy{decision: harness.AllowOnce}
+	case harness.ApprovalAuto:
+		if harness.ToolRisk(p, x.CWD, action) == harness.RiskLow {
+			return permissionPolicy{decision: harness.AllowOnce}
+		}
+	case harness.ApprovalAsk:
+	default:
 		return permissionPolicy{decision: harness.RejectOnce}
 	}
-	if action == harness.PermissionActionAsk {
-		return permissionPolicy{}
-	}
-	if explicit {
-		return permissionPolicy{decision: base}
-	}
-	if !required && action != harness.PermissionActionAllow {
-		return permissionPolicy{decision: harness.AllowOnce}
-	}
-	if sensitive, _ := harness.IsSensitiveWorkspace(x.CWD); sensitive {
-		return permissionPolicy{}
-	}
-	if action == harness.PermissionActionAllow {
-		return permissionPolicy{decision: harness.AllowOnce}
-	}
-	return permissionPolicy{decision: base, cacheable: base == "" && !p.OnceOnly}
+	return permissionPolicy{cacheable: canRememberCall(x, p, action)}
 }
 
 func (s *Service) configuredPermission(x harness.Session, p harness.PermissionRequest) (harness.PermissionDecision, bool) {

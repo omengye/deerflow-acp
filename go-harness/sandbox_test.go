@@ -129,7 +129,7 @@ func TestSDKCommandPermissionPrecedesProcessAndReceipt(t *testing.T) {
 			}
 			client, session, offered := commandSDK(t, mode, scenario != "disabled")
 			if scenario == "read_only" {
-				if _, err := client.SetConfigOption(context.Background(), session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+				if err := client.service.SetAutomationApproval(context.Background(), client.owner, session.ID, "task:"+session.ID, harness.ApprovalAuto, true); err != nil {
 					t.Fatal(err)
 				}
 			}

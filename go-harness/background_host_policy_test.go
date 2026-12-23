@@ -7,11 +7,11 @@ import (
 )
 
 func TestBackgroundHostPolicyPinsPermissionMode(t *testing.T) {
-	a, err := backgroundHostPolicy(Config{PermissionMode: harness.PermissionModeDangerous})
+	a, err := backgroundHostPolicy(Config{PermissionMode: harness.PermissionModeAuto})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := backgroundHostPolicy(Config{PermissionMode: harness.PermissionModeAll})
+	b, err := backgroundHostPolicy(Config{PermissionMode: harness.PermissionModeAsk})
 	if err != nil || a == b {
 		t.Fatalf("background host permission policy drift was not pinned: first=%s second=%s err=%v", a, b, err)
 	}

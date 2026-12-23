@@ -95,7 +95,7 @@ fn review_shortcut_opens_correct_page_and_account_once(cx: &mut TestAppContext) 
 #[test]
 fn binding_and_policy_are_independent_of_transport() {
     use super::channel_list::{binding, policy};
-    let mut app = json!({"id":"feishu","descriptor":{"id":"feishu"},"enabled":true,"connected":true,"authenticated":true,"bound":false,"approval":"allow_always"});
+    let mut app = json!({"id":"feishu","descriptor":{"id":"feishu"},"enabled":true,"connected":true,"authenticated":true,"bound":false,"approval":"full_access"});
     assert_eq!(policy(&app), "—");
     assert_eq!(
         binding(&app),
@@ -108,7 +108,7 @@ fn binding_and_policy_are_independent_of_transport() {
         crate::i18n::label("deerflow.channels.linked")
     );
     assert_eq!(policy(&app), "Full Access");
-    app["approval"] = json!("read_only");
+    app["read_only"] = json!(true);
     assert_eq!(
         policy(&app),
         crate::i18n::label("deerflow.channels.read_only")

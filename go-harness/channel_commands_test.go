@@ -21,10 +21,10 @@ import (
 )
 
 func TestChannelFullAccessAndCheckpointResumeWithoutReplay(t *testing.T) {
-	for _, initial := range []string{harness.ApprovalGlobal, harness.ApprovalAllowAlways} {
+	for _, initial := range []string{harness.ApprovalAuto, harness.ApprovalFullAccess} {
 		t.Run(initial, func(t *testing.T) {
 			workspace, cfg := skillFixture(t)
-			cfg.PermissionMode = harness.PermissionModeAll
+			cfg.PermissionMode = harness.PermissionModeAsk
 			var toolCalls atomic.Int32
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { toolCalls.Add(1); w.Write([]byte("fixture ok")) }))
 			defer target.Close()
@@ -65,29 +65,8 @@ func TestChannelFullAccessAndCheckpointResumeWithoutReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if initial == harness.ApprovalGlobal {
-				if toolCalls.Load() != 0 || out.Status != "needs_attention" {
-					t.Fatal(out, toolCalls.Load())
-				}
-				dispatch := setupChannelCommandFixture(t, c, workspace)
-				status, err := c.channels.Status(ctx, "fixture")
-				if err != nil {
-					t.Fatal(err)
-				}
-				rev := status.(map[string]any)["revision"].(int64)
-				if _, err = c.channels.SetPermissions(ctx, "fixture", rev, harness.ApprovalAllowAlways); err != nil {
-					t.Fatal(err)
-				}
-				dispatch.Revision = rev + 1
-				out, err = c.channelRun(channels.WithDispatch(ctx, dispatch), id, workspace, "/resume", harness.ApprovalAllowAlways, func(string) error { return nil })
-				if err != nil || out.Status != "completed" {
-					t.Fatal(out, err)
-				}
-				after, err := c.service.Store.Execution(ctx, id, "")
-				if err != nil || after.RunID != before.RunID || after.Status != harness.ExecutionCompleted {
-					t.Fatal(after, err)
-				}
-
+			if before.Status != harness.ExecutionCompleted {
+				t.Fatal(before)
 			} else if out.Status != "completed" || !strings.Contains(out.Text, "done") {
 				t.Fatal(out)
 			}
@@ -100,7 +79,7 @@ func TestChannelFullAccessAndCheckpointResumeWithoutReplay(t *testing.T) {
 }
 
 func TestChannelResumeVaultReadRequiresFullAccessOnSessionAndChannel(t *testing.T) {
-	full := harness.Session{ApprovalMode: harness.ApprovalAllowAlways}
+	full := harness.Session{ApprovalMode: harness.ApprovalFullAccess}
 	read := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"secrets":{"TOKEN":"API_TOKEN"}}`)}
 	write := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"secrets":{"TOKEN":"API_TOKEN"},"secret_out":true}`)}
 	for _, tc := range []struct {
@@ -110,12 +89,12 @@ func TestChannelResumeVaultReadRequiresFullAccessOnSessionAndChannel(t *testing.
 		request harness.PermissionRequest
 		want    bool
 	}{
-		{"both full", full, harness.ApprovalAllowAlways, read, true},
-		{"channel only", harness.Session{ApprovalMode: harness.ApprovalGlobal}, harness.ApprovalAllowAlways, read, false},
-		{"session only", full, harness.ApprovalGlobal, read, false},
-		{"plan", harness.Session{Mode: "plan", ApprovalMode: harness.ApprovalAllowAlways}, harness.ApprovalAllowAlways, read, false},
-		{"read and write", full, harness.ApprovalAllowAlways, write, false},
-		{"missing request", full, harness.ApprovalAllowAlways, harness.PermissionRequest{}, false},
+		{"both full", full, harness.ApprovalFullAccess, read, true},
+		{"channel only", harness.Session{ApprovalMode: harness.ApprovalAuto}, harness.ApprovalFullAccess, read, false},
+		{"session only", full, harness.ApprovalAuto, read, false},
+		{"plan", harness.Session{Mode: "plan", ApprovalMode: harness.ApprovalFullAccess}, harness.ApprovalFullAccess, read, false},
+		{"read and write", full, harness.ApprovalFullAccess, write, true},
+		{"missing request", full, harness.ApprovalFullAccess, harness.PermissionRequest{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := channelAutoApproves(tc.session, tc.channel, tc.request); got != tc.want {
@@ -144,7 +123,7 @@ func TestChannelExplicitSkillReviewIsBounded(t *testing.T) {
 
 func TestChannelParallelApprovalsRequireIndividualCodes(t *testing.T) {
 	workspace, cfg := skillFixture(t)
-	cfg.PermissionMode = harness.PermissionModeAll
+	cfg.PermissionMode = harness.PermissionModeAsk
 	cfg.BuiltinTools = []harness.BuiltinToolConfig{{Name: "web_fetch"}}
 	var fetches, modelCalls atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -177,22 +156,22 @@ func TestChannelParallelApprovalsRequireIndividualCodes(t *testing.T) {
 	ctx := channels.WithDispatch(t.Context(), setupChannelCommandFixture(t, c, workspace))
 	var session string
 	bind := func(id string) error { session = id; return nil }
-	first, err := c.channelRun(ctx, session, workspace, "fetch both", harness.ApprovalGlobal, bind)
+	first, err := c.channelRun(ctx, session, workspace, "fetch both", harness.ApprovalAsk, bind)
 	codes := regexp.MustCompile(`/approve ([A-Z2-7]{12})`).FindAllStringSubmatch(first.Attention, -1)
 	if err != nil || len(codes) != 2 || codes[0][1] == codes[1][1] || first.ConfirmationCode != "" {
 		t.Fatal(first, err)
 	}
 	for _, command := range []string{"/approve", "/deny", "/approve " + codes[0][1], "/deny"} {
-		out, err := c.channelRun(ctx, session, workspace, command, harness.ApprovalGlobal, bind)
+		out, err := c.channelRun(ctx, session, workspace, command, harness.ApprovalAsk, bind)
 		if err != nil || out.ConfirmationCode != "" || !strings.Contains(out.Text, "对应的确认码") || fetches.Load() != 0 || modelCalls.Load() != 1 {
 			t.Fatal(command, out, err, fetches.Load(), modelCalls.Load())
 		}
 	}
-	out, err := c.channelRun(ctx, session, workspace, "/deny "+codes[1][1], harness.ApprovalGlobal, bind)
+	out, err := c.channelRun(ctx, session, workspace, "/deny "+codes[1][1], harness.ApprovalAsk, bind)
 	if err != nil || out.Status != "completed" || !strings.Contains(out.Text, "已拒绝本次工具调用") || fetches.Load() != 1 || modelCalls.Load() != 2 {
 		t.Fatal(out, err, fetches.Load(), modelCalls.Load())
 	}
-	out, err = c.channelRun(ctx, session, workspace, "/approve", harness.ApprovalGlobal, bind)
+	out, err = c.channelRun(ctx, session, workspace, "/approve", harness.ApprovalAsk, bind)
 	if err != nil || !strings.Contains(out.Text, "没有待审批") || modelCalls.Load() != 2 {
 		t.Fatal(out, err)
 	}
@@ -225,7 +204,7 @@ func TestChannelSkillEditExplicitConfirmationAllowDenyAndRestart(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
-			cfg.PermissionMode = harness.PermissionModeAll
+			cfg.PermissionMode = harness.PermissionModeAsk
 			var calls atomic.Int32
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
@@ -267,12 +246,12 @@ func TestChannelSkillEditExplicitConfirmationAllowDenyAndRestart(t *testing.T) {
 				}
 			}()
 			d := setupChannelCommandFixture(t, c, workspace)
-			if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalAllowAlways); err != nil {
+			if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalAuto); err != nil {
 				t.Fatal(err)
 			}
 			d.Revision++
 			var id string
-			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "edit research", harness.ApprovalAllowAlways, func(s string) error { id = s; return nil })
+			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "edit research", harness.ApprovalAuto, func(s string) error { id = s; return nil })
 			if err != nil || out.Status != "needs_attention" || !strings.Contains(out.Attention, "CHANNEL_APPROVED_UPDATE") {
 				t.Fatal(out, err)
 			}
@@ -297,7 +276,7 @@ func TestChannelSkillEditExplicitConfirmationAllowDenyAndRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, err = c.channelRun(channels.WithDispatch(ctx, d), id, workspace, "/"+action+" "+code[1], harness.ApprovalAllowAlways, func(string) error { return nil })
+			out, err = c.channelRun(channels.WithDispatch(ctx, d), id, workspace, "/"+action+" "+code[1], harness.ApprovalAuto, func(string) error { return nil })
 			if err != nil || out.Status != "completed" {
 				t.Fatal(out, err)
 			}
@@ -312,7 +291,7 @@ func TestChannelSkillEditExplicitConfirmationAllowDenyAndRestart(t *testing.T) {
 			if calls.Load() != 3 {
 				t.Fatal("replayed model work", calls.Load())
 			}
-			if _, err = c.channelRun(channels.WithDispatch(ctx, d), id, workspace, "/"+action+" "+code[1], harness.ApprovalAllowAlways, func(string) error { return nil }); err != nil || calls.Load() != 3 {
+			if _, err = c.channelRun(channels.WithDispatch(ctx, d), id, workspace, "/"+action+" "+code[1], harness.ApprovalAuto, func(string) error { return nil }); err != nil || calls.Load() != 3 {
 				t.Fatal("duplicate command ran model", err)
 			}
 		})

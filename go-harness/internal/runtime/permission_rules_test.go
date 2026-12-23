@@ -10,7 +10,7 @@ import (
 )
 
 func TestPermissionSessionDecisionIdentity(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous}
+	s := &Service{PermissionMode: harness.PermissionModeAuto}
 	session := harness.Session{ID: "session", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAsk, ConfigVersion: 1}
 	req := harness.PermissionRequest{ToolName: "lookup", MCPServer: "fixture", MCPTool: "lookup", Arguments: json.RawMessage(`{"query":"abc"}`), ConfigVersion: 1}
 	check := func(owner string, x harness.Session, p harness.PermissionRequest, wantPrompt bool) {
@@ -54,7 +54,7 @@ func TestPermissionSessionDecisionIdentity(t *testing.T) {
 }
 
 func TestPermissionRulesOutrankCachedDecision(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous}
+	s := &Service{PermissionMode: harness.PermissionModeAuto}
 	x := harness.Session{ID: "session", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAsk}
 	p := harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true, Arguments: json.RawMessage(`{"command":"git status"}`)}
 	calls := 0
@@ -83,15 +83,17 @@ func TestPermissionRulesOutrankCachedDecision(t *testing.T) {
 	s.PermissionRules[0].Action = harness.PermissionActionDeny
 	check(harness.RejectOnce, 3)
 	s.PermissionRules[0].Action = harness.PermissionActionAllow
-	check(harness.AllowOnce, 3)
-	x.ApprovalMode = harness.ApprovalRejectAlways
+	// Under Ask, an allow rule does not suppress the prompt. Here we reuse
+	// the earlier exact grant once the forced prompt/deny rule is gone.
+	check(harness.AllowAlways, 3)
+	x.ReadOnly = true
 	check(harness.RejectOnce, 3)
 	s.PermissionRules[0].Action = harness.PermissionActionAsk
 	check(harness.RejectOnce, 3)
 }
 
 func TestPermissionRevokeDuringCacheHitCannotRestoreApproval(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous}
+	s := &Service{PermissionMode: harness.PermissionModeAuto}
 	x := harness.Session{ID: "session", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAsk}
 	p := harness.PermissionRequest{ToolName: "write_file", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"a"}`)}
 	approve := func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -120,16 +122,16 @@ func TestEvaluatePermissionPolicyDowngradesAllowInSensitiveWorkspace(t *testing.
 		{Action: harness.PermissionActionAllow, Tool: "bash", CommandPrefix: "git status"},
 		{Action: harness.PermissionActionDeny, Tool: "bash", CommandPattern: `rm\s+-rf`},
 	}
-	session := harness.Session{CWD: home, ApprovalMode: harness.ApprovalAllowAlways}
-	s := &Service{PermissionMode: harness.PermissionModeDangerous, PermissionRules: rules}
+	session := harness.Session{CWD: home, ApprovalMode: harness.ApprovalAuto}
+	s := &Service{PermissionMode: harness.PermissionModeAuto, PermissionRules: rules}
 	rawAllow, _ := json.Marshal(map[string]string{"command": "git status"})
 	if d, handled := s.configuredPermission(session, harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true, Arguments: rawAllow}); handled {
 		t.Fatalf("Allow rule in bare home root must downgrade to Ask, got %q handled=%v", d, handled)
 	}
-	// Blanket session AllowAlways on write_file must also downgrade to Ask in bare home root.
+	// Auto on write_file must also downgrade to Ask in bare home root.
 	rawWrite, _ := json.Marshal(map[string]string{"path": "notes.txt"})
 	if d, handled := s.configuredPermission(session, harness.PermissionRequest{ToolName: "write_file", TrustedBuiltin: true, Arguments: rawWrite}); handled {
-		t.Fatalf("session AllowAlways in bare home root must downgrade to Ask, got %q handled=%v", d, handled)
+		t.Fatalf("Auto in bare home root must downgrade to Ask, got %q handled=%v", d, handled)
 	}
 	for range 2 {
 		p := harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true, Arguments: rawAllow}

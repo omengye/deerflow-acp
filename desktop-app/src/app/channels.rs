@@ -1041,6 +1041,10 @@ impl Waku {
             .provider_session_history(summary.cursor.clone(), summary.cwd.clone());
         let handle = window.window_handle();
         let selected = self.channel_settings.selected.clone();
+        let mode = self.channel_settings.current()["approval"]
+            .as_str()
+            .and_then(RuntimeMode::from_deerflow_approval)
+            .unwrap_or_default();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { fetch() }).await;
             let _ = handle.update(cx, |_, window, cx| {
@@ -1059,7 +1063,7 @@ impl Waku {
                             });
                             let id = this.import_provider_session(summary, history, window, cx);
                             if !existing && let Some(session) = this.state.session_mut(id) {
-                                session.runtime_mode = RuntimeMode::Ask;
+                                session.runtime_mode = mode;
                             }
                             this.open_deerflow_tasks(cx);
                         }

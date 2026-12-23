@@ -196,10 +196,15 @@ type backgroundHostFixture struct {
 // ledger and business writes. These hooks supply the same durable binding and
 // child lease as Service; Service's worker/cleanup behavior has separate tests.
 func newBackgroundHostFixture(t *testing.T) *backgroundHostFixture {
+	return newBackgroundHostWithScope(t, "")
+}
+
+func newBackgroundHostWithScope(t *testing.T, scope string) *backgroundHostFixture {
 	t.Helper()
 	ctx := context.Background()
 	s, native, ledger, parent := budgetService(t, harness.DefaultBudgetLimits(), budget.Config{})
 	parent.Subagents = true
+	parent.AutomationScope = scope
 	parent.ConfigVersion++
 	if err := s.Store.SaveConfig(ctx, parent); err != nil {
 		t.Fatal(err)
@@ -744,5 +749,46 @@ func TestBackgroundHostSpecRejectsForeignAssetsAndUnboundOrigins(t *testing.T) {
 	_ = tx.Rollback()
 	if !errors.Is(err, harness.ErrNotFound) {
 		t.Fatal(err)
+	}
+}
+
+func TestBackgroundAttemptRechecksAutomationAfterDispatch(t *testing.T) {
+	const scope = "schedule:fixture"
+	f := newBackgroundHostWithScope(t, scope)
+	revoked := false
+	f.store.CheckAutomationTx = func(ctx context.Context, tx *sql.Tx, parent harness.Session) error {
+		if parent.AutomationScope != scope || parent.ID != f.binding.ParentSessionID || tx == nil {
+			t.Fatalf("lost automation parent %s, scope %q", parent.ID, parent.AutomationScope)
+		}
+		if revoked {
+			return harness.ErrPermissionDenied
+		}
+		return nil
+	}
+	if err := f.create(); err != nil {
+		t.Fatal(err)
+	}
+	f.start(t)
+	if err := f.begin(f.scope); err != nil {
+		t.Fatal(err)
+	}
+	check := func() error {
+		tx, err := f.native.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return f.host.CheckAttemptPolicyTx(t.Context(), tx, f.scope)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	revoked = true
+	if err := check(); !errors.Is(err, harness.ErrPermissionDenied) {
+		t.Fatal("revoked automation can still dispatch", err)
+	}
+	f.store.CheckAutomationTx = nil
+	if err := check(); !errors.Is(err, harness.ErrPermissionDenied) {
+		t.Fatal("missing automation authority accepted", err)
 	}
 }

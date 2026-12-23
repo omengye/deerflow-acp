@@ -364,7 +364,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		if selection.RootID == "" {
 			selection.RootID = req.RunID
 		}
-		readOnly := req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
+		readOnly := req.Session.Mode == "plan" || req.Session.IsReadOnly()
 		var opencliPlan opencli.Launcher
 		var opencliErr error
 		for _, setting := range cfg.BuiltinTools {

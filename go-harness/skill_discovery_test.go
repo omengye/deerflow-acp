@@ -232,7 +232,7 @@ func TestSkillDiscoveryRepeatedRevisionsDoNotReplaceDistinctRoots(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.SetMode(ctx, session.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	first, err := c.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "Read research for the first independent task."}}, nil, nil)
@@ -285,7 +285,7 @@ func TestSkillDiscoverySDKAndAuthenticatedManagement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.SetMode(ctx, session.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	var roots []harness.SkillSignalEvidence

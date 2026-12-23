@@ -36,13 +36,18 @@ func TestDesktopDeleteAfterFeishuFollowupWaitsForMemoryExtraction(t *testing.T) 
 		}
 		memoryStage0Completion(t, w, stage3Raw(t), "", nil)
 	})
-	d := channels.Dispatch{Instance: "feishu", Account: "bot", Conversation: "chat", Sender: "owner", MessageID: "question", Workspace: workspace.CWD}
+	setupFeedbackPlugin(t, c, workspace.CWD, t.TempDir(), "summary", "feishu")
+	status, err := c.channels.Status(ctx, "native-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := channels.Dispatch{Instance: "native-test", Revision: status.(map[string]any)["revision"].(int64), Account: "bot", Conversation: "chat", Sender: "alice", MessageID: "question", Workspace: workspace.CWD}
 	db := c.store.DB()
 	if _, err := db.ExecContext(ctx, `INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,client_id,workspace,created_ms)
 		VALUES(?,?,?,?,?,'','我在北京','running','reply',?,1)`, d.Instance, d.Account, d.MessageID, d.Conversation, d.Sender, d.Workspace); err != nil {
 		t.Fatal(err)
 	}
-	first, err := c.channelRun(channels.WithDispatch(ctx, d), "", d.Workspace, "我在北京", harness.ApprovalGlobal, func(id string) error {
+	first, err := c.channelRun(channels.WithDispatch(ctx, d), "", d.Workspace, "我在北京", harness.ApprovalAuto, func(id string) error {
 		_, err := db.ExecContext(ctx, `INSERT INTO harness_channel_threads VALUES(?,?,?,?,?,?)`, d.Instance, d.Account, d.Conversation, d.Sender, d.Workspace, id)
 		return err
 	})

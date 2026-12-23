@@ -58,7 +58,7 @@ func TestSDKSaveSessionImageAfterReopen(t *testing.T) {
 	}))
 	defer provider.Close()
 	ctx := t.Context()
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "vision", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Media: harness.MediaConfig{VisionModels: []string{"vision"}}, PermissionMode: harness.PermissionModeDangerous}
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "vision", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, Media: harness.MediaConfig{VisionModels: []string{"vision"}}, PermissionMode: harness.PermissionModeAuto}
 	workspace := t.TempDir()
 	c, err := Open(ctx, cfg)
 	if err != nil {
@@ -69,7 +69,7 @@ func TestSDKSaveSessionImageAfterReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.SetMode(ctx, session.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.Run(ctx, session.ID, []harness.Content{{Type: "image", Data: data, MimeType: "image/png"}}, nil, nil); err != nil {
@@ -84,6 +84,9 @@ func TestSDKSaveSessionImageAfterReopen(t *testing.T) {
 	}
 	defer c.Close()
 	if _, err = c.LoadSession(ctx, session.ID, workspace, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.SetMode(ctx, session.ID, "default"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalAsk); err != nil {
@@ -360,7 +363,7 @@ func TestSDKViewImageUsesCommittedSnapshotInReadOnlyMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(context.Background(), session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.service.SetAutomationApproval(context.Background(), c.owner, session.ID, "task:"+session.ID, harness.ApprovalAuto, true); err != nil {
 		t.Fatal(err)
 	}
 	_, err = c.Run(context.Background(), session.ID, []harness.Content{{Type: "text", Text: "Inspect picture.png"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {

@@ -160,7 +160,7 @@ func TestReadOnlyMemorySearchToolKeepsSessionScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sessionID := range []string{a.ID, b.ID} {
-		if _, err := c.SetConfigOption(ctx, sessionID, "approval", harness.ApprovalReadOnly); err != nil {
+		if err := c.service.SetAutomationApproval(ctx, c.owner, sessionID, "task:"+sessionID, harness.ApprovalAuto, true); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := c.Run(ctx, sessionID, []harness.Content{{Type: "text", Text: "Search memory for orchid"}}, nil, nil); err != nil {

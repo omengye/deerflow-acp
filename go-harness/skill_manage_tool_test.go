@@ -45,7 +45,7 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			cfg.SkillProposalSources = []string{"project"}
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeFullAccess
 			if mode == "builtin-overlay" || mode == "builtin-create" {
 				cfg.Skills.BuiltinSources = []string{"project"}
 			}
@@ -165,7 +165,7 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "read-only" {
-				if _, err = c.SetConfigOption(ctx, s.ID, "approval", harness.ApprovalReadOnly); err != nil {
+				if err = c.SetMode(ctx, s.ID, "plan"); err != nil {
 					t.Fatal(err)
 				}
 			}

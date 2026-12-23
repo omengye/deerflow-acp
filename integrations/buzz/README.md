@@ -14,16 +14,16 @@
 
 启动时读取配置文件同目录的 `.env`，并按配置更新 profile、presence 和 status。自定义配置可用 `./start.ps1 -Config 'D:\路径\adapter.toml'` 启动。原有 `start.bat` 和 `start.ps1` 默认也会打开托盘。日志保存在配置文件旁的 `data/logs`，目录无写入权限时使用 `%LOCALAPPDATA%\DeerFlow\Buzz\logs`。`-Check` 和 `-Once` 继续在终端运行，后者会处理消息并发送回复。
 
-`permission_policy` 默认 `deny`，普通工具权限请求会被取消，并回复中断原因。仅在明确限制发送者后才可设置 `allow_once`，此时允许一次工具审批；不支持自动选择 allow_always。只读定时任务查询和本地单独授权的定时任务管理使用下述独立策略。
+`permission_policy` 使用 `ask`、`auto`（默认）或 `full_access`。新建和恢复会话时，适配器都会设置并核对模式。Auto 自动运行普通命令，高危操作需确认。适配器无法代替用户确认，遇到未授权的审批请求会拒绝本次调用。允许任意发送者时必须选择 Ask。
 
 安装目录自带 `deerflow-acp.exe` 和 `deerflow-acpd.exe`。Buzz 应选择 Rust Bridge `deerflow-acp.exe`。直接运行 `deerflow-acp-go.exe` 使用 ACP v1，无法用于此适配器。启动检查会拒绝旧 Python Bridge。配置了 `desktop_root` 后会读取其 `user-data/config/config.yaml`，连接 `user-data/runtime/acp-go`，使用 `user-data/data/go-harness`，与桌面保持一致。
 
 ## 通过对话管理定时任务
 
 升级桌面后台和此适配器后，在本地 `[deerflow]` 中设置
-`schedule_full_access = true`，允许受限发送者创建默认 Full Access 的长期任务。
+`schedule_full_access = true`，允许受限发送者管理长期任务，任务的审批模式默认最高为 Auto。
 仅允许显式公钥白名单或已验证 owner，不能与 `allow_any_sender=true` 同用。
-`permission_policy=allow_once` 不会自动打开此授权。已经入队的旧消息不追溯升级权限。
+`permission_policy=full_access` 不会自动打开此授权。已经入队的旧消息不追溯升级权限。
 
 可直接对 Agent 说“每天九点检查项目并回复到这里”“列出我的定时任务”
 “把这个任务改为工作日八点”“暂停／恢复／删除这个任务”。任务使用同一个
@@ -69,7 +69,7 @@ timeout_seconds = 3
 
 ## 故障恢复
 
-启动日志中的 `Buzz lifecycle update unavailable` 是非致命警告，表示资料、状态或在线心跳更新失败；日志的 `operation` 和脱敏后的 `detail` 会指出具体操作和原因，适配器继续收取消息。`permission_policy=deny` 只限制 DeerFlow 工具审批，与 Buzz 鉴权无关。
+启动日志中的 `Buzz lifecycle update unavailable` 是非致命警告，表示资料、状态或在线心跳更新失败；日志的 `operation` 和脱敏后的 `detail` 会指出具体操作和原因，适配器继续收取消息。`permission_policy=ask` 只限制 DeerFlow 工具审批，与 Buzz 鉴权无关。
 
 若 `operation="users set-presence"` 返回 `Authentication failed: error: internal error recording agent owner`，这是 Relay 在线状态鉴权流程报告的服务端错误。可临时将本地 `adapter.toml` 已有的 `[buzz.lifecycle]` 中 `presence_enabled` 改为 `false`，从托盘退出后重新打开 `BuzzTray.exe`。资料和状态更新仍保留，但 Buzz 不再收到在线心跳；Relay 修复后改回 `true`。不要删除数据库、更换私钥或放宽发送者与工具权限来绕过此错误。
 

@@ -181,6 +181,18 @@ func TestNativeTeamCheckpoint(t *testing.T) {
 			}
 			start()
 			pending := wait(0)
+			if mode == "read" {
+				// Ask covers reads too. Approve the first read, then revoke the grant
+				// while the write is pending and check the second read after restart.
+				if pending.Status != team.StatusWaitingInput || !strings.Contains(pending.Permission, "read_file") {
+					t.Fatal("missing read confirmation", pending.Status, pending.Permission)
+				}
+				allow(pending)
+				pending = wait(pending.ApprovalVersion)
+				if !strings.Contains(pending.Permission, "write_file") {
+					t.Fatal("missing write checkpoint", pending.Status, pending.Permission)
+				}
+			}
 			if mode == "pair" {
 				allow(pending)
 				pending = wait(pending.ApprovalVersion)
@@ -256,7 +268,7 @@ func TestNativeTeamCheckpoint(t *testing.T) {
 				if check("SELECT count(*) FROM team_approvals WHERE operation='read_file' AND state='sending:allow_once' AND revision=1") != 1 || check("SELECT count(*) FROM team_approvals WHERE operation='read_file' AND state='sending:reject' AND revision>1") != 1 {
 					t.Fatal("read policy revisions mismatch")
 				}
-				t.Log("read once without a prompt, second read rejected after policy update and restart")
+				t.Log("read once with approval, second read rejected after policy update and restart")
 			}
 		})
 	}

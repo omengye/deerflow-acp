@@ -1344,7 +1344,7 @@ mod tests {
 
     #[test]
     fn tool_approval_authority_survives_daemon_wire_round_trip() {
-        for mode in ["ask", "allow_always", "reject_always", "off"] {
+        for mode in ["ask", "auto", "full_access", "off"] {
             let wire = event_to_wire(DriverEvent::ToolApprovalChanged(mode.into())).unwrap();
             assert!(
                 matches!(event_from_wire(wire).unwrap(), DriverEvent::ToolApprovalChanged(actual) if actual == mode)

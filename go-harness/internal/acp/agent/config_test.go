@@ -96,10 +96,10 @@ func TestConfigurationMetadataPersistsAcrossRuntimeRestart(t *testing.T) {
 	c.initialize(t)
 	sid := c.newSession(t, f.cwd)
 	values := c.configure(t, sid, "model", "alternate-model")
-	if values["approval"] != "ask" || values["subagent"] != "on" || values["thinking"] != "" {
+	if values["approval"] != harness.ApprovalAuto || values["subagent"] != "on" || values["thinking"] != "" {
 		t.Fatalf("metadata=%v", values)
 	}
-	c.configure(t, sid, "approval", "read_only")
+	c.configure(t, sid, "approval", "ask")
 	c.configure(t, sid, "subagent", "off")
 	bad := c.request(t, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "model", "value": "not-allowlisted"})
 	if msg := c.response(t, bad); msg.Error == nil || msg.Error.Code != protocol.InvalidParams {
@@ -108,7 +108,7 @@ func TestConfigurationMetadataPersistsAcrossRuntimeRestart(t *testing.T) {
 	id := c.request(t, "session/prompt", promptParams(sid, "inspect"))
 	stopReason(t, c.success(t, id), "end_turn")
 	x := <-observed
-	if x.Model != "alternate-model" || x.ApprovalMode != "read_only" || x.Subagents || x.ConfigVersion != 4 {
+	if x.Model != "alternate-model" || x.ApprovalMode != "ask" || x.Subagents || x.ConfigVersion != 4 {
 		t.Fatalf("runtime session=%+v", x)
 	}
 	_ = c.in.Close()
@@ -135,19 +135,19 @@ func TestConfigurationMetadataPersistsAcrossRuntimeRestart(t *testing.T) {
 	next.initialize(t)
 	resume := next.request(t, "session/resume", map[string]any{"sessionId": sid, "cwd": f.cwd, "mcpServers": []any{}})
 	values = configValues(t, next.success(t, resume))
-	if values["model"] != "alternate-model" || values["approval"] != "read_only" || values["subagent"] != "off" {
+	if values["model"] != "alternate-model" || values["approval"] != "ask" || values["subagent"] != "off" {
 		t.Fatalf("restored config=%v", values)
 	}
 }
 
-func TestGlobalApprovalCanBeSelectedAndResumedThroughACP(t *testing.T) {
+func TestAutoApprovalCanBeSelectedAndResumedThroughACP(t *testing.T) {
 	f := newFixture(t, engineFunc(func(context.Context, harness.RunRequest, harness.EventHandler, harness.PermissionHandler) (harness.RunResult, error) {
 		return harness.RunResult{StopReason: "end_turn"}, nil
 	}))
 	c := connect(t, f.service)
 	c.initialize(t)
 	sid := c.newSession(t, f.cwd)
-	c.configure(t, sid, "approval", harness.ApprovalGlobal)
+	c.configure(t, sid, "approval", harness.ApprovalAuto)
 	_ = c.in.Close()
 	select {
 	case <-c.finished:
@@ -157,7 +157,7 @@ func TestGlobalApprovalCanBeSelectedAndResumedThroughACP(t *testing.T) {
 	next := connect(t, f.service)
 	next.initialize(t)
 	id := next.request(t, "session/resume", map[string]any{"sessionId": sid, "cwd": f.cwd, "mcpServers": []any{}})
-	if values := configValues(t, next.success(t, id)); values["approval"] != harness.ApprovalGlobal {
+	if values := configValues(t, next.success(t, id)); values["approval"] != harness.ApprovalAuto {
 		t.Fatalf("global policy lost on resume: %v", values)
 	}
 }
@@ -183,7 +183,7 @@ func TestConfigurationConflictsCancelAndCachedPermissionReset(t *testing.T) {
 	if permission.Method != "session/request_permission" {
 		t.Fatalf("permission=%+v", permission)
 	}
-	conflict := c.request(t, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "approval", "value": "allow_always"})
+	conflict := c.request(t, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "approval", "value": "full_access"})
 	if msg := c.response(t, conflict); msg.Error == nil || msg.Error.Code != protocol.ServerBusy {
 		t.Fatalf("active reconfiguration=%+v", msg)
 	}
@@ -222,15 +222,12 @@ func TestConfigurationConflictsCancelAndCachedPermissionReset(t *testing.T) {
 	c.notify(t, "session/cancel", map[string]any{"sessionId": sid})
 	update(t, c.read(t), sid, "tool_call_update")
 	stopReason(t, c.success(t, third), "cancelled")
-	c.configure(t, sid, "approval", "reject_always")
-	fourth := c.request(t, "session/prompt", promptParams(sid, "reject without asking"))
-	update(t, c.read(t), sid, "tool_call")
-	update(t, c.read(t), sid, "tool_call_update")
-	event := update(t, c.read(t), sid, "agent_message_chunk")
-	if chunkText(t, event) != "reject_once" {
-		t.Fatalf("decision=%q", chunkText(t, event))
+	for _, old := range []string{"reject_always", "allow_always", "read_only", "global", "team_controlled", "team_tools"} {
+		id := c.request(t, "session/set_config_option", map[string]any{"sessionId": sid, "configId": "approval", "value": old})
+		if got := c.read(t); got.Error == nil {
+			t.Fatalf("obsolete value %s accepted (%v)", old, id)
+		}
 	}
-	stopReason(t, c.success(t, fourth), "end_turn")
 }
 
 func TestDeploymentAllRequiresACPApprovalForReadTool(t *testing.T) {
@@ -244,7 +241,7 @@ func TestDeploymentAllRequiresACPApprovalForReadTool(t *testing.T) {
 		}
 		return harness.RunResult{StopReason: "end_turn"}, nil
 	}))
-	f.service.PermissionMode = harness.PermissionModeAll
+	f.service.PermissionMode = harness.PermissionModeAsk
 	c := connect(t, f.service)
 	c.initialize(t)
 	sid := c.newSession(t, f.cwd)
@@ -261,7 +258,7 @@ func TestDeploymentAllRequiresACPApprovalForReadTool(t *testing.T) {
 		t.Fatalf("approval response=%s", chunkText(t, event))
 	}
 	stopReason(t, c.success(t, first), "end_turn")
-	c.configure(t, sid, "approval", "allow_always")
+	c.configure(t, sid, "approval", "full_access")
 	second := c.request(t, "session/prompt", promptParams(sid, "read again"))
 	update(t, c.read(t), sid, "tool_call")
 	update(t, c.read(t), sid, "tool_call_update")
@@ -337,7 +334,7 @@ func TestExplicitApprovalModesAndPlanGuard(t *testing.T) {
 		}
 		stopReason(t, c.success(t, id), "end_turn")
 	}
-	c.configure(t, sid, "approval", "allow_always")
+	c.configure(t, sid, "approval", "full_access")
 	run("mcp_untrusted_write", "allow_once")
 	mode := c.request(t, "session/set_mode", map[string]any{"sessionId": sid, "modeId": "plan"})
 	update(t, c.read(t), sid, "current_mode_update")
@@ -348,9 +345,6 @@ func TestExplicitApprovalModesAndPlanGuard(t *testing.T) {
 	mode = c.request(t, "session/set_mode", map[string]any{"sessionId": sid, "modeId": "default"})
 	update(t, c.read(t), sid, "current_mode_update")
 	c.success(t, mode)
-	c.configure(t, sid, "approval", "read_only")
-	run("search_files", "allow_once")
-	run("mcp_server_read_file", "reject_once")
 }
 
 // Configuration fixtures still honor the engine's durable lifecycle contract.
@@ -378,12 +372,12 @@ func TestForcedPermissionOffersOnlySingleUseOptions(t *testing.T) {
 		_, err := callTestPermission(ctx, emit, permission, harness.PermissionRequest{ToolCallID: "read", ToolName: "read_file", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":".env"}`)})
 		return harness.RunResult{StopReason: "end_turn"}, err
 	}))
-	f.service.PermissionMode = harness.PermissionModeDangerous
+	f.service.PermissionMode = harness.PermissionModeAuto
 	f.service.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, PathPattern: "**/.env"}}
 	c := connect(t, f.service)
 	c.initialize(t)
 	sid := c.newSession(t, f.cwd)
-	c.configure(t, sid, "approval", "allow_always")
+	c.configure(t, sid, "approval", "auto")
 	for range 2 {
 		id := c.request(t, "session/prompt", promptParams(sid, "read"))
 		update(t, c.read(t), sid, "tool_call")

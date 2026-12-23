@@ -373,7 +373,7 @@ func TestSecretValuesStayOutOfHistoryEventsAndReceipts(t *testing.T) {
 	}}
 	store := einosession.NewInMemoryStore[*schema.Message](nil)
 	outputs := &capturedToolOutputs{}
-	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, Secrets: v, ToolOutputStore: outputs, PermissionMode: harness.PermissionModeOff,
+	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, Secrets: v, ToolOutputStore: outputs, PermissionMode: harness.PermissionModeFullAccess,
 		ToolFactory: func(context.Context, harness.RunRequest) ([]tool.BaseTool, func() error, error) {
 			return []tool.BaseTool{manage, read, external}, nil, nil
 		}})

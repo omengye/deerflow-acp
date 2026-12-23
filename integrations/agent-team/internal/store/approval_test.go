@@ -10,7 +10,7 @@ import (
 func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	job := team.Job{TeamID: "team", MemberID: "dev", SessionID: "session", ScopeID: "scope", RunID: "run", ToolKey: "node"}
 	scope := Scope{
-		Kind: "work", Ceiling: "allow_always", Connection: job.ToolKey,
+		Kind: "work", Ceiling: "full_access", Connection: job.ToolKey,
 		Member:  team.Member{ID: job.MemberID, TeamID: job.TeamID, Seat: "worker"},
 		Grant:   team.Grant{MemberID: job.MemberID, WriteFiles: []string{"docs/plan.md"}},
 		Binding: acp.Binding{Valid: true, Scope: job.ScopeID, SessionID: job.SessionID, ID: "binding", Version: 1, Resource: "resource"},
@@ -26,7 +26,21 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 			t.Fatalf("got %s, want %s", got, want)
 		}
 	}
-	check("allow_always")
+	check("allow_once")
+	m.Risk = "high"
+	check("allow_once")
+	scope.Ceiling = "auto"
+	check("ask")
+	m.Risk = ""
+	check("ask")
+	m.Risk = "low"
+	check("allow_once")
+	m.Operation = "read_file"
+	check("allow_once")
+	scope.Ceiling = "ask"
+	check("ask")
+	scope.Ceiling = "full_access"
+	m.Operation = "write_file"
 	m.RequiresHuman = true
 	check("ask")
 	m.NormalizedTarget = "docs/other.md"
@@ -38,7 +52,7 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	check("deny")
 	scope.Purpose = "work"
 	scope.Binding.Effective.Purpose = "work"
-	check("allow_always")
+	check("allow_once")
 	for _, step := range []string{"review", "fact_check"} {
 		scope.Purpose = step
 		scope.Binding.Effective.Purpose = step
@@ -58,16 +72,20 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	scope.Grant.WriteDirectories = []string{"."}
 	for _, path := range []string{"README.md", "src/nested/main.go"} {
 		m.NormalizedTarget = path
-		check("allow_always")
+		check("allow_once")
 	}
 	for _, path := range []string{"", ".", "/elsewhere", "../outside", "src/../outside", "C:/other", "dir\\file"} {
 		m.NormalizedTarget = path
 		check("deny")
 	}
 	m.NormalizedTarget = "src/nested/main.go"
-	for _, limit := range []string{"deny", "ask", "allow_always"} {
+	for _, limit := range []string{"deny", "ask", "full_access"} {
 		scope.Ceiling = limit
-		check(limit)
+		if limit == "full_access" {
+			check("allow_once")
+		} else {
+			check(limit)
+		}
 	}
 	m.RequiresHuman = true
 	check("ask")
@@ -85,7 +103,7 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	m.TrustedBuiltin, m.MCPServer, m.MCPTool = false, "reports", "publish"
 	check("deny")
 	scope.Grant.MCPServers = []string{"reports"}
-	check("allow_always")
+	check("allow_once")
 	m.MCPServer = "spoof"
 	check("deny")
 }

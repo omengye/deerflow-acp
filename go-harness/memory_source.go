@@ -14,7 +14,7 @@ func memoryInputCapture(store *memory.Store, cfg Config) func(context.Context, *
 			return nil
 		}
 		enabled := cfg.MemoryEnabled == nil || *cfg.MemoryEnabled
-		writable := enabled && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly
+		writable := enabled && req.Session.Mode != "plan" && !req.Session.IsReadOnly()
 		var kinds []harness.MemoryScope
 		if cfg.MemorySingleUser {
 			kinds = []harness.MemoryScope{harness.MemoryGlobal, harness.MemoryWorkspace}

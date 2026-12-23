@@ -99,16 +99,33 @@ func Ceiling(node string, limits ...string) string {
 	if node == "" {
 		node = "ask"
 	}
+	cap := "full_access"
 	for _, v := range append(limits, node) {
 		switch v {
-		case "allow_always", "":
+		case "full_access", "":
+		case "auto":
+			if cap == "full_access" {
+				cap = "auto"
+			}
 		case "ask":
-			node = "ask"
+			cap = "ask"
 		default:
 			return "deny"
 		}
 	}
-	return node
+	return cap
+}
+
+// ThreadApproval is an approval preference, never a grant of additional tools.
+func ThreadApproval(value string) (string, error) {
+	switch value {
+	case "":
+		return "auto", nil
+	case "ask", "auto", "full_access":
+		return value, nil
+	default:
+		return "", Invalid("invalid conversation approval mode")
+	}
 }
 
 type Grant struct {

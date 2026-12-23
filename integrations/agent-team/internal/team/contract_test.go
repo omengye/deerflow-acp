@@ -41,7 +41,7 @@ func TestPhase1Contract(t *testing.T) {
 		if !a.ContainsPath("docs/report.md") || !a.ContainsPath("src/file") || a.ContainsPath("src2/x") || a.ContainsPath("src/../secret") {
 			t.Fatal("path boundary")
 		}
-		if Ceiling("", "allow_always") != "ask" || Ceiling("allow_always", "deny", "ask") != "deny" || Ceiling("bogus") != "deny" {
+		if Ceiling("", "full_access") != "ask" || Ceiling("full_access", "deny", "ask") != "deny" || Ceiling("bogus") != "deny" {
 			t.Fatal("ceiling")
 		}
 		b := Grant{MemberID: a.MemberID, ReadWorkspace: v.Grants[1].ReadWorkspace, WriteFiles: []string{"src/main.go"}}
@@ -62,6 +62,31 @@ func TestPhase1Contract(t *testing.T) {
 	for _, bad := range []string{`{"memberId":"a","MemberID":"b"}`, `{"unknown":1}`, `{}{}`, `null`, strings.Repeat(" ", 1<<20) + "{}"} {
 		if DecodeRequest(strings.NewReader(bad), new(Grant)) == nil {
 			t.Error("unexpected request accepted")
+		}
+	}
+}
+
+func TestConversationApproval(t *testing.T) {
+	if mode, err := ThreadApproval(""); mode != "auto" || err != nil {
+		t.Fatal(mode, err)
+	}
+	for _, v := range []string{"deny", "allow_always", "anything"} {
+		if _, err := ThreadApproval(v); err == nil {
+			t.Fatal("accepted", v)
+		}
+	}
+	for _, tc := range []struct{ node, member, session, want string }{
+		{"full_access", "", "auto", "auto"},
+		{"full_access", "ask", "full_access", "ask"},
+		{"auto", "full_access", "full_access", "auto"},
+		{"ask", "full_access", "auto", "ask"},
+		{"full_access", "deny", "full_access", "deny"},
+		{"full_access", "full_access", "full_access", "full_access"},
+		{"auto", "", "ask", "ask"},
+		{"auto", "unknown", "ask", "deny"},
+	} {
+		if got := Ceiling(tc.node, tc.member, tc.session); got != tc.want {
+			t.Errorf("%+v: %s", tc, got)
 		}
 	}
 }

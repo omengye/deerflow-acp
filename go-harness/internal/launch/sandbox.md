@@ -39,8 +39,8 @@ programs are not restricted by the argv allowlist. WSL2 has host integrations
 and does not isolate hostile commands from the host.
 
 Every command still passes through the harness's session approval policy and
-durable execution receipt before its process starts. Plan mode and the
-`read_only` approval setting omit `execute`. Provider configuration does not
+durable execution receipt before its process starts. Plan mode and a
+read-only restriction omit `execute`. Provider configuration does not
 silently grant tool permission.
 
 Example startup arguments, appended to either executable's model/data options:

@@ -14,7 +14,7 @@ func TestApplyConfigPermissionRulesValidatesAndLoads(t *testing.T) {
 	path := filepath.Join(dir, "config.yaml")
 	validYAML := `
 local_acp:
-  permission_mode: dangerous
+  permission_mode: auto
   permission_rules:
     - action: deny
       tool: bash

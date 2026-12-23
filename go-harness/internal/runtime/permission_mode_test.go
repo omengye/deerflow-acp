@@ -6,56 +6,40 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-func TestDeploymentPermissionPrecedesSessionApprovalChoice(t *testing.T) {
-	request := harness.PermissionRequest{ToolName: "read_file", TrustedBuiltin: true}
-	for _, tc := range []struct {
-		mode     harness.PermissionMode
-		approval string
-		want     harness.PermissionDecision
-		handled  bool
-	}{
-		{harness.PermissionModeOff, harness.ApprovalRejectAlways, harness.AllowOnce, true},
-		{harness.PermissionModeDangerous, harness.ApprovalRejectAlways, harness.AllowOnce, true},
-		{harness.PermissionModeAll, harness.ApprovalRejectAlways, harness.RejectOnce, true},
-		{harness.PermissionModeAll, harness.ApprovalAllowAlways, harness.AllowOnce, true},
-		{harness.PermissionModeAll, harness.ApprovalAsk, "", false},
-		{harness.PermissionModeOff, harness.ApprovalGlobal, harness.AllowOnce, true},
-		{harness.PermissionModeDangerous, harness.ApprovalGlobal, harness.AllowOnce, true},
-		{harness.PermissionModeAll, harness.ApprovalGlobal, "", false},
-	} {
-		s := &Service{PermissionMode: tc.mode}
-		got, handled := s.configuredPermission(harness.Session{ApprovalMode: tc.approval}, request)
-		if got != tc.want || handled != tc.handled {
-			t.Errorf("mode=%s approval=%s got=%s handled=%t", tc.mode, tc.approval, got, handled)
+func TestPublicModesAndAutomationLimits(t *testing.T) {
+	for _, mode := range []harness.PermissionMode{"", harness.PermissionModeAsk, harness.PermissionModeAuto, harness.PermissionModeFullAccess} {
+		s := newSessionTestService(t)
+		s.PermissionMode = mode
+		x, err := s.NewSession(t.Context(), "owner", t.TempDir())
+		if err != nil || x.ApprovalMode != mode.DefaultApproval() {
+			t.Fatal(x, err)
 		}
-	}
-	readOnly := &Service{PermissionMode: harness.PermissionModeOff}
-	for _, session := range []harness.Session{{Mode: "plan"}, {ApprovalMode: harness.ApprovalReadOnly}} {
-		got, handled := readOnly.configuredPermission(session, harness.PermissionRequest{ToolName: "read_tool_output", TrustedBuiltin: true})
-		if !handled || got != harness.AllowOnce {
-			t.Fatalf("read_tool_output was unavailable in %q/%q: %s %t", session.Mode, session.ApprovalMode, got, handled)
-		}
-	}
-	got, handled := readOnly.configuredPermission(harness.Session{ApprovalMode: harness.ApprovalReadOnly}, harness.PermissionRequest{ToolName: "write_file"})
-	if !handled || got != harness.RejectOnce {
-		t.Fatalf("deployment off bypassed Go read-only mode: %s %t", got, handled)
-	}
-}
-
-func TestGlobalApprovalPreservesRestrictedToolsAndExplicitEdits(t *testing.T) {
-	for _, mode := range []harness.PermissionMode{harness.PermissionModeOff, harness.PermissionModeDangerous, harness.PermissionModeAll} {
-		s := &Service{PermissionMode: mode}
-		x := harness.Session{ApprovalMode: harness.ApprovalGlobal}
-		for _, name := range []string{"skill", "skill_inspect", "list_directory", "bash", "web_fetch", "write_file", "skill_edit"} {
-			got, handled := s.configuredPermission(x, harness.PermissionRequest{ToolName: name, TrustedBuiltin: true})
-			wantAllowed := name != "skill_edit" && !mode.RequiresPermission(name)
-			if handled != wantAllowed || (handled && got != harness.AllowOnce) {
-				t.Errorf("mode=%s tool=%s decision=%s handled=%t", mode, name, got, handled)
+		count := 0
+		for _, option := range s.ConfigOptions(x) {
+			if option.ID == "approval" {
+				for _, v := range option.Options {
+					if !harness.ValidApproval(v.Value) {
+						t.Fatal(v)
+					}
+					count++
+				}
 			}
 		}
-		x.Mode = "plan"
-		if got, handled := s.configuredPermission(x, harness.PermissionRequest{ToolName: "bash"}); !handled || got != harness.RejectOnce {
-			t.Errorf("global policy bypassed plan mode: %s %s %t", mode, got, handled)
+		if count != 3 {
+			t.Fatal(count)
+		}
+		if err := s.SetAutomationApproval(t.Context(), "owner", x.ID, "schedule:test", "auto", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.SetConfigOption(t.Context(), "owner", x.ID, "approval", "full_access"); err == nil {
+			t.Fatal("source escalation")
+		}
+		y, err := s.Store.Session(t.Context(), x.ID)
+		if err != nil || !y.IsReadOnly() || y.ApprovalMode != "auto" {
+			t.Fatal(y, err)
+		}
+		if d, fixed := s.configuredPermission(y, harness.PermissionRequest{ToolName: "write_file", TrustedBuiltin: true}); d != harness.RejectOnce || !fixed {
+			t.Fatal(d, fixed)
 		}
 	}
 }

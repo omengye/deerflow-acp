@@ -67,7 +67,7 @@ func TestSkillFeedbackSDKAndAuthenticatedManagement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.SetMode(ctx, session.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	firstRun, err := c.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "Read research and its reference."}}, nil, nil)

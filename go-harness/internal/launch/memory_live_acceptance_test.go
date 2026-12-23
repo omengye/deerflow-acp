@@ -68,7 +68,7 @@ func TestMemoryLiveReleaseAcceptance(t *testing.T) {
 		t.Fatal("selected network configuration unavailable")
 	}
 	cfg.MemorySingleUser, cfg.MemoryExtraction, cfg.DisableSubagents = true, true, true
-	cfg.PermissionMode = harness.PermissionModeOff
+	cfg.PermissionMode = harness.PermissionModeFullAccess
 	cfg.ToolPolicy = harness.ToolPolicy{Allowlist: []string{}}
 	cfg.Instruction = "Answer the user briefly. Use only facts supported by the current user's own statements."
 	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 4, MaxToolCalls: 4, MaxTokens: 40000, Timeout: 3 * time.Minute}

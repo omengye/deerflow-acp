@@ -79,7 +79,7 @@ DeerFlow 读取两份 CSV，发现“导出失败”的反馈从 15 条增至 36
 
 > **权限与费用**
 >
-> 桌面端默认使用 `dangerous` 权限模式，允许在本机执行命令和调用宿主工具，不提供沙箱隔离。首次使用前可在 **设置 → 工具与权限** 中核对权限。
+> 全局设置、本地会话、团队会话、渠道和定时任务统一使用 **Ask**、**Auto**、**Full Access**，默认 **Auto**。普通 Bash、PowerShell 命令自动执行，高危操作需要确认。**Ask** 会询问尚未授权的操作，**Full Access** 在授权范围内免确认。已记住的相同操作可以复用授权，宿主禁止规则和团队角色限制始终生效。命令风险识别依赖规则，本机执行不提供沙箱隔离。[查看权限模式和撤销方法](integrations/agent-team/README.md#权限模式)。
 >
 > 记忆、子代理和技能自动维护已预配置。技能维护沿用主模型，可能产生额外费用，默认没有每日调用次数或累计 Token 额度限制。
 
@@ -147,7 +147,7 @@ Linux 的 ACP 可执行文件省略 `.exe`。客户端启动 Bridge 或直连 st
 | 使用浏览器 | [`host_opencli`](docs/go-native-tools.md#opencli) 需要安装 OpenCLI 和 Node.js，浏览器命令还需要浏览器桥接。 |
 | 接入外部工具 | 通过[管理 MCP 服务器](docs/go-acp-portable.md#desktop-acp-client-mcp)添加本地 stdio 或远程 Streamable HTTP、SSE 服务。Agent 可以先搜索已授权的工具目录，再[按需连接](go-harness/internal/mcp/README.md)选中的服务。一个服务离线时，其他工具仍可用。 |
 
-各入口独立配置工具权限，无配置文件时的 SDK 和 ACP 默认值见 [Go 运行时说明](go-harness/README.md)。桌面设置按配置工具和后台服务的能力显示，分别提示保存和应用状态。字段清理范围见[设置审计](docs/eino-waku-settings-audit.md)。桌面端缺少 Go daemon 时会报错，不会回退到 Python 后端。
+在“设置 → 工具与权限”中修改全局默认值（`local_acp.permission_mode`），已有会话和任务保留当前选择。新渠道和通过对话创建的定时任务最高默认 Auto，Full Access 需在本机明确授权。渠道的只读限制和发送者绑定独立生效。无人值守任务需要确认时暂停，打开对应任务即可处理。SDK 和 ACP 使用同一套审批模式，详见 [Go 运行时说明](go-harness/README.md)。桌面设置按配置工具和后台服务的能力显示，分别提示保存和应用状态。字段清理范围见[设置审计](docs/eino-waku-settings-audit.md)。桌面端缺少 Go daemon 时会报错，不会回退到 Python 后端。
 
 ## 数据与升级
 

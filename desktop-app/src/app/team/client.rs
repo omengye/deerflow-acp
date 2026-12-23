@@ -371,6 +371,8 @@ pub struct ThreadIndex {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Turn {
+    #[serde(default)]
+    pub approval: String,
     #[serde(default, rename = "leadId")]
     pub lead_id: String,
     #[serde(default, rename = "completionPolicy")]
@@ -460,6 +462,8 @@ pub struct Stage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Collaboration {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub approval: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_profiles: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -655,6 +659,11 @@ impl TeamCliClient {
         self.run_json(&args)
     }
 
+    pub fn clear_approvals(&self, team_id: &str) -> anyhow::Result<()> {
+        self.run_raw(&["team", "clear-approvals", team_id])?;
+        Ok(())
+    }
+
     pub fn delete_team(&self, team_id: &str) -> anyhow::Result<()> {
         self.run_raw(&["team", "delete", team_id])?;
         Ok(())
@@ -802,6 +811,7 @@ mod tests {
         assert_eq!(turn.member_text("哪个城市？"), "");
         assert_eq!(turn.member_text("还有几天？"), "还有几天？");
         let reply = Collaboration {
+            approval: String::new(),
             expected_profiles: BTreeMap::new(),
             expected_team_revision: None,
             completion_policy: String::new(),

@@ -22,7 +22,7 @@ import (
 )
 
 func TestNativeDesktopWorkflow(t *testing.T) {
-	for _, permission := range []string{config.PermissionAsk, config.PermissionAlways} {
+	for _, permission := range []string{config.PermissionAsk, config.PermissionAuto, config.PermissionFull} {
 		t.Run(permission, func(t *testing.T) { desktopWorkflow(t, "", permission) })
 	}
 }
@@ -94,7 +94,7 @@ func desktopWorkflow(t *testing.T, lang, permission string) {
 	yaml, toml := filepath.Join(root, configName), filepath.Join(root, "agent-team.toml")
 	write(configName, `config_version: eino-harness-v1
 local_acp:
-  permission_mode: dangerous
+  permission_mode: auto
   session_cleanup_enabled: false
 models:
   - name: fixture
@@ -216,11 +216,11 @@ start_timeout_seconds = 45
 		t.Fatalf("pending approvals %d: %v", n, err)
 	}
 	wantAuto := 0
-	if permission == config.PermissionAlways {
+	if permission != config.PermissionAsk {
 		// Two edits, a report, two web searches and a fetch.
 		wantAuto = 6
 	}
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM events WHERE kind='allow_always' AND status IN ('str_replace','web_search','web_fetch','write_file')").Scan(&n); err != nil || n != wantAuto {
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM events WHERE kind='auto_approved' AND status IN ('str_replace','web_search','web_fetch','write_file')").Scan(&n); err != nil || n != wantAuto {
 		t.Fatalf("automatic tool approvals %d, want %d: %v", n, wantAuto, err)
 	}
 	t.Logf("verified %d automatic tool approvals, no pending prompts", n)

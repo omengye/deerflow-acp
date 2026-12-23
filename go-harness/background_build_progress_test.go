@@ -148,7 +148,7 @@ func runParkedBuild(t *testing.T, workspace string, sandbox harness.SandboxConfi
 	concurrent := 2
 	limits := harness.BudgetLimits{MaxModelCalls: 20, MaxToolCalls: 12, MaxTokens: 1000000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1",
-		Sandbox: sandbox, BackgroundWorkers: 2, PermissionMode: harness.PermissionModeOff, Budget: &limits,
+		Sandbox: sandbox, BackgroundWorkers: 2, PermissionMode: harness.PermissionModeFullAccess, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(256, "parent", "builder", "sibling"), ModelRoutes: map[string]harness.ModelRoute{},
 		Subagents: &harness.SubagentsConfig{MaxConcurrent: &concurrent, CustomAgents: map[string]harness.AgentConfig{}}}
 	roleTimeout := 1.0 // A background worker also ignores the foreground role timer.

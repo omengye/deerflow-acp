@@ -72,7 +72,7 @@ func (m *Manager) continueWaiting(ctx context.Context, i *instance, auth channel
 	var wait TaskWait
 	var admitted string
 	now := time.Now()
-	err := m.db.QueryRowContext(ctx, `SELECT m.id,m.conversation,m.sender,r.session_id,r.run_id,r.stop_requested,COALESCE(a.approval,'global') FROM harness_channel_messages m
+	err := m.db.QueryRowContext(ctx, `SELECT m.id,m.conversation,m.sender,r.session_id,r.run_id,r.stop_requested,COALESCE(a.approval,'read_only:ask') FROM harness_channel_messages m
 JOIN harness_channel_runs r USING(instance,account,id) LEFT JOIN harness_channel_admissions a USING(instance,account,id)
 WHERE m.instance=? AND m.account=? AND m.workspace=? AND m.status='waiting_task' AND r.next_check_ms<=? ORDER BY r.next_check_ms,m.rowid LIMIT 1`, i.id, auth.Account, cfg.Workspace, now.UnixMilli()).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &wait.SessionID, &wait.RunID, &wait.StopRequested, &admitted)
 	if errors.Is(err, sql.ErrNoRows) {

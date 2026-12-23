@@ -138,7 +138,7 @@ func newContinuationRoleFixture(t *testing.T, write bool, roles *harness.Subagen
 	if len(modelLimit) > 0 {
 		limits.MaxModelCalls = modelLimit[0]
 	}
-	f.cfg = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, Budget: &limits,
+	f.cfg = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 	f.cfg.Subagents = roles
 	var err error

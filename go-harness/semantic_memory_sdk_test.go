@@ -79,7 +79,7 @@ func TestSemanticMemorySDKForegroundClarificationAndVerbatim(t *testing.T) {
 		{approve, "已保存原文。", "confirmed"},
 	}
 	var i, calls atomic.Int32
-	c, s := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+	c, s := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeFullAccess}, func(w http.ResponseWriter, r *http.Request) {
 		turn := turns[i.Load()]
 		call := calls.Add(1)
 		if turn.status == "" || call >= 3 {
@@ -166,7 +166,7 @@ func TestSemanticMemorySDKResumeUsesOriginalReceipt(t *testing.T) {
 	const user = "以后发版本通知就用 QA+Release@example.org。"
 	const note = "版本通知发送到 QA+Release@example.org。"
 	var calls atomic.Int32
-	c, s, cfg := memoryStage0ConfiguredClient(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeAll}, func(w http.ResponseWriter, r *http.Request) {
+	c, s, cfg := memoryStage0ConfiguredClient(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeAsk}, func(w http.ResponseWriter, r *http.Request) {
 		switch calls.Add(1) {
 		case 1:
 			memoryStage0Completion(t, w, "", "remember_memory", map[string]any{})
@@ -239,7 +239,7 @@ func TestSemanticMemorySDKFileSourceNeedsSeparateConfirmation(t *testing.T) {
 	const confirm = "对，就照那一行留着吧。"
 	turns := []string{preview, keep, confirm}
 	var index, calls atomic.Int32
-	c, s := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+	c, s := memoryStage0Client(t, Config{MemorySingleUser: true, PermissionMode: harness.PermissionModeFullAccess}, func(w http.ResponseWriter, r *http.Request) {
 		user := turns[index.Load()]
 		call := calls.Add(1)
 		if user == preview && call == 1 {

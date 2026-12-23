@@ -20,7 +20,7 @@ func TestInstalledSkillEditApprovalAndRestart(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeAuto
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {

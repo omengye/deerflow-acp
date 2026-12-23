@@ -26,12 +26,12 @@ func ReasoningEffortAllowed(efforts []string, effort string) bool {
 }
 
 const (
-	// Global adds no session grant or restriction to the host's tool policy.
-	ApprovalGlobal       = "global"
-	ApprovalAsk          = "ask"
-	ApprovalAllowAlways  = "allow_always"
-	ApprovalRejectAlways = "reject_always"
-	ApprovalReadOnly     = "read_only"
+	// Public approval modes.
+	ApprovalAsk        = "ask"
+	ApprovalAuto       = "auto"
+	ApprovalFullAccess = "full_access"
+	// Internal read-only capability, never a selectable mode.
+	ApprovalReadOnly = "read_only"
 	// ApprovalTeam asks the attached coordinator for each tool effect. Only
 	// narrowly defined native observation tools can proceed without it.
 	ApprovalTeam = "team_controlled"
@@ -39,6 +39,12 @@ const (
 	// Like ApprovalTeam, it never caches a grant or attaches personal memory.
 	ApprovalTeamTools = "team_tools"
 )
+
+func (x Session) IsReadOnly() bool { return x.ReadOnly || x.ApprovalMode == ApprovalReadOnly }
+
+func (x Session) UsesSessionApproval() bool {
+	return ValidApproval(x.ApprovalMode)
+}
 
 func (x Session) TeamControlled() bool {
 	return x.Team != nil || x.ApprovalMode == ApprovalTeam || x.ApprovalMode == ApprovalTeamTools

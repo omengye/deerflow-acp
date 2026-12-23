@@ -38,14 +38,14 @@ func TestScheduleReschedulePreservesIdentityHistoryPermissionsAndPause(t *testin
 	s := fixture(t, func(context.Context, Spec, func(string) error) (Outcome, error) {
 		return Outcome{Status: "completed"}, nil
 	})
-	for _, approval := range []string{"", "read_only", "ask"} {
+	for _, approval := range []string{"", "auto", "ask"} {
 		v, err := s.Create(ctx, Spec{Name: "task", Workspace: t.TempDir(), Prompt: "unchanged", Kind: "interval", EverySeconds: 60, Approval: approval, NotifyWeChat: "owner"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := approval
 		if want == "" {
-			want = "allow_always"
+			want = "auto"
 		}
 		if v.Spec.Approval != want {
 			t.Fatal(v)
@@ -188,7 +188,7 @@ func TestScheduleLegacyMigrationNeverUpgradesPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, grant := range []string{"", "read_only", "ask"} {
+	for _, grant := range []string{"", "auto", "ask"} {
 		v := Spec{ID: "legacy-" + grant, Name: "old", Workspace: t.TempDir(), Prompt: "task", Kind: "interval", EverySeconds: 60, Approval: grant}
 		raw, _ := json.Marshal(v)
 		if _, err = db.DB().Exec(`INSERT INTO harness_schedules VALUES(?,?,1,?)`, v.ID, raw, time.Now().Add(time.Hour).UnixMilli()); err != nil {
@@ -205,7 +205,7 @@ func TestScheduleLegacyMigrationNeverUpgradesPermissions(t *testing.T) {
 			t.Fatal(rows, err)
 		}
 		for _, v := range rows {
-			if v.Spec.Approval == "allow_always" || v.Revision != 1 || v.PauseReason != "manual" {
+			if v.Spec.Approval == "full_access" || v.Revision != 1 || v.PauseReason != "manual" {
 				t.Fatal(v)
 			}
 		}

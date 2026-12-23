@@ -30,7 +30,7 @@ func scheduleManageTest(t *testing.T, c *Client, request map[string]any) (any, e
 // A real Eino HTTP model request must advertise the scheduling capability and
 // persist an actual tool receipt. Direct schedule.create smoke is insufficient.
 func TestScheduleNaturalLanguageNativeTools(t *testing.T) {
-	for _, policy := range []string{harness.ApprovalAllowAlways, harness.ApprovalReadOnly} {
+	for _, policy := range []string{harness.ApprovalFullAccess, harness.ApprovalReadOnly} {
 		t.Run(policy, func(t *testing.T) {
 			var mu sync.Mutex
 			var calls int
@@ -73,7 +73,7 @@ func TestScheduleNaturalLanguageNativeTools(t *testing.T) {
 				skillToolResponse(w, req.Stream, "", "", "Checked native schedule receipt")
 			}))
 			defer server.Close()
-			c, err := Open(context.Background(), Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", PermissionMode: harness.PermissionModeDangerous, DisableSubagents: true})
+			c, err := Open(context.Background(), Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", PermissionMode: harness.PermissionModeAuto, DisableSubagents: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,7 +82,12 @@ func TestScheduleNaturalLanguageNativeTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = c.SetConfigOption(context.Background(), x.ID, "approval", policy); err != nil {
+			if policy == harness.ApprovalReadOnly {
+				err = c.service.SetAutomationApproval(context.Background(), c.owner, x.ID, "task:"+x.ID, harness.ApprovalAuto, true)
+			} else {
+				_, err = c.SetConfigOption(context.Background(), x.ID, "approval", policy)
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			result, err := c.Run(context.Background(), x.ID, []harness.Content{{Type: "text", Text: "Create a reminder to check the build in one hour."}}, nil, nil)
@@ -101,7 +106,7 @@ func TestScheduleNaturalLanguageNativeTools(t *testing.T) {
 				}
 				return
 			}
-			if len(items) != 1 || items[0].Spec.Approval != harness.ApprovalAllowAlways || items[0].Spec.Source.Kind != "desktop" || !strings.Contains(receipt, items[0].Spec.ID) || !strings.Contains(receipt, "next_local") {
+			if len(items) != 1 || items[0].Spec.Approval != harness.ApprovalAuto || items[0].Spec.Source.Kind != "desktop" || !strings.Contains(receipt, items[0].Spec.ID) || !strings.Contains(receipt, "next_local") {
 				t.Fatal("missing persisted full-access receipt", items, receipt)
 			}
 		})
@@ -415,19 +420,19 @@ func TestScheduleWeChatConversationNativeRoundTrip(t *testing.T) {
 		skillToolResponse(w, req.Stream, "", "", "Project healthy")
 	}))
 	defer provider.Close()
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAll, DisableSubagents: true})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAsk, DisableSubagents: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	workspace := t.TempDir()
+	workspace := testutil.CanonicalTempDir(t)
 	d := setupChannelCommandFixture(t, c, workspace)
-	if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	d.Revision++
 	d.MessageID = "message-create"
-	out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Every minute report project status here", harness.ApprovalAllowAlways, func(string) error { return nil })
+	out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Every minute report project status here", harness.ApprovalFullAccess, func(string) error { return nil })
 	if err != nil || out.Status != "completed" {
 		t.Fatal(out, err)
 	}
@@ -457,7 +462,7 @@ func TestScheduleWeChatConversationNativeRoundTrip(t *testing.T) {
 	if err = c.authorizeScheduleSource(ctx, pinned, true); !errors.Is(err, harness.ErrPermissionDenied) {
 		t.Fatal(err)
 	}
-	if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalGlobal); err != nil {
+	if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}
 	if err = c.scheduler.Tick(ctx, time.Now().Add(4*time.Minute)); err != nil {
@@ -532,7 +537,7 @@ func TestScheduleDelegatedAgentCannotCreatePersistentWork(t *testing.T) {
 				skillToolResponse(w, req.Stream, "", "", "Boundary checked")
 			}))
 			defer server.Close()
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", PermissionMode: harness.PermissionModeOff, MaxIterations: 8}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, MaxIterations: 8}
 			if named {
 				cfg.Subagents = &harness.SubagentsConfig{}
 			}
@@ -589,7 +594,7 @@ func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
 		if created, err = invoke(map[string]any{"action": "create", "request_id": "r1", "name": "report", "prompt": "summarize", "timing": map[string]any{"kind": "cron", "cron": "0 9 * * *", "timezone": "UTC"}, "pause_after_failures": 2}); err != nil {
 			t.Fatal(err)
 		}
-		if created.Spec.PauseAfterFailures != 2 || created.Spec.Approval != harness.ApprovalAllowAlways {
+		if created.Spec.PauseAfterFailures != 2 || created.Spec.Approval != harness.ApprovalAuto {
 			t.Fatal(created.Spec)
 		}
 		if created.Spec.Notify == nil || created.Spec.Notify.Channel != desktopChannel || created.Spec.Notify.Account != desktopAccount || created.Spec.Notify.Conversation != req.Session.ID || created.Spec.Notify.Sender != desktopChannel {
@@ -634,7 +639,7 @@ func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "manage my report"}}, nil, nil); err != nil {
@@ -698,7 +703,7 @@ func TestDesktopScheduleNotificationPollAndAckLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+	if _, err = c.SetConfigOption(ctx, x.ID, "approval", harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "create desktop schedules"}}, nil, nil); err != nil {

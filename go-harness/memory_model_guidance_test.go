@@ -152,7 +152,7 @@ func TestMemoryModelFixSDKTypedPathStillRejectsGenericValue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			text := "请记住项目路径是 src/app/main.go"
 			var calls atomic.Int32
-			c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeOff}, func(w http.ResponseWriter, r *http.Request) {
+			c, session := memoryStage0Client(t, Config{memoryInitialWriteProtocol: personalMemoryWriteProtocolV6, MemorySingleUser: true, PermissionMode: harness.PermissionModeFullAccess}, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) == 1 {
 					memoryStage0Completion(t, w, "", "remember_memory", map[string]any{"scope": "workspace", "key": "project.path", "category": "project", "value": value, "evidence": text, "evidence_start": 0, "evidence_end": len([]rune(text)), "expected_revision": 0})
 					return

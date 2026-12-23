@@ -117,7 +117,7 @@ func runPrivateParentContinuation(t *testing.T, automatic, ancestor, fail bool) 
 	if ancestor {
 		depth, maxTasks, maxAuto = 3, 3, 3
 	}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeDangerous,
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}},
 		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxTasksPerRoot: &maxTasks, AutoContinue: &automatic, MaxAutoContinuations: &maxAuto,
 			CustomAgents: map[string]harness.AgentConfig{
 				"parent": {Description: "parent", SystemPrompt: "PARENT_POLICY_V1", Model: "parent", DelegateTo: []string{"leaf"}},

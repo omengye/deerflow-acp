@@ -22,6 +22,8 @@ type Store struct {
 	taskCommands sync.Map // task/attempt -> *liveTaskCommands
 	// Set during host construction before accepting work. Lifecycle writes use
 	// the same transaction as accepted input and terminal run state.
+	// CheckAutomationTx must use the supplied transaction and never acquire manager locks.
+	CheckAutomationTx  func(context.Context, *sql.Tx, harness.Session) error
 	BudgetLedger       *budget.Ledger
 	BudgetLimits       harness.BudgetLimits
 	Learning           *learning.Store
@@ -32,7 +34,7 @@ type Store struct {
 func NewStore(ctx context.Context, db *sql.DB) (*Store, error) {
 	_, err := db.ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS harness_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, mode TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS harness_session_configs (session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id),approval_mode TEXT NOT NULL DEFAULT 'ask',subagents INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1,role_config TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS harness_session_configs (session_id TEXT PRIMARY KEY REFERENCES harness_sessions(id),approval_mode TEXT NOT NULL DEFAULT 'auto',subagents INTEGER NOT NULL DEFAULT 1,version INTEGER NOT NULL DEFAULT 1,role_config TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS harness_node_meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS managed_scope ON harness_session_configs(json_extract(role_config,'$.team.scopeId')) WHERE json_extract(role_config,'$.team.scopeId') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS harness_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES harness_sessions(id), input_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -129,7 +131,7 @@ func (s *Store) CreateSession(ctx context.Context, cwd, model string) (harness.S
 
 type scanner interface{ Scan(...any) error }
 
-const sessionColumns = `s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'ask'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0),COALESCE(c.role_config,'{}')`
+const sessionColumns = `s.id,s.cwd,s.title,s.mode,s.model,s.created_at,s.updated_at,COALESCE(c.approval_mode,'auto'),COALESCE(c.subagents,1),COALESCE(c.version,1),COALESCE(c.reasoning_effort,''),COALESCE(c.thinking_mode,''),COALESCE(c.max_run_tokens,0),COALESCE(c.max_run_model_calls,0),COALESCE(c.max_run_tool_calls,0),COALESCE(c.budget_version,0),COALESCE(c.role_config,'{}')`
 
 func (s *Store) capturePersonalOracle(ctx context.Context, tx *sql.Tx, id string) error {
 	var managed bool

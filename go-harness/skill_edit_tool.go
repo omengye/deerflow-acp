@@ -108,7 +108,7 @@ func (t *installedSkillTool) PrepareToolArguments(ctx context.Context, args stri
 		}
 		return args, nil
 	}
-	if t.run.Session.Mode == "plan" || t.run.Session.ApprovalMode == harness.ApprovalReadOnly {
+	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() {
 		return "", harness.ErrPermissionDenied
 	}
 	var in skillEditInput

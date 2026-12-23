@@ -17,6 +17,7 @@ type Prepared struct {
 	Work, Coordinate acp.Resolution
 }
 type RunInput struct {
+	Approval             string              `json:"approval,omitempty"`
 	Policy               string              `json:"-"`
 	Inherit              bool                `json:"-"`
 	MemberIDs            []string            `json:"memberIds"`
@@ -131,7 +132,9 @@ func addScope(ctx context.Context, tx *sql.Tx, r EnqueueRequest, roster []team.M
 				prep := in.Prepared[mid]
 				cap := ""
 				if prep.Ceiling != "" {
-					cap = team.Ceiling(prep.Ceiling, mem.Permission)
+					cap = team.Ceiling(prep.Ceiling, mem.Permission, in.Approval)
+				} else if in.Approval != "" {
+					cap = team.Ceiling(in.Approval, mem.Permission)
 				}
 				if _, err = tx.ExecContext(ctx, `INSERT INTO run_members(run_id,team_id,first_root,member_id,seq,snapshot,grant_json,prepared,ceiling) VALUES(?,?,?,?,?,?,?,?,?)`, run, r.TeamID, id, mid, i, encode(mem), encode(gs[mid]), encode(prep), cap); err != nil {
 					return err

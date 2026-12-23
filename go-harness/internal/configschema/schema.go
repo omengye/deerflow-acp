@@ -70,7 +70,7 @@ func Describe() Schema {
 		numeric("runtime", "max_tool_calls", "integer", 0, 0, 1<<31-1),
 		executionTimeoutField("runtime", "run_timeout_seconds", 0),
 		executionTimeoutField("runtime", "queue_timeout_seconds", 0),
-		{Path: "/runtime/permission_mode", Type: "string", Default: "dangerous", Enum: []string{"off", "dangerous", "all"}},
+		{Path: "/runtime/permission_mode", Type: "string", Default: "auto", Enum: []string{"ask", "auto", "full_access"}},
 		{Path: "/runtime/permission_rules", Type: "permission_rules", Default: []any{}},
 		{Path: "/runtime/memory_scope", Type: "string", Default: "workspace", Enum: []string{"workspace", "session", "global"}},
 		{Path: "/runtime/enable_bash", Type: "boolean", Default: false},

@@ -18,7 +18,7 @@ func TestSkillManageAutomaticSubmissionSurvivesRestartWithoutApproval(t *testing
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			cfg.SkillProposalSources = []string{"project"}
-			cfg.PermissionMode = harness.PermissionModeAll
+			cfg.PermissionMode = harness.PermissionModeAuto
 			cfg.BackgroundWorkers = 1
 			cfg.SkillValidator = skillValidatorFunc(func(context.Context, harness.SkillValidationInput) (harness.SkillValidationReport, error) {
 				t.Error("submission ran synchronous validation")

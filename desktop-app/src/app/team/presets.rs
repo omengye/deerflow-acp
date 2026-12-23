@@ -123,7 +123,7 @@ pub(super) fn builtins() -> Vec<Preset> {
                     slot: slot.into(),
                     seat: seat.into(),
                     role: role.into(),
-                    permission: super::turn::DEFAULT_LOCAL_PERMISSION.into(),
+                    permission: String::new(),
                     ..Default::default()
                 })
                 .collect(),
@@ -184,7 +184,10 @@ impl Preset {
             );
             ensure!(
                 matches!(m.seat.as_str(), "lead" | "worker" | "reviewer")
-                    && matches!(m.permission.as_str(), "" | "deny" | "ask" | "allow_always"),
+                    && matches!(
+                        m.permission.as_str(),
+                        "" | "deny" | "ask" | "auto" | "full_access"
+                    ),
                 "Invalid seat or permission"
             );
             ensure!(
@@ -666,13 +669,7 @@ pub(super) fn create(
                     }
                 }
                 let only = p.draft.materials_only;
-                let permission = if only {
-                    "deny"
-                } else if builtin && m.permission == "allow_always" {
-                    super::turn::default_member_permission(node["permission"].as_str())
-                } else {
-                    &m.permission
-                };
+                let permission = if only { "deny" } else { &m.permission };
                 roster.push(json!({"name":m.name,"description":m.description,"slot":m.slot,"seat":m.seat,"profile":profile,"role":role,
                     "permission":permission,"model":if only{""}else{&m.model},"reasoningEffort":if only{""}else{&m.reasoning_effort}}));
             }

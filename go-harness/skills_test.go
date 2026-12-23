@@ -253,7 +253,7 @@ func TestSDKSkillsUseNativeProgressiveLoadingAndPersistentInstall(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = c.SetConfigOption(context.Background(), session.ID, "approval", harness.ApprovalReadOnly); err != nil {
+	if err = c.SetMode(context.Background(), session.ID, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := c.Run(context.Background(), session.ID, []harness.Content{{Type: "text", Text: "Use research"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {

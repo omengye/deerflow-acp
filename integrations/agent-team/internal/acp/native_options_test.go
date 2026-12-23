@@ -30,7 +30,7 @@ func TestNativeTeamSessionOptions(t *testing.T) {
 	}
 	cfg := `config_version: eino-harness-v1
 local_acp:
-  permission_mode: dangerous
+  permission_mode: auto
   session_cleanup_enabled: false
 models:
   - name: fixture
@@ -111,7 +111,7 @@ memory:
 			t.Fatalf("%s mutation: %v", key, err)
 		}
 	}
-	for _, kv := range [][2]string{{"role", "@none"}, {"model", "fixture"}, {"approval", "allow_always"}, {"subagent", "on"}, {"reasoning_effort", "high"}, {"mode", "plan"}} {
+	for _, kv := range [][2]string{{"role", "@none"}, {"model", "fixture"}, {"approval", "full_access"}, {"subagent", "on"}, {"reasoning_effort", "high"}, {"mode", "plan"}} {
 		_, err := set(id, kv[0], kv[1])
 		denied(kv[0], err)
 	}

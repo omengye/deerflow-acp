@@ -19,7 +19,7 @@ func TestInstalledInspectionDiagnosesUnregisteredSkillWithEmptySnapshot(t *testi
 	workspace, cfg := skillFixture(t)
 	cfg.Skills.ManagedSources = []string{"project"}
 	cfg.Skills.ExportRoot = t.TempDir()
-	cfg.PermissionMode = harness.PermissionModeOff
+	cfg.PermissionMode = harness.PermissionModeFullAccess
 	var calls atomic.Int32
 	var observed string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

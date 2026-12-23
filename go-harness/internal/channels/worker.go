@@ -94,17 +94,17 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	}
 	switch {
 	case command == "/help":
-		reply = "/new 新会话\n/status 查看任务和待审批调用\n/permission full|global|read_only 切换权限\n/resume 恢复待确认任务\n/approve 批准或 /deny 拒绝聊天中提示的单项调用\n多项待审批时，发送 /approve 确认码 或 /deny 确认码\n/stop 停止当前任务\nFull Access 不绕过本机工具限制。"
+		reply = "/new 新会话\n/status 查看任务和待审批调用\n/permission ask|auto|full 切换权限\n/resume 恢复待确认任务\n/approve 批准或 /deny 拒绝聊天中提示的单项调用\n多项待审批时，发送 /approve 确认码 或 /deny 确认码\n/stop 停止当前任务\nFull Access 不绕过本机工具限制。"
 	case command == "/permission":
-		reply = "当前权限：" + approvalLabel(policy) + "。使用 /permission full、/permission global 或 /permission read_only。"
+		reply = "当前权限：" + ApprovalLabel(policy) + "。使用 /permission ask、/permission auto 或 /permission full。"
 	case strings.HasPrefix(command, "/permission "):
 		mode := strings.TrimSpace(strings.TrimPrefix(command, "/permission "))
 		if mode == "full" {
-			mode = harness.ApprovalAllowAlways
+			mode = harness.ApprovalFullAccess
 		}
 		if active != nil {
 			reply = "任务正在运行，先发送 /stop 并等待结束，再修改权限。"
-		} else if err := m.setPermissionsLocked(ctx, i, mode, false, i.id, msg.ID); err != nil {
+		} else if err := m.setPermissionsLocked(ctx, i, PermissionUpdate{Approval: mode}, false, i.id, msg.ID); err != nil {
 			var public *UserError
 			if errors.As(err, &public) {
 				reply = public.Message
@@ -133,9 +133,9 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 		}
 		reply = "已请求停止当前任务，正在等待工具清理完成。已取消排队的问题；已产生的效果不会自动撤销。"
 	case active != nil && active.waitSession != "" && active.waitSession == session && active.matches(auth, cfg, msg) && command == "/status":
-		reply = "当前权限：" + approvalLabel(policy) + "\n正在处理后台任务的结果。\n会话：" + session
+		reply = "当前权限：" + ApprovalLabel(policy) + "\n正在处理后台任务的结果。\n会话：" + session
 	case active != nil && active.waitSession == "" && active.matches(auth, cfg, msg) && command == "/status":
-		reply = "当前权限：" + approvalLabel(policy) + "\n任务正在运行。发送 /stop 可请求停止。\n会话：" + session
+		reply = "当前权限：" + ApprovalLabel(policy) + "\n任务正在运行。发送 /stop 可请求停止。\n会话：" + session
 	}
 	i.mu.Unlock()
 	if reply == "" {

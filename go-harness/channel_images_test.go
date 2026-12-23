@@ -179,9 +179,9 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 				skillToolResponse(w, req.Stream, "present_files", `{"paths":[".deerflow/outputs/drawing.png"]}`, "")
 			}))
 			defer provider.Close()
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeOff}
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeFullAccess}
 			if resume {
-				cfg.PermissionMode = harness.PermissionModeAll
+				cfg.PermissionMode = harness.PermissionModeAsk
 			}
 			c, err := Open(t.Context(), cfg)
 			if err != nil {
@@ -189,6 +189,15 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 			}
 			defer c.Close()
 			setupNativeFeedbackFixture(t, c, workspace, dir, "summary")
+			if !resume {
+				status, err := c.channels.Status(t.Context(), "native-test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = c.channels.SetPermissions(t.Context(), "native-test", status.(map[string]any)["revision"].(int64), harness.ApprovalFullAccess); err != nil {
+					t.Fatal(err)
+				}
+			}
 			putFeedbackMessage(t, dir, 1, "present the drawing")
 			n := 1
 			if resume {
@@ -208,7 +217,7 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 				defer deadline.Stop()
 				defer ticker.Stop()
 				for {
-					if _, err = c.channels.SetPermissions(t.Context(), "native-test", revision, harness.ApprovalAllowAlways); err == nil {
+					if _, err = c.channels.SetPermissions(t.Context(), "native-test", revision, harness.ApprovalFullAccess); err == nil {
 						break
 					}
 					if !strings.Contains(err.Error(), "任务正在运行") && !strings.Contains(err.Error(), "正在处理消息") {
@@ -222,6 +231,13 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 				}
 				n = 2
 				putFeedbackMessage(t, dir, n, "/resume")
+				// Elevating the channel must not retroactively approve a waiting request.
+				reply := feedbackReply(t, dir, n)
+				images, err := filepath.Glob(filepath.Join(dir, "image-*.json"))
+				if err != nil || len(images) != 0 || calls.Load() != 1 || !strings.Contains(reply.Text, "waiting_input") {
+					t.Fatal("unexpected retroactive approval", reply.Text, calls.Load(), images, err)
+				}
+				return
 			}
 			if reply := feedbackReply(t, dir, n); !strings.Contains(reply.Text, "drawing ready") {
 				t.Fatal("image run did not complete", reply.Text, calls.Load())

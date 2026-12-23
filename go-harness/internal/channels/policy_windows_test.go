@@ -11,7 +11,7 @@ import (
 func TestScheduleDispatchShortWorkspace(t *testing.T) {
 	ctx := context.Background()
 	m, i := fixture(t, nil)
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	d := Dispatch{i.id, i.auth.Account, "alice", "alice", testutil.ShortPath(t, i.cfg.Workspace), "message", i.revision}
@@ -23,7 +23,7 @@ func TestScheduleDispatchShortWorkspace(t *testing.T) {
 	if m.ScheduleSource(d, "foreign").Grant != "" {
 		t.Fatal("foreign short path inherited channel grant")
 	}
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalGlobal); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}
 	if m.AuthorizeSchedule(source, true) {

@@ -29,7 +29,10 @@ type workspacePermission struct {
 // MCP names can refer to different programs on a new session. Only reuse
 // permissions for host-identified built-ins, never a client-provided name.
 func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p harness.PermissionRequest) (*workspacePermission, error) {
-	if ctx.Value(workspaceApprovalsKey{}) != true || s.Store == nil || !p.TrustedBuiltin ||
+	// A background continuation or delegated role explicitly disables grants.
+	// A verified automation may look up its own grants without a live desktop.
+	enabled, explicit := ctx.Value(workspaceApprovalsKey{}).(bool)
+	if (!enabled && (explicit || x.AutomationScope == "")) || s.Store == nil || !p.TrustedBuiltin ||
 		p.OnceOnly || p.RequiresHuman || p.CredentialScope != nil || p.CredentialTarget != "" ||
 		p.ExternalACPParentID != "" || p.MCPServer != "" || p.MCPTool != "" || p.ToolName == "" ||
 		x.TeamControlled() || x.Mode == "plan" || x.ID == "" {
@@ -42,6 +45,10 @@ func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p 
 	key := &workspacePermission{workspace: path, tool: p.ToolName, scope: "exact"}
 	if p.CanRefreshSecrets {
 		key.scope = "secret_refresh"
+	}
+	if x.AutomationScope != "" {
+		// Keep grants for automated sources in distinct, revocable namespaces.
+		key.scope = strings.SplitN(x.AutomationScope, ":", 2)[0] + ":" + key.scope
 	}
 	roots := session.RootsFromContext(ctx).Paths(x.ID)
 	if runtime.GOOS == "windows" {
@@ -58,13 +65,14 @@ func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p 
 		Version                                         int
 		Policy                                          string
 		Path, Scope, Mode, Approval, Role, RoleRevision string
+		Source                                          string
 		Host                                            harness.PermissionMode
 		Directories                                     []string
 		Request                                         harness.PermissionRequest
 	}{
 		Version: 1, Policy: harness.PermissionPolicyVersion, Path: path, Scope: key.scope,
 		Mode: x.Mode, Approval: x.ApprovalMode, Role: x.Role, RoleRevision: x.RoleRevision,
-		Host: s.PermissionMode, Directories: roots, Request: p,
+		Source: x.AutomationScope, Host: s.PermissionMode, Directories: roots, Request: p,
 	})
 	if err != nil {
 		return nil, err

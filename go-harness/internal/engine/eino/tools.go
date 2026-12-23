@@ -161,11 +161,22 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 	native := m.nativeDelegation(ctx, tc)
 	// Waiting for an existing child is normally part of orchestration. Explicit
 	// rules still apply at both native boundaries, before any child is started.
-	needPermission := (!native || tc.Name == "task") && m.requiresPermission(tc.Name)
+	interactive := m.sink.request.Session.UsesSessionApproval() && !m.userQuestion(tc.Name)
+	needPermission := (!native || tc.Name == "task") && (interactive || m.requiresPermission(tc.Name))
+	// A native delegation has no tool effect of its own. Keep low-risk,
+	// host-owned observations and delegation out of the durable approval log.
+	// Explicit rules, sensitive arguments and child effects remain independent.
+	if interactive && !m.readOnly && !m.teamControlled && request.TrustedBuiltin && (native || !m.requiresPermission(tc.Name)) {
+		switch m.sink.request.Session.ApprovalMode {
+		case harness.ApprovalFullAccess:
+			needPermission = false
+		case harness.ApprovalAuto:
+			needPermission = needPermission && harness.ToolRisk(request, m.workspace, "") != harness.RiskLow
+		}
+	}
 	explicit := m.vault != nil && harness.ExplicitSecretApproval(request) ||
 		request.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil || tc.Name == "skill_edit"
 	needPermission = needPermission || explicit
-	reject := m.sink.request.Session.ApprovalMode == harness.ApprovalRejectAlways
 	if len(m.permissionRules) > 0 && !m.userQuestion(tc.Name) {
 		action, rule, _ := m.permissionRules.Evaluate(request, m.workspace)
 		switch action {
@@ -186,13 +197,10 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			if sensitive {
 				needPermission = true
 				request.OnceOnly = true
-			} else if !m.readOnly && !m.teamControlled && !reject && !explicit {
+			} else if !interactive && !m.readOnly && !m.teamControlled && !explicit {
 				needPermission = false
 			}
 		}
-	}
-	if reject && needPermission && !m.readOnly && !m.teamControlled {
-		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
 	}
 	if native {
 		// Eino's task endpoint is a resumable orchestration boundary. Its child
@@ -304,7 +312,7 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		case harness.AllowOnce, harness.AllowAlways:
 		case harness.AllowSecretRefresh:
 			if dispatch == nil || secrets.Disallowed(ctx) || m.teamControlled || m.readOnly ||
-				m.sink.request.Session.ApprovalMode != harness.ApprovalAllowAlways {
+				(m.sink.request.Session.ApprovalMode != harness.ApprovalAsk && m.sink.request.Session.ApprovalMode != harness.ApprovalAuto) {
 				return harness.ErrPermissionDenied
 			}
 			dispatch.refreshBindings = secrets.RefreshBindings(request)

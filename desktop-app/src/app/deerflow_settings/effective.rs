@@ -316,6 +316,12 @@ fn push_row(
         _ => return,
     };
     let display = match value {
+        Value::String(text) if path == "/runtime/permission_mode" => {
+            RuntimeMode::from_deerflow_approval(text)
+                .map(crate::app::deerflow_approval::mode_label)
+                .unwrap_or("Auto")
+                .to_owned()
+        }
         Value::Bool(true) => crate::i18n::label("common.enabled_option").to_owned(),
         Value::Bool(false) => crate::i18n::label("common.disabled_option").to_owned(),
         Value::Null => crate::i18n::label("common.inherit").to_owned(),

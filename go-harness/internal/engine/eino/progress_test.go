@@ -71,7 +71,7 @@ func TestProgressGuardRealEngineStopsIncomplete(t *testing.T) {
 	fake := &scriptedModel{stream: func(_ context.Context, n int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		return schema.StreamReaderFromArray(progressPair(fmt.Sprint(n), "read_file", `{"path":"a"}`, "unused")[:1]), nil
 	}}
-	e := newTestEngine(t, Config{ChatModel: fake, Tools: []tool.BaseTool{reader}, MaxIterations: 10, PermissionMode: harness.PermissionModeOff})
+	e := newTestEngine(t, Config{ChatModel: fake, Tools: []tool.BaseTool{reader}, MaxIterations: 10, PermissionMode: harness.PermissionModeFullAccess})
 	_, err = e.Run(context.Background(), request("progress"), func(context.Context, harness.RunEvent) error { return nil }, nil)
 	if err == nil || !strings.Contains(err.Error(), "without completing") {
 		t.Fatalf("err=%v calls=%d", err, fake.calls)

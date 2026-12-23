@@ -270,7 +270,7 @@ func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.
 		}
 	}
 	infos := []*schema.ToolInfo{status, wait}
-	readOnly := req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
+	readOnly := req.Session.Mode == "plan" || req.Session.IsReadOnly()
 	if !readOnly {
 		cancel, err := utils.GoStruct2ToolInfo[backgroundTaskInput]("task_cancel", "Request cancellation of a background task in this parent session. Running tasks can remain running until their work and cleanup have joined; inspect the returned state.")
 		if err != nil {

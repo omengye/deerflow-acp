@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/config"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/service"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/store"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
@@ -79,6 +80,10 @@ func TestNativeTeamResultScope(t *testing.T) {
 			restored = true
 		}
 	})
+	// Read-only result probes should reach the scoped resolver under Auto.
+	profile := cfg.Profiles["member"]
+	profile.Permission = config.PermissionAuto
+	cfg.Profiles["member"] = profile
 	tm, err := st.CreateTeam(ctx, "refs", "Refs", "", []store.NewMember{{Name: "A", Profile: "member"}, {Name: "B", Profile: "member"}, {Name: "C", Profile: "member"}})
 	if err != nil {
 		t.Fatal(err)

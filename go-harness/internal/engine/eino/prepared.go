@@ -71,7 +71,7 @@ func (p *PreparedAttempt) bindContract(identity string) {
 }
 
 func (p *PreparedAttempt) bindSearchPolicy(mode harness.PermissionMode, builtin bool, saved string) error {
-	if mode != harness.PermissionModeDangerous || !builtin {
+	if mode != harness.PermissionModeAuto || !builtin {
 		return nil
 	}
 	if saved != "" && (saved == p.Contract || slices.Contains(p.resumeContracts, saved)) {
@@ -264,7 +264,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		}
 		trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
 		origins.bind(t, info.Name, trusted[info.Name])
-		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly
+		protected[info.Name] = e.config.PermissionMode.RequiresToolPermission(info.Name, trusted[info.Name]) || req.Session.Mode == "plan" || req.Session.IsReadOnly()
 		contracts = append(contracts, info)
 		allowedTools = append(allowedTools, t)
 	}
@@ -273,7 +273,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	// Govern them through the same middleware when the host policy requires it.
 	for _, name := range []string{"task", "write_todos", "skill"} {
 		trusted[name] = true
-		protected[name] = req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly || e.config.PermissionMode != "" && e.config.PermissionMode.RequiresPermission(name)
+		protected[name] = req.Session.Mode == "plan" || req.Session.IsReadOnly() || e.config.PermissionMode != "" && e.config.PermissionMode.RequiresPermission(name)
 	}
 	var err error
 	p.Contract, err = e.executionContract(contracts, extensions.State, b.legacyContractOutput, trusted)
@@ -303,7 +303,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		selectedModel = snap.Model
 	}
 	media := &mediaProjection{resolver: e.config.AssetResolver, importer: e.config.ModelImageImporter, request: req, policy: snap.Media, sessionID: req.Session.ID, model: selectedModel,
-		allowImageGeneration: e.config.ToolPolicy.Allows("image_generation") && req.Session.Mode != "plan" && req.Session.ApprovalMode != harness.ApprovalReadOnly && req.Session.ApprovalMode != harness.ApprovalRejectAlways && req.Session.ApprovalMode != harness.ApprovalTeam,
+		allowImageGeneration: e.config.ToolPolicy.Allows("image_generation") && req.Session.Mode != "plan" && !req.Session.IsReadOnly() && req.Session.ApprovalMode != harness.ApprovalTeam,
 		publish: func(ctx context.Context, content harness.Content) error {
 			return sink.emit(ctx, harness.RunEvent{Kind: "image_delta", Content: []harness.Content{content}})
 		}}
@@ -378,7 +378,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 			durableWait = true
 		}
 	}
-	mw := &toolMiddleware{sessionPolicy: sessionTools(req.Session, hostPolicy, e.config.ToolPolicy), sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.ApprovalMode == harness.ApprovalReadOnly, preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
+	mw := &toolMiddleware{sessionPolicy: sessionTools(req.Session, hostPolicy, e.config.ToolPolicy), sink: sink, permissions: permissions, protected: protected, trusted: trusted, permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.IsReadOnly(), preparers: preparers, durableTaskWait: durableWait, io: ioLifecycle, budget: b, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, vault: e.config.Secrets, mcp: extensions.MCP, origins: origins}
 	var handlers []adk.ChatModelAgentMiddleware
 	if sealer := newSecretArgumentSealer(e.config.Secrets); sealer != nil {
 		handlers = append(handlers, sealer)

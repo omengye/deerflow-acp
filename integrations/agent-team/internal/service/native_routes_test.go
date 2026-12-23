@@ -75,11 +75,11 @@ func TestNativeTeamModelRouting(t *testing.T) {
 		return server.URL + "/v1"
 	}
 	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionAlways
+	p.Permission = config.PermissionFull
 	cfg.Profiles[p.Name] = p
 	source := fmt.Sprintf(`config_version: eino-harness-v1
 local_acp:
-  permission_mode: dangerous
+  permission_mode: auto
   session_cleanup_enabled: false
 models:
   - name: first

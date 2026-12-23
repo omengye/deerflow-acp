@@ -690,7 +690,7 @@ mod tests {
 [profiles.desktop]
 workspace = "D:/a/long/path/to/the/team/agent-team/workspace"
 desktop_root = "D:/DeerFlow"
-permission = "allow_always"
+permission = "full_access"
 extra = "keep this" # hand-written
 [profiles.gentoo]
 description = "Build machine"
@@ -730,7 +730,7 @@ bridge = "D:/Tools/deerflow-acp.exe"
         );
         assert_eq!(candidate["GENTOO_TOKEN"], "new");
         assert_eq!(tokens["GENTOO_TOKEN"], "old");
-        assert_eq!(saved.profiles["desktop"].permission, "allow_always");
+        assert_eq!(saved.profiles["desktop"].permission, "full_access");
         assert_eq!(saved.to_toml_string(), CONFIG);
     }
 
@@ -944,7 +944,7 @@ bridge = "D:/Tools/deerflow-acp.exe"
                 local.workspace,
                 "D:/DeerFlow/user-data/agent-team/workspace"
             );
-            assert_eq!(local.permission, "allow_always");
+            assert_eq!(local.permission, "full_access");
             assert!(!local.is_remote());
             assert!(tw.begin_node(None, true, cx));
             assert_eq!(tw.prof_permission, "ask");

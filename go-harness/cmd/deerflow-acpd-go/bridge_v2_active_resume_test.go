@@ -58,7 +58,7 @@ func TestExistingRustBridgeV2ActiveResume(t *testing.T) {
 		}
 		first := len(client.seen)
 		setup := client.request(t, "session/resume", params)
-		requireBridgeConfig(t, setup, "approval", "ask")
+		requireBridgeConfig(t, setup, "approval", "auto")
 		var markers int
 		var userText string
 		var synchronized bool

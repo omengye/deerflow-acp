@@ -325,7 +325,7 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	t.Helper()
 	dir := t.TempDir()
 	workspace, cfg := skillFixture(t)
-	cfg.PermissionMode = harness.PermissionModeAll
+	cfg.PermissionMode = harness.PermissionModeAsk
 	var toolCalls, modelCalls atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		toolCalls.Add(1)

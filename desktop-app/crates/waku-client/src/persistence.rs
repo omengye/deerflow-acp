@@ -463,7 +463,7 @@ impl PersistedState {
 
     pub fn new_session(&self, project_id: Uuid) -> AgentSession {
         let mut session = AgentSession::new(project_id, ProviderKind::DeerFlow);
-        session.runtime_mode = self.last_runtime_mode;
+        // New conversations always start in Auto. Resuming a session restores its own mode.
         if self.last_provider.is_available() {
             session.model.clone_from(&self.last_model);
             session
@@ -1153,18 +1153,18 @@ mod tests {
 
         assert_eq!(state.sidebar_grouping, SidebarGrouping::Updated);
         assert_eq!(state.sidebar_ordering, SidebarOrdering::Newest);
-        assert_eq!(state.last_runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(state.last_runtime_mode, RuntimeMode::Auto);
     }
 
     #[test]
-    fn new_tasks_inherit_the_remembered_access_mode() {
+    fn new_deerflow_sessions_always_start_in_auto() {
         let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
-        state.last_runtime_mode = RuntimeMode::Ask;
-
-        let session = state.new_session(state.projects[0].id);
-
-        assert_eq!(session.runtime_mode, RuntimeMode::Ask);
-        assert_eq!(state.app_state().last_runtime_mode, RuntimeMode::Ask);
+        for previous in RuntimeMode::DEERFLOW_MODES {
+            state.last_runtime_mode = previous;
+            let session = state.new_session(state.projects[0].id);
+            assert_eq!(session.runtime_mode, RuntimeMode::Auto);
+            assert_eq!(state.app_state().last_runtime_mode, previous);
+        }
     }
 
     #[test]

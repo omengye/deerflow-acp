@@ -553,7 +553,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		_, _ = m.db.ExecContext(persist, `UPDATE harness_channel_messages AS m SET status=CASE WHEN EXISTS(SELECT 1 FROM harness_channel_runs r WHERE r.instance=m.instance AND r.account=m.account AND r.id=m.id) THEN 'waiting_task' ELSE 'unknown' END WHERE instance=? AND account=? AND id=? AND status='running'`, i.id, auth.Account, msg.ID)
 	}()
 	approval := effectiveApproval(cfg, auth)
-	admitted := harness.ApprovalGlobal
+	admitted := harness.ApprovalReadOnly
 	e := m.db.QueryRowContext(parent, `SELECT approval FROM harness_channel_admissions WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID).Scan(&admitted)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return e

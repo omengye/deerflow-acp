@@ -162,36 +162,55 @@ func (p *rpcPeer) read() {
 			reply := envelope{JSONRPC: "2.0", ID: m.ID}
 			if m.Method == "session/request_permission" {
 				var params struct {
-					Session  string `json:"sessionId"`
-					ToolCall struct {
-						Title string `json:"title"`
-					} `json:"toolCall"`
+					Session string `json:"sessionId"`
 					Subject struct {
 						Type     string `json:"type"`
 						ToolCall struct {
-							Title string `json:"title"`
+							ID string `json:"toolCallId"`
 						} `json:"toolCall"`
 					} `json:"subject"`
+					Meta struct {
+						DeerFlow struct {
+							ToolCallID     string `json:"toolCallId"`
+							Operation      string `json:"operation"`
+							TrustedBuiltin bool   `json:"trustedBuiltin"`
+							RequiresHuman  bool   `json:"requiresHuman"`
+							MCPServer      string `json:"mcpServer"`
+							ExternalParent string `json:"externalAcpParentId"`
+						} `json:"io.github.omengye.deerflow/extensions"`
+					} `json:"_meta"`
 					Options []struct {
 						ID   string `json:"optionId"`
 						Kind string `json:"kind"`
 					} `json:"options"`
 				}
-				_ = json.Unmarshal(m.Params, &params)
-				toolName := params.ToolCall.Title
-				if params.Subject.Type == "tool_call" {
-					toolName = params.Subject.ToolCall.Title
-				}
+				valid := json.Unmarshal(m.Params, &params) == nil
+				meta := params.Meta.DeerFlow
 				outcome := map[string]any{"outcome": "cancelled"}
-				if p.permission == "allow_once" || toolName == "schedule_read" || p.schedules && toolName == "schedule_manage" {
+				// Only the locally granted scheduler can resolve a remaining
+				// prompt. The display title is not an authenticated tool identity.
+				if valid && p.schedules && (p.permission == "auto" || p.permission == "full_access") &&
+					params.Subject.Type == "tool_call" && meta.ToolCallID != "" && meta.ToolCallID == params.Subject.ToolCall.ID &&
+					meta.TrustedBuiltin && meta.Operation == "schedule_manage" && !meta.RequiresHuman && meta.MCPServer == "" && meta.ExternalParent == "" {
 					for _, option := range params.Options {
-						if option.Kind == "allow_once" {
+						if option.Kind == "allow_once" && option.ID != "" {
 							outcome = map[string]any{"outcome": "selected", "optionId": option.ID}
 							break
 						}
 					}
 				}
-				if outcome["outcome"] == "cancelled" && p.onUpdate != nil {
+				// Cancellation keeps a permission checkpoint open. Explicitly decline
+				// this call when possible so the next message can reuse its session.
+				declined := outcome["outcome"] == "cancelled"
+				if declined {
+					for _, option := range params.Options {
+						if option.Kind == "reject_once" && option.ID != "" {
+							outcome = map[string]any{"outcome": "selected", "optionId": option.ID}
+							break
+						}
+					}
+				}
+				if declined && p.onUpdate != nil {
 					raw, _ := json.Marshal(map[string]any{"sessionId": params.Session, "update": map[string]any{"sessionUpdate": "_buzz_permission_denied"}})
 					p.onUpdate(raw)
 				}
@@ -433,6 +452,33 @@ func (a *ACPClient) Close() {
 		}
 	}
 }
+
+// Require an acknowledged mode before submitting any user input.
+func (a *ACPClient) applyApproval(ctx context.Context, peer *rpcPeer, id string) error {
+	mode := a.Config.Deerflow.PermissionPolicy
+	if mode == "" {
+		mode = "auto"
+	}
+	if a.Config.Buzz.AllowAnySender {
+		mode = "ask"
+	}
+	var result struct {
+		Options []struct {
+			ID    string `json:"configId"`
+			Value any    `json:"currentValue"`
+		} `json:"configOptions"`
+	}
+	if err := peer.call(ctx, "session/set_config_option", map[string]string{"sessionId": id, "configId": "approval", "type": "id", "value": mode}, &result); err != nil {
+		return err
+	}
+	for _, option := range result.Options {
+		if option.ID == "approval" && option.Value == mode {
+			return nil
+		}
+	}
+	return errors.New("DeerFlow did not confirm the requested approval mode")
+}
+
 func (a *ACPClient) AttachOrCreate(ctx context.Context, existing string) (string, error) {
 	a.mu.Lock()
 	peer := a.peer
@@ -451,6 +497,9 @@ func (a *ACPClient) AttachOrCreate(ctx context.Context, existing string) (string
 		params["sessionId"] = existing
 		err := peer.call(requestCtx, "session/resume", params, nil)
 		if err == nil {
+			if err = a.applyApproval(requestCtx, peer, existing); err != nil {
+				return "", err
+			}
 			a.mu.Lock()
 			a.attached[existing] = true
 			a.mu.Unlock()
@@ -474,6 +523,9 @@ func (a *ACPClient) AttachOrCreate(ctx context.Context, existing string) (string
 	}
 	if result.ID == "" {
 		return "", errors.New("session/new returned no session ID")
+	}
+	if err := a.applyApproval(requestCtx, peer, result.ID); err != nil {
+		return "", err
 	}
 	a.mu.Lock()
 	a.attached[result.ID] = true

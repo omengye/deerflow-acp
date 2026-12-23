@@ -131,7 +131,7 @@ func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Regist
 func (t *skillManageTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 func (t *skillManageTool) actor(ctx context.Context) (string, *agents.Invocation, error) {
-	if t.run.Session.Mode == "plan" || t.run.Session.ApprovalMode == harness.ApprovalReadOnly || t.run.Session.ApprovalMode == harness.ApprovalRejectAlways || compose.GetToolCallID(ctx) == "" {
+	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || compose.GetToolCallID(ctx) == "" {
 		return "", nil, harness.ErrPermissionDenied
 	}
 	scope, ok := durablebudget.ScopeFromContext(ctx)

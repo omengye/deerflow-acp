@@ -715,15 +715,15 @@ mod tests {
             matches!(serde_json::from_value::<Command>(command).unwrap(), Command::SetToolApproval { mode } if mode == "ask")
         );
         let response = serde_json::to_value(ResponsePayload::ToolApproval {
-            mode: "allow_always".into(),
+            mode: "full_access".into(),
         })
         .unwrap();
         assert_eq!(
             response,
-            serde_json::json!({"type":"toolApproval", "mode":"allow_always"})
+            serde_json::json!({"type":"toolApproval", "mode":"full_access"})
         );
         assert!(
-            matches!(serde_json::from_value::<ResponsePayload>(response).unwrap(), ResponsePayload::ToolApproval { mode } if mode == "allow_always")
+            matches!(serde_json::from_value::<ResponsePayload>(response).unwrap(), ResponsePayload::ToolApproval { mode } if mode == "full_access")
         );
     }
 

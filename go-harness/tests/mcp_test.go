@@ -136,7 +136,7 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 		t.Fatalf("data=%s approvals=%d err=%v", data, approvals, err)
 	}
 	p.request(t, "session/set_config_option", map[string]any{"sessionId": session.ID, "configId": "model", "value": "alternate-fixture"})
-	p.request(t, "session/set_config_option", map[string]any{"sessionId": session.ID, "configId": "approval", "value": "read_only"})
+	p.request(t, "session/set_mode", map[string]any{"sessionId": session.ID, "modeId": "plan"})
 	p.request(t, "session/prompt", prompt)
 	p.request(t, "session/close", map[string]any{"sessionId": session.ID})
 	p.request(t, "session/load", map[string]any{"sessionId": session.ID, "cwd": cwd, "mcpServers": []any{}})

@@ -61,7 +61,7 @@ func TestUnavailableToolMixedBatchAndConversationalFollowup(t *testing.T) {
 	s, session, native := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) {
 		effects.Add(1)
 		return "workspace read", nil
-	}}, false, harness.PermissionModeAll)
+	}}, false, harness.PermissionModeAsk)
 	approve := func(_ context.Context, request harness.PermissionRequest) (harness.PermissionDecision, error) {
 		approvals.Add(1)
 		if request.ToolName != "read_workspace" {
@@ -123,7 +123,7 @@ func TestUnavailableToolsRespectRoleAndHostFiltering(t *testing.T) {
 				}
 				return textStream("The required tool is unavailable."), nil
 			}}
-			config := Config{ChatModel: fake, Tools: []tool.BaseTool{&receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "unexpected", nil }}}, PermissionMode: harness.PermissionModeAll, DisableSubAgent: !child}
+			config := Config{ChatModel: fake, Tools: []tool.BaseTool{&receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "unexpected", nil }}}, PermissionMode: harness.PermissionModeAsk, DisableSubAgent: !child}
 			if child {
 				config.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": {Description: "read", SystemPrompt: "inspect", Tools: []string{"write_todos"}}}}
 			} else {

@@ -30,7 +30,7 @@ func TestTeamB09E08SelectionStorageAndPersonalCapture(t *testing.T) {
 			if err := s.Store.SaveConfig(ctx, x); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalAllowAlways); err == nil {
+			if _, err := s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalFullAccess); err == nil {
 				t.Fatal("mutated binding")
 			}
 			if err := s.SetMode(ctx, "owner", x.ID, "plan"); err == nil {

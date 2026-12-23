@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -34,24 +35,24 @@ func TestFullAccessAdmissionRevocationAndRestart(t *testing.T) {
 	}
 	accept("no-grant", "/permission full")
 	process()
-	if effectiveApproval(i.cfg, i.auth) != harness.ApprovalGlobal {
+	if effectiveApproval(i.cfg, i.auth) != harness.ApprovalAuto {
 		t.Fatal("chat self-elevated")
 	}
 	accept("old", "hello")
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	process()
 	accept("new", "hello")
 	process()
-	if strings.Join(modes, ",") != "global,allow_always" {
+	if strings.Join(modes, ",") != "auto,full_access" {
 		t.Fatal(modes)
 	}
-	accept("switch", "/permission global")
+	accept("switch", "/permission auto")
 	process()
 	accept("switch-back", "/permission full")
 	process()
-	if !fullAccessAuthorized(i.cfg, i.auth) || effectiveApproval(i.cfg, i.auth) != harness.ApprovalAllowAlways {
+	if !fullAccessAuthorized(i.cfg, i.auth) || effectiveApproval(i.cfg, i.auth) != harness.ApprovalFullAccess {
 		t.Fatal("trusted toggle lost")
 	}
 	reopened, err := New(ctx, m.db, m.run)
@@ -60,31 +61,31 @@ func TestFullAccessAdmissionRevocationAndRestart(t *testing.T) {
 	}
 	defer reopened.Close()
 	j := reopened.items[i.id]
-	if effectiveApproval(j.cfg, j.auth) != harness.ApprovalAllowAlways {
+	if effectiveApproval(j.cfg, j.auth) != harness.ApprovalFullAccess {
 		t.Fatal("grant lost on restart")
 	}
 	changed := j.auth
 	changed.Owner = "stranger"
-	if effectiveApproval(j.cfg, changed) == harness.ApprovalAllowAlways {
+	if effectiveApproval(j.cfg, changed) == harness.ApprovalFullAccess {
 		t.Fatal("grant crossed identity")
 	}
 	accept("revoked-queued", "hello")
-	if _, err = m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalGlobal); err != nil {
+	if _, err = m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}
 	process()
 	accept("self-upgrade", "/permission full")
 	process()
-	if modes[len(modes)-1] != harness.ApprovalGlobal || fullAccessAuthorized(i.cfg, i.auth) {
+	if modes[len(modes)-1] != harness.ApprovalAuto || fullAccessAuthorized(i.cfg, i.auth) {
 		t.Fatal("revocation failed")
 	}
-	if _, err = m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err = m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = m.Configure(ctx, i.id, i.revision, t.TempDir(), nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if i.cfg.FullAccess != nil || i.cfg.Approval != harness.ApprovalGlobal {
+	if i.cfg.FullAccess != nil || i.cfg.Approval != harness.ApprovalAuto {
 		t.Fatal("workspace carried grant")
 	}
 }
@@ -92,7 +93,7 @@ func TestFullAccessAdmissionRevocationAndRestart(t *testing.T) {
 func TestScheduleGrantRequiresCurrentDispatchAndWorkspace(t *testing.T) {
 	ctx := context.Background()
 	m, i := fixture(t, nil)
-	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAllowAlways); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
 	}
 	d := Dispatch{i.id, i.auth.Account, "alice", "alice", i.cfg.Workspace, "message", i.revision}
@@ -328,4 +329,119 @@ func TestChannelControlsDuringLongRun(t *testing.T) {
 	if err := m.db.QueryRow(`SELECT status FROM harness_channel_messages WHERE id='work'`).Scan(&status); err != nil || status == "running" {
 		t.Fatal(status, err)
 	}
+}
+
+func TestQueuedApprovalNeverExceedsAdmissionOrCurrentPolicy(t *testing.T) {
+	modes := []string{harness.ApprovalAsk, harness.ApprovalAuto, harness.ApprovalFullAccess}
+	for a, first := range modes {
+		for b, now := range modes {
+			want := modes[min(a, b)]
+			for _, prefix := range []string{"", "read_only:"} {
+				for _, suffix := range []string{"", "read_only:"} {
+					got, ro := SplitApproval(dispatchApproval(prefix+first, suffix+now))
+					if got != want || ro != (prefix != "" || suffix != "") {
+						t.Fatalf("from %s%s to %s%s: %s readOnly=%v", prefix, first, suffix, now, got, ro)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestChannelApprovalCeilingAndIndependentReadOnly(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAsk); err != nil {
+		t.Fatal(err)
+	}
+	chat := func(mode string) error {
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		return m.setPermissionsLocked(ctx, i, PermissionUpdate{Approval: mode}, false, i.id, "")
+	}
+	if chat(harness.ApprovalAuto) == nil || chat(harness.ApprovalFullAccess) == nil {
+		t.Fatal("chat exceeded the local Ask ceiling")
+	}
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat(harness.ApprovalAsk); err != nil {
+		t.Fatal(err)
+	}
+	ro := true
+	if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: harness.ApprovalAsk, ReadOnly: &ro, RestrictionOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := chat(harness.ApprovalFullAccess); err != nil || effectiveApproval(i.cfg, i.auth) != "read_only:full_access" {
+		t.Fatal("read-only toggle changed the ceiling or was removed by chat", err)
+	}
+	x := harness.Session{CWD: i.cfg.Workspace, SessionSelection: harness.SessionSelection{AutomationScope: bindingScope(i)}, ApprovalMode: harness.ApprovalAuto}
+	if bindingAllowsSession(i, x) {
+		t.Fatal("writable session survived read-only restriction")
+	}
+	x.ReadOnly = true
+	if !bindingAllowsSession(i, x) {
+		t.Fatal("current binding not recognized")
+	}
+	i.auth.Owner = "bob"
+	if bindingAllowsSession(i, x) {
+		t.Fatal("remembered scope transferred to another user")
+	}
+}
+
+func TestChannelRechecksPersistedAuthorityBeforeEachEffect(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	save := func(mode string, ro bool) {
+		t.Helper()
+		if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: mode, ReadOnly: &ro}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(harness.ApprovalFullAccess, false)
+	d := Dispatch{i.id, i.auth.Account, "alice", "alice", i.cfg.Workspace, "message", i.revision}
+	source := m.ScheduleSource(d, "session")
+	scope, err := m.ApprovalScope(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := harness.Session{CWD: i.cfg.Workspace, SessionSelection: harness.SessionSelection{AutomationScope: scope}, ApprovalMode: harness.ApprovalFullAccess}
+	check := func(sessionOK, scheduleOK bool) {
+		t.Helper()
+		tx, err := m.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		for _, test := range []struct {
+			name string
+			err  error
+			ok   bool
+		}{
+			{"session", CheckScopeTx(ctx, tx, x), sessionOK},
+			{"schedule", CheckScheduleTx(ctx, tx, source), scheduleOK},
+		} {
+			if (test.err == nil) != test.ok || test.err != nil && !errors.Is(test.err, harness.ErrPermissionDenied) {
+				t.Fatalf("%s: allowed=%v, err=%v", test.name, test.ok, test.err)
+			}
+		}
+	}
+	check(true, true)
+	save(harness.ApprovalFullAccess, false)
+	check(true, true)
+	save(harness.ApprovalFullAccess, true)
+	check(false, false)
+	save(harness.ApprovalAuto, false)
+	check(false, false)
+	x.ApprovalMode = harness.ApprovalAuto
+	check(true, false)
+	save(harness.ApprovalAsk, false)
+	check(false, false)
+	save(harness.ApprovalFullAccess, false)
+	check(true, false) // A revoked schedule grant cannot be revived by a new one.
+	i.auth.Owner = "bob"
+	if err = m.persist(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	check(false, false)
 }

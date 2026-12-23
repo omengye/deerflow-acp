@@ -23,17 +23,17 @@ func approvalKey(owner string, x harness.Session, p harness.PermissionRequest) (
 	// Call identifiers change across runs. Retain all authority-bearing fields,
 	// including the tool origin, constructor identity and credential scope.
 	p.ID, p.RunID, p.ToolCallID, p.SessionID = "", "", "", ""
-	raw, err := json.Marshal(p)
+	raw, err := json.Marshal([]any{x.ApprovalMode, x.AutomationScope, p})
 	if err != nil {
 		return permissionKey{}, err
 	}
 	return permissionKey{owner, x.ID, x.CWD, x.ConfigVersion, sha256.Sum256(raw), p.CanRefreshSecrets}, nil
 }
 
-// Full Access already authorizes the script and named reads. The extra
-// permission covers only write-back to those same names, never new targets.
+// A refresh grant is narrower than an unrestricted command: the output
+// filter always limits writes to the bound keys, including on the first run.
 func refreshBindings(x harness.Session, p harness.PermissionRequest, action harness.PermissionAction) map[string]string {
-	if x.ApprovalMode != harness.ApprovalAllowAlways || x.Mode == "plan" || x.TeamControlled() ||
+	if (x.ApprovalMode != harness.ApprovalAuto && x.ApprovalMode != harness.ApprovalAsk) || x.Mode == "plan" || x.TeamControlled() || x.IsReadOnly() ||
 		action == harness.PermissionActionAsk || action == harness.PermissionActionDeny {
 		return nil
 	}
@@ -45,6 +45,22 @@ func refreshBindings(x harness.Session, p harness.PermissionRequest, action harn
 		return nil
 	}
 	return bindings
+}
+
+// Ask always binds the exact command. In Auto, only a command that would
+// independently be low risk may reuse the same bindings across scripts.
+func reusableRefreshCommand(x harness.Session, p harness.PermissionRequest) bool {
+	if x.ApprovalMode != harness.ApprovalAuto {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(p.Arguments, &fields) != nil {
+		return false
+	}
+	delete(fields, "secrets")
+	delete(fields, "secret_out")
+	p.Arguments, _ = json.Marshal(fields)
+	return harness.ToolRisk(p, x.CWD, "") == harness.RiskLow
 }
 
 type permissionChoice struct {
@@ -136,12 +152,10 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 	}
 	action := permissionAction(s.PermissionRules, x, p)
 	if x.TeamControlled() {
-		sensitive, _ := harness.IsSensitiveWorkspace(x.CWD)
-		// The coordinator checks the current grant and approval ceiling for
-		// every local tool call, including shell commands and skill scripts.
-		// Host review requirements always override that ceiling.
-		external := x.Team != nil && !p.TrustedBuiltin && p.MCPServer != "" && p.MCPServer != "agent-team" && len(x.Team.MCPServers) > 0
-		p.RequiresHuman = p.RequiresHuman || external && action != harness.PermissionActionAllow || action == harness.PermissionActionAsk || sensitive || harness.ExplicitApprovalForSession(x, p)
+		// Forward risk even in Full Access. The coordinator can tighten the
+		// ceiling mid-run and must decide against its current, verified scope.
+		p.Risk = harness.TeamToolRisk(p, x.CWD, action)
+		p.TeamCanRemember = p.TrustedBuiltin && p.ExternalACPParentID == "" && canRememberCall(x, p, action)
 	}
 	policy := permissionPolicyForAction(s.PermissionMode, action, x, p)
 	var remember *pendingPermission
@@ -155,7 +169,7 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 	}
 	if policy.cacheable || p.CanRefreshSecrets {
 		identity := p
-		if p.CanRefreshSecrets {
+		if p.CanRefreshSecrets && reusableRefreshCommand(x, p) {
 			// Canonicalize only the cache key. The approval, checkpoint and
 			// execution receipt remain bound to the full original arguments.
 			raw, err := json.Marshal(bindings)
@@ -175,7 +189,7 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 			decision = choice.decision
 		} else {
 			remember = &pendingPermission{session: key}
-			if approve != nil {
+			if approve != nil || x.AutomationScope != "" {
 				workspace, err = s.workspacePermission(ctx, x, identity)
 				if err != nil {
 					return harness.RejectOnce, nil, err
@@ -195,7 +209,7 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 						decision = harness.AllowSecretRefresh
 					}
 				} else {
-					p.CanRememberWorkspace = true
+					p.CanRememberWorkspace = ctx.Value(workspaceApprovalsKey{}) == true
 				}
 			}
 		}

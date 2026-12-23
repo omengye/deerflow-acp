@@ -57,13 +57,13 @@ mcp_listen = "127.0.0.1:9090"
 bridge = "/opt/deerflow/deerflow-acp"
 remote_url = "https://host-b.example:8787/acp"
 token_env = "HOST_B_TOKEN"
-permission = "allow_always"
+permission = "full_access"
 `)
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Profiles["remote"].Permission != config.PermissionAlways {
+	if cfg.Profiles["remote"].Permission != config.PermissionFull {
 		t.Fatal("permission not loaded")
 	}
 	if _, err = cfg.GrantKey("remote", "report.md"); err == nil {

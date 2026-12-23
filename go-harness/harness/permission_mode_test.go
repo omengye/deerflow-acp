@@ -4,8 +4,8 @@ import "testing"
 
 func TestPermissionModeToolClassification(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		off, dangerous, all bool
+		name            string
+		full, auto, ask bool
 	}{
 		{"read_file", false, false, true},
 		{"mcp/files/view_image", false, true, true},
@@ -21,7 +21,7 @@ func TestPermissionModeToolClassification(t *testing.T) {
 		{"list_directory", false, false, true},
 		{"read_skill_file", false, false, true},
 		{"skill_edit", false, true, true},
-		{"skill_manage", false, false, false},
+		{"skill_manage", false, false, true},
 		{"mcp/custom/skill", false, true, true},
 		{"mcp/custom/skill_inspect", false, true, true},
 		{"mcp/custom/list_directory", false, true, true},
@@ -35,7 +35,7 @@ func TestPermissionModeToolClassification(t *testing.T) {
 		for _, mode := range []struct {
 			value PermissionMode
 			want  bool
-		}{{PermissionModeOff, tc.off}, {PermissionModeDangerous, tc.dangerous}, {PermissionModeAll, tc.all}} {
+		}{{PermissionModeFullAccess, tc.full}, {PermissionModeAuto, tc.auto}, {PermissionModeAsk, tc.ask}} {
 			if got := mode.value.RequiresPermission(tc.name); got != mode.want {
 				t.Errorf("mode=%s tool=%s got=%t want=%t", mode.value, tc.name, got, mode.want)
 			}
@@ -48,14 +48,33 @@ func TestPermissionModeToolClassification(t *testing.T) {
 
 func TestUnknownToolCannotImpersonateBuiltin(t *testing.T) {
 	for _, name := range []string{"read_file", "task", "skill", "view_image", "search_memory", "web_search", "set_search_provider", "skill_manage"} {
-		if !PermissionModeDangerous.RequiresToolPermission(name, false) {
+		if !PermissionModeAuto.RequiresToolPermission(name, false) {
 			t.Fatalf("untrusted %q bypassed approval", name)
 		}
-		if PermissionModeDangerous.RequiresToolPermission(name, true) {
+		if PermissionModeAuto.RequiresToolPermission(name, true) {
 			t.Fatalf("trusted built-in %q unexpectedly needs approval", name)
 		}
-		if PermissionModeOff.RequiresToolPermission(name, false) {
-			t.Fatalf("explicit host off policy was changed for %q", name)
+		if PermissionModeFullAccess.RequiresToolPermission(name, false) {
+			t.Fatalf("explicit Full Access policy was changed for %q", name)
+		}
+	}
+}
+
+func TestAutoSkillEditRisk(t *testing.T) {
+	for action, want := range map[string]string{"prepare": RiskLow, "status": RiskLow, "apply": RiskHigh, "unknown": RiskHigh} {
+		p := PermissionRequest{ToolName: "skill_edit", TrustedBuiltin: true, Arguments: []byte(`{"action":"` + action + `"}`)}
+		if got := ToolRisk(p, t.TempDir(), ""); got != want {
+			t.Errorf("%s: %s", action, got)
+		}
+	}
+}
+
+func TestTeamToolRiskRequiresVerifiedCoordinator(t *testing.T) {
+	cwd := t.TempDir()
+	for _, name := range []string{"read_team_result", "read_team_context", "submit_verdict"} {
+		p := PermissionRequest{MCPServer: "agent-team", MCPTool: name, Arguments: []byte(`{}`)}
+		if ToolRisk(p, cwd, "") != RiskHigh || TeamToolRisk(p, cwd, "") != RiskLow || TeamToolRisk(p, cwd, PermissionActionAsk) != RiskHigh {
+			t.Errorf("unexpected coordinator trust for %s", name)
 		}
 	}
 }

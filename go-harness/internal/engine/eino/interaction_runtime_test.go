@@ -92,9 +92,9 @@ func TestRuntimePermissionModesGateUnknownToolBeforeEffect(t *testing.T) {
 		wantApproval int32
 		wantEffect   int32
 	}{
-		{harness.PermissionModeOff, 0, 1},
-		{harness.PermissionModeDangerous, 1, 0},
-		{harness.PermissionModeAll, 1, 0},
+		{harness.PermissionModeFullAccess, 0, 1},
+		{harness.PermissionModeAuto, 1, 0},
+		{harness.PermissionModeAsk, 1, 0},
 	} {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			var approvals, effects atomic.Int32
@@ -113,7 +113,7 @@ func TestRuntimePermissionModesGateUnknownToolBeforeEffect(t *testing.T) {
 	}
 }
 
-func TestRuntimePermissionModeAllGatesNativeTools(t *testing.T) {
+func TestRuntimePermissionModeAskGatesNativeTools(t *testing.T) {
 	for _, name := range []string{"task", "write_todos"} {
 		t.Run(name, func(t *testing.T) {
 			fake := &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
@@ -127,7 +127,7 @@ func TestRuntimePermissionModeAllGatesNativeTools(t *testing.T) {
 				return textStream("done"), nil
 			}}
 			var approvals atomic.Int32
-			s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { return "unexpected", nil }}, true, harness.PermissionModeAll)
+			s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { return "unexpected", nil }}, true, harness.PermissionModeAsk)
 			result, err := s.Run(context.Background(), "owner", session.ID, []harness.Content{{Type: "text", Text: "use native"}}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 				if p.ToolName != name {
 					t.Errorf("unexpected approval request: %s", p.ToolName)
@@ -148,7 +148,7 @@ func TestRuntimePermissionModeAllGatesNativeTools(t *testing.T) {
 	}
 }
 
-func TestRuntimePermissionModeAllNestedDelegationResume(t *testing.T) {
+func TestRuntimePermissionModeAskNestedDelegationResume(t *testing.T) {
 	fake := &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		switch call {
 		case 0:
@@ -163,7 +163,7 @@ func TestRuntimePermissionModeAllNestedDelegationResume(t *testing.T) {
 	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) {
 		effects.Add(1)
 		return "child effect", nil
-	}}, true, harness.PermissionModeAll)
+	}}, true, harness.PermissionModeAsk)
 	var names []string
 	result, err := s.Run(context.Background(), "owner", session.ID, []harness.Content{{Type: "text", Text: "delegate"}}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 		approvals.Add(1)

@@ -289,8 +289,8 @@ func TestPermissionModeChangesExecutionContract(t *testing.T) {
 	fake := &scriptedModel{stream: func(_ context.Context, _ int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 		return textStream("done"), nil
 	}}
-	first := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeDangerous})
-	second := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAll})
+	first := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAuto})
+	second := newTestEngine(t, Config{ChatModel: fake, PermissionMode: harness.PermissionModeAsk})
 	a, err := first.executionContract(nil, nil, 0)
 	if err != nil {
 		t.Fatal(err)

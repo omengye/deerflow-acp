@@ -115,8 +115,15 @@ func TestAtomicRevocationAndIdentity(t *testing.T) {
 	m.TrustedBuiltin = true
 	m.ApprovalID = "read1"
 	m.Operation = "read_file"
-	if d, _, e := s.Authorize(ctx, j.ID, req, 0); d != "yes" || e != nil {
-		t.Fatalf("read: %s %v", d, e)
+	_, readVersion, err := s.Authorize(ctx, j.ID, req, 0)
+	if err != nil || readVersion == 0 {
+		t.Fatal("Ask must also gate workspace reads", err)
+	}
+	if _, err = s.Decide(ctx, j.ID, "yes", readVersion); err != nil {
+		t.Fatal(err)
+	}
+	if d, _, err := s.Authorize(ctx, j.ID, req, readVersion); d != "yes" || err != nil {
+		t.Fatalf("read: %s %v", d, err)
 	}
 	m.ApprovalID = "write"
 	m.Operation = "str_replace"
@@ -126,7 +133,7 @@ func TestAtomicRevocationAndIdentity(t *testing.T) {
 	if e != nil || v == 0 {
 		t.Fatal("expected human approval", e)
 	}
-	if sc, e := s.ObserveCeiling(ctx, j.ID, "allow_always"); e != nil || sc.Ceiling != "ask" {
+	if sc, e := s.ObserveCeiling(ctx, j.ID, "full_access"); e != nil || sc.Ceiling != "ask" {
 		t.Fatal("elevated")
 	}
 	if _, e = s.Decide(ctx, j.ID, "yes", v); e != nil {
@@ -157,4 +164,86 @@ func TestAtomicRevocationAndIdentity(t *testing.T) {
 	if e = s.SetPolicy(ctx, j.ID, 1, "edit", "report", "key"); e == nil {
 		t.Fatal("policy bypass")
 	}
+}
+
+func TestTeamRememberedApprovalScopeAndRevoke(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "team.db")
+	reopen := func() *store.Store {
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := reopen()
+	defer func() { s.Close() }()
+	tm, err := s.CreateTeam(ctx, "memory", "team", "goal", []store.NewMember{{Name: "A", Profile: "p"}, {Name: "B", Profile: "p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := s.Members(ctx, tm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(id string, who int, workspace, args, mode, choice string, forced bool) {
+		t.Helper()
+		member := ms[who]
+		j, _, err := s.Enqueue(ctx, store.EnqueueRequest{TeamID: tm.ID, Member: member.Name, RequestKey: id, Text: "read", Access: "review", Input: store.RunInput{MemberIDs: []string{member.ID}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.ObserveCeiling(ctx, j.ID, mode); err != nil {
+			t.Fatal(err)
+		}
+		b := acp.Binding{Scope: j.ID, SessionID: "session" + id, ID: "binding" + id, Valid: true, Version: 2, Resource: "resource", Digest: "digest"}
+		b.Effective = acp.Effective{ExecutionKind: "work", NodeID: "node", WorkspaceKey: workspace}
+		if _, err = s.FreezeManaged(ctx, j.ID, "input", "connection", b, team.WorkspaceIdentity{NodeID: "node", Key: workspace}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Admitted(ctx, j.ID, "user"+id, "run"+id); err != nil {
+			t.Fatal(err)
+		}
+		req := &acp.PermissionRequest{SessionID: b.SessionID, Options: []acp.PermissionOption{{Kind: "allow_once", OptionID: "yes"}, {Kind: "reject_once", OptionID: "no"}}}
+		m := &req.Meta.DeerFlow
+		m.BindingID, m.ResourceIdentity, m.ConfigVersion = b.ID, b.Resource, b.Version
+		m.ToolCallID, m.ExecutionRunID, m.ArgumentsDigest, m.ApprovalID = "tool"+id, "run"+id, args, "read"+id
+		m.Operation, m.TrustedBuiltin, m.Risk, m.CanRemember, m.RequiresHuman = "read_file", true, "high", true, forced
+		d, v, err := s.Authorize(ctx, j.ID, req, 0)
+		if err != nil || (v == 0) != (choice == "") {
+			t.Fatalf("%s: %s version %d err %v", id, d, v, err)
+		}
+		if v != 0 {
+			if forced {
+				if _, err = s.Decide(ctx, j.ID, "remember_team", v); err == nil {
+					t.Fatal("remembered forced approval")
+				}
+			}
+			if _, err = s.Decide(ctx, j.ID, choice, v); err != nil {
+				t.Fatal(err)
+			}
+			d, _, err = s.Authorize(ctx, j.ID, req, v)
+		}
+		if err != nil || d != "yes" {
+			t.Fatalf("expected single-use decision for %s: %v %v", id, d, err)
+		}
+		if _, err = s.Finish(ctx, j.ID, team.StatusCompleted, "ok", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("once", 0, "w", "args", "ask", "yes", false)
+	check("remember", 0, "w", "args", "ask", "remember_team", false)
+	s.Close()
+	s = reopen()
+	check("again", 0, "w", "args", "ask", "", false)
+	check("member", 1, "w", "args", "ask", "yes", false)
+	check("workspace", 0, "other", "args", "ask", "yes", false)
+	check("arguments", 0, "w", "different", "ask", "yes", false)
+	check("forced", 0, "w", "args", "ask", "yes", true)
+	if err = s.ClearApprovals(ctx, tm.ID); err != nil {
+		t.Fatal(err)
+	}
+	check("revoked", 0, "w", "args", "ask", "yes", false)
+	check("auto", 0, "w", "args", "auto", "remember_team", false)
+	check("high", 0, "w", "args", "auto", "", false)
 }

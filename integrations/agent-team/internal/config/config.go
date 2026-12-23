@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	PermissionAsk    = "ask"
-	PermissionAlways = "allow_always"
-	PermissionDeny   = "deny"
+	PermissionAsk  = "ask"
+	PermissionAuto = "auto"
+	PermissionFull = "full_access"
+	PermissionDeny = "deny"
 )
 
 type Config struct {
@@ -304,9 +305,9 @@ func (c *Config) normalize() error {
 		switch p.Permission {
 		case "":
 			p.Permission = PermissionAsk
-		case PermissionAsk, PermissionAlways, PermissionDeny:
+		case PermissionAsk, PermissionAuto, PermissionFull, PermissionDeny:
 		default:
-			return fmt.Errorf("profile %q permission must be ask, allow_always or deny", name)
+			return fmt.Errorf("profile %q has an invalid approval ceiling", name)
 		}
 		if p.StartTimeoutSeconds == 0 {
 			p.StartTimeoutSeconds = 120

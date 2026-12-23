@@ -121,18 +121,42 @@ impl Waku {
             cx,
         );
 
-        let approval = div()
-            .id("team-approval")
-            .debug_selector(|| "team-approval".into())
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .text_size(sp(12.))
-            .text_color(theme.text_secondary)
-            .child(tw.approval_label(ids))
-            .tooltip(Tooltip::text(label("deerflow.team.approval_hint")))
-            .into_any_element();
+        let mode = tw.approval_mode();
+        let mut approvals = vec![MenuItem::Header(label("deerflow.approval.title").into())];
+        for choice in RuntimeMode::DEERFLOW_MODES {
+            let weak = cx.entity().downgrade();
+            approvals.push(
+                MenuItem::new(
+                    crate::app::deerflow_approval::mode_description(choice),
+                    move |_, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            let tw = &mut app.team_workbench;
+                            if !tw.busy() && !tw.running() && tw.work.pending_reply.is_none() {
+                                tw.work.approval = Some(choice);
+                                cx.notify();
+                            }
+                        });
+                    },
+                )
+                .selected(choice == mode)
+                .disabled(tw.work.pending_reply.is_some()),
+            );
+        }
+        let weak = cx.entity().downgrade();
+        approvals.push(
+            MenuItem::new(label("deerflow.team.clear_approvals"), move |_, cx| {
+                let _ = weak.update(cx, |app, cx| app.team_clear_approvals(cx));
+            })
+            .disabled(tw.busy() || tw.running() || tw.selected_team_id.is_none()),
+        );
+        let approval = chip(
+            "team-approval",
+            mode.icon(),
+            tw.approval_label(ids),
+            label("deerflow.team.approval_hint").into(),
+            approvals,
+            cx,
+        );
 
         let profiles = tw.turn_profiles(ids);
         let title = match profiles.as_slice() {

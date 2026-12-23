@@ -338,7 +338,7 @@ func TestSecretImportConfigWaitsForOtherConfigWriters(t *testing.T) {
 	}
 
 	// Sessions that may only read secrets cannot import.
-	for _, session := range []harness.Session{{ID: "s1", Mode: "plan"}, {ID: "s1", Mode: "default", ApprovalMode: harness.ApprovalReadOnly}, {ID: "s1", Mode: "default", ApprovalMode: harness.ApprovalRejectAlways}} {
+	for _, session := range []harness.Session{{ID: "s1", Mode: "plan"}, {ID: "s1", Mode: "default", ApprovalMode: harness.ApprovalReadOnly}} {
 		limited := *f.manage
 		limited.run.Session = session
 		if _, err := limited.InvokableRun(context.Background(), `{"action":"import_config","dry_run":true}`); !errors.Is(err, harness.ErrPermissionDenied) || !secretNotExecuted(err) {

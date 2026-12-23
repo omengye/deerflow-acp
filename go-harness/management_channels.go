@@ -26,20 +26,22 @@ func channelManagementError(err error) error {
 
 func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRequest) (any, error) {
 	var in struct {
-		ID        string            `json:"id"`
-		Revision  int64             `json:"revision"`
-		Workspace string            `json:"workspace"`
-		Options   map[string]string `json:"options"`
-		Fields    map[string]string `json:"fields"`
-		Enabled   bool              `json:"enabled"`
-		Login     string            `json:"login_id"`
-		Verify    string            `json:"verify_code"`
-		Message   string            `json:"message_id"`
-		Session   string            `json:"session_id"`
-		Account   string            `json:"account"`
-		Before    int64             `json:"before"`
-		Manifest  channels.Manifest `json:"manifest"`
-		Approval  string            `json:"approval"`
+		ID              string            `json:"id"`
+		Revision        int64             `json:"revision"`
+		Workspace       string            `json:"workspace"`
+		Options         map[string]string `json:"options"`
+		Fields          map[string]string `json:"fields"`
+		Enabled         bool              `json:"enabled"`
+		Login           string            `json:"login_id"`
+		Verify          string            `json:"verify_code"`
+		Message         string            `json:"message_id"`
+		Session         string            `json:"session_id"`
+		Account         string            `json:"account"`
+		Before          int64             `json:"before"`
+		Manifest        channels.Manifest `json:"manifest"`
+		Approval        string            `json:"approval"`
+		ReadOnly        *bool             `json:"read_only"`
+		RestrictionOnly bool              `json:"restriction_only"`
 	}
 	keys := []string{"id"}
 	switch r.Operation {
@@ -54,7 +56,7 @@ func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRe
 	case "channel.configure":
 		keys = append(keys, "revision", "workspace", "options", "enabled")
 	case "channel.permissions":
-		keys = append(keys, "revision", "approval")
+		keys = append(keys, "revision", "approval", "read_only", "restriction_only")
 	case "channel.login.poll":
 		keys = append(keys, "login_id", "verify_code")
 	case "channel.login.start":
@@ -83,7 +85,7 @@ func (c *Client) managementChannel(ctx context.Context, r localhost.ManagementRe
 	case "channel.configure":
 		return c.channels.Configure(ctx, in.ID, in.Revision, in.Workspace, in.Options, in.Enabled)
 	case "channel.permissions":
-		v, err := c.channels.SetPermissions(ctx, in.ID, in.Revision, in.Approval)
+		v, err := c.channels.UpdatePermissions(ctx, in.ID, in.Revision, channels.PermissionUpdate{Approval: in.Approval, ReadOnly: in.ReadOnly, RestrictionOnly: in.RestrictionOnly})
 		return v, channelManagementError(err)
 	case "channel.pair.refresh":
 		return c.channels.RefreshPair(ctx, in.ID)

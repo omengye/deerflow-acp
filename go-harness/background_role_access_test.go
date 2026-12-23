@@ -77,7 +77,7 @@ func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			depth, concurrency, tasks := 3, 1, 2
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeOff, BackgroundWorkers: 1,
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, BackgroundWorkers: 1,
 				ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrency, MaxTasksPerRoot: &tasks, CustomAgents: map[string]harness.AgentConfig{}}}
 			for _, role := range []string{"other", "scoped"} {
 				cfg.ModelRoutes[role] = harness.ModelRoute{Provider: "openai", Model: role, APIKey: "fixture", BaseURL: provider.URL + "/v1"}

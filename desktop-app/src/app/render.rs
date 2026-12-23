@@ -281,6 +281,11 @@ impl Render for Waku {
         let theme = Theme::current(cx);
         let empty = should_render_empty_state(self.selected_session());
         let permission = self.render_permission(cx);
+        let tool_dialog = if self.workspace_page == WorkspacePage::Chat {
+            self.tool_approval_dialog(cx)
+        } else {
+            None
+        };
         let computer_use = self.render_computer_use_overlay(window, cx);
         let command_palette = self.render_command_palette(window, cx);
         let commit_dialog = self.render_commit_dialog(cx);
@@ -386,6 +391,7 @@ impl Render for Waku {
                                     .into_any_element()
                             })
                             .children(permission)
+                            .children(tool_dialog)
                             .when(self.selected_project().is_some(), |element| {
                                 element
                                     .child(self.render_composer(

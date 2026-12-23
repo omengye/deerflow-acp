@@ -23,6 +23,7 @@ type ThreadInfo struct {
 }
 
 type Turn struct {
+	Approval         string   `json:"approval,omitempty"`
 	LeadID           string   `json:"leadId,omitempty"`
 	CompletionPolicy string   `json:"completionPolicy,omitempty"`
 	Missing          []string `json:"missing,omitempty"`
@@ -133,7 +134,7 @@ func (s *Store) Timeline(ctx context.Context, thread string) ([]Turn, error) {
 			if err = json.Unmarshal([]byte(raw), &r); err != nil {
 				return err
 			}
-			turn := Turn{LeadID: r.LeadID, CompletionPolicy: r.CompletionPolicy, Missing: r.Missing, ID: r.ID, Body: r.Body, Status: r.Status, Note: r.Note, Steps: []Stage{}}
+			turn := Turn{Approval: r.Input.Approval, LeadID: r.LeadID, CompletionPolicy: r.CompletionPolicy, Missing: r.Missing, ID: r.ID, Body: r.Body, Status: r.Status, Note: r.Note, Steps: []Stage{}}
 			// A participant may have no public step, including the coordinator.
 			for _, member := range r.Members {
 				turn.MemberIDs = append(turn.MemberIDs, member.ID)

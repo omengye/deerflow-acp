@@ -63,7 +63,7 @@ func (c *Client) scheduleSource(ctx context.Context, req harness.RunRequest) (au
 	}
 	if d, ok := channels.DispatchFromContext(ctx); ok {
 		source = c.channels.ScheduleSource(d, req.Session.ID)
-		if req.Session.ApprovalMode != harness.ApprovalAllowAlways {
+		if req.Session.ApprovalMode != harness.ApprovalFullAccess || req.Session.IsReadOnly() {
 			source.Grant = ""
 		}
 	} else {
@@ -74,6 +74,11 @@ func (c *Client) scheduleSource(ctx context.Context, req harness.RunRequest) (au
 			}
 		} else if errors.Is(err, sql.ErrNoRows) {
 			source = automation.Source{Kind: "desktop", Workspace: req.Session.CWD, SessionID: req.Session.ID}
+			// Missing source metadata must not grant desktop privileges or
+			// prevent unrelated tools from running in an automated session.
+			if req.Session.AutomationScope != "" {
+				source.Kind = "untrusted"
+			}
 		} else {
 			return source, err
 		}
@@ -103,21 +108,27 @@ func (c *Client) authorizeScheduleSource(ctx context.Context, source automation.
 	case "scheduled", "untrusted":
 		return harness.ErrPermissionDenied
 	case "buzz":
-		var raw []byte
-		var version string
-		var expires int64
-		err := c.store.DB().QueryRowContext(ctx, `SELECT policy,version,expires_ms FROM harness_schedule_buzz_grants WHERE account=? AND workspace=?`, source.Account, source.Workspace).Scan(&raw, &version, &expires)
-		var policy buzzSchedulePolicy
-		if err != nil || json.Unmarshal(raw, &policy) != nil || expires < time.Now().UnixMilli() || !slices.Contains(policy.Allowed, source.Sender) || full && (!policy.FullAccess || source.Grant == "" || source.Grant != version) {
-			return fmt.Errorf("%w: Buzz scheduling grant unavailable, expired or revoked; check the local adapter configuration", harness.ErrPermissionDenied)
-		}
-		return nil
+		return authorizeBuzzSchedule(ctx, c.store.DB(), source, full)
 	default:
 		if c.channels.AuthorizeSchedule(source, full) {
 			return nil
 		}
 		return fmt.Errorf("%w: channel scheduling requires a current local Full Access grant", harness.ErrPermissionDenied)
 	}
+}
+
+func authorizeBuzzSchedule(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, source automation.Source, full bool) error {
+	var raw []byte
+	var version string
+	var expires int64
+	err := q.QueryRowContext(ctx, `SELECT policy,version,expires_ms FROM harness_schedule_buzz_grants WHERE account=? AND workspace=?`, source.Account, source.Workspace).Scan(&raw, &version, &expires)
+	var policy buzzSchedulePolicy
+	if err != nil || json.Unmarshal(raw, &policy) != nil || expires < time.Now().UnixMilli() || !slices.Contains(policy.Allowed, source.Sender) || full && (!policy.FullAccess || source.Grant == "" || source.Grant != version) {
+		return fmt.Errorf("%w: Buzz scheduling grant unavailable, expired or revoked; check the local adapter configuration", harness.ErrPermissionDenied)
+	}
+	return nil
 }
 
 func (c *Client) ownsSchedule(ctx context.Context, source automation.Source, spec automation.Spec) bool {

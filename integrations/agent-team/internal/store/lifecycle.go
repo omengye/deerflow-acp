@@ -153,12 +153,12 @@ func (s *Store) Decide(ctx context.Context, id, decision string, version int64) 
 			}
 			offered := false
 			for _, o := range req.Options {
-				if o.Kind == "allow_once" && o.OptionID == decision {
+				if (o.Kind == "allow_once" || o.Kind == rememberTeam) && o.OptionID == decision {
 					offered = true
 				}
 			}
 			if !offered {
-				return false, team.Invalid("choose an offered one-use decision")
+				return false, team.Invalid("choose an offered approval")
 			}
 		}
 		j.Decision = decision

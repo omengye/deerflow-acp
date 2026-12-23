@@ -245,8 +245,8 @@ pub enum RuntimeMode {
     /// sessions readable without retaining it as a product mode.
     Ask,
     AutoAcceptEdits,
-    Auto,
     #[default]
+    Auto,
     FullAccess,
 }
 
@@ -269,6 +269,23 @@ impl<'de> Deserialize<'de> for RuntimeMode {
 }
 
 impl RuntimeMode {
+    pub const DEERFLOW_MODES: [Self; 3] = [Self::Ask, Self::Auto, Self::FullAccess];
+
+    pub fn deerflow_approval(self) -> Option<&'static str> {
+        match self {
+            Self::Ask => Some("ask"),
+            Self::Auto => Some("auto"),
+            Self::FullAccess => Some("full_access"),
+            Self::AutoAcceptEdits => None,
+        }
+    }
+
+    pub fn from_deerflow_approval(value: &str) -> Option<Self> {
+        Self::DEERFLOW_MODES
+            .into_iter()
+            .find(|m| m.deerflow_approval() == Some(value))
+    }
+
     pub const ACCESS_OPTIONS: [Self; 4] = [
         Self::Ask,
         Self::AutoAcceptEdits,
@@ -997,7 +1014,11 @@ impl AgentSession {
             additional_directories: Vec::new(),
             provider,
             model: None,
-            runtime_mode: RuntimeMode::FullAccess,
+            runtime_mode: if provider == ProviderKind::DeerFlow {
+                RuntimeMode::Auto
+            } else {
+                RuntimeMode::FullAccess
+            },
             reasoning_effort: None,
             thinking_mode: None,
             service_tier: None,
@@ -1950,8 +1971,7 @@ pub enum DriverEvent {
     /// fresh Harness session may resolve its deployment default when Waku did
     /// not name one explicitly, so the driver reports the resolved value.
     AgentPresetSelected(Option<String>),
-    /// The backend's effective session approval policy: ask, allow_always,
-    /// reject_always, or off. It is authoritative over remembered UI modes.
+    /// The authoritative session policy is ask, auto or full_access.
     ToolApprovalChanged(String),
     /// Authoritative ACP model capabilities and selection for this session.
     DeerFlowModelsChanged {

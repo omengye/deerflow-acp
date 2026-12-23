@@ -19,7 +19,7 @@ local_acp:
   max_iterations: 0
   max_model_calls: 300
   max_tool_calls: 600
-  permission_mode: dangerous
+  permission_mode: auto
   memory_scope: workspace
   max_active_connections: 16
   max_active_runs: 2

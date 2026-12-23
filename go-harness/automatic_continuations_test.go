@@ -60,7 +60,7 @@ func TestSDKAutomaticNotificationSiblingsShareRootQuota(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	enabled, limit := true, 1
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeOff, Subagents: &harness.SubagentsConfig{AutoContinue: &enabled, MaxAutoContinuations: &limit}})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeFullAccess, Subagents: &harness.SubagentsConfig{AutoContinue: &enabled, MaxAutoContinuations: &limit}})
 	if err != nil {
 		t.Fatal(err)
 	}

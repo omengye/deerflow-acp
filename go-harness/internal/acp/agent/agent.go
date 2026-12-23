@@ -940,6 +940,8 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 		}
 		if x.Team != nil {
 			meta["bindingId"], meta["resourceIdentity"] = x.Team.BindingID, x.Team.ResourceIdentity
+			meta["risk"] = p.Risk
+			meta["canRemember"] = p.TeamCanRemember
 			if p.TrustedBuiltin {
 				target, version, err := hr.TeamTarget(x, p)
 				if err != nil {
@@ -987,13 +989,13 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 	} else if refresh {
 		options = []map[string]string{allow, {
 			"optionId": string(harness.AllowSecretRefresh), "kind": "allow_always",
-			"name": "Allow this tool to update only the same bound secrets across commands in this session",
+			"name": "Remember updates to the same bound secrets in this session. Ask and high-risk commands require an exact match.",
 		}, reject}
 	}
 	if p.CanRememberWorkspace && !p.OnceOnly && enrollment == nil && !enrollmentOnly && (!explicit || refresh) {
 		id, name := harness.AllowWorkspace, "Allow identical calls in this workspace across sessions and restarts"
 		if refresh {
-			id, name = harness.AllowWorkspaceSecretRefresh, "Allow this tool to update only the same bound secrets across commands, sessions and restarts in this workspace"
+			id, name = harness.AllowWorkspaceSecretRefresh, "Remember updates to the same bound secrets for this workspace and source. Ask and high-risk commands require an exact match."
 		}
 		// Keep the session-only choice first for clients that select by kind.
 		options = slices.Insert(options, 2, map[string]string{"optionId": string(id), "kind": "allow_always", "name": name})
@@ -1016,6 +1018,10 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 		detail += secrets.MaskOutput(string(p.Arguments))
 		call["content"] = []any{map[string]any{"type": "content", "content": map[string]string{"type": "text", "text": detail}}}
 		meta["credentialApproval"] = true
+	} else if len(p.Arguments) != 0 {
+		// Show what this decision will run, including shell arguments.
+		detail := secrets.MaskOutput(string(p.Arguments))
+		call["content"] = []any{map[string]any{"type": "content", "content": map[string]string{"type": "text", "text": detail}}}
 	}
 	request := map[string]any{"sessionId": p.SessionID, "toolCall": call, "options": options, "_meta": map[string]any{"deerflow": meta}}
 	var response struct {

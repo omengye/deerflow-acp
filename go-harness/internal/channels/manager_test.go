@@ -56,7 +56,7 @@ func TestDedupeAndHostIdentityAdmission(t *testing.T) {
 	runs, sends := 0, 0
 	m, i := fixture(t, func(ctx context.Context, existing, workspace, prompt, approval string, bind func(string) error) (automation.Outcome, error) {
 		runs++
-		if approval != harness.ApprovalGlobal {
+		if approval != harness.ApprovalAuto {
 			t.Fatal("not inheriting host policy")
 		}
 		if err := bind("session"); err != nil {
@@ -87,8 +87,8 @@ func TestDedupeAndHostIdentityAdmission(t *testing.T) {
 	}
 }
 
-func TestChannelDefaultGlobalPreservesExplicitLegacyApproval(t *testing.T) {
-	for _, policy := range []string{"", "read_only", "ask", "allow_always"} {
+func TestChannelDefaultAutoAndReadOnlyRestriction(t *testing.T) {
+	for _, policy := range []string{"", "read_only:auto"} {
 		t.Run("policy="+policy, func(t *testing.T) {
 			ctx := context.Background()
 			calls := 0
@@ -96,14 +96,14 @@ func TestChannelDefaultGlobalPreservesExplicitLegacyApproval(t *testing.T) {
 				calls++
 				want := policy
 				if want == "" {
-					want = harness.ApprovalGlobal
+					want = harness.ApprovalAuto
 				}
 				if approval != want {
 					t.Fatalf("approval=%q want=%q", approval, want)
 				}
 				return automation.Outcome{Status: "completed", Text: "reply"}, bind("session")
 			})
-			i.cfg.LegacyApproval = policy
+			i.cfg.ReadOnly = policy != ""
 			p := &fakeTransport{call: func(_ context.Context, op string, _, out any) error {
 				if op != "send" {
 					t.Fatal(op)
@@ -126,7 +126,7 @@ func TestNewCommandMappingDedupeAndRestart(t *testing.T) {
 			ctx := context.Background()
 			commands, runs := 0, 0
 			m, i := fixture(t, func(_ context.Context, existing, _, prompt, approval string, bind func(string) error) (automation.Outcome, error) {
-				if approval != harness.ApprovalGlobal {
+				if approval != harness.ApprovalAuto {
 					t.Fatal(approval)
 				}
 				id := existing
@@ -425,7 +425,7 @@ func TestRealPluginTokenLoginDeliveryAndRestart(t *testing.T) {
 	var runs atomic.Int32
 	m, old := fixture(t, func(_ context.Context, _, _, prompt, approval string, bind func(string) error) (automation.Outcome, error) {
 		runs.Add(1)
-		if prompt != "hello" || approval != harness.ApprovalGlobal {
+		if prompt != "hello" || approval != harness.ApprovalAuto {
 			return automation.Outcome{}, errors.New("invalid host dispatch")
 		}
 		return automation.Outcome{Status: "completed", Text: "fixture reply"}, bind("fixture-session")

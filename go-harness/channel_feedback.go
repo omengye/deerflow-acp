@@ -32,10 +32,7 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 		if err != nil {
 			return out, err
 		}
-		if approval == "" {
-			approval = harness.ApprovalGlobal
-		}
-		if _, err = c.service.SetConfigOption(ctx, owner, x.ID, "approval", approval); err != nil {
+		if err = c.setAutomationApproval(ctx, owner, x, approval); err != nil {
 			return out, err
 		}
 		// Binding and the command's session receipt commit together in the inbox.

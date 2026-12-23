@@ -610,7 +610,8 @@ impl Waku {
         if let Some(draft) = &s.draft {
             return panel.child(self.render_schedule_editor(draft, theme, cx));
         }
-        if let Some(guard) = &s.delete {
+        if let Some(guard) = s.delete.as_ref().or(s.confirm_full.as_ref()) {
+            let full = s.confirm_full.is_some();
             let item = s.item(&guard.id);
             let valid = guard.matches(&s.items, &s.instance)
                 && item.is_some_and(|item| item["active"] != true);
@@ -619,7 +620,11 @@ impl Waku {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(&guard.id);
             panel = panel
-                .child(tr!("deerflow.schedules.delete_prompt", name = name))
+                .child(if full {
+                    tr!("deerflow.schedules.full_prompt", name = name)
+                } else {
+                    tr!("deerflow.schedules.delete_prompt", name = name)
+                })
                 .when(!valid, |el| {
                     el.child(crate::i18n::label("deerflow.schedules.reselect"))
                 })
@@ -637,15 +642,46 @@ impl Waku {
                         ))
                         .child(
                             df_button(
-                                "schedule-delete-confirm",
-                                crate::i18n::label("common.confirm_delete"),
+                                if full {
+                                    "schedule-full-confirm"
+                                } else {
+                                    "schedule-delete-confirm"
+                                },
+                                if full {
+                                    crate::i18n::label("deerflow.channels.authorize")
+                                } else {
+                                    crate::i18n::label("common.confirm_delete")
+                                },
                                 s.busy() || !s.ready() || !valid,
                                 false,
                                 theme,
                                 cx,
                                 {
                                     let guard = guard.clone();
-                                    move |this, _, cx| this.schedule_mutate(guard.clone(), None, cx)
+                                    move |this, _, cx| {
+                                        if full {
+                                            let page = &this.schedule_page;
+                                            if !page.busy()
+                                                && page.ready()
+                                                && page
+                                                    .confirm_full
+                                                    .as_ref()
+                                                    .is_some_and(|g| g.id == guard.id)
+                                                && guard.matches(&page.items, &page.instance)
+                                                && page
+                                                    .item(&guard.id)
+                                                    .is_some_and(|item| item["active"] != true)
+                                            {
+                                                this.schedule_dispatch(
+                                                    guard.approval_request("full_access"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                        } else {
+                                            this.schedule_mutate(guard.clone(), None, cx);
+                                        }
+                                    }
                                 },
                             )
                             .text_color(theme.danger)
@@ -752,6 +788,47 @@ impl Waku {
     fn render_schedule_details(&self, item: &Value, theme: Theme, cx: &mut Context<Self>) -> Div {
         let spec = &item["spec"];
         let id = text(spec, "id");
+        let page = &self.schedule_page;
+        let disabled =
+            page.busy() || !page.ready() || page.pending_id().is_some() || item["active"] == true;
+        let mut modes = row().flex_wrap();
+        for choice in RuntimeMode::DEERFLOW_MODES {
+            let mode = choice.deerflow_approval().unwrap();
+            let active = spec["approval"] == mode;
+            let guard = Guard::from_item(item, &page.instance);
+            modes = modes.child(df_button(
+                SharedString::from(format!("schedule-approval-{mode}")),
+                crate::app::deerflow_approval::mode_label(choice),
+                disabled || active,
+                active,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    let page = &this.schedule_page;
+                    if page.busy()
+                        || !page.ready()
+                        || page.pending_id().is_some()
+                        || !guard.matches(&page.items, &page.instance)
+                        || page
+                            .item(&guard.id)
+                            .is_none_or(|item| item["active"] == true)
+                    {
+                        this.schedule_page.error =
+                            Some(crate::i18n::label("deerflow.schedules.stale").into());
+                        cx.notify();
+                        return;
+                    }
+                    if mode == "full_access" {
+                        this.schedule_page.confirm_full = Some(guard.clone());
+                        this.schedule_page.reveal_task(&guard.id);
+                        cx.notify();
+                        return;
+                    }
+                    let request = guard.approval_request(mode);
+                    this.schedule_dispatch(request, false, cx);
+                },
+            ));
+        }
         let mut details = section(theme)
             .child(tr!(
                 "deerflow.schedules.rule",
@@ -762,6 +839,7 @@ impl Waku {
                 "deerflow.channels.permissions",
                 policy = permission_label(text(spec, "approval"))
             ))
+            .child(modes)
             .child(tr!(
                 "deerflow.schedules.source",
                 source = if text(&spec["source"], "kind").is_empty() {

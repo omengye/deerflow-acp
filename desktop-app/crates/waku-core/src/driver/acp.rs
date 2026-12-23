@@ -104,8 +104,8 @@ impl AcpAccessState {
 
     fn confirm(&mut self, mode: &str) {
         self.runtime_mode = match mode {
-            "allow_always" | "off" => RuntimeMode::FullAccess,
-            _ => RuntimeMode::Ask,
+            "off" => RuntimeMode::FullAccess,
+            _ => RuntimeMode::from_deerflow_approval(mode).unwrap_or(RuntimeMode::Ask),
         };
         self.tool_approval = Some(mode.to_owned());
         self.ready = true;
@@ -957,9 +957,7 @@ fn deerflow_approval(
         return Ok("off".into());
     };
     match session_config_current_value(option) {
-        Some(mode @ ("global" | "ask" | "allow_always" | "reject_always" | "read_only")) => {
-            Ok(mode.to_owned())
-        }
+        Some(mode @ ("ask" | "auto" | "full_access")) => Ok(mode.to_owned()),
         _ => Err(approval_error(
             "DeerFlow returned an invalid tool approval policy",
         )),
@@ -990,18 +988,14 @@ async fn initialize_deerflow_approval(
     if restoring {
         return Ok(actual);
     }
-    let desired = if mode == RuntimeMode::FullAccess {
-        "allow_always"
-    } else {
-        "ask"
-    };
+    let desired = mode
+        .deerflow_approval()
+        .ok_or_else(|| approval_error("Unsupported DeerFlow approval mode"))?;
     if actual == "off" {
-        return if desired == "allow_always" {
+        return if desired == "full_access" {
             Ok(actual)
         } else {
-            Err(approval_error(
-                "DeerFlow deployment policy disables tool approvals. Enable approvals in DeerFlow settings before choosing Ask.",
-            ))
+            Err(approval_error("No tool approval policy is available."))
         };
     }
     let config_id = deerflow_approval_option(options)
@@ -1042,9 +1036,9 @@ fn request_deerflow_approval(
     events: &DriverEventSender,
     reply: crossbeam_channel::Sender<Result<String, String>>,
 ) -> agent_client_protocol::Result<()> {
-    if !matches!(desired.as_str(), "ask" | "allow_always") {
+    if RuntimeMode::from_deerflow_approval(&desired).is_none() {
         return Err(approval_error(
-            "Tool approval mode must be ask or allow_always",
+            "Tool approval mode must be ask, auto or full_access",
         ));
     }
     {
@@ -2740,9 +2734,11 @@ impl DriverControl for AcpDriver {
 
     fn set_tool_approval(&self, mode: String) -> anyhow::Result<String> {
         if self.provider != ProviderKind::DeerFlow
-            || !matches!(mode.as_str(), "ask" | "allow_always")
+            || RuntimeMode::from_deerflow_approval(&mode).is_none()
         {
-            anyhow::bail!("tool approval changes require DeerFlow and mode ask or allow_always");
+            anyhow::bail!(
+                "tool approval changes require DeerFlow and mode ask, auto or full_access"
+            );
         }
         let (reply, result) = crossbeam_channel::bounded(1);
         self.commands
@@ -3096,11 +3092,9 @@ mod tests {
             "id":config_id, "name":"Tool approvals", "type":"select",
             "currentValue":mode,
             "options":[
-                {"value":"global", "name":"Follow global policy"},
                 {"value":"ask", "name":"Ask"},
-                {"value":"allow_always", "name":"Allow"},
-                {"value":"reject_always", "name":"Reject"},
-                {"value":"read_only", "name":"Read only"}
+                {"value":"auto", "name":"Auto"},
+                {"value":"full_access", "name":"Full Access"}
             ]
         }]))
         .unwrap()
@@ -3323,15 +3317,9 @@ mod tests {
                             RuntimeMode::FullAccess
                         )
                         .await?,
-                        "allow_always"
+                        "full_access"
                     );
-                    for stored in [
-                        "global",
-                        "ask",
-                        "allow_always",
-                        "reject_always",
-                        "read_only",
-                    ] {
+                    for stored in ["ask", "auto", "full_access"] {
                         assert_eq!(
                             initialize_deerflow_approval(
                                 &connection,
@@ -3388,7 +3376,7 @@ mod tests {
             "restore and off policies must not be overwritten"
         );
         assert_eq!(calls[0]["configId"], "tool_approval");
-        assert_eq!(calls[0]["value"], "allow_always");
+        assert_eq!(calls[0]["value"], "full_access");
     }
 
     #[test]
@@ -3419,17 +3407,14 @@ mod tests {
                             &session,
                             Some(&approval_options_with_id("approval", "ask")),
                             false,
-                            RuntimeMode::FullAccess,
+                            RuntimeMode::default(),
                         )
                         .await?,
-                        "allow_always"
+                        "auto"
                     );
                     assert_eq!(
-                        deerflow_approval(Some(&approval_options_with_id(
-                            "approval",
-                            "read_only"
-                        )))?,
-                        "read_only"
+                        deerflow_approval(Some(&approval_options_with_id("approval", "auto")))?,
+                        "auto"
                     );
                     Ok(())
                 }),
@@ -3438,7 +3423,7 @@ mod tests {
         let calls = calls.lock();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["configId"], "approval");
-        assert_eq!(calls[0]["value"], "allow_always");
+        assert_eq!(calls[0]["value"], "auto");
     }
 
     #[test]
@@ -3498,7 +3483,7 @@ mod tests {
                 .builder()
                 .connect_with(agent, async move |connection| {
                     let access = Arc::new(Mutex::new(AcpAccessState::new(RuntimeMode::FullAccess)));
-                    access.lock().confirm("allow_always");
+                    access.lock().confirm("full_access");
                     let (events, received) = crate::driver::test_event_channel();
                     let (reply, result) = crossbeam_channel::bounded(1);
                     request_deerflow_approval(
@@ -3548,7 +3533,7 @@ mod tests {
                 .builder()
                 .connect_with(agent, async move |connection| {
                     let access = Arc::new(Mutex::new(AcpAccessState::new(RuntimeMode::FullAccess)));
-                    access.lock().confirm("allow_always");
+                    access.lock().confirm("full_access");
                     let (events, _received) = crate::driver::test_event_channel();
                     let (reply, result) = crossbeam_channel::bounded(1);
                     request_deerflow_approval(
@@ -3566,7 +3551,7 @@ mod tests {
                     assert!(result.unwrap_err().contains("busy"));
                     let state = access.lock();
                     assert_eq!(state.runtime_mode, RuntimeMode::FullAccess);
-                    assert_eq!(state.tool_approval.as_deref(), Some("allow_always"));
+                    assert_eq!(state.tool_approval.as_deref(), Some("full_access"));
                     assert!(!state.ready);
                     assert!(!state.pending);
                     Ok(())

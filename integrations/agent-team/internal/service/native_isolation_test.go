@@ -157,7 +157,7 @@ func TestNativeTeamToolIsolation(t *testing.T) {
 	p := cfg.Profiles["member"]
 	p.ExternalMCP = map[string]string{"external": endpoint.URL + "/mcp"}
 	p.Args = []string{"--mcp-allow-url-prefix", p.ExternalMCP["external"]}
-	p.Permission = config.PermissionAlways
+	p.Permission = config.PermissionFull
 	cfg.Profiles[p.Name] = p
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	srv := service.New(cfg, st, nil, nil)
@@ -166,10 +166,10 @@ func TestNativeTeamToolIsolation(t *testing.T) {
 	go func() { done <- srv.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 	tm, err := st.CreateTeam(ctx, "isolation", "Isolation", "", []store.NewMember{
-		{Name: "Reader", Profile: p.Name, Role: "strict", Permission: config.PermissionAlways},
-		{Name: "ContextOff", Profile: p.Name, Role: "no-context", Permission: config.PermissionAlways},
-		{Name: "ResultOff", Profile: p.Name, Role: "no-result", Permission: config.PermissionAlways},
-		{Name: "Writer", Profile: p.Name, Permission: config.PermissionAlways},
+		{Name: "Reader", Profile: p.Name, Role: "strict", Permission: config.PermissionFull},
+		{Name: "ContextOff", Profile: p.Name, Role: "no-context", Permission: config.PermissionFull},
+		{Name: "ResultOff", Profile: p.Name, Role: "no-result", Permission: config.PermissionFull},
+		{Name: "Writer", Profile: p.Name, Permission: config.PermissionFull},
 	})
 	if err != nil {
 		t.Fatal(err)

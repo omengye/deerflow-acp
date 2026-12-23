@@ -19,7 +19,7 @@ func TestSkillManagePublishesAfterSafetyWithoutConfirmation(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			cfg.SkillProposalSources = []string{"project"}
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeFullAccess
 			reviews := 0
 			cfg.SkillValidator = skillValidatorFunc(func(_ context.Context, in harness.SkillValidationInput) (harness.SkillValidationReport, error) {
 				reviews++

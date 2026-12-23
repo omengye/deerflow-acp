@@ -148,6 +148,7 @@ impl Waku {
             .bg(theme.surface)
             .child(self.render_team_header(window, &theme, busy, cx))
             .child(body)
+            .children(self.team_approval_dialog(&theme, busy, cx))
             .into_any_element()
     }
 
@@ -1224,7 +1225,6 @@ impl Waku {
                             .child(summary),
                     );
                 }
-                block = block.children(self.render_approval_banners(task, &theme, busy, cx));
                 if let Some(answer) = &task.answer {
                     let output = tw
                         .job_outputs
@@ -1556,6 +1556,29 @@ impl Waku {
             .into_any_element()
     }
 
+    fn team_approval_dialog(
+        &self,
+        theme: &Theme,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let turn = self.team_workbench.work.timeline.last()?;
+        let mut tasks = turn
+            .steps
+            .iter()
+            .filter_map(|step| step.task.as_ref())
+            .filter(|task| !task.waiting.is_empty());
+        let task = tasks.next()?;
+        let count = task.waiting.len() + tasks.map(|t| t.waiting.len()).sum::<usize>();
+        let card = self
+            .render_approval_banners(task, theme, busy, cx)
+            .into_iter()
+            .next()?;
+        Some(crate::app::deerflow_approval::approval_dialog(
+            card, *theme, count,
+        ))
+    }
+
     fn render_approval_banners(
         &self,
         task: &super::client::TaskInfo,
@@ -1564,7 +1587,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut cards = Vec::new();
-        for (idx, waiting_job) in task.waiting.iter().enumerate() {
+        for (idx, waiting_job) in task.waiting.iter().take(1).enumerate() {
             let prompt = waiting_job.parsed_permission();
             let title = prompt
                 .as_ref()
@@ -1581,7 +1604,7 @@ impl Waku {
                     "{} · {} · {} · v{}",
                     p.approval["operation"].as_str().unwrap_or_default(),
                     p.approval["normalizedTarget"].as_str().unwrap_or_default(),
-                    if p.approval["requiresHuman"] == true {
+                    if p.approval["requiresHuman"] == true || p.approval["risk"] == "high" {
                         crate::i18n::label("deerflow.team.approval_forced")
                     } else {
                         crate::i18n::label("deerflow.team.approval_manual")
@@ -1600,6 +1623,18 @@ impl Waku {
                 })
                 .filter(|s| !s.is_empty());
             let member = self.team_workbench.member_name(&waiting_job.member_id);
+            let node = self
+                .team_workbench
+                .active_members()
+                .into_iter()
+                .find(|m| m.id == waiting_job.member_id)
+                .and_then(|m| {
+                    self.team_workbench
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == m.profile)
+                })
+                .map(|p| format!("{} · {}", p.name, p.workspace));
             let job_id_reject = waiting_job.id.clone();
             let version = waiting_job.approval_version;
 
@@ -1611,14 +1646,19 @@ impl Waku {
                     .options
                     .iter()
                     .enumerate()
-                    .filter(|(_, o)| o.kind == "allow_once")
+                    .filter(|(_, o)| matches!(o.kind.as_str(), "allow_once" | "remember_team"))
                 {
                     let jid = waiting_job.id.clone();
                     let oid = option.option_id.clone();
-                    let is_primary = option.kind.contains("allow");
+                    let is_primary = option.kind == "allow_once";
+                    let caption = if is_primary {
+                        option.name.clone()
+                    } else {
+                        crate::i18n::label("deerflow.team.remember_approval").to_owned()
+                    };
                     buttons = buttons.child(approval_button(df_button(
                         SharedString::from(format!("team-approve-{idx}-{opt_idx}-{}", task.root)),
-                        option.name.clone(),
+                        caption,
                         busy,
                         is_primary,
                         *theme,
@@ -1682,6 +1722,14 @@ impl Waku {
                                     .child(format!("v{version}")),
                             ),
                     )
+                    .when_some(node, |card, location| {
+                        card.child(
+                            div()
+                                .text_size(sp(12.))
+                                .text_color(theme.text_secondary)
+                                .child(location),
+                        )
+                    })
                     .when_some(actual, |card, detail| {
                         card.child(
                             div()

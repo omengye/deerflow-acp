@@ -49,7 +49,7 @@ func TestApprovedSearchWithChangedSnapshotEndsRun(t *testing.T) {
 	dir := t.TempDir()
 	settings := filepath.Join(dir, "search-providers.json")
 	client, err := Open(ctx, Config{DataDir: dir, SearchSettingsPath: settings, Provider: "openai", Model: "fixture",
-		APIKey: "fixture", BaseURL: model.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeAll,
+		APIKey: "fixture", BaseURL: model.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeAsk,
 		BuiltinTools: []harness.BuiltinToolConfig{{Name: "web_search"}},
 		Search:       harness.SearchConfig{DefaultProvider: "searxng", Providers: map[string]harness.SearchProviderConfig{"searxng": {BaseURL: search.URL}}}})
 	if err != nil {
@@ -179,7 +179,7 @@ func TestSearchPluginsSwitchInLiveRuntimeWithoutRestart(t *testing.T) {
 	}))
 	defer model.Close()
 	profile := t.TempDir()
-	cfg := Config{DataDir: filepath.Join(profile, "data"), Provider: "openai", Model: "fixture", APIKey: "model-fixture", BaseURL: model.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeDangerous,
+	cfg := Config{DataDir: filepath.Join(profile, "data"), Provider: "openai", Model: "fixture", APIKey: "model-fixture", BaseURL: model.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeAuto,
 		BuiltinTools: []harness.BuiltinToolConfig{{Name: "web_search", MaxResults: 5}}, SearchSettingsPath: filepath.Join(profile, "config", "search-providers.json"),
 		Search: harness.SearchConfig{DefaultProvider: "brave", Providers: map[string]harness.SearchProviderConfig{"brave": {BaseURL: searchServer.URL, APIKey: "brave-fixture"}, "deepseek": {BaseURL: searchServer.URL, APIKey: "deepseek-fixture"}, "searxng": {BaseURL: searchServer.URL}}}}
 	client, err := Open(ctx, cfg)
@@ -244,7 +244,12 @@ func TestSearchPluginsSwitchInLiveRuntimeWithoutRestart(t *testing.T) {
 	}
 	// A model-issued preference tool, triggered by an explicit user request,
 	// persists the same default that the desktop selector reads.
-	_, err = client.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "以后默认用 DeepSeek 搜索"}}, nil, nil)
+	_, err = client.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "以后默认用 DeepSeek 搜索"}}, nil, func(_ context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+		if req.ToolName != "set_search_provider" {
+			t.Errorf("unexpected approval for %s", req.ToolName)
+		}
+		return harness.AllowOnce, nil
+	})
 	if err != nil {
 		t.Fatal("default preference tool failed", err)
 	}

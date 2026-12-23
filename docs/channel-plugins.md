@@ -37,34 +37,26 @@ response. The intended user sends it to the bot within three minutes. The first
 ordinary message never becomes the owner. New channels accept only their bound
 owner; no manual allowlist field exists. Groups are not admitted in v1.
 
-Channel tasks default to session approval `global` and inherit the host's tool
-classification, sandbox and budgets on each dispatch, including existing channel
-sessions. Global `off` permits ordinary tools; `dangerous` permits built-in reads
-(including `skill`, `skill_inspect` and `list_directory`) without approval;
-`all` requires approval for every tool. Installed-skill edits still require their
-explicit confirmation. Channels never implicitly grant `allow_always`. Native
-durable permission waits can be reviewed in chat when the host offers a
-confirmation, or in the desktop task panel. The host records the decision.
-Legacy WeChat sender/approval policies are preserved until explicit
-re-binding. New scheduled jobs default to Full Access only after trusted local
-or channel scheduling authorization; legacy schedule grants remain unchanged.
+### Channel approvals
 
-### Channel Full Access
+The three approval modes are `ask`, `auto` (default) and `full_access`.
+Ask requests approval for each unremembered call. Auto runs ordinary Bash and
+PowerShell commands and pauses on high-risk operations. Full Access skips tool
+prompts within the current authority. Tool denials, plan mode, read-only limits,
+executable policy and budgets still apply. Local shells have host privileges.
 
-The local `channel.permissions` operation and desktop Channels page can explicitly
-authorize `allow_always` (Full Access) for the bound owner/account and workspace.
-Login alone does not grant it, and plugin options cannot set it. Ordinary enabled
-tools then run without interactive approval; plan/read-only restrictions, disabled
-tools, executable policy and budgets still apply. Local commands are not confined
-by a filesystem security sandbox. Installed `skill_edit apply` still requires an
-exact one-use confirmation. Logout, identity or workspace changes revoke the
-grant; same-identity credential refresh and restart preserve it.
+New bindings inherit the global default up to Auto. Only local management can
+raise the ceiling. A Full Access grant is tied to the bound owner, account and
+workspace. Logout or a change to the binding revokes the grant. A chat command
+can select any mode up to the local ceiling. The independent `read_only` flag
+is only editable locally. A later upgrade cannot elevate queued messages or
+automatically approve a waiting operation. Policy changes are audited and
+rejected during active work.
 
-Desktop selecting `global` or `read_only` revokes the grant. Chat selecting those
-modes lowers the selected policy while retaining the local authorization ceiling,
-so `/permission full` may return to that previously authorized mode. Chat cannot
-create a Full Access grant. Policy changes are audited and rejected during active
-work. Queued messages cannot gain authority from a later upgrade.
+Review a pending operation in chat when a confirmation is offered, or open the
+task in the desktop. Remembered workspace decisions for channels apply only to
+the same binding. A schedule created from chat has its own approval setting
+and cannot inherit Full Access from the conversation.
 
 ## Feishu
 
@@ -141,7 +133,7 @@ Additional host commands (never sent to the model):
 | `/help` | Show help |
 | `/status` | Policy, session, task state and available confirmation options |
 | `/permission full` | Full Access within an existing local grant |
-| `/permission global` / `/permission read_only` | Lower channel policy |
+| `/permission ask` / `/permission auto` | Select a mode within the locally granted ceiling |
 | `/resume` | Continue the existing checkpoint without resubmitting the prompt |
 | `/approve` / `/deny` | Approve or reject the single tool call offered in the current direct chat |
 | `/approve CODE` / `/deny CODE` | Decide the exact displayed pending call |
@@ -261,7 +253,7 @@ Do not expose arbitrary management requests to chat users or model tools.
 {"operation":"channel.list"}
 {"operation":"channel.status","id":"wechat"}
 {"operation":"channel.configure","id":"wechat","revision":1,"enabled":true,"workspace":"D:\\Work\\project","options":{}}
-{"operation":"channel.permissions","id":"wechat","revision":2,"approval":"allow_always"}
+{"operation":"channel.permissions","id":"wechat","revision":2,"approval":"full_access","read_only":false}
 {"operation":"channel.login.start","id":"wechat"}
 {"operation":"channel.login.poll","id":"wechat","login_id":"LOGIN_ID"}
 {"operation":"channel.login.poll","id":"wechat","login_id":"LOGIN_ID","verify_code":"123456"}

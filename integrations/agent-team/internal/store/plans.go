@@ -24,6 +24,7 @@ type StepSpec struct {
 // The desktop supplies intent and roster references. Assignments and
 // continuation decisions are owned exclusively by the coordinator.
 type CollaborationRequest struct {
+	Approval string `json:"approval,omitempty"`
 	// Only authenticated preflight may supply scopes.
 	ExpectedProfiles     map[string]string   `json:"expectedProfiles,omitempty"`
 	VerifiedRevision     int64               `json:"-"`
@@ -129,6 +130,10 @@ func replyInput(ctx context.Context, tx *sql.Tx, teamID, thread string, req Coll
 	if req.CompletionPolicy != "" && req.CompletionPolicy != prev.CompletionPolicy {
 		return in, "", team.Invalid("回复不能更改完成条件")
 	}
+	if req.Approval != "" && req.Approval != prev.Input.Approval {
+		return in, "", team.Invalid("a reply cannot change the approval mode")
+	}
+	in.Approval = prev.Input.Approval
 	in.Policy = prev.CompletionPolicy
 	for _, old := range prev.Members {
 		m, ok := FindMember(roster, old.ID)
@@ -167,6 +172,12 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 	body, err := team.Text("task", request.Body, team.TaskChars*team.MaxChainRequests)
 	if err != nil {
 		return "", err
+	}
+	if request.ReplyTo == "" {
+		request.Approval, err = team.ThreadApproval(request.Approval)
+		if err != nil {
+			return "", err
+		}
 	}
 	encoded, err := json.Marshal(request)
 	if err != nil {
@@ -211,6 +222,7 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 			}
 			request.MemberIDs, saved, request.CompletionPolicy = previous.MemberIDs, previous.Grants, policy
 			run.ReplyTo = request.ReplyTo
+			request.Approval = previous.Approval
 		}
 		if err = run.initialize(ctx, tx, members, request.MemberIDs, grant); err != nil {
 			return err
@@ -229,7 +241,7 @@ func (s *Store) Collaborate(ctx context.Context, teamID, thread, key string, req
 		if len(run.Members) == 1 {
 			run.CompletionPolicy = "free"
 		}
-		run.Input = RunInput{Policy: run.CompletionPolicy, Grants: saved, Prepared: request.Prepared, ExpectedTeamRevision: request.ExpectedTeamRevision}
+		run.Input = RunInput{Approval: request.Approval, Policy: run.CompletionPolicy, Grants: saved, Prepared: request.Prepared, ExpectedTeamRevision: request.ExpectedTeamRevision}
 		for _, m := range run.Members {
 			if request.ExpectedProfiles != nil && (request.ExpectedProfiles[m.Profile] == "" || request.ExpectedProfiles[m.Profile] != request.Prepared[m.ID].Key) {
 				return team.Invalid("节点或工作目录已变更，请刷新团队后重试")

@@ -306,7 +306,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	}
 	mode := harness.PermissionMode(source.LocalACP.PermissionMode)
 	if mode == "" {
-		mode = harness.PermissionModeDangerous
+		mode = harness.PermissionModeAuto
 	}
 	if err := mode.Validate(); err != nil {
 		return result, fmt.Errorf("local_acp.permission_mode: %w", err)

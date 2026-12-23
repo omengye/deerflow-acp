@@ -2317,7 +2317,7 @@ deerflow.approval.settings_pending:
 deerflow.approval.wait_for_idle:
   en: "Wait for the operation to finish or stop the task before changing permissions."
 deerflow.approval.service_disabled:
-  en: "Tool approval is disabled on the server. Enable it under Tools and permissions in DeerFlow settings."
+  en: "The server did not report an approval mode. Check the connection and server version."
 deerflow.approval.unconfirmed:
   en: "The server did not confirm the permission change. Reconnect and try again."
 deerflow.approval.failed:
@@ -2325,23 +2325,17 @@ deerflow.approval.failed:
 deerflow.approval.switching:
   en: "Updating permissions…"
 deerflow.approval.disabled:
-  en: "Full access · Approval disabled by server"
-deerflow.approval.reject:
-  en: "Reject restricted actions"
-deerflow.approval.read_only:
-  en: "Read only · Local viewing only"
-deerflow.approval.inherit:
-  en: "Use global tool policy"
-deerflow.approval.ask:
-  en: "Ask before acting"
+  en: "Approval unavailable"
 deerflow.approval.pending:
   en: "%{label} · Sync pending"
 deerflow.approval.title:
   en: "Tool approval for this chat"
 deerflow.approval.full_description:
-  en: "Full access · Run standard tools and use linked credentials automatically"
+  en: "Full Access · Run all permitted tools without confirmation"
 deerflow.approval.ask_description:
-  en: "Ask · Confirm restricted actions according to policy"
+  en: "Ask · Confirm calls without a remembered approval"
+deerflow.approval.auto_description:
+  en: "Auto · Confirm high-risk calls without a remembered approval"
 deerflow.approval.limits:
   en: "Disabled tools and file access limits still apply"
 deerflow.approval.wait_hint:
@@ -2841,15 +2835,15 @@ deerflow.memory.tool:
   en: "Tool calls"
 
 deerflow.tools.approval:
-  en: "Tool approval"
+  en: "Default approval mode"
 deerflow.tools.approval_hint:
-  en: "Choose which operations require user approval"
-deerflow.tools.always:
-  en: "Every call"
-deerflow.tools.dangerous:
-  en: "Risky operations"
-deerflow.tools.never:
-  en: "Never ask"
+  en: "New sessions use this mode. Auto runs ordinary commands and asks before high-risk actions. Channels and unattended jobs require a separate grant for Full Access."
+deerflow.tools.approval_ask:
+  en: "Ask"
+deerflow.tools.approval_auto:
+  en: "Auto"
+deerflow.tools.approval_full_access:
+  en: "Full Access"
 deerflow.tools.commands:
   en: "Enable command tool"
 deerflow.tools.commands_hint:
@@ -3647,7 +3641,7 @@ deerflow.effective.connections:
 deerflow.effective.foreground:
   en: "Foreground concurrency"
 deerflow.effective.approval:
-  en: "Tool approval mode"
+  en: "Default approval mode"
 deerflow.effective.tokens:
   en: "Task token limit (0 = unlimited)"
 deerflow.effective.model_calls:
@@ -4879,15 +4873,15 @@ deerflow.approvals.cancel:
 deerflow.approvals.allow_workspace:
   en: "Allow similar actions"
 deerflow.approvals.workspace_match_hint:
-  en: "Allow similar actions remembers this tool and its exact arguments in this workspace across chats and restarts. Revoke in Tools & permissions."
+  en: "Remember this tool and its exact arguments in this workspace, mode and source across restarts. Revoke in Tools & permissions."
 deerflow.approvals.workspace_refresh_hint:
-  en: "Allow similar actions lets this tool run different scripts with the same secret bindings and update only those secrets. Applies across chats and restarts in this workspace. Revoke in Tools & permissions."
+  en: "Remember updates to the same bound secrets in this workspace and source across restarts. Only low-risk Auto commands may change scripts. Revoke in Tools & permissions."
 deerflow.approvals.allow_session:
   en: "Allow similar actions in this chat only"
 deerflow.approvals.match_hint:
   en: "Allow similar actions automatically accepts calls with the same tool and arguments in this chat until you disconnect."
 deerflow.approvals.refresh_hint:
-  en: "Allow similar actions lets this tool run different scripts with the same secret bindings in this chat until you disconnect. Only those secrets can be updated."
+  en: "Updates are limited to the same bound secrets until disconnect. Only low-risk Auto commands may change scripts."
 deerflow.approvals.deny_session:
   en: "Deny matching actions in this chat"
 deerflow.approvals.request:
@@ -5407,7 +5401,7 @@ deerflow.channels.pick_path:
 deerflow.channels.feishu_required:
   en: "Enter the Feishu App ID and App Secret."
 deerflow.channels.hint:
-  en: "Channel plugins run independently. Channel permissions can override standard tool approvals. Local tool restrictions still apply."
+  en: "This device sets the approval ceiling for the bound account and workspace. Auto runs ordinary shell commands. Review sensitive calls on the desktop."
 deerflow.channels.wechat:
   en: "WeChat"
 deerflow.channels.list:
@@ -5479,9 +5473,7 @@ deerflow.channels.wx_scan_hint:
 deerflow.channels.disabled_saved:
   en: "Channel disabled. Credentials and chat history are kept."
 deerflow.channels.grant_hint:
-  en: "Choosing global settings or read only revokes the local Full Access grant."
-deerflow.channels.short_global:
-  en: "Global"
+  en: "Selecting Ask or Auto here revokes Full Access. Chat may only switch within the local ceiling."
 deerflow.channels.review_missing:
   en: "No pending deliveries were found for this account. Refresh the channel status."
 deerflow.channels.refresh:
@@ -5515,21 +5507,17 @@ deerflow.channels.review_count:
 deerflow.channels.account:
   en: "Account · %{account}"
 deerflow.channels.legacy_policy:
-  en: "The previous channel policy is still in effect. Relinking uses personal account linking and global permissions."
+  en: "Relink your personal account to select Ask, Auto or Full Access."
 deerflow.channels.permissions:
   en: "Tool permissions · %{policy}"
-deerflow.channels.global:
-  en: "Use global settings"
 deerflow.channels.link_first:
   en: "Sign in and link an account before setting tool permissions such as Full Access."
 deerflow.channels.save_first:
   en: "Save or revert your changes before changing tool permissions."
-deerflow.channels.revoke:
-  en: "Use global settings / Revoke Full Access"
 deerflow.channels.read_only:
   en: "Read only"
 deerflow.channels.full_warning:
-  en: "This linked user can use enabled local tools in this workspace without approval for each standard call. Local commands may run outside the working directory. A compromised account or model error could modify files or send data. Switching accounts or workspaces or signing out revokes this access."
+  en: "Allow all enabled tools without prompts for this account and workspace. Commands may affect files outside the workspace. Changing the account or workspace revokes this grant."
 deerflow.channels.authorize:
   en: "I understand the risks. Grant Full Access"
 deerflow.channels.verify_again:
@@ -5636,7 +5624,7 @@ deerflow.schedules.cron_invalid:
 deerflow.schedules.invalid_type:
   en: "Unrecognized schedule type"
 deerflow.schedules.ask:
-  en: "Ask (may pause for input when unattended)"
+  en: "Ask"
 deerflow.schedules.permission_unknown:
   en: "Unknown permissions (unchanged)"
 deerflow.schedules.enabled:
@@ -5770,7 +5758,7 @@ deerflow.schedules.last_short:
 deerflow.schedules.delete:
   en: "Delete task…"
 deerflow.schedules.management:
-  en: "Manage existing tasks. New tasks use Full Access by default. Existing permissions stay unchanged. Standard tools run without individual approval. Dedicated safety reviews still apply."
+  en: "Choose an approval mode in task details. Unattended calls that need approval pause for desktop review. Full Access runs enabled tools without confirmation."
 deerflow.schedules.timing:
   en: "Tasks run only while the service is running. They cannot wake a sleeping or powered-off computer. Missed triggers are combined on return. Interrupted runs are not replayed."
 deerflow.schedules.loading:
@@ -5819,6 +5807,8 @@ deerflow.schedules.save_time:
   en: "Save schedule"
 deerflow.schedules.cancel_edit:
   en: "Cancel editing"
+deerflow.schedules.full_prompt:
+  en: "Allow “%{name}” to run high-risk tools without confirmation on future runs?"
 deerflow.schedules.delete_prompt:
   en: "Delete “%{name}”? This cancels future runs and keeps history and chats."
 deerflow.schedules.reselect:
@@ -6007,7 +5997,7 @@ deerflow.team.workspace_required:
 deerflow.team.desktop_required:
   en: "Choose the desktop installation directory in Advanced settings."
 deerflow.team.policy_invalid:
-  en: "Choose ask, allow_always, or deny"
+  en: "Invalid node approval limit"
 deerflow.team.url_invalid:
   en: "Enter an absolute HTTP or HTTPS gateway URL without credentials or a fragment."
 deerflow.team.env_invalid:
@@ -6359,7 +6349,7 @@ deerflow.team.always:
 deerflow.team.deny:
   en: "Deny"
 deerflow.team.always_warning:
-  en: "Applies to all teams using this node. Only operations within the role and current grant can be auto-approved. Stricter member limits and mandatory confirmations still apply."
+  en: "This ceiling permits Full Access. A new conversation starts in Auto. Roles and workspace restrictions still apply."
 deerflow.team.logs:
   en: "Recent coordinator logs"
 deerflow.team.discard:
@@ -6441,7 +6431,7 @@ deerflow.team.choose_role:
 deerflow.team.approval_by_node:
   en: "Approval by node"
 deerflow.team.approval_hint:
-  en: "Node and member settings apply together. Automatic approval includes permitted local commands and skill scripts. The host can still require confirmation or block an operation."
+  en: "Select tool approval for this conversation. Node and member limits still apply."
 deerflow.team.idle:
   en: "Idle"
 deerflow.team.role_binding:
@@ -6497,9 +6487,15 @@ deerflow.team.lead_label:
 deerflow.team.direct_label:
   en: "Direct"
 deerflow.team.approval_forced:
-  en: "Host requires approval"
+  en: "High-risk action"
+deerflow.team.remember_approval:
+  en: "Remember identical calls by this member in this workspace"
+deerflow.team.clear_approvals:
+  en: "Clear this team’s remembered approvals"
+deerflow.team.approvals_cleared:
+  en: "Cleared this team’s remembered approvals"
 deerflow.team.approval_manual:
-  en: "Confirm once"
+  en: "Confirm this action"
 deerflow.team.seat_worker:
   en: "Worker"
 deerflow.team.seat_reviewer:
@@ -8049,3 +8045,12 @@ deerflow.error.session_disconnected:
   en: "The session disconnected"
 deerflow.error.delete_uncertain:
   en: "Deletion is unconfirmed. Try deleting the session again. %{message}"
+
+deerflow.channels.read_only_hint:
+  en: "Read-only blocks commands and writes in every mode, including Full Access."
+deerflow.perm_rules.channel:
+  en: "Channel binding"
+deerflow.perm_rules.schedule:
+  en: "Scheduled task"
+deerflow.channels.ceiling:
+  en: "Local approval ceiling · %{mode}"

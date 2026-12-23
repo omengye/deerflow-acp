@@ -30,7 +30,8 @@ local_acp:
   # No default task/queue wall-clock limit; individual calls remain bounded.
   queue_timeout_seconds: 0
   run_timeout_seconds: 0
-  permission_mode: dangerous
+  # New sessions use ask, auto or full_access. Explicit restrictions still apply.
+  permission_mode: auto
   permission_rules:
     - id: default-deny-rm-rf
       action: deny

@@ -51,6 +51,7 @@ Usage:
   agent-team task submit TEAM "@MEMBER task" --request-id K [--edit ARTIFACT]
   agent-team task show ROOT | task events ROOT [--after SEQ] [--limit N]
   agent-team task policy ROOT --revision N [--edit ARTIFACT]
+  agent-team team clear-approvals TEAM
   agent-team task approve JOB --version N (--option ID | --reject)
   agent-team task cancel ROOT | task accept ROOT --revision N --evidence TEXT [--sha256 HASH]
   agent-team wait JOB [--timeout D]      wait for the task JOB belongs to
@@ -207,6 +208,15 @@ func run(args []string, out io.Writer) error {
 			return c.list(ctx)
 		case "show":
 			return c.show(ctx, args[2:])
+		case "clear-approvals":
+			if len(args) != 3 {
+				return errors.New("team clear-approvals needs TEAM")
+			}
+			t, err := c.findTeam(ctx, args[2])
+			if err != nil {
+				return err
+			}
+			return st.ClearApprovals(ctx, t.ID)
 		case "delete":
 			return c.delete(ctx, args[2:])
 		case "update":

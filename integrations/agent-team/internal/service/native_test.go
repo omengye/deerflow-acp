@@ -226,6 +226,16 @@ func nativeModel(t *testing.T, final string, observers ...func(system, user, las
 				names = append(names, tool.Function.Name)
 			}
 			reply, call, args = skillMatrixReply(t, system, user, toolCount, lastTool, names)
+		case strings.Contains(user, `"request": "high-risk-fixture"`):
+			if !toolResult {
+				call = tool("bash")
+				args = `{"command":"Write-Output 'reviewed-command'; $null = $env:DEERFLOW_SECRET_OUT"}`
+			} else {
+				if !strings.Contains(lastTool, "reviewed-command") {
+					t.Errorf("fixture did not run: %.300s", lastTool)
+				}
+				reply = "Reviewed command completed"
+			}
 		case strings.Contains(user, `"request": "compile-inherited"`):
 			if !toolResult {
 				call = tool("bash")
@@ -576,7 +586,7 @@ func nativeFixture(t *testing.T, final, custom string, observers ...func(system,
 		}
 	}
 	daemonConfig := filepath.Join(dir, "config.yaml")
-	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: dangerous\n  session_cleanup_enabled: false\n" +
+	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: auto\n  session_cleanup_enabled: false\n" +
 		"models:\n  - name: fixture\n    provider: openai\n    model: fixture\n    api_key: fixture-only-key\n    base_url: " + model.URL + "/v1\n    context_window: 131072\n" +
 		"default_model: fixture\nsubagents:\n  enabled: false\nskills:\n  enabled: false\nsummarization:\n  enabled: false\nmemory:\n  enabled: false\n"
 	yaml = strings.Replace(yaml, "skills:\n  enabled: false", custom+"skills:\n  enabled: false", 1)
@@ -612,7 +622,27 @@ func testNativeTeam(t *testing.T, gateway bool) {
 	t.Helper()
 	final := "Final: Paris. " + strings.Repeat("核实依据。", 1000)
 	cfg, st := nativeFixture(t, final, "")
-	ws := cfg.Profiles["member"].Workspace
+	// Gate writes and delegation while automatic reads continue through
+	// handoffs. Ask (including reads) is covered by the desktop workflow.
+	profile := cfg.Profiles["member"]
+	profile.Permission = config.PermissionAuto
+	cfg.Profiles["member"] = profile
+	yaml, err := os.ReadFile(profile.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := `  permission_mode: auto
+  permission_rules:
+    - action: ask
+      tool: write_file
+    - action: ask
+      tool: str_replace
+    - action: ask
+      tool: edit_file`
+	if err = os.WriteFile(profile.Config, []byte(strings.Replace(string(yaml), "  permission_mode: auto", rules, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws := profile.Workspace
 	ctx := context.Background()
 	tm, err := st.CreateTeam(ctx, "native", "Native", "Answer with checked facts", []store.NewMember{{Name: "A", Profile: "member"}, {Name: "B", Profile: "member"}, {Name: "C", Profile: "member"}})
 	if err != nil {
@@ -1066,7 +1096,7 @@ func TestNativeTeamRemoteHTTPMCPIntegration(t *testing.T) {
 		}
 	}
 	daemonConfig := filepath.Join(dir, "config.yaml")
-	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: dangerous\n  session_cleanup_enabled: false\n" +
+	yaml := "config_version: eino-harness-v1\nlocal_acp:\n  permission_mode: auto\n  session_cleanup_enabled: false\n" +
 		"models:\n  - name: fixture\n    provider: openai\n    model: fixture\n    api_key: fixture-only-key\n    base_url: " + model.URL + "/v1\n    context_window: 131072\n" +
 		"default_model: fixture\nsubagents:\n  enabled: false\nskills:\n  enabled: false\nsummarization:\n  enabled: false\nmemory:\n  enabled: false\n"
 	if err := os.WriteFile(daemonConfig, []byte(yaml), 0o600); err != nil {
@@ -1138,7 +1168,7 @@ description = "Remote gateway member"
 bridge = %q
 remote_url = %q
 token_env = %q
-permission = "allow_always"
+permission = "full_access"
 start_timeout_seconds = 90
 `, filepath.Join(dir, "team-remote.sqlite3"), mcpAddr, mcpURL, bridge, gwURL, tokenEnv)
 	if err := os.WriteFile(tomlPath, []byte(tomlBody), 0o600); err != nil {
@@ -1222,7 +1252,7 @@ start_timeout_seconds = 90
 	}
 	var approved []string
 	for _, event := range events {
-		if event.Kind == "allow_always" {
+		if event.Kind == "auto_approved" {
 			approved = append(approved, event.Status)
 		}
 	}

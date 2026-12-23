@@ -63,7 +63,7 @@ func TestTeamInheritedGrantGuards(t *testing.T) {
 		TeamTools:     []string{"read_file", "write_file", "bash", "skill", "skill_run", "task", "move_path", "delete_path"},
 		TeamWebStatus: func() map[string]string { return map[string]string{"web_search": "ready", "web_fetch": "disabled"} },
 	}
-	base := TeamSelection{Role: "architect", Kind: "work", Permission: "allow_always", Seat: "worker", MCPServers: []string{"docs"}}
+	base := TeamSelection{Role: "architect", Kind: "work", Permission: "full_access", Seat: "worker", MCPServers: []string{"docs"}}
 	resolve := func(in TeamSelection) TeamSelection {
 		t.Helper()
 		s.Engine = engine

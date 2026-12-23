@@ -339,10 +339,10 @@ func TestApplyConfigPermissionModes(t *testing.T) {
 		value string
 		want  harness.PermissionMode
 	}{
-		{"", harness.PermissionModeDangerous},
-		{"off", harness.PermissionModeOff},
-		{"dangerous", harness.PermissionModeDangerous},
-		{"all", harness.PermissionModeAll},
+		{"", harness.PermissionModeAuto},
+		{"full_access", harness.PermissionModeFullAccess},
+		{"auto", harness.PermissionModeAuto},
+		{"ask", harness.PermissionModeAsk},
 	} {
 		raw := "local_acp:\n  permission_mode: " + tc.value + "\nmodels:\n  - name: one\n    use: langchain_openai:ChatOpenAI\n    model: one\n"
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {

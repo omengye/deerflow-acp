@@ -29,7 +29,7 @@ func TestSkillRunNativePermissionPinnedReceiptAndReadOnly(t *testing.T) {
 			}
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			cfg.Sandbox = harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{py}, Environment: map[string]string{"DEERFLOW_SKILL_PYTHON": py}, Limits: harness.CommandLimits{Timeout: 10 * time.Second}}
-			cfg.PermissionMode = harness.PermissionModeDangerous
+			cfg.PermissionMode = harness.PermissionModeAuto
 			if mode == "execute-denied" {
 				cfg.ToolPolicy = harness.ToolPolicy{Denylist: []string{"execute"}}
 			}
@@ -91,7 +91,7 @@ func TestSkillRunNativePermissionPinnedReceiptAndReadOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "read-only" {
-				_, err = client.SetConfigOption(ctx, session.ID, "approval", harness.ApprovalReadOnly)
+				err = client.service.SetAutomationApproval(ctx, client.owner, session.ID, "task:"+session.ID, harness.ApprovalAuto, true)
 			}
 			if mode == "plan" {
 				err = client.SetMode(ctx, session.ID, "plan")
@@ -143,7 +143,7 @@ func TestSkillRunDelegatedRoleCannotExpandToolOrSkillScope(t *testing.T) {
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
 			cfg.Sandbox = harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{py}, Environment: map[string]string{"DEERFLOW_SKILL_PYTHON": py}}
 			cfg.DisableSubagents = false
-			cfg.PermissionMode = harness.PermissionModeOff
+			cfg.PermissionMode = harness.PermissionModeFullAccess
 			calls := map[string]int{}
 			var toolResults []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

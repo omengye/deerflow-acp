@@ -279,6 +279,12 @@ impl Guard {
                 item["spec"]["id"] == self.id && item["revision"].as_i64() == Some(self.revision)
             })
     }
+    fn approval_request(&self, mode: &str) -> Value {
+        let mut request = self.request("schedule.update");
+        request["patch"] = json!({"approval":mode});
+        request
+    }
+
     fn request(&self, operation: &str) -> Value {
         json!({"operation":operation,"id":self.id,"expected_revision":self.revision,
             "expected_instance_id":self.instance})
@@ -313,6 +319,7 @@ pub(super) struct SchedulePage {
     pub(super) timezone: Entity<TextInput>,
     preview: Option<(Value, String)>,
     delete: Option<Guard>,
+    confirm_full: Option<Guard>,
     history_id: String,
     history: Vec<Value>,
     page: usize,
@@ -343,6 +350,7 @@ impl SchedulePage {
             timezone: cx.new(|cx| TextInput::new(window, cx)),
             preview: None,
             delete: None,
+            confirm_full: None,
             history_id: String::new(),
             history: vec![],
             page: 0,
@@ -356,6 +364,7 @@ impl SchedulePage {
             .as_ref()
             .map(|draft| &draft.guard)
             .or(self.delete.as_ref())
+            .or(self.confirm_full.as_ref())
             .map(|guard| guard.id.as_str())
     }
 
@@ -385,6 +394,7 @@ impl SchedulePage {
     fn cancel_pending(&mut self) {
         self.draft = None;
         self.delete = None;
+        self.confirm_full = None;
         self.preview = None;
         if !self.needs_review {
             self.error = None;
@@ -451,12 +461,9 @@ fn timing_payload(kind: &str, value: &str, timezone: &str) -> Result<Value, Stri
 }
 
 fn permission_label(approval: &str) -> &'static str {
-    match approval {
-        "allow_always" => "Full Access",
-        "ask" => crate::i18n::label("deerflow.schedules.ask"),
-        "read_only" | "" => crate::i18n::label("deerflow.channels.read_only"),
-        _ => crate::i18n::label("deerflow.schedules.permission_unknown"),
-    }
+    RuntimeMode::from_deerflow_approval(approval)
+        .map(crate::app::deerflow_approval::mode_label)
+        .unwrap_or_else(|| crate::i18n::label("deerflow.schedules.permission_unknown"))
 }
 
 fn plan_label(item: &Value) -> &'static str {
@@ -976,7 +983,7 @@ impl Waku {
         };
         let mutation = matches!(
             request["operation"].as_str(),
-            Some("schedule.reschedule" | "schedule.delete" | "schedule.pause")
+            Some("schedule.reschedule" | "schedule.delete" | "schedule.pause" | "schedule.update")
         );
         if !poll {
             self.schedule_page.error = None;
@@ -1056,6 +1063,7 @@ impl Waku {
                             s.connected = false;
                             s.draft = None;
                             s.delete = None;
+                            s.confirm_full = None;
                             s.preview = None;
                             s.notice = Some(if sent["operation"] == "schedule.delete" {
                                 crate::i18n::label("deerflow.schedules.deleted")
@@ -1258,7 +1266,8 @@ impl Waku {
             self.open_deerflow_tasks(cx);
             return;
         }
-        let full_access = item["spec"]["approval"] == "allow_always";
+        let mode = RuntimeMode::from_deerflow_approval(text(&item["spec"], "approval"))
+            .unwrap_or_default();
         self.schedule_page.opening_session = true;
         let instance = self.schedule_page.instance.clone();
         let history_id = self.schedule_page.history_id.clone();
@@ -1288,11 +1297,7 @@ impl Waku {
                                 .any(|s| s.provider_cursor.as_ref() == Some(&summary.cursor));
                             let id = this.import_provider_session(summary, history, window, cx);
                             if !existing && let Some(session) = this.state.session_mut(id) {
-                                session.runtime_mode = if full_access {
-                                    RuntimeMode::FullAccess
-                                } else {
-                                    RuntimeMode::Ask
-                                };
+                                session.runtime_mode = mode;
                             }
                             this.open_deerflow_tasks(cx);
                         }
@@ -1410,6 +1415,13 @@ mod tests {
         assert!(!guard.matches(&[item], "daemon-b"));
         assert!(!guard.matches(&[], "daemon-a"));
         assert!(!guard.matches(&[json!({"spec":{"id":"task"},"revision":3})], "daemon-a"));
+        for mode in ["ask", "auto", "full_access"] {
+            assert_eq!(
+                guard.approval_request(mode),
+                json!({"operation":"schedule.update","id":"task","expected_revision":2,
+                    "expected_instance_id":"daemon-a","patch":{"approval":mode}})
+            );
+        }
         assert_eq!(
             guard.request("schedule.delete"),
             json!({"operation":"schedule.delete","id":"task","expected_revision":2,"expected_instance_id":"daemon-a"})
@@ -1446,8 +1458,13 @@ mod tests {
         assert_eq!(plan_label(&item), crate::i18n::label("deerflow.tasks.paused"));
         assert_eq!(outcome_label("running"), crate::i18n::label("deerflow.tasks.running"));
         assert!(!ended_once(&item));
-        assert_eq!(permission_label(""), "Read only");
-        assert_eq!(permission_label("allow_always"), "Full Access");
+        assert_eq!(permission_label("ask"), "Ask");
+        assert_eq!(permission_label("auto"), "Auto");
+        assert_eq!(
+            permission_label(""),
+            crate::i18n::label("deerflow.schedules.permission_unknown")
+        );
+        assert_eq!(permission_label("full_access"), "Full Access");
         assert_eq!(
             plan_label(&json!({"paused":true,"pause_reason":"exhausted","active":true})),
             crate::i18n::label("deerflow.schedules.once_triggered")

@@ -17,12 +17,6 @@ fn permission_response_allowed(
     Some(option.allow)
 }
 
-fn new_task_runtime_mode(current: Option<&AgentSession>, remembered: RuntimeMode) -> RuntimeMode {
-    current
-        .map(|session| session.runtime_mode)
-        .unwrap_or(remembered)
-}
-
 impl Waku {
     pub(super) fn page_focus(&self, cx: &App) -> FocusHandle {
         if let Some(focus) = self.team_workbench.modal_fallback_focus() {
@@ -310,13 +304,9 @@ impl Waku {
             self.select_session(draft_id, cx);
             return;
         }
-        // A task opened from the current task carries its working access mode.
-        // `last_runtime_mode` covers launch and the few creation paths without
-        // a selected source task.
-        let runtime_mode =
-            new_task_runtime_mode(self.selected_session(), self.state.last_runtime_mode);
+        // An explicit Full Access grant belongs to the original session.
         let mut session = self.state.new_session(project_id);
-        session.runtime_mode = runtime_mode;
+        session.runtime_mode = self.team_workbench.default_approval;
         let id = session.id;
         self.state.push_session(session);
         self.select_session(id, cx);
@@ -1386,6 +1376,7 @@ impl Waku {
         if let Some(runtime) = runtime.as_mut() {
             runtime.stream_phase = None;
             runtime.pending_permission = None;
+            runtime.permission_queue.clear();
             runtime.pending_user_input = None;
             runtime.pending_computer_approval = None;
             runtime.computer_use_previews.clear();
@@ -1453,9 +1444,12 @@ impl Waku {
         if !self.daemon.is_remote() {
             runtime.pending_local_permission = Some(SentPermission { request_id, option_id, generation });
         } else {
-            runtime.pending_permission = None;
+            runtime.pending_permission = runtime.permission_queue.pop_front();
         }
-        if self.daemon.is_remote() && let Some(session) = self.selected_session_mut() {
+        if self.daemon.is_remote()
+            && runtime.pending_permission.is_none()
+            && let Some(session) = self.selected_session_mut()
+        {
             session.status = SessionStatus::Working;
         }
         cx.notify();
@@ -1877,21 +1871,6 @@ mod tests {
         });
         assert_eq!(permission_response_allowed(Some(&permission), "current-request", "allow_once"), None);
         assert_eq!(permission_response_allowed(Some(&permission), "current-request", "reject_once"), Some(false));
-    }
-
-    #[test]
-    fn new_task_carries_the_current_tasks_access_mode() {
-        let mut current = AgentSession::new(Uuid::new_v4(), ProviderKind::OpenCode);
-        current.runtime_mode = RuntimeMode::Ask;
-
-        assert_eq!(
-            new_task_runtime_mode(Some(&current), RuntimeMode::FullAccess),
-            RuntimeMode::Ask
-        );
-        assert_eq!(
-            new_task_runtime_mode(None, RuntimeMode::AutoAcceptEdits),
-            RuntimeMode::AutoAcceptEdits
-        );
     }
 
     #[test]

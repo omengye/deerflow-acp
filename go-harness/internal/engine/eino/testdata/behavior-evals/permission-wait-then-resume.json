@@ -2,7 +2,7 @@
   "name": "permission-wait-then-resume",
   "category": "permissions",
   "description": "An unanswered permission leaves the execution waiting; resuming asks again and runs the effect exactly once.",
-  "permissionMode": "all",
+  "permissionMode": "ask",
   "tools": [
     {
       "name": "publish",

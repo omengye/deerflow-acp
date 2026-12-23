@@ -2,6 +2,7 @@ package eino
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,11 +55,11 @@ func runPermissionTurn(t *testing.T, s *hr.Service, owner, id string, reply harn
 }
 
 func TestPermissionRegressionApprovalScope(t *testing.T) {
-	for _, mode := range []string{harness.ApprovalAsk, harness.ApprovalRejectAlways, harness.ApprovalReadOnly} {
+	for _, mode := range []string{harness.ApprovalAsk, harness.ApprovalReadOnly} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			m := permissionScript("write_file", []string{`{"path":"a.txt","content":"review1"}`, `{"path":"b.txt","content":"review2"}`})
-			s, a, _ := runtimeWithDurableInteractionMode(t, m, &receiptEffectTool{}, false, harness.PermissionModeDangerous)
+			s, a, _ := runtimeWithDurableInteractionMode(t, m, &receiptEffectTool{}, false, harness.PermissionModeAsk)
 			s.Engine.(*Engine).config.ToolFactory = htools.WorkspaceFactory
 			if n := runPermissionTurn(t, s, "owner", a.ID, harness.AllowAlways); n != 1 {
 				t.Fatalf("initial prompt count %d", n)
@@ -76,8 +77,18 @@ func TestPermissionRegressionApprovalScope(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = s.SetConfigOption(ctx, "second", b.ID, "approval", mode); err != nil {
-				t.Fatal(err)
+			if mode == harness.ApprovalReadOnly {
+				// This fixture is a bare runtime. Stand in for the host's
+				// verified source so we actually exercise the read-only policy.
+				s.Store.CheckAutomationTx = func(_ context.Context, _ *sql.Tx, x harness.Session) error {
+					if x.ID != b.ID || x.AutomationScope != "task:"+b.ID || !x.IsReadOnly() {
+						return harness.ErrPermissionDenied
+					}
+					return nil
+				}
+				if err = s.SetAutomationApproval(ctx, "second", b.ID, "task:"+b.ID, harness.ApprovalAsk, true); err != nil {
+					t.Fatal(err)
+				}
 			}
 			n := runPermissionTurn(t, s, "second", b.ID, harness.RejectOnce)
 			_, err = os.Stat(filepath.Join(b.CWD, "b.txt"))
@@ -103,7 +114,7 @@ func TestPermissionRegressionRevocation(t *testing.T) {
 			underlying := &namedBuiltinTool{Native: toolidentity.Builtin("write_file"), name: "write_file", calls: &effects}
 			arg := `{"path":"a.txt","content":"sample"}`
 			changed := `{"path":"a.txt","content":"different"}`
-			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("write_file", []string{arg, arg, changed, arg}), underlying, false, harness.PermissionModeDangerous)
+			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("write_file", []string{arg, arg, changed, arg}), underlying, false, harness.PermissionModeAsk)
 			if n := runPermissionTurn(t, s, "owner", a.ID, harness.AllowAlways); n != 1 {
 				t.Fatalf("initial prompts %d", n)
 			}
@@ -160,13 +171,11 @@ func TestPermissionRegressionDefaultBashApprovals(t *testing.T) {
 		t.Fatalf("rules: %v", err)
 	}
 	for _, tc := range []struct{ name, mode, cmd string }{
-		{"status", harness.ApprovalAsk, "git status"},
+		{"status", harness.ApprovalAuto, "git status"},
+		{"ask-status", harness.ApprovalAsk, "git status"},
 		{"status-args", harness.ApprovalAsk, "git status --short"},
-		{"reject-status", harness.ApprovalRejectAlways, "git status"},
 		{"diff-report", harness.ApprovalAsk, "git diff --output=review-report.txt"},
 		{"log-report", harness.ApprovalAsk, "git log --output=review-report.txt"},
-		{"reject-session", harness.ApprovalRejectAlways, "git diff --output=review-report.txt"},
-		{"read-only", harness.ApprovalReadOnly, "git status"},
 		{"unrelated", harness.ApprovalAsk, "git branch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,7 +185,7 @@ func TestPermissionRegressionDefaultBashApprovals(t *testing.T) {
 				t.Fatal(err)
 			}
 			input, _ := json.Marshal(map[string]string{"command": tc.cmd})
-			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("bash", []string{string(input)}), bash, false, harness.PermissionModeDangerous)
+			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("bash", []string{string(input)}), bash, false, harness.PermissionModeAuto)
 			s.Engine.(*Engine).config.PermissionRules = doc.Local.Rules
 			s.PermissionRules = doc.Local.Rules
 			if _, err = s.SetConfigOption(context.Background(), "owner", a.ID, "approval", tc.mode); err != nil {
@@ -206,7 +215,7 @@ func TestPermissionRegressionCommandIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := permissionScript("bash", []string{`{"command":"review-first","Command":"review-second"}`})
-	s, a, _ := runtimeWithDurableInteractionMode(t, model, bash, false, harness.PermissionModeDangerous)
+	s, a, _ := runtimeWithDurableInteractionMode(t, model, bash, false, harness.PermissionModeAuto)
 	rules := harness.PermissionRuleSet{{Action: harness.PermissionActionAllow, Tool: "bash", CommandPrefix: "review-first"}}
 	s.Engine.(*Engine).config.PermissionRules = rules
 	s.PermissionRules = rules
@@ -249,7 +258,7 @@ func TestPermissionRegressionMCPRoleDeny(t *testing.T) {
 				}
 				return textStream("done"), nil
 			}}
-			s, a, native := runtimeWithDurableInteractionMode(t, m, target, true, harness.PermissionModeDangerous)
+			s, a, native := runtimeWithDurableInteractionMode(t, m, target, true, harness.PermissionModeAuto)
 			rules := harness.PermissionRuleSet{{Action: harness.PermissionActionDeny, Tool: "mcp:fixture/lookup"}}
 			if entry == "role-by-name" {
 				rules[0].Tool = "mcp_fixture_lookup"
@@ -277,7 +286,11 @@ func TestPermissionRegressionMCPRoleDeny(t *testing.T) {
 			}
 			s.Engine = engine
 			s.PermissionRules = rules
-			if _, err = s.SetConfigOption(ctx, "owner", a.ID, "approval", harness.ApprovalAllowAlways); err != nil {
+			mode := harness.ApprovalFullAccess
+			if entry == "ask-role" || entry == "ask-delegation" {
+				mode = harness.ApprovalAuto
+			}
+			if _, err = s.SetConfigOption(ctx, "owner", a.ID, "approval", mode); err != nil {
 				t.Fatal(err)
 			}
 			prompts := runPermissionTurn(t, s, "owner", a.ID, harness.RejectOnce)
@@ -303,7 +316,7 @@ func TestPermissionRegressionForcedAsk(t *testing.T) {
 	var effects atomic.Int32
 	underlying := &namedBuiltinTool{Native: toolidentity.Builtin("read_file"), name: "read_file", calls: &effects}
 	arg := `{"path":".env"}`
-	s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("read_file", []string{arg, arg}), underlying, false, harness.PermissionModeDangerous)
+	s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("read_file", []string{arg, arg}), underlying, false, harness.PermissionModeAuto)
 	rules := harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, PathPattern: "**/.env"}}
 	s.Engine.(*Engine).config.PermissionRules = rules
 	s.PermissionRules = rules
@@ -326,7 +339,7 @@ func TestPermissionRegressionStaticDenyReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := permissionScript("bash", []string{`{"command":"git branch"}`})
-			s, a, native := runtimeWithDurableInteractionMode(t, m, b, false, harness.PermissionModeDangerous)
+			s, a, native := runtimeWithDurableInteractionMode(t, m, b, false, harness.PermissionModeAsk)
 			if policy == "static-deny" {
 				s.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionDeny, Tool: "bash", Note: "test deny"}}
 				s.Engine.(*Engine).config.PermissionRules = s.PermissionRules
@@ -391,7 +404,7 @@ func TestPermissionRegressionDenialReceiptFailurePropagates(t *testing.T) {
 
 func TestPermissionRegressionDynamicMCPOrigins(t *testing.T) {
 	const name = "mcp_fixture_lookup"
-	m := &toolMiddleware{sink: &eventSink{}, permissionMode: harness.PermissionModeDangerous,
+	m := &toolMiddleware{sink: &eventSink{}, permissionMode: harness.PermissionModeAuto,
 		permissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionDeny, Tool: "mcp:fixture/lookup"}}}
 	target := &permissionMCPTool{}
 	injected, _, err := m.BeforeAgent(t.Context(), &adk.ChatModelAgentContext{Tools: []tool.BaseTool{target}})

@@ -328,7 +328,7 @@ func TestScheduleRunNowLeavesCalendarPauseAndStreak(t *testing.T) {
 func TestScheduleUpdateEditsContentButNotTiming(t *testing.T) {
 	ctx := context.Background()
 	s := fixture(t, nil)
-	v := mustCreate(t, s, Spec{Name: "old", Prompt: "old prompt", Kind: "cron", Cron: "0 9 * * *", Timezone: "UTC", Approval: "read_only"})
+	v := mustCreate(t, s, Spec{Name: "old", Prompt: "old prompt", Kind: "cron", Cron: "0 9 * * *", Timezone: "UTC", Approval: "ask"})
 	name, prompt, reuse, failures := "new", "new prompt", true, 5
 	if _, err := s.Update(ctx, v.Spec.ID, v.Revision, Patch{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
@@ -341,7 +341,7 @@ func TestScheduleUpdateEditsContentButNotTiming(t *testing.T) {
 	if err != nil || got.Revision != v.Revision+1 || got.Spec.Name != name || got.Spec.Prompt != prompt || !got.Spec.ReuseSession || got.Spec.PauseAfterFailures != 5 {
 		t.Fatal(got, err)
 	}
-	if got.Spec.ID != v.Spec.ID || got.Spec.Cron != v.Spec.Cron || got.Spec.Approval != "read_only" || got.Spec.Workspace != v.Spec.Workspace || !got.Next.Equal(v.Next) {
+	if got.Spec.ID != v.Spec.ID || got.Spec.Cron != v.Spec.Cron || got.Spec.Approval != "ask" || got.Spec.Workspace != v.Spec.Workspace || !got.Next.Equal(v.Next) {
 		t.Fatal("update changed identity, timing or permissions", got)
 	}
 	if _, err = s.Update(ctx, v.Spec.ID, v.Revision, Patch{Name: &name}); !errors.Is(err, ErrConflict) {

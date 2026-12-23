@@ -62,7 +62,7 @@ sandbox:
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionAlways
+	p.Permission = config.PermissionFull
 	cfg.Profiles["member"] = p
 	if runtime.GOOS == "windows" {
 		b, err := os.ReadFile(p.Config)
@@ -163,12 +163,63 @@ sandbox:
 				t.Fatalf("build status %s: %s %v", j.Status, j.Error, j.Result)
 			}
 			t.Log("inherited bash auto-approved, go test TestSum passed")
-			return
+			break
 		}
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		case <-time.After(80 * time.Millisecond):
+		}
+	}
+
+	// Each round binds a fresh ACP member session. Only an exact, scoped
+	// coordinator grant may suppress the second Auto prompt.
+	for _, tc := range []struct{ key, mode, decision string }{
+		{"remember", "auto", "remember_team"},
+		{"reuse", "auto", ""},
+		{"revoke", "auto", "allow_once"},
+		{"full", "full_access", ""},
+	} {
+		if tc.key == "revoke" {
+			if err = st.ClearApprovals(ctx, tm.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prepared, err := service.Preflight(ctx, cfg, ms, store.RunInput{Approval: tc.mode, MemberIDs: ids[:1], Inherit: true, Policy: "free"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := st.Collaborate(ctx, tm.ID, "", tc.key, store.CollaborationRequest{Approval: tc.mode, MemberIDs: ids[:1], Body: "high-risk-fixture", Prepared: prepared, VerifiedRevision: tm.Revision}, cfg.GrantKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompted := false
+		for {
+			j, e := st.Job(ctx, job)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if j.Status == team.StatusWaitingInput && j.Decision == "" {
+				if prompted || tc.decision == "" || !strings.Contains(j.Permission, `"risk":"high"`) || !strings.Contains(j.Permission, "remember_team") {
+					t.Fatalf("%s unexpected prompt %.700s", tc.key, j.Permission)
+				}
+				if _, err = st.Decide(ctx, j.ID, tc.decision, j.ApprovalVersion); err != nil {
+					t.Fatal(err)
+				}
+				prompted = true
+			}
+			if team.Terminal(j.Status) || j.Status == team.StatusBlocked {
+				if j.Status != team.StatusCompleted || j.Result == nil || !strings.Contains(*j.Result, "Reviewed command completed") || prompted != (tc.decision != "") {
+					t.Fatalf("%s: %s prompted=%v %s", tc.key, j.Status, prompted, j.Error)
+				}
+				t.Logf("%s: %s prompted=%v", tc.key, tc.mode, prompted)
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(80 * time.Millisecond):
+			}
 		}
 	}
 }

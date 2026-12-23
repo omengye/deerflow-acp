@@ -622,7 +622,7 @@ func TestApprovalWaitsForTheUsersDecision(t *testing.T) {
 }
 
 func TestPolicyCeilingSurvivesCoordinatorRestart(t *testing.T) {
-	for _, override := range []string{"", config.PermissionAlways} {
+	for _, override := range []string{"", config.PermissionFull} {
 		name := override
 		if name == "" {
 			name = "inherit"
@@ -650,7 +650,7 @@ func TestPolicyCeilingSurvivesCoordinatorRestart(t *testing.T) {
 			h.start()
 			j := h.waitJob(h.sendEdit("A", "check policy", "report.md").ID, status(team.StatusWaitingInput))
 			h.stop()
-			sc, err := h.store.ObserveCeiling(ctx, j.ScopeID, config.PermissionAlways)
+			sc, err := h.store.ObserveCeiling(ctx, j.ScopeID, config.PermissionFull)
 			if err != nil || sc.Ceiling != config.PermissionAsk || sc.Member.Permission != override {
 				t.Fatalf("ask not preserved: %q %q %v", sc.Ceiling, sc.Member.Permission, err)
 			}
@@ -670,7 +670,7 @@ func TestPolicyCeilingSurvivesCoordinatorRestart(t *testing.T) {
 			}
 			defer func() { h.stop(); h.store.Close() }()
 			p := h.cfg.Profiles["alpha"]
-			p.Permission = config.PermissionAlways
+			p.Permission = config.PermissionFull
 			h.cfg.Profiles["alpha"] = p
 			reopened, err := h.store.ObserveCeiling(ctx, j.ScopeID, p.Permission)
 			if err != nil || reopened.Ceiling != config.PermissionDeny || reopened.Revision != denied.Revision {
@@ -693,7 +693,7 @@ func TestPolicyCeilingSurvivesCoordinatorRestart(t *testing.T) {
 }
 
 func TestAllowAlwaysApprovesOnlyGrantedOperations(t *testing.T) {
-	h := newHarness(t, config.PermissionAlways)
+	h := newHarness(t, config.PermissionFull)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
 			r.Say(strings.Join([]string{r.Permission("write_file", "report.md"), r.Permission("edit_file", "report.md"),
@@ -713,7 +713,7 @@ func TestAllowAlwaysApprovesOnlyGrantedOperations(t *testing.T) {
 	}
 	count := 0
 	for _, e := range events {
-		if e.Kind == "allow_always" {
+		if e.Kind == "auto_approved" {
 			count++
 		}
 	}
@@ -732,9 +732,9 @@ func TestAllowAlwaysApprovesOnlyGrantedOperations(t *testing.T) {
 }
 
 func TestAllGatewayToolsFollowMemberPermissionAndTaskRevocation(t *testing.T) {
-	h := newHarness(t, config.PermissionAlways)
+	h := newHarness(t, config.PermissionFull)
 	h.cfg.MCPListen = "127.0.0.1:0"
-	h.cfg.Profiles["alpha"] = config.Profile{Name: "alpha", RemoteURL: "https://gentoo/acp", Permission: config.PermissionAlways}
+	h.cfg.Profiles["alpha"] = config.Profile{Name: "alpha", RemoteURL: "https://gentoo/acp", Permission: config.PermissionFull}
 	h.cfg.Profiles["beta"] = config.Profile{Name: "beta", RemoteURL: "https://review/acp", Permission: config.PermissionAsk}
 	resume := make(chan struct{})
 	h.daemon.Behave = func(prompt string) fakeacp.Script {
@@ -831,7 +831,7 @@ func TestPlanHandoffThroughCoordinator(t *testing.T) {
 }
 
 func TestTeamAnswerContinuesOriginalGoalWithMemberToolPermissions(t *testing.T) {
-	h := newHarness(t, config.PermissionAlways)
+	h := newHarness(t, config.PermissionFull)
 	h.daemon.Behave = func(prompt string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
 			switch {
@@ -861,7 +861,7 @@ func TestTeamAnswerContinuesOriginalGoalWithMemberToolPermissions(t *testing.T) 
 		}
 	}
 	ctx := t.Context()
-	req := store.CollaborationRequest{Body: "查询明天气温并发到手机", MemberIDs: []string{h.a.ID, h.b.ID}, Prepared: map[string]store.Prepared{
+	req := store.CollaborationRequest{Approval: "full_access", Body: "查询明天气温并发到手机", MemberIDs: []string{h.a.ID, h.b.ID}, Prepared: map[string]store.Prepared{
 		h.a.ID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: h.a.ID, WebTools: []string{"web_search"}}}},
 		h.b.ID: {Work: acp.Resolution{RoleGrant: &team.Grant{MemberID: h.b.ID, ExtraTools: []string{"messages/notify"}}}},
 	}}
@@ -876,7 +876,7 @@ func TestTeamAnswerContinuesOriginalGoalWithMemberToolPermissions(t *testing.T) 
 		t.Fatal(err)
 	}
 	done := h.waitTurn(root, 2, "completed")
-	if len(done.Steps) != 2 || result(*done.Steps[0].Task.Answer) != "weather:allow" || result(*done.Steps[1].Task.Answer) != "notify:allow" {
+	if done.Approval != "full_access" || len(done.Steps) != 2 || result(*done.Steps[0].Task.Answer) != "weather:allow" || result(*done.Steps[1].Task.Answer) != "notify:allow" {
 		t.Fatalf("unexpected member results: %+v", done.Steps)
 	}
 }
@@ -1047,7 +1047,7 @@ func TestReviewTasksRejectToolRequests(t *testing.T) {
 // a renamed team tool is still allowed, and another server's tool that
 // happens to carry a team tool's name is not.
 func TestTeamToolsAreRecognizedByMCPOrigin(t *testing.T) {
-	h := newHarness(t, config.PermissionAsk)
+	h := newHarness(t, config.PermissionAuto)
 	h.daemon.Behave = func(string) fakeacp.Script {
 		return func(r *fakeacp.Run) string {
 			team := r.MCPPermission("mcp_renamed_read_team_context", "agent-team", "read_team_context")
@@ -1628,8 +1628,8 @@ func TestRemoteHTTPMCPDelegationAndErrorHint(t *testing.T) {
 		MaxActive: 4,
 		MCPListen: "127.0.0.1:0",
 		Profiles: map[string]config.Profile{
-			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RemoteURL: "https://host-a.example/acp", Permission: config.PermissionAlways},
-			"beta":  {Name: "beta", Bridge: "/opt/bridge", RemoteURL: "https://host-b.example/acp", Permission: config.PermissionAlways},
+			"alpha": {Name: "alpha", Bridge: "/opt/bridge", RemoteURL: "https://host-a.example/acp", Permission: config.PermissionFull},
+			"beta":  {Name: "beta", Bridge: "/opt/bridge", RemoteURL: "https://host-b.example/acp", Permission: config.PermissionFull},
 			"gamma": {Name: "gamma", Bridge: "/opt/bridge", RemoteURL: "https://host-c.example/acp", Permission: config.PermissionDeny},
 		},
 	}

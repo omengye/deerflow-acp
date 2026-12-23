@@ -174,20 +174,14 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 }
 
 func channelPermissionName(mode string) string {
-	switch mode {
-	case harness.ApprovalAllowAlways:
-		return "Full Access"
-	case harness.ApprovalReadOnly:
-		return "只读"
-	default:
-		return "跟随全局/确认模式"
-	}
+	return channels.ApprovalLabel(mode)
 }
 
 const channelResumePermissionNotice = "当前权限不允许恢复这个任务的原始授权。可用 /stop 取消后重新提问，或 /new 开始新会话。"
 
 func channelResumeAllowed(session harness.Session, approval string) bool {
-	return approval != harness.ApprovalReadOnly && (session.ApprovalMode != harness.ApprovalAllowAlways || approval == harness.ApprovalAllowAlways)
+	mode, ro := channels.SplitApproval(approval)
+	return (!ro || session.IsReadOnly()) && harness.ValidApproval(session.ApprovalMode) && harness.LimitApproval(mode, session.ApprovalMode) == session.ApprovalMode
 }
 
 func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harness.Session, state harness.ExecutionState, approval string) (text, confirmationCode string, err error) {
@@ -272,7 +266,7 @@ func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harne
 }
 
 func channelAutoApproves(session harness.Session, approval string, request harness.PermissionRequest) bool {
-	return request.ToolName != "" && approval == harness.ApprovalAllowAlways && !harness.ExplicitApprovalForSession(session, request)
+	return request.ToolName != "" && session.Mode != "plan" && !session.IsReadOnly() && session.ApprovalMode == harness.ApprovalFullAccess && approval == harness.ApprovalFullAccess
 }
 
 func channelConfirmationReview(p harness.PermissionRequest) (string, bool) {

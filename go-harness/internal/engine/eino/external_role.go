@@ -56,7 +56,7 @@ func (e *Engine) externalRoleAgent(ctx context.Context, name string, job *Extern
 		sink: resources.sink, io: lifecycle, budget: resources.budget, policy: policy, disallowSecrets: true,
 		permissionMode: e.config.PermissionMode, trusted: map[string]bool{toolName: true}, protected: map[string]bool{toolName: e.config.PermissionMode.RequiresToolPermission(toolName, true)},
 		permissionRules: e.config.PermissionRules, workspace: session.CWD,
-		teamControlled: session.TeamControlled(), readOnly: session.Mode == "plan" || session.ApprovalMode == harness.ApprovalReadOnly,
+		teamControlled: session.TeamControlled(), readOnly: session.Mode == "plan" || session.IsReadOnly(),
 		permissions: resources.permissions, externalRole: job,
 	}
 	return adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{

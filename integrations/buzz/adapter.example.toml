@@ -45,10 +45,9 @@ args = []
 workspace = "D:/ACP/workspace"
 timeout_seconds = 120
 prompt_timeout_seconds = 0
-# deny cancels ordinary tool permission requests. allow_once permits them only
-# for allowed_pubkeys / owner attestation. Native schedule_read is read-only;
-# schedule_manage follows the separate local schedule_full_access grant.
-permission_policy = "deny"
+# Choose ask, auto or full_access. Public profiles must use ask. The adapter
+# has no interactive review UI and will decline outstanding approval requests.
+permission_policy = "auto"
 # Local authorization for persistent Full Access schedules. Independent of
 # one-off tool approval; requires explicit allowed_pubkeys, never public access.
 schedule_full_access = false

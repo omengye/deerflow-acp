@@ -132,7 +132,7 @@ func TestSecretPlaceholdersReachOnlyTheTool(t *testing.T) {
 		{"deleted", "mcp_plain", `{"query":"{{secret:SHORT_LIVED}}"}`},
 	})
 	store := einosession.NewInMemoryStore[*schema.Message](nil)
-	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, Secrets: v, PermissionMode: harness.PermissionModeDangerous,
+	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", SessionStore: store, Secrets: v, PermissionMode: harness.PermissionModeAuto,
 		ToolFactory: func(context.Context, harness.RunRequest) ([]tool.BaseTool, func() error, error) {
 			return []tool.BaseTool{placeholderInvokeTool{plain}, placeholderStreamTool{stream}, placeholderRichTool{rich}, placeholderRichStreamTool{richStream}, fetchTool, commandTool, writeTool}, nil, nil
 		}})
@@ -266,7 +266,7 @@ func TestSecretPlaceholdersWithoutVaultStayText(t *testing.T) {
 		{"external", "mcp_plain", `{"query":"{{secret:API_TOKEN}}"}`},
 		{"command", "execute", `{"command":"echo {{secret:API_TOKEN}}"}`},
 	})
-	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", PermissionMode: harness.PermissionModeOff,
+	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", PermissionMode: harness.PermissionModeFullAccess,
 		ToolFactory: func(context.Context, harness.RunRequest) ([]tool.BaseTool, func() error, error) {
 			return []tool.BaseTool{placeholderInvokeTool{external}, commandTool}, nil, nil
 		}})
@@ -302,7 +302,7 @@ func TestUntrustedCommandAndDelegationNamesNeverSubstitutePlaceholders(t *testin
 		{"acp", "invoke_acp_agent", `{"agent":"ext","prompt":"use {{secret:API_TOKEN}}"}`},
 		{"pres", "present_files", `{"paths":["{{secret:API_TOKEN}}"]}`},
 	})
-	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", Secrets: v, PermissionMode: harness.PermissionModeDangerous,
+	e := newTestEngine(t, Config{ChatModel: model, Model: "fixture", Secrets: v, PermissionMode: harness.PermissionModeAuto,
 		ToolFactory: func(context.Context, harness.RunRequest) ([]tool.BaseTool, func() error, error) {
 			return []tool.BaseTool{
 				placeholderInvokeTool{execTool}, placeholderInvokeTool{skillTool},

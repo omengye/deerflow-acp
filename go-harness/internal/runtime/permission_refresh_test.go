@@ -12,8 +12,8 @@ import (
 )
 
 func TestPermissionRefreshScopeAndRevocation(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous}
-	x := harness.Session{ID: "chat", CWD: t.TempDir(), ConfigVersion: 2, ApprovalMode: harness.ApprovalAllowAlways}
+	s := &Service{PermissionMode: harness.PermissionModeAuto}
+	x := harness.Session{ID: "chat", CWD: t.TempDir(), ConfigVersion: 2, ApprovalMode: harness.ApprovalAuto}
 	p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, ConfigVersion: 2,
 		Arguments: json.RawMessage(`{"script":"first","secret_out":true,"secrets":{"AUTH":"TOKEN","KEY":"OTHER"}}`)}
 	check := func(owner string, session harness.Session, req harness.PermissionRequest, reply, want harness.PermissionDecision, prompt bool) {
@@ -79,8 +79,8 @@ func TestPermissionRefreshScopeAndRevocation(t *testing.T) {
 }
 
 func TestPermissionRefreshCannotOverrideRestrictions(t *testing.T) {
-	s := &Service{PermissionMode: harness.PermissionModeDangerous}
-	x := harness.Session{ID: "chat", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAllowAlways}
+	s := &Service{PermissionMode: harness.PermissionModeAuto}
+	x := harness.Session{ID: "chat", CWD: t.TempDir(), ApprovalMode: harness.ApprovalAuto}
 	p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true,
 		Arguments: json.RawMessage(`{"script":"first","secret_out":true,"secrets":{"AUTH":"TOKEN"}}`)}
 	refresh := func(_ context.Context, _ harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -128,7 +128,9 @@ func TestPermissionRefreshCannotOverrideRestrictions(t *testing.T) {
 	}
 	ask := x
 	ask.ApprovalMode = harness.ApprovalAsk
-	forced(ask, p)
+	if d, err := s.executionPermission(t.Context(), "owner", ask, p, refresh); err != nil || d != harness.AllowSecretRefresh {
+		t.Fatal(d, err)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		sensitive := x
 		sensitive.CWD = home

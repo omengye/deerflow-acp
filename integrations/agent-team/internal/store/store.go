@@ -173,6 +173,10 @@ CREATE TABLE IF NOT EXISTS request_scopes(
  invalid_verdicts INTEGER NOT NULL DEFAULT 0, execution_kind TEXT NOT NULL, purpose TEXT NOT NULL, artifact TEXT NOT NULL, attempt INTEGER NOT NULL, ceiling TEXT NOT NULL DEFAULT '', binding TEXT NOT NULL DEFAULT '', connection_key TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS scopes_run ON request_scopes(run_id,member_id);
+CREATE TABLE IF NOT EXISTS team_remembered_approvals(
+ team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE, digest TEXT NOT NULL,
+ PRIMARY KEY(team_id,digest)
+);
 CREATE TABLE IF NOT EXISTS team_approvals(
  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, approval_id TEXT NOT NULL, revision INTEGER NOT NULL,
  version INTEGER NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, call_id TEXT NOT NULL, operation TEXT NOT NULL,target TEXT NOT NULL, PRIMARY KEY(job_id,approval_id)

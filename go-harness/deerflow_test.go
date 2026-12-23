@@ -141,7 +141,7 @@ func TestSDKSessionConfigurationIsAppliedAndRecovered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for key, value := range map[string]string{"model": "secondary", "approval": "read_only", "subagent": "off"} {
+	for key, value := range map[string]string{"model": "secondary", "approval": "ask", "subagent": "off"} {
 		if _, err := c.SetConfigOption(context.Background(), s.ID, key, value); err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,7 @@ func TestSDKSessionConfigurationIsAppliedAndRecovered(t *testing.T) {
 	if _, err := c.Run(context.Background(), s.ID, []harness.Content{{Type: "text", Text: "test"}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if seen.Model != "secondary" || seen.ApprovalMode != harness.ApprovalReadOnly || seen.Subagents || seen.ConfigVersion != 4 {
+	if seen.Model != "secondary" || seen.ApprovalMode != harness.ApprovalAsk || seen.Subagents || seen.ConfigVersion != 4 {
 		t.Fatalf("engine session=%+v", seen)
 	}
 	if err := c.Close(); err != nil {

@@ -87,7 +87,7 @@ fn desktop_preset_native_workflow() -> Result<()> {
         .iter()
         .find(|p| p.name == "desktop")
         .context("no desktop node")?;
-    let auto = node.permission == "allow_always";
+    let auto = matches!(node.permission.as_str(), "auto" | "full_access");
     ensure!(auto || node.permission == "ask", "unknown node limit");
     let count = super::client::PROBES.with(|n| n.get());
     ensure!(profiles.iter().all(|p| !p.connection_revision.is_empty()));
@@ -126,7 +126,7 @@ fn desktop_preset_native_workflow() -> Result<()> {
                 Some(node.permission.as_str())
             );
             if auto {
-                assert_eq!(m.permission, "allow_always");
+                assert!(m.permission.is_empty());
             }
         }
         ensure!(
@@ -154,6 +154,7 @@ fn desktop_preset_native_workflow() -> Result<()> {
             }
             let body = format!("single-{operation}-{reject}");
             let request = Collaboration {
+                approval: node.permission.clone(),
                 expected_profiles: [(node.name.clone(), node.connection_revision.clone())].into(),
                 member_ids: vec![member.id.clone()],
                 body: body.clone(),
@@ -243,6 +244,7 @@ fn desktop_preset_native_workflow() -> Result<()> {
                 ids.retain(|id| id != &lead.id)
             }
             let request = Collaboration {
+                approval: node.permission.clone(),
                 expected_profiles: [(node.name.clone(), node.connection_revision.clone())].into(),
                 member_ids: ids.clone(),
                 body: body.into(),
@@ -300,14 +302,24 @@ fn desktop_preset_native_workflow() -> Result<()> {
                                 .iter()
                                 .find(|o| o.kind == "allow_once")
                                 .context("no single approval")?;
+                            ensure!(!auto, "automatic turn requested confirmation");
+                            let operation = perm.approval["operation"].as_str().unwrap_or_default();
+                            let effect =
+                                matches!(operation, "str_replace" | "web_search" | "write_file");
                             ensure!(
-                                matches!(
-                                    perm.approval["operation"].as_str(),
-                                    Some("str_replace" | "web_search" | "write_file")
-                                ),
-                                "unexpected operation"
+                                effect
+                                    || operation == "read_file"
+                                    || matches!(
+                                        perm.approval["mcpTool"].as_str(),
+                                        Some(
+                                            "read_team_context"
+                                                | "read_team_result"
+                                                | "submit_verdict"
+                                        )
+                                    ),
+                                "unexpected operation {operation}"
                             );
-                            if body == "1B-rework" {
+                            if effect && body == "1B-rework" {
                                 assert_eq!(
                                     std::fs::read_to_string(&artifact)?,
                                     if count == 0 { "total 41" } else { "total 42" }
@@ -319,7 +331,7 @@ fn desktop_preset_native_workflow() -> Result<()> {
                                 Some(&opt.option_id),
                                 false,
                             )?;
-                            count += 1;
+                            count += usize::from(effect);
                         }
                     }
                 }
@@ -699,6 +711,7 @@ fn desktop_gateway_recovery() -> Result<()> {
     let writer = cli.show_team(&team.id)?.members.remove(0);
     for i in 0..2 {
         let request = Collaboration {
+            approval: "auto".into(),
             expected_profiles: Default::default(),
             member_ids: vec![writer.id.clone()],
             body: "restart-write".into(),

@@ -257,7 +257,7 @@ fn team_keyboard_native(cx: &mut gpui::TestAppContext) {
             );
         }
     }
-    for selector in ["team-mode", "team-workspace"] {
+    for selector in ["team-mode", "team-approval", "team-workspace"] {
         let anchor = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(anchor, MouseButton::Left, gpui::Modifiers::none());
         cx.run_until_parked();
@@ -375,7 +375,16 @@ fn team_keyboard_native(cx: &mut gpui::TestAppContext) {
                     })
                 });
                 cx.run_until_parked();
-                cx.simulate_keystrokes(if reject { "tab tab" } else { "tab" });
+                // The remembered approval sits between Allow once and Reject.
+                assert_eq!(
+                    prompt
+                        .options
+                        .iter()
+                        .map(|o| o.kind.as_str())
+                        .collect::<Vec<_>>(),
+                    ["allow_once", "remember_team"]
+                );
+                cx.simulate_keystrokes(if reject { "tab tab tab" } else { "tab" });
                 #[cfg(target_os = "windows")]
                 {
                     let allow = prompt

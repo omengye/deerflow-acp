@@ -180,7 +180,7 @@ func (s *Service) ResolveTeam(cwd string, in TeamSelection) (harness.Session, er
 	if in.Seat == "" {
 		in.Seat = "worker"
 	}
-	if !slices.Contains([]string{"worker", "lead", "reviewer"}, in.Seat) || !slices.Contains([]string{"work", "coordinate"}, in.Kind) || !slices.Contains([]string{"deny", "ask", "allow_always"}, in.Permission) {
+	if !slices.Contains([]string{"worker", "lead", "reviewer"}, in.Seat) || !slices.Contains([]string{"work", "coordinate"}, in.Kind) || !slices.Contains([]string{"deny", "ask", "auto", "full_access"}, in.Permission) {
 		return x, executionInvalid("invalid team selection")
 	}
 	if in.Inherit {

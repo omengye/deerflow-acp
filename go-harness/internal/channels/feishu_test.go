@@ -275,8 +275,8 @@ func TestFeishuScheduledDeliveryBlockedByBindingChange(t *testing.T) {
 			m, i := feishuFixture(t)
 			workspace := i.cfg.Workspace
 			i.cfg.ActiveSinceMS = 1
-			i.cfg.Approval = harness.ApprovalAllowAlways
-			i.cfg.FullAccess = &FullAccessGrant{Account: i.auth.Account, Owner: i.auth.Owner, Workspace: workspace, GrantedAt: 7}
+			i.cfg.Approval = harness.ApprovalFullAccess
+			i.cfg.FullAccess = &FullAccessGrant{Account: i.auth.Account, Owner: i.auth.Owner, Workspace: workspace, ID: "7"}
 			if err := m.persist(ctx, i); err != nil {
 				t.Fatal(err)
 			}
@@ -320,7 +320,7 @@ func TestFeishuScheduledDeliveryBlockedByBindingChange(t *testing.T) {
 					_, err = m.Configure(ctx, i.id, i.revision, workspace, nil, true)
 				}
 			case "replaced grant":
-				i.cfg.FullAccess.GrantedAt++
+				i.cfg.FullAccess.ID = "replacement"
 				err = m.persist(ctx, i)
 			}
 			if err != nil {
@@ -446,8 +446,8 @@ func TestFeishuDisableReenablePreservesScheduledDelivery(t *testing.T) {
 	workspace := i.cfg.Workspace
 	i.cfg.ActiveSinceMS = 1
 	i.cfg.BindingEpoch = 1
-	i.cfg.Approval = harness.ApprovalAllowAlways
-	i.cfg.FullAccess = &FullAccessGrant{Account: i.auth.Account, Owner: i.auth.Owner, Workspace: workspace, GrantedAt: 7}
+	i.cfg.Approval = harness.ApprovalFullAccess
+	i.cfg.FullAccess = &FullAccessGrant{Account: i.auth.Account, Owner: i.auth.Owner, Workspace: workspace, ID: "7"}
 	if err := m.persist(ctx, i); err != nil {
 		t.Fatal(err)
 	}

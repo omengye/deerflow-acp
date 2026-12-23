@@ -186,7 +186,12 @@ type PermissionRequest struct {
 	CanRefreshSecrets bool `json:"-"`
 	// Offered only on eligible foreground requests from the local desktop.
 	CanRememberWorkspace bool `json:"-"`
-	RequiresHuman        bool `json:"requiresHuman,omitempty"`
+	// Risk is computed by the execution host after argument preparation.
+	// It is only sent to the coordinator, never accepted from model inputs.
+	Risk string `json:"-"`
+	// Team approvals are persisted by the coordinator, never by the member.
+	TeamCanRemember bool `json:"-"`
+	RequiresHuman   bool `json:"requiresHuman,omitempty"`
 }
 
 type PermissionDecision string

@@ -42,33 +42,24 @@ func (c *Client) unattendedWithEvents(ctx context.Context, existing, workspace, 
 	if err != nil {
 		return out, nil, err
 	}
-	out.SessionID = x.ID
-	if _, scheduled := ctx.Value(scheduledRunKey{}).(bool); scheduled {
-		if err = c.bindScheduleSource(ctx, x.ID, automation.Source{Kind: "scheduled", Workspace: workspace}); err != nil {
-			return out, nil, err
-		}
-	} else if d, ok := channels.DispatchFromContext(ctx); ok {
-		if err = c.bindScheduleSource(ctx, x.ID, c.channels.ScheduleSource(d, x.ID)); err != nil {
-			return out, nil, err
-		}
-	}
-	if err = bind(x.ID); err != nil {
-		return out, nil, err
-	}
+	// An open checkpoint retains its original source and approval decision.
 	if existing != "" {
 		state, stateErr := c.service.Execution(ctx, owner, x.ID, "")
 		if stateErr != nil && !errors.Is(stateErr, harness.ErrNotFound) {
 			return out, nil, stateErr
 		}
 		if stateErr == nil && (state.Status == harness.ExecutionWaitingInput || state.Status == harness.ExecutionSuspending || state.Status == harness.ExecutionResuming) {
+			out.SessionID = x.ID
 			out.Status = "needs_attention"
-			return out, &state, nil
+			return out, &state, bind(x.ID)
 		}
 	}
-	if approval == "" {
-		approval = harness.ApprovalReadOnly
+	// Do not publish a session with the desktop's default permissions.
+	if err = c.setAutomationApproval(ctx, owner, x, approval); err != nil {
+		return out, nil, err
 	}
-	if _, err = c.service.SetConfigOption(ctx, owner, x.ID, "approval", approval); err != nil {
+	out.SessionID = x.ID
+	if err = bind(x.ID); err != nil {
 		return out, nil, err
 	}
 	var mu sync.Mutex
@@ -88,13 +79,10 @@ func (c *Client) unattendedWithEvents(ctx context.Context, existing, workspace, 
 		}
 		return nil
 	}
-	var approve harness.PermissionHandler
-	if approval == harness.ApprovalGlobal || observe != nil {
-		// The runtime applies global policy first. Leave remaining native
-		// permission intents pending for desktop review, never auto-reject them.
-		approve = func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
-			return harness.PermissionCancelled, nil
-		}
+	// Suspend for desktop review on an unremembered request. A missing
+	// handler would reject the operation and lose the resumable checkpoint.
+	approve := func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+		return harness.PermissionCancelled, nil
 	}
 	channels.StartFeedback(ctx)
 	ctx = c.withChannelRunAdmission(ctx)
@@ -125,7 +113,7 @@ func (c *Client) withChannelRunAdmission(ctx context.Context) context.Context {
 func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 	var err error
 	c.scheduler, err = automation.New(ctx, c.store.DB(), func(ctx context.Context, spec automation.Spec, bind func(string) error) (automation.Outcome, error) {
-		ctx = context.WithValue(ctx, scheduledRunKey{}, true)
+		ctx = context.WithValue(ctx, scheduledRunKey{}, spec.ID)
 		if spec.Source != nil {
 			if err := c.authorizeScheduleSource(ctx, *spec.Source, true); err != nil {
 				return automation.Outcome{}, err
@@ -140,6 +128,7 @@ func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	c.channels.DefaultApproval = cfg.PermissionMode
 	c.channels.ResolveImage = c.channelImage
 	c.channels.Continue = c.continueChannelRun
 	if err = c.channels.EnsureBundled(ctx); err != nil {
@@ -148,6 +137,7 @@ func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 	if err = c.channels.MigrateWeChat(ctx, channels.Config{Enabled: cfg.WeChat.Enabled, Workspace: cfg.WeChat.Workspace, LegacyAllowed: cfg.WeChat.AllowedUsers, LegacyApproval: cfg.WeChat.Approval}); err != nil {
 		return err
 	}
+	c.scheduler.DefaultApproval = cfg.PermissionMode
 	c.scheduler.NotifyTx = c.enqueueScheduleNotification
 	c.scheduler.Maintenance = c.pruneScheduleSources
 	c.scheduler.Start(context.Background())
@@ -398,4 +388,64 @@ func scheduleManagementError(err error) error {
 		return err
 	}
 	return &localhost.ManagementError{Code: code, Message: err.Error()}
+}
+
+func (c *Client) setAutomationApproval(ctx context.Context, owner string, x harness.Session, approval string) error {
+	mode, ro := channels.SplitApproval(approval)
+	scope := "task:" + x.ID
+	var source automation.Source
+	if scheduled, ok := ctx.Value(scheduledRunKey{}).(string); ok {
+		scope = "schedule:" + scheduled
+		source = automation.Source{Kind: "scheduled", Workspace: x.CWD}
+	} else if d, ok := channels.DispatchFromContext(ctx); ok {
+		var err error
+		scope, err = c.channels.ApprovalScope(d)
+		if err != nil {
+			return err
+		}
+		source = c.channels.ScheduleSource(d, x.ID)
+		if mode != harness.ApprovalFullAccess || ro {
+			source.Grant = ""
+		}
+	}
+	if err := c.service.SetAutomationApproval(ctx, owner, x.ID, scope, mode, ro); err != nil {
+		return err
+	}
+	if source.Kind != "" {
+		return c.bindScheduleSource(ctx, x.ID, source)
+	}
+	return nil
+}
+
+// Check at admission, resume, and again inside each tool dispatch. Reusing
+// the original session must not preserve a revoked source grant.
+func checkAutomationTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
+	if id, ok := strings.CutPrefix(x.AutomationScope, "schedule:"); ok {
+		var raw []byte
+		if err := tx.QueryRowContext(ctx, "SELECT spec FROM harness_schedules WHERE id=?", id).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return harness.ErrPermissionDenied
+			}
+			return err
+		}
+		var spec automation.Spec
+		if json.Unmarshal(raw, &spec) != nil || spec.ID != id || spec.Approval != x.ApprovalMode || spec.Workspace != x.CWD {
+			return harness.ErrPermissionDenied
+		}
+		if spec.Source == nil || spec.Source.Kind == "desktop" {
+			return nil
+		}
+		switch spec.Source.Kind {
+		case "scheduled", "untrusted":
+			return harness.ErrPermissionDenied
+		case "buzz":
+			return authorizeBuzzSchedule(ctx, tx, *spec.Source, true)
+		default:
+			return channels.CheckScheduleTx(ctx, tx, *spec.Source)
+		}
+	}
+	if x.AutomationScope == "task:"+x.ID {
+		return nil
+	}
+	return channels.CheckScopeTx(ctx, tx, x)
 }

@@ -74,7 +74,7 @@ impl Waku {
         {
             return;
         }
-        if mode == "allow_always" && self.channel_settings.confirm != Some(Confirmation::FullAccess)
+        if mode == "full_access" && self.channel_settings.confirm != Some(Confirmation::FullAccess)
         {
             self.channel_settings.confirm = Some(Confirmation::FullAccess);
             cx.notify();
@@ -83,7 +83,7 @@ impl Waku {
         self.channel_settings.confirm = None;
         self.channel_request(
             json!({"operation":"channel.permissions","id":self.channel_settings.selected,
-            "revision":item["revision"],"approval":mode}),
+            "revision":item["revision"],"approval":mode,"read_only":item["read_only"] == true}),
             cx,
         );
     }
@@ -146,7 +146,7 @@ impl Waku {
                     Confirmation::Logout => {
                         this.channel_request(json!({"operation":"channel.logout","id":id}), cx)
                     }
-                    Confirmation::FullAccess => this.set_channel_permission("allow_always", cx),
+                    Confirmation::FullAccess => this.set_channel_permission("full_access", cx),
                     Confirmation::CancelLogin => this
                         .channel_request(json!({"operation":"channel.login.cancel","id":id}), cx),
                     Confirmation::Discard => {
@@ -723,14 +723,9 @@ impl Waku {
         let dirty = self.channel_has_draft(cx);
         let disabled = s.busy() || item["bound"] != true || dirty || s.login_pending();
         let mut actions = line();
-        for (mode, label) in [
-            ("global", crate::i18n::label("deerflow.channels.global")),
-            (
-                "read_only",
-                crate::i18n::label("deerflow.channels.read_only"),
-            ),
-            ("allow_always", "Full Access"),
-        ] {
+        for choice in RuntimeMode::DEERFLOW_MODES {
+            let mode = choice.deerflow_approval().unwrap();
+            let label = crate::app::deerflow_approval::mode_label(choice);
             let active = item["bound"] == true && item["approval"] == mode;
             actions = actions.child(df_button(
                 SharedString::from(format!("channel-permission-{mode}")),
@@ -746,18 +741,25 @@ impl Waku {
                 move |this, _, cx| this.set_channel_permission(mode, cx),
             ));
         }
-        let mut access = section(theme).child(
-            line()
-                .justify_between()
-                .child(heading(crate::i18n::label("deerflow.channels.policy")))
-                .child(actions),
-        );
-        if item["legacy_policy"] == true {
-            access = access.child(hint(
-                theme,
-                crate::i18n::label("deerflow.channels.legacy_policy"),
-            ));
-        }
+        let read_only = item["read_only"] == true;
+        let mut access = section(theme)
+            .child(heading(crate::i18n::label("deerflow.channels.policy")))
+            .child(actions.flex_wrap())
+            .when_some(item["approval_ceiling"].as_str().and_then(RuntimeMode::from_deerflow_approval), |d, mode| {
+                d.child(tr!("deerflow.channels.ceiling", mode = crate::app::deerflow_approval::mode_label(mode)))
+            })
+            .child(line().child(df_button(
+                "channel-read-only",
+                line().when(read_only, |d| d.child(icon("icons/check.svg", 12., theme.accent)))
+                    .child(crate::i18n::label("deerflow.channels.read_only")),
+                disabled, read_only, theme, cx, move |this, _, cx| {
+                    let item = this.channel_settings.current();
+                    this.channel_settings.confirm = None;
+                    this.channel_request(json!({"operation":"channel.permissions","id":this.channel_settings.selected,
+                        "revision":item["revision"],"approval":item["approval"],"read_only":!read_only, "restriction_only":true}),cx);
+                },
+            )))
+            .child(hint(theme, crate::i18n::label("deerflow.channels.read_only_hint")));
         if s.confirm == Some(Confirmation::FullAccess) {
             access =
                 access.child(self.render_channel_confirmation(Confirmation::FullAccess, theme, cx));
@@ -766,7 +768,7 @@ impl Waku {
             "deerflow.channels.link_first"
         } else if dirty {
             "deerflow.channels.save_first"
-        } else if item["full_access_authorized"] == true || item["approval"] == "allow_always" {
+        } else if item["full_access_authorized"] == true || item["approval"] == "full_access" {
             "deerflow.channels.grant_hint"
         } else {
             "deerflow.channels.hint"

@@ -63,7 +63,7 @@ func TestMCPParallelBatchReopen(t *testing.T) {
 					t.Fatal(err)
 				}
 				e := newTestEngine(t, Config{Model: "fixture", ChatModel: model, MaxIterations: 3, SessionStore: f.store, CheckpointStore: f.store, Budget: f.limits, BudgetLedger: f.ledger,
-					PermissionMode: harness.PermissionModeOff, PermissionRules: harness.PermissionRuleSet{{Tool: "mcp:fixture/b", Action: harness.PermissionActionAsk}},
+					PermissionMode: harness.PermissionModeFullAccess, PermissionRules: harness.PermissionRuleSet{{Tool: "mcp:fixture/b", Action: harness.PermissionActionAsk}},
 					ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
 						return RunExtensions{MCP: lease, MCPExposure: "auto"}, nil
 					}})
