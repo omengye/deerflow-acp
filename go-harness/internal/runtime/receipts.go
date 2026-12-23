@@ -90,6 +90,10 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 		if err != nil {
 			return e, err
 		}
+		if err = startPermissionAudit(ctx, tx, e, backgroundGoverned, now); err != nil {
+			return e, err
+		}
+		e.PermissionTrace = nil
 	} else {
 		receipt, err = readReceipt(ctx, tx, e.SessionID, e.RunID, e.ToolCallID)
 		if err != nil {
@@ -105,8 +109,16 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 		}
 		if governed {
 			grant, hasGrant := attempt.grants[e.ToolCallID]
-			consume := hasGrant && (e.Kind == "tool_execute" || e.Kind == "tool_end" && e.Status == "failed" && receipt.State == harness.ReceiptPending && (grant.Decision == harness.RejectOnce || grant.Decision == harness.RejectAlways))
-			if consume {
+			endsPending := e.Kind == "tool_end" && e.Status == "failed" && receipt.State == harness.ReceiptPending
+			// A pending receipt cannot have dispatched. If a host check stops
+			// an approved call, close its intent with the terminal receipt so
+			// the next checkpoint covers only the remaining interruptions.
+			if hasGrant && endsPending &&
+				(grant.Decision == harness.AllowOnce || grant.Decision == harness.AllowAlways || grant.Decision == harness.AllowSecretRefresh) {
+				if err = s.cancelUndispatchedGrantTx(ctx, tx, attempt.lease, grant, attempt.requests[e.ToolCallID]); err != nil {
+					return e, err
+				}
+			} else if hasGrant && (e.Kind == "tool_execute" || endsPending) {
 				decision, err := s.ConsumePermissionGrantTx(ctx, tx, attempt.lease, grant, attempt.requests[e.ToolCallID])
 				if err != nil {
 					return e, err
@@ -248,10 +260,19 @@ func writeReceipt(ctx context.Context, tx *sql.Tx, r harness.ToolReceipt) error 
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE harness_tool_receipts SET state=?,version=?,receipt=? WHERE run_id=? AND tool_call_id=?`, r.State, r.Version, data, r.RunID, r.ToolCallID)
-	return err
+	if err != nil {
+		return err
+	}
+	return auditReceiptTx(ctx, tx, r)
 }
 
 func appendEventTx(ctx context.Context, tx *sql.Tx, e harness.RunEvent) (harness.RunEvent, error) {
+	if auditDelegationEvent(e.Kind) && e.ToolCallID != "" {
+		if err := auditDelegationTx(ctx, tx, e); err != nil {
+			return e, err
+		}
+		e.PermissionTrace = nil
+	}
 	data, err := json.Marshal(e)
 	if err != nil {
 		return e, err

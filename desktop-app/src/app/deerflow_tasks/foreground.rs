@@ -11,6 +11,7 @@ pub(super) struct ForegroundRecovery {
     lookup_error: Option<String>,
     cancel_error: Option<String>,
     next_status_poll: Option<Instant>,
+    pub(super) confirming_cleanup: bool,
 }
 
 impl ForegroundRecovery {
@@ -34,6 +35,7 @@ impl ForegroundRecovery {
         self.initial_lookup_complete = false;
         self.lookup_error = None;
         self.next_status_poll = None;
+        self.confirming_cleanup = false;
     }
 
     fn awaiting_initial_state(&self, has_saved_session: bool) -> bool {
@@ -65,6 +67,7 @@ impl ForegroundRecovery {
             self.cancel_error = None;
         }
         let transitioning = matches!(state.status.as_str(), "running" | "resuming" | "suspending");
+        self.confirming_cleanup &= transitioning;
         self.next_status_poll = transitioning.then(|| Instant::now() + Duration::from_secs(2));
         self.waiting = (transitioning
             || state.status == "waiting_input"
@@ -80,6 +83,7 @@ impl ForegroundRecovery {
             self.next_status_poll = (code == "execution_cleanup_pending")
                 .then(|| Instant::now() + Duration::from_secs(2));
             if code == "no_execution" {
+                self.confirming_cleanup = false;
                 self.initial_lookup_complete = true;
                 self.waiting = None;
                 self.lookup_error = None;
@@ -116,7 +120,8 @@ impl TaskBrowser {
     ) -> bool {
         // Cleanup can release its in-memory admission fence after the last
         // committed execution event. Keep the bounded retry for that response.
-        let retry_due = (!self.capabilities.status_updates || self.foreground.lookup_error.is_some())
+        let retry_due = (!self.capabilities.status_updates || self.foreground.lookup_error.is_some()
+            || self.foreground.confirming_cleanup)
             && self.foreground.next_status_poll.is_some_and(|due| Instant::now() >= due);
         (self.foreground.refresh_needed || retry_due)
             && self.capabilities.executions
@@ -164,6 +169,43 @@ impl TaskBrowser {
             })
         }
     }
+}
+
+// Only a validated discovery response may replace the app's own last failure
+// notice. An older task, user message or partial model answer is never a target.
+pub(super) fn settle_cleanup_notice(chat: &mut AgentSession, execution: &Execution) -> bool {
+    use waku_client::Diagnostic;
+    if chat.provider != ProviderKind::DeerFlow
+        || chat.is_busy()
+        || !matches!(&chat.provider_cursor, Some(ProviderResumeCursor::DeerFlow { session_id }) if session_id == &execution.session_id)
+    {
+        return false;
+    }
+    let (Some(turn), Some(message)) = (chat.turns.last_mut(), chat.messages.last_mut()) else {
+        return false;
+    };
+    let Some(target) = &turn.pending_cleanup else { return false };
+    if turn.status != TurnStatus::Failed || target.run_id != execution.run_id
+        || target.version > execution.version || message.turn_id != Some(turn.id)
+        || message.role != MessageRole::Assistant || message.streaming
+        || Diagnostic::from_legacy(&message.content) != Some(Diagnostic::CleanupPending)
+    {
+        return false;
+    }
+    let Some(diagnostic) = Diagnostic::cleanup_outcome(&execution.status) else {
+        return false;
+    };
+    if matches!(diagnostic, Diagnostic::Stopped | Diagnostic::CleanupCompleted) {
+        turn.status = if diagnostic == Diagnostic::Stopped {
+            TurnStatus::Interrupted
+        } else {
+            TurnStatus::Completed
+        };
+        chat.status = SessionStatus::Idle;
+    }
+    message.content = diagnostic.localized();
+    turn.pending_cleanup = None;
+    true
 }
 
 impl Waku {
@@ -356,6 +398,72 @@ mod tests {
             blocked_reason: String::new(),
             waiting_tasks: vec![],
         }
+    }
+
+    #[test]
+    fn cleanup_discovery_only_updates_the_matching_failed_turn() {
+        use waku_client::Diagnostic;
+        let mut chat = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+        chat.provider_cursor = Some(ProviderResumeCursor::DeerFlow { session_id: "session".into() });
+        chat.begin_turn("test");
+        chat.push_message(MessageRole::Assistant, "partial response");
+        let notice = chat.push_message(MessageRole::Assistant, Diagnostic::CleanupPending.render("en"));
+        chat.turns.last_mut().unwrap().pending_cleanup = Some(Box::new(
+            waku_protocol::deerflow_tasks::ExecutionReference {
+                run_id: "run".into(), version: 8, status: "suspending".into(), resumable: false,
+            },
+        ));
+        chat.finish_active_turn(TurnStatus::Failed);
+        chat.status = SessionStatus::Failed;
+        let mut chat: AgentSession = serde_json::from_slice(&serde_json::to_vec(&chat).unwrap()).unwrap();
+        let mut reply = state("run", 9);
+        reply.status = "failed".into();
+        reply.blocked_reason = "internal path, never display".into();
+        for (session_id, run, version, status) in [
+            ("other", "run", 9, "failed"), ("session", "other", 9, "failed"),
+            ("session", "run", 7, "failed"), ("session", "run", 8, "suspending"),
+        ] {
+            let mut stale = state(run, version);
+            stale.session_id = session_id.into();
+            stale.status = status.into();
+            assert!(!settle_cleanup_notice(&mut chat, &stale));
+        }
+        let mut later = chat.clone();
+        later.begin_turn("new prompt");
+        assert!(!settle_cleanup_notice(&mut later, &reply));
+        let mut edited = chat.clone();
+        edited.messages.last_mut().unwrap().content = "provider reply".into();
+        assert!(!settle_cleanup_notice(&mut edited, &reply));
+        for (status, expected) in [
+            ("failed", Diagnostic::CleanupFailed), ("cancelled", Diagnostic::Stopped),
+            ("completed", Diagnostic::CleanupCompleted), ("waiting_input", Diagnostic::WaitingInput),
+            ("needs_reconciliation", Diagnostic::UnsafeEnd),
+        ] {
+            let mut current = chat.clone();
+            reply.status = status.into();
+            assert!(settle_cleanup_notice(&mut current, &reply));
+            assert_eq!(current.messages.len(), 3);
+            assert_eq!(current.messages[1].content, "partial response");
+            assert_eq!(current.messages[2].id, notice);
+            assert_eq!(current.messages[2].content, expected.localized());
+            assert!(!settle_cleanup_notice(&mut current, &reply));
+        }
+    }
+
+    #[test]
+    fn provisional_cleanup_polls_until_terminal_even_with_notifications() {
+        let mut b = browser();
+        b.capabilities.status_updates = true;
+        b.foreground.confirming_cleanup = true;
+        let mut reply = state("run", 9);
+        reply.status = "suspending".into();
+        b.foreground.update("session", reply.clone()).unwrap();
+        b.foreground.next_status_poll = Some(Instant::now());
+        assert!(b.foreground_lookup_due(true, || true));
+        reply.status = "failed".into();
+        b.foreground.update("session", reply).unwrap();
+        assert!(!b.foreground_lookup_due(true, || true));
+        assert!(!b.defer_queue_for_foreground());
     }
 
     #[test]

@@ -42,6 +42,7 @@ type Service struct {
 	ContinuationHostPolicies map[int]string
 	PermissionMode           harness.PermissionMode
 	PermissionRules          harness.PermissionRuleSet
+	Reviews                  *PermissionReviews
 	// Optional host callbacks for the external ACP prompt reconciliation
 	// extension. They receive the connection owner for the usual session fence.
 	ExternalPromptPending          func(context.Context, string, string, string) (harness.ExternalPromptState, error)
@@ -51,6 +52,7 @@ type Service struct {
 	modelState                     atomic.Pointer[ModelRuntimeState]
 	continuationPolicies           atomic.Pointer[ContinuationPolicies]
 	Resources                      SessionResources
+	CheckExecutionResources        func(ctx context.Context, session harness.Session, extension json.RawMessage, resourceGeneration string) error
 	BeforeResourceRelease          func(context.Context, string, string) error
 	CheckContinuationResources     func(context.Context, *sql.Tx, background.Binding, BackgroundExecutionSpec) error
 	ContinuationResourceGeneration func(context.Context, *sql.Tx, background.Binding, BackgroundExecutionSpec) (string, error)
@@ -526,12 +528,16 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		if err := s.Store.Approval(pctx, p); err != nil {
 			return harness.RejectOnce, err
 		}
-		decision, remember, err := s.choosePermission(pctx, owner, x, p, approve)
+		var choice auditChoice
+		decision, remember, err := s.choosePermission(choice.ctx(pctx), owner, x, p, s.reviewLiveHandler(req, approve))
 		if err != nil || pctx.Err() != nil {
 			decision = harness.PermissionCancelled
 		}
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(pctx), 10*time.Second)
 		defer cancel()
+		if saveErr := s.Store.auditLive(persistCtx, x, p, decision, choice, false); saveErr != nil {
+			return harness.RejectOnce, saveErr
+		}
 		if saveErr := s.Store.Decide(persistCtx, p.ID, decision); saveErr != nil {
 			return harness.RejectOnce, saveErr
 		}

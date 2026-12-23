@@ -291,7 +291,7 @@ func TestFeishuScheduledDeliveryBlockedByBindingChange(t *testing.T) {
 			if change == "replaced grant" {
 				spec.Source = &automation.Source{Kind: i.id, Account: "bot", Sender: "alice", Workspace: workspace, MessageID: msg.ID, Grant: "7"}
 			}
-			result := automation.Outcome{SessionID: "result-session", Status: "completed", Text: "private result", Images: []harness.AssetRef{{SHA256: "private-image"}}}
+			result := automation.Outcome{SessionID: "result-session", Status: "completed", Text: "private result", Attachments: []harness.AssetRef{{SHA256: "private-image"}}}
 			scheduler, err := automation.New(ctx, m.db, func(context.Context, automation.Spec, func(string) error) (automation.Outcome, error) {
 				return result, nil
 			})

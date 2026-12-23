@@ -8,7 +8,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-const workspaceReadDescription = "Read a UTF-8 text file inside the workspace. Without offset/limit the whole file is returned (at most 512 KiB). With offset (1-based line) and/or limit (lines) a line range is returned from files up to 8 MiB, with startLine, endLine and totalLines. Returns version; pass it as expected_version when writing or editing."
+const workspaceReadDescription = "Read a UTF-8 text file by workspace path or absolute document path. Without offset/limit the whole file is returned (at most 512 KiB). With offset (1-based line) and/or limit (lines) a line range is returned from files up to 8 MiB, with startLine, endLine and totalLines. Returns version; pass it as expected_version when writing or editing."
 const legacyWorkspaceReadDescription = "Read a UTF-8 text file inside the workspace, at most 512 KiB. Returns content and version; pass version as expected_version when writing or editing."
 
 // LegacyWorkspaceReadInfo recognizes only the exact host read_file schema whose

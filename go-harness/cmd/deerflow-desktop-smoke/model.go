@@ -54,10 +54,20 @@ func (f *fakeModel) planned(body obj) obj {
 	}
 	var call obj
 	text := messageText(object(messages[latest]))
+	// A prompt can plan consecutive approvals in one turn. Select the
+	// earliest marker without a result, independent of map iteration order.
+	done := map[string]bool{}
+	for _, v := range messages[latest+1:] {
+		m := object(v)
+		if m["role"] == "tool" {
+			done[str(m["tool_call_id"])] = true
+		}
+	}
+	next := len(text)
 	for marker, plan := range f.plans {
-		if strings.Contains(text, marker) {
+		if i := strings.Index(text, marker); i >= 0 && i < next && !done[str(plan["id"])] {
 			call = clone(plan)
-			break
+			next = i
 		}
 	}
 	if call == nil {
@@ -93,13 +103,6 @@ func (f *fakeModel) planned(body obj) obj {
 			}
 		}
 		if strings.HasPrefix(str(fn["name"]), "__") {
-			done := map[string]bool{}
-			for _, v := range messages[latest+1:] {
-				m := object(v)
-				if m["role"] == "tool" {
-					done[str(m["tool_call_id"])] = true
-				}
-			}
 			for _, stage := range []string{"tool_search", "mcp_discover"} {
 				id := str(call["id"]) + "_" + stage
 				if done[id] {
@@ -115,12 +118,6 @@ func (f *fakeModel) planned(body obj) obj {
 					}
 				}
 			}
-		}
-	}
-	for _, v := range messages[latest+1:] {
-		m := object(v)
-		if m["role"] == "tool" && m["tool_call_id"] == call["id"] {
-			return nil
 		}
 	}
 	for _, v := range array(body["tools"]) {

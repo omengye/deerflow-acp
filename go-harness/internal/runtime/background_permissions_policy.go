@@ -7,12 +7,37 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	pr "github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 )
 
 // ResolvePolicyPermission creates a one-use grant from the pinned deployment
 // policy. It never impersonates a human actor or reuses a connection approval.
 // Dispatch/denial still consumes the grant in the tool receipt transaction.
 func (a *BackgroundInteractionAttempt) ResolvePolicyPermission(ctx context.Context, p harness.PermissionRequest, intent interaction.PermissionIntent) (decision harness.PermissionDecision, handled bool, err error) {
+	var reviewed harness.PermissionDecision
+	var pinned harness.RunRequest
+	if a.store.Reviews != nil && p.ToolName != "skill_edit" {
+		err = withExecutionTransaction(ctx, a.store.store, func(tx *sql.Tx) error {
+			if err := a.check(ctx, tx, false); err != nil {
+				return err
+			}
+			var err error
+			pinned, err = a.store.bindingTx(ctx, tx, a.scope.Binding, true)
+			return err
+		})
+		if err != nil {
+			return
+		}
+		action := permissionAction(a.store.PermissionRules, pinned.Session, p)
+		if pr.Eligible(pinned.Session, a.store.PermissionMode, p, action) && !pinned.Session.TeamControlled() {
+			p.ID = intent.ID
+			verdict, e := a.store.Reviews.review(ctx, pinned, p, "background", intent.RoleID)
+			if e != nil {
+				return "", false, e
+			}
+			reviewed = reviewDecision(verdict)
+		}
+	}
 	err = withExecutionTransaction(ctx, a.store.store, func(tx *sql.Tx) error {
 		if err := a.check(ctx, tx, false); err != nil {
 			return err
@@ -26,6 +51,12 @@ func (a *BackgroundInteractionAttempt) ResolvePolicyPermission(ctx context.Conte
 		} else {
 			policy := evaluatePermissionPolicy(a.store.PermissionMode, a.store.PermissionRules, req.Session, p)
 			decision, handled = policy.decision, policy.decision != ""
+			if !handled && reviewed != "" {
+				if executionConfigDigest(req.Session) != executionConfigDigest(pinned.Session) {
+					return harness.ErrExecutionConflict
+				}
+				decision, handled = reviewed, true
+			}
 		}
 		if !handled {
 			return nil
@@ -52,6 +83,16 @@ func (a *BackgroundInteractionAttempt) ResolvePolicyPermission(ctx context.Conte
 			return err
 		} else if source != policySHA || existingDecision != decision {
 			return harness.ErrExecutionConflict
+		}
+		choice := auditChoice{route: auditPolicyRoute(req.Session, decision)}
+		if reviewed != "" {
+			choice.route = "ai_review"
+		}
+		if _, rule := permissionMatch(a.store.PermissionRules, req.Session, p); rule != nil {
+			choice.rule = rule.ID
+		}
+		if err = auditGrantTx(ctx, tx, p, decision, choice, "ready"); err != nil {
+			return err
 		}
 		_, err = a.validateGrantTx(ctx, tx, p, intent, grantID, false)
 		return err

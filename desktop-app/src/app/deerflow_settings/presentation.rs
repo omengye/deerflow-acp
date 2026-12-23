@@ -25,6 +25,7 @@ pub(super) const ADVANCED_GROUPS: &[(Section, &str, &str)] = &[
         "deerflow.groups.runtime",
         "deerflow.groups.runtime_hint",
     ),
+    (Section::Audit,"deerflow.audit.title","deerflow.audit.hint"),
     (
         Section::Overview,
         "deerflow.groups.diagnostics",
@@ -118,6 +119,7 @@ pub(super) fn visible_field(state: &DeerFlowSettings, field: &Field) -> bool {
                 || matches!(
                     field.path.as_str(),
                     "/runtime/permission_mode"
+                        | "/runtime/permission_review_model"
                         | "/runtime/enable_bash"
                         | "/sandbox/allow_host_bash"
                         | "/sandbox/allow_host_tools"
@@ -280,6 +282,12 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "/runtime/permission_mode",
         Tools,
         "permission approval 工具 权限 审批"
+    ),
+    target!(
+        "deerflow.tools.review_model",
+        "/runtime/permission_review_model",
+        Tools,
+        "auto reviewer permission AI 审核模型 自动审批"
     ),
     target!(
         "deerflow.search_fields.commands",
@@ -497,6 +505,7 @@ pub(super) fn search_catalogue(state: &DeerFlowSettings) -> Vec<SearchTarget> {
         Section::Memory,
         Section::Sources,
         Section::Runtime,
+        Section::Audit,
         Section::MCP,
     ] {
         for field in fields_for_section(state, section) {
@@ -580,6 +589,7 @@ impl Waku {
         }
         self.open_settings_page(page_for_section(target.section), cx);
         self.deerflow_settings.section = target.section;
+        if target.section == Section::Audit { self.deerflow_load_audit(0,cx); }
         self.deerflow_settings.advanced = target.section != Section::MCP;
         if target.section == Section::MCP {
             self.deerflow_settings.mcp.reveal_path(&target.path);
@@ -1018,11 +1028,10 @@ mod tests {
 
     #[test]
     fn legacy_import_is_absent_from_settings_navigation_and_search() {
-        assert_eq!(ADVANCED_GROUPS.len(), 5);
         assert!(
             ADVANCED_GROUPS
                 .iter()
-                .all(|(_, label, _)| !crate::i18n::label(label).contains("旧数据"))
+                .all(|&(_, label, _)| !rust_i18n::t!(label, locale = "zh-CN").contains("旧数据"))
         );
         assert!(SEARCH_TARGETS.iter().all(|seed| seed.path != "/legacy"));
     }

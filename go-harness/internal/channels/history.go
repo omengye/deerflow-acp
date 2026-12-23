@@ -60,7 +60,7 @@ SELECT a.session_id,a.account,a.workspace,a.title,a.task_status,a.first_ms,a.upd
  COALESCE((SELECT substr(prompt,1,1024) FROM (
    SELECT text AS prompt, trim(replace(replace(replace(text,char(9),' '),char(10),' '),char(13),' ')) AS normalized, created_ms,rowid AS position
    FROM harness_channel_messages m WHERE m.instance=a.instance AND m.account=a.account AND m.session_id=a.session_id AND m.history_deleted=0 AND m.delivery_mode='')
- WHERE normalized<>'' AND substr(normalized,1,instr(normalized||' ',' ')-1) NOT IN ('/new','/status','/help','/permission','/resume','/approve','/deny','/stop','/pair')
+ WHERE normalized<>'' AND substr(normalized,1,instr(normalized||' ',' ')-1) NOT IN ('/new','/status','/help','/permission','/resume','/review','/approve','/deny','/stop','/pair')
  ORDER BY created_ms,position LIMIT 1),'')
 FROM activity a ` + sessionReviewJoinSQL + ` ORDER BY a.updated_ms DESC,a.session_id,a.account`
 

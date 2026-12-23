@@ -108,11 +108,10 @@ fn binding_and_policy_are_independent_of_transport() {
         crate::i18n::label("deerflow.channels.linked")
     );
     assert_eq!(policy(&app), "Full Access");
-    app["read_only"] = json!(true);
-    assert_eq!(
-        policy(&app),
-        crate::i18n::label("deerflow.channels.read_only")
-    );
+    app["approval"] = json!("auto");
+    assert_eq!(policy(&app), "Auto");
+    app["approval"] = json!("ask");
+    assert_eq!(policy(&app), "Ask");
 }
 
 #[gpui::test]

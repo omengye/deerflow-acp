@@ -243,10 +243,17 @@ impl Waku {
     ) -> Div {
         let editor = &self.team_workbench.nodes;
         let owner = cx.entity().downgrade();
+        let settings_focus = self.settings_focus.clone();
         let viewport = div()
             .id("team-node-list")
             .track_focus(&editor.focus)
             .tab_index(0)
+            .on_any_mouse_down(move |_, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&settings_focus, cx);
+                    window.prevent_default();
+                }
+            })
             .on_key_down(cx.listener(Self::team_node_key))
             .child(
                 list(editor.list.clone(), move |pos, window, cx| {
@@ -328,7 +335,9 @@ impl Waku {
         };
         let confirm = editor.confirm.as_ref() == Some(&row.name);
         let removed = row.status == Status::Removed;
-        let focus = editor.focus.is_focused(window) && pos == editor.cursor;
+        let focus = window.last_input_was_keyboard()
+            && editor.focus.is_focused(window)
+            && pos == editor.cursor;
         let status = match row.status {
             Status::Added => Some(crate::i18n::label("deerflow.team.node_added")),
             Status::Modified => Some(crate::i18n::label("deerflow.team.node_modified")),

@@ -70,16 +70,24 @@ func TestMCPResourceErrorsArePublicAndDoNotExposePrivateDetails(t *testing.T) {
 		name  string
 		cause error
 		code  int
+		kind  string
 	}{
-		{"incompatible", errors.Join(harness.ErrResourcesWaiting, harness.ErrResourcesIncompatible), protocol.InvalidParams},
-		{"waiting", harness.ErrResourcesWaiting, protocol.ServerBusy},
-		{"launch", harness.ErrMCPLaunchDenied, protocol.InvalidParams},
+		{"incompatible", errors.Join(harness.ErrResourcesWaiting, harness.ErrResourcesIncompatible), protocol.InvalidParams, "resources_incompatible"},
+		{"waiting", harness.ErrResourcesWaiting, protocol.ServerBusy, "resources_waiting"},
+		{"launch", harness.ErrMCPLaunchDenied, protocol.InvalidParams, "mcp_launch_denied"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			rpc := executionUpdateError(errors.Join(test.cause, errors.New("fixture-secret in private/workspace")))
 			encoded, err := json.Marshal(rpc)
 			if err != nil || rpc.Code != test.code || rpc.Message == "Internal error" || !strings.Contains(rpc.Message, "MCP") || strings.Contains(string(encoded), "fixture-secret") || strings.Contains(string(encoded), "private/workspace") {
 				t.Fatalf("invalid public MCP diagnostic: %s %v", encoded, err)
+			}
+			data, ok := rpc.Data.(map[string]any)
+			if !ok || data["kind"] != test.kind {
+				t.Fatalf("missing structured MCP error kind=%q: %+v", test.kind, rpc)
+			}
+			if test.kind != "mcp_launch_denied" && data["automaticReplay"] != false {
+				t.Fatalf("missing automaticReplay=false for %s: %+v", test.kind, rpc)
 			}
 		})
 	}

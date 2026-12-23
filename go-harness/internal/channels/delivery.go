@@ -160,6 +160,9 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 			text = strings.TrimSpace(text)
 		}
 		if msg.QuotedText != "" && !hostCommand(text) {
+			if !strings.HasPrefix(msg.QuotedText, "【引用") {
+				msg.QuotedText = "【引用消息】\n" + msg.QuotedText
+			}
 			text += "\n\n" + msg.QuotedText
 		}
 		if msg.Unsupported || strings.TrimSpace(text) == "" || len(text) > 16384 {
@@ -189,7 +192,8 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 		if count >= 1000 {
 			return userError("channel inbox is full; cursor not advanced")
 		}
-		if status == "queued" && msg.QuotedText == "" {
+		_, _, explicitCommand := commandDecision(text)
+		if status == "queued" && (msg.QuotedText == "" || explicitCommand) {
 			d := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, i.revision}
 			text, err = bindApprovalShortcut(ctx, tx, d, text, msg.CreatedMS)
 			if err != nil {
@@ -228,7 +232,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 }
 func (m *Manager) process(ctx context.Context, i *instance, p transport, auth channelproto.Auth, cfg Config) (bool, error) {
 	var msg channelproto.Message
-	var state, reply, session, key, workspace, kind string
+	var state, reply, session, key, workspace, kind, offered string
 	i.mu.Lock()
 	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || cfg.Workspace != i.cfg.Workspace {
 		i.mu.Unlock()
@@ -241,12 +245,12 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind,offered_confirmation FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
 	query += ` ORDER BY CASE WHEN (` + controlSQL + `) THEN 0 ELSE 1 END,rowid LIMIT 1`
-	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind)
+	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind, &offered)
 	empty := errors.Is(err, sql.ErrNoRows)
 	if !busy && m.Continue != nil && i.manifest.supportsTaskMessages() && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
 		if handled, waitErr := m.continueWaiting(ctx, i, auth, cfg, revision); handled || waitErr != nil {
@@ -315,7 +319,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 				return true, err
 			}
 		}
-		if err = m.db.QueryRowContext(ctx, `SELECT reply,session_id FROM harness_channel_messages WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID).Scan(&reply, &session); err != nil {
+		if err = m.db.QueryRowContext(ctx, `SELECT reply,session_id,offered_confirmation FROM harness_channel_messages WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID).Scan(&reply, &session, &offered); err != nil {
 			return true, err
 		}
 	}
@@ -328,6 +332,24 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	}
 	if n, e := claim.RowsAffected(); e != nil || n != 1 {
 		return true, e
+	}
+	// A command offer may come from a prompt, /status, /review, a resumed
+	// run or a delayed task. The sending claim fences desktop policy changes.
+	if strings.HasPrefix(offered, commandCodePrefix) {
+		i.mu.Lock()
+		current, enabled := i.revision, i.commandReviewEnabled()
+		i.mu.Unlock()
+		d := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, workspace, msg.ID, current}
+		valid, err := m.validCommandOffers(ctx, d, session, offered, reply)
+		if err != nil {
+			return true, err
+		}
+		if !enabled || !valid {
+			reply = "命令审批已失效，请发送 /status 查看。"
+			if _, err := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET reply=?,offered_confirmation='' WHERE instance=? AND account=? AND id=? AND status='sending'`, reply, i.id, auth.Account, msg.ID); err != nil {
+				return true, err
+			}
+		}
 	}
 	scheduled := kind == MessageKindSchedule
 	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply, scheduled)
@@ -353,7 +375,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	}
 	if scheduled && err != nil && errors.Is(err, channelproto.ErrRateLimited) {
 		// Only the refused part is unsent. sendReply resumes from the
-		// persisted image receipts rather than replaying the whole reply.
+		// persisted attachment receipts without replaying the whole reply.
 		terminal = "rate_limited"
 	}
 	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -535,6 +557,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		// missing reply context must not fence later work in the same chat.
 		state = "reply_unavailable"
 	}
+	occ.Outcome.Text = attachmentText(occ.Outcome.Text, occ.Outcome.Attachments)
 	reply := boundedText(automation.NotificationText(spec, occ))
 	inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,kind,occurrence_id,schedule_id) VALUES(?,?,?,?,?,?,'',?,?,?,?,?,?,'schedule',?,?)`, target.Channel, target.Account, "schedule-"+occ.ID, target.Conversation, target.Sender, contextToken, state, reply, occ.Outcome.SessionID, "df-schedule-"+occ.ID, cfg.Workspace, time.Now().UnixMilli(), occ.ID, occ.ScheduleID)
 	if err != nil {
@@ -543,7 +566,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 	if n, err := inserted.RowsAffected(); err != nil || n != 1 {
 		return err
 	}
-	return saveImagesTx(ctx, tx, target.Channel, target.Account, "schedule-"+occ.ID, occ.Outcome.Images)
+	return saveAttachmentsTx(ctx, tx, target.Channel, target.Account, "schedule-"+occ.ID, occ.Outcome.Attachments)
 }
 
 func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channelproto.Auth, cfg Config, msg channelproto.Message, session string) error {
@@ -552,13 +575,18 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		defer cancel()
 		_, _ = m.db.ExecContext(persist, `UPDATE harness_channel_messages AS m SET status=CASE WHEN EXISTS(SELECT 1 FROM harness_channel_runs r WHERE r.instance=m.instance AND r.account=m.account AND r.id=m.id) THEN 'waiting_task' ELSE 'unknown' END WHERE instance=? AND account=? AND id=? AND status='running'`, i.id, auth.Account, msg.ID)
 	}()
-	approval := effectiveApproval(cfg, auth)
-	admitted := harness.ApprovalReadOnly
+	var admitted string
 	e := m.db.QueryRowContext(parent, `SELECT approval FROM harness_channel_admissions WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID).Scan(&admitted)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return e
 	}
-	approval = dispatchApproval(admitted, approval)
+	approval := harness.LimitApproval(admitted, effectiveApproval(cfg, auth))
+	if !harness.ValidApproval(approval) {
+		// Unrecognized or missing admission records must not acquire a new mode.
+		_, err := m.db.ExecContext(parent, `UPDATE harness_channel_messages SET status='ready',reply=? WHERE instance=? AND account=? AND id=? AND status='running'`,
+			"消息的权限记录无效，未执行。请重新发送。", i.id, auth.Account, msg.ID)
+		return err
+	}
 	ctx, feedback := m.withFeedback(ctx, i, auth, cfg, msg)
 	defer feedback.close()
 	out, runErr := m.run(ctx, session, cfg.Workspace, msg.Text, approval, func(id string) error {
@@ -580,6 +608,10 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		return nil
 	})
 	reply := out.Text
+	// Keep host-authored commands (especially /review) byte-for-byte intact.
+	if out.RunID != "" || len(out.Attachments) != 0 {
+		reply = attachmentText(reply, out.Attachments)
+	}
 	if runErr != nil || out.Status != "completed" {
 		notice := out.Attention
 		if notice == "" {
@@ -588,7 +620,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		reply = attentionReply(notice, reply)
 	}
 	if strings.TrimSpace(reply) == "" {
-		if len(out.Images) == 0 {
+		if len(out.Attachments) == 0 {
 			reply = "Completed. Desktop session: " + session
 		} else {
 			reply = ""
@@ -614,7 +646,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		}
 		if otherWaiting {
 			reply = "原任务的结果将回复到发起任务的消息。"
-			out.Images = nil
+			out.Attachments = nil
 			out.ConfirmationCode = ""
 		} else if out.WaitForTasks {
 			change, err := tx.ExecContext(persist, `UPDATE harness_channel_runs SET notice='pending' WHERE instance=? AND account=? AND id=? AND session_id=? AND run_id=?`, i.id, auth.Account, msg.ID, session, out.RunID)
@@ -624,7 +656,7 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 			if n, err := change.RowsAffected(); err != nil || n != 1 {
 				return errors.Join(harness.ErrExecutionConflict, err)
 			}
-			terminal, out.Images = "waiting_task", nil
+			terminal = "waiting_task"
 		}
 	}
 	if parent.Err() != nil && terminal == "unknown" {
@@ -645,8 +677,12 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 	if n, e := updated.RowsAffected(); e != nil || n != 1 {
 		return e
 	}
-	if err = saveImagesTx(persist, tx, i.id, auth.Account, msg.ID, out.Images); err != nil {
-		return err
+	// A recovered waiting run reconstructs all its committed outputs. Save
+	// them only with the final ready reply, including on shutdown.
+	if terminal == "ready" {
+		if err = saveAttachmentsTx(persist, tx, i.id, auth.Account, msg.ID, out.Attachments); err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return err

@@ -38,7 +38,7 @@ func TestMain(m *testing.M) {
 func TestGoOpenCLIPermissionAndVisibility(t *testing.T) {
 	t.Setenv("OPENCLI_BIN", "")
 	t.Setenv("TEST_PRIVATE_MODEL_KEY", "never-inherit")
-	for _, scenario := range []string{"allow", "deny", "disabled", "denied_by_host", "plan", "read_only"} {
+	for _, scenario := range []string{"allow", "deny", "auto", "full_access", "disabled", "denied_by_host", "plan", "read_only"} {
 		t.Run(scenario, func(t *testing.T) {
 			exe, _ := os.Executable()
 			var calls atomic.Int32
@@ -70,6 +70,11 @@ func TestGoOpenCLIPermissionAndVisibility(t *testing.T) {
 			}))
 			defer provider.Close()
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture-only", BaseURL: provider.URL + "/v1", DisableSubagents: true, HostToolsAllowed: scenario != "disabled", BuiltinTools: []harness.BuiltinToolConfig{{Name: "host_opencli", Executable: exe, AllowedSites: []string{"web"}}}, PermissionMode: harness.PermissionModeAuto}
+			if scenario == "allow" || scenario == "deny" {
+				cfg.PermissionMode = harness.PermissionModeAsk
+			} else if scenario == "full_access" {
+				cfg.PermissionMode = harness.PermissionModeFullAccess
+			}
 			if scenario == "denied_by_host" {
 				cfg.ToolPolicy.Denylist = []string{"host_opencli"}
 			}
@@ -116,12 +121,13 @@ func TestGoOpenCLIPermissionAndVisibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			shouldOffer := scenario == "allow" || scenario == "deny"
-			if offered.Load() != shouldOffer || (approvals == 1) != shouldOffer {
+			interactive := scenario == "allow" || scenario == "deny"
+			automatic := scenario == "auto" || scenario == "full_access"
+			if offered.Load() != (interactive || automatic) || (approvals == 1) != interactive || approvals > 1 {
 				t.Fatalf("offered=%v approvals=%d", offered.Load(), approvals)
 			}
 			_, statErr := os.Stat(marker)
-			if scenario == "allow" {
+			if scenario == "allow" || automatic {
 				if statErr != nil || !strings.Contains(receipt, `"exit_code":0`) || strings.Contains(receipt, "never-inherit") {
 					t.Fatalf("missing receipt or credential leak: %s %v", receipt, statErr)
 				}

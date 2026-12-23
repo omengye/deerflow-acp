@@ -19,6 +19,7 @@ func TestSettingsContractSaveIsConsumedByNativeLaunch(t *testing.T) {
 	doc := run(t, options, "snapshot", nil)
 	runtime := readObject(doc, "runtime")
 	runtime["model_name"] = "second"
+	runtime["permission_review_model"] = "first"
 	readObject(doc, "subagents")["enabled"] = true
 	readObject(doc, "subagents")["max_concurrent"] = 64
 	runtime["max_active_connections"] = 128
@@ -44,6 +45,9 @@ func TestSettingsContractSaveIsConsumedByNativeLaunch(t *testing.T) {
 	connections := 0
 	if _, err := launch.ApplyConfig(options.Config, &cfg, &connections, nil); err != nil {
 		t.Fatal(err)
+	}
+	if cfg.PermissionReviewModel != "first" || cfg.ModelRoutes[cfg.PermissionReviewChoice].Model != "gpt-a" || readObject(saved, "runtime")["permission_review_model"] != "first" {
+		t.Fatal("independent permission reviewer selection was lost")
 	}
 	if cfg.Model != "gpt-b" || cfg.DisableSubagents || cfg.Subagents == nil || cfg.Subagents.MaxConcurrent == nil || *cfg.Subagents.MaxConcurrent != 64 {
 		t.Fatal("saved model/role configuration not consumed")

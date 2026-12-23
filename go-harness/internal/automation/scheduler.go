@@ -76,12 +76,13 @@ type Outcome struct {
 	// Channel-only identity of a run actually started or explicitly resumed.
 	RunID        string `json:"-"`
 	WaitForTasks bool   `json:"-"`
-	// ConfirmationCode is the sole approval offered by this channel reply.
+	// ConfirmationCode is host-only delivery metadata. A reply can offer
+	// one non-command shortcut or a space-separated list of explicit C- codes.
 	ConfirmationCode string             `json:"-"`
 	SessionID        string             `json:"session_id"`
 	Status           string             `json:"status"`
 	Text             string             `json:"text"`
-	Images           []harness.AssetRef `json:"images,omitempty"`
+	Attachments      []harness.AssetRef `json:"attachments,omitempty"`
 	// Attention is a host-authored, credential-free channel recovery notice.
 	Attention string `json:"attention,omitempty"`
 }

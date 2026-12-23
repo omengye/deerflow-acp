@@ -441,6 +441,7 @@ func (liveExternalPermissionEngine) Resume(context.Context, harness.RunRequest, 
 }
 
 func TestReverseExternalPermissionKeepsParentAndDecision(t *testing.T) {
+	const remoteApprovalID = "approval-1"
 	decision := make(chan harness.PermissionDecision, 1)
 	f := newFixture(t, liveExternalPermissionEngine{func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, permission harness.PermissionHandler) (harness.RunResult, error) {
 		outer := harness.RunEvent{Kind: "tool_start", ToolCallID: "delegate/1", ToolName: "invoke_acp_agent", Status: "pending", Arguments: json.RawMessage(`{"agent":"agy","prompt":"write result"}`)}
@@ -452,7 +453,7 @@ func TestReverseExternalPermissionKeepsParentAndDecision(t *testing.T) {
 			return harness.RunResult{}, err
 		}
 		selected, err := permission(ctx, harness.PermissionRequest{
-			ID: "approval-1", ToolCallID: "delegate/1/child/1", ExternalACPParentID: "delegate/1",
+			ID: remoteApprovalID, ToolCallID: "delegate/1/child/1", ExternalACPParentID: "delegate/1",
 			SessionID: req.Session.ID, RunID: req.RunID, ConfigVersion: req.Session.ConfigVersion,
 			ToolName: "external_acp/agy/write", Arguments: json.RawMessage(`{"path":"result.txt"}`),
 		})
@@ -487,14 +488,16 @@ func TestReverseExternalPermissionKeepsParentAndDecision(t *testing.T) {
 			DeerFlow struct {
 				ApprovalID string `json:"approvalId"`
 				ParentID   string `json:"externalAcpParentId"`
+				RunID      string `json:"executionRunId"`
 			} `json:"deerflow"`
 		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(permission.Params, &params); err != nil {
 		t.Fatal(err)
 	}
+	meta := params.Meta.DeerFlow
 	if params.SessionID != sessionID || params.ToolCall.ID != "delegate/1/child/1" ||
-		params.Meta.DeerFlow.ParentID != "delegate/1" || params.Meta.DeerFlow.ApprovalID != "approval-1" {
+		meta.ParentID != "delegate/1" || meta.ApprovalID == "" || meta.ApprovalID == remoteApprovalID {
 		t.Fatalf("unexpected nested permission: %s", permission.Params)
 	}
 	c.send(t, map[string]any{"jsonrpc": "2.0", "id": permission.ID, "result": map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "reject_once"}}})
@@ -502,6 +505,11 @@ func TestReverseExternalPermissionKeepsParentAndDecision(t *testing.T) {
 	stopReason(t, c.success(t, id), "end_turn")
 	if got := <-decision; got != harness.RejectOnce {
 		t.Fatalf("engine received decision %q", got)
+	}
+	var audited string
+	if err := f.db.DB().QueryRow(`SELECT decision FROM harness_permission_audit_logs WHERE run_id=? AND call_id=?`,
+		meta.RunID, "external/"+meta.ApprovalID).Scan(&audited); err != nil || audited != "DENY" {
+		t.Fatalf("external approval audit decision=%q err=%v", audited, err)
 	}
 }
 

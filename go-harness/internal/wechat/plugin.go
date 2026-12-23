@@ -25,10 +25,10 @@ func NewPlugin() *Plugin { return &Plugin{client: NewClient()} }
 
 func Descriptor() channelproto.Descriptor {
 	return channelproto.Descriptor{
-		ID: "wechat", Name: "WeChat", Version: "1.2.0", Protocol: channelproto.Version,
+		ID: "wechat", Name: "WeChat", Version: "1.3.0", Protocol: channelproto.Version,
 		Login: []string{"qr"}, Messages: []string{"text"},
 		RequiresReplyContext: true, IndependentPoll: true, IndependentFeedback: true,
-		OutboundImages: true,
+		OutboundImages: true, OutboundFiles: true,
 		Fields: []channelproto.Field{
 			{Key: "progress_mode", Label: "工具进度：native（默认）或 summary（文字摘要）"},
 			{Key: "typing", Label: "正在输入：true（默认）或 false"},
@@ -236,7 +236,16 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 			return nil, err
 		}
 		var err error
-		if in.Image != nil {
+		if in.File != nil {
+			// Legacy migrated accounts without an owner still use the host's
+			// per-sender admission check. Never redirect a bound owner's file.
+			if in.Text != "" || in.Image != nil || in.Message.Group ||
+				(in.Auth.Owner != "" && in.Message.Sender != in.Auth.Owner) ||
+				(in.Message.Conversation != "" && in.Message.Conversation != in.Message.Sender) {
+				return nil, channelproto.ErrFileNotSent
+			}
+			err = p.client.SendFile(ctx, cred, in.Message.Sender, in.Message.Context, in.Key, *in.File)
+		} else if in.Image != nil {
 			if in.Text != "" {
 				return nil, channelproto.ErrImageNotSent
 			}

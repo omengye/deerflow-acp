@@ -630,7 +630,11 @@ impl Waku {
         self.settings_scroll.set_offset(tw.nodes.previous_scroll);
         if !tw.nodes.rows.is_empty() {
             tw.nodes.list.scroll_to_reveal_item(tw.nodes.cursor);
-            window.focus(&tw.nodes.focus, cx);
+            if window.last_input_was_keyboard() {
+                window.focus(&tw.nodes.focus, cx);
+            } else {
+                window.focus(&self.settings_focus, cx);
+            }
         }
         cx.notify();
     }

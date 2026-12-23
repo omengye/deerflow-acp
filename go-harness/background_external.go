@@ -70,9 +70,6 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 	recorder := delivery.New(h.dataDir, b.RootSession(), b.TaskID, job.Agent)
 	recorder.Changed = func() { h.store.Status.ExternalChanged(b.RootSession()) }
 	return einoengine.WithExternalRole(ctx, &einoengine.ExternalRole{Agent: job.Agent, Prompt: spec.Input[0].Text, WorkspaceReady: recorder.Begin, Update: recorder.Update, Finish: recorder.Finish, Permission: func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
-		if decision, ok := h.runtime.BackgroundConfiguredPermission(spec.Parent, p); ok {
-			return decision, nil
-		}
 		active, err := h.store.Tasks().Get(ctx, b.TaskID)
 		if err != nil {
 			return "", err
@@ -80,9 +77,28 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 		if active.Status != bt.StatusRunning || active.Attempt != scope.Attempt {
 			return "", bt.ErrLeaseLost
 		}
-		return h.externalPermissions.ask(ctx, scope, active.Version, p, func(id string) error {
+		req := harness.RunRequest{Session: spec.Parent, RunID: b.TaskID, RootBudgetID: b.RootBudgetID, Input: spec.Input}
+		p.RunID, p.ID = req.RunID, hr.NewID()
+		if decision, ok, err := h.runtime.BackgroundPermission(ctx, req, p); err != nil || ok {
+			if err != nil {
+				return "", err
+			}
+			current, err := h.store.Tasks().Get(ctx, b.TaskID)
+			if err != nil {
+				return "", err
+			}
+			if current.Status != bt.StatusRunning || current.Attempt != scope.Attempt || current.Version != active.Version {
+				return "", bt.ErrLeaseLost
+			}
+			return decision, nil
+		}
+		decision, err := h.externalPermissions.ask(ctx, scope, active.Version, p, func(id string) error {
 			return h.store.Tasks().EnqueueTaskNotification(ctx, b.TaskID, scope.Attempt, &bt.NotifyParentRequest{EventID: id, Kind: "external_permission", Data: []byte(`{"kind":"permission"}`)})
 		})
+		if err == nil {
+			err = h.runtime.BackgroundExternalAnswer(ctx, req, p, decision)
+		}
+		return decision, err
 	}})
 }
 

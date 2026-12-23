@@ -33,12 +33,21 @@ func toolRisk(p PermissionRequest, cwd string, action PermissionAction, managedT
 	if sensitive, _ := IsSensitiveWorkspace(cwd); sensitive {
 		return RiskHigh
 	}
-	cmd, paths, ok := permissionArguments(p)
+	command, paths, ok := permissionInputs(p)
 	if !ok {
 		return RiskHigh
 	}
+	cmd := command.text
+	var accesses []DocumentAccess
+	if _, file := documentTool(p.ToolName); file {
+		accesses = p.DocumentAccesses()
+	}
 	for _, path := range paths {
-		if sensitivePath(path, cwd) {
+		if len(accesses) == 1 && accesses[0].Path == path {
+			if accesses[0].sensitive(cwd) {
+				return RiskHigh
+			}
+		} else if sensitivePath(path, cwd) {
 			return RiskHigh
 		}
 	}
@@ -57,8 +66,29 @@ func toolRisk(p PermissionRequest, cwd string, action PermissionAction, managedT
 	}
 	switch p.ToolName {
 	case "bash", "execute", "powershell", "pwsh":
-		if strings.TrimSpace(cmd) == "" || riskyCommand(cmd) {
+		if command.executable == "" {
+			if probe, recognized := parseEgoProbe(cmd); recognized {
+				if !probe.safeOutputs(cwd) {
+					return RiskHigh
+				}
+				return RiskLow
+			}
+		}
+		if command.executable != "" {
+			if p.ToolName != "execute" || !command.ordinaryArgv() {
+				return RiskHigh
+			}
+		} else if strings.TrimSpace(cmd) == "" || riskyCommand(cmd) && !installationProbe(cmd) {
 			return RiskHigh
+		}
+		refs, uncertain := parseShellDocuments(cmd, 0)
+		if uncertain {
+			return RiskHigh
+		}
+		for _, ref := range refs {
+			if ref.sensitive(cwd) {
+				return RiskHigh
+			}
 		}
 		return RiskLow
 	case "write_file", "edit_file", "str_replace":
@@ -66,7 +96,7 @@ func toolRisk(p PermissionRequest, cwd string, action PermissionAction, managedT
 			return RiskHigh
 		}
 		return RiskLow
-	case "write_todos", "image_search", "task_note", "web_fetch", "skill_manage":
+	case "write_todos", "image_search", "task_note", "web_fetch", "host_opencli", "skill_manage":
 		return RiskLow
 	case "skill_edit":
 		var edit struct {
@@ -122,6 +152,8 @@ var (
 )
 
 var riskCommands = []*regexp.Regexp{
+	regexp.MustCompile(`(?is)\bGet-Content\b.*&\s*\$|&\s*\(\s*Get-Content\b`),
+	regexp.MustCompile(`(?i)\bnodejs(?:\.exe)?\s+(?:-[a-z]*[ep]\b|--(?:eval|print)\b)`),
 	regexp.MustCompile(`(?i)(?:\$profile\b|\b(?:hklm|hkcu|registry):|\b(?:set|new|clear|rename)-itemproperty\b)`),
 	regexp.MustCompile(`(?i)\bgit(?:\.exe)?\b[^\n;&|]*\b(?:(?:branch|tag)\s+[^\n;&|]*?(?:-d\b|--delete\b)|stash\s+(?:drop|clear)\b)`),
 	regexp.MustCompile(`(?i)\b(?:rm|rmdir|unlink|del|erase|rd|remove-item|ri|clear-content|clear-item|format-volume|diskpart|mkfs|shred|truncate|takeown|icacls|chmod|chown|chgrp|set-acl|dd|sudo|runas|shutdown|reboot|restart-computer|stop-computer|kill|pkill|taskkill|stop-process|stop-service|restart-service|set-service|systemctl|schtasks|regedit|set-executionpolicy|set-mppreference|new-localuser|set-localuser|new-service|new-scheduledtask|register-scheduledtask|remove-[\w-]+|delete|wipefs|format|diskutil|bcdedit|uninstall-[\w-]+)\b`),
@@ -129,7 +161,7 @@ var riskCommands = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(?:ssh|scp|sftp|rsync|plink|invoke-command|enter-pssession|new-pssession|send-mailmessage|send-message|publish-module|install-module|install-script|install-package|winget|choco|msiexec|reg|netsh|docker|kubectl|terraform|ansible-playbook)\b`),
 	regexp.MustCompile(`(?i)\b(?:apt(?:-get)?|dnf|yum|pacman|brew|pip[3]?|uv|npm|pnpm|yarn|bun|cargo|go|dotnet|conda|gem)\b[^\n;&|]*\b(?:i|install|ci|uninstall|remove|add|publish|upgrade|update|get|deploy)\b`),
 	regexp.MustCompile(`(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n;&|]*(?:\s-(?:d|f|t|x|h|o|body|method|headers|infile|outfile)\b|--(?:data|upload|form|request|header)|\|)`),
-	regexp.MustCompile(`(?i)(?:\b(?:eval|iex|invoke-expression|start-process|start-job|source|xargs|wscript|cscript|mshta|rundll32|certutil|base64|frombase64string)\b|(?:^|[\s;&|])(?:python[\d.]*|node|ruby|perl|php)(?:\.exe)?\s+(?:-[a-z]*[ce]\b|\S+\.(?:py|js|pl)\b)|\b(?:pwsh|powershell)(?:\.exe)?\s+[^|;&\n]*?-(?:file|e|ec|en|enc\w*)\b|\$\(|[\x60]|\$\{|\|\s*(?:pwsh|powershell|bash|sh)\b)`),
+	regexp.MustCompile(`(?i)(?:\b(?:eval|iex|invoke-expression|start-process|start-job|xargs|wscript|cscript|mshta|rundll32|certutil|base64|frombase64string)\b|(?:^|[\s;&|("'])source(?:\s|$)|(?:^|[\s;&|])(?:python[\d.]*|node|ruby|perl|php)(?:\.exe)?\s+(?:-[a-z]*[ce]\b|\S+\.(?:py|js|pl)\b)|\b(?:pwsh|powershell)(?:\.exe)?\s+[^|;&\n]*?-(?:file|e|ec|en|enc\w*)\b|\$\(|[\x60]|\$\{|\|\s*(?:pwsh|powershell|bash|sh)\b)`),
 	regexp.MustCompile(`(?i)(?:\b(?:drop|truncate|alter)\s+(?:database|table|schema)\b|\bdelete\s+from\b|\b(?:password|token|api[_-]?key|authorization)\s*[:=]|\b(?:printenv|env)\s*(?:$|[|;])|(?:\$env:|\$|%)[\w-]*(?:secret|token|password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?key|auth)[\w-]*|\b(?:gci|dir|get-childitem|get-item)\s+env:|(?:^|[\s/\\<>="'])\.\.[\\/]|(?:^|[\s;&|])\S+\.(?:ps1|bat|cmd|sh)(?:\s|$))`),
 }
 

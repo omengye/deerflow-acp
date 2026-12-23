@@ -27,6 +27,7 @@ mod model_metadata_logic;
 mod models_dev;
 mod provider_metadata;
 mod network;
+mod permission_audit;
 mod permission_rules;
 mod provider_editor;
 #[cfg(all(test, target_os = "windows"))]
@@ -88,6 +89,7 @@ pub(super) enum Section {
     #[default]
     Common,
     Advanced,
+    Audit,
     SkillCenter,
     Sources,
     MCP,
@@ -270,6 +272,7 @@ pub(super) struct DeerFlowSettings {
     readiness: Option<Value>,
     mcp: mcp_editor::Editor,
     permission_rules: permission_rules::PermissionRulesEditor,
+    audit: permission_audit::Viewer,
     selected_external_agent: usize,
     fields: Vec<Field>,
     input_text: Vec<String>,
@@ -372,6 +375,7 @@ impl DeerFlowSettings {
             readiness: None,
             mcp: mcp_editor::Editor::new(window, cx),
             permission_rules: permission_rules::PermissionRulesEditor::new(window, cx),
+            audit: permission_audit::Viewer::default(),
             selected_external_agent: 0,
             fields: Vec::new(),
             input_text: vec![String::new(); FIELD_COUNT],
@@ -617,7 +621,11 @@ fn remap_model_references(document: &mut Value, names: &HashMap<String, String>)
             }
         }
     }
-    for path in ["/default_model", "/runtime/model_name"] {
+    for path in [
+        "/default_model",
+        "/runtime/model_name",
+        "/runtime/permission_review_model",
+    ] {
         if let Some(value) = document.pointer_mut(path) {
             replace(value, names, false);
         }
@@ -810,6 +818,10 @@ impl Waku {
             });
         })
         .detach();
+    }
+
+    pub(super) fn audit_settings_active(&self)->bool {
+        self.deerflow_settings.section==Section::Audit
     }
 
     pub(crate) fn has_unsaved_deerflow_settings(&self) -> bool {
@@ -1373,6 +1385,7 @@ impl Waku {
                             this.deerflow_settings.skill_browser.invalidate();
                             this.deerflow_settings.confirm_manage = None;
                             this.deerflow_settings.permission_rules.remembered_loaded = false;
+                            this.deerflow_settings.audit.reset();
                         }
                         this.apply_approval_default(&status);
                         this.deerflow_settings.set_status(status);
@@ -1380,6 +1393,9 @@ impl Waku {
                             && !this.deerflow_settings.permission_rules.remembered_loaded
                         {
                             this.deerflow_load_remembered_permissions(cx);
+                        }
+                        if this.deerflow_settings.section == Section::Audit && this.deerflow_settings.audit.page.is_null() {
+                            this.deerflow_load_audit(0, cx);
                         }
                         if reload_skills {
                             this.deerflow_queue_skill_center(cx);
@@ -1783,6 +1799,7 @@ impl Waku {
 
     fn deerflow_select_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.deerflow_settings.section = section;
+        self.deerflow_settings.audit.confirm_clear=false;
         self.deerflow_settings.mcp.show_list();
         if section == Section::MCP {
             self.settings_scroll.set_offset(gpui::Point::default());
@@ -1791,6 +1808,9 @@ impl Waku {
         self.deerflow_settings.search_target = None;
         self.deerflow_settings.search_key = None;
         self.deerflow_rebind(cx);
+        if section == Section::Audit {
+            self.deerflow_load_audit(0,cx);
+        }
         if section == Section::Tools
             && !self.deerflow_settings.permission_rules.remembered_loaded
         {
@@ -2161,6 +2181,12 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                     ("full_access", "deerflow.tools.approval_full_access"),
                 ]),
             );
+            add(
+                "/runtime/permission_review_model".into(),
+                crate::i18n::label("deerflow.tools.review_model"),
+                crate::i18n::label("deerflow.tools.review_model_hint"),
+                Kind::InheritableConfiguredModelReference,
+            );
             for (path, label, hint) in [
                 (
                     "/runtime/enable_bash",
@@ -2194,6 +2220,10 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
                 Kind::Names,
             );
             fields.extend(tools::fields(doc, state.selected_tool));
+        }
+        Section::Audit => {
+            add("/runtime/permission_audit_retention_days".into(), crate::i18n::label("deerflow.audit.days"), crate::i18n::label("deerflow.audit.days_hint"),Kind::Integer);
+            add("/runtime/permission_audit_max_records".into(),crate::i18n::label("deerflow.audit.max"),crate::i18n::label("deerflow.audit.max_hint"),Kind::Integer);
         }
         Section::Runtime => {
             for (key, label, hint, kind) in [
@@ -3011,6 +3041,9 @@ impl Waku {
                 )));
                 content = content.child(self.render_deerflow_data(theme, cx));
             }
+            Section::Audit => {
+                content=content.child(self.render_deerflow_audit(theme,cx));
+            }
             Section::Tools => {
                 content = content
                     .child(self.render_deerflow_permission_rules(theme, cx))
@@ -3163,7 +3196,10 @@ impl Waku {
                     ]
                 } else {
                     let first = match field.kind {
-                        Kind::InheritableConfiguredModelReference => (Value::Null, crate::i18n::label("deerflow.settings.inherit_default")),
+                        Kind::InheritableConfiguredModelReference => (
+                            if path == "/runtime/permission_review_model" { json!("") } else { Value::Null },
+                            crate::i18n::label("deerflow.settings.inherit_default"),
+                        ),
                         _ => (Value::Null, crate::i18n::label("deerflow.settings.inherit_parent")),
                     };
                     evolution::model_options(state.draft.as_ref().unwrap_or(&Value::Null), first)
@@ -3343,10 +3379,11 @@ mod tests {
     }
     #[test]
     fn model_rename_updates_references_without_changing_remote_model_ids() {
-        let mut doc = json!({"default_model":"old","runtime":{"model_name":"old"},"memory":{"model_name":null},"models":[{"name":"old","model":"old"}]});
+        let mut doc = json!({"default_model":"old","runtime":{"model_name":"old","permission_review_model":"old"},"memory":{"model_name":null},"models":[{"name":"old","model":"old"}]});
         rename_model_references(&mut doc, "old", "new");
         assert_eq!(doc["default_model"], "new");
         assert_eq!(doc["runtime"]["model_name"], "new");
+        assert_eq!(doc["runtime"]["permission_review_model"], "new");
         assert_eq!(doc["models"][0]["model"], "old");
         assert!(doc["memory"]["model_name"].is_null());
         assert!(doc.get("skill_evolution").is_none());
@@ -3677,7 +3714,7 @@ impl Waku {
         cx.notify();
     }
 
-    fn deerflow_managed(&mut self, request: &Value, data: Value, _cx: &mut Context<Self>) {
+    fn deerflow_managed(&mut self, request: &Value, data: Value, cx: &mut Context<Self>) {
         let operation = request["operation"].as_str().unwrap_or("");
         self.deerflow_settings.confirm_manage = None;
         match operation {
@@ -3707,6 +3744,14 @@ impl Waku {
                     self.deerflow_settings.notice =
                         Some(crate::i18n::label("deerflow.history.promoted").into());
                 }
+            }
+            "permissions.audit.list" => {
+                self.deerflow_settings.audit.loaded(request,data);
+            }
+            "permissions.audit.cleanup" | "permissions.audit.clear" => {
+                self.deerflow_settings.audit.reset();
+                self.deerflow_load_audit(0,cx);
+                self.deerflow_settings.notice=Some(tr!("deerflow.audit.removed", count = data["removed"].as_i64().unwrap_or(0)));
             }
             "permissions.remembered.list"
             | "permissions.remembered.delete"
@@ -4657,6 +4702,7 @@ impl Waku {
             "runtime"
                 if [
                     "/runtime/permission_mode",
+                    "/runtime/permission_review_model",
                     "/runtime/permission_rules",
                     "/runtime/tool_allowlist",
                     "/runtime/tool_denylist",
@@ -4667,6 +4713,7 @@ impl Waku {
             {
                 Section::Tools
             }
+            "runtime" if path.starts_with("/runtime/permission_audit_") => Section::Audit,
             "runtime" if path == "/runtime/memory_scope" => Section::Memory,
             "runtime" => Section::Runtime,
             _ => return,

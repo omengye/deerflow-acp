@@ -88,6 +88,17 @@ func appliedSettings(document map[string]any, cfg *deerflow.Config, maxConnectio
 		add("/runtime/run_timeout_seconds", cfg.Budget.Timeout.Seconds(), "run-timeout", "local_acp.run_timeout_seconds", "api.chat_request_timeout")
 	}
 	add("/runtime/permission_mode", cfg.PermissionMode, "", "local_acp.permission_mode")
+	reviewModel := cfg.PermissionReviewChoice
+	if reviewModel == "" {
+		reviewModel = cfg.Model
+	}
+	if route, ok := cfg.ModelRoutes[reviewModel]; ok {
+		reviewModel = route.Model
+	}
+	add("/runtime/permission_review_model", reviewModel, "", "local_acp.permission_review_model", "default_model", "models")
+	audit := cfg.PermissionAudit.Defaults()
+	add("/runtime/permission_audit_retention_days", audit.Days, "", "local_acp.permission_audit_retention_days")
+	add("/runtime/permission_audit_max_records", audit.MaxRecords, "", "local_acp.permission_audit_max_records")
 	add("/runtime/permission_rules", cfg.PermissionRules, "", "local_acp.permission_rules")
 	add("/runtime/tool_allowlist", cfg.ToolPolicy.Allowlist, "", "local_acp.tool_allowlist")
 	add("/runtime/tool_denylist", cfg.ToolPolicy.Denylist, "", "local_acp.tool_denylist")

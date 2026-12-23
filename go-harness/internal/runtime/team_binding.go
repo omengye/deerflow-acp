@@ -95,10 +95,14 @@ func TeamTarget(x harness.Session, p harness.PermissionRequest) (string, string,
 		Path    string `json:"path"`
 		Version string `json:"expected_version"`
 	}
-	if x.Team == nil || x.Team.ReviewOnly() || json.Unmarshal(p.Arguments, &input) != nil || !validTarget(x.CWD, input.Path, false) {
+	if x.Team == nil || x.Team.ReviewOnly() || json.Unmarshal(p.Arguments, &input) != nil {
 		return "", "", harness.ErrPermissionDenied
 	}
-	if !slices.Contains(x.Team.WriteFiles, input.Path) && !slices.ContainsFunc(x.Team.WriteDirectories, func(d string) bool { return d == "." || strings.HasPrefix(input.Path, d+"/") }) {
+	if (harness.DocumentAccess{Path: input.Path}).Outside(x.CWD) {
+		if !p.TrustedBuiltin || !x.TeamDocumentAllowed(true) || !session.ValidDocumentPath(input.Path) {
+			return "", "", harness.ErrPermissionDenied
+		}
+	} else if !validTarget(x.CWD, input.Path, false) || (!slices.Contains(x.Team.WriteFiles, input.Path) && !slices.ContainsFunc(x.Team.WriteDirectories, func(d string) bool { return d == "." || strings.HasPrefix(input.Path, d+"/") })) {
 		return "", "", harness.ErrPermissionDenied
 	}
 	if input.Version == "" {
@@ -223,6 +227,7 @@ func (s *Service) ResolveTeam(cwd string, in TeamSelection) (harness.Session, er
 	x.CWD = cwd
 	x.Mode = "default"
 	x.Team = &harness.TeamBinding{ExecutionKind: in.Kind, WorkspaceKey: w.WorkspaceKey, NodeID: w.NodeID, ReadWorkspace: in.Kind == "work" && (in.Read == nil || *in.Read), WriteFiles: in.Files, WriteDirectories: in.Directories, WebTools: in.Web, ExtraTools: in.Extra, MCPServers: in.MCPServers, DelegateTo: in.Delegate, Seat: in.Seat}
+	x.Team.PermissionCeiling = in.Permission
 	x.ModelOverride, x.EffortOverride, x.Role = in.Model, in.Effort, in.Role
 	x.ApprovalMode = harness.ApprovalTeam
 	if tools {

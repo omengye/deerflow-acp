@@ -199,6 +199,44 @@ func TestBackgroundPermissionGrantBindsMCPOrigin(t *testing.T) {
 	}
 }
 
+func TestBackgroundAllowedCallBlockedBeforeDispatchKeepsSiblingAndNextWait(t *testing.T) {
+	f := newBackgroundPermissionFixture(t)
+	ctx := t.Context()
+	f.pending(t, "blocked")
+	f.pending(t, "sibling")
+	if err := f.wait(t); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.resume(f.approval(harness.AllowOnce)); err != nil {
+		t.Fatal(err)
+	}
+	f.open(t)
+	p := f.requests[0]
+	target := f.attempt.Hooks().Targets["native/blocked"]
+	if err := f.attempt.Publish(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.attempt.ResolvePermission(ctx, p, f.intents[0], target.GrantID); !errors.Is(err, harness.ErrExecutionConflict) {
+		t.Fatalf("revoked grant replay: %v", err)
+	}
+	var state string
+	if err := f.native.DB().QueryRow(`SELECT i.state||'/'||g.state FROM harness_background_permission_intents i JOIN harness_background_permission_grants g ON g.intent_id=i.id WHERE g.id=?`, target.GrantID).Scan(&state); err != nil || state != "cancelled/revoked" {
+		t.Fatal(state, err)
+	}
+	for _, event := range []harness.RunEvent{
+		{Kind: "tool_execute", ToolCallID: "sibling", ToolName: p.ToolName, Status: "in_progress"},
+		{Kind: "tool_end", ToolCallID: "sibling", ToolName: p.ToolName, Status: "completed"},
+	} {
+		if err := f.attempt.Publish(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.pending(t, "next")
+	if err := f.wait(t); err != nil || len(f.state.WaitingInputs) != 1 || f.state.WaitingInputs[0].ToolCallID != "next" {
+		t.Fatalf("unexpected next checkpoint: %+v %v", f.state, err)
+	}
+}
+
 func TestBackgroundPermissionParallelNativeTargetsAndOneUseGrants(t *testing.T) {
 	f := newBackgroundPermissionFixture(t)
 	ctx := context.Background()

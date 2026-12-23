@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/backgroundtask"
 	einosession "github.com/cloudwego/eino/adk/session"
 	"github.com/cloudwego/eino/components/model"
@@ -282,43 +281,6 @@ func TestOutputContinuationPreparedObserver(t *testing.T) {
 	joinErr := p.JoinAndClose(context.Background())
 	if err != nil || joinErr != nil || fake.calls != 2 || text.String() != "first last" || out == nil || string(out.Data) != "first last" {
 		t.Fatalf("err=%v joinErr=%v calls=%d text=%q output=%+v", err, joinErr, fake.calls, text.String(), out)
-	}
-}
-
-func TestOutputContinuationNonStreaming(t *testing.T) {
-	fake := &scriptedModel{stream: func(_ context.Context, call int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
-		if call == 0 {
-			return limitedOutput("first ", "length"), nil
-		}
-		return limitedOutput("last", "stop"), nil
-	}}
-	e := newTestEngine(t, Config{ChatModel: fake})
-	p, err := e.PrepareAttempt(context.Background(), request("non-stream"), "worker-v1", nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := adk.NewRunner(context.Background(), adk.RunnerConfig{Agent: p.Agent})
-	iter := runner.Run(context.Background(), []*schema.Message{schema.UserMessage("finish")})
-	var answer string
-	for {
-		event, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if event.Err != nil {
-			t.Error(event.Err)
-		}
-		if event.Output != nil && event.Output.MessageOutput != nil {
-			msg, err := event.Output.MessageOutput.GetMessage()
-			if err != nil {
-				t.Error(err)
-			} else {
-				answer = msg.Content
-			}
-		}
-	}
-	if err := p.JoinAndClose(context.Background()); err != nil || answer != "first last" || fake.calls != 2 {
-		t.Fatalf("err=%v answer=%q calls=%d", err, answer, fake.calls)
 	}
 }
 

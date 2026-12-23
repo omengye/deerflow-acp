@@ -102,10 +102,17 @@ func (s PermissionRuleSet) Evaluate(req PermissionRequest, workspace string) (Pe
 	if len(s) == 0 {
 		return "", nil, false
 	}
-	cmd, paths, ok := permissionArguments(req)
+	cmd, paths, ok := permissionInputs(req)
 	if !ok {
 		// Ambiguous arguments cannot safely be classified, even by a tool-wide allow.
 		return PermissionActionDeny, nil, true
+	}
+	var documents []DocumentAccess
+	if shellTool(req.ToolName) && req.TrustedBuiltin {
+		documents = req.DocumentAccesses()
+		for _, ref := range documents {
+			paths = append(paths, ref.Path)
+		}
 	}
 	for _, targetAction := range []PermissionAction{PermissionActionDeny, PermissionActionAsk, PermissionActionAllow} {
 		for i := range s {
@@ -113,8 +120,13 @@ func (s PermissionRuleSet) Evaluate(req PermissionRequest, workspace string) (Pe
 			if rule.Action != targetAction {
 				continue
 			}
-			if rule.matches(req, cmd, paths, workspace) {
+			if rule.matches(req, cmd.text, paths, workspace) || rule.matchesDocument(documents, workspace) ||
+				targetAction != PermissionActionAllow && cmd.restrictionText != "" && rule.matches(req, cmd.restrictionText, paths, workspace) {
 				matched := rule
+				// Unnamed rules still need an identifiable position in the audit.
+				if matched.ID == "" {
+					matched.ID = fmt.Sprintf("rule-%d", i+1)
+				}
 				return targetAction, &matched, true
 			}
 		}
@@ -239,8 +251,14 @@ func hasCompoundShellSyntax(cmd string) bool {
 }
 
 func permissionArguments(req PermissionRequest) (string, []string, bool) {
+	command, paths, ok := permissionInputs(req)
+	return command.text, paths, ok
+}
+
+func permissionInputs(req PermissionRequest) (permissionCommand, []string, bool) {
+	var command permissionCommand
 	if len(req.Arguments) == 0 {
-		return "", nil, true
+		return command, nil, true
 	}
 	parse := toolargs.Object
 	if req.MCPServer != "" {
@@ -248,16 +266,22 @@ func permissionArguments(req PermissionRequest) (string, []string, bool) {
 	}
 	fields, ok := parse(req.Arguments)
 	if !ok {
-		return "", nil, false
+		return command, nil, false
 	}
-	var cmd string
 	for _, key := range []string{"command", "cmd", "script"} {
 		var value string
 		if data, exists := fields[key]; exists && json.Unmarshal(data, &value) == nil && value != "" {
-			if cmd != "" {
-				return "", nil, false
+			if command.text != "" {
+				return command, nil, false
 			}
-			cmd = value
+			command.text = value
+		}
+	}
+	// The host also evaluates restrictions for execute under its bash alias.
+	// MCP tools can assign unrelated meanings to fields with these names.
+	if req.TrustedBuiltin && req.MCPServer == "" && (req.ToolName == "execute" || req.ToolName == "bash") && (fields["executable"] != nil || fields["args"] != nil) {
+		if fields["command"] != nil || fields["cmd"] != nil || fields["script"] != nil || !command.decodeArgv(fields) {
+			return permissionCommand{}, nil, false
 		}
 	}
 	var paths []string
@@ -267,7 +291,7 @@ func permissionArguments(req PermissionRequest) (string, []string, bool) {
 			paths = append(paths, value)
 		}
 	}
-	return cmd, paths, true
+	return command, paths, true
 }
 
 func validateGlobPattern(pattern string) error {
@@ -400,4 +424,22 @@ func sameNormalizedPath(a, b string) bool {
 		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 	}
 	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// A file restriction must also apply to a shell's explicit file operands.
+// An allow rule for a file must never authorize the surrounding script.
+func (r PermissionRule) matchesDocument(refs []DocumentAccess, cwd string) bool {
+	if len(refs) == 0 || r.Action == PermissionActionAllow || r.Tool == "" {
+		return false
+	}
+	write, ok := documentTool(r.Tool)
+	if !ok {
+		return false
+	}
+	for _, ref := range refs {
+		if ref.Write == write && r.matches(PermissionRequest{ToolName: r.Tool, TrustedBuiltin: true}, "", []string{ref.Path}, cwd) {
+			return true
+		}
+	}
+	return false
 }

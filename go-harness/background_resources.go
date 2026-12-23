@@ -113,11 +113,7 @@ func executionMCPResources(ctx context.Context, manager *mcp.Manager, req harnes
 		return &harness.MCPResourceRef{Version: 2, ToolExposure: exposure, SessionID: req.Session.ID, OriginGeneration: generation, Descriptor: descriptor, HostRecipeID: manager.HostRecipeID(req.Session.ID)}, lease, nil
 	}
 	if ref == nil {
-		generation, err := manager.Generation(ctx, req.Session.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		if generation != "" {
+		if hooks := interaction.FromContext(ctx); hooks != nil && hooks.InputSource != nil && hooks.InputSource.ResourceGeneration != "" {
 			return nil, nil, harness.ErrResourcesIncompatible
 		}
 		return nil, nil, nil
@@ -160,6 +156,74 @@ func executionMCPResources(ctx context.Context, manager *mcp.Manager, req harnes
 // generation.
 func rebindableClientMCP(req harness.RunRequest, ref *harness.MCPResourceRef) bool {
 	return req.Session.TeamControlled() && ref.HostRecipeID == "" && ref.Descriptor.Version == 1
+}
+
+// executionResourceChecker validates whether the currently attached MCP
+// resources can satisfy a paused checkpoint without starting MCP processes or
+// mutating leases.
+func executionResourceChecker(manager *mcp.Manager) func(context.Context, harness.Session, json.RawMessage, string) error {
+	return func(ctx context.Context, session harness.Session, extension json.RawMessage, resourceGeneration string) error {
+		if len(extension) == 0 {
+			return nil
+		}
+		ref, err := resourceRef(extension)
+		if err != nil {
+			return err
+		}
+		if borrowed, ok := ctx.Value(executionMCPLeaseKey{}).(executionMCPLease); ok {
+			if !sameMCPRef(ref, &borrowed.ref) {
+				return harness.ErrResourcesIncompatible
+			}
+			if borrowed.lease.Check() != nil {
+				return harness.ErrResourcesWaiting
+			}
+			return nil
+		}
+		if ref == nil {
+			if resourceGeneration != "" {
+				return harness.ErrResourcesIncompatible
+			}
+			return nil
+		}
+		if ref.SessionID != session.ID {
+			return harness.ErrPermissionDenied
+		}
+		if manager == nil {
+			return harness.ErrResourcesWaiting
+		}
+		generation := ref.OriginGeneration
+		if ref.HostRecipeID != "" {
+			if manager.HostRecipeID(ref.SessionID) != ref.HostRecipeID {
+				return harness.ErrResourcesWaiting
+			}
+			switch manager.HostRecipeStatus(*ref) {
+			case "restorable":
+				return nil
+			case "incompatible":
+				return harness.ErrResourcesIncompatible
+			default:
+				return harness.ErrResourcesWaiting
+			}
+		}
+		if resourceGeneration != "" {
+			generation = resourceGeneration
+		}
+		descriptor, currentGen, err := manager.DescribeExpected(ctx, ref.SessionID, ref.Descriptor, false)
+		if errors.Is(err, harness.ErrResourcesIncompatible) {
+			return harness.ErrResourcesIncompatible
+		}
+		if err != nil || currentGen == "" {
+			return harness.ErrResourcesWaiting
+		}
+		if resourceHash(descriptor) != resourceHash(ref.Descriptor) {
+			return harness.ErrResourcesIncompatible
+		}
+		rebindable := session.TeamControlled() && ref.HostRecipeID == "" && ref.Descriptor.Version == 1
+		if currentGen != generation && !rebindable {
+			return harness.ErrResourcesWaiting
+		}
+		return nil
+	}
 }
 
 func acquireRebound(ctx context.Context, manager *mcp.Manager, ref harness.MCPResourceRef, pinned string) (*mcp.Lease, error) {

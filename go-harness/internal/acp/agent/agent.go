@@ -183,9 +183,9 @@ func mapError(err error) (mapped error) {
 	case errors.Is(err, harness.ErrAttachedElsewhere):
 		return rpcError(protocol.ServerBusy, "Session is attached to another connection")
 	case errors.Is(err, harness.ErrResourcesIncompatible):
-		return rpcError(protocol.InvalidParams, "MCP resources changed; reconnect with compatible server configuration and tool schemas")
+		return &protocol.Error{Code: protocol.InvalidParams, Message: "MCP resources changed; reconnect with compatible server configuration and tool schemas", Data: map[string]any{"kind": "resources_incompatible", "getMethod": getExecutionMethod, "automaticReplay": false}}
 	case errors.Is(err, harness.ErrResourcesWaiting):
-		return rpcError(protocol.ServerBusy, "MCP resources are unavailable or require explicit authorization")
+		return &protocol.Error{Code: protocol.ServerBusy, Message: "MCP resources are unavailable or require explicit authorization", Data: map[string]any{"kind": "resources_waiting", "getMethod": getExecutionMethod, "automaticReplay": false}}
 	case errors.Is(err, harness.ErrMCPLaunchDenied):
 		return &protocol.Error{Code: protocol.InvalidParams, Message: "MCP 启动请求与已授权的服务器定义不匹配", Data: map[string]any{"kind": "mcp_launch_denied"}}
 	case errors.Is(err, harness.ErrPermissionDenied):
@@ -941,6 +941,7 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 		if x.Team != nil {
 			meta["bindingId"], meta["resourceIdentity"] = x.Team.BindingID, x.Team.ResourceIdentity
 			meta["risk"] = p.Risk
+			meta["reviewDecision"] = p.ReviewDecision
 			meta["canRemember"] = p.TeamCanRemember
 			if p.TrustedBuiltin {
 				target, version, err := hr.TeamTarget(x, p)
@@ -948,6 +949,19 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 					return harness.RejectOnce, nil
 				}
 				meta["normalizedTarget"], meta["expectedFileVersion"] = target, version
+				for _, doc := range p.DocumentAccesses() {
+					if !doc.Outside(x.CWD) {
+						continue
+					}
+					if !x.TeamDocumentAllowed(doc.Write) {
+						return harness.RejectOnce, nil
+					}
+					if doc.Write {
+						meta["externalDocumentWrite"] = true
+					} else {
+						meta["externalDocumentRead"] = true
+					}
+				}
 			}
 		}
 	}

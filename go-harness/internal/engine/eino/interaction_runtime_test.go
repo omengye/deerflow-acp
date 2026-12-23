@@ -2,6 +2,7 @@ package eino
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
 func runtimeWithDurableInteraction(t *testing.T, fake *scriptedModel, underlying tool.BaseTool, subagents bool) (*hr.Service, harness.Session, *sqlite.Store) {
@@ -81,6 +83,63 @@ func TestRuntimeNativeDurablePermissionAllowAndDeny(t *testing.T) {
 			}
 			if grants != 1 || attempts != 2 {
 				t.Fatalf("grants=%d attempts=%d", grants, attempts)
+			}
+		})
+	}
+}
+
+func TestDesktopApprovalAfterPreDispatchCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		blocked      bool
+	}{
+		{"headers", `curl.exe -sSI https://example.invalid | Select-String 'HTTP/|location:|content-type'`, false},
+		{"media", `ffmpeg.exe -i sample.mp4 2>&1 | Select-String 'Duration|Stream #0:|frame=|Error'`, false},
+		{"denied", `Get-Content -LiteralPath '../outside.txt'`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := hr.WithWorkspaceApprovals(t.Context())
+			// No command or network access. The second call requires another
+			// real checkpoint in the same run, even if the first was blocked.
+			var effects atomic.Int32
+			mock := &namedBuiltinTool{Native: toolidentity.Builtin("execute"), name: "execute", calls: &effects}
+			model := &scriptedModel{stream: func(_ context.Context, n int, _ []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+				if n >= 2 {
+					return textStream("done"), nil
+				}
+				args, _ := json.Marshal(map[string]string{"script": []string{tc.script, "curl.exe -sSI https://example.invalid/second"}[n]})
+				call := schema.ToolCall{ID: []string{"first", "second"}[n], Type: "function", Function: schema.FunctionCall{Name: "execute", Arguments: string(args)}}
+				return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{call}}}), nil
+			}}
+			s, x, db := runtimeWithDurableInteractionMode(t, model, mock, false, harness.PermissionModeAuto)
+			if _, err := s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalAsk); err != nil {
+				t.Fatal(err)
+			}
+			var approvals int
+			result, err := s.Run(ctx, "owner", x.ID, []harness.Content{{Type: "text", Text: "check"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+				approvals++
+				return harness.AllowOnce, nil
+			})
+			if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted || approvals != 2 {
+				t.Fatalf("state=%+v approvals=%d error=%v", result.Execution, approvals, err)
+			}
+			want := int32(2)
+			for _, call := range []string{"first", "second"} {
+				expected := "completed/resolved/consumed"
+				if tc.blocked && call == "first" {
+					want--
+					expected = "not_executed/cancelled/revoked"
+				}
+				var got string
+				err = db.DB().QueryRow(`SELECT r.state||'/'||i.state||'/'||g.state FROM harness_tool_receipts r
+ JOIN harness_execution_intents i ON i.run_id=r.run_id AND i.tool_call_id=r.tool_call_id
+ JOIN harness_execution_grants g ON g.intent_id=i.id WHERE r.tool_call_id=?`, call).Scan(&got)
+				if err != nil || got != expected {
+					t.Fatalf("%s: %s, expected %s: %v", call, got, expected, err)
+				}
+			}
+			if effects.Load() != want {
+				t.Fatalf("executed %d, expected %d", effects.Load(), want)
 			}
 		})
 	}

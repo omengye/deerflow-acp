@@ -303,6 +303,24 @@ func nativeModel(t *testing.T, final string, observers ...func(system, user, las
 				}
 				reply = "reads complete"
 			}
+		case strings.Contains(user, `"request": "document-fixture:`):
+			var envelope struct{ Request string }
+			var fixture struct {
+				Tool string
+				Args json.RawMessage
+			}
+			if json.Unmarshal([]byte(user[strings.LastIndex(user, "\n{\n")+1:]), &envelope) != nil || json.Unmarshal([]byte(strings.TrimPrefix(envelope.Request, "document-fixture:")), &fixture) != nil {
+				t.Error("invalid document fixture")
+				break
+			}
+			if !toolResult {
+				call, args = tool(fixture.Tool), string(fixture.Args)
+			} else {
+				if fixture.Tool != "write_file" && !strings.Contains(lastTool, "peer-document-content") {
+					t.Errorf("missing document result: %.160s", lastTool)
+				}
+				reply = "document completed"
+			}
 		case strings.Contains(user, `"request": "matrix-`):
 			reply, call, args = fileMatrixReply(t, user, toolCount, tool)
 		case strings.Contains(user, "G07-"):

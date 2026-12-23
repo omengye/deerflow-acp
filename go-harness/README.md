@@ -127,15 +127,20 @@ can call `Client.ArchiveExpiredSessions` for a single sweep. The legacy
 rewind keep their stricter history checks: pending, started or uncertain receipts
 can still block those operations even after ordinary conversation can continue.
 
-Desktop, SDK and ACP sessions default to `auto`, which allows ordinary Bash and PowerShell
-commands and prompts for high-risk tool calls. `ask` prompts for each eligible
+Desktop, SDK and ACP sessions default to `auto`. Routine calls run directly.
+An independent tool-free model reviews eligible remaining calls, including
+commands, in the same Harness used by channels, teams and background or
+scheduled jobs. An approval is bound to the exact invocation. Uncertain
+decisions fall back to the existing human flow. The reviewer inherits
+`default_model` independently of task selection. Set `local_acp.permission_review_model`
+to a configured model name to override it. `ask` prompts for each eligible
 call without a matching approval. `full_access` skips approval within the
 session's authority. Native workspace tools provide read, list, search, write,
 and edit. Plan mode limits tools to trusted reads. Host deny rules and team
 role limits apply in all modes. A host ask rule enforces a one-use decision
 in Ask and Auto. Set `local_acp.permission_mode` to change the default for new
-sessions. New channel bindings and tasks created by tools start at most at
-Auto. Local management can authorize Full Access for a specific source.
+sessions. New channel bindings always start in Auto. Tasks created by tools
+start at most at Auto. Local management can authorize Full Access for a specific source.
 An `allow_always` reply applies only to identical calls from the same tool
 origin in that session, workspace and connection. Changing session settings,
 revoking the approval or disconnecting clears it. The authenticated desktop
@@ -356,7 +361,10 @@ calls hydrate image bytes privately; SQLite history/checkpoints contain stable
 references. `view_image` lets vision models inspect workspace images, including
 in read_only mode. `present_files` snapshots completed files from
 `.deerflow/outputs` and commits their references with the tool receipt before
-presenting them to ACP. `Client.ListArtifacts` and `ResolveAsset` provide SDK
+presenting them to ACP. In [WeChat and Feishu conversations](../docs/channel-plugins.md#outbound-files-and-images),
+the host also sends these snapshots as reply attachments, up to 16 per reply
+and 30 MiB per ordinary file. Native images have separate size limits.
+`Client.ListArtifacts` and `ResolveAsset` provide SDK
 access; ACP exposes `_deerflow/artifacts/list`. See
 [media projection and limits](internal/engine/eino/media.md) and
 [ACP media behavior](internal/acp/media.md).

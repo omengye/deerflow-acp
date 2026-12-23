@@ -531,6 +531,9 @@ pub enum Event {
         // Older desktops understand the invalidation and ignore the extra scope.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<StatusChange>,
+        /// Only a failed foreground submission can identify a pending notice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup: Option<ExecutionReference>,
     },
     Ready {
         connection_id: String,

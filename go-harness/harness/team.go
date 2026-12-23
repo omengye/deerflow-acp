@@ -17,6 +17,7 @@ type SessionSelection struct {
 }
 
 type TeamBinding struct {
+	PermissionCeiling string             `json:"permissionCeiling,omitempty"`
 	ToolPolicyDigest  string             `json:"toolPolicyDigest,omitempty"`
 	SkillPolicyDigest string             `json:"skillPolicyDigest,omitempty"`
 	ModelSettings     AgentModelSettings `json:"modelSettings"`

@@ -99,7 +99,7 @@ func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
+			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
 				ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 			one := 1
 			cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}

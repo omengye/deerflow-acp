@@ -14,6 +14,7 @@ func (s *smoke) runApprovals() {
 	s.writeTurn(session, runtime, "full-access.txt", "", "", false, false)
 	s.checkApprovalModes(session, runtime)
 	s.waku.rpc(obj{"type": "closeSession"}, session, runtime)
+	s.externalDocuments()
 }
 
 // Run only harmless fixture scripts against the isolated workspace and vault.

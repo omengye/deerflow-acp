@@ -334,6 +334,7 @@ fn history_from_updates_with_images(
                     id: turn_id,
                     turn_count: history.turns.len() + 1,
                     status: TurnStatus::Completed,
+                    pending_cleanup: None,
                     provider_turn_started: true,
                     provider_resume_at: None,
                     started_at: 0,

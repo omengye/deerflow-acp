@@ -2,7 +2,9 @@
 //! produce chat errors or submit model prompts, including on timeout. Explicit
 //! execution recovery has the same turn/permission lifecycle as a prompt.
 use super::*;
-use waku_protocol::deerflow_tasks::{Action, Capabilities, Command, Event, Response, StatusChange};
+use waku_protocol::deerflow_tasks::{
+    Action, Capabilities, Command, Event, ExecutionReference, Response, StatusChange,
+};
 
 pub(super) struct TaskConnection {
     id: String,
@@ -187,7 +189,7 @@ pub(super) fn finish_prompt(
         if let Err(error) = &result
             && (super::execution_blocks_model_sync(error) || i32::from(error.code) == -32034)
         {
-            state.invalidate(events);
+            state.invalidate_after_error(error, events);
         }
         if let Ok(response) = &result
             && response.stop_reason == StopReason::EndTurn
@@ -250,15 +252,19 @@ impl NotificationState {
             let _ = events.send(DriverEvent::TurnCancelled);
             return;
         }
+        let error = serde_json::from_value::<agent_client_protocol::Error>(params["error"].clone()).ok();
+        if let Some(error) = &error
+            && super::deerflow_failure_diagnostic(error) == Some(Diagnostic::CleanupPending)
+        {
+            self.invalidate_after_error(error, events);
+        }
         let _ = events.send(DriverEvent::TurnFinished {
             success,
             summary: (!success).then(|| {
                 if params["result"]["stopReason"] == "max_tokens" {
                     super::token_limit_summary(params["result"]["limit"].as_str())
                 } else {
-                    serde_json::from_value::<agent_client_protocol::Error>(params["error"].clone())
-                        .ok()
-                        .as_ref()
+                    error.as_ref()
                         .and_then(super::deerflow_failure_diagnostic)
                         .unwrap_or(Diagnostic::AutoStopped)
                         .to_string()
@@ -322,10 +328,32 @@ impl NotificationState {
         }
     }
     pub(super) fn invalidate(&self, events: &impl DriverEventSink) {
+        self.invalidate_with_cleanup(None, events);
+    }
+
+    fn invalidate_after_error(&self, error: &agent_client_protocol::Error, events: &impl DriverEventSink) {
+        let cleanup = error.data.as_ref().and_then(|data| {
+            let execution = &data["execution"];
+            if (i32::from(error.code) != -32035 && data["kind"] != "execution_cleanup_pending")
+                || execution["sessionId"] != self.session
+            {
+                return None;
+            }
+            let target: ExecutionReference = serde_json::from_value(execution.clone()).ok()?;
+            (!target.run_id.is_empty() && target.run_id.len() <= 256
+                && (1..=i64::MAX as u64).contains(&target.version)
+                && matches!(target.status.as_str(), "running" | "suspending" | "resuming"))
+                .then_some(target)
+        });
+        self.invalidate_with_cleanup(cleanup, events);
+    }
+
+    fn invalidate_with_cleanup(&self, cleanup: Option<ExecutionReference>, events: &impl DriverEventSink) {
         let _ = events.send(DriverEvent::DeerFlowTasks(Event::Invalidated {
             connection_id: self.connection.clone(),
             session_id: self.session.clone(),
             status: None,
+            cleanup,
         }));
     }
 
@@ -343,6 +371,7 @@ impl NotificationState {
                 connection_id: self.connection.clone(),
                 session_id: self.session.clone(),
                 status: Some(StatusChange { revision, tree, execution, budget }),
+                cleanup: None,
             }));
         }
     }
@@ -484,10 +513,16 @@ fn failed_resume(
     command: Command,
     code: &str,
     diagnostic: Diagnostic,
+    error: Option<&agent_client_protocol::Error>,
 ) {
     failed(events, command, code, diagnostic.clone());
     if let Some(tasks) = &mut stream.deerflow_tasks {
         tasks.parked = None;
+        if let Some(error) = error {
+            tasks.invalidate_after_error(error, events);
+        } else {
+            tasks.invalidate(events);
+        }
     }
     deerflow_steering::publish_target(stream, events);
     let _ = events.send(DriverEvent::Diagnostic(diagnostic));
@@ -495,9 +530,6 @@ fn failed_resume(
         success: false,
         summary: None,
     });
-    if let Some(tasks) = &stream.deerflow_tasks {
-        tasks.invalidate(events);
-    }
 }
 
 impl TaskConnection {
@@ -979,6 +1011,7 @@ impl TaskConnection {
                                 &error.code.to_string(),
                                 super::deerflow_failure_diagnostic(&error)
                                     .unwrap_or(Diagnostic::ResumeFailed),
+                                Some(&error),
                             );
                         }
                     }
@@ -1014,6 +1047,7 @@ impl TaskConnection {
                 command,
                 "connection_closed",
                 Diagnostic::ResumeConnection,
+                None,
             );
         }
     }
@@ -1052,6 +1086,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_error_binds_only_the_same_foreground_execution() {
+        let (events, received) = crate::driver::test_event_channel();
+        let state = NotificationState {
+            connection: "connection".into(), session: "session".into(),
+            active: None, parked: None, announced: false, recent: Default::default(),
+        };
+        for (session, version, status, tagged) in [
+            ("other", 2, "running", false), ("session", 0, "running", false),
+            ("session", 2, "failed", false), ("session", 2, "resuming", true),
+        ] {
+            let error = agent_client_protocol::Error::new(-32035, "private").data(json!({
+                "kind":"execution_cleanup_pending", "execution":{
+                    "sessionId": session, "runId":"run", "version":version, "status":status,
+                    "resumable":false, "blockedReason":"private"
+                }
+            }));
+            state.invalidate_after_error(&error, &events);
+            let DriverEvent::DeerFlowTasks(Event::Invalidated { cleanup, .. }) = received.try_recv().unwrap() else { panic!() };
+            assert_eq!(cleanup.is_some(), tagged);
+            assert!(!serde_json::to_string(&cleanup).unwrap().contains("private"));
+            if status == "failed" {
+                assert_eq!(super::super::deerflow_failure_diagnostic(&error), Some(Diagnostic::CleanupFailed));
+            }
+        }
+    }
+
+    #[test]
     fn status_notification_forwards_only_valid_changes_for_this_attachment() {
         let (events, received) = crate::driver::test_event_channel();
         let state = NotificationState {
@@ -1076,7 +1137,7 @@ mod tests {
         state.status_changed(&change, &events);
         let received: Vec<_> = received.try_iter().collect();
         assert!(matches!(received.as_slice(), [DriverEvent::DeerFlowTasks(Event::Invalidated {
-            connection_id, session_id, status: Some(StatusChange { revision: 2, tree: false, execution: false, budget: true }),
+            connection_id, session_id, status: Some(StatusChange { revision: 2, tree: false, execution: false, budget: true }), cleanup: None,
         })] if connection_id == "connection" && session_id == "session"));
     }
 
@@ -1123,14 +1184,14 @@ mod tests {
                 expected_version: 4,
             },
         };
-        failed_resume(&events, &mut stream, command, "-32014", Diagnostic::SearchInvalid);
+        failed_resume(&events, &mut stream, command, "-32014", Diagnostic::SearchInvalid, None);
         assert!(stream.deerflow_tasks.as_ref().unwrap().parked.is_none());
         let events: Vec<_> = received.try_iter().collect();
         assert!(matches!(events.as_slice(), [
             DriverEvent::DeerFlowTasks(Event::Failed { .. }),
+            DriverEvent::DeerFlowTasks(Event::Invalidated { connection_id, session_id, status: None, cleanup: None }),
             DriverEvent::Diagnostic(Diagnostic::SearchInvalid),
             DriverEvent::TurnFinished { success: false, .. },
-            DriverEvent::DeerFlowTasks(Event::Invalidated { connection_id, session_id, status: None }),
         ] if connection_id == "connection" && session_id == "session"));
     }
 

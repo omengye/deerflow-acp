@@ -22,8 +22,8 @@
 | 在开放平台创建企业自建应用，启用机器人 | 申请 `im:message.p2p_msg:readonly`（接收用户私聊）和 `im:message:send_as_bot`（应用身份回复）。选择长连接，添加事件 `im.message.receive_v1`，发布版本并将本人加入可用范围。控制台要求先检测到连接时，可先在桌面连接应用，再回控制台保存并发布。[接收权限](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [回复权限与可用范围](https://open.feishu.cn/document/server-docs/im-v1/message/reply.md) |
 | 在“设置 → 渠道 → 飞书”选择工作区，输入 App ID 和 App Secret | 桌面分别显示凭据校验、长连接和用户绑定状态。用户可看到“凭据有效，等待配对”“已绑定，正在重连”等组合。宿主进程须持续运行；关闭设置页后继续收件。 |
 | 私聊机器人发送桌面显示的 `/pair <一次性码>` | 沿用 3 分钟有效期。只有有效配对消息的发送者成为所有者；普通消息、过期码、其他用户及群消息不能取得权限。首版仅在尚未绑定时允许从桌面刷新配对码，立即废弃前码，复用已验证的应用凭据和收件连接。配对成功后桌面显示绑定结果。 |
-| 在同一私聊连续提问 | 每个问题保留独立的飞书消息 ID，共用同一 DeerFlow 会话，按当前实例队列执行。宿主完成入库后可发送一次“已收到”文字回执。结果用文本回复各自的原消息。文本引用须有完整可信的原文，仅给出引用 ID 时提示粘贴；图片、文件或超过宿主 16 KiB 的输入给出可操作提示。 |
-| 查看、控制或审批任务 | `/help`、`/status`、`/new`、`/stop`、`/resume` 由宿主处理。收到单项审批提示后，可直接发送 `/approve` 批准或 `/deny` 拒绝本次调用。有多项时，用 `/approve <码>` 或 `/deny <码>` 逐项处理。默认继承本机 `global` 策略，`/permission full` 受本机对该绑定和工作区的授权上限约束。完整变更需要桌面审阅时，消息给出入口。 |
+| 在同一私聊连续提问 | 每个问题保留独立的飞书消息 ID，共用同一 DeerFlow 会话，按当前实例队列执行。宿主完成入库后可发送一次“已收到”文字回执。文字和附件分别回复各自的原消息。文本引用须有完整可信的原文，仅给出引用 ID 时提示粘贴。图片、文件或超过宿主 16 KiB 的输入给出可操作提示。 |
+| 查看、控制或审批任务 | 新渠道默认使用 Auto。`/permission full` 需先在桌面为当前绑定和工作区授权。开启私聊单次命令审批后，符合条件的命令会自动附上 `/approve <确认码>` 和 `/deny <确认码>`。可按提示用 `/review 编号` 查看详情，隐藏的命令在桌面核对。确认码 10 分钟内有效，过期后发送 `/status` 刷新。仅在单项非命令审批明确提示时可省略确认码。[渠道命令与审批](channel-plugins.md#reviewing-a-pending-shell-command) |
 | 查看长任务或处理断线 | 每个实例同时执行一个模型任务，运行中仍接收 `/status`、`/stop`。可恢复的后台等待按原 run 继续，完成后回复原消息。普通长答案沿用宿主截断提示，可从“最近会话 → 打开任务”查看全文。断网、凭据失效和结果待核对分别显示。 |
 
 两种确认应在产品和日志中区分。平台收件确认（ACK）表示宿主已处理该批输入；用户看到的“已收到”表示其任务已通过准入并进入持久队列。文字回执发送失败不影响最终答复。敏感信息只通过瞬时登录字段进入私有管道，App Secret 只保存在宿主受保护的凭据存储中，运行时短期令牌在插件内存中刷新。禁用、退出绑定、切换工作区沿用宿主现有的停机、隔离和授权撤销规则。[登录与凭据约定](channel-plugins.md) · [回执实现](../go-harness/internal/channels/receipts.go)
@@ -46,6 +46,16 @@
 
 账号切换、重新绑定和工作区变更时，终止旧收件进程并隔离其待办。为防平台在新工作区重投旧的未提交事件，建议持久化当前绑定或工作区的生效时间，核对飞书原消息创建时间。普通断线重连保留原生效时间。配对仅接受本轮新鲜的原始文本命令：适配器剔除带引用、转发或其他不受支持的配对输入，宿主在匹配 `/pair` 前检查 `Unsupported` 和 `QuotedText`。现有准入函数先匹配配对正文，需同步调整顺序。[消息事件字段](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [宿主配对分支](../go-harness/internal/channels/delivery.go)
 
+## Agent 生成的文件如何发回私聊
+
+例如用户要求“把生成的 MP3 发给我”，Agent 将文件写入工作区的 `.deerflow/outputs`，再调用 `present_files`。宿主从当前运行已成功提交的工具结果中提取快照，按发布顺序投递。桌面保留可打开的产物链接，私聊正文显示附件名称。回复里的路径、链接和其他会话的文件都不能触发上传。要重发旧文件，需重新调用 `present_files`。
+
+1. **准备附件。** 文字与附件引用在同一事务入队。每条回复最多 16 个附件，普通文件上限为 30 MiB，飞书原生图片上限为 10 MiB。宿主先验证会话、工作区和快照，插件再对即将上传的字节校验大小与 SHA-256。
+2. **上传并回复。** 飞书应用需开通 `im:resource:upload` 并发布新版本，已有 `im:resource` 也可用。插件验证原私聊和发送者后，按 `stream` [上传文件](https://open.feishu.cn/document/server-docs/im-v1/file/create.md)，使用 `file_key` 回复文件消息。MP3 保留原名和编码。原生图片通过[图片接口](https://open.feishu.cn/document/server-docs/im-v1/image/create.md)取得 `image_key`。
+3. **处理失败。** 每个附件独立记录发送状态。上传缺权限或文件超限时，私聊会收到原因和桌面查看提示。发送后未收到明确回执时停在待核对状态，重启不会重复投递。定时任务明确遭遇限流时，从被拒绝的那一项继续。
+
+实现见[附件采集](../go-harness/channel_attachments.go)、[渠道发件箱](../go-harness/internal/channels/attachments.go)和[飞书上传](../go-harness/internal/feishu/upload.go)。
+
 ## 代码落点与交付顺序
 
 | 工作包 | 主要变更 |
@@ -58,7 +68,7 @@
 
 | 范围 | 启用条件与行为 |
 | --- | --- |
-| P1 运行卡片、结果图片 | 每条用户消息关联一张卡片和一个运行，合并频繁更新，最终态记录平台消息 ID。明确拒绝卡片时可回落到文本，发送结果不确定时先核对。图片按需启用现有 `outbound_images`，从宿主授权的快照校验 MIME、大小和摘要后上传。卡片进度、流式正文与审批按钮各自验收。[上游运行卡片](https://github.com/bytedance/deer-flow/blob/main/backend/README.md#im-channels) · [飞书 CardKit](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview.md) |
+| P1 运行卡片 | 每条用户消息关联一张卡片和一个运行，合并频繁更新，最终态记录平台消息 ID。明确拒绝卡片时可回落到文本，发送结果不确定时先核对。卡片进度、流式正文与审批按钮各自验收。[上游运行卡片](https://github.com/bytedance/deer-flow/blob/main/backend/README.md#im-channels) · [飞书 CardKit](https://open.feishu.cn/document/cardkit-v1/streaming-updates-openapi-overview.md) |
 | P2 群内点名与话题 | 由桌面显式授权群和允许发起任务的成员，再申请 `im:message.group_at_msg:readonly`。仅接受人员对机器人自身 open_id 的真实 @。群内默认独立受限工作区和只读权限，按群、话题、发送者隔离会话；禁止群内配对、提升权限和代批他人任务。已有原生话题用 `thread_id`，普通引用用 `root_id` / `parent_id` 定位回复关系。需先扩展宿主的群准入、权限及路由，覆盖同群并发和输出可见性测试。[飞书接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [群授权实践](https://docs.openclaw.ai/channels/feishu/access-control#group-chats) |
 
 ## 首版验收

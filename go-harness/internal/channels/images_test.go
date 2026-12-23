@@ -22,17 +22,17 @@ func imageFixture(t *testing.T, text string) (*Manager, *instance, *int) {
 	runs := 0
 	m, i := fixture(t, func(_ context.Context, _, _, _, _ string, bind func(string) error) (automation.Outcome, error) {
 		runs++
-		return automation.Outcome{SessionID: "session", Status: "completed", Text: text, Images: []harness.AssetRef{imageRef(1), imageRef(2)}}, bind("session")
+		return automation.Outcome{SessionID: "session", Status: "completed", Text: text, Attachments: []harness.AssetRef{imageRef(1), imageRef(2)}}, bind("session")
 	})
 	i.manifest.Descriptor.OutboundImages = true
 	if err := m.persist(t.Context(), i); err != nil {
 		t.Fatal(err)
 	}
-	m.ResolveImage = func(_ context.Context, session, workspace string, ref harness.AssetRef) (channelproto.Image, error) {
+	m.ResolveAttachment = func(_ context.Context, session, workspace string, ref harness.AssetRef) (string, error) {
 		if session != "session" || workspace != i.cfg.Workspace || ref.SessionID != session {
 			t.Fatal("image crossed identity boundary")
 		}
-		return channelproto.Image{Path: ref.ID, SHA256: ref.SHA256, Size: ref.Size, MimeType: ref.MimeType}, nil
+		return ref.ID, nil
 	}
 	return m, i, &runs
 }
@@ -79,7 +79,7 @@ func TestImagesPersistWithReplyAndDeliverOnceAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			reopened.ResolveImage = m.ResolveImage
+			reopened.ResolveAttachment = m.ResolveAttachment
 			loaded := reopened.items[i.id]
 			var sent []channelproto.Send
 			p := &fakeTransport{call: func(_ context.Context, method string, in, out any) error {
@@ -127,14 +127,14 @@ func TestImageFailuresPreserveTextAndNeverReplayAmbiguousSends(t *testing.T) {
 				i.manifest.Descriptor.OutboundImages = false
 			}
 			if mode == "unavailable" {
-				m.ResolveImage = func(context.Context, string, string, harness.AssetRef) (channelproto.Image, error) {
-					return channelproto.Image{}, errors.New("PRIVATE-PATH")
+				m.ResolveAttachment = func(context.Context, string, string, harness.AssetRef) (string, error) {
+					return "", errors.New("PRIVATE-PATH")
 				}
 			}
 			if mode == "wrong_session" {
 				m.run = func(context.Context, string, string, string, string, func(string) error) (automation.Outcome, error) {
 					*runs++
-					return automation.Outcome{Text: "answer", Status: "completed", Images: []harness.AssetRef{imageRef(1)}}, nil
+					return automation.Outcome{Text: "answer", Status: "completed", Attachments: []harness.AssetRef{imageRef(1)}}, nil
 				}
 			}
 			var sent []channelproto.Send
@@ -182,7 +182,7 @@ func TestImageFailuresPreserveTextAndNeverReplayAmbiguousSends(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			reopened.ResolveImage = m.ResolveImage
+			reopened.ResolveAttachment = m.ResolveAttachment
 			loaded := reopened.items[i.id]
 			before := len(sent)
 			if _, err = reopened.process(ctx, loaded, p, loaded.auth, loaded.cfg); err != nil || len(sent) != before || *runs != 1 {
@@ -199,7 +199,7 @@ func TestImageQueueCommitsAtomicallyAndScheduledImagesUseSameOutbox(t *testing.T
 		t.Fatal(err)
 	}
 	spec := automation.Spec{Name: "draw", Workspace: i.cfg.Workspace, Notify: &automation.NotificationTarget{Channel: i.id, Account: "bot", Conversation: "alice", Sender: "alice"}}
-	occ := automation.Occurrence{ID: "drawing", Outcome: automation.Outcome{Status: "completed", SessionID: "session", Images: []harness.AssetRef{imageRef(1)}}}
+	occ := automation.Occurrence{ID: "drawing", Outcome: automation.Outcome{Status: "completed", SessionID: "session", Attachments: []harness.AssetRef{imageRef(1)}}}
 	for _, commit := range []bool{false, true, true} {
 		tx, err := m.db.BeginTx(ctx, nil)
 		if err != nil {
@@ -245,14 +245,24 @@ func TestScheduledImagesResumeOnlyTheRefusedPartAfterRestart(t *testing.T) {
 		{"image-0", "text image-0 image-0 image-1"},
 		{"image-1", "text image-0 image-1 image-1"},
 		{"image-notice", "text image-0 image-1 image-notice image-notice"},
+		{"file-1", "text image-0 file-1 file-1"},
+		{"file-notice", "text image-0 file-1 file-notice file-notice"},
 	} {
 		t.Run(tc.refuse, func(t *testing.T) {
 			ctx := t.Context()
 			m, i, _ := imageFixture(t, "")
 			spec := automation.Spec{Name: "chart", Workspace: i.cfg.Workspace, Notify: &automation.NotificationTarget{Channel: i.id, Account: "bot", Conversation: "alice", Sender: "alice"}}
 			occ := automation.Occurrence{ID: "chart", ScheduleID: "task", Outcome: automation.Outcome{
-				Status: "completed", Text: "report", SessionID: "session", Images: []harness.AssetRef{imageRef(1), imageRef(2)},
+				Status: "completed", Text: "report", SessionID: "session", Attachments: []harness.AssetRef{imageRef(1), imageRef(2)},
 			}}
+			if strings.HasPrefix(tc.refuse, "file-") {
+				i.manifest.Descriptor.OutboundFiles = true
+				if err := m.persist(ctx, i); err != nil {
+					t.Fatal(err)
+				}
+				occ.Outcome.Attachments[1] = publishedFile()
+				occ.Outcome.Text = "[文件](" + harness.AssetURI(publishedFile()) + ")"
+			}
 			tx, err := m.db.BeginTx(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -276,6 +286,12 @@ func TestScheduledImagesResumeOnlyTheRefusedPartAfterRestart(t *testing.T) {
 				if tc.refuse == "image-notice" && part == "image-0" {
 					return channelproto.ErrImageNotSent
 				}
+				if strings.Contains(send.Text, "deerflow-asset:") {
+					t.Fatal("desktop link leaked into scheduled notification")
+				}
+				if tc.refuse == "file-notice" && part == "file-1" {
+					return channelproto.ErrFileNotSent
+				}
 				if !refused && part == tc.refuse {
 					refused = true
 					return channelproto.ErrRateLimited
@@ -293,7 +309,7 @@ func TestScheduledImagesResumeOnlyTheRefusedPartAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			reopened.ResolveImage = m.ResolveImage
+			reopened.ResolveAttachment = m.ResolveAttachment
 			loaded := reopened.items[i.id]
 			if _, err := reopened.process(ctx, loaded, p, loaded.auth, loaded.cfg); err != nil {
 				t.Fatal(err)

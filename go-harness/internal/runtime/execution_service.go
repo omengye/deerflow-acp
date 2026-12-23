@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -71,14 +72,16 @@ func withExecutionTransaction(ctx context.Context, store *Store, fn func(*sql.Tx
 }
 
 type executionAttempt struct {
-	service     *Service
-	lease       ExecutionLease
-	grants      map[string]PermissionGrant
-	requests    map[string]harness.PermissionRequest
-	mu          sync.Mutex
-	checkpoint  *interaction.StagedExecutionCheckpoint
-	eventErr    error
-	taskResults []interaction.TaskResultDelivery
+	service      *Service
+	req          harness.RunRequest
+	continuation bool
+	lease        ExecutionLease
+	grants       map[string]PermissionGrant
+	requests     map[string]harness.PermissionRequest
+	mu           sync.Mutex
+	checkpoint   *interaction.StagedExecutionCheckpoint
+	eventErr     error
+	taskResults  []interaction.TaskResultDelivery
 }
 
 func (a *executionAttempt) PreparePermission(ctx context.Context, p harness.PermissionRequest) (interaction.PermissionIntent, error) {
@@ -101,7 +104,9 @@ func (a *executionAttempt) ResolvePermission(ctx context.Context, p harness.Perm
 	if err := a.service.Coordinator.Authorize(p.SessionID, a.lease.OwnerID); err != nil {
 		return "", err
 	}
+	a.mu.Lock()
 	grant, ok := a.grants[p.ToolCallID]
+	a.mu.Unlock()
 	if !ok || grant.ID != grantID || grant.IntentID != intent.ID || grant.IntentVersion != intent.Version {
 		return "", harness.ErrExecutionConflict
 	}
@@ -252,7 +257,7 @@ func (s *Service) executeAttempt(ctx context.Context, req harness.RunRequest, le
 	if err != nil {
 		return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
 	}
-	a := &executionAttempt{service: s, lease: lease, grants: make(map[string]PermissionGrant), requests: make(map[string]harness.PermissionRequest)}
+	a := &executionAttempt{service: s, req: req, continuation: inputSource != nil, lease: lease, grants: make(map[string]PermissionGrant), requests: make(map[string]harness.PermissionRequest)}
 	targets := make(map[string]interaction.PermissionResume, len(bindings))
 	cancellations := make(map[string]interaction.RoleCancellationResume)
 	if len(bindings) > 0 {
@@ -299,7 +304,16 @@ func (s *Service) executeAttempt(ctx context.Context, req harness.RunRequest, le
 		if inputSource != nil {
 			ctx = context.WithValue(ctx, workspaceApprovalsKey{}, false)
 		}
-		return s.executionPermission(ctx, lease.OwnerID, req.Session, p, approve)
+		var choice auditChoice
+		p.RunID, p.SessionID = req.RunID, req.Session.ID
+		if p.ExternalACPParentID != "" || p.ID == "" {
+			p.ID = NewID()
+		}
+		d, err := s.executionPermission(choice.ctx(ctx), lease.OwnerID, req.Session, p, s.reviewLiveHandler(req, approve))
+		if err == nil {
+			err = s.Store.auditLive(ctx, req.Session, p, d, choice, false)
+		}
+		return d, err
 	}
 	if lease.Scope.Fence == 1 {
 		result, runErr = s.Engine.Run(runCtx, req, a.publish(emit), livePermission)
@@ -454,6 +468,7 @@ func (s *Service) finishExecutionAttempt(ctx context.Context, lease ExecutionLea
 }
 
 type executionAnswer struct {
+	audit         auditChoice
 	intent        harness.PermissionRequest
 	version       int64
 	decision      harness.PermissionDecision
@@ -466,6 +481,8 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 	lease.OwnerID = owner
 	var config harness.Session
 	var answers []executionAnswer
+	var extension json.RawMessage
+	var resourceGeneration string
 	err = withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
 		row, err := readExecution(ctx, tx, sessionID, request.RunID)
 		if err != nil {
@@ -483,6 +500,15 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 		source, err := s.executionInputSourceTx(ctx, tx, row)
 		if err != nil {
 			return err
+		}
+		if source != nil {
+			resourceGeneration = source.ResourceGeneration
+		}
+		if s.CheckExecutionResources != nil && row.Manifest != nil {
+			extension, err = executionCheckpointExtensionTx(ctx, tx, row.Manifest.CheckpointID)
+			if err != nil {
+				return err
+			}
 		}
 		config = row.Config
 		for _, b := range row.Manifest.Interrupts {
@@ -516,6 +542,11 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 	if err = s.validateSessionRole(config); err != nil {
 		return
 	}
+	if s.CheckExecutionResources != nil {
+		if err = s.CheckExecutionResources(ctx, config, extension, resourceGeneration); err != nil {
+			return
+		}
+	}
 	for i := range answers {
 		if err = ctx.Err(); err != nil {
 			return
@@ -527,7 +558,7 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 		if answers[i].skipWorkspace {
 			approvalCtx = context.WithValue(ctx, workspaceApprovalsKey{}, false)
 		}
-		answers[i].decision, err = s.executionPermission(approvalCtx, owner, config, answers[i].intent, approve)
+		answers[i].decision, err = s.executionPermission(answers[i].audit.ctx(approvalCtx), owner, config, answers[i].intent, approve)
 		if err != nil {
 			return
 		}
@@ -565,6 +596,9 @@ func (s *Service) prepareExecutionResume(ctx context.Context, owner, sessionID s
 		}
 		for _, answer := range answers {
 			if _, err = s.Store.RecordPermissionGrantTx(ctx, tx, lease, answer.intent.ID, answer.version, answer.decision); err != nil {
+				return err
+			}
+			if err = auditGrantTx(ctx, tx, answer.intent, answer.decision, answer.audit, "ready"); err != nil {
 				return err
 			}
 		}
@@ -634,20 +668,62 @@ func (s *Service) Execution(ctx context.Context, owner, sessionID, runID string)
 	}
 	// The store validates immutable source bytes; the host additionally pins the
 	// current execution policy. Report drift before displaying a resume action.
+	var (
+		config             harness.Session
+		extension          json.RawMessage
+		resourceGeneration string
+	)
 	err = withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
 		row, err := readExecution(ctx, tx, sessionID, state.RunID)
 		if err != nil {
 			return err
 		}
-		_, err = s.executionInputSourceTx(ctx, tx, row)
-		return err
+		source, err := s.executionInputSourceTx(ctx, tx, row)
+		if err != nil {
+			return err
+		}
+		config = row.Config
+		if source != nil {
+			resourceGeneration = source.ResourceGeneration
+		}
+		if s.CheckExecutionResources != nil && row.Manifest != nil {
+			extension, err = executionCheckpointExtensionTx(ctx, tx, row.Manifest.CheckpointID)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if errors.Is(err, harness.ErrExecutionUnresumable) || errors.Is(err, harness.ErrReconciliationRequired) || errors.Is(err, harness.ErrExecutionConflict) {
 		state.Resumable = false
 		state.BlockedReason = err.Error()
 		return state, nil
 	}
-	return state, err
+	if err != nil {
+		return state, err
+	}
+	if s.CheckExecutionResources != nil {
+		resourceErr := s.CheckExecutionResources(ctx, config, extension, resourceGeneration)
+		if errors.Is(resourceErr, harness.ErrResourcesIncompatible) {
+			state.Resumable = false
+			state.BlockedReason = harness.ErrResourcesIncompatible.Error()
+			return state, nil
+		}
+		if errors.Is(resourceErr, harness.ErrResourcesWaiting) {
+			state.Resumable = false
+			state.BlockedReason = harness.ErrResourcesWaiting.Error()
+			return state, nil
+		}
+		if errors.Is(resourceErr, harness.ErrExecutionUnresumable) || errors.Is(resourceErr, harness.ErrReconciliationRequired) || errors.Is(resourceErr, harness.ErrExecutionConflict) {
+			state.Resumable = false
+			state.BlockedReason = resourceErr.Error()
+			return state, nil
+		}
+		if resourceErr != nil {
+			return state, resourceErr
+		}
+	}
+	return state, nil
 }
 
 func (s *Service) ResumeExecution(ctx context.Context, owner, sessionID string, request harness.ResumeExecutionRequest, emit harness.EventHandler, approve harness.PermissionHandler) (harness.RunResult, error) {

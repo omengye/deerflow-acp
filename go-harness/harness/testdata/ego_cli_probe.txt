@@ -1,0 +1,24 @@
+$cli = 'C:\Users\tester\.local\share\ego\active_version_dir\ego-browser.exe'
+$thumb = '0123456789ABCDEF0123456789ABCDEF01234567'
+$sig = Get-AuthenticodeSignature -LiteralPath $cli
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -cne $thumb) { throw 'CLI verification failed' }
+$chain = Split-Path $cli
+$resolved = $false
+for ($i=0; $i -lt 8; $i++) {
+$item = Get-Item -LiteralPath $chain -Force
+$next = @($item.Target)[0]
+if (-not $item.LinkType -and -not $next) { $resolved=$true; break }
+if (-not $next) { throw 'Missing reparse target' }
+$chain=$next
+}
+if (-not $resolved) { throw 'Reparse limit exceeded' }
+$root='C:\Program Files\Citro Labs\ego lite\Application'
+if ((Get-Item -LiteralPath $root -Force).LinkType) { throw 'Unexpected install root' }
+if (-not [string]::Equals([IO.Path]::GetDirectoryName($chain.TrimEnd('\')), $root, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unexpected resolved directory' }
+$cli=Join-Path $chain 'ego-browser.exe'
+$sig=Get-AuthenticodeSignature -LiteralPath $cli
+if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -cne $thumb) { throw 'Resolved CLI verification failed' }
+[IO.File]::WriteAllText((Join-Path (Get-Location) 'ego-cli-path.txt'),$cli)
+(Get-Location).Path
+& $cli skill 2>&1 | Out-File -LiteralPath 'ego-guide.md' -Encoding utf8
+& $cli nodejs -e "console.log(JSON.stringify(await listTaskSpaces()))"

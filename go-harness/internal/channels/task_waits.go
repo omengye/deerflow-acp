@@ -72,7 +72,7 @@ func (m *Manager) continueWaiting(ctx context.Context, i *instance, auth channel
 	var wait TaskWait
 	var admitted string
 	now := time.Now()
-	err := m.db.QueryRowContext(ctx, `SELECT m.id,m.conversation,m.sender,r.session_id,r.run_id,r.stop_requested,COALESCE(a.approval,'read_only:ask') FROM harness_channel_messages m
+	err := m.db.QueryRowContext(ctx, `SELECT m.id,m.conversation,m.sender,r.session_id,r.run_id,r.stop_requested,COALESCE(a.approval,'') FROM harness_channel_messages m
 JOIN harness_channel_runs r USING(instance,account,id) LEFT JOIN harness_channel_admissions a USING(instance,account,id)
 WHERE m.instance=? AND m.account=? AND m.workspace=? AND m.status='waiting_task' AND r.next_check_ms<=? ORDER BY r.next_check_ms,m.rowid LIMIT 1`, i.id, auth.Account, cfg.Workspace, now.UnixMilli()).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &wait.SessionID, &wait.RunID, &wait.StopRequested, &admitted)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -91,7 +91,7 @@ WHERE m.instance=? AND m.account=? AND m.workspace=? AND m.status='waiting_task'
 	d := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, revision}
 	runCtx, active := newActiveDispatch(WithDispatch(ctx, d), auth, cfg, msg)
 	active.waitSession = wait.SessionID
-	wait.Approval = dispatchApproval(admitted, effectiveApproval(cfg, auth))
+	wait.Approval = harness.LimitApproval(admitted, effectiveApproval(cfg, auth))
 	i.mu.Lock()
 	if i.active != nil || i.revision != revision || i.auth.Account != auth.Account || i.auth.Owner != auth.Owner {
 		i.mu.Unlock()
@@ -123,7 +123,7 @@ func (m *Manager) finishWaiting(ctx context.Context, d Dispatch, sessionID strin
 		return err
 	}
 	defer tx.Rollback()
-	reply := boundedText(out.Text)
+	reply := boundedText(attachmentText(out.Text, out.Attachments))
 	change, err := tx.ExecContext(ctx, `UPDATE harness_channel_messages SET status='ready',reply=?,offered_confirmation=? WHERE instance=? AND account=? AND id=? AND session_id=? AND status='waiting_task'`, reply, out.ConfirmationCode, d.Instance, d.Account, d.MessageID, sessionID)
 	if err != nil {
 		return err
@@ -131,7 +131,7 @@ func (m *Manager) finishWaiting(ctx context.Context, d Dispatch, sessionID strin
 	if n, err := change.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	if err = saveImagesTx(ctx, tx, d.Instance, d.Account, d.MessageID, out.Images); err != nil {
+	if err = saveAttachmentsTx(ctx, tx, d.Instance, d.Account, d.MessageID, out.Attachments); err != nil {
 		return err
 	}
 	return tx.Commit()

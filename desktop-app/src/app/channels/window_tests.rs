@@ -10,7 +10,7 @@ fn demo_channels() -> Value {
             {"key":"app_secret","label":"App Secret","login":true,"required":true,"secret":true}
         ]},"workspace":"D:/demo/one","revision":1,"enabled":true,"authenticated":true,
         "bound":true,"connected":true,"account":"test-app","phase":"connected",
-        "approval":"auto","read_only":true,"unknown":1},
+        "approval":"auto","command_review":true,"unknown":1},
         {"id":"wechat","descriptor":{"id":"wechat","name":"WeChat","login":["qr"],"fields":[]},
         "workspace":"D:/demo/two","revision":2,"enabled":true,"authenticated":false,
         "bound":false,"connected":false,"phase":"login_required","approval":"auto"}

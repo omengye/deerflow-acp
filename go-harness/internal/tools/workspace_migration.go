@@ -25,7 +25,7 @@ import (
 
 type migratedPath struct {
 	Description string `json:"description,omitempty"`
-	Path        string `json:"path" jsonschema:"description=Relative workspace path, absolute path inside this workspace, or /mnt/acp-workspace/..."`
+	Path        string `json:"path" jsonschema:"description=Workspace path or /mnt/acp-workspace/...; document tools also accept an absolute file path"`
 }
 type migratedRead struct {
 	migratedPath
@@ -165,8 +165,8 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 				return marshalString(map[string]any{"entries": entries[offset:end], "version": version, "next_cursor": next, "truncated": truncated || next != ""})
 			}))
 		case "read_file":
-			err = add(inferTool("read_file", "Read a UTF-8 workspace file with line ranges or version-checked byte continuation. Returns content, version and next_offset. At most 1 MiB per page; files up to 16 MiB.", func(ctx context.Context, in migratedRead) (string, error) {
-				root, p, done, err := paths.open(in.Path, true)
+			err = add(inferTool("read_file", "Read a UTF-8 file by workspace or absolute document path with line ranges or version-checked byte continuation. Returns content, version and next_offset. At most 1 MiB per page; files up to 16 MiB.", func(ctx context.Context, in migratedRead) (string, error) {
+				root, p, done, err := paths.document(ctx, in.Path, true, false)
 				if err != nil {
 					return "", err
 				}
@@ -177,8 +177,8 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 			if req.Session.Mode == "plan" {
 				continue
 			}
-			err = add(inferTool("write_file", "Atomically write or append UTF-8 text, at most 512 KiB total. Existing files require expected_version from read_file; absent or omitted means create-only. Re-read on conflict.", func(ctx context.Context, in migratedWrite) (string, error) {
-				root, p, done, err := paths.open(in.Path, true)
+			err = add(inferTool("write_file", "Atomically write or append UTF-8 text by workspace or absolute document path, at most 512 KiB total. Existing files require expected_version from read_file; absent or omitted means create-only. Re-read on conflict.", func(ctx context.Context, in migratedWrite) (string, error) {
+				root, p, done, err := paths.document(ctx, in.Path, true, true)
 				if err != nil {
 					return "", err
 				}
@@ -198,8 +198,8 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 			if req.Session.Mode == "plan" {
 				continue
 			}
-			err = add(inferTool("str_replace", "Replace old_str with new_str in a workspace text file. Requires expected_version from read_file. Without replace_all, old_str must appear exactly once.", func(ctx context.Context, in migratedReplace) (string, error) {
-				root, p, done, err := paths.open(in.Path, true)
+			err = add(inferTool("str_replace", "Replace old_str with new_str in a workspace or absolute document path. Requires expected_version from read_file. Without replace_all, old_str must appear exactly once.", func(ctx context.Context, in migratedReplace) (string, error) {
+				root, p, done, err := paths.document(ctx, in.Path, true, true)
 				if err != nil {
 					return "", err
 				}

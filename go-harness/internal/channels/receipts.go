@@ -23,7 +23,7 @@ func receiptExcludedCommand(text string) bool {
 	}
 	// Host commands already return a short response without calling the model.
 	switch words[0] {
-	case "/new", "/help", "/status", "/permission", "/resume", "/approve", "/deny", "/stop", "/pair":
+	case "/new", "/help", "/status", "/permission", "/resume", "/review", "/approve", "/deny", "/stop", "/pair":
 		return true
 	}
 	return false
@@ -38,7 +38,7 @@ func hostCommand(text string) bool {
 	words := strings.Fields(text)
 	if len(words) > 0 {
 		switch words[0] {
-		case "/status", "/resume", "/approve", "/deny", "/stop":
+		case "/status", "/resume", "/review", "/approve", "/deny", "/stop":
 			return true
 		}
 	}

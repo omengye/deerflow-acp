@@ -17,7 +17,7 @@ type workspaceApprovalsKey struct{}
 // WithWorkspaceApprovals is set only on foreground prompts from the desktop
 // bridge over the authenticated local transport. It is never serialized.
 func WithWorkspaceApprovals(ctx context.Context) context.Context {
-	return context.WithValue(ctx, workspaceApprovalsKey{}, true)
+	return context.WithValue(session.WithLocalDocuments(ctx), workspaceApprovalsKey{}, true)
 }
 
 type workspacePermission struct {

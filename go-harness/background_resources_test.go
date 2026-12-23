@@ -123,7 +123,7 @@ func newResourceFixture(t *testing.T) *resourceFixture {
 	}))
 	t.Cleanup(provider.Close)
 	t.Cleanup(func() { close(release) })
-	f.config = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, MCP: harness.MCPPolicy{AllowHTTP: true}}
+	f.config = Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAsk, MCP: harness.MCPPolicy{AllowHTTP: true}}
 	return f
 }
 

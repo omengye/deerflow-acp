@@ -86,6 +86,17 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 	// Older desktop clients can still submit the retired host output field
 	// or omit newly added optional runtime fields like permission_rules.
 	delete(runtime, "max_output_tokens")
+	for _, key := range []string{"permission_audit_retention_days", "permission_audit_max_records"} {
+		if _, ok := runtime[key]; !ok {
+			runtime[key] = runtimeDefaults[key]
+			if v := readObject(data, "local_acp")[key]; v != nil {
+				runtime[key] = v
+			}
+		}
+	}
+	if _, exists := runtime["permission_review_model"]; !exists {
+		runtime["permission_review_model"] = str(readObject(data, "local_acp"), "permission_review_model", "")
+	}
 	if _, exists := runtime["permission_rules"]; !exists {
 		if existing := readObject(data, "local_acp")["permission_rules"]; existing != nil {
 			runtime["permission_rules"] = existing
@@ -395,6 +406,9 @@ func validateRuntime(runtime map[string]any, models map[string]bool) error {
 	}
 	if selected := str(runtime, "model_name", ""); selected != "" && !models[selected] {
 		return errors.New("ACP 模型必须引用已配置模型")
+	}
+	if selected := str(runtime, "permission_review_model", ""); selected != "" && !models[selected] {
+		return errors.New("权限审核模型必须引用已配置模型")
 	}
 	return nil
 }

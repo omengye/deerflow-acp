@@ -189,12 +189,16 @@ func readExecutionIntent(ctx context.Context, tx *sql.Tx, runID, id string) (har
 // RecordPermissionGrantTx accepts only a response for the current attempt and
 // intent version. Disconnect/cancellation is not a synthetic deny response.
 func (s *Store) RecordPermissionGrantTx(ctx context.Context, tx *sql.Tx, lease ExecutionLease, intentID string, version int64, decision harness.PermissionDecision) (PermissionGrant, error) {
+	return s.recordPermissionGrantTx(ctx, tx, lease, intentID, version, decision, false)
+}
+
+func (s *Store) recordPermissionGrantTx(ctx context.Context, tx *sql.Tx, lease ExecutionLease, intentID string, version int64, decision harness.PermissionDecision, inline bool) (PermissionGrant, error) {
 	grant := PermissionGrant{IntentID: intentID, IntentVersion: version, Decision: decision}
 	row, err := checkExecutionLease(ctx, tx, lease)
 	if err != nil {
 		return grant, err
 	}
-	if row.State.Status != harness.ExecutionResuming {
+	if !inline && row.State.Status != harness.ExecutionResuming || inline && row.State.Status != harness.ExecutionSuspending {
 		return grant, harness.ErrExecutionConflict
 	}
 	if err = validateExecutionConfig(ctx, tx, row); err != nil {
@@ -303,10 +307,32 @@ func (s *Store) ConsumePermissionGrantTx(ctx context.Context, tx *sql.Tx, lease 
 	if err = executionCAS(ctx, tx, `UPDATE harness_execution_intents SET state='resolved',version=version+1,updated_at=? WHERE id=? AND version=? AND state='pending'`, timestamp(), grant.IntentID, grant.IntentVersion); err != nil {
 		return "", err
 	}
+	if decision == harness.AllowOnce {
+		if err = verifyReviewTx(ctx, tx, p); err != nil {
+			return "", err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE harness_executions SET status='running',version=version+1,updated_at=? WHERE run_id=? AND status='suspending' AND NOT EXISTS(SELECT 1 FROM harness_execution_intents WHERE run_id=? AND state='pending')`, timestamp(), p.RunID, p.RunID); err != nil {
+		return "", err
+	}
 	if err = executionAudit(ctx, tx, lease, "permission_consumed", map[string]any{"intentId": grant.IntentID, "grantId": grant.ID, "decision": decision}); err != nil {
 		return "", err
 	}
 	return decision, nil
+}
+
+// Cancel only this call. Siblings can still have independent ready grants.
+func (s *Store) cancelUndispatchedGrantTx(ctx context.Context, tx *sql.Tx, lease ExecutionLease, grant PermissionGrant, p harness.PermissionRequest) error {
+	if _, err := s.ValidatePermissionGrantTx(ctx, tx, lease, grant, p); err != nil {
+		return err
+	}
+	if err := executionCAS(ctx, tx, `UPDATE harness_execution_grants SET state='revoked' WHERE id=? AND attempt_id=? AND state='ready'`, grant.ID, lease.Scope.AttemptID); err != nil {
+		return err
+	}
+	if err := executionCAS(ctx, tx, `UPDATE harness_execution_intents SET state='cancelled',version=version+1,updated_at=? WHERE id=? AND version=? AND state='pending'`, timestamp(), grant.IntentID, grant.IntentVersion); err != nil {
+		return err
+	}
+	return executionAudit(ctx, tx, lease, "permission_revoked", map[string]any{"intentId": grant.IntentID, "grantId": grant.ID, "reason": "not_executed"})
 }
 
 func revokeExecutionGrants(ctx context.Context, tx *sql.Tx, attemptID string) error {

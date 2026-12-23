@@ -592,9 +592,9 @@ func TestSecretVaultEndToEndKeepsValuesOutOfModelAndDisk(t *testing.T) {
 	assertNoSecretBytes(t, dataDir, token, other, refreshed)
 }
 
-// Auto waits for confirmation. Full Access still respects the independent read-only restriction.
+// Only an explicitly granted Full Access channel may proceed without confirmation.
 func TestSecretToolsInChannelConversation(t *testing.T) {
-	for _, approval := range []string{harness.ApprovalAuto, harness.ApprovalFullAccess, harness.ApprovalReadOnly} {
+	for _, approval := range []string{harness.ApprovalAsk, harness.ApprovalAuto, harness.ApprovalFullAccess} {
 		t.Run(approval, func(t *testing.T) {
 			ctx := context.Background()
 			token := randomTestSecret(t, "wechat-")
@@ -611,18 +611,13 @@ func TestSecretToolsInChannelConversation(t *testing.T) {
 			workspace := t.TempDir()
 			d := setupChannelCommandFixture(t, c, workspace)
 			if approval != harness.ApprovalAuto {
-				readOnly := approval == harness.ApprovalReadOnly
-				if _, err = c.channels.UpdatePermissions(ctx, d.Instance, d.Revision, channels.PermissionUpdate{Approval: harness.ApprovalFullAccess, ReadOnly: &readOnly}); err != nil {
+				if _, err = c.channels.SetPermissions(ctx, d.Instance, d.Revision, approval); err != nil {
 					t.Fatal(err)
 				}
 				d.Revision++
 			}
-			policy := approval
-			if approval == harness.ApprovalReadOnly {
-				policy = "read_only:" + harness.ApprovalFullAccess
-			}
 			d.MessageID = "message-secret"
-			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Save this token for the service", policy, func(string) error { return nil })
+			out, err := c.channelRun(channels.WithDispatch(ctx, d), "", workspace, "Save this token for the service", approval, func(string) error { return nil })
 			if err != nil {
 				t.Fatal(out, err)
 			}
@@ -636,9 +631,9 @@ func TestSecretToolsInChannelConversation(t *testing.T) {
 				}
 			}
 			meta, getErr := c.secrets.Get(ctx, "SERVICE_TOKEN", false)
-			if approval == harness.ApprovalAuto {
+			if approval != harness.ApprovalFullAccess {
 				if out.Status != "needs_attention" || !errors.Is(getErr, secrets.ErrNotFound) {
-					t.Fatalf("Auto channel did not pause for secret_manage approval: status=%s err=%v", out.Status, getErr)
+					t.Fatalf("channel did not pause for secret_manage approval: status=%s err=%v", out.Status, getErr)
 				}
 				return
 			}
@@ -646,12 +641,6 @@ func TestSecretToolsInChannelConversation(t *testing.T) {
 				t.Fatalf("status=%s out=%+v", out.Status, out)
 			}
 			results := latestToolResults(requests)
-			if approval == harness.ApprovalReadOnly {
-				if !errors.Is(getErr, secrets.ErrNotFound) || !strings.Contains(results["call-0"], "permission denied") {
-					t.Fatalf("read-only channel stored a secret: %+v, %v, %q", meta, getErr, results["call-0"])
-				}
-				return
-			}
 			if getErr != nil || resolveSecret(t, c.secrets, "SERVICE_TOKEN") != token || !strings.Contains(results["call-1"], `"marker":"[secret:SERVICE_TOKEN]"`) {
 				t.Fatalf("channel secret: %+v, %v, %q", meta, getErr, results["call-1"])
 			}

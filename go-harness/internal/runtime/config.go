@@ -315,9 +315,13 @@ type permissionPolicy struct {
 // Team members can use two built-in front ends for the same shell. Enforce
 // host restrictions across both names without transferring allow rules.
 func permissionAction(rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) harness.PermissionAction {
-	action, _, _ := rules.Evaluate(p, x.CWD)
+	action, _ := permissionMatch(rules, x, p)
+	return action
+}
+func permissionMatch(rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) (harness.PermissionAction, *harness.PermissionRule) {
+	action, rule, _ := rules.Evaluate(p, x.CWD)
 	if (!x.TeamControlled() && !x.UsesSessionApproval()) || !p.TrustedBuiltin || action == harness.PermissionActionDeny {
-		return action
+		return action, rule
 	}
 	switch p.ToolName {
 	case "bash":
@@ -325,12 +329,12 @@ func permissionAction(rules harness.PermissionRuleSet, x harness.Session, p harn
 	case "execute":
 		p.ToolName = "bash"
 	default:
-		return action
+		return action, rule
 	}
-	if other, _, _ := rules.Evaluate(p, x.CWD); other == harness.PermissionActionDeny || other == harness.PermissionActionAsk {
-		return other
+	if other, match, _ := rules.Evaluate(p, x.CWD); other == harness.PermissionActionDeny || other == harness.PermissionActionAsk {
+		return other, match
 	}
-	return action
+	return action, rule
 }
 
 func evaluatePermissionPolicy(mode harness.PermissionMode, rules harness.PermissionRuleSet, x harness.Session, p harness.PermissionRequest) permissionPolicy {

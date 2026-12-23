@@ -179,10 +179,10 @@ func backgroundHostPolicyVersion(cfg Config, version int) (string, error) {
 		MaxIterations                         int
 		DisableSubagents                      bool
 		Media                                 harness.MediaConfig
-		ToolPolicy                            *harness.ToolPolicy        `json:",omitempty"`
+		ToolPolicy                            *harness.ToolPolicy `json:",omitempty"`
 		PermissionMode                        harness.PermissionMode
-		PermissionRules                       harness.PermissionRuleSet  `json:",omitempty"`
-		Subagents                             *harness.SubagentsConfig   `json:",omitempty"`
+		PermissionRules                       harness.PermissionRuleSet     `json:",omitempty"`
+		Subagents                             *harness.SubagentsConfig      `json:",omitempty"`
 		ModelRoutes                           map[string]harness.ModelRoute `json:",omitempty"`
 		Network                               string                        `json:",omitempty"`
 	}{version, cfg.Provider, cfg.BaseURL, cfg.Model, cfg.Instruction, cfg.MaxIterations, cfg.DisableSubagents, cfg.Media, toolPolicy, cfg.PermissionMode, cfg.PermissionRules, cfg.Subagents, routes, network.Fingerprint(cfg.Network)})
@@ -232,6 +232,7 @@ func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, run
 	}
 	h.interactions.PermissionMode = cfg.PermissionMode
 	h.interactions.PermissionRules = slices.Clone(cfg.PermissionRules)
+	h.interactions.Reviews = h.runtime.Reviews
 	h.interactions.Assets = assets
 	if h.ledger, err = background.NewLedgerAdapter(store, ledger); err != nil {
 		return nil, err

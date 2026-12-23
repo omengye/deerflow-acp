@@ -2076,6 +2076,170 @@ usage.mcp_hint:
   en: "MCP schemas use %{percent}% of context. Disable idle MCP servers to save space."
 usage.scale_note:
   en: "Local estimates scaled %{scale}x after a provider length limit."
+deerflow.tools.review_model:
+  en: "Independent AI reviewer"
+deerflow.tools.review_model_hint:
+  en: "Auto uses your default model for a separate, tool-free review. A different reviewer receives the task goal and relevant tool arguments, including script contents."
+deerflow.audit.historical:
+  en: "Historical entry without recorded decision origin"
+deerflow.audit.title:
+  en: "Permission audit log"
+deerflow.audit.hint:
+  en: "Inspect tool decisions, AI reviews and execution results by task, and manage retention"
+deerflow.audit.link:
+  en: "View permission audit log ↗"
+deerflow.audit.days:
+  en: "Days to retain logs"
+deerflow.audit.days_hint:
+  en: "Default 7 days, range 1–30"
+deerflow.audit.max:
+  en: "Maximum log entries"
+deerflow.audit.max_hint:
+  en: "Defaults to 10,000. Set 1–100,000. The oldest entries expire first."
+deerflow.audit.removed:
+  en: "Removed %{count} permission log entries"
+deerflow.audit.desktop:
+  en: "Desktop"
+deerflow.audit.channel:
+  en: "All channels"
+deerflow.audit.team:
+  en: "Agent Team"
+deerflow.audit.schedule:
+  en: "Scheduled"
+deerflow.audit.background:
+  en: "Background"
+deerflow.audit.feishu:
+  en: "Feishu"
+deerflow.audit.wechat:
+  en: "WeChat"
+deerflow.audit.all:
+  en: "All"
+deerflow.audit.asked:
+  en: "Escalated"
+deerflow.audit.cancelled:
+  en: "Cancelled"
+deerflow.audit.pending:
+  en: "Pending"
+deerflow.audit.safe:
+  en: "Low-risk built-in"
+deerflow.audit.policy_allow:
+  en: "Policy allowed"
+deerflow.audit.policy_deny:
+  en: "Policy denied"
+deerflow.audit.scope:
+  en: "Outside permission scope"
+deerflow.audit.session_grant:
+  en: "Session grant"
+deerflow.audit.workspace_grant:
+  en: "Workspace grant"
+deerflow.audit.ai:
+  en: "Independent AI review"
+deerflow.audit.human:
+  en: "Human review"
+deerflow.audit.coordinator:
+  en: "Team coordinator"
+deerflow.audit.validation:
+  en: "Input validation"
+deerflow.audit.conflict:
+  en: "Version conflict, file unchanged"
+deerflow.audit.version:
+  en: "File version required to continue"
+deerflow.audit.success:
+  en: "Completed"
+deerflow.audit.not_run:
+  en: "Not executed"
+deerflow.audit.no_effect:
+  en: "Failed without side effects"
+deerflow.audit.running:
+  en: "Running"
+deerflow.audit.failed:
+  en: "Failed"
+deerflow.audit.external:
+  en: "External process"
+deerflow.audit.unknown:
+  en: "Unconfirmed result"
+deerflow.audit.rule:
+  en: "Matched rule"
+deerflow.audit.consumed:
+  en: "Consumed"
+deerflow.audit.issued:
+  en: "Issued"
+deerflow.audit.revoked:
+  en: "Revoked"
+deerflow.audit.returned:
+  en: "Returned to caller"
+deerflow.audit.grant:
+  en: "Grant"
+deerflow.audit.batch:
+  en: "Review batch"
+deerflow.audit.verified:
+  en: "Verified before dispatch"
+deerflow.audit.unverified:
+  en: "No recorded dispatch check"
+deerflow.audit.scripts:
+  en: "linked scripts"
+deerflow.audit.indirect:
+  en: "Indirect program path"
+deerflow.audit.unavailable:
+  en: "Could not open the linked session or team task. It may no longer be available."
+deerflow.audit.offline:
+  en: "Start the local service to see the permission audit log."
+deerflow.audit.stats:
+  en: "AI reviews in the last 24 hours"
+deerflow.audit.stats_hint:
+  en: "All sources. Each action has its own decision. Time and usage count once per batch."
+deerflow.audit.batches:
+  en: "Review batches"
+deerflow.audit.average:
+  en: "Avg. duration"
+deerflow.audit.tokens:
+  en: "Review tokens"
+deerflow.audit.source:
+  en: "Source"
+deerflow.audit.decision:
+  en: "Decision"
+deerflow.audit.period:
+  en: "Period"
+deerflow.audit.last_days:
+  en: "Last %{count} days"
+deerflow.audit.only:
+  en: "AI reviews only"
+deerflow.audit.empty:
+  en: "No permission records match these filters."
+deerflow.audit.open:
+  en: "Open task"
+deerflow.audit.calls:
+  en: "tool calls"
+deerflow.audit.maintenance:
+  en: "Log cleanup"
+deerflow.audit.maintenance_hint:
+  en: "Expired and excess entries are removed on startup and every 6 hours. Grants, conversations and usage accounting are preserved."
+deerflow.audit.cleaned:
+  en: "Last cleanup"
+deerflow.audit.active_days:
+  en: "Active days"
+deerflow.audit.records:
+  en: "Entries"
+deerflow.audit.confirm:
+  en: "Clear permission logs for all sources? This cannot be undone."
+deerflow.audit.prune:
+  en: "Clean up expired entries"
+deerflow.audit.clear:
+  en: "Clear audit log"
+deerflow.perm_rules.review_scope:
+  en: "Within task scope"
+deerflow.perm_rules.review_outside:
+  en: "Outside task scope"
+deerflow.perm_rules.review_unsafe:
+  en: "Unsafe action"
+deerflow.perm_rules.review_sensitive:
+  en: "Sensitive or destructive action"
+deerflow.perm_rules.review_failure:
+  en: "Review unavailable or incomplete"
+deerflow.perm_rules.review_repeat:
+  en: "Already denied in this task"
+deerflow.perm_rules.review_uncertain:
+  en: "Needs user confirmation"
 deerflow.perm_rules.remembered_title:
   en: Remembered approvals
 deerflow.perm_rules.remembered_hint:
@@ -2335,7 +2499,7 @@ deerflow.approval.full_description:
 deerflow.approval.ask_description:
   en: "Ask · Confirm calls without a remembered approval"
 deerflow.approval.auto_description:
-  en: "Auto · Confirm high-risk calls without a remembered approval"
+  en: "Auto · Run routine actions and use independent AI review when needed"
 deerflow.approval.limits:
   en: "Disabled tools and file access limits still apply"
 deerflow.approval.wait_hint:
@@ -2837,7 +3001,7 @@ deerflow.memory.tool:
 deerflow.tools.approval:
   en: "Default approval mode"
 deerflow.tools.approval_hint:
-  en: "New sessions use this mode. Auto runs ordinary commands and asks before high-risk actions. Channels and unattended jobs require a separate grant for Full Access."
+  en: "Auto runs routine actions directly and reviews uncertain actions independently. Sensitive or ambiguous requests may need confirmation."
 deerflow.tools.approval_ask:
   en: "Ask"
 deerflow.tools.approval_auto:
@@ -4706,6 +4870,10 @@ deerflow.tasks.failure_with_code:
   en: "%{message} (%{code})"
 deerflow.failure.cleanup_pending:
   en: "The previous run is being finalized. You can continue in this chat when it finishes."
+deerflow.failure.cleanup_failed:
+  en: "The run stopped while saving progress. Check the completed tool results before sending a new message in this chat."
+deerflow.failure.cleanup_completed:
+  en: "The previous run has finished. You can continue in this chat."
 deerflow.failure.lease_failed:
   en: "A subtask lease expired and the run stopped. Review the completed results before continuing in this chat."
 deerflow.failure.lease_lost:
@@ -4756,6 +4924,10 @@ deerflow.failure.resume_failed:
   en: "Could not resume. Check the latest run status in this chat."
 deerflow.failure.resume_connection:
   en: "Disconnected while resuming. Reconnect this chat and check the latest run status."
+deerflow.failure.resources_incompatible:
+  en: "Attached MCP servers differ from the paused run and it cannot resume. Restore the matching MCP configuration or cancel the run to continue."
+deerflow.failure.resources_waiting:
+  en: "Required MCP servers for the paused run are unavailable or reconnected. Reconnect them or cancel the run to continue."
 deerflow.failure.unknown_outcome:
   en: "Could not confirm the final status of the remote task."
 deerflow.failure.auto_stopped:
@@ -5383,7 +5555,7 @@ deerflow.channels.review_error:
 deerflow.channels.applied:
   en: "Settings saved and applied to this channel only."
 deerflow.channels.permissions_saved:
-  en: "Permissions saved. New messages follow the updated policy. Send /resume in the original chat to resume a task awaiting confirmation."
+  en: "Permissions saved. New messages follow the updated policy. Send /status in the original chat to see how to approve or resume a pending task."
 deerflow.channels.signed_in:
   en: "Signed in and linked the current account."
 deerflow.channels.reviewed:
@@ -5401,7 +5573,7 @@ deerflow.channels.pick_path:
 deerflow.channels.feishu_required:
   en: "Enter the Feishu App ID and App Secret."
 deerflow.channels.hint:
-  en: "This device sets the approval ceiling for the bound account and workspace. Auto runs ordinary shell commands. Review sensitive calls on the desktop."
+  en: "Desktop and chat share one approval mode. Auto runs routine actions and reviews uncertain calls independently. Full Access requires a desktop grant."
 deerflow.channels.wechat:
   en: "WeChat"
 deerflow.channels.list:
@@ -5473,7 +5645,7 @@ deerflow.channels.wx_scan_hint:
 deerflow.channels.disabled_saved:
   en: "Channel disabled. Credentials and chat history are kept."
 deerflow.channels.grant_hint:
-  en: "Selecting Ask or Auto here revokes Full Access. Chat may only switch within the local ceiling."
+  en: "This binding has a Full Access grant. Selecting Ask or Auto here revokes it. Changing modes in chat keeps the grant."
 deerflow.channels.review_missing:
   en: "No pending deliveries were found for this account. Refresh the channel status."
 deerflow.channels.refresh:
@@ -5485,7 +5657,7 @@ deerflow.channels.enable:
 deerflow.channels.browse:
   en: "Choose folder"
 deerflow.channels.feishu_create:
-  en: "Create an enterprise app on the Feishu Open Platform, enable the bot, and grant im:message.p2p_msg:readonly and im:message:send_as_bot."
+  en: "Enable the bot in a Feishu enterprise app and grant im:message.p2p_msg:readonly and im:message:send_as_bot. To receive files and images, also grant im:resource:upload and publish the app version."
 deerflow.channels.feishu_subscribe:
   en: "Enter the app credentials and connect. Under Events and callbacks, select a persistent connection, subscribe to im.message.receive_v1, publish the app, and add yourself to its available users."
 deerflow.channels.plugin_settings:
@@ -5514,8 +5686,10 @@ deerflow.channels.link_first:
   en: "Sign in and link an account before setting tool permissions such as Full Access."
 deerflow.channels.save_first:
   en: "Save or revert your changes before changing tool permissions."
-deerflow.channels.read_only:
-  en: "Read only"
+deerflow.channels.command_review:
+  en: "Allow one-time command approvals in chat"
+deerflow.channels.command_review_hint:
+  en: "Chat shows /approve and /deny with a one-time code valid for 10 minutes. Optional /review shares the full command with the chat provider. Check hidden commands on the desktop. Calls with bound secrets still require desktop approval. Commands may affect files outside the workspace."
 deerflow.channels.full_warning:
   en: "Allow all enabled tools without prompts for this account and workspace. Commands may affect files outside the workspace. Changing the account or workspace revokes this grant."
 deerflow.channels.authorize:
@@ -8046,11 +8220,7 @@ deerflow.error.session_disconnected:
 deerflow.error.delete_uncertain:
   en: "Deletion is unconfirmed. Try deleting the session again. %{message}"
 
-deerflow.channels.read_only_hint:
-  en: "Read-only blocks commands and writes in every mode, including Full Access."
 deerflow.perm_rules.channel:
   en: "Channel binding"
 deerflow.perm_rules.schedule:
   en: "Scheduled task"
-deerflow.channels.ceiling:
-  en: "Local approval ceiling · %{mode}"

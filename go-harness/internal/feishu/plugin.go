@@ -166,9 +166,6 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 		if err := channelproto.Decode(raw, &in); err != nil {
 			return nil, err
 		}
-		if in.Image != nil {
-			return nil, channelproto.ErrImageNotSent
-		}
 		c, err := storedCredentials(in.Auth)
 		if err != nil {
 			return nil, err

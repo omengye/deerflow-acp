@@ -405,6 +405,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
         "/runtime/permission_rules" => Some("permission_rules"),
         "/runtime/model_name"
         | "/runtime/permission_mode"
+        | "/runtime/permission_review_model"
         | "/runtime/memory_scope"
         | "/runtime/prompt_overlay"
         | "/memory/mode" => Some("string"),
@@ -413,7 +414,9 @@ fn expected_type(path: &str) -> Option<&'static str> {
         | "/memory/include_global"
         | "/memory/injection_enabled"
         | "/memory/retrieval_enabled" => Some("boolean"),
-        "/runtime/max_active_connections"
+        "/runtime/permission_audit_retention_days"
+        | "/runtime/permission_audit_max_records"
+        | "/runtime/max_active_connections"
         | "/runtime/max_active_runs"
         | "/runtime/max_run_tokens"
         | "/runtime/max_model_calls"

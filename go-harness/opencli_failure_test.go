@@ -126,8 +126,8 @@ func TestOpenCLIFailureKeepsConversationUsable(t *testing.T) {
 			if runErr != nil || result.StopReason != "end_turn" || !strings.Contains(response.String(), "continue this conversation") {
 				t.Fatalf("OpenCLI failure stopped the turn: result=%+v err=%v response=%q", result, runErr, response.String())
 			}
-			if callTool && (!sawDiagnostic.Load() || approvals != 1) {
-				t.Fatalf("failure did not return to model through approved tool call: diagnostic=%t approvals=%d", sawDiagnostic.Load(), approvals)
+			if callTool && (!sawDiagnostic.Load() || approvals != 0) {
+				t.Fatalf("automatic OpenCLI diagnostic=%t approvals=%d", sawDiagnostic.Load(), approvals)
 			}
 			if !callTool && approvals != 0 {
 				t.Fatal("unused or hidden OpenCLI requested approval")

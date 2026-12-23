@@ -49,10 +49,12 @@ func TestSDKTaskTreeNativePausedRoleCancellationAcrossRestart(t *testing.T) {
 		writeTreeModelResponse(w, request.Stream, message, finish)
 	}))
 	defer provider.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Opening the SDK twice under -race can consume most of a single wait
+	// timeout. Bound the two asynchronous transitions independently.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	depth, concurrency, taskLimit := 2, 1, 2
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}},
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}},
 		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrency, MaxTasksPerRoot: &taskLimit, CustomAgents: map[string]harness.AgentConfig{}}}
 	for _, name := range []string{"outer", "inner"} {
 		cfg.ModelRoutes[name] = harness.ModelRoute{Provider: "openai", Model: name, APIKey: "fixture", BaseURL: provider.URL + "/v1"}
@@ -86,8 +88,10 @@ func TestSDKTaskTreeNativePausedRoleCancellationAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	var task harness.BackgroundTask
+	pauseCtx, stopPause := context.WithTimeout(ctx, 30*time.Second)
+	defer stopPause()
 	for {
-		tasks, e := client.BackgroundTasks(ctx, session.ID, "", 10)
+		tasks, e := client.BackgroundTasks(pauseCtx, session.ID, "", 10)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -101,11 +105,12 @@ func TestSDKTaskTreeNativePausedRoleCancellationAcrossRestart(t *testing.T) {
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-pauseCtx.Done():
 			t.Fatalf("never paused: %+v", task)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+	stopPause()
 	if task.Interaction == nil || len(task.Interaction.WaitingInputs) != 1 {
 		t.Fatalf("permission=%+v", task)
 	}
@@ -155,10 +160,12 @@ func TestSDKTaskTreeNativePausedRoleCancellationAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	resumeCtx, stopResume := context.WithTimeout(ctx, 30*time.Second)
+	defer stopResume()
 	for task.Status == "running" || task.Status == "pending" {
-		task, err = client.WaitBackgroundTask(ctx, session.ID, task.ID, task.Version)
+		task, err = client.WaitBackgroundTask(resumeCtx, session.ID, task.ID, task.Version)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("waiting for the resumed parent: %v", err)
 		}
 	}
 	if task.Status != "completed" {

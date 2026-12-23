@@ -125,7 +125,16 @@ func TestAtomicRevocationAndIdentity(t *testing.T) {
 	if d, _, err := s.Authorize(ctx, j.ID, req, readVersion); d != "yes" || err != nil {
 		t.Fatalf("read: %s %v", d, err)
 	}
+	// The worker may reject the call locally before dispatch. No effect
+	// acknowledgement is required to close this approval or request another.
+	if task, err := s.Task(ctx, j.Root); err != nil || len(task.Waiting) != 0 {
+		t.Fatalf("answered approval still waiting: %v", err)
+	}
+	if d, _, err := s.Authorize(ctx, j.ID, req, readVersion); err != nil || d != "reject" {
+		t.Fatalf("previous permission replayed: %s %v", d, err)
+	}
 	m.ApprovalID = "write"
+	m.ToolCallID = "second-call"
 	m.Operation = "str_replace"
 	m.NormalizedTarget = "report"
 	m.ExpectedFileVersion = "v"

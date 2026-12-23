@@ -1381,6 +1381,7 @@ mod tests {
                 connection_id: "connection".into(),
                 session_id: "native-session".into(),
                 status: None,
+                cleanup: None,
             },
         );
         assert_eq!(runtimes.lock().get(&session).unwrap().0, runtime);
@@ -1420,6 +1421,7 @@ mod tests {
                 connection_id: "stale".into(),
                 session_id: "native-session".into(),
                 status: None,
+                cleanup: None,
             },
         );
         remove_finished_runtime(&cached, session, stale);

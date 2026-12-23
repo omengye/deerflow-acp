@@ -24,7 +24,7 @@ type pathInput struct {
 	Path string `json:"path" jsonschema:"description=Path relative to the session workspace"`
 }
 type readInput struct {
-	Path   string `json:"path" jsonschema:"description=Path relative to the session workspace"`
+	Path   string `json:"path" jsonschema:"description=Workspace-relative path or absolute path of a specific local document"`
 	Offset int    `json:"offset,omitempty" jsonschema:"description=Optional 1-based first line to return; use with limit to page through long or large files"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"description=Optional maximum number of lines to return (default 400 when offset is set)"`
 }
@@ -101,6 +101,22 @@ type workspacePaths struct {
 	roots   *session.WorkspaceRoots
 }
 
+func (w workspacePaths) document(ctx context.Context, path string, migrated, write bool) (*os.Root, string, func(), error) {
+	ref := harness.DocumentAccess{Path: path, Write: write}
+	if !ref.Outside(w.session.CWD) || !session.AllowsDocument(ctx, w.session, write) {
+		return w.open(path, migrated)
+	}
+	// An existing explicit directory grant still owns its identity check.
+	root, rel, err := w.roots.OpenAdditional(w.session.ID, path)
+	if err == nil && root == nil {
+		root, rel, err = session.OpenDocument(path)
+	}
+	if err != nil {
+		return nil, "", nil, harness.MarkToolNotExecuted(err)
+	}
+	return root, rel, func() { _ = root.Close() }, nil
+}
+
 func (w workspacePaths) open(path string, migrated bool) (*os.Root, string, func(), error) {
 	root, rel, _, done, err := w.openWithOrigin(path, migrated)
 	return root, rel, done, err
@@ -156,7 +172,7 @@ func formatResultPath(root *os.Root, additional bool, name string) string {
 
 func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths) ([]tool.BaseTool, error) {
 	read, err := inferTool("read_file", workspaceReadDescription, func(ctx context.Context, in readInput) (string, error) {
-		root, path, done, err := paths.open(in.Path, false)
+		root, path, done, err := paths.document(ctx, in.Path, false, false)
 		if err != nil {
 			return "", err
 		}
@@ -274,8 +290,8 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 	if req.Session.Mode == "plan" {
 		return result, nil
 	}
-	write, err := inferTool("write_file", "Write UTF-8 text inside the workspace; maximum 512 KiB. Existing files require expected_version from read_file. Omitted version or absent means create-only. Conflicts require a fresh read.", func(ctx context.Context, in writeInput) (string, error) {
-		root, path, done, err := paths.open(in.Path, false)
+	write, err := inferTool("write_file", "Write UTF-8 text using a workspace path or an authorized absolute document path; maximum 512 KiB. Existing files require expected_version from read_file. Omitted version or absent means create-only. Conflicts require a fresh read.", func(ctx context.Context, in writeInput) (string, error) {
+		root, path, done, err := paths.document(ctx, in.Path, false, true)
 		if err != nil {
 			return "", err
 		}
@@ -287,11 +303,11 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 	if err != nil {
 		return nil, err
 	}
-	edit, err := inferTool("edit_file", "Replace exactly one occurrence of old_text in a workspace text file. Requires expected_version from read_file; conflicts require a fresh read.", func(ctx context.Context, in editInput) (string, error) {
+	edit, err := inferTool("edit_file", "Replace exactly one occurrence of old_text in a text file using a workspace path or an authorized absolute document path. Requires expected_version from read_file; conflicts require a fresh read.", func(ctx context.Context, in editInput) (string, error) {
 		if in.OldText == "" {
 			return "", harness.MarkToolNotExecuted(fmt.Errorf("old_text must not be empty"))
 		}
-		root, path, done, err := paths.open(in.Path, false)
+		root, path, done, err := paths.document(ctx, in.Path, false, true)
 		if err != nil {
 			return "", err
 		}

@@ -47,6 +47,29 @@ func TestTeamTargetWorkspaceAndRestrictedDirectory(t *testing.T) {
 	check(t, "README.md", false)
 }
 
+func TestTeamTargetExternalDocument(t *testing.T) {
+	x := harness.Session{CWD: t.TempDir()}
+	x.Team = &harness.TeamBinding{
+		BindingID: "bound", ResourceIdentity: "node", ExecutionKind: "work", WriteDirectories: []string{"."},
+	}
+	doc := filepath.Join(t.TempDir(), "other.md")
+	check := func(path string, trusted, allowed bool) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]string{"path": path})
+		target, version, err := TeamTarget(x, harness.PermissionRequest{TrustedBuiltin: trusted, ToolName: "write_file", Arguments: raw})
+		if allowed && (err != nil || target != path || version != "absent") || !allowed && !errors.Is(err, harness.ErrPermissionDenied) {
+			t.Fatalf("%q allowed=%v: %q, %q, %v", path, allowed, target, version, err)
+		}
+	}
+	check(doc, true, true)
+	check(doc, false, false)
+	for _, path := range []string{"../outside", doc + "/../other", doc + ":stream", "//server/shared/file"} {
+		check(path, true, false)
+	}
+	x.Team.WriteDirectories = []string{"docs"}
+	check(doc, true, false)
+}
+
 type roleScopeEngine struct {
 	harness.Engine
 	policy harness.ToolPolicy

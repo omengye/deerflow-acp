@@ -36,9 +36,6 @@ func (m *Manager) MigrateWeChat(ctx context.Context, cfg Config) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.auth = channelproto.Auth{}
-	if cfg.LegacyApproval == "" && len(cfg.LegacyAllowed) > 0 {
-		cfg.LegacyApproval = "read_only"
-	}
 	if cfg.Enabled && len(cfg.LegacyAllowed) == 0 {
 		return errors.New("legacy enabled WeChat requires its original sender policy")
 	}

@@ -40,18 +40,28 @@ owner; no manual allowlist field exists. Groups are not admitted in v1.
 ### Channel approvals
 
 The three approval modes are `ask`, `auto` (default) and `full_access`.
-Ask requests approval for each unremembered call. Auto runs ordinary Bash and
-PowerShell commands and pauses on high-risk operations. Full Access skips tool
-prompts within the current authority. Tool denials, plan mode, read-only limits,
+Ask requests approval for each unremembered call. Auto runs ordinary commands
+and reviews eligible higher-risk actions in the shared Harness. A review can
+allow one invocation, reject it, or request a human decision. Only unresolved
+calls produce confirmation codes. Viewing status and responding to an existing
+prompt do not trigger another review of that call. Full Access skips tool
+prompts within the current authority. Tool denials, plan mode,
 executable policy and budgets still apply. Local shells have host privileges.
 
-New bindings inherit the global default up to Auto. Only local management can
-raise the ceiling. A Full Access grant is tied to the bound owner, account and
-workspace. Logout or a change to the binding revokes the grant. A chat command
-can select any mode up to the local ceiling. The independent `read_only` flag
-is only editable locally. A later upgrade cannot elevate queued messages or
-automatically approve a waiting operation. Policy changes are audited and
+Desktop and chat share one saved approval mode per binding. New bindings
+start in Auto regardless of the global default.
+The bound owner can switch between Ask and Auto in chat. Only a desktop grant
+for that owner, account and workspace enables `/permission full`. Switching
+modes in chat preserves the grant. Choosing Ask or Auto on the desktop,
+logging out or changing the binding revokes it. A mode change cannot elevate queued messages
+or automatically approve a waiting operation. Policy changes are audited and
 rejected during active work.
+
+WeChat and Feishu have an independent **Allow one-time command approvals in
+chat** toggle under the desktop channel permissions. It defaults to off. Only
+local management can enable it for the current owner, account and workspace.
+Logout, rebinding and workspace changes clear it. Enabling this
+option leaves the current mode unchanged and keeps pending calls on hold.
 
 Review a pending operation in chat when a confirmation is offered, or open the
 task in the desktop. Remembered workspace decisions for channels apply only to
@@ -67,7 +77,10 @@ events among the app's connections. [Feishu Go SDK guide](https://open.feishu.cn
 
 1. Create an enterprise custom app in the mainland Feishu developer console.
    Enable the bot and request `im:message.p2p_msg:readonly` and
-   `im:message:send_as_bot`. Include the intended owner in the app's availability
+   `im:message:send_as_bot`. To receive generated files and images in chat, also
+   request [`im:resource:upload`](https://open.feishu.cn/document/server-docs/im-v1/file/create.md).
+   An existing `im:resource` grant also covers uploads. Publish changes to the app.
+   Include the intended owner in the app's availability
    range. [Receive messages](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md) · [Reply to messages](https://open.feishu.cn/document/server-docs/im-v1/message/reply.md)
 2. Under **Settings → Channels**, choose **Configure** on the Feishu row.
    Choose an existing workspace and enter
@@ -90,8 +103,8 @@ original Feishu chat, check the desktop task, then choose **已核对此消息**
 Review releases the hold on queued messages without replaying the task
 or resending the reply. A definite platform rejection records the cause in
 the conversation history. A chat message containing an attachment or an incomplete
-quote receives a text instruction. Groups, native images and interactive cards
-are outside this version's supported message types.
+quote receives a text instruction. Outgoing replies support [files and images](#outbound-files-and-images).
+Groups and interactive cards remain unsupported.
 
 App credentials go through `channel.login.start` as transient `fields.app_id`
 and `fields.app_secret`. The local `channel.pair.refresh` operation takes the
@@ -133,22 +146,49 @@ Additional host commands (never sent to the model):
 | `/help` | Show help |
 | `/status` | Policy, session, task state and available confirmation options |
 | `/permission full` | Full Access within an existing local grant |
-| `/permission ask` / `/permission auto` | Select a mode within the locally granted ceiling |
+| `/permission ask` / `/permission auto` | Change the saved approval mode for this binding |
 | `/resume` | Continue the existing checkpoint without resubmitting the prompt |
-| `/approve` / `/deny` | Approve or reject the single tool call offered in the current direct chat |
+| `/review ID` | Optionally send a pending command and its arguments to the linked direct chat when a preview is available |
+| `/approve` / `/deny` | Decide an eligible single non-command call offered in this chat |
 | `/approve CODE` / `/deny CODE` | Decide the exact displayed pending call |
 | `/stop` | Cancel owned running/waiting work and earlier queued prompts, even if the last run already finished |
 
-In WeChat and Feishu, send the standalone command as a new text message after
-receiving the single-call review. With multiple calls, use the code beside each
-one. Send `/status` to see the current requests or refresh an expired code.
+In WeChat and Feishu, omit the code only when the notice explicitly offers
+that option for a single non-command call. For shell commands and multiple
+calls, use the code beside each one. Send `/status` to see the current requests
+or refresh an expired code.
 A queued shortcut stays bound to the offer available when its message arrived.
+
+### Reviewing a pending shell command
+
+1. With one-time command approvals enabled for the binding, the original
+   direct chat automatically receives `/approve C-…` and `/deny C-…` for each
+   eligible built-in `execute` or `bash` call. The notice omits the command.
+   Send `/status` to see pending codes again or refresh expired ones. An older
+   Auto checkpoint that now qualifies as low risk may offer `/resume`, which
+   rechecks the policy.
+2. Verify the target, arguments and side effects. When offered, `/review ID`
+   shares the **full command and arguments** with the messaging provider.
+   It returns JSON, an argument fingerprint and the same unexpired code.
+   The review ID grants no permission. Commands containing URLs, long
+   identifiers or oversized text can still have a code while their text is
+   hidden. Check these in **设置 → 渠道 → 最近会话** on the desktop.
+3. Reply with the exact `/approve C-…` or `/deny C-…` from a delivered
+   notice or preview. A bare reply cannot decide a shell command. Each code
+   applies once. The checkpoint resumes when all required decisions are in.
+
+Credential-bound calls, known vault values, requests requiring dedicated human
+review and ambiguous arguments still require desktop approval. Secret detection
+is heuristic. Use the desktop whenever a command could reveal private
+information. MCP and external ACP tools are outside this command flow.
+The chat accepts decisions on existing calls only. It cannot supply replacement
+arguments or save a standing command grant.
 
 Codes expire after ten minutes and bind identity, conversation, workspace, session,
 execution/intent/config versions, argument digest and policy revision. Complete
 decision sets are consumed durably before resume; crashes never replay them.
 Bounded host-redacted installed-skill diffs can be confirmed in chat. Oversized or
-unsupported previews require desktop review, not blind approval. Uncertain effects
+unsupported skill diffs require desktop review. Uncertain effects
 still require reconciliation, even under Full Access. A downgraded Full Access
 task cannot resume with its original broader authority: cancel and start again.
 
@@ -206,42 +246,62 @@ tool explanation without invoking the model, changing config or granting approva
 Normal model answer text is still delivered as before.
 This change does not stream answer text or change its existing length bounds.
 
-## Outbound images
+## Outbound files and images
 
-The bundled WeChat plugin (1.2.0+) sends generated images as native image messages.
-The host collects committed `image_delta` events, successful image-producing tool
-results and image artifacts published by `present_files` during the current turn,
-including a resumed permission wait. Repeated references to the same image bytes
-are deduplicated within that turn. `view_image`, arbitrary paths in model text and
-old session artifacts are not automatically forwarded. A tool that creates a file
-should publish it with `present_files` after writing it under `.deerflow/outputs`.
+WeChat 1.3.0+ and Feishu 1.1.0+ deliver generated files as native chat
+attachments. Ask the agent to create and send a PDF, spreadsheet, MP3 or ZIP.
+The agent writes the result under `.deerflow/outputs` and publishes it with
+`present_files`. The host sends the text answer followed by the snapshots
+in publication order. To send a result again, have the agent publish it again.
+The same delivery rules apply to resumed runs, background results and scheduled
+channel notifications. Upgrade the host and both bundled plugins together.
+For existing installations, [register each updated binary](#local-administration)
+with its reviewed SHA-256.
 
-Each reply may contain up to 16 images, each at most 20 MiB, in PNG, JPEG, GIF or
-WebP format. These are host limits. Unsupported, unavailable or oversized images
-produce a text notice; remaining valid images and the text answer still deliver.
-Image-only answers work without a placeholder text response. Scheduled channel
-notifications use the same image outbox.
+Only successful `present_files` outputs from the current run qualify as files.
+Generated images also come from committed `image_delta` events and successful
+image-producing tools. The host ignores `view_image`, old artifacts, input files
+and paths in model prose. It replaces desktop-only `deerflow-asset://` links in
+chat text with attachment names or a desktop hint. Links grant no read access.
+The desktop keeps the original artifact links.
 
-Only durable asset references are stored in `harness_channel_images`, atomically
-with the ready reply. At delivery the host rechecks the session, workspace and
-snapshot digest, then passes a local immutable snapshot descriptor through stdio.
-The plugin checks its size, SHA-256 and actual MIME type before uploading. Image
-bytes do not enter the 4 MiB JSON frame. No model-provided URL is fetched.
+One reply can carry 16 attachments total. Identical files with the same name
+are sent once per turn. Images are deduplicated by digest. The host limits
+ordinary files to 30 MiB and also enforces the configured artifact limit.
+Native PNG, JPEG, GIF and WebP images are limited to 20 MiB on WeChat and
+[10 MiB on Feishu](https://open.feishu.cn/document/server-docs/im-v1/image/create.md).
+Providers may impose additional limits. Empty, oversized, unavailable or
+unsupported attachments get a text notice. Other valid attachments still
+deliver. An attachment-only answer needs no placeholder.
 
-WeChat upload uses `getuploadurl`, AES-128-ECB with PKCS#7 padding, a CDN POST and
-then `sendmessage` with an `image_item`. Bot credentials are never sent to the CDN;
-HTTPS Weixin origins are required and redirects are refused. Transient CDN uploads
-may be retried up to three times with the same ciphertext. The final message send
-is attempted once with a stable key per image. Each image has its own delivery
-receipt. A pre-send failure permits a safe text notice; an ambiguous send stops
-the reply in `unknown` and requires review, including after restart. Successful
-parts are not automatically replayed. Image RPCs have a two-minute overall budget.
+- WeChat uses `getuploadurl`, AES-128-ECB with PKCS#7 padding and a CDN POST.
+  The plugin sends an [`image_item` or `file_item`](https://github.com/Tencent/openclaw-weixin/blob/main/src/messaging/send.ts).
+  The latter includes the original filename and plaintext length. CDN requests
+  require HTTPS Weixin origins, reject redirects and carry no bot credentials.
+  Up to three CDN attempts reuse the same ciphertext. The plugin attempts
+  `sendmessage` once per attachment.
+- Feishu validates the original private chat, sender and message context before
+  uploading. It uses `stream` to preserve file bytes, including MP3 audio, and
+  `message` for images. The plugin uses the resulting `file_key` or `image_key`
+  to [reply to the original message](https://open.feishu.cn/document/server-docs/im-v1/message/reply.md).
+  Each part has a stable UUID. A missing upload grant produces an in-chat hint.
 
-Protocol v1 adds optional descriptor `outbound_images` and `send.image` fields.
-`send.image` contains `path`, `sha256`, `size` and `mime_type`, and is sent separately
-from text. Older plugins receive text plus a notice. Error `-32002` means the plugin
-failed **before** attempting a provider image message; it must never describe an
-ambiguous message-send outcome. Incoming attachments remain unsupported.
+Protocol v1 advertises `outbound_images` and `outbound_files` independently.
+A `send` request carries one of text, `image` or `file`. Both attachment objects
+contain `path`, `sha256`, `size` and `mime_type`. A file also requires a safe
+display `name`. The host rechecks session ownership, workspace and snapshot
+digest before passing the descriptor. The plugin verifies the size and digest
+of the actual upload bytes and checks the MIME type of native images.
+Bytes stay outside the 4 MiB JSON frame. Attachment RPCs have two minutes.
+Older plugins receive text and an unsupported-attachment notice.
+
+The original `harness_channel_images` table holds references and individual
+receipts for both kinds, committed atomically with the ready reply. Error codes
+`-32002` (image), `-32008` (file) and `-32009` (upload denied) apply only before
+a message-send attempt. A lost send acknowledgement stops delivery in
+`unknown` for manual review. Scheduled retries after explicit rate limits
+skip already acknowledged parts, including after restart. Incoming attachments
+remain unsupported.
 
 ## Local administration
 
@@ -253,7 +313,8 @@ Do not expose arbitrary management requests to chat users or model tools.
 {"operation":"channel.list"}
 {"operation":"channel.status","id":"wechat"}
 {"operation":"channel.configure","id":"wechat","revision":1,"enabled":true,"workspace":"D:\\Work\\project","options":{}}
-{"operation":"channel.permissions","id":"wechat","revision":2,"approval":"full_access","read_only":false}
+{"operation":"channel.permissions","id":"wechat","revision":2,"approval":"full_access"}
+{"operation":"channel.permissions","id":"feishu","revision":5,"command_review":true}
 {"operation":"channel.login.start","id":"wechat"}
 {"operation":"channel.login.poll","id":"wechat","login_id":"LOGIN_ID"}
 {"operation":"channel.login.poll","id":"wechat","login_id":"LOGIN_ID","verify_code":"123456"}
@@ -266,6 +327,7 @@ Do not expose arbitrary management requests to chat users or model tools.
 {"operation":"channel.review","id":"wechat","message_id":"UNKNOWN_ID"}
 ```
 
+To change only `command_review`, omit `approval` to preserve the current mode and grant.
 Read the current revision before configuration/update. A conflict requires a
 refresh; never retry a stale write blindly. Review only acknowledges an uncertain
 message and does not rerun tools or resend a reply. Login responses contain QR
@@ -325,7 +387,7 @@ Methods:
 | login.poll | attempt ID, optional verification code | normalized login state |
 | login.cancel / logout | no secret input required | acknowledgement |
 | poll | current auth, committed cursor, options | normalized messages and next cursor |
-| send | auth, destination/context, stable key, text or image, options | `{ "sent": true }` |
+| send | auth, destination/context, stable key, text, image or file, options | `{ "sent": true }` |
 | progress | auth, destination/context, unique key, host-authored tool lifecycle | `{ "sent": true }` |
 | typing.prepare | auth, destination/context | opaque in-memory typing ticket, or empty when unavailable |
 | typing | auth, destination, prepared ticket, active flag | `{ "sent": true }` |
@@ -361,7 +423,7 @@ fields; `secret:true` additionally masks them and requires `login:true`. Tokens 
 be supplied this way, never through persistent `options`. QR and verification-code
 flows are implemented; token-login plugins can return confirmed auth directly from
 `login.start`. OAuth browser navigation/callback UI, arbitrary HTML, inbound
-attachments, general file transfers, group admission and custom plugin UI are not
+attachments, group admission and custom plugin UI are not
 implemented in v1.
 
 The `poll` contract supports polling, or draining an internal WebSocket/callback
@@ -374,7 +436,7 @@ install public webhook listeners, tunnels or firewall rules.
 The host stores channel config, auth and cursors in `harness_channels`; inbox/outbox
 records in `harness_channel_messages`; conversation mappings in
 `harness_channel_threads`; optional receipt attempts in `harness_channel_receipts`;
-outbound image references and delivery states in `harness_channel_images`.
+outbound attachment references and delivery states in `harness_channel_images`.
 No SQLite/network call runs on the GPUI render thread.
 Configuration applies transactionally with a monotonically increasing revision.
 
@@ -436,7 +498,7 @@ workspace fences, unknown sends, notifications, migration and plugin rollback.
 Feedback tests cover native payloads and business-error acknowledgements, typing
 start/keepalive/cancel, real child-process failures/timeouts, live delivery before
 model completion, bounded queues, fallback/redaction, permission waits/resumes,
-and final-answer delivery while typing cleanup is blocked. Image tests cover
+and final-answer delivery while typing cleanup is blocked. Attachment tests cover
 runtime-to-stdio delivery, `present_files`, permission resume, files larger than
 the stdio frame, byte-exact CDN encryption, upload retries, cancellation, rejected
 URLs, text compatibility, atomic queue persistence, and partial-send recovery.

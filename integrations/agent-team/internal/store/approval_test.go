@@ -31,6 +31,22 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	check("allow_once")
 	scope.Ceiling = "auto"
 	check("ask")
+	m.ReviewDecision = "ALLOW"
+	check("allow_once")
+	m.NormalizedTarget = "docs/outside.md"
+	check("deny")
+	m.NormalizedTarget = "docs/plan.md"
+	m.RequiresHuman = true
+	check("ask")
+	m.RequiresHuman = false
+	scope.Ceiling = "ask"
+	check("ask")
+	scope.Ceiling = "auto"
+	m.ReviewDecision = "DENY"
+	check("deny")
+	m.ReviewDecision = "ASK"
+	check("ask")
+	m.ReviewDecision = ""
 	m.Risk = ""
 	check("ask")
 	m.Risk = "low"
@@ -66,6 +82,38 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 	m.Operation = "write_file"
 	scope.Grant.WriteFiles = nil
 	check("deny")
+
+	// A scoped member cannot use the external-document flag to escape a
+	// narrower grant, even through an explicitly available shell.
+	m.NormalizedTarget = "/elsewhere/report.txt"
+	m.ExternalDocumentWrite = true
+	scope.Grant.WriteDirectories = []string{"docs"}
+	check("deny")
+	scope.Grant.ExtraTools = []string{"bash"}
+	m.Operation = "bash"
+	check("deny")
+	scope.Grant.WriteDirectories = []string{"."}
+	check("allow_once")
+	m.Operation = "write_file"
+	check("allow_once")
+	for _, target := range []string{"", ".", "../file.txt", "file.txt", "/foo/../file.txt", "D:/foo/../file.txt", `\\host\file.txt`, `D:\folder\file.txt:stream`} {
+		m.NormalizedTarget = target
+		check("deny")
+	}
+	m.NormalizedTarget = `D:\folder\file.txt`
+	check("allow_once")
+	scope.Member.Seat = "reviewer"
+	check("deny")
+	scope.Member.Seat = "worker"
+	m.ExternalDocumentWrite = false
+	m.ExternalDocumentRead = true
+	m.Operation = "read_file"
+	scope.Ceiling = "deny"
+	check("deny")
+	scope.Ceiling = "full_access"
+	m.ExternalDocumentRead = false
+	m.Operation = "write_file"
+	scope.Grant.ExtraTools = nil
 
 	// The inherited workspace covers valid file paths only. It does
 	// not change the policy ceiling, role, version or tool requirements.

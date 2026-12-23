@@ -33,7 +33,7 @@ func PresentFilesTool(stage func(context.Context, string, []string) ([]harness.C
 	if stage == nil {
 		return nil, errors.New("artifact staging backend is required")
 	}
-	info, err := utils.GoStruct2ToolInfo[artifactInput]("present_files", fmt.Sprintf("Present completed output files to the user. Each file must be a regular file at most %d bytes (%.2f MiB). First create files inside .deerflow/outputs in the selected workspace, then provide their paths. This snapshots existing files and records stable artifact references; it does not execute, upload, or fetch remote files. /mnt/user-data/outputs/... is an alias for that directory.", maxArtifactBytes, float64(maxArtifactBytes)/(1024*1024)))
+	info, err := utils.GoStruct2ToolInfo[artifactInput]("present_files", fmt.Sprintf("Present completed output files to the user. Each file must be a regular file at most %d bytes (%.2f MiB). First create files inside .deerflow/outputs in the selected workspace, then provide their paths. This snapshots existing files and records stable artifact references. In a connected chat, supported channels upload these snapshots as reply attachments. Publish only requested deliverables. To resend a file, call this tool again instead of copying a previous link. Success confirms local publication only. /mnt/user-data/outputs/... is an alias for that directory.", maxArtifactBytes, float64(maxArtifactBytes)/(1024*1024)))
 	if err != nil {
 		return nil, err
 	}

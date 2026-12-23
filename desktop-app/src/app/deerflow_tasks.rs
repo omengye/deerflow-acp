@@ -1805,6 +1805,7 @@ impl Waku {
                 connection_id,
                 session_id,
                 status,
+                cleanup,
             } => {
                 if let Some(status) = status {
                     // The event pump restores the driver and dispatches queued reads
@@ -1816,6 +1817,15 @@ impl Waku {
                     return;
                 }
                 if browser.connection == connection_id && browser.session == session_id {
+                    if let Some(target) = cleanup
+                        && let Some(chat) = self.state.session_mut(session)
+                        && chat.provider == ProviderKind::DeerFlow
+                        && let Some(turn) = chat.turns.last_mut()
+                        && turn.status == TurnStatus::Running
+                    {
+                        turn.pending_cleanup = Some(Box::new(target));
+                        browser.foreground.confirming_cleanup = true;
+                    }
                     browser.invalidate_status(true, true, false);
                 }
             }
@@ -1832,6 +1842,18 @@ impl Waku {
                 }
                 let session_snapshot = matches!(&command.action, Action::List { root_id: None, .. })
                     && matches!(&response, Response::Page(page) if !page.has_more);
+                // A saved pending notice can outlive its driver connection.
+                let discovery = match (&command.action, &response) {
+                    (Action::ExecutionGet { run_id }, Response::Execution(state))
+                        if run_id.is_empty() && self.state.sessions.iter()
+                            .find(|s| s.id == session)
+                            .and_then(|s| s.turns.last()?.pending_cleanup.as_deref())
+                            .is_some_and(|target| target.run_id == state.run_id) =>
+                    {
+                        Some(state.clone())
+                    }
+                    _ => None,
+                };
                 let chat_scan = browser.is_chat_scan(&command);
                 let result = if chat_scan {
                     browser.accept_chat_page(response)
@@ -1864,6 +1886,20 @@ impl Waku {
                     browser.receipts.invalidate();
                     browser.clear_detail();
                     browser.error = Some(error.to_string());
+                } else if let Some(execution) = discovery {
+                    browser.foreground.confirming_cleanup =
+                        matches!(execution.status.as_str(), "running" | "resuming" | "suspending");
+                    if let Some(chat) = self.state.sessions.iter_mut().find(|s| s.id == session)
+                        && foreground::settle_cleanup_notice(chat, &execution)
+                    {
+                        self.state.mark_session_dirty(session);
+                        // A task lookup can be the last event after TurnFinished.
+                        // Save its single change even when the stream pump is idle.
+                        self.save();
+                        if self.state.selected_session == Some(session) {
+                            self.remeasure_transcript_tail();
+                        }
+                    }
                 } else if session_snapshot
                     && browser.finished_turn_at.is_some()
                     && (if chat_scan { !browser.chat_scan.dirty } else { !browser.refresh_needed && !browser.partial_view })

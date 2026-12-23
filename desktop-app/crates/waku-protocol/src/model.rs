@@ -784,6 +784,10 @@ pub struct AgentTurn {
     pub id: Uuid,
     pub turn_count: usize,
     pub status: TurnStatus,
+    /// Match a provisional foreground error to its durable execution, even
+    /// if the desktop reconnects before the next status reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cleanup: Option<Box<crate::deerflow_tasks::ExecutionReference>>,
     #[serde(default)]
     pub provider_turn_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1310,6 +1314,7 @@ impl AgentSession {
                 id,
                 turn_count: offset + 1,
                 status: TurnStatus::Completed,
+                pending_cleanup: None,
                 provider_turn_started: true,
                 provider_resume_at: None,
                 started_at,
@@ -1350,6 +1355,7 @@ impl AgentSession {
             id,
             turn_count: self.turns.len() + 1,
             status: TurnStatus::Running,
+            pending_cleanup: None,
             provider_turn_started: false,
             provider_resume_at: None,
             started_at: now,
@@ -1377,6 +1383,7 @@ impl AgentSession {
             id,
             turn_count: self.turns.len() + 1,
             status: TurnStatus::Running,
+            pending_cleanup: None,
             provider_turn_started: false,
             provider_resume_at: None,
             started_at: now,
@@ -1424,6 +1431,7 @@ impl AgentSession {
             id: turn_id,
             turn_count: self.turns.len() + 1,
             status: TurnStatus::Running,
+            pending_cleanup: None,
             provider_turn_started: false,
             provider_resume_at: None,
             started_at: now,

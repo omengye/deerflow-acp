@@ -65,6 +65,33 @@ func checkExecutionWaitBytes(data []byte, waits []interaction.TaskWaitBinding) e
 	return nil
 }
 
+func executionCheckpointExtensionTx(ctx context.Context, tx *sql.Tx, checkpointID string) (json.RawMessage, error) {
+	var data []byte
+	err := tx.QueryRowContext(ctx, `SELECT payload FROM eino_checkpoints WHERE id=?`, checkpointID).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	metadata, _, err := checkpoint.Metadata(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", harness.ErrExecutionUnresumable, err)
+	}
+	var envelope struct {
+		Extension json.RawMessage `json:"extension"`
+	}
+	decodeErr := fastjson.Unmarshal(metadata, &envelope)
+	if decodeErr != nil {
+		envelope.Extension = nil
+		decodeErr = json.Unmarshal(metadata, &envelope)
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("%w: %w", harness.ErrExecutionUnresumable, decodeErr)
+	}
+	return envelope.Extension, nil
+}
+
 // Dependency versions may advance during the wait. Their scope cannot change,
 // and only a terminal, unblocked dependency can make a pure wait resumable.
 // This runs in the same transaction as publication/claim, never via an

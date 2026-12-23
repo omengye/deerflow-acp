@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS harness_node_meta (key TEXT PRIMARY KEY,value TEXT NO
 CREATE UNIQUE INDEX IF NOT EXISTS managed_scope ON harness_session_configs(json_extract(role_config,'$.team.scopeId')) WHERE json_extract(role_config,'$.team.scopeId') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS harness_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES harness_sessions(id), input_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_inputs (id TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL REFERENCES harness_runs(id), content BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS harness_permission_reviews (
+ id TEXT PRIMARY KEY,run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
+ intent_id TEXT NOT NULL,call_id TEXT NOT NULL,binding TEXT NOT NULL,operation TEXT NOT NULL,
+ decision TEXT NOT NULL,reason TEXT NOT NULL,scripts TEXT NOT NULL,summary BLOB NOT NULL,
+ UNIQUE(run_id,intent_id));
+CREATE INDEX IF NOT EXISTS permission_review_rejections ON harness_permission_reviews(run_id,operation,decision);
 CREATE TABLE IF NOT EXISTS harness_prompt_submissions (session_id TEXT NOT NULL REFERENCES harness_sessions(id) ON DELETE CASCADE, submission_key TEXT NOT NULL, run_id TEXT NOT NULL, PRIMARY KEY(session_id,submission_key));
 CREATE TABLE IF NOT EXISTS harness_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES harness_sessions(id), run_id TEXT NOT NULL, event BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS harness_events_session ON harness_events(session_id,sequence);
@@ -110,6 +116,9 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 		return nil, err
 	}
 	if _, err = db.ExecContext(ctx, "INSERT OR IGNORE INTO harness_node_meta(key,value) VALUES('node_id',?)", NewID()); err != nil {
+		return nil, err
+	}
+	if err = migratePermissionAudit(ctx, db); err != nil {
 		return nil, err
 	}
 	store := &Store{db: db}
@@ -370,6 +379,15 @@ func (s *Store) Append(ctx context.Context, e harness.RunEvent, stores ...*asset
 			if err := attempt.check(ctx, tx, true); err != nil {
 				return err
 			}
+			var err error
+			saved, err = appendEventTx(ctx, tx, e)
+			return err
+		})
+		return saved, err
+	}
+	if auditDelegationEvent(e.Kind) {
+		var saved harness.RunEvent
+		err := withExecutionTransaction(ctx, s, func(tx *sql.Tx) error {
 			var err error
 			saved, err = appendEventTx(ctx, tx, e)
 			return err

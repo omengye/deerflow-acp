@@ -296,9 +296,6 @@ func (a *BackgroundInteractionAttempt) consumeEventTx(ctx context.Context, tx *s
 	if err != nil {
 		return err
 	}
-	if e.Kind == "tool_end" && (decision == harness.AllowOnce || decision == harness.AllowAlways) {
-		return nil
-	}
 	p, _, _, err := readBackgroundIntent(ctx, tx, a.scope.Binding.TaskID, intentID)
 	if err != nil {
 		return err
@@ -310,8 +307,19 @@ func (a *BackgroundInteractionAttempt) consumeEventTx(ctx context.Context, tx *s
 	if e.Kind == "tool_execute" && decision != harness.AllowOnce && decision != harness.AllowAlways {
 		return harness.ErrPermissionDenied
 	}
-	if err = executionCAS(ctx, tx, `UPDATE harness_background_permission_grants SET state='consumed' WHERE id=? AND state='ready'`, grantID); err != nil {
+	if e.Kind == "tool_execute" && decision == harness.AllowOnce {
+		if err = verifyReviewTx(ctx, tx, p); err != nil {
+			return err
+		}
+	}
+	// The host can block a previously approved call before dispatch. Never
+	// carry this grant or intent into a sibling's next waiting checkpoint.
+	grantState, intentState := "consumed", "resolved"
+	if e.Kind == "tool_end" && (decision == harness.AllowOnce || decision == harness.AllowAlways) {
+		grantState, intentState = "revoked", "cancelled"
+	}
+	if err = executionCAS(ctx, tx, `UPDATE harness_background_permission_grants SET state=? WHERE id=? AND state='ready'`, grantState, grantID); err != nil {
 		return err
 	}
-	return executionCAS(ctx, tx, `UPDATE harness_background_permission_intents SET state='resolved',version=version+1 WHERE id=? AND version=? AND state='pending'`, intentID, version)
+	return executionCAS(ctx, tx, `UPDATE harness_background_permission_intents SET state=?,version=version+1 WHERE id=? AND version=? AND state='pending'`, intentState, intentID, version)
 }

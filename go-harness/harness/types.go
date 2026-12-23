@@ -119,23 +119,31 @@ type PlanEntry struct {
 	Priority string `json:"priority"`
 }
 
+// PermissionTrace is host-only provenance for the initial tool receipt.
+// It is never sent to a model, persisted in chat history, or used to grant access.
+type PermissionTrace struct {
+	Session       Session
+	Route, RuleID string
+}
+
 type RunEvent struct {
-	Sequence     int64           `json:"sequence,omitempty"`
-	SessionID    string          `json:"sessionId"`
-	RunID        string          `json:"runId"`
-	Kind         string          `json:"kind"`
-	AgentName    string          `json:"agentName,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	ToolCallID   string          `json:"toolCallId,omitempty"`
-	ToolName     string          `json:"toolName,omitempty"`
-	Status       string          `json:"status,omitempty"`
-	Arguments    json.RawMessage `json:"arguments,omitempty"`
-	Content      []Content       `json:"content,omitempty"`
-	Usage        *Usage          `json:"usage,omitempty"`
-	ContextUsage *ContextUsage   `json:"contextUsage,omitempty"`
-	Plan         []PlanEntry     `json:"plan,omitempty"`
-	Timing       *ModelTiming    `json:"timing,omitempty"`
-	Receipt      *ToolReceipt    `json:"receipt,omitempty"`
+	PermissionTrace *PermissionTrace `json:"-"`
+	Sequence        int64            `json:"sequence,omitempty"`
+	SessionID       string           `json:"sessionId"`
+	RunID           string           `json:"runId"`
+	Kind            string           `json:"kind"`
+	AgentName       string           `json:"agentName,omitempty"`
+	Text            string           `json:"text,omitempty"`
+	ToolCallID      string           `json:"toolCallId,omitempty"`
+	ToolName        string           `json:"toolName,omitempty"`
+	Status          string           `json:"status,omitempty"`
+	Arguments       json.RawMessage  `json:"arguments,omitempty"`
+	Content         []Content        `json:"content,omitempty"`
+	Usage           *Usage           `json:"usage,omitempty"`
+	ContextUsage    *ContextUsage    `json:"contextUsage,omitempty"`
+	Plan            []PlanEntry      `json:"plan,omitempty"`
+	Timing          *ModelTiming     `json:"timing,omitempty"`
+	Receipt         *ToolReceipt     `json:"receipt,omitempty"`
 	// UserMessageID preserves a client-supplied identity on user_message events.
 	UserMessageID string `json:"userMessageId,omitempty"`
 	// Public title from a foreground external ACP tool_call notification.
@@ -189,6 +197,9 @@ type PermissionRequest struct {
 	// Risk is computed by the execution host after argument preparation.
 	// It is only sent to the coordinator, never accepted from model inputs.
 	Risk string `json:"-"`
+	// Only the local host can attest a review. The coordinator still checks
+	// membership, the live ceiling and all resource grants.
+	ReviewDecision string `json:"-"`
 	// Team approvals are persisted by the coordinator, never by the member.
 	TeamCanRemember bool `json:"-"`
 	RequiresHuman   bool `json:"requiresHuman,omitempty"`

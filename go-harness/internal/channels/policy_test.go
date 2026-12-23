@@ -332,23 +332,54 @@ func TestChannelControlsDuringLongRun(t *testing.T) {
 }
 
 func TestQueuedApprovalNeverExceedsAdmissionOrCurrentPolicy(t *testing.T) {
+	ctx := t.Context()
+	var got string
+	m, i := fixture(t, func(_ context.Context, _, _, _, mode string, bind func(string) error) (automation.Outcome, error) {
+		got = mode
+		return automation.Outcome{Status: "completed", Text: "ok"}, bind("session")
+	})
+	transport := &fakeTransport{call: func(_ context.Context, _ string, _, out any) error {
+		return assign(out, map[string]bool{"sent": true})
+	}}
 	modes := []string{harness.ApprovalAsk, harness.ApprovalAuto, harness.ApprovalFullAccess}
 	for a, first := range modes {
 		for b, now := range modes {
-			want := modes[min(a, b)]
-			for _, prefix := range []string{"", "read_only:"} {
-				for _, suffix := range []string{"", "read_only:"} {
-					got, ro := SplitApproval(dispatchApproval(prefix+first, suffix+now))
-					if got != want || ro != (prefix != "" || suffix != "") {
-						t.Fatalf("from %s%s to %s%s: %s readOnly=%v", prefix, first, suffix, now, got, ro)
-					}
-				}
+			if _, err := m.SetPermissions(ctx, i.id, i.revision, first); err != nil {
+				t.Fatal(err)
+			}
+			msg := message(first+"-to-"+now, "alice")
+			if err := m.accept(ctx, i, i.auth, i.cfg, channelproto.Batch{Messages: []channelproto.Message{msg}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.SetPermissions(ctx, i.id, i.revision, now); err != nil {
+				t.Fatal(err)
+			}
+			got = ""
+			if handled, err := m.process(ctx, i, transport, i.auth, i.cfg); err != nil || !handled {
+				t.Fatal(handled, err)
+			}
+			if want := modes[min(a, b)]; got != want {
+				t.Fatalf("from %s to %s: got %s, want %s", first, now, got, want)
 			}
 		}
 	}
 }
 
-func TestChannelApprovalCeilingAndIndependentReadOnly(t *testing.T) {
+func TestChannelApprovalWithoutDesktopGrant(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{
+		{"", harness.ApprovalAuto},
+		{harness.ApprovalAsk, harness.ApprovalAsk},
+		{harness.ApprovalAuto, harness.ApprovalAuto},
+		{harness.ApprovalFullAccess, harness.ApprovalAsk},
+		{"invalid", harness.ApprovalAsk},
+	} {
+		if got := effectiveApproval(Config{Approval: tc.mode}, channelproto.Auth{}); got != tc.want {
+			t.Errorf("configured %q, got %q, want %q", tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestChannelSharedModeAndCommandTogglePreserveDesktopGrant(t *testing.T) {
 	ctx := t.Context()
 	m, i := fixture(t, nil)
 	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAsk); err != nil {
@@ -359,8 +390,19 @@ func TestChannelApprovalCeilingAndIndependentReadOnly(t *testing.T) {
 		defer i.mu.Unlock()
 		return m.setPermissionsLocked(ctx, i, PermissionUpdate{Approval: mode}, false, i.id, "")
 	}
-	if chat(harness.ApprovalAuto) == nil || chat(harness.ApprovalFullAccess) == nil {
-		t.Fatal("chat exceeded the local Ask ceiling")
+	if err := chat(harness.ApprovalAuto); err != nil || effectiveApproval(i.cfg, i.auth) != harness.ApprovalAuto {
+		t.Fatal("could not switch from desktop Ask to Auto in chat", err)
+	}
+	if chat(harness.ApprovalFullAccess) == nil || effectiveApproval(i.cfg, i.auth) != harness.ApprovalAuto {
+		t.Fatal("chat changed the mode without a desktop Full Access grant")
+	}
+	reopened, err := New(ctx, m.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if j := reopened.items[i.id]; effectiveApproval(j.cfg, j.auth) != harness.ApprovalAuto {
+		t.Fatal("chat mode did not survive restart")
 	}
 	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalFullAccess); err != nil {
 		t.Fatal(err)
@@ -368,18 +410,15 @@ func TestChannelApprovalCeilingAndIndependentReadOnly(t *testing.T) {
 	if err := chat(harness.ApprovalAsk); err != nil {
 		t.Fatal(err)
 	}
-	ro := true
-	if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: harness.ApprovalAsk, ReadOnly: &ro, RestrictionOnly: true}); err != nil {
-		t.Fatal(err)
+	i.manifest.ID = "feishu"
+	enabled := true
+	if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{CommandReview: &enabled}); err != nil || !i.cfg.CommandReview || effectiveApproval(i.cfg, i.auth) != harness.ApprovalAsk {
+		t.Fatal("command toggle changed the selected mode", err)
 	}
-	if err := chat(harness.ApprovalFullAccess); err != nil || effectiveApproval(i.cfg, i.auth) != "read_only:full_access" {
-		t.Fatal("read-only toggle changed the ceiling or was removed by chat", err)
+	if err := chat(harness.ApprovalFullAccess); err != nil || effectiveApproval(i.cfg, i.auth) != harness.ApprovalFullAccess {
+		t.Fatal("command toggle changed the desktop grant", err)
 	}
 	x := harness.Session{CWD: i.cfg.Workspace, SessionSelection: harness.SessionSelection{AutomationScope: bindingScope(i)}, ApprovalMode: harness.ApprovalAuto}
-	if bindingAllowsSession(i, x) {
-		t.Fatal("writable session survived read-only restriction")
-	}
-	x.ReadOnly = true
 	if !bindingAllowsSession(i, x) {
 		t.Fatal("current binding not recognized")
 	}
@@ -392,13 +431,13 @@ func TestChannelApprovalCeilingAndIndependentReadOnly(t *testing.T) {
 func TestChannelRechecksPersistedAuthorityBeforeEachEffect(t *testing.T) {
 	ctx := t.Context()
 	m, i := fixture(t, nil)
-	save := func(mode string, ro bool) {
+	save := func(mode string) {
 		t.Helper()
-		if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: mode, ReadOnly: &ro}); err != nil {
+		if _, err := m.SetPermissions(ctx, i.id, i.revision, mode); err != nil {
 			t.Fatal(err)
 		}
 	}
-	save(harness.ApprovalFullAccess, false)
+	save(harness.ApprovalFullAccess)
 	d := Dispatch{i.id, i.auth.Account, "alice", "alice", i.cfg.Workspace, "message", i.revision}
 	source := m.ScheduleSource(d, "session")
 	scope, err := m.ApprovalScope(d)
@@ -427,17 +466,15 @@ func TestChannelRechecksPersistedAuthorityBeforeEachEffect(t *testing.T) {
 		}
 	}
 	check(true, true)
-	save(harness.ApprovalFullAccess, false)
+	save(harness.ApprovalFullAccess)
 	check(true, true)
-	save(harness.ApprovalFullAccess, true)
-	check(false, false)
-	save(harness.ApprovalAuto, false)
+	save(harness.ApprovalAuto)
 	check(false, false)
 	x.ApprovalMode = harness.ApprovalAuto
 	check(true, false)
-	save(harness.ApprovalAsk, false)
+	save(harness.ApprovalAsk)
 	check(false, false)
-	save(harness.ApprovalFullAccess, false)
+	save(harness.ApprovalFullAccess)
 	check(true, false) // A revoked schedule grant cannot be revived by a new one.
 	i.auth.Owner = "bob"
 	if err = m.persist(ctx, i); err != nil {

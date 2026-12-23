@@ -18,6 +18,93 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
+func TestPermissionReviewModelSelectionAndReload(t *testing.T) {
+	dir := testutil.CanonicalTempDir(t)
+	path := filepath.Join(dir, "config.yaml")
+	var first ConfigSource
+	for _, name := range []string{"", "judge", "missing"} {
+		raw := fmt.Sprintf(`default_model: main
+local_acp:
+  model_name: task
+  permission_review_model: %q
+models:
+  - {name: main, use: "langchain_openai:ChatOpenAI", model: shared, base_url: "https://main.test/v1"}
+  - {name: task, use: "langchain_openai:ChatOpenAI", model: shared, base_url: "https://task.test/v1"}
+  - {name: judge, use: "langchain_openai:ChatOpenAI", model: shared, base_url: "https://judge.test/v1"}
+`, name)
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := deerflow.Config{}
+		connections := 1
+		got, err := ApplyConfig(path, &cfg, &connections, nil)
+		if name == "missing" {
+			if err == nil {
+				t.Fatal("silently fell back from missing reviewer")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "https://main.test/v1"
+		if name == "" {
+			first = got
+		} else {
+			want = "https://judge.test/v1"
+			if first.HostRestartDigest != got.HostRestartDigest || first.ModelDigest == got.ModelDigest {
+				t.Fatal("review model did not participate in model reload")
+			}
+		}
+		if cfg.ModelRoutes[cfg.PermissionReviewChoice].BaseURL != want || cfg.BaseURL != "https://task.test/v1" {
+			t.Fatal("lost configured model identity")
+		}
+	}
+}
+
+func TestPermissionAuditSettingsAndReload(t *testing.T) {
+	path := filepath.Join(testutil.CanonicalTempDir(t), "config.yaml")
+	var first ConfigSource
+	for _, tc := range []struct {
+		values    string
+		days, max int
+	}{
+		{"", 7, 10000},
+		{"  permission_audit_retention_days: 30\n  permission_audit_max_records: 100000\n", 30, 100000},
+		{"  permission_audit_retention_days: 1\n  permission_audit_max_records: 1\n", 1, 1},
+		{"  permission_audit_retention_days: 0\n", 0, 0},
+		{"  permission_audit_retention_days: 31\n", 0, 0},
+		{"  permission_audit_max_records: 0\n", 0, 0},
+		{"  permission_audit_max_records: 100001\n", 0, 0},
+	} {
+		raw := "default_model: main\nlocal_acp:\n  permission_mode: auto\n" + tc.values + "models:\n  - {name: main, use: langchain_openai:ChatOpenAI, model: main, base_url: 'https://model.test/v1'}\n"
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := deerflow.Config{}
+		connections := 1
+		source, err := ApplyConfig(path, &cfg, &connections, nil)
+		if tc.days == 0 {
+			if err == nil {
+				t.Fatalf("invalid policy accepted: %q", tc.values)
+			}
+			continue
+		}
+		if err != nil || cfg.PermissionAudit.Days != tc.days || cfg.PermissionAudit.MaxRecords != tc.max {
+			t.Fatalf("policy %+v %v", cfg.PermissionAudit, err)
+		}
+		fields := source.Settings.Fields
+		if fields["/runtime/permission_audit_retention_days"].Value != tc.days || fields["/runtime/permission_audit_max_records"].Value != tc.max {
+			t.Fatal("missing effective audit policy")
+		}
+		if tc.values == "" {
+			first = source
+		} else if first.HostRestartDigest != source.HostRestartDigest || first.ModelDigest == source.ModelDigest {
+			t.Fatal("audit policy not live reloadable")
+		}
+	}
+}
+
 func TestApplyConfigModelAndPortableSettings(t *testing.T) {
 	t.Setenv("FIXTURE_MODEL_KEY", "from-environment")
 	path := filepath.Join(testutil.CanonicalTempDir(t), "config.yaml")
@@ -55,6 +142,9 @@ models:
 	result, err := ApplyConfig(path, &cfg, &connections, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if route := cfg.ModelRoutes[cfg.PermissionReviewChoice]; route.Model != "other-id" || cfg.PermissionReviewModel != "" {
+		t.Fatal("reviewer did not inherit default_model independently of the ACP selection")
 	}
 	if result.Path != path || len(result.Revision) != 64 || cfg.Provider != "openai" || cfg.Model != "real-model-id" || cfg.APIKey != "from-environment" || cfg.BaseURL != "https://example.test/v1" || cfg.DataDir != filepath.Join(filepath.Dir(path), "go-harness-state") || !cfg.DisableSubagents || connections != 7 || cfg.Budget.Timeout != 33*time.Second {
 		t.Fatalf("config=%+v connections=%d result=%+v", cfg, connections, result)

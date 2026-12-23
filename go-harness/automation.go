@@ -64,9 +64,9 @@ func (c *Client) unattendedWithEvents(ctx context.Context, existing, workspace, 
 	}
 	var mu sync.Mutex
 	var answer strings.Builder
-	images := channelImages{session: x.ID}
+	attachments := channelAttachments{session: x.ID}
 	emit := func(ctx context.Context, e harness.RunEvent) error {
-		images.observe(e)
+		attachments.observe(e)
 		if e.Kind == "text_delta" && (e.AgentName == "" || e.AgentName == "deerflow") {
 			mu.Lock()
 			defer mu.Unlock()
@@ -92,7 +92,7 @@ func (c *Client) unattendedWithEvents(ctx context.Context, existing, workspace, 
 		out.WaitForTasks = channelTaskWait(result.Execution)
 	}
 	out.Text = strings.ToValidUTF8(answer.String(), "")
-	images.finish(&out)
+	attachments.finish(&out)
 	out.Status = "needs_attention"
 	if err == nil && result.StopReason == "end_turn" && (result.Execution == nil || result.Execution.Status == harness.ExecutionCompleted) {
 		out.Status = "completed"
@@ -128,13 +128,12 @@ func (c *Client) startAutomation(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	c.channels.DefaultApproval = cfg.PermissionMode
-	c.channels.ResolveImage = c.channelImage
+	c.channels.ResolveAttachment = c.channelAttachmentPath
 	c.channels.Continue = c.continueChannelRun
 	if err = c.channels.EnsureBundled(ctx); err != nil {
 		return err
 	}
-	if err = c.channels.MigrateWeChat(ctx, channels.Config{Enabled: cfg.WeChat.Enabled, Workspace: cfg.WeChat.Workspace, LegacyAllowed: cfg.WeChat.AllowedUsers, LegacyApproval: cfg.WeChat.Approval}); err != nil {
+	if err = c.channels.MigrateWeChat(ctx, channels.Config{Enabled: cfg.WeChat.Enabled, Workspace: cfg.WeChat.Workspace, LegacyAllowed: cfg.WeChat.AllowedUsers}); err != nil {
 		return err
 	}
 	c.scheduler.DefaultApproval = cfg.PermissionMode
@@ -391,7 +390,6 @@ func scheduleManagementError(err error) error {
 }
 
 func (c *Client) setAutomationApproval(ctx context.Context, owner string, x harness.Session, approval string) error {
-	mode, ro := channels.SplitApproval(approval)
 	scope := "task:" + x.ID
 	var source automation.Source
 	if scheduled, ok := ctx.Value(scheduledRunKey{}).(string); ok {
@@ -404,11 +402,11 @@ func (c *Client) setAutomationApproval(ctx context.Context, owner string, x harn
 			return err
 		}
 		source = c.channels.ScheduleSource(d, x.ID)
-		if mode != harness.ApprovalFullAccess || ro {
+		if approval != harness.ApprovalFullAccess {
 			source.Grant = ""
 		}
 	}
-	if err := c.service.SetAutomationApproval(ctx, owner, x.ID, scope, mode, ro); err != nil {
+	if err := c.service.SetAutomationApproval(ctx, owner, x.ID, scope, approval, false); err != nil {
 		return err
 	}
 	if source.Kind != "" {

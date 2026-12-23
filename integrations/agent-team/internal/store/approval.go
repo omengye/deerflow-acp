@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"slices"
+	"strings"
 
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/acp"
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
@@ -52,6 +54,16 @@ func (s *Store) ObserveCeiling(ctx context.Context, id, permission string) (Scop
 	return sc, err
 }
 
+// The coordinator and the execution node can have different host OSes.
+// The node checks the actual volume and each component before opening it.
+func validExternalTarget(target string) bool {
+	p := strings.ReplaceAll(target, `\`, "/")
+	if len(p) >= 3 && (p[0] >= 'a' && p[0] <= 'z' || p[0] >= 'A' && p[0] <= 'Z') && p[1] == ':' {
+		p = p[2:]
+	}
+	return strings.HasPrefix(p, "/") && p != "/." && fs.ValidPath(p[1:]) && !strings.ContainsAny(p, ":*?\x00")
+}
+
 // authorization never uses a display name, prompt text, or unverified path.
 func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 	b, g, m := sc.Binding, sc.Grant, req.Meta.DeerFlow
@@ -61,6 +73,15 @@ func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 		m.ResourceIdentity == "" || m.ResourceIdentity != b.Resource || m.Operation == "" || len(m.CredentialForm) > 0 {
 		return "deny"
 	}
+	// File tools and a shell's identified document operands require matching
+	// rights on both the node and this live membership. A narrowed task may
+	// never turn its single-file or directory grant into an external write.
+	if m.ExternalDocumentRead || m.ExternalDocumentWrite {
+		if !m.TrustedBuiltin || m.MCPServer != "" || m.MCPTool != "" || sc.Ceiling == "deny" || ReviewOnly(sc.Member, sc.Purpose) ||
+			m.ExternalDocumentRead && !g.Reads() || m.ExternalDocumentWrite && !slices.Contains(g.WriteDirectories, ".") {
+			return "deny"
+		}
+	}
 	basic, allowed := false, false
 	switch {
 	case m.TrustedBuiltin && m.MCPServer == "" && m.MCPTool == "":
@@ -68,7 +89,11 @@ func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 		case "read_file", "ls", "glob", "grep", "list_directory", "search_files":
 			basic = g.Reads()
 		case "write_file", "edit_file", "str_replace":
-			allowed = !ReviewOnly(sc.Member, sc.Purpose) && g.ContainsPath(m.NormalizedTarget) && m.ExpectedFileVersion != ""
+			targetAllowed := g.ContainsPath(m.NormalizedTarget)
+			if m.ExternalDocumentWrite {
+				targetAllowed = validExternalTarget(m.NormalizedTarget)
+			}
+			allowed = !ReviewOnly(sc.Member, sc.Purpose) && targetAllowed && m.ExpectedFileVersion != ""
 		case "web_search", "web_fetch":
 			allowed = slices.Contains(g.WebTools, m.Operation)
 		default:
@@ -100,7 +125,10 @@ func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 	case "ask":
 		return "ask"
 	case "auto":
-		if m.RequiresHuman || m.Risk != "low" {
+		if m.ReviewDecision == "DENY" {
+			return "deny"
+		}
+		if m.RequiresHuman || m.Risk != "low" && !(m.Risk == "high" && m.ReviewDecision == "ALLOW") {
 			return "ask"
 		}
 	case "full_access":

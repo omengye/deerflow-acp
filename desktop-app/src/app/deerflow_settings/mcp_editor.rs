@@ -408,6 +408,7 @@ impl Waku {
                 );
             } else {
                 let owner = cx.entity().downgrade();
+                let settings_focus = self.settings_focus.clone();
                 group = group.child(
                     div()
                         .id("df-mcp-list")
@@ -417,6 +418,12 @@ impl Waku {
                         .h(px(ROW_HEIGHT * count.min(7) as f32))
                         .track_focus(&state.mcp.focus)
                         .tab_index(0)
+                        .on_any_mouse_down(move |_, window, cx| {
+                            if !window.default_prevented() {
+                                window.focus(&settings_focus, cx);
+                                window.prevent_default();
+                            }
+                        })
                         .on_key_down(cx.listener(Self::mcp_list_key))
                         .child(
                             list(state.mcp.list.clone(), move |pos, window, cx| {
@@ -568,7 +575,9 @@ impl Waku {
             return div().into_any_element();
         };
         let confirm = mcp.confirm_remove == Some(index);
-        let focused = mcp.focus.is_focused(window) && pos == mcp.cursor;
+        let focused = window.last_input_was_keyboard()
+            && mcp.focus.is_focused(window)
+            && pos == mcp.cursor;
         let symbol = match transport(server) {
             "stdio" => "icons/terminal.svg",
             "http" => "icons/globe.svg",

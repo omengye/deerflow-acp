@@ -422,7 +422,7 @@ func TestQuotedTextPersistsAndReachesModel(t *testing.T) {
 func TestQuotedCommandsStayCommandsAndIncompleteQuotesDoNotRun(t *testing.T) {
 	ctx := context.Background()
 	m, i := receiptFixture(t, nil)
-	for _, command := range []string{"/stop", "/status", "/new", "/approve CODE", "/permission read_only"} {
+	for _, command := range []string{"/stop", "/status", "/new", "/approve CODE", "/permission auto"} {
 		msg := message(command, "alice")
 		msg.Text, msg.QuotedText = command, "【引用消息】\n> earlier text"
 		if err := m.accept(ctx, i, i.auth, i.cfg, channelproto.Batch{Messages: []channelproto.Message{msg}}); err != nil {

@@ -83,7 +83,7 @@ impl Waku {
         self.channel_settings.confirm = None;
         self.channel_request(
             json!({"operation":"channel.permissions","id":self.channel_settings.selected,
-            "revision":item["revision"],"approval":mode,"read_only":item["read_only"] == true}),
+            "revision":item["revision"],"approval":mode}),
             cx,
         );
     }
@@ -741,25 +741,43 @@ impl Waku {
                 move |this, _, cx| this.set_channel_permission(mode, cx),
             ));
         }
-        let read_only = item["read_only"] == true;
         let mut access = section(theme)
             .child(heading(crate::i18n::label("deerflow.channels.policy")))
-            .child(actions.flex_wrap())
-            .when_some(item["approval_ceiling"].as_str().and_then(RuntimeMode::from_deerflow_approval), |d, mode| {
-                d.child(tr!("deerflow.channels.ceiling", mode = crate::app::deerflow_approval::mode_label(mode)))
-            })
-            .child(line().child(df_button(
-                "channel-read-only",
-                line().when(read_only, |d| d.child(icon("icons/check.svg", 12., theme.accent)))
-                    .child(crate::i18n::label("deerflow.channels.read_only")),
-                disabled, read_only, theme, cx, move |this, _, cx| {
-                    let item = this.channel_settings.current();
-                    this.channel_settings.confirm = None;
-                    this.channel_request(json!({"operation":"channel.permissions","id":this.channel_settings.selected,
-                        "revision":item["revision"],"approval":item["approval"],"read_only":!read_only, "restriction_only":true}),cx);
-                },
-            )))
-            .child(hint(theme, crate::i18n::label("deerflow.channels.read_only_hint")));
+            .child(actions.flex_wrap());
+        if let Some(enabled) = item["command_review"].as_bool() {
+            access = access
+                .child(
+                    line().child(df_button(
+                        "channel-command-review",
+                        line()
+                            .when(enabled, |d| {
+                                d.child(icon("icons/check.svg", 12., theme.accent))
+                            })
+                            .child(crate::i18n::label("deerflow.channels.command_review")),
+                        disabled || item["legacy_policy"] == true,
+                        enabled,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            let item = this.channel_settings.current();
+                            this.channel_settings.confirm = None;
+                            this.channel_request(
+                                json!({
+                                    "operation": "channel.permissions",
+                                    "id": this.channel_settings.selected,
+                                    "revision": item["revision"],
+                                    "command_review": !enabled,
+                                }),
+                                cx,
+                            );
+                        },
+                    )),
+                )
+                .child(hint(
+                    theme,
+                    crate::i18n::label("deerflow.channels.command_review_hint"),
+                ));
+        }
         if s.confirm == Some(Confirmation::FullAccess) {
             access =
                 access.child(self.render_channel_confirmation(Confirmation::FullAccess, theme, cx));

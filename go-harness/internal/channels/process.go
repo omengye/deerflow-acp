@@ -140,7 +140,7 @@ func (p *process) Close() {
 }
 func (p *process) Call(ctx context.Context, method string, input, out any) error {
 	timeout := 45 * time.Second
-	if send, ok := input.(channelproto.Send); method == "send" && ok && send.Image != nil {
+	if send, ok := input.(channelproto.Send); method == "send" && ok && (send.Image != nil || send.File != nil) {
 		timeout = 2 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)

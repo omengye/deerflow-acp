@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 )
 
 // The client passes a real process configuration through ACP. No manager or
@@ -49,6 +50,30 @@ func runClientMCPFixture() error {
 	return server.Run(context.Background(), &sdk.StdioTransport{})
 }
 
+type mcpModelRequest struct {
+	Tools []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	} `json:"tools"`
+	Messages []struct {
+		Role    string `json:"role"`
+		Content any    `json:"content"`
+	} `json:"messages"`
+}
+
+// Auto uses the same endpoint for review. Ask the ACP client for approval
+// without advancing the task model's scripted conversation.
+func (r mcpModelRequest) answerReview(w http.ResponseWriter) bool {
+	if len(r.Messages) != 2 || r.Messages[0].Role != "system" || r.Messages[0].Content != permissionreview.Instruction {
+		return false
+	}
+	const verdict = `[{"id":"1","decision":"ASK","reason":"uncertain"}]`
+	w.Header().Set("Content-Type", "text/event-stream")
+	fmt.Fprintf(w, "data: {\"id\":\"review\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", verdict)
+	return true
+}
+
 func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 	bin := acpExecutable(t)
 	fixture, err := os.Executable()
@@ -58,16 +83,11 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
 	var names [][]string
+	var reviews atomic.Int32
+	const secret = "client-mcp-private-credential-583193"
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
-		var body struct {
-			Tools []struct {
-				Function struct {
-					Name string `json:"name"`
-				} `json:"function"`
-			} `json:"tools"`
-			Model string `json:"model"`
-		}
+		var body mcpModelRequest
 		var raw json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			t.Error(err)
@@ -75,6 +95,13 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 		}
 		if err := json.Unmarshal(raw, &body); err != nil {
 			t.Error(err)
+			return
+		}
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Error("credentials entered model context")
+		}
+		if body.answerReview(w) {
+			reviews.Add(1)
 			return
 		}
 		var toolNames []string
@@ -107,7 +134,6 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 	defer provider.Close()
 	state, cwd := t.TempDir(), t.TempDir()
 	effect := filepath.Join(cwd, "remote-effect.txt")
-	const secret = "client-mcp-private-credential-583193"
 	p := launch(t, bin, state, provider.URL+"/v1", "--mcp-allow-command", fixture, "--allow-model", "alternate-fixture")
 	var approvals int
 	p.permission = func(raw json.RawMessage) string {
@@ -145,8 +171,8 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 	p.stop(t)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 {
-		t.Fatalf("calls=%d", len(calls))
+	if len(calls) != 4 || reviews.Load() != 1 {
+		t.Fatalf("task calls=%d reviews=%d", len(calls), reviews.Load())
 	}
 	for _, list := range names[2:] {
 		for _, name := range list {
@@ -161,11 +187,6 @@ func TestACPExecutableClientMCPPermissionConfigAndRelease(t *testing.T) {
 	for _, raw := range p.updates {
 		if bytes.Contains(raw, []byte(secret)) {
 			t.Fatal("credentials entered ACP updates")
-		}
-	}
-	for _, raw := range calls {
-		if strings.Contains(raw, secret) {
-			t.Fatal("credentials entered model context")
 		}
 	}
 	if strings.Contains(p.diagnostics.String(), secret) {
@@ -198,18 +219,19 @@ func TestACPExecutableMCPImageImportedBeforeModelHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	const picture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII="
-	var calls atomic.Int32
+	var calls, reviews atomic.Int32
 	var hydrated atomic.Bool
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Tools []struct {
-				Function struct {
-					Name string `json:"name"`
-				} `json:"function"`
-			} `json:"tools"`
-		}
+		var request mcpModelRequest
 		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &request)
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.answerReview(w) {
+			reviews.Add(1)
+			return
+		}
 		call := calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if call == 1 {
@@ -246,8 +268,8 @@ func TestACPExecutableMCPImageImportedBeforeModelHistory(t *testing.T) {
 	}
 	p.request(t, "session/prompt", map[string]any{"sessionId": session.ID, "prompt": []any{map[string]string{"type": "text", "text": "Show the MCP picture"}}})
 	p.stop(t)
-	if calls.Load() != 2 || !hydrated.Load() {
-		t.Fatalf("MCP image did not reach model as hydrated content: calls=%d hydrated=%v", calls.Load(), hydrated.Load())
+	if calls.Load() != 2 || reviews.Load() != 1 || !hydrated.Load() {
+		t.Fatalf("MCP image history: task calls=%d reviews=%d hydrated=%v", calls.Load(), reviews.Load(), hydrated.Load())
 	}
 	if err := filepath.WalkDir(state, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {

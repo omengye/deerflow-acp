@@ -150,17 +150,28 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 			return harness.RejectOnce, nil, err
 		}
 	}
-	action := permissionAction(s.PermissionRules, x, p)
+	action, rule := permissionMatch(s.PermissionRules, x, p)
+	if choice, _ := ctx.Value(auditChoiceKey{}).(*auditChoice); choice != nil && rule != nil {
+		choice.rule = rule.ID
+	}
 	if x.TeamControlled() {
 		// Forward risk even in Full Access. The coordinator can tighten the
 		// ceiling mid-run and must decide against its current, verified scope.
 		p.Risk = harness.TeamToolRisk(p, x.CWD, action)
+		if x.Team != nil && x.Team.PermissionCeiling == harness.ApprovalAuto && p.Risk == harness.RiskHigh && action != harness.PermissionActionAsk && action != harness.PermissionActionDeny {
+			verdict, err := s.Reviews.previous(ctx, x, p)
+			if err != nil {
+				return harness.RejectOnce, nil, err
+			}
+			p.ReviewDecision = verdict
+		}
 		p.TeamCanRemember = p.TrustedBuiltin && p.ExternalACPParentID == "" && canRememberCall(x, p, action)
 	}
 	policy := permissionPolicyForAction(s.PermissionMode, action, x, p)
 	var remember *pendingPermission
 	var workspace *workspacePermission
 	decision := policy.decision
+	pickAudit(ctx, auditPolicyRoute(x, decision))
 	p.CanRefreshSecrets, p.CanRememberWorkspace = false, false
 	var bindings map[string]string
 	if decision == "" && !policy.cacheable {
@@ -187,6 +198,7 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 		s.mu.Unlock()
 		if found {
 			decision = choice.decision
+			pickAudit(ctx, "session_grant")
 		} else {
 			remember = &pendingPermission{session: key}
 			if approve != nil || x.AutomationScope != "" {
@@ -204,6 +216,7 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 					// Do not copy this into the connection cache. A revocation
 					// must take effect on the next call in every open session.
 					remember = nil
+					pickAudit(ctx, "workspace_grant")
 					decision = harness.AllowAlways
 					if p.CanRefreshSecrets {
 						decision = harness.AllowSecretRefresh

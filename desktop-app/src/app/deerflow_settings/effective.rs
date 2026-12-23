@@ -58,6 +58,14 @@ pub(super) fn read(status: &Value) -> Vec<Row> {
             Section::Tools,
             true,
         ),
+        ("/runtime/permission_audit_retention_days",crate::i18n::label("deerflow.audit.days"),Section::Audit,false),
+        ("/runtime/permission_audit_max_records",crate::i18n::label("deerflow.audit.max"),Section::Audit,false),
+        (
+            "/runtime/permission_review_model",
+            crate::i18n::label("deerflow.tools.review_model"),
+            Section::Tools,
+            true,
+        ),
         (
             "/runtime/tool_allowlist",
             crate::i18n::label("deerflow.tools.allowlist"),

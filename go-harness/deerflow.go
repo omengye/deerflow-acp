@@ -107,6 +107,11 @@ type Config struct {
 	// PermissionRules layers fine-grained Deny > Ask > Allow rules over
 	// PermissionMode (matching tools, MCP origins, command prefix/regex, paths).
 	PermissionRules harness.PermissionRuleSet
+	// PermissionReviewModel is the optional settings name. PermissionReviewChoice
+	// is the host-resolved catalog key, pinned independently of session models.
+	PermissionAudit        harness.PermissionAuditPolicy
+	PermissionReviewModel  string
+	PermissionReviewChoice string
 	// BackgroundWorkers bounds concurrent native background attempts. Zero uses
 	// four workers. Native Eino sessions expose delegation when subagents are on.
 	BackgroundWorkers int
@@ -228,6 +233,7 @@ type Client struct {
 	budgets           *budgetledger.Ledger
 	background        *backgroundHost
 	retention         harness.RetentionPolicy
+	audit             *hr.AuditMaintenance
 	lock              *flock.Flock
 	owner             string
 	dataDir           string
@@ -258,6 +264,10 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	}
 	if cfg.MaxActiveRuns < 1 || cfg.MaxActiveRuns > 128 || cfg.QueueTimeout < 0 || cfg.QueueTimeout > harness.MaxExecutionTimeoutSeconds*time.Second {
 		return nil, fmt.Errorf("%w: invalid run queue limits", harness.ErrInvalidInput)
+	}
+	cfg.PermissionAudit = cfg.PermissionAudit.Defaults()
+	if err := cfg.PermissionAudit.Validate(); err != nil {
+		return nil, err
 	}
 	if err := cfg.PermissionMode.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
@@ -821,6 +831,13 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.TeamWebStatus = func() map[string]string { return teamWebStatus(cfg) }
 	service.PermissionMode = cfg.PermissionMode
 	service.PermissionRules = slices.Clone(cfg.PermissionRules)
+	if cfg.Engine == nil {
+		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(cfg))
+		if err != nil {
+			return nil, err
+		}
+		service.Reviews = hr.NewPermissionReviews(business, reviewer)
+	}
 	service.CredentialVault = cfg.secretVault
 	if len(cfg.ACPAgents) > 0 {
 		service.ExternalPromptPending = func(ctx context.Context, owner, sessionID, agent string) (harness.ExternalPromptState, error) {
@@ -837,6 +854,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.MemoryAsync = cfg.MemorySingleUser
 	service.MemoryGlobalID = cfg.memoryGlobalID
 	service.Resources = manager
+	service.CheckExecutionResources = executionResourceChecker(manager)
 	service.Media, service.Assets = cfg.Media, assetStore
 	service.Settings = hr.ConfigSettings{Models: append([]harness.ConfigValue(nil), cfg.Models...), ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, EnableSubagents: !cfg.DisableSubagents, DefaultSubagents: !cfg.DisableSubagents}
 	var nativeEngine *einoengine.Engine
@@ -903,6 +921,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if cfg.MemoryEmbeddingURL != "" && (cfg.MemoryEnabled == nil || *cfg.MemoryEnabled) {
 		client.startMemoryIndexWorker()
 	}
+	client.audit = business.StartAuditMaintenance(cfg.PermissionAudit)
 	return client, nil
 }
 
@@ -988,6 +1007,24 @@ func (c *Client) TeamCatalogRevision() string {
 	return hr.RoleCatalogRevision(c.TeamRoleRevisions())
 }
 
+func permissionReviewRoute(cfg Config) harness.ModelRoute {
+	name := cfg.PermissionReviewChoice
+	if name == "" {
+		name = cfg.PermissionReviewModel
+	}
+	if name == "" {
+		name = cfg.Model
+	}
+	if route, ok := cfg.ModelRoutes[name]; ok {
+		return route
+	}
+	if name != cfg.Model && !slices.ContainsFunc(cfg.Models, func(choice harness.ConfigValue) bool { return choice.Value == name }) {
+		// Never send a misspelled route to the primary provider.
+		return harness.ModelRoute{}
+	}
+	return harness.ModelRoute{ProviderOwnsKey: cfg.ProviderOwnsKey, Provider: cfg.Provider, API: cfg.API, Model: name, BaseURL: cfg.BaseURL, APIKey: cfg.APIKey, OutputTokenParameter: cfg.OutputTokenParameter, Network: cfg.Network}
+}
+
 // ReloadModels validates and atomically applies updated model catalog settings
 // without draining or interrupting active runs.
 func (c *Client) ReloadModels(ctx context.Context, next Config) error {
@@ -999,6 +1036,10 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	c.manageMu.Lock()
 	defer c.manageMu.Unlock()
 
+	next.PermissionAudit = next.PermissionAudit.Defaults()
+	if err := next.PermissionAudit.Validate(); err != nil {
+		return err
+	}
 	if next.ContextWindow < 0 || next.ContextWindow > 1<<30 {
 		return fmt.Errorf("%w: context window must be 0..2^30", harness.ErrInvalidInput)
 	}
@@ -1070,6 +1111,11 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	}
 
 	if c.engine != nil {
+		next.Network = c.baseCfg.Network
+		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(next))
+		if err != nil {
+			return err
+		}
 		einoCfg := einoengine.Config{
 			ProviderOwnsKey:       next.ProviderOwnsKey,
 			API:                   next.API,
@@ -1094,6 +1140,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		if err := c.engine.ReloadModels(ctx, einoCfg); err != nil {
 			return err
 		}
+		c.service.Reviews.Reload(reviewer)
 	}
 
 	c.baseCfg.ProviderOwnsKey = next.ProviderOwnsKey
@@ -1102,6 +1149,10 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	c.baseCfg.APIKey = next.APIKey
 	c.baseCfg.BaseURL = next.BaseURL
 	c.baseCfg.Model = next.Model
+	c.baseCfg.PermissionAudit = next.PermissionAudit
+	c.audit.Update(next.PermissionAudit)
+	c.baseCfg.PermissionReviewModel = next.PermissionReviewModel
+	c.baseCfg.PermissionReviewChoice = next.PermissionReviewChoice
 	c.baseCfg.OutputTokenParameter = next.OutputTokenParameter
 	c.baseCfg.ModelRoutes = routes
 	c.baseCfg.ModelReasoningEfforts = efforts
@@ -1281,6 +1332,7 @@ func (c *Client) Close() error {
 		agents = append(agents, a)
 	}
 	c.mu.Unlock()
+	c.audit.Stop()
 	if c.scheduler != nil {
 		c.scheduler.Stop()
 	}

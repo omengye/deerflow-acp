@@ -19,7 +19,7 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 	command := strings.Fields(strings.TrimSpace(prompt))
 	if len(command) > 0 {
 		switch command[0] {
-		case "/status", "/resume", "/approve", "/deny", "/stop":
+		case "/status", "/resume", "/review", "/approve", "/deny", "/stop":
 			return c.channelExecutionCommand(ctx, existing, workspace, command, approval)
 		}
 	}
@@ -61,9 +61,7 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 			}
 		}
 	}
-	if summary := tools.finish(ctx, execution); summary != "" {
-		out.Text = summary + "\n\n" + out.Text
-	}
+	out.Text = tools.finish(ctx, execution, out.Text)
 	return out, err
 }
 
@@ -101,18 +99,27 @@ func (t *channelTools) observe(ctx context.Context, e harness.RunEvent) error {
 	return nil
 }
 
-func (t *channelTools) finish(ctx context.Context, state *harness.ExecutionState) string {
+func (t *channelTools) finish(ctx context.Context, state *harness.ExecutionState, answer string) string {
 	if state != nil {
 		for _, pending := range state.WaitingInputs {
+			// Model prose can repeat private arguments or imitate approval
+			// commands. Keep the notice and tool summary host-authored.
+			if channels.IsCommandTool(pending.ToolName) {
+				answer = ""
+			}
 			channels.PublishToolProgress(ctx, channelproto.ToolProgress{
 				RunID: state.RunID, ToolCallID: pending.ToolCallID, ToolName: channelToolDescription(pending.ToolName), Phase: "end", Status: "blocked",
 			})
 		}
 	}
 	if channels.FinishFeedback(ctx) {
-		return ""
+		return answer
 	}
-	return t.summary(state)
+	summary := t.summary(state)
+	if summary == "" || answer == "" {
+		return summary + answer
+	}
+	return summary + "\n\n" + answer
 }
 
 func (t *channelTools) summary(state *harness.ExecutionState) string {
@@ -152,8 +159,10 @@ func channelToolDescription(name string) string {
 		"skill": "加载 Skill", "skill_inspect": "检查 Skill 信息",
 		"read_skill_file": "读取 Skill 文件", "list_skill_files": "列出 Skill 文件",
 		"list_directory": "列出目录", "read_file": "读取文件",
+		"read_tool_output": "读取工具输出", "execute": "执行终端命令",
 		"write_file": "写入文件", "edit_file": "编辑文件",
-		"web_fetch": "访问网页或网络接口", "web_search": "搜索网页",
+		"present_files": "提交结果文件",
+		"web_fetch":     "访问网页或网络接口", "web_search": "搜索网页",
 		"bash": "执行终端命令", "shell": "执行终端命令", "execute_command": "执行终端命令",
 		"ask_clarification": "请求补充信息", "task": "执行子任务",
 		"skill_edit":    "修改已安装的 Skill",

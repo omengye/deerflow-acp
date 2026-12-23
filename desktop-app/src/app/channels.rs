@@ -294,6 +294,7 @@ fn channel_view_changed(previous: &Value, next: &Value) -> bool {
         "error",
         "legacy_policy",
         "approval",
+        "command_review",
         "full_access_authorized",
     ]
     .iter()
@@ -492,7 +493,11 @@ impl Waku {
         } else {
             s.reset_detail(cx);
             self.settings_scroll.set_offset(s.list_scroll);
-            window.focus(&s.list.focus, cx);
+            if window.last_input_was_keyboard() {
+                window.focus(&s.list.focus, cx);
+            } else {
+                window.focus(&self.settings_focus, cx);
+            }
             self.channel_dispatch(
                 json!({"operation":"channel.list"}),
                 ChannelRequestMode::Poll,
@@ -1004,6 +1009,9 @@ impl Waku {
     }
 
     fn channel_open_session(&mut self, entry: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_deerflow_history_session(entry,false,window,cx);
+    }
+    pub(super) fn open_deerflow_history_session(&mut self,entry:Value,audit:bool,window:&mut Window,cx:&mut Context<Self>){
         if self.channel_settings.opening_session {
             return;
         }
@@ -1041,7 +1049,8 @@ impl Waku {
             .provider_session_history(summary.cursor.clone(), summary.cwd.clone());
         let handle = window.window_handle();
         let selected = self.channel_settings.selected.clone();
-        let mode = self.channel_settings.current()["approval"]
+        let current = self.channel_settings.current();
+        let mode = if audit { &entry["approval"] } else { &current["approval"] }
             .as_str()
             .and_then(RuntimeMode::from_deerflow_approval)
             .unwrap_or_default();
@@ -1051,11 +1060,14 @@ impl Waku {
                 let _ = this.update(cx, |this, cx| {
                     this.channel_settings.opening_session = false;
                     cx.notify();
-                    if this.settings_page != Some(SettingsPage::Channels)
-                        || this.channel_settings.selected != selected
-                    {
-                        return;
-                    }
+                    let still_open = if audit {
+                        this.settings_page == Some(SettingsPage::DeerFlowAdvanced)
+                            && this.audit_settings_active()
+                            && !this.has_unsaved_deerflow_settings()
+                    } else {
+                        this.settings_page == Some(SettingsPage::Channels) && this.channel_settings.selected == selected
+                    };
+                    if !still_open { return; }
                     match result {
                         Ok(history) => {
                             let existing = this.state.sessions.iter().any(|session| {
@@ -1066,6 +1078,9 @@ impl Waku {
                                 session.runtime_mode = mode;
                             }
                             this.open_deerflow_tasks(cx);
+                        }
+                        Err(_) if audit => {
+                            this.audit_target_error(cx);
                         }
                         Err(e) => {
                             this.channel_settings.error = Some(e.to_string());
@@ -1322,7 +1337,7 @@ mod tests {
     #[test]
     fn permission_changes_are_visible() {
         let previous = status();
-        for key in ["approval", "full_access_authorized"] {
+        for key in ["approval", "command_review", "full_access_authorized"] {
             let mut next = previous.clone();
             next[key] = json!("changed");
             assert!(channel_view_changed(&previous, &next));

@@ -189,6 +189,7 @@ func (m *modelLifecycle) WrapModel(_ context.Context, inner model.BaseModel[*sch
 }
 
 type trackedModel struct {
+	permissionReview    bool
 	outputLimits        harness.ModelOutputLimits
 	contextWindow       int
 	compactionThreshold int64
@@ -241,7 +242,9 @@ func (m *trackedModel) Generate(ctx context.Context, input []*schema.Message, op
 }
 
 func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (result *schema.Message, resultErr error) {
-	input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
+	if !m.permissionReview {
+		input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
+	}
 	opts = roleModelOptions(m.settings, opts)
 	ctx, finish, err := m.io.beginEffect(ctx)
 	if err != nil {

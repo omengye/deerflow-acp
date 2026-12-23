@@ -31,6 +31,12 @@ local_acp:
   run_timeout_seconds: 0
   # New sessions use ask, auto or full_access. Explicit restrictions still apply.
   permission_mode: auto
+  # Auto reviews uncertain tool calls with an independent, tool-free request.
+  # Empty inherits default_model, even when a task selects a different model.
+  permission_review_model: ""
+  # Local permission log for every task source. Applies without a restart.
+  permission_audit_retention_days: 7  # 1-30 days
+  permission_audit_max_records: 10000  # 1-100000 entries
   # Optional fine-grained Deny > Ask > Allow rules layered over permission_mode.
   # Supports tool (exact, wildcard, or mcp:<server>/<tool>), command_prefix,
   # command_pattern (RE2 regex), and path_pattern (glob).

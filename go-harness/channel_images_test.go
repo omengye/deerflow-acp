@@ -53,17 +53,17 @@ func TestChannelImageCollectionUsesOnlyCurrentCommittedOutputs(t *testing.T) {
 				event.Kind, event.Text = "text_delta", "![](C:/private/photo.png)"
 				want = 0
 			}
-			collector := channelImages{session: "session"}
+			collector := channelAttachments{session: "session"}
 			collector.observe(event)
 			collector.observe(event)
 			var out automation.Outcome
 			collector.finish(&out)
-			if len(out.Images) != want {
-				t.Fatal("missing image or duplicate/leak", out.Images)
+			if len(out.Attachments) != want {
+				t.Fatal("missing image or duplicate/leak", out.Attachments)
 			}
 		})
 	}
-	collector := channelImages{session: "session"}
+	collector := channelAttachments{session: "session"}
 	for n := 0; n < channelproto.MaxReplyImages+2; n++ {
 		copyRef := ref
 		copyRef.ID, copyRef.SHA256 = fmt.Sprint(n), fmt.Sprint(n)
@@ -73,8 +73,45 @@ func TestChannelImageCollectionUsesOnlyCurrentCommittedOutputs(t *testing.T) {
 	}
 	var out automation.Outcome
 	collector.finish(&out)
-	if len(out.Images) != channelproto.MaxReplyImages || !strings.Contains(out.Text, "数量超过") {
+	if len(out.Attachments) != channelproto.MaxReplyImages || !strings.Contains(out.Text, "数量超过") {
 		t.Fatal("unbounded or silently truncated images")
+	}
+}
+
+func TestChannelFilesRequireExplicitPublication(t *testing.T) {
+	ref := harness.AssetRef{ID: "one", SessionID: "session", Name: "one.pdf", SHA256: "same-digest", Size: 42, MimeType: "application/pdf", Kind: harness.AssetArtifact}
+	event := harness.RunEvent{SessionID: ref.SessionID, Kind: "tool_end", ToolName: "present_files", Status: "completed", Content: []harness.Content{{Type: "resource_link", Asset: &ref}}}
+	collector := channelAttachments{session: ref.SessionID}
+	for _, change := range []func(*harness.RunEvent){
+		func(e *harness.RunEvent) { e.Kind, e.Text = "text_delta", harness.AssetURI(ref) },
+		func(e *harness.RunEvent) { e.Kind = "image_delta" },
+		func(e *harness.RunEvent) { e.Kind = "tool_update" },
+		func(e *harness.RunEvent) { e.Status = "failed" },
+		func(e *harness.RunEvent) { e.ToolName = "read_file" },
+		func(e *harness.RunEvent) { e.SessionID = "other" },
+		func(e *harness.RunEvent) { e.Content[0].Asset.SessionID = "other" },
+		func(e *harness.RunEvent) { e.Content[0].Asset.Kind = harness.AssetFile },
+		func(e *harness.RunEvent) { e.Content[0].Asset.Kind = harness.AssetToolOutput },
+		func(e *harness.RunEvent) { e.Content[0].Asset = nil },
+	} {
+		e, other := event, ref
+		e.Content = []harness.Content{{Type: "resource_link", Asset: &other}}
+		change(&e)
+		collector.observe(e)
+	}
+	var out automation.Outcome
+	collector.finish(&out)
+	if len(out.Attachments) != 0 {
+		t.Fatal("a path, an input or an unpublished result escaped", out.Attachments)
+	}
+	collector.observe(event)
+	ref.ID = "duplicate"
+	collector.observe(event)
+	ref.ID, ref.Name = "two", "two.pdf"
+	collector.observe(event)
+	collector.finish(&out)
+	if len(out.Attachments) != 2 || out.Attachments[0].ID != "one" || out.Attachments[1].ID != "two" {
+		t.Fatal("expected distinct named outputs in publication order", out.Attachments)
 	}
 }
 
@@ -130,16 +167,16 @@ func TestChannelGeneratedImageThroughRuntimeAndStdioPlugin(t *testing.T) {
 	if err := json.Unmarshal(raw, &ref); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.channelImage(t.Context(), ref.SessionID, t.TempDir(), ref); err == nil {
+	if _, err := c.channelAttachmentPath(t.Context(), ref.SessionID, t.TempDir(), ref); err == nil {
 		t.Fatal("cross-workspace image was authorized")
 	}
-	if _, err := c.channelImage(t.Context(), "another-session", workspace, ref); err == nil {
+	if _, err := c.channelAttachmentPath(t.Context(), "another-session", workspace, ref); err == nil {
 		t.Fatal("cross-session image was authorized")
 	}
 	if err := os.WriteFile(sent.Image.Path, []byte("mutated"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.channelImage(t.Context(), ref.SessionID, workspace, ref); err == nil {
+	if _, err := c.channelAttachmentPath(t.Context(), ref.SessionID, workspace, ref); err == nil {
 		t.Fatal("modified snapshot was authorized")
 	}
 }
@@ -154,6 +191,12 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			// A synthetic MP3-sized artifact is larger than the entire RPC frame.
+			audio := bytes.Repeat([]byte("ID3x"), 2595057)
+			filePath := filepath.Join(filepath.Dir(path), "测试 音频.mp3")
+			if err := os.WriteFile(filePath, audio, 0600); err != nil {
 				t.Fatal(err)
 			}
 			var calls atomic.Int32
@@ -172,11 +215,14 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 						if err := os.WriteFile(path, []byte("modified source"), 0600); err != nil {
 							t.Error(err)
 						}
+						if err := os.WriteFile(filePath, []byte("modified audio"), 0600); err != nil {
+							t.Error(err)
+						}
 						skillToolResponse(w, req.Stream, "", "", "drawing ready")
 						return
 					}
 				}
-				skillToolResponse(w, req.Stream, "present_files", `{"paths":[".deerflow/outputs/drawing.png"]}`, "")
+				skillToolResponse(w, req.Stream, "present_files", `{"paths":[".deerflow/outputs/drawing.png","测试 音频.mp3"]}`, "")
 			}))
 			defer provider.Close()
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true, PermissionMode: harness.PermissionModeFullAccess}
@@ -189,14 +235,16 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 			}
 			defer c.Close()
 			setupNativeFeedbackFixture(t, c, workspace, dir, "summary")
-			if !resume {
-				status, err := c.channels.Status(t.Context(), "native-test")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err = c.channels.SetPermissions(t.Context(), "native-test", status.(map[string]any)["revision"].(int64), harness.ApprovalFullAccess); err != nil {
-					t.Fatal(err)
-				}
+			status, err := c.channels.Status(t.Context(), "native-test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			binding := status.(map[string]any)
+			if binding["approval"] != harness.ApprovalAuto || binding["full_access_authorized"] != false {
+				t.Fatalf("new binding inherited global permission %s", cfg.PermissionMode)
+			}
+			if _, err = c.channels.SetPermissions(t.Context(), "native-test", binding["revision"].(int64), string(cfg.PermissionMode)); err != nil {
+				t.Fatal(err)
 			}
 			putFeedbackMessage(t, dir, 1, "present the drawing")
 			n := 1
@@ -234,7 +282,8 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 				// Elevating the channel must not retroactively approve a waiting request.
 				reply := feedbackReply(t, dir, n)
 				images, err := filepath.Glob(filepath.Join(dir, "image-*.json"))
-				if err != nil || len(images) != 0 || calls.Load() != 1 || !strings.Contains(reply.Text, "waiting_input") {
+				files, fileErr := filepath.Glob(filepath.Join(dir, "file-*.json"))
+				if err != nil || len(images) != 0 || fileErr != nil || len(files) != 0 || calls.Load() != 1 || !strings.Contains(reply.Text, "waiting_input") {
 					t.Fatal("unexpected retroactive approval", reply.Text, calls.Load(), images, err)
 				}
 				return
@@ -246,6 +295,29 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 			var sent channelproto.Send
 			if json.Unmarshal(body, &sent) != nil || sent.Image == nil || sent.Image.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) {
 				t.Fatal("present_files snapshot missing")
+			}
+			body = waitFeedbackFile(t, dir, fmt.Sprintf("file-%d-*.json", n), func([]byte) bool { return true })
+			var fileSend channelproto.Send
+			if len(body) >= channelproto.MaxFrame || json.Unmarshal(body, &fileSend) != nil || fileSend.File == nil ||
+				fileSend.File.Name != filepath.Base(filePath) || fileSend.File.Size != int64(len(audio)) ||
+				fileSend.File.SHA256 != fmt.Sprintf("%x", sha256.Sum256(audio)) || fileSend.File.Path == filePath ||
+				!strings.HasSuffix(fileSend.Key, "-file-1") || fileSend.Message.ID != sent.Message.ID {
+				t.Fatal("published file did not reach the original chat as a separate immutable snapshot")
+			}
+			var raw []byte
+			if err := c.store.DB().QueryRow(`SELECT asset FROM harness_channel_images WHERE id='1' AND position=1`).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var ref harness.AssetRef
+			if err := json.Unmarshal(raw, &ref); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.channelAttachmentPath(t.Context(), ref.SessionID, t.TempDir(), ref); err == nil {
+				t.Fatal("attachment crossed workspaces")
+			}
+			ref.Name = "changed.mp3"
+			if _, err := c.channelAttachmentPath(t.Context(), ref.SessionID, workspace, ref); err == nil {
+				t.Fatal("altered metadata was accepted")
 			}
 			if calls.Load() != 2 {
 				t.Fatal("unexpected model replay", calls.Load())

@@ -26,13 +26,12 @@ import (
 )
 
 type Config struct {
-	Ceiling    string            `json:"ceiling,omitempty"`
-	ReadOnly   bool              `json:"read_only,omitempty"`
-	Enabled    bool              `json:"enabled"`
-	Workspace  string            `json:"workspace"`
-	Options    map[string]string `json:"options,omitempty"`
-	Approval   string            `json:"approval,omitempty"`
-	FullAccess *FullAccessGrant  `json:"full_access,omitempty"`
+	CommandReview bool              `json:"command_review,omitempty"`
+	Enabled       bool              `json:"enabled"`
+	Workspace     string            `json:"workspace"`
+	Options       map[string]string `json:"options,omitempty"`
+	Approval      string            `json:"approval,omitempty"`
+	FullAccess    *FullAccessGrant  `json:"full_access,omitempty"`
 	// Feishu compares the platform's message creation time with this durable
 	// boundary so a redelivery cannot cross a binding or workspace change.
 	ActiveSinceMS int64 `json:"active_since_ms,omitempty"`
@@ -40,8 +39,7 @@ type Config struct {
 	// scheduled notifications without advancing on simple enable/disable toggles.
 	BindingEpoch int64 `json:"binding_epoch,omitempty"`
 	// Legacy policy is preserved on migration, but never editable by plugins.
-	LegacyAllowed  []string `json:"legacy_allowed,omitempty"`
-	LegacyApproval string   `json:"legacy_approval,omitempty"`
+	LegacyAllowed []string `json:"legacy_allowed,omitempty"`
 }
 
 func (c Config) bindingEpoch() int64 {
@@ -89,16 +87,15 @@ func feishuNowMS(i *instance) int64 {
 }
 
 type Manager struct {
-	DefaultApproval harness.PermissionMode
-	db              *sql.DB
-	run             Runner
-	mu              sync.Mutex
-	items           map[string]*instance
-	closed          bool
-	start           func(context.Context, Manifest) (transport, channelproto.Descriptor, error)
-	// ResolveImage authorizes a durable asset for this session/workspace and
+	db     *sql.DB
+	run    Runner
+	mu     sync.Mutex
+	items  map[string]*instance
+	closed bool
+	start  func(context.Context, Manifest) (transport, channelproto.Descriptor, error)
+	// ResolveAttachment authorizes a durable asset for this session/workspace and
 	// returns its verified local snapshot. Set before starting workers.
-	ResolveImage func(context.Context, string, string, harness.AssetRef) (channelproto.Image, error)
+	ResolveAttachment func(context.Context, string, string, harness.AssetRef) (string, error)
 	// Continue inspects an already accepted run. A nil outcome is still pending.
 	Continue func(context.Context, Dispatch, TaskWait) (*automation.Outcome, error)
 }
@@ -447,9 +444,13 @@ func (m *Manager) status(ctx context.Context, i *instance) (any, error) {
 		}
 	}
 	authenticated := len(i.auth.Secret) > 0
-	permissions := ApprovalLabel(effectiveApproval(i.cfg, i.auth))
+	approval := effectiveApproval(i.cfg, i.auth)
 	bound := authenticated && (i.auth.Owner != "" || len(i.cfg.LegacyAllowed) > 0)
-	return map[string]any{"id": i.id, "descriptor": i.manifest.Descriptor, "enabled": i.cfg.Enabled, "workspace": i.cfg.Workspace, "options": options, "revision": i.revision, "authenticated": authenticated, "bound": bound, "connected": i.cfg.Enabled && i.connected, "account": i.auth.Account, "owner": i.auth.Owner, "phase": phase, "last_success": i.lastSuccess, "error": i.lastError, "queued": queued, "unknown": unknown, "legacy_policy": len(i.cfg.LegacyAllowed) > 0 || i.cfg.LegacyApproval != "", "permissions": permissions, "approval": selectedApproval(i.cfg, i.auth), "read_only": i.cfg.ReadOnly || i.cfg.LegacyApproval != "", "approval_ceiling": ceiling(i.cfg, i.auth), "full_access_authorized": fullAccessAuthorized(i.cfg, i.auth)}, nil
+	status := map[string]any{"id": i.id, "descriptor": i.manifest.Descriptor, "enabled": i.cfg.Enabled, "workspace": i.cfg.Workspace, "options": options, "revision": i.revision, "authenticated": authenticated, "bound": bound, "connected": i.cfg.Enabled && i.connected, "account": i.auth.Account, "owner": i.auth.Owner, "phase": phase, "last_success": i.lastSuccess, "error": i.lastError, "queued": queued, "unknown": unknown, "legacy_policy": len(i.cfg.LegacyAllowed) > 0, "permissions": ApprovalLabel(approval), "approval": approval, "full_access_authorized": fullAccessAuthorized(i.cfg, i.auth)}
+	if i.supportsCommandReview() {
+		status["command_review"] = i.cfg.CommandReview
+	}
+	return status, nil
 }
 func (m *Manager) Configure(ctx context.Context, id string, revision int64, workspace string, options map[string]string, enabled bool) (any, error) {
 	i, err := m.get(id)
@@ -531,7 +532,7 @@ func (m *Manager) Configure(ctx context.Context, id string, revision int64, work
 		}
 	}
 	if oldWorkspace != workspace {
-		m.resetApproval(&i.cfg)
+		resetApproval(&i.cfg)
 	}
 	i.cfg.Options = next
 	i.revision++
@@ -687,8 +688,7 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 		i.pairCode = ""
 		i.cfg.Enabled = false
 		i.cfg.LegacyAllowed = nil
-		i.cfg.LegacyApproval = ""
-		m.resetApproval(&i.cfg)
+		resetApproval(&i.cfg)
 		i.revision++
 		tx, e := m.db.BeginTx(ctx, nil)
 		if e != nil {
@@ -801,15 +801,15 @@ func (m *Manager) LoginWithFields(ctx context.Context, id, operation, loginID, v
 			i.cfg.BindingEpoch = max(i.cfg.bindingEpoch()+1, nowMS)
 		}
 		if !refresh && !fullAccessAuthorized(i.cfg, i.auth) {
-			m.resetApproval(&i.cfg)
+			resetApproval(&i.cfg)
 			i.cfg.BindingEpoch = max(i.cfg.bindingEpoch()+1, time.Now().UnixMilli())
 		}
 		if !refresh {
 			i.cursor = ""
+			i.cfg.CommandReview = false
 		}
 		i.login = ""
 		i.cfg.LegacyAllowed = nil
-		i.cfg.LegacyApproval = ""
 		i.revision++
 		i.lastError = ""
 		tx, e := m.db.BeginTx(ctx, nil)

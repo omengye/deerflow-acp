@@ -2,6 +2,11 @@ package deerflow
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 )
@@ -9,6 +14,46 @@ import (
 func (c *Client) managementPermissions(ctx context.Context, request localhost.ManagementRequest) (any, error) {
 	result := map[string]any{}
 	switch request.Operation {
+	case "permissions.audit.target":
+		run, err := managementID(request.Fields, "run_id")
+		if err != nil || len(request.Fields) != 2 {
+			return nil, managementInvalid("audit target requires run_id")
+		}
+		session, err := c.service.Store.PermissionAuditSession(ctx, run)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"session_id": session.ID, "workspace": session.CWD, "title": session.Title, "approval": session.ApprovalMode, "created_ms": session.CreatedAt.UnixMilli(), "updated_ms": session.UpdatedAt.UnixMilli(), "team": session.TeamControlled()}, nil
+	case "permissions.audit.list":
+		fields := map[string]json.RawMessage{}
+		for k, v := range request.Fields {
+			switch k {
+			case "operation":
+				continue
+			case "days", "ai_only", "before", "source", "decision":
+				fields[k] = v
+			default:
+				return nil, managementInvalid("unknown permission audit filter")
+			}
+		}
+		var f hr.AuditFilter
+		b, err := json.Marshal(fields)
+		if err != nil || json.Unmarshal(b, &f) != nil {
+			return nil, managementInvalid("invalid permission audit filter")
+		}
+		page, err := c.service.Store.PermissionAuditPage(ctx, f, c.audit.Policy())
+		if errors.Is(err, harness.ErrInvalidInput) {
+			return nil, managementInvalid("invalid permission audit filter")
+		}
+		return page, err
+	case "permissions.audit.cleanup", "permissions.audit.clear":
+		clear := request.Operation == "permissions.audit.clear"
+		var confirmed bool
+		if clear && (len(request.Fields) != 2 || json.Unmarshal(request.Fields["confirm"], &confirmed) != nil || !confirmed) || !clear && len(request.Fields) != 1 {
+			return nil, managementInvalid("clearing audit history requires explicit confirmation")
+		}
+		removed, err := c.audit.Prune(ctx, clear)
+		return map[string]any{"removed": removed}, err
 	case "permissions.remembered.list":
 		if len(request.Fields) != 1 {
 			return nil, managementInvalid("permissions.remembered.list accepts only operation")
@@ -41,5 +86,6 @@ func (c *Client) managementPermissions(ctx context.Context, request localhost.Ma
 		return nil, err
 	}
 	result["rules"] = rules
+
 	return result, nil
 }

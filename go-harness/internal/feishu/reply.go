@@ -31,7 +31,13 @@ func (e *rejectedHTTP) Error() string { return e.reason.Error() }
 func (e *rejectedHTTP) Unwrap() error { return e.reason }
 
 func (t restTransport) Do(req *http.Request) (*http.Response, error) {
-	res, err := t.client.Do(req)
+	client := t.client
+	if strings.HasPrefix(req.Header.Get("Content-Type"), "multipart/form-data") {
+		// Keep short timeouts for token and message calls. Large uploads have
+		// their own budget and reuse the same transport and redirect policy.
+		client = &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect, Timeout: 90 * time.Second}
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +127,18 @@ func waitUntil(ctx context.Context, when time.Time) error {
 	}
 }
 
+func (p *Plugin) ensureToken(ctx context.Context) error {
+	if p.token != "" && time.Now().Before(p.tokenUntil) {
+		return nil
+	}
+	// A failed token request cannot have published a message.
+	err := p.verifyCredentials(ctx)
+	if errors.Is(err, errUnavailable) || errors.Is(err, errTokenInvalid) {
+		return channelproto.ErrSendRejected
+	}
+	return err
+}
+
 func (p *Plugin) reply(ctx context.Context, in channelproto.Send) error {
 	var to replyContext
 	if json.Unmarshal([]byte(in.Message.Context), &to) != nil || !identifier(to.Message, "om_") ||
@@ -128,31 +146,40 @@ func (p *Plugin) reply(ctx context.Context, in channelproto.Send) error {
 		to.Sender == "" || to.Sender != in.Message.Sender || to.Sender != in.Auth.Owner {
 		return channelproto.ErrReplyUnavailable
 	}
-	if in.Key == "" || strings.TrimSpace(in.Text) == "" {
+	if in.Key == "" || in.Message.Group {
+		return channelproto.ErrSendRejected
+	}
+	kind, field, value := "text", "text", in.Text
+	if in.File != nil || in.Image != nil {
+		if in.Text != "" || (in.File != nil && in.Image != nil) {
+			return channelproto.ErrSendRejected
+		}
+		// Validate the original reply destination before any bytes leave the
+		// machine. Reuse the returned key if the reply itself is rejected.
+		var err error
+		kind, value, err = p.upload(ctx, in)
+		if err != nil {
+			return err
+		}
+		field = kind + "_key"
+	} else if strings.TrimSpace(in.Text) == "" {
 		return channelproto.ErrSendRejected
 	}
 	// The 48-character uuid is stable throughout the host outbox item's lifetime.
 	sum := sha256.Sum256([]byte(p.bound.AppID + "\x00" + in.Key))
 	id := hex.EncodeToString(sum[:24])
-	content, err := json.Marshal(map[string]string{"text": in.Text})
+	content, err := json.Marshal(map[string]string{field: value})
 	if err != nil {
 		return err
 	}
-	body := larkim.NewReplyMessageReqBodyBuilder().MsgType("text").Content(string(content)).Uuid(id).Build()
+	body := larkim.NewReplyMessageReqBodyBuilder().MsgType(kind).Content(string(content)).Uuid(id).Build()
 	req := larkim.NewReplyMessageReqBuilder().MessageId(to.Message).Body(body).Build()
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := waitUntil(ctx, p.nextSend); err != nil {
 			return channelproto.ErrSendRejected
 		}
-		// Fetching a tenant token cannot publish a message. A failure here is
-		// definite even when the token endpoint's own response was lost.
-		if p.token == "" || !time.Now().Before(p.tokenUntil) {
-			if err := p.verifyCredentials(ctx); err != nil {
-				if errors.Is(err, errUnavailable) || errors.Is(err, errTokenInvalid) {
-					return channelproto.ErrSendRejected
-				}
-				return err
-			}
+		if err := p.ensureToken(ctx); err != nil {
+			return err
 		}
 		p.nextSend = time.Now().Add(200 * time.Millisecond)
 		header, err := p.sendOnce(ctx, req)

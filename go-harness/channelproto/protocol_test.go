@@ -44,6 +44,9 @@ func TestImageFailureWireCodeAndAuthPrecedence(t *testing.T) {
 		{ErrRateLimited, -32005},
 		{errors.Join(ErrInvalidCredentials, errors.New("private credential")), -32006},
 		{errors.Join(ErrSendRejected, errors.New("private policy")), -32007},
+		{errors.Join(ErrFileNotSent, errors.New("private path")), -32008},
+		{errors.Join(ErrFileNotSent, ErrAuthExpired), -32001},
+		{ErrUploadDenied, -32009},
 		{errors.New("send acknowledgement lost"), -32000},
 	} {
 		var out bytes.Buffer

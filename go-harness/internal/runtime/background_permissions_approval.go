@@ -186,6 +186,13 @@ func (s *BackgroundInteractionStore) CommitResumeTx(ctx context.Context, tx *sql
 			return harness.ErrExecutionConflict
 		}
 		seen[resume.GrantID] = true
+		p, _, _, readErr := readBackgroundIntent(ctx, tx, binding.TaskID, b.IntentID)
+		if readErr != nil {
+			return readErr
+		}
+		if err = auditGrantTx(ctx, tx, p, answers[b.IntentID].Decision, auditChoice{route: "human_review"}, "ready"); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO harness_background_permission_grants(id,task_id,attempt,intent_id,intent_version,decision,state,approved_by,task_version) VALUES(?,?,?,?,?,?,'ready',?,?)`, resume.GrantID, binding.TaskID, m.Attempt+1, b.IntentID, b.IntentVersion, answers[b.IntentID].Decision, actor.OwnerID, m.TaskVersion)
 		if err != nil {
 			return err

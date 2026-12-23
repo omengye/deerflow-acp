@@ -18,7 +18,9 @@ import (
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
+	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"github.com/tidwall/sjson"
 )
@@ -151,12 +153,14 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 	if !json.Valid(arguments) {
 		return errors.New("tool arguments are not valid JSON")
 	}
+	trace := &harness.PermissionTrace{Session: m.sink.request.Session, Route: "scope_restriction"}
 	if m.policy != nil && !m.policy.Allows(tc.Name) {
-		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
+		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied, trace)
 	}
 	request := m.requestFor(ctx, tc, arguments)
+	ctx = context.WithValue(ctx, permissionReviewKey{}, m)
 	if !m.sessionPolicy.allows(tc.Name, request.TrustedBuiltin, request.MCPServer, request.MCPTool) {
-		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied)
+		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied, trace)
 	}
 	native := m.nativeDelegation(ctx, tc)
 	// Waiting for an existing child is normally part of orchestration. Explicit
@@ -177,8 +181,12 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 	explicit := m.vault != nil && harness.ExplicitSecretApproval(request) ||
 		request.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil || tc.Name == "skill_edit"
 	needPermission = needPermission || explicit
+	trace.Route = "pending"
 	if len(m.permissionRules) > 0 && !m.userQuestion(tc.Name) {
 		action, rule, _ := m.permissionRules.Evaluate(request, m.workspace)
+		if rule != nil {
+			trace.RuleID = rule.ID
+		}
 		switch action {
 		case harness.PermissionActionDeny:
 			reason := harness.ErrPermissionDenied
@@ -188,7 +196,8 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			} else if rule.Note != "" {
 				reason = fmt.Errorf("%w: %s", reason, rule.Note)
 			}
-			return m.denyBeforeDispatch(ctx, tc, arguments, reason)
+			trace.Route = "policy_deny"
+			return m.denyBeforeDispatch(ctx, tc, arguments, reason, trace)
 		case harness.PermissionActionAsk:
 			needPermission = true
 			request.OnceOnly = true
@@ -215,7 +224,7 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			// Persist a terminal receipt for the orchestration boundary before
 			// entering the child. The child may suspend; an open parent receipt
 			// would otherwise be classified as an uncertain external effect.
-			if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: append(json.RawMessage(nil), arguments...)}); err != nil {
+			if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", PermissionTrace: trace, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: append(json.RawMessage(nil), arguments...)}); err != nil {
 				return err
 			}
 			decision := harness.RejectOnce
@@ -255,7 +264,15 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		if tc.Name == "task_wait" {
 			kind = "background_wait_start"
 		}
-		return m.sink.emit(ctx, harness.RunEvent{Kind: kind, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"})
+		var admission *harness.PermissionTrace
+		if !was && !needPermission {
+			trace.Route = "builtin_safe"
+			if trace.Session.ApprovalMode == harness.ApprovalFullAccess {
+				trace.Route = "full_access"
+			}
+			admission = trace
+		}
+		return m.sink.emit(ctx, harness.RunEvent{Kind: kind, PermissionTrace: admission, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"})
 	}
 	hooks := executionHooks(ctx)
 	wasInterrupted, _, _ := tool.GetInterruptState[permissionState](ctx)
@@ -272,8 +289,20 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		m.sink.mu.Lock()
 		m.sink.active[tc.CallID] = tc.Name
 		m.sink.mu.Unlock()
-	} else if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: append(json.RawMessage(nil), arguments...)}); err != nil {
-		return err
+	} else {
+		if !needPermission {
+			switch {
+			case trace.Session.ApprovalMode == harness.ApprovalFullAccess:
+				trace.Route = "full_access"
+			case trace.RuleID != "":
+				trace.Route = "policy_allow"
+			default:
+				trace.Route = "builtin_safe"
+			}
+		}
+		if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", PermissionTrace: trace, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: append(json.RawMessage(nil), arguments...)}); err != nil {
+			return err
+		}
 	}
 	// A new or resumed call now has a pending receipt. A permission interrupt
 	// leaves it open for resume. Other startup failures must settle it once.
@@ -291,6 +320,8 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 	}
 	if needPermission {
 		var decision harness.PermissionDecision
+		var review permissionreview.Verdict
+		ctx = permissionreview.WithFeedback(ctx, &review)
 		var err error
 		if governed {
 			if hooks.StageCheckpoint == nil {
@@ -322,11 +353,17 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		case harness.PermissionCancelled:
 			return context.Canceled
 		default:
+			if review.Decision == permissionreview.Deny {
+				return &reviewDenial{reason: review.Reason}
+			}
 			return harness.ErrPermissionDenied
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := session.CheckShellDocuments(ctx, m.sink.request.Session, request); err != nil {
+		return harness.MarkToolNotExecuted(err)
 	}
 	// Human interaction does not occupy a role's effect-I/O slot. In
 	// particular a question must not prevent sibling roles from making progress.
@@ -358,9 +395,9 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 
 // A denied call is still a logical tool call. Settle its pending receipt before
 // returning recoverable feedback, including for native delegation boundaries.
-func (m *toolMiddleware) denyBeforeDispatch(ctx context.Context, tc *adk.ToolContext, arguments json.RawMessage, reason error) error {
+func (m *toolMiddleware) denyBeforeDispatch(ctx context.Context, tc *adk.ToolContext, arguments json.RawMessage, reason error, trace *harness.PermissionTrace) error {
 	if was, _, _ := tool.GetInterruptState[permissionState](ctx); !was {
-		if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: arguments}); err != nil {
+		if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", PermissionTrace: trace, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: arguments}); err != nil {
 			return err
 		}
 	}
@@ -642,7 +679,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 				if errors.As(err, &unavailable) {
 					failure = harness.MarkToolNotExecuted(harness.ClassifiedToolFailure(unavailable.Reason, message))
 				}
-				if e := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: json.RawMessage(`{}`)}); e != nil {
+				if e := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_start", PermissionTrace: &harness.PermissionTrace{Session: m.sink.request.Session, Route: "validation"}, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "pending", Arguments: json.RawMessage(`{}`)}); e != nil {
 					return "", e
 				}
 				if e := m.finish(ctx, tc, nil, failure); e != nil {
@@ -664,7 +701,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 				if m.externalRole != nil {
 					return "", err
 				}
-				return "Tool permission denied; no operation was performed.", nil
+				return deniedToolResult(err), nil
 			}
 			return "", err
 		}
@@ -767,7 +804,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 						arguments = json.RawMessage(`{}`)
 					}
 					done := beginRoleActivity(ctx, "approval")
-					decision, err := permission(ctx, harness.PermissionRequest{
+					decision, err := permission(context.WithValue(ctx, permissionReviewKey{}, m), harness.PermissionRequest{
 						ID:                  m.sink.request.RunID + "/" + tc.CallID + "/external/" + call.ToolCallID,
 						SessionID:           m.sink.request.Session.ID,
 						RunID:               m.sink.request.RunID,
@@ -776,6 +813,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 						ToolName:            "external_acp/" + invoked.Agent + "/" + call.Title,
 						Arguments:           arguments,
 						ExternalACPParentID: tc.CallID,
+						RequiresHuman:       !json.Valid(call.RawInput),
 					})
 					done()
 					if err != nil {
@@ -902,7 +940,7 @@ func (m *toolMiddleware) WrapStreamableToolCall(_ context.Context, next adk.Stre
 		}
 		if err := m.start(ctx, tc, args); err != nil {
 			if m.toolStartDenied(err) {
-				return schema.StreamReaderFromArray([]string{"Tool permission denied; no operation was performed."}), nil
+				return schema.StreamReaderFromArray([]string{deniedToolResult(err)}), nil
 			}
 			return nil, err
 		}
@@ -1000,7 +1038,7 @@ func (m *toolMiddleware) WrapEnhancedInvokableToolCall(_ context.Context, next a
 		}
 		if err := m.start(ctx, tc, args.Text); err != nil {
 			if m.toolStartDenied(err) {
-				return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: "Tool permission denied; no operation was performed."}}}, nil
+				return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: deniedToolResult(err)}}}, nil
 			}
 			return nil, err
 		}
@@ -1076,7 +1114,7 @@ func (m *toolMiddleware) WrapEnhancedStreamableToolCall(_ context.Context, next 
 		}
 		if err := m.start(ctx, tc, args.Text); err != nil {
 			if m.toolStartDenied(err) {
-				return schema.StreamReaderFromArray([]*schema.ToolResult{{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: "Tool permission denied; no operation was performed."}}}}), nil
+				return schema.StreamReaderFromArray([]*schema.ToolResult{{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: deniedToolResult(err)}}}}), nil
 			}
 			return nil, err
 		}

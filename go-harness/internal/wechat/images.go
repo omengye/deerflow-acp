@@ -6,16 +6,13 @@ import (
 	"crypto/aes"
 	"crypto/md5"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
@@ -23,19 +20,35 @@ import (
 
 const wechatCDN = "https://novac2c.cdn.weixin.qq.com/c2c"
 
-// SendImage never retries sendmessage: a lost acknowledgement is ambiguous.
-// Failures before that call are distinguishable so the host can send a notice.
 func (c *Client) SendImage(ctx context.Context, cred Credentials, to, token, id string, image channelproto.Image) error {
+	data, err := image.ReadSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	return c.sendMedia(ctx, cred, to, token, id, "", data)
+}
+
+func (c *Client) SendFile(ctx context.Context, cred Credentials, to, token, id string, file channelproto.File) error {
+	data, err := file.ReadSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	return c.sendMedia(ctx, cred, to, token, id, file.Name, data)
+}
+
+// Only the CDN transfer may retry. Once sendmessage starts, a lost
+// acknowledgement is ambiguous. A nonempty display name denotes a file.
+func (c *Client) sendMedia(ctx context.Context, cred Credentials, to, token, id, name string, data []byte) error {
+	notSent := channelproto.ErrImageNotSent
+	if name != "" {
+		notSent = channelproto.ErrFileNotSent
+	}
 	if to == "" || token == "" || id == "" {
-		return channelproto.ErrImageNotSent
+		return notSent
 	}
-	data, err := readImage(ctx, image)
+	item, err := c.uploadMedia(ctx, cred, to, name, data)
 	if err != nil {
-		return errors.Join(channelproto.ErrImageNotSent, err)
-	}
-	item, err := c.uploadImage(ctx, cred, to, data)
-	if err != nil {
-		return errors.Join(channelproto.ErrImageNotSent, err)
+		return errors.Join(notSent, err)
 	}
 	body := map[string]any{"base_info": map[string]string{"channel_version": "1.0"}, "msg": map[string]any{
 		"from_user_id": "", "to_user_id": to, "context_token": token, "client_id": id,
@@ -45,36 +58,7 @@ func (c *Client) SendImage(ctx context.Context, cred Credentials, to, token, id 
 	return c.request(ctx, cred, "/ilink/bot/sendmessage", nil, body, &out)
 }
 
-func readImage(ctx context.Context, image channelproto.Image) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !filepath.IsAbs(image.Path) || image.Size <= 0 || image.Size > channelproto.MaxImageBytes || !channelproto.ImageMIME(image.MimeType) || len(image.SHA256) != 64 {
-		return nil, errors.New("invalid outbound image snapshot")
-	}
-	f, err := os.Open(image.Path)
-	if err != nil {
-		return nil, errors.New("image snapshot unavailable")
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != image.Size {
-		return nil, errors.New("image snapshot size changed")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, image.Size+1))
-	if err != nil {
-		return nil, errors.New("image snapshot read failed")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if int64(len(data)) != image.Size || fmt.Sprintf("%x", sha256.Sum256(data)) != image.SHA256 || http.DetectContentType(data) != image.MimeType {
-		return nil, errors.New("image snapshot content changed")
-	}
-	return data, nil
-}
-
-func (c *Client) uploadImage(ctx context.Context, cred Credentials, to string, data []byte) (map[string]any, error) {
+func (c *Client) uploadMedia(ctx context.Context, cred Credentials, to, name string, data []byte) (map[string]any, error) {
 	var key, fileKey [16]byte
 	if _, err := rand.Read(key[:]); err != nil {
 		return nil, err
@@ -101,9 +85,13 @@ func (c *Client) uploadImage(ctx context.Context, cred Credentials, to string, d
 		URL   string `json:"upload_full_url"`
 		Param string `json:"upload_param"`
 	}
+	mediaType := 1 // IMAGE
+	if name != "" {
+		mediaType = 3 // FILE
+	}
 	err = c.request(ctx, cred, "/ilink/bot/getuploadurl", nil, map[string]any{
 		"base_info": map[string]string{"channel_version": "1.0"},
-		"filekey":   fileHex, "media_type": 1, "to_user_id": to, "rawsize": len(data),
+		"filekey":   fileHex, "media_type": mediaType, "to_user_id": to, "rawsize": len(data),
 		"rawfilemd5": fmt.Sprintf("%x", md5.Sum(data)), "filesize": len(ciphertext),
 		"no_need_thumb": true, "aeskey": keyHex,
 	}, &upload)
@@ -122,13 +110,18 @@ func (c *Client) uploadImage(ctx context.Context, cred Credentials, to string, d
 	if err != nil {
 		return nil, err
 	}
+	media := map[string]any{
+		"encrypt_query_param": param,
+		// The provider's sender encodes the hexadecimal key string as base64.
+		"aes_key": base64.StdEncoding.EncodeToString([]byte(keyHex)), "encrypt_type": 1,
+	}
+	if name != "" {
+		return map[string]any{"type": 4, "file_item": map[string]any{
+			"media": media, "file_name": name, "len": strconv.Itoa(len(data)),
+		}}, nil
+	}
 	return map[string]any{"type": 2, "image_item": map[string]any{
-		"media": map[string]any{
-			"encrypt_query_param": param,
-			// The provider's sender encodes the hexadecimal key string as base64.
-			"aes_key": base64.StdEncoding.EncodeToString([]byte(keyHex)), "encrypt_type": 1,
-		},
-		"mid_size": len(ciphertext),
+		"media": media, "mid_size": len(ciphertext),
 	}}, nil
 }
 

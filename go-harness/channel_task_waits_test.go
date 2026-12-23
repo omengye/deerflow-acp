@@ -116,8 +116,7 @@ VALUES(?,?,'question',?,?,'reply-token','delegate then write','queued','final-an
 			if owner == "permission_changed" {
 				var busy *channels.UserError
 				for {
-					readOnly := true
-					_, err = f.c.channels.UpdatePermissions(f.ctx, d.Instance, d.Revision+1, channels.PermissionUpdate{Approval: harness.ApprovalAuto, ReadOnly: &readOnly})
+					_, err = f.c.channels.SetPermissions(f.ctx, d.Instance, d.Revision+1, harness.ApprovalAuto)
 					if err == nil {
 						break
 					}
@@ -230,13 +229,13 @@ func TestAutoSessionResumedUnderFullAccessContinuesTaskWait(t *testing.T) {
 	blocked, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
 		SessionID: x.ID,
 		RunID:     "run-wait",
-		Approval:  "read_only:" + harness.ApprovalAuto,
+		Approval:  harness.ApprovalAsk,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if blocked == nil || !strings.Contains(blocked.Text, "权限与原任务不一致") {
-		t.Fatalf("expected permission mismatch under read_only, got %+v", blocked)
+		t.Fatalf("expected permission mismatch under Ask, got %+v", blocked)
 	}
 	out, err := f.c.continueChannelRun(f.ctx, d, channels.TaskWait{
 		SessionID: x.ID,

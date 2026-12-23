@@ -143,6 +143,8 @@ diagnostics! {
     WorkingDirectory { error } => "deerflow.error.working_directory",
     AudioUnsupported => "deerflow.error.audio_unsupported",
     CleanupPending => "deerflow.failure.cleanup_pending",
+    CleanupFailed => "deerflow.failure.cleanup_failed",
+    CleanupCompleted => "deerflow.failure.cleanup_completed",
     LeaseFailed => "deerflow.failure.lease_failed",
     LeaseLost => "deerflow.failure.lease_lost",
     SearchStopped => "deerflow.failure.search_stopped",
@@ -189,6 +191,8 @@ diagnostics! {
     ChatBusy => "deerflow.failure.chat_busy",
     ResumeFailed => "deerflow.failure.resume_failed",
     ResumeConnection => "deerflow.failure.resume_connection",
+    ResourcesIncompatible => "deerflow.failure.resources_incompatible",
+    ResourcesWaiting => "deerflow.failure.resources_waiting",
     SessionDisconnected => "deerflow.error.session_disconnected",
     DeleteUncertain { message } => "deerflow.error.delete_uncertain",
     TaskServiceUnsupported => "deerflow.tasks.unsupported",
@@ -229,6 +233,18 @@ fn capture<'a>(template: &'a str, text: &str) -> Option<HashMap<&'a str, String>
 }
 
 impl Diagnostic {
+    /// Used for both an immediate ACP response and a later execution lookup.
+    pub fn cleanup_outcome(status: &str) -> Option<Self> {
+        match status {
+            "failed" => Some(Self::CleanupFailed),
+            "completed" => Some(Self::CleanupCompleted),
+            "cancelled" => Some(Self::Stopped),
+            "needs_reconciliation" => Some(Self::UnsafeEnd),
+            "waiting_input" => Some(Self::WaitingInput),
+            _ => None,
+        }
+    }
+
     pub fn from_legacy(text: &str) -> Option<Self> {
         let catalog = Self::catalog();
         catalog.exact.get(text).cloned().or_else(|| {

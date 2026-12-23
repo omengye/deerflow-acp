@@ -114,7 +114,7 @@ func externalTaskTurns(t *testing.T, agent harness.ACPAgentConfig, live, permiss
 	defer cancel()
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", BaseURL: provider.URL + "/v1", APIKey: "local-fixture", ACPAgents: map[string]harness.ACPAgentConfig{"agy": agent}, PermissionMode: harness.PermissionModeFullAccess, Subagents: &harness.SubagentsConfig{}, BackgroundWorkers: 2}
 	if permissions {
-		cfg.PermissionMode = harness.PermissionModeAuto
+		cfg.PermissionMode = harness.PermissionModeAsk
 	}
 	c, err := Open(ctx, cfg)
 	if err != nil {

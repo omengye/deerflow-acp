@@ -79,7 +79,7 @@ DeerFlow 读取两份 CSV，发现“导出失败”的反馈从 15 条增至 36
 
 > **权限与费用**
 >
-> 全局设置、本地会话、团队会话、渠道和定时任务统一使用 **Ask**、**Auto**、**Full Access**，默认 **Auto**。普通 Bash、PowerShell 命令自动执行，高危操作需要确认。**Ask** 会询问尚未授权的操作，**Full Access** 在授权范围内免确认。已记住的相同操作可以复用授权，宿主禁止规则和团队角色限制始终生效。命令风险识别依赖规则，本机执行不提供沙箱隔离。[查看权限模式和撤销方法](integrations/agent-team/README.md#权限模式)。
+> 全局设置、本地会话、团队会话、渠道和定时任务统一使用 **Ask**、**Auto**、**Full Access**，默认 **Auto**。常规操作直接执行，其他符合条件的操作交给[独立 AI 审核器](docs/permission-review.md)逐项判断。审核器默认继承用户配置的默认模型，可在“设置 → 工具与权限”中单独选择。桌面本地会话和具备相应权限的团队工作成员可以通过文件工具或命令读写指定绝对路径的普通工作区外文档，Auto 模式下无需另行确认。**Ask** 会询问尚未授权的操作，**Full Access** 在授权范围内免确认。已记住的相同操作可以复用授权，宿主禁止规则和团队角色限制始终生效。命令风险识别依赖规则，本机执行不提供沙箱隔离。[查看权限模式和撤销方法](integrations/agent-team/README.md#权限模式)。
 >
 > 记忆、子代理和技能自动维护已预配置。技能维护沿用主模型，可能产生额外费用，默认没有每日调用次数或累计 Token 额度限制。
 
@@ -132,8 +132,8 @@ ACP 客户端命令填写 Bridge 的绝对路径，使用相同的环境与 `--r
 | [`go-harness/`](go-harness/README.md#embed) | Go SDK，嵌入应用后可创建会话、接收流式事件、处理工具审批、恢复执行和读取产物 |
 | [`integrations/agent-team/`](integrations/agent-team/README.md) | 组织本地或远程 Agent 分工协作，查看委托进度和结果 |
 | [`integrations/buzz/`](integrations/buzz/README.md) | 原生 Go Buzz 适配器，使用官方 CLI 与 ACP v2 Bridge，独立 Windows ZIP 与 CI |
-| `deerflow-channel-feishu` | 在 **设置 → 渠道** 配置[飞书企业自建应用](docs/channel-plugins.md#feishu)，配对后在私聊中派发、审批或停止任务 |
-| `deerflow-channel-wechat` | 在 **设置 → 渠道** 为[微信](docs/channel-plugins.md#desktop)选择工作目录并扫码登录，绑定后可在私聊中派发任务 |
+| `deerflow-channel-feishu` | 在 **设置 → 渠道** 配置[飞书企业自建应用](docs/channel-plugins.md#feishu)，配对后在私聊中派发、审批或停止任务。开通 `im:resource:upload` 后可接收 Agent 交付的文件和图片 |
+| `deerflow-channel-wechat` | 在 **设置 → 渠道** 为[微信](docs/channel-plugins.md#desktop)选择工作目录并扫码登录，绑定后可在私聊中派发任务并接收[文件和图片](docs/channel-plugins.md#outbound-files-and-images) |
 
 Linux 的 ACP 可执行文件省略 `.exe`。客户端启动 Bridge 或直连 stdio 程序；`--start-daemon`、`--status`、`--stop-daemon` 用于管理常驻进程。
 
@@ -147,7 +147,7 @@ Linux 的 ACP 可执行文件省略 `.exe`。客户端启动 Bridge 或直连 st
 | 使用浏览器 | [`host_opencli`](docs/go-native-tools.md#opencli) 需要安装 OpenCLI 和 Node.js，浏览器命令还需要浏览器桥接。 |
 | 接入外部工具 | 通过[管理 MCP 服务器](docs/go-acp-portable.md#desktop-acp-client-mcp)添加本地 stdio 或远程 Streamable HTTP、SSE 服务。Agent 可以先搜索已授权的工具目录，再[按需连接](go-harness/internal/mcp/README.md)选中的服务。一个服务离线时，其他工具仍可用。 |
 
-在“设置 → 工具与权限”中修改全局默认值（`local_acp.permission_mode`），已有会话和任务保留当前选择。新渠道和通过对话创建的定时任务最高默认 Auto，Full Access 需在本机明确授权。渠道的只读限制和发送者绑定独立生效。无人值守任务需要确认时暂停，打开对应任务即可处理。SDK 和 ACP 使用同一套审批模式，详见 [Go 运行时说明](go-harness/README.md)。桌面设置按配置工具和后台服务的能力显示，分别提示保存和应用状态。字段清理范围见[设置审计](docs/eino-waku-settings-audit.md)。桌面端缺少 Go daemon 时会报错，不会回退到 Python 后端。
+在“设置 → 工具与权限”中修改全局默认值（`local_acp.permission_mode`），已有会话和任务保留当前选择。新绑定的渠道默认使用 Auto，桌面和聊天共用该渠道的审批模式。通过对话创建的定时任务默认权限最高为 Auto。渠道和定时任务的 Full Access 均需在本机明确授权。无人值守任务需要确认时暂停，打开对应任务即可处理。SDK 和 ACP 使用同一套审批模式，详见 [Go 运行时说明](go-harness/README.md)。桌面设置按配置工具和后台服务的能力显示，分别提示保存和应用状态。字段清理范围见[设置审计](docs/eino-waku-settings-audit.md)。桌面端缺少 Go daemon 时会报错，不会回退到 Python 后端。
 
 ## 数据与升级
 

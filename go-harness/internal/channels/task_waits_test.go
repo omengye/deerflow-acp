@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
 )
 
@@ -117,6 +118,7 @@ func testWaitDeliveryAcrossRestart(t *testing.T, platform string) {
 				return automation.Outcome{Status: "needs_attention", RunID: "original-run", WaitForTasks: true}, tx.Commit()
 			})
 			i.manifest.ID, i.manifest.Descriptor.ID = platform, platform
+			i.manifest.Descriptor.OutboundFiles = true
 			if err := m.persist(ctx, i); err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +128,7 @@ func testWaitDeliveryAcrossRestart(t *testing.T, platform string) {
 					return nil, errors.New("unexpected task binding")
 				}
 				resumed++
-				return &automation.Outcome{Text: "final answer"}, nil
+				return &automation.Outcome{Text: "final answer", Attachments: []harness.AssetRef{publishedFile()}}, nil
 			}
 			var sends []channelproto.Send
 			p := &fakeTransport{call: func(_ context.Context, op string, in, out any) error {
@@ -163,6 +165,12 @@ func testWaitDeliveryAcrossRestart(t *testing.T, platform string) {
 			defer fresh.Close()
 			j := fresh.items[i.id]
 			fresh.Continue = m.Continue
+			fresh.ResolveAttachment = func(_ context.Context, session, workspace string, ref harness.AssetRef) (string, error) {
+				if session != "session" || workspace != j.cfg.Workspace || ref != publishedFile() {
+					t.Fatal("wrong recovered attachment")
+				}
+				return ref.ID, nil
+			}
 			j.proc = p
 			if err := fresh.accept(ctx, j, j.auth, j.cfg, batch); err != nil {
 				t.Fatal(err)
@@ -193,7 +201,8 @@ func testWaitDeliveryAcrossRestart(t *testing.T, platform string) {
 				if status != "unknown" || resumed != 0 || len(sends) != 2 {
 					t.Fatalf("ambiguous send replayed: %s %d %+v", status, resumed, sends)
 				}
-			} else if status != "sent" || resumed != 1 || len(sends) != 3 || sends[2].Text != "final answer" || sends[2].Message.Context != "reply-token" || sends[2].Key == sends[1].Key {
+			} else if status != "sent" || resumed != 1 || len(sends) != 4 || sends[2].Text != "final answer" || sends[2].Message.Context != "reply-token" || sends[2].Key == sends[1].Key ||
+				sends[3].File == nil || sends[3].Message.ID != "question" || sends[3].Key != sends[2].Key+"-file-0" {
 				t.Fatalf("delivery: %s %d %+v", status, resumed, sends)
 			}
 			if runs != 1 {

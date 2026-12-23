@@ -39,8 +39,7 @@ func TestPluginPermissionsIgnoreOnlyPullSends(t *testing.T) {
 	if err := m.PullClaim(ctx, i.id, "bot", "external"); err != nil {
 		t.Fatal(err)
 	}
-	readOnly := true
-	if _, err := m.UpdatePermissions(ctx, i.id, i.revision, PermissionUpdate{Approval: harness.ApprovalAuto, ReadOnly: &readOnly}); err != nil {
+	if _, err := m.SetPermissions(ctx, i.id, i.revision, harness.ApprovalAsk); err != nil {
 		t.Fatal("adapter send blocked plugin settings", err)
 	}
 	if err := m.PullAck(ctx, i.id, "bot", "external", "delivered"); err != nil {

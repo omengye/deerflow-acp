@@ -2017,7 +2017,9 @@ fn deerflow_failure_diagnostic(error: &agent_client_protocol::Error) -> Option<D
     let kind = data.and_then(|data| data["kind"].as_str());
     let status = data.and_then(|data| data["execution"]["status"].as_str());
     match (i32::from(error.code), kind) {
-        (-32035, _) | (_, Some("execution_cleanup_pending")) => Some(Diagnostic::CleanupPending),
+        (-32035, _) | (_, Some("execution_cleanup_pending")) => Some(
+            status.and_then(Diagnostic::cleanup_outcome).unwrap_or(Diagnostic::CleanupPending),
+        ),
         (-32034, _) | (_, Some("subagent_lease_lost")) if status == Some("failed") => Some(Diagnostic::LeaseFailed),
         (-32034, _) | (_, Some("subagent_lease_lost")) => Some(Diagnostic::LeaseLost),
         (_, Some("pinned_search_config_invalid")) if status == Some("failed") => Some(Diagnostic::SearchStopped),
@@ -2042,6 +2044,8 @@ fn deerflow_failure_diagnostic(error: &agent_client_protocol::Error) -> Option<D
         (-32029, _) | (_, Some("checkpoint_invalid")) => Some(Diagnostic::CheckpointInvalid),
         (-32030, _) | (_, Some("checkpoint_persist_failed")) => Some(Diagnostic::CheckpointSave),
         (-32027, _) | (_, Some("model_rate_limited")) => Some(Diagnostic::RateLimited),
+        (_, Some("resources_incompatible")) => Some(Diagnostic::ResourcesIncompatible),
+        (_, Some("resources_waiting")) => Some(Diagnostic::ResourcesWaiting),
         _ => None,
     }
 }
@@ -4395,6 +4399,27 @@ mod tests {
             assert!(message.contains("搜索配置"));
             assert_eq!(message.contains("本轮已停止"), status == Some("failed"));
             assert!(!message.contains("fixture-secret") && !message.contains("private-snapshot"));
+        }
+    }
+
+    #[test]
+    fn deerflow_mcp_resource_errors_map_to_specific_diagnostics() {
+        for (code, kind, expected) in [
+            (-32602, "resources_incompatible", Diagnostic::ResourcesIncompatible),
+            (-32002, "resources_waiting", Diagnostic::ResourcesWaiting),
+        ] {
+            let error = agent_client_protocol::Error::new(code, "MCP private-secret").data(json!({
+                "kind": kind,
+                "getMethod": "_deerflow/executions/get",
+                "automaticReplay": false,
+                "execution": { "status": "waiting_input", "blockedReason": "fixture-secret" }
+            }));
+            let diagnostic = deerflow_failure_diagnostic(&error).unwrap();
+            assert_eq!(diagnostic, expected);
+            assert_ne!(diagnostic, Diagnostic::ResumeFailed);
+            let message = diagnostic.to_string();
+            assert!(message.contains("MCP"));
+            assert!(!message.contains("fixture-secret") && !message.contains("private-secret"));
         }
     }
 

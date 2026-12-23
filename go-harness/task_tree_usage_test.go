@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 )
 
 // One real model graph covers native background -> foreground -> background,
@@ -33,8 +34,20 @@ func TestSDKTaskTreeInvocationUsageAcrossBackgroundContinuation(t *testing.T) {
 			http.Error(w, "invalid", 400)
 			return
 		}
+		// Both the lead and the parent delegate. The reviewer inherits the
+		// configured default model, but its usage belongs to the caller.
+		review := len(req.Messages) == 2 && req.Messages[0].Content == permissionreview.Instruction
+		account := req.Model
+		if review {
+			if req.Model != "root" {
+				t.Error("reviewer inherited a role model")
+			}
+			if strings.Contains(req.Messages[1].Content, "leaf work") {
+				account = "parent-review"
+			}
+		}
 		mu.Lock()
-		providerCalls[req.Model]++
+		providerCalls[account]++
 		mu.Unlock()
 		hasTool, note, wrote := false, false, false
 		for _, m := range req.Messages {
@@ -60,6 +73,10 @@ func TestSDKTaskTreeInvocationUsageAcrossBackgroundContinuation(t *testing.T) {
 			}
 		}
 		message := map[string]any{"role": "assistant", "content": "finished " + req.Model}
+		if review {
+			name = ""
+			message["content"] = `[{"id":"1","decision":"ASK","reason":"uncertain"}]`
+		}
 		finish := "stop"
 		if name != "" {
 			message["content"] = nil
@@ -196,13 +213,19 @@ func TestSDKTaskTreeInvocationUsageAcrossBackgroundContinuation(t *testing.T) {
 	}
 	mu.Unlock()
 	var childModels, childTools, childTokens, totalModels, totalTokens int64
+	if calls["parent-review"] != 1 {
+		t.Fatal("missing or duplicated review of parent delegation", calls)
+	}
+	inputs["parent-review"] = inputs["root"]
 	for name, value := range calls {
 		totalModels += value
 		totalTokens += value * (inputs[name] + 1)
 	}
 	for _, name := range []string{"host", "parent", "leaf"} {
 		u := after[name].Usage
-		if u == nil || u.Scope != "invocation" || u.ModelCalls != calls[name] || u.InputTokens != calls[name]*inputs[name] || u.OutputTokens != calls[name] || u.TotalTokens != calls[name]*(inputs[name]+1) || u.Estimated || u.HeldTokens != 0 {
+		models := calls[name] + calls[name+"-review"]
+		inputTokens := calls[name]*inputs[name] + calls[name+"-review"]*inputs["root"]
+		if u == nil || u.Scope != "invocation" || u.ModelCalls != models || u.InputTokens != inputTokens || u.OutputTokens != models || u.TotalTokens != inputTokens+models || u.Estimated || u.HeldTokens != 0 {
 			t.Fatalf("%s actual provider usage mismatch: usage=%+v calls=%d", name, u, calls[name])
 		}
 		childModels += u.ModelCalls

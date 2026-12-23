@@ -110,7 +110,7 @@ func (c *Client) channelRunAnswer(ctx context.Context, out *automation.Outcome) 
 	}
 	defer rows.Close()
 	var answer strings.Builder
-	images := channelImages{session: out.SessionID}
+	attachments := channelAttachments{session: out.SessionID}
 	for rows.Next() {
 		var raw []byte
 		var event harness.RunEvent
@@ -120,7 +120,7 @@ func (c *Client) channelRunAnswer(ctx context.Context, out *automation.Outcome) 
 		if err := json.Unmarshal(raw, &event); err != nil {
 			return nil, err
 		}
-		images.observe(event)
+		attachments.observe(event)
 		if event.AgentName != "" && event.AgentName != "deerflow" {
 			continue
 		}
@@ -132,9 +132,9 @@ func (c *Client) channelRunAnswer(ctx context.Context, out *automation.Outcome) 
 		}
 	}
 	out.Text = strings.ToValidUTF8(answer.String(), "")
-	images.finish(out)
+	attachments.finish(out)
 	if strings.TrimSpace(out.Text) == "" {
-		if len(out.Images) == 0 {
+		if len(out.Attachments) == 0 {
 			out.Text = "任务已完成。桌面会话：" + out.SessionID
 		} else {
 			out.Text = ""

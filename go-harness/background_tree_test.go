@@ -94,7 +94,7 @@ func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool) {
 	}
 	if restart || mixed {
 		cfg.PermissionMode = harness.PermissionModeAuto
-		cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}
+		cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}
 	}
 	for _, name := range []string{"one", "two", "three"} {
 		cfg.ModelRoutes[name] = harness.ModelRoute{Provider: "openai", Model: name, BaseURL: provider.URL + "/v1", APIKey: "fixture"}

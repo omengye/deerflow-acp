@@ -493,7 +493,7 @@ fn model_removal_guard(doc: &Value, model: &Value) -> Option<&'static str> {
     if doc["default_model"] == name {
         return Some(crate::i18n::label("deerflow.provider.default"));
     }
-    if doc["runtime"]["model_name"] == name {
+    if doc["runtime"]["model_name"] == name || doc["runtime"]["permission_review_model"] == name {
         return Some(crate::i18n::label("deerflow.provider.in_runtime"));
     }
     if name != "inherit"
@@ -638,6 +638,18 @@ mod tests {
             doc["models"][0]["metadata_sources"]["context_window"],
             "manual"
         );
+    }
+
+    #[test]
+    fn permission_reviewer_protects_only_the_selected_configuration() {
+        let mut doc = json!({
+            "models": [{"name": "main", "model": "same"}, {"name": "judge", "model": "same"}],
+            "runtime": {"permission_review_model": "judge"}
+        });
+        assert_eq!(model_removal_guard(&doc, &doc["models"][0]), None);
+        assert!(model_removal_guard(&doc, &doc["models"][1]).is_some());
+        doc["runtime"]["permission_review_model"] = json!("");
+        assert_eq!(model_removal_guard(&doc, &doc["models"][1]), None);
     }
 
     #[test]

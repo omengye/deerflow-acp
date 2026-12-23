@@ -36,8 +36,9 @@ type Descriptor struct {
 	// host may call in a separate, disposable process. Optional feedback must
 	// never share the final answer's transport or delivery state.
 	IndependentFeedback bool `json:"independent_feedback,omitempty"`
-	// OutboundImages opts into Send.Image; Messages still describes inbound types.
+	// Independent opt-ins for Send.Image and Send.File. Messages describes inbound types.
 	OutboundImages bool `json:"outbound_images,omitempty"`
+	OutboundFiles  bool `json:"outbound_files,omitempty"`
 }
 type Auth struct {
 	Account string          `json:"account"`
@@ -80,11 +81,16 @@ type Send struct {
 	Key     string            `json:"key"`
 	Text    string            `json:"text"`
 	Image   *Image            `json:"image,omitempty"`
+	File    *File             `json:"file,omitempty"`
 	Options map[string]string `json:"options,omitempty"`
 }
 
-const MaxImageBytes int64 = 20 << 20
-const MaxReplyImages = 16
+const (
+	MaxImageBytes       int64 = 20 << 20
+	MaxFileBytes        int64 = 30 << 20
+	MaxReplyAttachments       = 16
+	MaxReplyImages            = MaxReplyAttachments
+)
 
 // Image names a host-authorized immutable snapshot on the shared filesystem.
 // Bytes stay out of bounded stdio frames. The plugin must verify size and digest
@@ -94,6 +100,15 @@ type Image struct {
 	SHA256   string `json:"sha256"`
 	Size     int64  `json:"size"`
 	MimeType string `json:"mime_type"`
+}
+
+// File carries the display name separately from the authorized snapshot path.
+type File struct {
+	Path     string `json:"path"`
+	SHA256   string `json:"sha256"`
+	Size     int64  `json:"size"`
+	MimeType string `json:"mime_type"`
+	Name     string `json:"name"`
 }
 
 func ImageMIME(mime string) bool {
@@ -157,6 +172,10 @@ var ErrAuthExpired = errors.New("channel authentication expired")
 // It allows the host to deliver a failure notice without replaying the image.
 var ErrImageNotSent = errors.New("image was not sent")
 
+// These also apply only before attempting to send a provider message.
+var ErrFileNotSent = errors.New("file was not sent")
+var ErrUploadDenied = errors.New("provider denied attachment upload")
+
 // These errors describe a definite provider rejection. Transport failures and
 // ambiguous sends must retain the generic wire error.
 var (
@@ -181,6 +200,8 @@ var knownErrors = []struct {
 	{-32005, ErrRateLimited, "provider rate limit reached"},
 	{-32006, ErrInvalidCredentials, "invalid application credentials"},
 	{-32007, ErrSendRejected, "message was not sent"},
+	{-32008, ErrFileNotSent, "file was not sent"},
+	{-32009, ErrUploadDenied, "attachment upload denied"},
 }
 
 func (e *Error) KnownCause() error {

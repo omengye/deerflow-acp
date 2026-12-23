@@ -159,6 +159,46 @@ func (f *executionFixture) dispatch(tx *sql.Tx, lease ExecutionLease, grant Perm
 	return err
 }
 
+func TestUndispatchedApprovalClosesWithReceiptOrRollsBack(t *testing.T) {
+	f := newExecutionFixture(t)
+	f.pending(t)
+	f.suspend(t)
+	lease := f.resume(t, "owner")
+	grant := f.grant(t, lease)
+	p := f.permission
+	a := &executionAttempt{lease: lease, grants: map[string]PermissionGrant{p.ToolCallID: grant}, requests: map[string]harness.PermissionRequest{p.ToolCallID: p}}
+	ctx := context.WithValue(t.Context(), executionAttemptKey{}, a)
+	end := harness.RunEvent{SessionID: p.SessionID, RunID: p.RunID, Kind: "tool_end", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: "failed"}
+	assertStates := func(want string, audits int) {
+		t.Helper()
+		var got string
+		var n int
+		if err := f.s.db.QueryRow(`SELECT r.state||'/'||i.state||'/'||g.state,
+ (SELECT count(*) FROM harness_execution_audits WHERE kind='permission_revoked' AND run_id=r.run_id)
+ FROM harness_tool_receipts r JOIN harness_execution_intents i ON i.run_id=r.run_id AND i.tool_call_id=r.tool_call_id
+ JOIN harness_execution_grants g ON g.intent_id=i.id WHERE g.id=?`, grant.ID).Scan(&got, &n); err != nil || got != want || n != audits {
+			t.Fatalf("states=%s audits=%d err=%v", got, n, err)
+		}
+	}
+	if _, err := f.s.db.Exec(`CREATE TRIGGER fail_denial BEFORE UPDATE ON harness_tool_receipts WHEN NEW.state='not_executed' BEGIN SELECT RAISE(ABORT,'fixture denial'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Append(ctx, end); err == nil || !strings.Contains(err.Error(), "fixture denial") {
+		t.Fatal(err)
+	}
+	assertStates("pending/pending/ready", 0)
+	if _, err := f.s.db.Exec("DROP TRIGGER fail_denial"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Append(ctx, end); err != nil {
+		t.Fatal(err)
+	}
+	assertStates("not_executed/cancelled/revoked", 1)
+	if err := executionTx(ctx, f.s, func(tx *sql.Tx) error { return f.dispatch(tx, lease, grant) }); !errors.Is(err, harness.ErrExecutionConflict) {
+		t.Fatalf("revoked grant replay: %v", err)
+	}
+}
+
 func TestExecutionWaitingResumePreservesIdentityAndDispatchesOnce(t *testing.T) {
 	f := newExecutionFixture(t)
 	ctx := context.Background()

@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
@@ -51,6 +53,25 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 	defer server.Close()
 	socket := make(chan *websocket.Conn, 1)
 	answers := make(chan string, 4)
+	sample, data := attachmentRequest(t)
+	file := sample.File
+	ref := harness.AssetRef{SessionID: "test-session", ID: "test-file", Name: file.Name, SHA256: file.SHA256, Size: file.Size, MimeType: file.MimeType, Kind: harness.AssetArtifact}
+	var uploads atomic.Int32
+	mux.HandleFunc("/open-apis/im/v1/files", func(w http.ResponseWriter, r *http.Request) {
+		uploads.Add(1)
+		part, header, err := r.FormFile("file")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer part.Close()
+		got, err := io.ReadAll(part)
+		if err != nil || !bytes.Equal(data, got) || header.Filename != ref.Name || r.FormValue("file_type") != "stream" {
+			t.Error("uploaded file changed across stdio")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"code":0,"data":{"file_key":"file_loopback"}}`)
+	})
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"code":0,"tenant_access_token":"loopback-token","expire":7200}`)
@@ -74,12 +95,22 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 		}
 	})
 	mux.HandleFunc("/open-apis/im/v1/messages/om_question/reply", func(w http.ResponseWriter, r *http.Request) {
-		var reply struct{ Content string }
-		var body struct{ Text string }
+		var reply struct {
+			Content string
+			Type    string `json:"msg_type"`
+		}
+		var body struct {
+			Text    string
+			FileKey string `json:"file_key"`
+		}
 		if json.NewDecoder(r.Body).Decode(&reply) != nil || json.Unmarshal([]byte(reply.Content), &body) != nil {
 			t.Error("invalid reply body")
 		}
-		answers <- body.Text
+		if reply.Type == "file" {
+			answers <- body.FileKey
+		} else {
+			answers <- body.Text
+		}
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"code":0,"data":{"message_id":"om_outbound"}}`)
 	})
@@ -95,12 +126,18 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 		if prompt != "hello" || approval != "auto" {
 			t.Errorf("unexpected task: %q, %q", prompt, approval)
 		}
-		return automation.Outcome{Text: "completed on host", Status: "completed", SessionID: "test-session"}, bind("test-session")
+		return automation.Outcome{Text: "completed on host [点击下载](" + harness.AssetURI(ref) + ")", Status: "completed", SessionID: ref.SessionID, Attachments: []harness.AssetRef{ref}}, bind(ref.SessionID)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer host.Close()
+	host.ResolveAttachment = func(_ context.Context, session, _ string, asset harness.AssetRef) (string, error) {
+		if session != ref.SessionID || asset != ref {
+			t.Error("wrong file reference reached the resolver")
+		}
+		return file.Path, nil
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +218,7 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 			t.Fatal("ACK without durable, unique question", count, err)
 		}
 	}
-	for _, want := range []string{"👌 收到", "completed on host"} {
+	for _, want := range []string{"👌 收到", "completed on host 附件「" + ref.Name + "」", "file_loopback"} {
 		select {
 		case got := <-answers:
 			if got != want {
@@ -191,7 +228,7 @@ func TestBoundPrivateChatThroughHost(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if n := runs.Load(); n != 1 {
-		t.Fatalf("executed %d times", n)
+	if n := runs.Load(); n != 1 || uploads.Load() != 1 {
+		t.Fatalf("executed %d times, uploaded %d times", n, uploads.Load())
 	}
 }

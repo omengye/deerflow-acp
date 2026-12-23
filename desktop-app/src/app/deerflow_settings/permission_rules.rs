@@ -672,6 +672,11 @@ impl Waku {
             .w_full()
             .flex()
             .flex_col()
+            .child(df_button("df-permission-audit-open",crate::i18n::label("deerflow.audit.link"),state.busy(),false,theme,cx,|this,_,cx|{
+                this.open_settings_page(SettingsPage::DeerFlowAdvanced,cx);
+                this.deerflow_select_section(Section::Audit,cx);
+                this.settings_scroll.set_offset(gpui::Point::default());
+            }))
             .child(remembered_card)
             .child(rules_card)
             .into_any_element()

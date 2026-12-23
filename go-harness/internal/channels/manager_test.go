@@ -57,7 +57,7 @@ func TestDedupeAndHostIdentityAdmission(t *testing.T) {
 	m, i := fixture(t, func(ctx context.Context, existing, workspace, prompt, approval string, bind func(string) error) (automation.Outcome, error) {
 		runs++
 		if approval != harness.ApprovalAuto {
-			t.Fatal("not inheriting host policy")
+			t.Fatal("expected default Auto approval")
 		}
 		if err := bind("session"); err != nil {
 			return automation.Outcome{}, err
@@ -87,34 +87,36 @@ func TestDedupeAndHostIdentityAdmission(t *testing.T) {
 	}
 }
 
-func TestChannelDefaultAutoAndReadOnlyRestriction(t *testing.T) {
-	for _, policy := range []string{"", "read_only:auto"} {
-		t.Run("policy="+policy, func(t *testing.T) {
-			ctx := context.Background()
+func TestChannelDefaultAutoAndInvalidAdmissions(t *testing.T) {
+	for _, policy := range []string{harness.ApprovalAuto, "", "unknown"} {
+		t.Run(policy, func(t *testing.T) {
+			ctx := t.Context()
 			calls := 0
 			m, i := fixture(t, func(_ context.Context, _, _, _, approval string, bind func(string) error) (automation.Outcome, error) {
 				calls++
-				want := policy
-				if want == "" {
-					want = harness.ApprovalAuto
-				}
-				if approval != want {
-					t.Fatalf("approval=%q want=%q", approval, want)
+				if approval != harness.ApprovalAuto {
+					t.Fatal(approval)
 				}
 				return automation.Outcome{Status: "completed", Text: "reply"}, bind("session")
 			})
-			i.cfg.ReadOnly = policy != ""
-			p := &fakeTransport{call: func(_ context.Context, op string, _, out any) error {
-				if op != "send" {
-					t.Fatal(op)
-				}
-				return assign(out, map[string]bool{"sent": true})
-			}}
 			if err := m.accept(ctx, i, i.auth, i.cfg, channelproto.Batch{Messages: []channelproto.Message{message("a", "alice")}}); err != nil {
 				t.Fatal(err)
 			}
-			if handled, err := m.process(ctx, i, p, i.auth, i.cfg); err != nil || !handled || calls != 1 {
-				t.Fatal(handled, err, calls)
+			if policy != harness.ApprovalAuto {
+				if _, err := m.db.Exec(`UPDATE harness_channel_admissions SET approval=? WHERE id='a'`, policy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var reply string
+			p := &fakeTransport{call: func(_ context.Context, _ string, in, out any) error {
+				reply = in.(channelproto.Send).Text
+				return assign(out, map[string]bool{"sent": true})
+			}}
+			if handled, err := m.process(ctx, i, p, i.auth, i.cfg); err != nil || !handled {
+				t.Fatal(handled, err)
+			}
+			if policy == harness.ApprovalAuto && calls != 1 || policy != harness.ApprovalAuto && (calls != 0 || !strings.Contains(reply, "未执行")) {
+				t.Fatal(policy, calls, reply)
 			}
 		})
 	}

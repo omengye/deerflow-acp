@@ -376,6 +376,30 @@ pub(super) struct TeamWorkbench {
 }
 
 impl TeamWorkbench {
+    // Lookup runs off the UI thread and uses the same authorized coordinator
+    // as the team screen. A session reused across threads must not select a
+    // different historical task if there is no unambiguous match.
+    pub(super) fn audit_thread_lookup(&self, session:String, run:String) -> impl FnOnce() -> anyhow::Result<(String,String)> + Send + 'static {
+        let paths=self.paths.clone();
+        move || {
+            let bin=paths.agent_team_bin.ok_or_else(|| anyhow::anyhow!("missing coordinator"))?;
+            let cli=TeamCliClient::new(bin,paths.config_path,load_tokens(&paths.tokens_path)?);
+            let index=cli.thread_index()?;
+            let mut candidates=std::collections::BTreeSet::new();
+            for team in cli.list_teams()? {
+                let jobs=cli.show_team(&team.id)?.jobs;
+                for job in jobs.into_iter().filter(|j| j.session_id==session) {
+                    let root=if job.root.is_empty(){job.id}else{job.root};
+                    if !index.threads.iter().any(|t| t.team_id==team.id && t.root==root){continue;}
+                    if job.run_id==run{return Ok((team.id,root));}
+                    candidates.insert((team.id.clone(),root));
+                }
+            }
+            anyhow::ensure!(candidates.len()==1,"no unique team task");
+            Ok(candidates.pop_first().unwrap())
+        }
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         let paths = TeamPaths::discover();
         let composer_input = cx.new(|cx| {

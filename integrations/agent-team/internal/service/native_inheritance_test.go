@@ -223,3 +223,137 @@ sandbox:
 		}
 	}
 }
+
+func TestNativeTeamExternalDocuments(t *testing.T) {
+	cfg, st := nativeFixture(t, "ok", `  custom_agents:
+    writer:
+      usage: team_only
+      description: Document editor
+      system_prompt: Read and edit documents
+      tools: null
+tools:
+  - name: read_file
+  - name: write_file
+  - name: bash
+sandbox:
+  provider: local
+  allow_host_bash: true
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	p := cfg.Profiles["member"]
+	p.Permission = config.PermissionFull
+	cfg.Profiles["member"] = p
+	if runtime.GOOS == "windows" {
+		raw, err := os.ReadFile(p.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(p.Config, []byte(strings.Replace(string(raw), "local_acp:", "local_acp:\n  enable_bash: true", 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tm, err := st.CreateTeam(ctx, "external-doc", "Editor", "", []store.NewMember{{Name: "Writer", Profile: p.Name, Role: "writer", Permission: config.PermissionFull}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms, err := st.Members(ctx, tm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{ms[0].ID}
+	server := service.New(cfg, st, nil, nil)
+	server.Poll, server.Tick, server.PlanEvery = 40*time.Millisecond, 40*time.Millisecond, 40*time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	dir := filepath.Join(t.TempDir(), "other documents")
+	if err = os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "source.txt")
+	sensitive := filepath.Join(dir, ".env.fixture")
+	for _, name := range []string{input, sensitive} {
+		if err = os.WriteFile(name, []byte("peer-document-content"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		key, mode, op, decision string
+		sensitive               bool
+	}{
+		{"read", "auto", "read_file", "", false}, {"write", "auto", "write_file", "", false}, {"command", "auto", "bash", "", false},
+		{"ask", "ask", "read_file", "remember_team", false}, {"again", "ask", "read_file", "", false}, {"different", "ask", "write_file", "allow_once", false},
+		{"ask-command", "ask", "bash", "remember_team", false}, {"repeat-command", "ask", "bash", "", false},
+		{"changed-command", "ask", "bash", "allow_once", false},
+		{"sensitive", "auto", "read_file", "allow_once", true}, {"command-sensitive", "auto", "bash", "allow_once", true},
+		{"full-read", "full_access", "read_file", "", false}, {"full-write", "full_access", "write_file", "", false}, {"full-command", "full_access", "bash", "", true},
+	} {
+		// The desktop fixture maps bash to host PowerShell on Windows only.
+		// Other hosts need an explicitly configured script provider.
+		if tc.op == "bash" && runtime.GOOS != "windows" {
+			continue
+		}
+		src := input
+		if tc.sensitive {
+			src = sensitive
+		}
+		target := filepath.Join(dir, tc.key+".txt")
+		args := map[string]string{"path": src}
+		switch tc.op {
+		case "write_file":
+			args = map[string]string{"path": target, "content": "document-write"}
+		case "bash":
+			if tc.key == "repeat-command" {
+				target = filepath.Join(dir, "ask-command.txt")
+				if err := os.WriteFile(target, []byte("changed since approval"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := fmt.Sprintf("Get-Content -LiteralPath '%s'; Set-Content -LiteralPath '%s' -Value 'document-write'", strings.ReplaceAll(src, "'", "''"), strings.ReplaceAll(target, "'", "''"))
+			args = map[string]string{"command": script}
+		}
+		raw, _ := json.Marshal(map[string]any{"tool": tc.op, "args": args})
+		prep, err := service.Preflight(ctx, cfg, ms, store.RunInput{Approval: tc.mode, MemberIDs: ids, Inherit: true, Policy: "free"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := st.Collaborate(ctx, tm.ID, "", tc.key, store.CollaborationRequest{Approval: tc.mode, MemberIDs: ids, Body: "document-fixture:" + string(raw), Prepared: prep, VerifiedRevision: tm.Revision}, cfg.GrantKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompted := false
+		for {
+			job, err := st.Job(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if job.Status == team.StatusWaitingInput && job.Decision == "" {
+				if prompted || tc.decision == "" {
+					t.Fatalf("%s: unexpected confirmation: %.160s", tc.key, job.Permission)
+				}
+				if _, err = st.Decide(ctx, job.ID, tc.decision, job.ApprovalVersion); err != nil {
+					t.Fatal(err)
+				}
+				prompted = true
+			}
+			if team.Terminal(job.Status) || job.Status == team.StatusBlocked {
+				if job.Status != team.StatusCompleted || job.Result == nil || !strings.Contains(*job.Result, "document completed") || prompted != (tc.decision != "") {
+					t.Fatalf("%s prompted=%v status=%s error=%v", tc.key, prompted, job.Status, job.Error)
+				}
+				if tc.op != "read_file" {
+					b, err := os.ReadFile(target)
+					if err != nil || strings.TrimSpace(string(b)) != "document-write" {
+						t.Fatalf("%s: missing external write %v", tc.key, err)
+					}
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}
+}

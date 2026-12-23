@@ -93,6 +93,9 @@ type runtimeDocument struct {
 		QueueTimeoutSeconds    *float64                  `yaml:"queue_timeout_seconds"`
 		MemoryScope            string                    `yaml:"memory_scope"`
 		PermissionMode         string                    `yaml:"permission_mode"`
+		PermissionReviewModel  string                    `yaml:"permission_review_model"`
+		AuditDays              *int                      `yaml:"permission_audit_retention_days"`
+		AuditRecords           *int                      `yaml:"permission_audit_max_records"`
 		PermissionRules        harness.PermissionRuleSet `yaml:"permission_rules"`
 		ToolAllowlist          *[]string                 `yaml:"tool_allowlist"`
 		ToolDenylist           []string                  `yaml:"tool_denylist"`
@@ -312,6 +315,16 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 		return result, fmt.Errorf("local_acp.permission_mode: %w", err)
 	}
 	cfg.PermissionMode = mode
+	cfg.PermissionAudit = cfg.PermissionAudit.Defaults()
+	if v := source.LocalACP.AuditDays; v != nil {
+		cfg.PermissionAudit.Days = *v
+	}
+	if v := source.LocalACP.AuditRecords; v != nil {
+		cfg.PermissionAudit.MaxRecords = *v
+	}
+	if err := cfg.PermissionAudit.Validate(); err != nil {
+		return result, err
+	}
 	if len(source.LocalACP.PermissionRules) > 0 {
 		if err := source.LocalACP.PermissionRules.Validate(); err != nil {
 			return result, fmt.Errorf("local_acp.permission_rules: %w", err)
@@ -722,6 +735,18 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			cfg.Media.ImageGenerationModels = append(cfg.Media.ImageGenerationModels, choice)
 		}
 	}
+	cfg.PermissionReviewModel = source.LocalACP.PermissionReviewModel
+	reviewName := cfg.PermissionReviewModel
+	if reviewName == "" {
+		reviewName = source.DefaultModel
+	}
+	if reviewName == "" && len(source.Models) > 0 {
+		reviewName = source.Models[0].Name
+	}
+	cfg.PermissionReviewChoice = modelChoices[reviewName]
+	if cfg.PermissionReviewChoice == "" && (cfg.PermissionReviewModel != "" || configuredRoutes) {
+		return result, fmt.Errorf("permission review model %q is missing or unavailable", reviewName)
+	}
 	if err := applySubagents(source, cfg, explicit, modelChoices, controls); err != nil {
 		return result, err
 	}
@@ -762,6 +787,7 @@ func (result *ConfigSource) computeDigests(document map[string]any) error {
 	for _, key := range []string{"api", "local_acp"} {
 		extract(key, models, "model_name")
 	}
+	extract("local_acp", models, "permission_review_model", "permission_audit_retention_days", "permission_audit_max_records")
 	extract("subagents", roles, "agents", "custom_agents")
 	for _, item := range []struct {
 		area   map[string]any

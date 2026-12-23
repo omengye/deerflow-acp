@@ -2,6 +2,31 @@ package harness
 
 import "fmt"
 
+type PermissionAuditPolicy struct {
+	Days       int
+	MaxRecords int
+}
+
+func (p PermissionAuditPolicy) Defaults() PermissionAuditPolicy {
+	if p.Days == 0 {
+		p.Days = 7
+	}
+	if p.MaxRecords == 0 {
+		p.MaxRecords = 10000
+	}
+	return p
+}
+
+func (p PermissionAuditPolicy) Validate() error {
+	if p.Days < 1 || p.Days > 30 {
+		return fmt.Errorf("permission_audit_retention_days must be 1..30")
+	}
+	if p.MaxRecords < 1 || p.MaxRecords > 100000 {
+		return fmt.Errorf("permission_audit_max_records must be 1..100000")
+	}
+	return nil
+}
+
 // PermissionMode is the default for new sessions, independent of hard tool limits.
 type PermissionMode string
 
@@ -47,7 +72,7 @@ func (m PermissionMode) Validate() error {
 
 // PermissionPolicyVersion identifies the latest built-in approval rules.
 // Execution contracts bind the revision applicable to their tools and mode.
-const PermissionPolicyVersion = "trusted-builtins-v5-unified-approval"
+const PermissionPolicyVersion = "trusted-builtins-v6-independent-review"
 
 // RequiresPermission classifies an exact host-owned built-in identity. Engine
 // callers must use RequiresToolPermission for tools from external sources.

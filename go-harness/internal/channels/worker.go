@@ -55,6 +55,20 @@ func (m *Manager) joinActive(i *instance) {
 	i.active = nil
 	i.mu.Unlock()
 }
+
+func (i *instance) commandReviewHint() string {
+	switch {
+	case !i.supportsCommandReview():
+		return ""
+	case i.commandReviewEnabled():
+		return "\n单次命令审批已开启。待审批消息会自动附上 /approve 确认码 和 /deny 确认码，10 分钟内有效。可用 /review 编号 查看可展示的完整命令，原文隐藏时请在桌面核对。发送 /status 可查看当前确认码。"
+	case len(i.cfg.LegacyAllowed) != 0:
+		return "\n当前绑定不允许在私聊中审批命令，请在桌面检查渠道权限。"
+	default:
+		return "\n单次命令审批未开启。可在桌面「设置 → 渠道」为当前绑定开启。"
+	}
+}
+
 func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Auth, cfg Config, msg channelproto.Message, session string) error {
 	command := strings.TrimSpace(msg.Text)
 	reply := ""
@@ -94,9 +108,9 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	}
 	switch {
 	case command == "/help":
-		reply = "/new 新会话\n/status 查看任务和待审批调用\n/permission ask|auto|full 切换权限\n/resume 恢复待确认任务\n/approve 批准或 /deny 拒绝聊天中提示的单项调用\n多项待审批时，发送 /approve 确认码 或 /deny 确认码\n/stop 停止当前任务\nFull Access 不绕过本机工具限制。"
+		reply = "/new 新会话\n/status 查看任务和待审批调用\n/permission 查看权限，用 /permission ask 或 /permission auto 切换模式\n/permission full 需先在桌面授权，仍受本机工具限制\n/resume 从原断点继续\n/approve 确认码 或 /deny 确认码 逐项决定。仅在提示允许的非命令调用中可省略确认码\n/stop 停止当前任务" + i.commandReviewHint()
 	case command == "/permission":
-		reply = "当前权限：" + ApprovalLabel(policy) + "。使用 /permission ask、/permission auto 或 /permission full。"
+		reply = "当前权限：" + ApprovalLabel(policy) + "。用 /permission ask 或 /permission auto 切换模式。/permission full 需先在桌面授权。" + i.commandReviewHint()
 	case strings.HasPrefix(command, "/permission "):
 		mode := strings.TrimSpace(strings.TrimPrefix(command, "/permission "))
 		if mode == "full" {

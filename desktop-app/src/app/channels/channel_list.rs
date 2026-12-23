@@ -129,9 +129,6 @@ pub(super) fn policy(item: &Value) -> &'static str {
     if item["bound"] != true {
         return "—";
     }
-    if item["read_only"] == true {
-        return crate::i18n::label("deerflow.channels.read_only");
-    }
     item["approval"]
         .as_str()
         .and_then(RuntimeMode::from_deerflow_approval)
@@ -348,10 +345,17 @@ impl Waku {
     ) -> Div {
         let s = &self.channel_settings;
         let owner = cx.entity().downgrade();
+        let settings_focus = self.settings_focus.clone();
         let viewport = div()
             .id("channel-rows")
             .track_focus(&s.list.focus)
             .tab_index(0)
+            .on_any_mouse_down(move |_, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&settings_focus, cx);
+                    window.prevent_default();
+                }
+            })
             .on_key_down(cx.listener(Self::channel_list_key))
             .child(
                 list(s.list.viewport.clone(), move |pos, window, cx| {
@@ -520,10 +524,7 @@ impl Waku {
             .text_size(sp(12.5))
             .truncate()
             .text_color(
-                if item["approval"] == "full_access"
-                    && item["read_only"] != true
-                    && item["bound"] == true
-                {
+                if item["approval"] == "full_access" && item["bound"] == true {
                     theme.accent
                 } else {
                     theme.text_secondary
@@ -591,7 +592,9 @@ impl Waku {
             el.border_t_1().border_color(theme.border)
         })
         .when(
-            s.list.focus.is_focused(window) && s.list.cursor == pos,
+            window.last_input_was_keyboard()
+                && s.list.focus.is_focused(window)
+                && s.list.cursor == pos,
             |el| el.bg(theme.overlay).border_b_1().border_color(theme.accent),
         )
         .into_any_element()

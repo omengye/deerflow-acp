@@ -59,23 +59,26 @@ type PermissionRequest struct {
 		DeerFlow struct {
 			// MCPServer and MCPTool name the MCP origin of the tool, when the
 			// daemon reports it.
-			CredentialForm      json.RawMessage `json:"credentialForm,omitempty"`
-			MCPServer           string          `json:"mcpServer"`
-			MCPTool             string          `json:"mcpTool"`
-			TrustedBuiltin      bool            `json:"trustedBuiltin"`
-			CanRemember         bool            `json:"canRemember,omitempty"`
-			Risk                string          `json:"risk,omitempty"`
-			RequiresHuman       bool            `json:"requiresHuman"`
-			Operation           string          `json:"operation"`
-			NormalizedTarget    string          `json:"normalizedTarget"`
-			ExpectedFileVersion string          `json:"expectedFileVersion"`
-			BindingID           string          `json:"bindingId"`
-			ApprovalID          string          `json:"approvalId"`
-			ToolCallID          string          `json:"toolCallId"`
-			ExecutionRunID      string          `json:"executionRunId"`
-			ArgumentsDigest     string          `json:"argumentsDigest"`
-			ResourceIdentity    string          `json:"resourceIdentity"`
-			ConfigVersion       int64           `json:"configVersion"`
+			CredentialForm        json.RawMessage `json:"credentialForm,omitempty"`
+			MCPServer             string          `json:"mcpServer"`
+			MCPTool               string          `json:"mcpTool"`
+			TrustedBuiltin        bool            `json:"trustedBuiltin"`
+			CanRemember           bool            `json:"canRemember,omitempty"`
+			Risk                  string          `json:"risk,omitempty"`
+			ReviewDecision        string          `json:"reviewDecision,omitempty"`
+			RequiresHuman         bool            `json:"requiresHuman"`
+			Operation             string          `json:"operation"`
+			NormalizedTarget      string          `json:"normalizedTarget"`
+			ExternalDocumentRead  bool            `json:"externalDocumentRead,omitempty"`
+			ExternalDocumentWrite bool            `json:"externalDocumentWrite,omitempty"`
+			ExpectedFileVersion   string          `json:"expectedFileVersion"`
+			BindingID             string          `json:"bindingId"`
+			ApprovalID            string          `json:"approvalId"`
+			ToolCallID            string          `json:"toolCallId"`
+			ExecutionRunID        string          `json:"executionRunId"`
+			ArgumentsDigest       string          `json:"argumentsDigest"`
+			ResourceIdentity      string          `json:"resourceIdentity"`
+			ConfigVersion         int64           `json:"configVersion"`
 		} `json:"io.github.omengye.deerflow/extensions"`
 	} `json:"_meta"`
 

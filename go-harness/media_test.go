@@ -238,8 +238,14 @@ func TestSDKPresentFilesCommitsImmutableArtifactWithToolReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
+	var reviews atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("independent permission reviewer")) {
+			reviews.Add(1)
+			skillToolResponse(w, true, "", "", `[{"id":"1","decision":"ASK","reason":"uncertain"}]`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if calls.Add(1) == 1 {
 			chunk := map[string]any{"id": "fixture", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"index": 0, "id": "present-report", "type": "function", "function": map[string]any{"name": "present_files", "arguments": `{"paths":[".deerflow/outputs/report.txt"]}`}}}}, "finish_reason": "tool_calls"}}}
@@ -322,7 +328,7 @@ func TestSDKPresentFilesCommitsImmutableArtifactWithToolReceipt(t *testing.T) {
 	if !strings.Contains(string(encoded), ref.ID) {
 		t.Fatal("artifact reference missing from durable receipt")
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 2 || reviews.Load() != 1 {
 		t.Fatal("reopening replayed artifact tool")
 	}
 }

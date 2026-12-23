@@ -74,6 +74,15 @@ func (p nativeFeedbackFixture) Handle(_ context.Context, method string, raw json
 			if strings.HasSuffix(in.Key, "-image-notice") {
 				name = "image-notice-" + in.Message.ID + ".json"
 			}
+			if strings.HasSuffix(in.Key, "-file-notice") {
+				name = "file-notice-" + in.Message.ID + ".json"
+			}
+			if in.File != nil {
+				if _, err := in.File.ReadSnapshot(context.Background()); err != nil || in.Image != nil || in.Text != "" {
+					return nil, errors.New("invalid fixture file snapshot")
+				}
+				name = "file-" + in.Message.ID + "-" + in.Key + ".json"
+			}
 			if in.Image != nil {
 				data, err := os.ReadFile(in.Image.Path)
 				if err != nil || int64(len(data)) != in.Image.Size || fmt.Sprintf("%x", sha256.Sum256(data)) != in.Image.SHA256 {
@@ -368,6 +377,17 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	}
 	defer c.Close()
 	setupFeedbackPlugin(t, c, workspace, dir, "native", plugin)
+	status, err := c.channels.Status(t.Context(), "native-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := status.(map[string]any)
+	if binding["approval"] != harness.ApprovalAuto {
+		t.Fatal("new channel should start in Auto even when global mode is Ask")
+	}
+	if _, err = c.channels.SetPermissions(t.Context(), "native-test", binding["revision"].(int64), harness.ApprovalAsk); err != nil {
+		t.Fatal(err)
+	}
 	firstCreatedMS := time.Now().UnixMilli()
 	if plugin == "feishu" {
 		// Send at the first valid provider timestamp after binding. The host
@@ -387,24 +407,7 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	if plugin == "wechat" {
 		waitFeedbackFile(t, dir, "progress-*.json", func(body []byte) bool { return strings.Contains(string(body), `"status":"blocked"`) })
 	}
-	// The fixture writes the reply just before acknowledging send. Wait for
-	// the host's durable delivery receipt before simulating the human response.
-	ctx, cancel := context.WithTimeout(t.Context(), feedbackWaitTimeout)
-	defer cancel()
-	var confirmationSentMS int64
-	for {
-		var sent bool
-		if err := c.store.DB().QueryRowContext(ctx, `SELECT status='sent',confirmation_sent_ms FROM harness_channel_messages WHERE instance='native-test' AND id='1'`).Scan(&sent, &confirmationSentMS); err != nil {
-			t.Fatal(err)
-		}
-		if sent {
-			if confirmationSentMS == 0 {
-				t.Fatal("permission notice lacks a delivery timestamp")
-			}
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	confirmationSentMS := waitForConfirmationReceipt(t, c, 1)
 	putFeedbackMessageAt(t, dir, 2, command, max(firstCreatedMS, confirmationSentMS)+1)
 	final := feedbackReply(t, dir, 2)
 	if command == "/deny" {
@@ -426,5 +429,27 @@ func testChannelPermissionReply(t *testing.T, plugin, command string) {
 	paths, _ := filepath.Glob(filepath.Join(dir, "progress-*.json"))
 	if len(paths) != 4 {
 		t.Fatal("expected start/blocked and resumed start/completed", len(paths))
+	}
+}
+
+func waitForConfirmationReceipt(t *testing.T, c *Client, n int) int64 {
+	t.Helper()
+	// The fixture writes the reply just before acknowledging send. Wait for
+	// the host's durable delivery receipt before simulating the human response.
+	ctx, cancel := context.WithTimeout(t.Context(), feedbackWaitTimeout)
+	defer cancel()
+	var confirmationSentMS int64
+	for {
+		var sent bool
+		if err := c.store.DB().QueryRowContext(ctx, `SELECT status='sent',confirmation_sent_ms FROM harness_channel_messages WHERE instance='native-test' AND id=?`, strconv.Itoa(n)).Scan(&sent, &confirmationSentMS); err != nil {
+			t.Fatal(err)
+		}
+		if sent {
+			if confirmationSentMS == 0 {
+				t.Fatal("permission notice lacks a delivery timestamp")
+			}
+			return confirmationSentMS
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
