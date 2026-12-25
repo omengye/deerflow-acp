@@ -24,6 +24,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/runtimepaths"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 	"github.com/omengye/deerflow-acp/go-harness/internal/websearch"
 	"go.yaml.in/yaml/v3"
 )
@@ -151,6 +152,7 @@ type runtimeDocument struct {
 		Trigger   yaml.Node `yaml:"trigger"`
 		Keep      yaml.Node `yaml:"keep"`
 	} `yaml:"summarization"`
+	Observability telemetry.Config `yaml:"observability"`
 }
 
 func modelProvider(use string) (string, error) {
@@ -619,6 +621,7 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 	if p := source.LocalACP.ClosedRetentionDays; p != nil && !explicit["closed-session-retention-days"] {
 		cfg.Retention.ClosedDays = *p
 	}
+	cfg.Observability = source.Observability
 	if p := source.LocalACP.CleanupIntervalSeconds; p != nil && !explicit["session-cleanup-interval"] {
 		cfg.Retention.CheckInterval = time.Duration(*p * float64(time.Second))
 	}

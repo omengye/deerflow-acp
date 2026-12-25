@@ -3,8 +3,6 @@
 use super::*;
 
 pub(super) struct PermissionRulesEditor {
-    pub(super) remembered: Vec<Value>,
-    pub(super) remembered_loaded: bool,
     pub(super) adding: bool,
     pub(super) draft_action: &'static str,
     pub(super) tool_input: Entity<TextInput>,
@@ -17,8 +15,6 @@ pub(super) struct PermissionRulesEditor {
 impl PermissionRulesEditor {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
-            remembered: Vec::new(),
-            remembered_loaded: false,
             adding: false,
             draft_action: "allow",
             tool_input: cx.new(|cx| {
@@ -96,7 +92,7 @@ pub(super) fn rule_summary(rule: &Value) -> String {
     parts.join(" · ")
 }
 
-fn action_badge(action: &str, theme: Theme) -> Div {
+pub(super) fn action_badge(action: &str, theme: Theme) -> Div {
     let (label, color) = match action {
         "deny" => (crate::i18n::label("deerflow.perm_rules.action_deny"), theme.danger),
         "ask" => (crate::i18n::label("deerflow.perm_rules.action_ask"), theme.warning),
@@ -225,19 +221,6 @@ fn input_box(label: impl Into<SharedString>, input: Entity<TextInput>, theme: Th
 }
 
 impl Waku {
-    pub(super) fn deerflow_load_remembered_permissions(&mut self, cx: &mut Context<Self>) {
-        if self.deerflow_settings.busy()
-            || self.deerflow_settings.status["running"].as_bool() != Some(true)
-        {
-            return;
-        }
-        self.deerflow_request(
-            "manage",
-            json!({"operation": "permissions.remembered.list"}),
-            cx,
-        );
-    }
-
     pub(super) fn render_deerflow_permission_rules(
         &self,
         theme: Theme,
@@ -245,117 +228,8 @@ impl Waku {
     ) -> AnyElement {
         let state = &self.deerflow_settings;
         let editor = &state.permission_rules;
-        let running = state.status["running"].as_bool() == Some(true);
-        let manage_disabled = state.busy() || state.applying() || !running;
         let can_edit_rules = state.can_edit_field("/runtime/permission_rules");
 
-        // Card 1: Revocable approvals held by active sessions.
-        let mut remembered_card = df_group(theme).child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(12.0))
-                .child(df_label(
-                    crate::i18n::label("deerflow.perm_rules.remembered_title"),
-                    crate::i18n::label("deerflow.perm_rules.remembered_hint"),
-                    theme,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_none()
-                        .child(df_button(
-                            "df-perm-remembered-refresh",
-                            crate::i18n::label("deerflow.perm_rules.refresh"),
-                            manage_disabled,
-                            false,
-                            theme,
-                            cx,
-                            |this, _, cx| this.deerflow_load_remembered_permissions(cx),
-                        ))
-                        .child(df_button(
-                            "df-perm-remembered-clear",
-                            crate::i18n::label("deerflow.perm_rules.clear_all"),
-                            manage_disabled || editor.remembered.is_empty(),
-                            false,
-                            theme,
-                            cx,
-                            |this, _, cx| {
-                                this.deerflow_request(
-                                    "manage",
-                                    json!({"operation": "permissions.remembered.clear"}),
-                                    cx,
-                                );
-                            },
-                        )),
-                ),
-        );
-
-        if !running {
-            remembered_card = remembered_card.child(
-                div()
-                    .text_size(sp(12.5))
-                    .text_color(theme.text_tertiary)
-                    .child(crate::i18n::label("deerflow.perm_rules.daemon_offline")),
-            );
-        } else if editor.remembered.is_empty() {
-            remembered_card = remembered_card.child(
-                div()
-                    .text_size(sp(12.5))
-                    .text_color(theme.text_tertiary)
-                    .child(crate::i18n::label("deerflow.perm_rules.remembered_empty")),
-            );
-        } else {
-            let mut list = div().flex().flex_col().gap(px(6.0));
-            for (idx, rule) in editor.remembered.iter().enumerate() {
-                let id = rule["id"].as_str().unwrap_or("").to_owned();
-                let summary = rule_summary(rule);
-                list = list.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(action_badge("allow", theme))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(sp(12.5))
-                                .text_color(theme.text)
-                                .child(SharedString::from(summary)),
-                        )
-                        .child(df_button(
-                            SharedString::from(format!("df-perm-rem-del-{idx}")),
-                            crate::i18n::label("deerflow.perm_rules.revoke"),
-                            manage_disabled || id.is_empty(),
-                            false,
-                            theme,
-                            cx,
-                            move |this, _, cx| {
-                                this.deerflow_request(
-                                    "manage",
-                                    json!({
-                                        "operation": "permissions.remembered.delete",
-                                        "id": id,
-                                    }),
-                                    cx,
-                                );
-                            },
-                        )),
-                );
-            }
-            remembered_card = remembered_card.child(list);
-        }
-
-        // Card 2: Fine-grained Deny > Ask > Allow rules in config.yaml.
         let rules = state
             .draft
             .as_ref()
@@ -672,12 +546,7 @@ impl Waku {
             .w_full()
             .flex()
             .flex_col()
-            .child(df_button("df-permission-audit-open",crate::i18n::label("deerflow.audit.link"),state.busy(),false,theme,cx,|this,_,cx|{
-                this.open_settings_page(SettingsPage::DeerFlowAdvanced,cx);
-                this.deerflow_select_section(Section::Audit,cx);
-                this.settings_scroll.set_offset(gpui::Point::default());
-            }))
-            .child(remembered_card)
+            .child(self.render_permission_shortcuts(theme, cx))
             .child(rules_card)
             .into_any_element()
     }

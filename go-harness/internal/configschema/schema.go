@@ -123,6 +123,7 @@ func Describe() Schema {
 		HostSetting{ConfigPath: "wechat", Apply: "migration", Edit: "channels", Description: "Legacy iLink configuration is imported once into the host channel store. Use Settings > Channels or channel.* management for independent enablement, workspace and login. Credentials never enter the configuration document."},
 		HostSetting{ConfigPath: "local_acp.max_artifact_size_mib", Apply: "restart", Edit: "host_yaml", Description: "Maximum size of each output artifact in MiB; positive integer, default 500. Applies to presentation and reads."},
 		HostSetting{ConfigPath: "local_acp.max_iterations", Apply: "restart", Edit: "host_yaml", Description: "Optional model/tool iterations per agent run; 0 (default) disables."},
+		HostSetting{ConfigPath: "observability", Apply: "restart", Edit: "host_yaml", Description: "Optional OTLP/HTTP JSON tracing (Langfuse/OpenTelemetry compatible); disabled by default (observability.enabled: false)."},
 	)
 	schema.Hash = digest(schema)
 	return schema

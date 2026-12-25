@@ -38,6 +38,7 @@ pub mod persistence;
 pub mod projectless;
 pub mod settings;
 pub mod skills;
+pub mod telemetry;
 pub mod terminal;
 pub mod theme;
 pub mod workspace;

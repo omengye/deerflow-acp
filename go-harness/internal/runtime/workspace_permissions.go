@@ -3,10 +3,12 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
@@ -42,6 +44,10 @@ func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p 
 	if err != nil || !session.SameWorkspace(path, x.CWD) {
 		return nil, nil
 	}
+	return s.workspaceMatchKey(x, p, path, session.RootsFromContext(ctx).Paths(x.ID))
+}
+
+func (s *Service) workspaceMatchKey(x harness.Session, p harness.PermissionRequest, path string, roots []string) (*workspacePermission, error) {
 	key := &workspacePermission{workspace: path, tool: p.ToolName, scope: "exact"}
 	if p.CanRefreshSecrets {
 		key.scope = "secret_refresh"
@@ -50,7 +56,6 @@ func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p 
 		// Keep grants for automated sources in distinct, revocable namespaces.
 		key.scope = strings.SplitN(x.AutomationScope, ":", 2)[0] + ":" + key.scope
 	}
-	roots := session.RootsFromContext(ctx).Paths(x.ID)
 	if runtime.GOOS == "windows" {
 		path = strings.ToLower(path)
 		for i := range roots {
@@ -88,15 +93,44 @@ func (s *Store) hasWorkspacePermission(ctx context.Context, key *workspacePermis
 	return found, err
 }
 
-func (s *Store) saveWorkspacePermission(ctx context.Context, key *workspacePermission) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO harness_workspace_approvals(id,workspace,tool,scope,digest,created_at)
-		VALUES(?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING`,
-		NewID(), key.workspace, key.tool, key.scope, key.digest[:], timestamp())
+func migrateWorkspaceApprovals(ctx context.Context, db *sql.DB) error {
+	for _, col := range []string{"operation_kind", "command_info"} {
+		var found bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_workspace_approvals') WHERE name=?)`, col).Scan(&found); err != nil {
+			return err
+		}
+		if !found {
+			if _, err := db.ExecContext(ctx, `ALTER TABLE harness_workspace_approvals ADD COLUMN `+col+` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) saveWorkspacePermission(ctx context.Context, key *workspacePermission, operation string, command approvalCommand) error {
+	var info string
+	if commandTool(key.tool) {
+		raw, err := json.Marshal(command)
+		if err != nil {
+			return err
+		}
+		info = string(raw)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO harness_workspace_approvals(id,workspace,tool,scope,digest,created_at,operation_kind,command_info)
+		VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING`,
+		NewID(), key.workspace, key.tool, key.scope, key.digest[:], timestamp(), operation, info)
 	return err
 }
 
-func (s *Store) workspacePermissions(ctx context.Context) ([]RememberedPermission, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,workspace,tool,scope FROM harness_workspace_approvals ORDER BY created_at DESC,id`)
+func (s *Service) workspacePermissions(ctx context.Context, previews bool) ([]RememberedPermission, error) {
+	if previews && !s.approvalCommandsRecovered.Load() {
+		if err := s.recoverApprovalCommands(ctx); err != nil {
+			return nil, err
+		}
+		s.approvalCommandsRecovered.Store(true)
+	}
+	rows, err := s.Store.db.QueryContext(ctx, `SELECT id,workspace,tool,scope,created_at,operation_kind,CASE WHEN ? THEN command_info ELSE '' END FROM harness_workspace_approvals ORDER BY created_at DESC,id`, previews)
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +138,15 @@ func (s *Store) workspacePermissions(ctx context.Context) ([]RememberedPermissio
 	var list []RememberedPermission
 	for rows.Next() {
 		r := RememberedPermission{Action: harness.PermissionActionAllow}
-		if err = rows.Scan(&r.ID, &r.Workspace, &r.Tool, &r.Scope); err != nil {
+		var created, info string
+		if err = rows.Scan(&r.ID, &r.Workspace, &r.Tool, &r.Scope, &created, &r.OperationKind, &info); err != nil {
 			return nil, err
+		}
+		if previews && commandTool(r.Tool) {
+			r.Command = storedCommand(info).summary()
+		}
+		if at, err := time.Parse(time.RFC3339Nano, created); err == nil {
+			r.CreatedMS = at.UnixMilli()
 		}
 		list = append(list, r)
 	}

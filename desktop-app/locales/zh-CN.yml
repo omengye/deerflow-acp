@@ -1086,13 +1086,43 @@ deerflow.perm_rules.review_sensitive: "敏感或破坏性操作"
 deerflow.perm_rules.review_failure: "审核失败或响应不完整"
 deerflow.perm_rules.review_repeat: "任务内重复被拒的操作"
 deerflow.perm_rules.review_uncertain: "依据不足，需要确认"
+deerflow.review.title: "权限审核"
+deerflow.review.approved_command: "授权命令"
+deerflow.review.first_command: "首次授权命令"
+deerflow.review.requested_command: "请求命令"
+deerflow.review.executed_command: "执行命令"
+deerflow.review.hidden_command: "无法确认可安全展示，已隐藏。"
+deerflow.review.missing_command: "暂无可关联的命令。"
+deerflow.review.masked: "已脱敏"
+deerflow.review.hint: "管理已记住的授权，查看权限审核日志。"
+deerflow.review.link: "管理已记住的授权 ↗"
+deerflow.review.git_status: "查看 Git 状态"
+deerflow.review.git_diff: "查看 Git 变更"
+deerflow.review.git_diff_stat: "查看 Git 变更统计"
+deerflow.review.git_log: "查看 Git 提交记录"
+deerflow.review.go_test: "运行 Go 测试"
+deerflow.review.command: "执行命令"
+deerflow.review.session: "仅本会话"
+deerflow.review.scope: "授权范围"
+deerflow.review.match: "匹配条件"
+deerflow.review.validity: "有效期"
+deerflow.review.created: "授权时间"
+deerflow.review.exact: "仅匹配相同工具和参数。"
+deerflow.review.bound: "仅可更新同一组已绑定的密钥。仅 Auto 模式下的低风险命令可更换脚本。"
+deerflow.review.workspace_lifetime: "工作区、附加目录、审批模式和来源一致时，新会话和重启后仍有效。"
+deerflow.review.session_lifetime: "断开连接或更改会话配置后失效。"
+deerflow.review.confirm_revoke: "撤销这条授权？"
+deerflow.review.confirm_clear: "清空全部 %{count} 条已记住的授权？"
+deerflow.review.reevaluate: "后续调用将按当前规则重新判断。"
+deerflow.review.clear_scope: "将清空所有工作区和会话中已记住的授权，保留权限审核日志。"
+deerflow.review.unavailable: "授权列表加载失败，请刷新重试。"
 deerflow.perm_rules.remembered_title: 已记住的授权
-deerflow.perm_rules.remembered_hint: 工作区授权在新会话和重启后仍有效，仅限相同审批模式。会话授权在断开连接后失效。可随时撤销单条授权或全部清空。
+deerflow.perm_rules.remembered_hint: "点击授权查看详情，可复制展示的命令或撤销授权。"
 deerflow.perm_rules.workspace: "工作区 %{value}"
 deerflow.perm_rules.secret_refresh: 更新已绑定的密钥
 deerflow.perm_rules.refresh: 刷新
-deerflow.perm_rules.clear_all: 清空全部
-deerflow.perm_rules.revoke: 撤销
+deerflow.perm_rules.clear_all: "清空授权"
+deerflow.perm_rules.revoke: "撤销授权"
 deerflow.perm_rules.revoked: 已撤销该条记住的授权。
 deerflow.perm_rules.cleared: 已清空全部记住的授权。
 deerflow.perm_rules.daemon_offline: 启动本地 DeerFlow 服务后可查看或撤销已记住的授权。
@@ -1140,7 +1170,7 @@ settings.deerflow_advanced: 高级
 settings.deerflow_skill_center: 技能
 settings.deerflow_models_keywords: 模型 model provider api 地址 密钥 图片 上下文
 settings.deerflow_tools_keywords: 工具 tool 权限 审批 命令 powershell bash opencli mcp 网页 代理 proxy
-settings.deerflow_advanced_keywords: 高级 advanced 子代理 角色 记忆 技能来源 预算 额度 超时 服务 日志 诊断 数据 来源 导入
+settings.deerflow_advanced_keywords: 高级 advanced 子代理 角色 记忆 技能来源 预算 额度 超时 服务 日志 诊断 数据 来源 导入 权限审核 权限审核日志 已记住的授权 撤销授权
 settings.deerflow_keywords: deerflow 模型 智能体 长期记忆 技能 工具 权限 ACP 运行 诊断 数据 恢复
 
 server.title: "DeerFlow 服务端"
@@ -2544,8 +2574,8 @@ deerflow.approvals.credentials: "录入凭据"
 deerflow.approvals.run: "确认执行"
 deerflow.approvals.cancel: "取消本次操作"
 deerflow.approvals.allow_workspace: "允许此类操作"
-deerflow.approvals.workspace_match_hint: "在相同工作区、审批模式和来源下记住此工具及其参数。重启后仍有效，可在“工具与权限”中撤销。"
-deerflow.approvals.workspace_refresh_hint: "仅允许写回同一组绑定密钥。仅 Auto 下的低风险命令可更换脚本。授权限当前工作区和来源，重启后仍有效，可在“工具与权限”中撤销。"
+deerflow.approvals.workspace_match_hint: "在相同工作区、审批模式和来源下记住此工具及其参数。重启后仍有效，可在“高级 → 权限审核”中撤销。"
+deerflow.approvals.workspace_refresh_hint: "仅允许写回同一组绑定密钥。仅 Auto 下的低风险命令可更换脚本。授权限当前工作区和来源，重启后仍有效，可在“高级 → 权限审核”中撤销。"
 deerflow.approvals.allow_session: "仅本会话允许此类操作"
 deerflow.approvals.match_hint: "本会话将自动允许工具和参数完全相同的调用，断开连接后失效。"
 deerflow.approvals.refresh_hint: "仅本会话允许写回相同绑定的密钥，断开后失效。仅 Auto 下的低风险命令可更换脚本。"

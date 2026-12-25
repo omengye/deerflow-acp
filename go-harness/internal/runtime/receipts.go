@@ -379,7 +379,7 @@ func unsettledReceiptSQL(alias string) string {
 
 func stoppedToolRecoveryContext(ctx context.Context, q executionQuery, sessionID string) (context.Context, error) {
 	var stopped bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_runs WHERE session_id=? AND (status='failed' OR (status='cancelled' AND stop_reason='cancelled')))`, sessionID).Scan(&stopped); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_runs WHERE session_id=? AND (status='failed' OR (status='cancelled' AND stop_reason='cancelled') OR stop_reason IN ('max_turn_requests','max_tokens')))`, sessionID).Scan(&stopped); err != nil {
 		return ctx, err
 	}
 	if stopped {

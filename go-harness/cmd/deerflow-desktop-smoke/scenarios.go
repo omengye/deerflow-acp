@@ -30,7 +30,7 @@ func (s *smoke) startupRecovery() obj {
 	document := s.waku.deerflow("snapshot")
 	need(bytes.Equal(before, []byte(read(s.config))), "bootstrap changed copied configuration")
 	need(exists(filepath.Join(s.root, "user-data/skills/smoke-recovery-evolved")) && exists(filepath.Join(s.root, "user-data/skills-exports/smoke-recovery")), "portable managed stores not initialized")
-	need(exists(filepath.Join(s.root, "user-data/skills/public/bootstrap/SKILL.md")), "store provisioning lost initial bundled skills")
+	need(exists(filepath.Join(s.root, "user-data/skills/public/code-documentation/SKILL.md")), "store provisioning lost initial bundled skills")
 	s.log("Copied configuration initializes missing portable Skills stores", obj{})
 
 	// External custom sources must be diagnosed, never silently created.
@@ -317,15 +317,15 @@ func (s *smoke) skill(session, runtime string) {
 		need(page["items"] != nil && len(array(page["items"])) == 0, "new profile must return an empty activity page for %q", filter)
 	}
 	s.log("Current skills, learning status and all activity filters accepted through Waku and Go management", obj{})
-	marker, id := s.fake.plan("skill", obj{"skill": "bootstrap"})
+	marker, id := s.fake.plan("skill", obj{"skill": "code-documentation"})
 	start := s.fake.count()
-	s.prompt(session, runtime, marker+": Load the bootstrap skill then report completion.")
+	s.prompt(session, runtime, marker+": Load the code-documentation skill then report completion.")
 	count := 0
 	finished := object(s.waku.event(runtime, "turnFinished", nil, func(p obj) { count++; s.respond(session, runtime, p, "allow_once") }))
 	need(finished["success"] == true && count == 0, "read-only skill unexpectedly required approval: %v, %d", finished, count)
 	result := toolResult(s.fake.since(start), id)
-	need(result != nil && strings.Contains(messageText(result), "Bootstrap Soul"), "bundled skill body missing from model")
-	s.log("Bundled skill loaded through Waku and Go ACP without approval", obj{"name": "bootstrap", "permission_count": count})
+	need(result != nil && strings.Contains(messageText(result), "Code Documentation Skill"), "bundled skill body missing from model")
+	s.log("Bundled skill loaded through Waku and Go ACP without approval", obj{"name": "code-documentation", "permission_count": count})
 }
 func (s *smoke) startApproval(session string, cursor any) (string, any) {
 	runtime := uuid()

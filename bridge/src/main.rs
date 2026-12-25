@@ -15,6 +15,7 @@ mod data_directory;
 mod gateway;
 mod remote;
 mod stdio;
+mod telemetry;
 mod v1;
 mod v2;
 #[cfg(windows)]

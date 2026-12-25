@@ -83,10 +83,12 @@ type RunRequest struct {
 }
 
 type Usage struct {
-	InputTokens  int64 `json:"inputTokens"`
-	OutputTokens int64 `json:"outputTokens"`
-	TotalTokens  int64 `json:"totalTokens"`
-	Estimated    bool  `json:"estimated,omitempty"`
+	InputTokens     int64 `json:"inputTokens"`
+	OutputTokens    int64 `json:"outputTokens"`
+	TotalTokens     int64 `json:"totalTokens"`
+	CachedTokens    int64 `json:"cachedTokens,omitempty"`
+	ReasoningTokens int64 `json:"reasoningTokens,omitempty"`
+	Estimated       bool  `json:"estimated,omitempty"`
 }
 
 // ContextBreakdown estimates how the latest lead model request's input

@@ -132,7 +132,7 @@ func (m *toolMiddleware) requestFor(ctx context.Context, tc *adk.ToolContext, ar
 		ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID,
 		RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion,
 		ToolCallID: tc.CallID, ToolName: tc.Name, Arguments: append(json.RawMessage(nil), arguments...),
-		TrustedBuiltin: m.trusted[tc.Name] && origin.Server == "",
+		TrustedBuiltin: m.isTrusted(tc.Name) && origin.Server == "",
 		MCPServer:      origin.Server, MCPTool: origin.Original,
 		CredentialScope: scope, CredentialTarget: destination,
 	}
@@ -172,7 +172,7 @@ func (m *toolMiddleware) mcpOrigin(ctx context.Context, name string) mcp.Catalog
 			return origin
 		}
 	}
-	if m.trusted[name] {
+	if m.isTrusted(name) {
 		return mcp.CatalogTool{}
 	}
 	if origin, ok := m.origins[name]; ok {

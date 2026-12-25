@@ -17,6 +17,7 @@ fn form_composition_mounts_once_only_on_settings_pages() {
     for section in [
         Section::Common,
         Section::Advanced,
+        Section::Remembered,
         Section::Audit,
         Section::SkillCenter,
         Section::Sources,

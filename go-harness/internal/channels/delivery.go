@@ -14,6 +14,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/channelproto"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
+	harnesssession "github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
 func allowed(cfg Config, auth channelproto.Auth, sender string) bool {
@@ -53,7 +54,7 @@ func (m *Manager) step(ctx context.Context, i *instance) error {
 		// transport and still dispatch work this step, even if more receipts
 		// are pending, so repeated receipt failures cannot starve the task.
 		i.mu.Lock()
-		if ctx.Err() != nil || !i.cfg.Enabled || i.auth.Account != auth.Account || i.auth.Owner != auth.Owner || i.cfg.Workspace != cfg.Workspace {
+		if ctx.Err() != nil || !i.cfg.Enabled || i.auth.Account != auth.Account || i.auth.Owner != auth.Owner || !harnesssession.SameWorkspace(i.cfg.Workspace, cfg.Workspace) {
 			i.mu.Unlock()
 			return ctx.Err()
 		}
@@ -99,7 +100,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	m.updateClockOffsetLocked(i, batch.ServerTimeMS)
-	if i.auth.Account != auth.Account || i.cfg.Workspace != cfg.Workspace || i.cfg.ActiveSinceMS != cfg.ActiveSinceMS {
+	if i.auth.Account != auth.Account || !harnesssession.SameWorkspace(i.cfg.Workspace, cfg.Workspace) || i.cfg.ActiveSinceMS != cfg.ActiveSinceMS {
 		return userError("channel account changed")
 	}
 	if ctx.Err() != nil {
@@ -234,7 +235,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	var msg channelproto.Message
 	var state, reply, session, key, workspace, kind, offered string
 	i.mu.Lock()
-	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || cfg.Workspace != i.cfg.Workspace {
+	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || !harnesssession.SameWorkspace(cfg.Workspace, i.cfg.Workspace) {
 		i.mu.Unlock()
 		return false, userError("channel identity changed")
 	}
@@ -274,7 +275,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 		defer cancel()
 		_, _ = m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status='unknown' WHERE instance=? AND account=? AND id=? AND status IN ('running','sending')`, i.id, auth.Account, msg.ID)
 	}()
-	if !allowed(cfg, auth, msg.Sender) || workspace != cfg.Workspace || (requiresContext && strings.TrimSpace(msg.Context) == "") {
+	if !allowed(cfg, auth, msg.Sender) || !harnesssession.SameWorkspace(workspace, cfg.Workspace) || (requiresContext && strings.TrimSpace(msg.Context) == "") {
 		_, err = m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET status='ignored' WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID)
 		return true, err
 	}
@@ -530,7 +531,7 @@ func (m *Manager) EnqueueNotificationTx(ctx context.Context, tx *sql.Tx, spec au
 		copyTarget.Account = auth.Account
 	}
 	target = &copyTarget
-	if auth.Account != target.Account || !allowed(cfg, auth, target.Sender) || cfg.Workspace != spec.Workspace {
+	if auth.Account != target.Account || !allowed(cfg, auth, target.Sender) || !harnesssession.SameWorkspace(cfg.Workspace, spec.Workspace) {
 		return recordBlocked()
 	}
 	var contextToken string

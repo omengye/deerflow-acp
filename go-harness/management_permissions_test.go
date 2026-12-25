@@ -94,4 +94,40 @@ func TestManagementPermissionsRememberedListDeleteClear(t *testing.T) {
 	}
 	run("private-first", true)
 	run("private-second", true)
+	run("git status --short\ngit diff", true)
+	run("curl -H 'Authorization: Bearer should-never-appear'", true)
+	preview, err := c.ManageLocal(ctx, req("permissions.remembered.list", map[string]any{"include_commands": true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown, hidden := false, false
+	for _, r := range preview.(map[string]any)["rules"].([]hr.RememberedPermission) {
+		value, err := c.ManageLocal(ctx, req("permissions.remembered.command", map[string]any{"id": r.ID}))
+		if err != nil || r.Command == nil {
+			t.Fatal("missing command projection", err)
+		}
+		view := value.(hr.CommandView)
+		if view.Status != r.Command.Status || strings.Contains(view.Text+r.Command.Text, "should-never-appear") {
+			t.Fatal("unsafe projection")
+		}
+		switch {
+		case view.Status == "hidden":
+			hidden = view.Text == "" && r.Command.Text == ""
+		case view.Text == "git status --short\ngit diff":
+			shown = r.Command.Text == "git status --short…"
+		}
+	}
+	if !shown || !hidden {
+		t.Fatal("expected both a safe preview and a hidden command")
+	}
+	for _, bad := range []localhost.ManagementRequest{
+		req("permissions.audit.command", map[string]any{"seq": 0}),
+		req("permissions.audit.command", map[string]any{"seq": 1, "run_id": "unrelated"}),
+		req("permissions.remembered.command", map[string]any{"id": rules[0].ID}),
+		req("permissions.remembered.list", map[string]any{"include_commands": "true"}),
+	} {
+		if _, err = c.ManageLocal(ctx, bad); err == nil {
+			t.Fatal("invalid command lookup accepted", bad.Operation)
+		}
+	}
 }

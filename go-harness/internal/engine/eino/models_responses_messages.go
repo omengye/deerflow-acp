@@ -40,12 +40,28 @@ func responsesInput(messages []*schema.Message) ([]any, error) {
 
 func responsesInputForOrigin(messages []*schema.Message, origin string) ([]any, error) {
 	items := make([]any, 0, len(messages))
+	var deferredImages []schema.MessageOutputPart
+	flushDeferredImages := func() error {
+		if len(deferredImages) == 0 {
+			return nil
+		}
+		var err error
+		items, err = responsesAppendImageContext(items, deferredImages)
+		deferredImages = nil
+		return err
+	}
 	for _, message := range messages {
 		if message == nil {
 			return nil, fmt.Errorf("%w: nil Responses message", harness.ErrInvalidInput)
 		}
+		if message.Role != schema.Tool {
+			if err := flushDeferredImages(); err != nil {
+				return nil, err
+			}
+		}
 		if message.Role == schema.Assistant {
 			images := responsesAssistantImages(message)
+			deferImages := len(message.ToolCalls) > 0
 			if saved, ok := message.Extra[responsesOutputKey].(string); ok && saved != "" && (origin == "" || message.Extra[responsesOriginKey] == origin) {
 				var raw []json.RawMessage
 				if len(saved) > 16<<20 || json.Unmarshal([]byte(saved), &raw) != nil {
@@ -100,14 +116,21 @@ func responsesInputForOrigin(messages []*schema.Message, origin string) ([]any, 
 						// replaying this provider ID causes an upstream lookup/404.
 						// Restore the session asset as explicit image context at
 						// its original position, including on the same endpoint.
+						// When the same assistant message also emits function calls,
+						// defer image context until after function_call_output items
+						// so no synthetic user message splits a call/output pair.
 						if imageIndex < len(images) {
 							if item.ID == "" || item.Status != "completed" {
 								return nil, fmt.Errorf("%w: invalid Responses image history", harness.ErrModelResponseInvalid)
 							}
-							var err error
-							items, err = responsesAppendImageContext(items, images[imageIndex:imageIndex+1])
-							if err != nil {
-								return nil, err
+							if deferImages {
+								deferredImages = append(deferredImages, images[imageIndex])
+							} else {
+								var err error
+								items, err = responsesAppendImageContext(items, images[imageIndex:imageIndex+1])
+								if err != nil {
+									return nil, err
+								}
 							}
 							imageIndex++
 						}
@@ -123,10 +146,14 @@ func responsesInputForOrigin(messages []*schema.Message, origin string) ([]any, 
 						items = append(items, responsesFunctionCall(call))
 					}
 				}
-				var err error
-				items, err = responsesAppendImageContext(items, images[imageIndex:])
-				if err != nil {
-					return nil, err
+				if deferImages {
+					deferredImages = append(deferredImages, images[imageIndex:]...)
+				} else {
+					var err error
+					items, err = responsesAppendImageContext(items, images[imageIndex:])
+					if err != nil {
+						return nil, err
+					}
 				}
 				continue
 			}
@@ -136,10 +163,14 @@ func responsesInputForOrigin(messages []*schema.Message, origin string) ([]any, 
 			for _, call := range message.ToolCalls {
 				items = append(items, responsesFunctionCall(call))
 			}
-			var err error
-			items, err = responsesAppendImageContext(items, images)
-			if err != nil {
-				return nil, err
+			if deferImages {
+				deferredImages = append(deferredImages, images...)
+			} else {
+				var err error
+				items, err = responsesAppendImageContext(items, images)
+				if err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
@@ -162,6 +193,9 @@ func responsesInputForOrigin(messages []*schema.Message, origin string) ([]any, 
 		default:
 			return nil, fmt.Errorf("%w: unsupported Responses message role", harness.ErrInvalidInput)
 		}
+	}
+	if err := flushDeferredImages(); err != nil {
+		return nil, err
 	}
 	return items, nil
 }

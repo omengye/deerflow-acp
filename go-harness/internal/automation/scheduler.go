@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -136,7 +137,11 @@ type Scheduler struct {
 }
 
 func workspaceKey(workspace string) string {
-	return filepath.Clean(workspace)
+	clean := filepath.Clean(workspace)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
 }
 
 func (s *Scheduler) workspaceBusy(workspace string) bool {

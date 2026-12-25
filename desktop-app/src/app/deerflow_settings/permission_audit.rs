@@ -3,6 +3,7 @@ use crate::i18n::label;
 use std::collections::HashSet;
 
 pub(super) struct Viewer {
+    pub(super) command: permission_commands::Detail,
     pub(super) page: Value,
     source: String,
     decision: String,
@@ -17,6 +18,7 @@ pub(super) struct Viewer {
 impl Default for Viewer {
     fn default() -> Self {
         Self {
+            command: permission_commands::Detail::default(),
             page: Value::Null,
             source: String::new(),
             decision: String::new(),
@@ -32,6 +34,7 @@ impl Default for Viewer {
 }
 impl Viewer {
     pub(super) fn reset(&mut self) {
+        self.command = permission_commands::Detail::default();
         self.page = Value::Null;
         self.expanded = None;
         self.confirm_clear = false;
@@ -39,7 +42,7 @@ impl Viewer {
         self.folded.clear();
     }
     fn query(&self, before: i64) -> Value {
-        json!({"operation":"permissions.audit.list","ai_only":self.ai,
+        json!({"operation":"permissions.audit.list","ai_only":self.ai,"include_commands":true,
         "source":self.source,"decision":self.decision,"days":self.days,"before":before})
     }
     pub(super) fn loaded(&mut self, request: &Value, data: Value) {
@@ -56,6 +59,7 @@ impl Viewer {
             self.cursors.push(before);
         }
         self.expanded = None;
+        self.command = permission_commands::Detail::default();
         self.folded.clear();
         self.page = data;
     }
@@ -156,7 +160,12 @@ fn line(text: impl Into<SharedString>, theme: Theme) -> Div {
 fn strip() -> Div {
     div().flex().flex_wrap().items_center().gap(px(6.0))
 }
-fn detail(row: &Value, theme: Theme) -> Div {
+fn detail(
+    row: &Value,
+    command: &permission_commands::Detail,
+    theme: Theme,
+    cx: &mut Context<Waku>,
+) -> Div {
     let review = &row["review"];
     let mut box_ = div()
         .bg(theme.inset)
@@ -165,6 +174,25 @@ fn detail(row: &Value, theme: Theme) -> Div {
         .flex()
         .flex_col()
         .gap(px(6.));
+    if permission_commands::command_tool(field(row, "tool")) && row["command"].is_object() {
+        let heading = if matches!(
+            field(row, "outcome"),
+            "started" | "completed" | "failed" | "no_effect"
+        ) && field(row, "decision") == "ALLOW"
+        {
+            "deerflow.review.executed_command"
+        } else {
+            "deerflow.review.requested_command"
+        };
+        box_ = box_.child(command.render(
+            format!("audit-{}", num(row, "seq")),
+            heading,
+            &row["command"],
+            true,
+            theme,
+            cx,
+        ));
+    }
     box_ = box_.child(line(
         format!(
             "{} · {} · {} · {}",
@@ -258,6 +286,20 @@ fn detail(row: &Value, theme: Theme) -> Div {
 }
 
 impl Waku {
+    pub(super) fn toggle_audit_entry(
+        &mut self,
+        seq: i64,
+        has_command: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let viewer = &mut self.deerflow_settings.audit;
+        viewer.expanded = (viewer.expanded != Some(seq)).then_some(seq);
+        let input = (has_command && viewer.expanded.is_some())
+            .then(|| json!({"operation":"permissions.audit.command","seq":seq}));
+        self.request_permission_command(true, input, cx);
+        cx.notify();
+    }
+
     pub(super) fn deerflow_load_audit(&mut self, before: i64, cx: &mut Context<Self>) {
         let s = &mut self.deerflow_settings;
         if s.busy() || s.applying() || s.status["running"] != true || s.section != Section::Audit {
@@ -572,6 +614,10 @@ impl Waku {
                 for row in task["entries"].as_array().into_iter().flatten() {
                     let seq = num(row, "seq");
                     let expanded = v.expanded == Some(seq);
+                    let preview = permission_commands::command_tool(field(row, "tool"))
+                        .then(|| permission_commands::summary(&row["command"]))
+                        .flatten();
+                    let has_command = preview.is_some();
                     let caret = if expanded { "▾" } else { "▸" };
                     let review = &row["review"];
                     let choice = if v.ai {
@@ -597,8 +643,7 @@ impl Waku {
                             theme,
                             cx,
                             move |this, _, cx| {
-                                this.deerflow_settings.audit.expanded = (!expanded).then_some(seq);
-                                cx.notify();
+                                this.toggle_audit_entry(seq, has_command, cx);
                             },
                         ))
                         .child(
@@ -631,7 +676,33 @@ impl Waku {
                     }
                     group = group.child(parts.child(line(outcome(row), theme)));
                     if expanded {
-                        group = group.child(detail(row, theme));
+                        group = group.child(detail(row, &v.command, theme, cx));
+                    } else if let Some(text) = preview {
+                        group = group.child(
+                            div()
+                                .id(SharedString::from(format!("df-audit-command-{seq}")))
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(px(6.))
+                                .bg(theme.inset)
+                                .hover(|s| s.bg(theme.overlay))
+                                .font_family(md::render::MONO_FAMILY)
+                                .text_size(sp(12.5))
+                                .text_color(theme.text)
+                                .child(text)
+                                .when(!busy, |el| {
+                                    el.tab_index(0)
+                                        .focus_visible(|s| s.border_color(theme.accent))
+                                        .on_activation(cx, move |this, _, cx| {
+                                            this.toggle_audit_entry(seq, true, cx)
+                                        })
+                                }),
+                        );
                     }
                 }
             }

@@ -25,7 +25,7 @@ func relativeArtifactPath(cwd, path string) (string, error) {
 	if strings.HasPrefix(path, outputAlias) {
 		path = filepath.Join(outputRoot, filepath.FromSlash(strings.TrimPrefix(path, outputAlias)))
 	} else if !filepath.IsAbs(path) {
-		local := filepath.FromSlash(path)
+		local := filepath.Clean(filepath.FromSlash(path))
 		if strings.HasPrefix(local, filepath.Join(".deerflow", "outputs")+string(filepath.Separator)) {
 			path = filepath.Join(cwd, local)
 		} else {

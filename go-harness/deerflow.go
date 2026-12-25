@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +41,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 	"github.com/omengye/deerflow-acp/go-harness/internal/websearch"
 )
 
@@ -207,6 +209,8 @@ type Config struct {
 	Compaction harness.CompactionConfig
 	// Retention controls optional automatic cleanup of detached sessions.
 	Retention harness.RetentionPolicy
+	// Observability configures optional OTLP/HTTP JSON trace export (default off).
+	Observability telemetry.Config
 	// Engine allows embedding a custom execution backend without importing Eino.
 	// When nil, the real Eino DeepAgent and durable SQLite stores are used.
 	Engine harness.Engine
@@ -249,6 +253,7 @@ type Client struct {
 	memoryCancel      context.CancelFunc
 	memoryDone        chan struct{}
 	memoryWorkerMu    sync.Mutex
+	memoryExtractor   atomic.Pointer[einoengine.MemoryExtractor]
 	memoryIndexCancel context.CancelFunc
 	memoryIndexDone   chan struct{}
 }
@@ -1168,6 +1173,21 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	if c.background != nil {
 		if err := c.background.reloadModels(c.baseCfg); err != nil {
 			return err
+		}
+	}
+
+	if c.memoryExtractor.Load() != nil {
+		if nextExtract, err := einoengine.NewMemoryExtractor(ctx, einoengine.Config{
+			ProviderOwnsKey:      c.baseCfg.ProviderOwnsKey,
+			API:                  c.baseCfg.API,
+			Network:              c.baseCfg.Network,
+			Provider:             c.baseCfg.Provider,
+			APIKey:               c.baseCfg.APIKey,
+			BaseURL:              c.baseCfg.BaseURL,
+			Model:                c.baseCfg.Model,
+			OutputTokenParameter: c.baseCfg.OutputTokenParameter,
+		}); err == nil {
+			c.memoryExtractor.Store(nextExtract)
 		}
 	}
 

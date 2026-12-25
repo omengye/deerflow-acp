@@ -1631,9 +1631,15 @@ fn send_prompt(
         deerflow_steering::publish_target(&stream, events);
         id
     };
-    if let Some(id) = &foreground_id {
+    let traceparent = crate::telemetry::new_prompt_traceparent();
+    if foreground_id.is_some() || traceparent.is_some() {
         let mut meta = serde_json::Map::new();
-        meta.insert("deerflow".into(), json!({"promptId": id}));
+        if let Some(id) = &foreground_id {
+            meta.insert("deerflow".into(), json!({"promptId": id}));
+        }
+        if let Some(tp) = traceparent {
+            meta.insert("traceparent".into(), json!(tp));
+        }
         request = request.meta(meta);
     }
     let sent = connection.send_request(request);

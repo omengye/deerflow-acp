@@ -14,6 +14,9 @@ parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ring = "0.17"
+# Tungstenite loads native roots but leaves the rustls provider to the caller.
+# Without a provider the first WSS handshake panics in ClientConfig::builder().
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
 zeroize = "1"
 smol = "2"
 tungstenite = { version = "0.30", default-features = false, features = [

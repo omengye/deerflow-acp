@@ -1155,11 +1155,45 @@ deerflow.perm_rules.review_sensitive: "機密性の高い操作または破壊�
 deerflow.perm_rules.review_failure: "審査が失敗したか応答が不完全"
 deerflow.perm_rules.review_repeat: "同じタスクですでに拒否"
 deerflow.perm_rules.review_uncertain: "ユーザーの確認が必要"
+deerflow.review.title: "権限審査"
+deerflow.review.approved_command: "許可したコマンド"
+deerflow.review.first_command: "初回に許可したコマンド"
+deerflow.review.requested_command: "要求されたコマンド"
+deerflow.review.executed_command: "実行コマンド"
+deerflow.review.hidden_command: "安全に表示できないため非表示にしました。"
+deerflow.review.missing_command: "対応するコマンドはありません。"
+deerflow.review.masked: "マスク済み"
+deerflow.review.hint: "記憶済みの許可を管理し、権限審査ログを表示します。"
+deerflow.review.link: "記憶済みの許可を管理 ↗"
+deerflow.review.git_status: "Git の状態を表示"
+deerflow.review.git_diff: "Git の差分を表示"
+deerflow.review.git_diff_stat: "Git の変更統計を表示"
+deerflow.review.git_log: "Git のコミット履歴を表示"
+deerflow.review.go_test: "Go テストを実行"
+deerflow.review.command: "コマンドを実行"
+deerflow.review.session: "このセッションのみ"
+deerflow.review.scope: "適用範囲"
+deerflow.review.match: "一致条件"
+deerflow.review.validity: "有効期間"
+deerflow.review.created: "許可日時"
+deerflow.review.exact: "同じツールと引数のみが対象です。"
+deerflow.review.bound: "同じ連携済みのシークレットのみ更新できます。Auto で低リスクの場合のみスクリプトを変更できます。"
+deerflow.review.workspace_lifetime: "ワークスペース、追加ディレクトリ、承認モード、実行元が同じなら、新規セッションや再起動後も有効です。"
+deerflow.review.session_lifetime: "切断またはセッション設定の変更で失効します。"
+deerflow.review.confirm_revoke: "この許可を取り消しますか？"
+deerflow.review.confirm_clear: "記憶済みの許可をすべて削除しますか（%{count} 件）？"
+deerflow.review.reevaluate: "以後の呼び出しは現在のルールに従って再評価されます。"
+deerflow.review.clear_scope: "すべてのワークスペースとセッションの許可を削除します。審査ログは残ります。"
+deerflow.review.unavailable: "許可を読み込めませんでした。更新してください。"
+deerflow.perm_rules.workspace: "ワークスペース %{value}"
+deerflow.perm_rules.secret_refresh: "連携済みシークレットの更新"
+deerflow.perm_rules.channel: "チャンネル連携"
+deerflow.perm_rules.schedule: "スケジュールタスク"
 deerflow.perm_rules.remembered_title: 記憶済みの許可
-deerflow.perm_rules.remembered_hint: 同じセッションで引数が同一の操作にのみ適用され、切断時に失効します。取り消しや全削除は即座に反映されます。永続的な許可は下にルールを追加してください。
+deerflow.perm_rules.remembered_hint: "許可を選択して詳細を確認し、表示されたコマンドをコピーするか、許可を取り消せます。"
 deerflow.perm_rules.refresh: 更新
-deerflow.perm_rules.clear_all: すべてクリア
-deerflow.perm_rules.revoke: 取り消し
+deerflow.perm_rules.clear_all: "許可をすべて削除"
+deerflow.perm_rules.revoke: "許可を取り消す"
 deerflow.perm_rules.revoked: 記憶済みの許可を取り消しました。
 deerflow.perm_rules.cleared: 記憶済みの許可をすべてクリアしました。
 deerflow.perm_rules.daemon_offline: ローカル DeerFlow サービスを起動すると記憶済みの許可を確認・取り消しできます。
@@ -1209,7 +1243,7 @@ settings.deerflow: 基本設定
 settings.deerflow_memory: メモリ
 settings.deerflow_memory_keywords: 記憶 メモリ グローバル 個人設定 追加 編集 削除 memory memories global memory
 settings.deerflow_advanced: 詳細設定
-settings.deerflow_advanced_keywords: 詳細 サブエージェント ロール メモリ スキル 予算 制限 タイムアウト サービス ログ 診断 データ ソース インポート
+settings.deerflow_advanced_keywords: 詳細 サブエージェント ロール メモリ スキル 予算 制限 タイムアウト サービス ログ 診断 データ ソース インポート 権限審査 記憶済みの許可
 settings.deerflow_keywords: deerflow モデル エージェント メモリ スキル ツール 権限 ACP ランタイム 診断 復旧
 settings.deerflow_models: モデル
 settings.deerflow_models_keywords: モデル プロバイダー API エンドポイント キー 画像 コンテキスト

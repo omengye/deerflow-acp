@@ -118,6 +118,51 @@ func TestWorkspacePermissionReopenAndRevoke(t *testing.T) {
 	check(x, p, harness.RejectOnce, harness.RejectOnce, true)
 }
 
+func TestRememberedPermissionMetadataAndLegacyMigration(t *testing.T) {
+	ctx := WithWorkspaceApprovals(t.Context())
+	native, err := sqlite.Open(filepath.Join(t.TempDir(), "harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	db := native.DB()
+	_, err = db.ExecContext(ctx, `CREATE TABLE harness_workspace_approvals (
+		id TEXT PRIMARY KEY, workspace TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL,
+		digest BLOB NOT NULL UNIQUE, created_at TEXT NOT NULL);
+		INSERT INTO harness_workspace_approvals VALUES ('legacy','existing','execute','exact',X'AB','2024-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Service {
+		t.Helper()
+		store, err := NewStore(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := NewService(store, nil, "test")
+		s.PermissionMode = harness.PermissionModeAuto
+		return s
+	}
+	s := open()
+	x := harness.Session{ID: "example", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAsk}
+	p := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"executable":"git","args":["diff","--stat","--","private.txt"]}`)}
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowWorkspace, harness.AllowAlways, true)
+	s = open()
+	checkWorkspacePermission(t, s, ctx, x, p, "", harness.AllowAlways, false)
+	p.Arguments = json.RawMessage(`{"executable":"git","args":["diff","--stat","--","another-private.txt"]}`)
+	checkWorkspacePermission(t, s, ctx, x, p, harness.AllowAlways, harness.AllowAlways, true)
+	rules, err := s.RememberedPermissions(ctx)
+	if err != nil || len(rules) != 3 || rules[0].OperationKind != "git_diff_stat" || rules[0].CreatedMS <= 0 ||
+		rules[1].ID != "legacy" || rules[1].OperationKind != "" || rules[1].CreatedMS != 1704067200000 ||
+		rules[2].SessionID != x.ID || rules[2].OperationKind != "git_diff_stat" || rules[2].CreatedMS <= 0 {
+		t.Fatalf("unexpected remembered permissions %+v, %v", rules, err)
+	}
+	raw, err := json.Marshal(rules)
+	if err != nil || strings.Contains(string(raw), "private") || strings.Contains(string(raw), "digest") || strings.Contains(string(raw), "--stat") {
+		t.Fatalf("exposed approval payload %s: %v", raw, err)
+	}
+}
+
 func TestWorkspacePermissionExactMatchingAndSessionOverrides(t *testing.T) {
 	ctx := WithWorkspaceApprovals(t.Context())
 	s := newSessionTestService(t)

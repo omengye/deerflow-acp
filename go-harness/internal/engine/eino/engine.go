@@ -27,6 +27,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
 
 // Config is internal to the Eino adapter. Business and transport packages use
@@ -371,6 +372,24 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 	if req.Session.ID == "" || req.RunID == "" {
 		return harness.RunResult{}, errors.New("session ID and run ID are required")
 	}
+	ctx, runSpan := telemetry.StartSpan(ctx, "deerflow.run", telemetry.SpanKindInternal,
+		telemetry.String("session.id", req.Session.ID),
+		telemetry.String("run.id", req.RunID),
+		telemetry.String("langfuse.session.id", req.Session.ID),
+		telemetry.Bool("deerflow.resume", resumeID != ""),
+	)
+	defer func() {
+		if runSpan != nil {
+			runSpan.SetAttrs(
+				telemetry.String("deerflow.stop_reason", result.StopReason),
+				telemetry.String("deerflow.limit", result.Limit),
+			)
+			if returnErr != nil {
+				runSpan.SetError(returnErr)
+			}
+			runSpan.End()
+		}
+	}()
 	source, err := executionInputSource(ctx, req)
 	if err != nil {
 		return harness.RunResult{}, err
@@ -882,7 +901,13 @@ func consumeMessage(ctx context.Context, variant *adk.MessageVariant, sink *even
 			observed.assistant, observed.text = true, msg.Content
 			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
 				u := msg.ResponseMeta.Usage
-				observed.usage = &harness.Usage{InputTokens: int64(u.PromptTokens), OutputTokens: int64(u.CompletionTokens), TotalTokens: int64(u.TotalTokens)}
+				observed.usage = &harness.Usage{
+					InputTokens:     int64(u.PromptTokens),
+					OutputTokens:    int64(u.CompletionTokens),
+					TotalTokens:     int64(u.TotalTokens),
+					CachedTokens:    int64(u.PromptTokenDetails.CachedTokens),
+					ReasoningTokens: int64(u.CompletionTokensDetails.ReasoningTokens),
+				}
 			}
 			return nil
 		}
@@ -919,12 +944,16 @@ func consumeMessage(ctx context.Context, variant *adk.MessageVariant, sink *even
 					observed.usage.InputTokens = max(observed.usage.InputTokens, int64(u.PromptTokens))
 					observed.usage.OutputTokens = max(observed.usage.OutputTokens, int64(u.CompletionTokens))
 					observed.usage.TotalTokens = max(observed.usage.TotalTokens, int64(u.TotalTokens))
+					observed.usage.CachedTokens = max(observed.usage.CachedTokens, int64(u.PromptTokenDetails.CachedTokens))
+					observed.usage.ReasoningTokens = max(observed.usage.ReasoningTokens, int64(u.CompletionTokensDetails.ReasoningTokens))
 				}
-				if meta.FinishReason == "length" || meta.FinishReason == "max_tokens" {
-					result.StopReason = "max_tokens"
-				}
-				if meta.FinishReason == "content_filter" || meta.FinishReason == "refusal" {
-					result.StopReason = "refusal"
+				if agentName == "" || agentName == "deerflow" {
+					if meta.FinishReason == "length" || meta.FinishReason == "max_tokens" {
+						result.StopReason = "max_tokens"
+					}
+					if meta.FinishReason == "content_filter" || meta.FinishReason == "refusal" {
+						result.StopReason = "refusal"
+					}
 				}
 			}
 		}

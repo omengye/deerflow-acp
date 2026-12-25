@@ -33,6 +33,7 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	c.memoryExtractor.Store(extract)
 	workerCtx, cancel := context.WithCancel(context.Background())
 	c.memoryCancel, c.memoryDone = cancel, make(chan struct{})
 	done := c.memoryDone
@@ -56,7 +57,11 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 				slog.Warn("memory worker admission unavailable")
 				continue
 			}
-			if err = c.processMemoryJob(workerCtx, extract, j); err != nil && workerCtx.Err() == nil {
+			currentExtract := c.memoryExtractor.Load()
+			if currentExtract == nil {
+				currentExtract = extract
+			}
+			if err = c.processMemoryJob(workerCtx, currentExtract, j); err != nil && workerCtx.Err() == nil {
 				slog.Warn("memory job requires retry or reconciliation", "job_id", j.ID)
 			}
 		}

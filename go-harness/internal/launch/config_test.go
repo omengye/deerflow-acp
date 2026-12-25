@@ -822,11 +822,11 @@ func TestApplyCurrentExampleSkillsStartGoHarness(t *testing.T) {
 		}
 	}
 	cfg.Skills.Install = bundled
-	expected := []string{"academic-paper-review", "bootstrap", "chart-visualization", "claude-to-deerflow", "code-documentation", "consulting-analysis", "deep-research", "find-skills", "frontend-design", "github-deep-research", "newsletter-generation", "skill-creator", "surprise-me", "systematic-literature-review", "vercel-deploy", "weather-cma", "web-design-guidelines"}
+	expected := []string{"academic-paper-review", "chart-visualization", "claude-to-deerflow", "code-documentation", "consulting-analysis", "deep-research", "find-skills", "frontend-design", "github-deep-research", "newsletter-generation", "skill-creator", "surprise-me", "systematic-literature-review", "vercel-deploy", "weather-cma", "web-design-guidelines"}
 	assertSkills := func(names map[string]bool) {
 		t.Helper()
 		if len(names) != len(expected) {
-			t.Fatalf("expected the 17 supported bundled Skills, got %v", names)
+			t.Fatalf("expected the 16 supported bundled Skills, got %v", names)
 		}
 		for _, name := range expected {
 			if !names[name] {

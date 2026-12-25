@@ -27,14 +27,16 @@ func (s *Store) PermissionAuditSession(ctx context.Context, run string) (harness
 }
 
 type AuditFilter struct {
-	Days     int    `json:"days"`
-	AIOnly   bool   `json:"ai_only"`
-	Source   string `json:"source"`
-	Decision string `json:"decision"`
-	Before   int64  `json:"before"`
+	IncludeCommands bool   `json:"include_commands"`
+	Days            int    `json:"days"`
+	AIOnly          bool   `json:"ai_only"`
+	Source          string `json:"source"`
+	Decision        string `json:"decision"`
+	Before          int64  `json:"before"`
 }
 
 type AuditEntry struct {
+	Command    *CommandView   `json:"command,omitempty"`
 	Seq        int64          `json:"seq"`
 	At         int64          `json:"at_ms"`
 	Tool       string         `json:"tool"`
@@ -139,13 +141,21 @@ func (s *Store) PermissionAuditPage(ctx context.Context, f AuditFilter, policy h
 		return page, err
 	}
 	const limit = 40
+	var hasBgIntents bool
+	_ = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_background_permission_intents')`).Scan(&hasBgIntents)
+	intentExpr := `(SELECT i.request FROM harness_execution_intents i WHERE i.run_id=a.run_id AND i.tool_call_id=a.call_id)`
+	if hasBgIntents {
+		intentExpr = `COALESCE(` + intentExpr + `,(SELECT b.request FROM harness_background_permission_intents b WHERE b.task_id=a.run_id AND b.tool_call_id=a.call_id))`
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT a.seq,a.run_id,r.session_id,a.source,a.channel,r.created_at,
- a.at_ms,a.tool,a.mode,a.route,a.rule_id,a.decision,a.grant_kind,a.grant_state,a.outcome,a.failure,coalesce(a.review,''),a.scripts,a.verified,a.indirect
+ a.at_ms,a.tool,a.mode,a.route,a.rule_id,a.decision,a.grant_kind,a.grant_state,a.outcome,a.failure,coalesce(a.review,''),a.scripts,a.verified,a.indirect,
+ CASE WHEN ? AND a.tool IN ('execute','bash') THEN a.call_id END,
+ CASE WHEN ? AND a.tool IN ('execute','bash') THEN `+intentExpr+` END
  FROM harness_permission_audit_logs a JOIN harness_runs r ON r.id=a.run_id
  WHERE a.at_ms>=? AND (?=0 OR a.seq<?) AND (NOT ? OR a.review IS NOT NULL)
  AND (?='' OR a.source=? OR (a.source='channel' AND 'channel:'||a.channel=?))
  AND (?='' OR CASE WHEN ? THEN json_extract(a.review,'$.decision') ELSE a.decision END=?)
- ORDER BY a.seq DESC LIMIT ?`, now.AddDate(0, 0, -min(policy.Days, f.Days)).UnixMilli(), f.Before, f.Before, f.AIOnly,
+ ORDER BY a.seq DESC LIMIT ?`, f.IncludeCommands, f.IncludeCommands, now.AddDate(0, 0, -min(policy.Days, f.Days)).UnixMilli(), f.Before, f.Before, f.AIOnly,
 		f.Source, f.Source, f.Source, f.Decision, f.AIOnly, f.Decision, limit+1)
 	if err != nil {
 		return page, err
@@ -161,8 +171,13 @@ func (s *Store) PermissionAuditPage(ctx context.Context, f AuditFilter, policy h
 		var task AuditTask
 		var a AuditEntry
 		var raw string
-		if err = rows.Scan(&a.Seq, &task.Run, &task.Session, &task.Source, &task.Channel, &task.Started, &a.At, &a.Tool, &a.Mode, &a.Route, &a.Rule, &a.Decision, &a.Grant, &a.GrantState, &a.Outcome, &a.Failure, &raw, &a.Scripts, &a.Verified, &a.Indirect); err != nil {
+		var call sql.NullString
+		var request []byte
+		if err = rows.Scan(&a.Seq, &task.Run, &task.Session, &task.Source, &task.Channel, &task.Started, &a.At, &a.Tool, &a.Mode, &a.Route, &a.Rule, &a.Decision, &a.Grant, &a.GrantState, &a.Outcome, &a.Failure, &raw, &a.Scripts, &a.Verified, &a.Indirect, &call, &request); err != nil {
 			return page, err
+		}
+		if call.Valid {
+			a.Command = auditCommand(task.Run, call.String, a.Tool, request).summary()
 		}
 		if raw != "" {
 			if err = json.Unmarshal([]byte(raw), &a.Review); err != nil {

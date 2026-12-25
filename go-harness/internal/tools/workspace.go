@@ -271,7 +271,11 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 			for n, line := range strings.Split(text, "\n") {
 				if strings.Contains(line, in.Text) {
 					if len(line) > 400 {
-						line = line[:400]
+						end := 400
+						for end > 0 && !utf8.RuneStart(line[end]) {
+							end--
+						}
+						line = line[:end]
 					}
 					out = append(out, fmt.Sprintf("%s:%d:%s", formatResultPath(root, additional, p), n+1, line))
 					if len(out) >= 100 {

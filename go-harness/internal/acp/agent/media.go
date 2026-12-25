@@ -15,11 +15,12 @@ import (
 const listArtifactsMethod = "_deerflow/artifacts/list"
 
 type promptRequest struct {
-	SessionID  string
-	MessageID  string
-	PromptID   string
-	Submission *wireSubmission
-	Prompt     []harness.Content
+	SessionID   string
+	MessageID   string
+	PromptID    string
+	Traceparent string
+	Submission  *wireSubmission
+	Prompt      []harness.Content
 }
 
 // AssetRef is an internal SDK capability. ACP clients supply supported content
@@ -47,14 +48,20 @@ func decodePrompt(raw json.RawMessage) (promptRequest, error) {
 	}
 	// Other clients may supply their own metadata alongside DeerFlow extensions.
 	var meta struct {
-		Deerflow struct {
+		Traceparent string `json:"traceparent"`
+		Deerflow    struct {
 			PromptID   json.RawMessage `json:"promptId"`
 			Submission json.RawMessage `json:"v2Submission"`
 		} `json:"deerflow"`
 	}
-	if json.Unmarshal(fields["_meta"], &meta) == nil && meta.Deerflow.PromptID != nil {
-		if json.Unmarshal(meta.Deerflow.PromptID, &req.PromptID) != nil || !validID(req.PromptID, 128) {
-			return invalid()
+	if json.Unmarshal(fields["_meta"], &meta) == nil {
+		if meta.Traceparent != "" && len(meta.Traceparent) <= 128 && strings.IndexFunc(meta.Traceparent, unicode.IsControl) < 0 {
+			req.Traceparent = meta.Traceparent
+		}
+		if meta.Deerflow.PromptID != nil {
+			if json.Unmarshal(meta.Deerflow.PromptID, &req.PromptID) != nil || !validID(req.PromptID, 128) {
+				return invalid()
+			}
 		}
 	}
 	if meta.Deerflow.Submission != nil {

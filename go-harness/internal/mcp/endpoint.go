@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	official "github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
 	"github.com/cloudwego/eino/components/tool"
@@ -492,15 +493,20 @@ func captureToolImages(ctx context.Context, _ official.ToolCallInfo, result *sdk
 	content := make([]sdk.Content, 0, len(result.Content))
 	var total int64
 	for _, part := range result.Content {
-		switch image := part.(type) {
+		switch item := part.(type) {
 		case *sdk.TextContent, *sdk.ResourceLink:
 			content = append(content, part)
+		case *sdk.EmbeddedResource:
+			if item.Resource == nil || len(item.Resource.Blob) > 0 || !utf8.ValidString(item.Resource.Text) {
+				return nil, fmt.Errorf("%w: unsupported MCP binary content", harness.ErrInvalidInput)
+			}
+			content = append(content, part)
 		case *sdk.ImageContent:
-			total += int64(len(image.Data))
-			if len(images) >= harness.MaxInputImagesPerTurn || int64(len(image.Data)) > harness.MaxInputImageBytes || total > harness.MaxInputImageTotalBytes {
+			total += int64(len(item.Data))
+			if len(images) >= harness.MaxInputImagesPerTurn || int64(len(item.Data)) > harness.MaxInputImageBytes || total > harness.MaxInputImageTotalBytes {
 				return nil, fmt.Errorf("%w: MCP image result exceeds media limits", harness.ErrInvalidInput)
 			}
-			images = append(images, image)
+			images = append(images, item)
 			content = append(content, &sdk.TextContent{Text: "[image content omitted from JSON text result]"})
 		default:
 			return nil, fmt.Errorf("%w: unsupported MCP binary content", harness.ErrInvalidInput)
@@ -594,27 +600,67 @@ func (t *guardTool) InvokableRun(ctx context.Context, args string, opts ...tool.
 	return result, nil
 }
 
+func isCredentialKey(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	parts := strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.' || r == ' '
+	})
+	for _, part := range parts {
+		switch part {
+		case "token", "secret", "password", "passwd", "passphrase", "auth", "authorization",
+			"cookie", "credential", "credentials", "bearer", "apikey", "accesskey",
+			"privatekey", "signature", "sig", "sessionid", "key":
+			return true
+		}
+	}
+	return strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "password") || strings.Contains(lower, "passwd") ||
+		strings.Contains(lower, "passphrase") || strings.Contains(lower, "apikey") ||
+		strings.Contains(lower, "api_key") || strings.Contains(lower, "api-key") ||
+		strings.Contains(lower, "access_key") || strings.Contains(lower, "private_key") ||
+		strings.Contains(lower, "credential") || strings.Contains(lower, "cookie") ||
+		strings.Contains(lower, "authorization")
+}
+
+func looksLikeSecretValue(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "basic ") {
+		return true
+	}
+	return secrets.Mask(trimmed) != trimmed
+}
+
 func credentialValues(cfg harness.MCPServer) []string {
 	var out []string
-	for _, v := range cfg.Env {
-		if v != "" {
-			out = append(out, v)
+	add := func(k, v string) {
+		if v == "" || (!isCredentialKey(k) && !looksLikeSecretValue(v)) {
+			return
+		}
+		out = append(out, v)
+		if len(v) > len("Bearer ") && strings.EqualFold(v[:len("Bearer ")], "Bearer ") {
+			out = append(out, strings.TrimSpace(v[len("Bearer "):]))
+		}
+		if len(v) > len("Basic ") && strings.EqualFold(v[:len("Basic ")], "Basic ") {
+			out = append(out, strings.TrimSpace(v[len("Basic "):]))
 		}
 	}
-	for _, v := range cfg.Headers {
-		if v != "" {
-			out = append(out, v)
-			if strings.HasPrefix(v, "Bearer ") {
-				out = append(out, strings.TrimPrefix(v, "Bearer "))
-			}
-		}
+	for k, v := range cfg.Env {
+		add(k, v)
+	}
+	for k, v := range cfg.Headers {
+		add(k, v)
 	}
 	if u, err := url.Parse(cfg.URL); err == nil {
-		for _, values := range u.Query() {
+		for k, values := range u.Query() {
 			for _, v := range values {
-				if v != "" {
-					out = append(out, v)
-				}
+				add(k, v)
 			}
 		}
 	}

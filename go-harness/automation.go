@@ -427,7 +427,7 @@ func checkAutomationTx(ctx context.Context, tx *sql.Tx, x harness.Session) error
 			return err
 		}
 		var spec automation.Spec
-		if json.Unmarshal(raw, &spec) != nil || spec.ID != id || spec.Approval != x.ApprovalMode || spec.Workspace != x.CWD {
+		if json.Unmarshal(raw, &spec) != nil || spec.ID != id || spec.Approval != x.ApprovalMode || !session.SameWorkspace(spec.Workspace, x.CWD) {
 			return harness.ErrPermissionDenied
 		}
 		if spec.Source == nil || spec.Source.Kind == "desktop" {

@@ -241,6 +241,7 @@ async fn bridge_with_workspace(
     let to_daemon = async move {
         while let Some(mut frame) = external_rx.next().await {
             rewrite_workspace(&mut frame, &workspace)?;
+            crate::telemetry::instrument_frame(&mut frame);
             daemon_tx.unbounded_send(frame).map_err(internal_error)?;
         }
         Ok::<(), agent_client_protocol::Error>(())
@@ -288,6 +289,7 @@ fn rewrite_message_workspace(
             | "session/resume"
             | "session/list"
             | "session/fork"
+            | "_deerflow/sync_session"
             | "_deerflow/team/capabilities"
             | "_deerflow/team/resolve"
     ) {
@@ -295,6 +297,18 @@ fn rewrite_message_workspace(
     }
     match &mut request.params {
         Some(RawJsonRpcParams::Object(params)) => {
+            if let Some(extra) = params.get("additionalDirectories") {
+                let non_empty = match extra {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Array(items) => !items.is_empty(),
+                    _ => true,
+                };
+                if non_empty {
+                    return Err(agent_client_protocol::Error::invalid_params()
+                        .data("additionalDirectories is not permitted on a workspace-pinned gateway"));
+                }
+                params.remove("additionalDirectories");
+            }
             params.insert("cwd".to_string(), workspace.into());
             Ok(())
         }
@@ -434,6 +448,44 @@ mod tests {
         let mut frame = session_request("session/resume", "/remote/workspace");
         rewrite_workspace(&mut frame, r"D:\local\workspace").unwrap();
         assert_eq!(cwd(&frame), Some(r"D:\local\workspace"));
+    }
+
+    #[test]
+    fn rewrites_v2_sync_session_cwd() {
+        let mut frame = session_request("_deerflow/sync_session", "/remote/workspace");
+        rewrite_workspace(&mut frame, r"D:\local\workspace").unwrap();
+        assert_eq!(cwd(&frame), Some(r"D:\local\workspace"));
+    }
+
+    #[test]
+    fn rejects_additional_directories_on_workspace_pinned_gateway() {
+        let mut frame = TransportFrame::Single(
+            RawJsonRpcMessage::request(
+                "session/new".to_string(),
+                serde_json::json!({
+                    "cwd": "/remote/workspace",
+                    "additionalDirectories": ["/etc"]
+                }),
+                RequestId::Number(3),
+            )
+            .unwrap(),
+        );
+        let err = rewrite_workspace(&mut frame, r"D:\local\workspace").unwrap_err();
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::InvalidParams);
+
+        let mut empty = TransportFrame::Single(
+            RawJsonRpcMessage::request(
+                "session/new".to_string(),
+                serde_json::json!({
+                    "cwd": "/remote/workspace",
+                    "additionalDirectories": []
+                }),
+                RequestId::Number(4),
+            )
+            .unwrap(),
+        );
+        rewrite_workspace(&mut empty, r"D:\local\workspace").unwrap();
+        assert_eq!(cwd(&empty), Some(r"D:\local\workspace"));
     }
 
     #[test]

@@ -70,9 +70,10 @@ type Service struct {
 	MemoryUserID   string
 	MemoryGlobalID string
 	runQueue       *runQueue
-	mu             sync.Mutex
-	decisions      map[permissionKey]permissionChoice
-	sessionUpdates map[string]*sessionUpdatesSubscription
+	mu                        sync.Mutex
+	approvalCommandsRecovered atomic.Bool
+	decisions                 map[permissionKey]permissionChoice
+	sessionUpdates            map[string]*sessionUpdatesSubscription
 }
 
 func NewService(store *Store, engine harness.Engine, model string) *Service {

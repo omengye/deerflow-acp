@@ -25,7 +25,7 @@ pub(super) const ADVANCED_GROUPS: &[(Section, &str, &str)] = &[
         "deerflow.groups.runtime",
         "deerflow.groups.runtime_hint",
     ),
-    (Section::Audit,"deerflow.audit.title","deerflow.audit.hint"),
+    (Section::Remembered, "deerflow.review.title", "deerflow.review.hint"),
     (
         Section::Overview,
         "deerflow.groups.diagnostics",
@@ -282,6 +282,18 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "/runtime/permission_mode",
         Tools,
         "permission approval 工具 权限 审批"
+    ),
+    target!(
+        "deerflow.perm_rules.remembered_title",
+        "/permissions/remembered",
+        Remembered,
+        "remembered approvals permissions revoke 已记住的授权 权限审核 撤销授权 清空授权"
+    ),
+    target!(
+        "deerflow.audit.title",
+        "/permissions/audit",
+        Audit,
+        "permission audit log 权限审核日志"
     ),
     target!(
         "deerflow.tools.review_model",
@@ -587,6 +599,11 @@ impl Waku {
             self.deerflow_settings.search_key = Some(target.key());
             return;
         }
+        if target.section.is_permission_review() && target.path.starts_with("/permissions/") {
+            self.open_permission_tab(target.section, window, cx);
+            self.deerflow_settings.search_key = Some(target.key());
+            return;
+        }
         self.open_settings_page(page_for_section(target.section), cx);
         self.deerflow_settings.section = target.section;
         if target.section == Section::Audit { self.deerflow_load_audit(0,cx); }
@@ -853,7 +870,8 @@ impl Waku {
         for &(section, label_key, hint_key) in ADVANCED_GROUPS {
             let label = crate::i18n::label(label_key);
             let hint = crate::i18n::label(hint_key);
-            let selected = state.section == section;
+            let selected = state.section.advanced_group() == section;
+            let review = section == Section::Remembered;
             let mut group = df_group(theme)
                 .child(
                     df_button(
@@ -863,7 +881,11 @@ impl Waku {
                         selected,
                         theme,
                         cx,
-                        move |this, _, cx| {
+                        move |this, window, cx| {
+                            if review && !selected {
+                                this.open_permission_tab(Section::Remembered, window, cx);
+                                return;
+                            }
                             this.deerflow_select_section(
                                 if selected { Section::Advanced } else { section },
                                 cx,
@@ -872,14 +894,17 @@ impl Waku {
                         },
                     )
                     .w_full()
+                    .when(review && selected, |el| el.anchor_scroll(state.review_anchor.clone()))
                     .justify_start(),
                 )
-                .child(
-                    div()
-                        .text_size(sp(12.5))
-                        .text_color(theme.text_secondary)
-                        .child(hint),
-                );
+                .when(!review || !selected, |el| {
+                    el.child(
+                        div()
+                            .text_size(sp(12.5))
+                            .text_color(theme.text_secondary)
+                            .child(hint),
+                    )
+                });
             if selected {
                 if let Some(content) = content.take() {
                     group = group.child(content);

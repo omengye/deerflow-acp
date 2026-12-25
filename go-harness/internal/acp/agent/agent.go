@@ -24,6 +24,7 @@ import (
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
 
 type Agent struct {
@@ -578,6 +579,13 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if err != nil {
 			return nil, err
 		}
+		if req.Traceparent != "" {
+			ctx = telemetry.ContextWithTraceparent(ctx, req.Traceparent)
+		}
+		ctx, promptSpan := telemetry.StartSpan(ctx, "acp.session_prompt", telemetry.SpanKindServer,
+			telemetry.String("session.id", req.SessionID),
+		)
+		defer promptSpan.End()
 		if req.PromptID != "" && a.service.SteeringEnabled() {
 			ctx = hr.WithExecutionStarted(ctx, func(ctx context.Context, state harness.ExecutionState) error {
 				return a.connectionError(ctx, a.peer.Notify(ctx, steeringTargetMethod, map[string]string{
@@ -585,7 +593,11 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 				}))
 			})
 		}
-		return a.runPrompt(ctx, req)
+		res, runErr := a.runPrompt(ctx, req)
+		if runErr != nil {
+			promptSpan.SetError(runErr)
+		}
+		return res, runErr
 	case "session/cancel":
 		if !protocol.IsNotification(ctx) {
 			return nil, rpcError(protocol.InvalidRequest, "session/cancel is a notification")

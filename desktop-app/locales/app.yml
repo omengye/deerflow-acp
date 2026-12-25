@@ -2240,10 +2240,70 @@ deerflow.perm_rules.review_repeat:
   en: "Already denied in this task"
 deerflow.perm_rules.review_uncertain:
   en: "Needs user confirmation"
+deerflow.review.title:
+  en: "Permission review"
+deerflow.review.approved_command:
+  en: "Approved command"
+deerflow.review.first_command:
+  en: "Initial approval command"
+deerflow.review.requested_command:
+  en: "Requested command"
+deerflow.review.executed_command:
+  en: "Executed command"
+deerflow.review.hidden_command:
+  en: "Hidden because safe display could not be verified."
+deerflow.review.missing_command:
+  en: "No matching command is available."
+deerflow.review.masked:
+  en: "Redacted"
+deerflow.review.hint:
+  en: "Manage remembered approvals and view the permission audit log."
+deerflow.review.link:
+  en: "Manage remembered approvals ↗"
+deerflow.review.git_status:
+  en: "View Git status"
+deerflow.review.git_diff:
+  en: "View Git changes"
+deerflow.review.git_diff_stat:
+  en: "View Git change statistics"
+deerflow.review.git_log:
+  en: "View Git history"
+deerflow.review.go_test:
+  en: "Run Go tests"
+deerflow.review.command:
+  en: "Run command"
+deerflow.review.session:
+  en: "Session"
+deerflow.review.scope:
+  en: "Scope"
+deerflow.review.match:
+  en: "Match"
+deerflow.review.validity:
+  en: "Validity"
+deerflow.review.created:
+  en: "Approved"
+deerflow.review.exact:
+  en: "Same tool and arguments only."
+deerflow.review.bound:
+  en: "Only updates to the same bound secrets. Only low-risk Auto commands may change scripts."
+deerflow.review.workspace_lifetime:
+  en: "Valid across chats and restarts with the same workspace, attached directories, approval mode and source."
+deerflow.review.session_lifetime:
+  en: "Expires on disconnect or when the session configuration changes."
+deerflow.review.confirm_revoke:
+  en: "Revoke this approval?"
+deerflow.review.confirm_clear:
+  en: "Clear all remembered approvals (%{count})?"
+deerflow.review.reevaluate:
+  en: "Future calls will be evaluated under the current rules."
+deerflow.review.clear_scope:
+  en: "This clears approvals across all workspaces and sessions. The audit log is kept."
+deerflow.review.unavailable:
+  en: "Could not load approvals. Try refreshing."
 deerflow.perm_rules.remembered_title:
   en: Remembered approvals
 deerflow.perm_rules.remembered_hint:
-  en: Workspace approvals survive new chats and restarts in the same approval mode. Session approvals expire on disconnect. Revoke one or clear all at any time.
+  en: "Select an approval for details. You can copy the displayed command or revoke the approval."
 deerflow.perm_rules.workspace:
   en: "Workspace %{value}"
 deerflow.perm_rules.secret_refresh:
@@ -2251,9 +2311,9 @@ deerflow.perm_rules.secret_refresh:
 deerflow.perm_rules.refresh:
   en: Refresh
 deerflow.perm_rules.clear_all:
-  en: Clear all
+  en: "Clear approvals"
 deerflow.perm_rules.revoke:
-  en: Revoke
+  en: "Revoke"
 deerflow.perm_rules.revoked:
   en: Remembered approval revoked.
 deerflow.perm_rules.cleared:
@@ -2349,7 +2409,7 @@ settings.deerflow_models_keywords:
 settings.deerflow_tools_keywords:
   en: tools permissions approval shell powershell bash opencli mcp web proxy
 settings.deerflow_advanced_keywords:
-  en: advanced subagents roles memory skills budget limits timeout service logs diagnostics data sources import
+  en: advanced subagents roles memory skills budget limits timeout service logs diagnostics data sources import permission review audit log remembered approvals revoke
 settings.deerflow_keywords:
   en: deerflow models agents memory skills tools permissions acp runtime diagnostics recovery
 
@@ -5045,9 +5105,9 @@ deerflow.approvals.cancel:
 deerflow.approvals.allow_workspace:
   en: "Allow similar actions"
 deerflow.approvals.workspace_match_hint:
-  en: "Remember this tool and its exact arguments in this workspace, mode and source across restarts. Revoke in Tools & permissions."
+  en: "Remember this tool and its exact arguments in this workspace, mode and source across restarts. Revoke in Advanced → Permission review."
 deerflow.approvals.workspace_refresh_hint:
-  en: "Remember updates to the same bound secrets in this workspace and source across restarts. Only low-risk Auto commands may change scripts. Revoke in Tools & permissions."
+  en: "Remember updates to the same bound secrets in this workspace and source across restarts. Only low-risk Auto commands may change scripts. Revoke in Advanced → Permission review."
 deerflow.approvals.allow_session:
   en: "Allow similar actions in this chat only"
 deerflow.approvals.match_hint:

@@ -666,6 +666,32 @@ mod tests {
     }
 
     #[test]
+    fn wss_starts_tls_and_reports_a_failed_handshake_without_panicking() {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // Close during ClientHello, before any WebSocket credentials can be sent.
+            let mut header = [0; 6];
+            stream.read_exact(&mut header).unwrap();
+            assert_eq!(header[0], 0x16, "expected a TLS handshake record");
+            assert_eq!(header[5], 0x01, "expected ClientHello");
+        });
+        let result = DaemonClient::connect(&format!("wss://{address}/v1"), "fixture".into());
+        let error = result.err().expect("peer closed during TLS handshake");
+        assert_eq!(
+            DaemonClient::connection_error_category(&error),
+            "websocket_upgrade_failed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn abrupt_peer_loss_distinguishes_in_flight_from_unsent_requests() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

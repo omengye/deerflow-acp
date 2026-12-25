@@ -13,7 +13,27 @@ import (
 
 func (c *Client) managementPermissions(ctx context.Context, request localhost.ManagementRequest) (any, error) {
 	result := map[string]any{}
+	var previews bool
+	count := len(request.Fields)
+	if raw, ok := request.Fields["include_commands"]; ok && (request.Operation == "permissions.remembered.list" || request.Operation == "permissions.remembered.delete") {
+		if string(raw) == "null" || json.Unmarshal(raw, &previews) != nil {
+			return nil, managementInvalid("invalid command preview flag")
+		}
+		count--
+	}
 	switch request.Operation {
+	case "permissions.audit.command":
+		var seq int64
+		if count != 2 || json.Unmarshal(request.Fields["seq"], &seq) != nil || seq < 1 {
+			return nil, managementInvalid("audit command requires only seq")
+		}
+		return c.service.Store.PermissionAuditCommand(ctx, seq, c.audit.Policy())
+	case "permissions.remembered.command":
+		id, err := managementID(request.Fields, "id")
+		if count != 2 || err != nil {
+			return nil, managementInvalid("remembered command requires only id")
+		}
+		return c.service.RememberedCommand(ctx, id)
 	case "permissions.audit.target":
 		run, err := managementID(request.Fields, "run_id")
 		if err != nil || len(request.Fields) != 2 {
@@ -30,7 +50,7 @@ func (c *Client) managementPermissions(ctx context.Context, request localhost.Ma
 			switch k {
 			case "operation":
 				continue
-			case "days", "ai_only", "before", "source", "decision":
+			case "days", "ai_only", "before", "source", "decision", "include_commands":
 				fields[k] = v
 			default:
 				return nil, managementInvalid("unknown permission audit filter")
@@ -55,11 +75,11 @@ func (c *Client) managementPermissions(ctx context.Context, request localhost.Ma
 		removed, err := c.audit.Prune(ctx, clear)
 		return map[string]any{"removed": removed}, err
 	case "permissions.remembered.list":
-		if len(request.Fields) != 1 {
-			return nil, managementInvalid("permissions.remembered.list accepts only operation")
+		if count != 1 {
+			return nil, managementInvalid("invalid remembered permission list request")
 		}
 	case "permissions.remembered.delete":
-		if len(request.Fields) != 2 {
+		if count != 2 {
 			return nil, managementInvalid("permissions.remembered.delete requires only id")
 		}
 		id, err := managementID(request.Fields, "id")
@@ -81,7 +101,11 @@ func (c *Client) managementPermissions(ctx context.Context, request localhost.Ma
 	default:
 		return nil, managementInvalid("unsupported permissions management operation")
 	}
-	rules, err := c.service.RememberedPermissions(ctx)
+	list := c.service.RememberedPermissions
+	if previews {
+		list = c.service.RememberedPermissionPreviews
+	}
+	rules, err := list(ctx)
 	if err != nil {
 		return nil, err
 	}

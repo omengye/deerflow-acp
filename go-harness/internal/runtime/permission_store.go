@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"sort"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -64,8 +65,11 @@ func reusableRefreshCommand(x harness.Session, p harness.PermissionRequest) bool
 }
 
 type permissionChoice struct {
-	id, tool string
-	decision harness.PermissionDecision
+	id, tool      string
+	decision      harness.PermissionDecision
+	operationKind string
+	createdMS     int64
+	command       CommandView
 }
 
 type pendingPermission struct {
@@ -73,21 +77,32 @@ type pendingPermission struct {
 	workspace *workspacePermission
 }
 
-// RememberedPermission is safe to show in the local settings UI. Neither the
-// original arguments nor an argument digest are exposed.
+// Only the local preview request includes a screened, single-line command.
+// Never send the arguments object, reference IDs or approval digest.
 type RememberedPermission struct {
-	ID        string                   `json:"id"`
-	SessionID string                   `json:"session_id,omitempty"`
-	Workspace string                   `json:"workspace,omitempty"`
-	Tool      string                   `json:"tool"`
-	Action    harness.PermissionAction `json:"action"`
-	Scope     string                   `json:"scope,omitempty"`
+	ID            string                   `json:"id"`
+	SessionID     string                   `json:"session_id,omitempty"`
+	Workspace     string                   `json:"workspace,omitempty"`
+	Tool          string                   `json:"tool"`
+	Action        harness.PermissionAction `json:"action"`
+	Scope         string                   `json:"scope,omitempty"`
+	CreatedMS     int64                    `json:"created_ms,omitempty"`
+	OperationKind string                   `json:"operation_kind,omitempty"`
+	Command       *CommandView             `json:"command,omitempty"`
 }
 
 func (s *Service) RememberedPermissions(ctx context.Context) ([]RememberedPermission, error) {
+	return s.rememberedPermissions(ctx, false)
+}
+
+func (s *Service) RememberedPermissionPreviews(ctx context.Context) ([]RememberedPermission, error) {
+	return s.rememberedPermissions(ctx, true)
+}
+
+func (s *Service) rememberedPermissions(ctx context.Context, previews bool) ([]RememberedPermission, error) {
 	list := make([]RememberedPermission, 0)
 	if s.Store != nil {
-		saved, err := s.Store.workspacePermissions(ctx)
+		saved, err := s.workspacePermissions(ctx, previews)
 		if err != nil {
 			return nil, err
 		}
@@ -98,15 +113,26 @@ func (s *Service) RememberedPermissions(ctx context.Context) ([]RememberedPermis
 	defer s.mu.Unlock()
 	for key, choice := range s.decisions {
 		if choice.decision == harness.AllowAlways || choice.decision == harness.AllowSecretRefresh {
-			item := RememberedPermission{ID: choice.id, SessionID: key.session, Tool: choice.tool, Action: harness.PermissionActionAllow}
+			item := RememberedPermission{
+				ID: choice.id, SessionID: key.session, Tool: choice.tool, Action: harness.PermissionActionAllow,
+				CreatedMS: choice.createdMS, OperationKind: choice.operationKind,
+			}
 			if key.refresh {
 				item.Scope = "secret_refresh"
+			}
+			if previews && commandTool(choice.tool) {
+				item.Command = choice.command.summary()
 			}
 			list = append(list, item)
 		}
 	}
 	sessions := list[firstSession:]
-	sort.Slice(sessions, func(i, j int) bool { return sessions[i].ID < sessions[j].ID })
+	sort.Slice(sessions, func(i, j int) bool {
+		if sessions[i].CreatedMS != sessions[j].CreatedMS {
+			return sessions[i].CreatedMS > sessions[j].CreatedMS
+		}
+		return sessions[i].ID < sessions[j].ID
+	})
 	return list, nil
 }
 
@@ -277,8 +303,16 @@ func (s *Service) rememberPermission(ctx context.Context, key *pendingPermission
 	if key == nil || decision != harness.AllowAlways && decision != harness.RejectAlways && decision != harness.AllowSecretRefresh {
 		return nil
 	}
+	var operation string
+	if decision == harness.AllowAlways && !key.session.refresh {
+		operation = harness.RememberedOperation(p)
+	}
+	var view CommandView
+	if decision != harness.RejectAlways && commandTool(p.ToolName) {
+		view = displayCommand(p)
+	}
 	if key.workspace != nil {
-		return s.Store.saveWorkspacePermission(ctx, key.workspace)
+		return s.Store.saveWorkspacePermission(ctx, key.workspace, operation, approvalCommand{Run: p.RunID, Call: p.ToolCallID, View: view})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,6 +326,8 @@ func (s *Service) rememberPermission(ctx context.Context, key *pendingPermission
 	if p.MCPServer != "" && p.MCPTool != "" {
 		name = "mcp:" + p.MCPServer + "/" + p.MCPTool
 	}
-	s.decisions[key.session] = permissionChoice{NewID(), name, decision}
+	s.decisions[key.session] = permissionChoice{
+		id: NewID(), tool: name, decision: decision, operationKind: operation, createdMS: time.Now().UnixMilli(), command: view,
+	}
 	return nil
 }

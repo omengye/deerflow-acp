@@ -94,7 +94,8 @@ func startProcess(ctx context.Context, m Manifest) (transport, channelproto.Desc
 	hideProcess(cmd)
 	cmd.Dir = filepath.Dir(m.Command)
 	// Never inherit model keys, endpoint tokens or arbitrary host environment.
-	for _, key := range []string{"SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA"} {
+	// Preserve standard proxy variables so channel plugins work behind corporate proxies.
+	for _, key := range []string{"SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"} {
 		if v, ok := os.LookupEnv(key); ok {
 			cmd.Env = append(cmd.Env, key+"="+v)
 		}

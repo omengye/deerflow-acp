@@ -301,7 +301,7 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		return c.managementPendingMemory(ctx, request)
 	case "memory.get", "memory.edit", "memory.delete", "memory.promote":
 		return c.managementMemory(ctx, request)
-	case "permissions.audit.target", "permissions.audit.list", "permissions.audit.cleanup", "permissions.audit.clear", "permissions.remembered.list", "permissions.remembered.delete", "permissions.remembered.clear":
+	case "permissions.audit.target", "permissions.audit.list", "permissions.audit.command", "permissions.audit.cleanup", "permissions.audit.clear", "permissions.remembered.list", "permissions.remembered.command", "permissions.remembered.delete", "permissions.remembered.clear":
 		return c.managementPermissions(ctx, request)
 	case "session.delete":
 		if len(request.Fields) != 2 {

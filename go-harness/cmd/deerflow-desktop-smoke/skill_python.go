@@ -23,7 +23,7 @@ func (s *smoke) preparePythonSkill() {
 }
 
 func (s *smoke) pythonSkill(session, runtime string) {
-	name := "bootstrap"
+	name := "code-documentation"
 	if s.python != "" {
 		name = "python-smoke"
 	}

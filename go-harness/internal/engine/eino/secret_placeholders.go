@@ -41,7 +41,7 @@ func (m *toolMiddleware) placeholderUse(name string) placeholderUse {
 		// Delegation, artifacts and engine-reserved tools must never receive plaintext.
 		return placeholdersLiteral
 	}
-	if !m.trusted[name] {
+	if !m.isTrusted(name) {
 		// External tools, such as MCP tools, have no other way to receive a
 		// named secret. Session policy governs its use at dispatch.
 		return placeholdersSubstituted
@@ -74,7 +74,7 @@ func (m *toolMiddleware) scopeLookup(ctx context.Context, name string) func(stri
 			return t.CredentialScope
 		}
 	}
-	return m.credentialScopes[name]
+	return m.credentialScopeFn(name)
 }
 
 func (m *toolMiddleware) desktopCredentialTarget(ctx context.Context, name, args string) (string, error) {
@@ -82,7 +82,7 @@ func (m *toolMiddleware) desktopCredentialTarget(ctx context.Context, name, args
 		scope, err := lookup(args)
 		return scope.Service, err
 	}
-	if name == "web_fetch" && m.trusted[name] {
+	if name == "web_fetch" && m.isTrusted(name) {
 		var in struct{ URL, Credential string }
 		if err := json.Unmarshal([]byte(args), &in); err != nil {
 			return "", err
@@ -105,7 +105,7 @@ func (m *toolMiddleware) credentialScopeForApproval(ctx context.Context, name st
 	}
 	var scope secrets.CredentialScope
 	var err error
-	if !m.trusted[name] {
+	if !m.isTrusted(name) {
 		lookup := m.scopeLookup(ctx, name)
 		if lookup == nil || !harness.HasCredentialMarker(args) {
 			return nil, nil
@@ -175,7 +175,7 @@ func (m *toolMiddleware) secretPlaceholders(ctx context.Context, tc *adk.ToolCon
 		return nil, harness.MarkToolNotExecuted(err)
 	}
 	if scope != nil {
-		if _, err := secrets.ApprovalFields(harness.PermissionRequest{ToolName: tc.Name, TrustedBuiltin: m.trusted[tc.Name], Arguments: raw}); err != nil {
+		if _, err := secrets.ApprovalFields(harness.PermissionRequest{ToolName: tc.Name, TrustedBuiltin: m.isTrusted(tc.Name), Arguments: raw}); err != nil {
 			return nil, harness.MarkToolNotExecuted(err)
 		}
 	}

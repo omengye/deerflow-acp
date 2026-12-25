@@ -16,6 +16,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 	"github.com/omengye/deerflow-acp/go-harness/internal/runtimepaths"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
 
 func main() {
@@ -105,6 +106,10 @@ func run() error {
 	if cfg.Model == "" {
 		return fmt.Errorf("set DEERFLOW_MODEL or --model")
 	}
+	if _, traceErr := telemetry.Init(cfg.Observability); traceErr != nil {
+		fmt.Fprintln(os.Stderr, "deerflow-acp-go: observability disabled:", traceErr)
+	}
+	defer func() { _ = telemetry.Shutdown(context.Background()) }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	client, err := deerflow.Open(ctx, cfg)

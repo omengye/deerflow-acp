@@ -388,6 +388,8 @@ func (r *modelReservation) observe(msg *schema.Message) error {
 		r.usage.InputTokens = max(r.usage.InputTokens, int64(u.PromptTokens))
 		r.usage.OutputTokens = max(r.usage.OutputTokens, int64(u.CompletionTokens))
 		r.usage.TotalTokens = max(r.usage.TotalTokens, int64(u.TotalTokens))
+		r.usage.CachedTokens = max(r.usage.CachedTokens, int64(u.PromptTokenDetails.CachedTokens))
+		r.usage.ReasoningTokens = max(r.usage.ReasoningTokens, int64(u.CompletionTokensDetails.ReasoningTokens))
 	}
 	actual := r.currentUsage().TotalTokens
 	b := r.budget

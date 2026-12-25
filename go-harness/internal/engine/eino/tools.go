@@ -21,6 +21,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"github.com/tidwall/sjson"
 )
@@ -31,6 +32,7 @@ type toolMiddleware struct {
 	externalRole     *ExternalRole
 	sink             *eventSink
 	permissions      harness.PermissionHandler
+	metaMu           sync.RWMutex
 	protected        map[string]bool
 	trusted          map[string]bool
 	credentialScopes map[string]func(string) (secrets.CredentialScope, error)
@@ -57,15 +59,38 @@ type toolMiddleware struct {
 	origins          toolOrigins // MCP origins of bound tools
 }
 
+func (m *toolMiddleware) isTrusted(name string) bool {
+	m.metaMu.RLock()
+	ok := m.trusted[name]
+	m.metaMu.RUnlock()
+	return ok
+}
+
+func (m *toolMiddleware) protectedState(name string) (protected, known bool) {
+	m.metaMu.RLock()
+	protected, known = m.protected[name]
+	m.metaMu.RUnlock()
+	return protected, known
+}
+
+func (m *toolMiddleware) credentialScopeFn(name string) func(string) (secrets.CredentialScope, error) {
+	m.metaMu.RLock()
+	fn := m.credentialScopes[name]
+	m.metaMu.RUnlock()
+	return fn
+}
+
 // Run after tool-providing middleware so a role's allowlist also governs
 // dynamically injected tools, not just ToolsNodeConfig.
 func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAgentContext) (context.Context, *adk.ChatModelAgentContext, error) {
+	m.metaMu.Lock()
 	if m.trusted == nil {
 		m.trusted = make(map[string]bool)
 	}
 	if m.protected == nil {
 		m.protected = make(map[string]bool)
 	}
+	m.metaMu.Unlock()
 	copy := *input
 	copy.Tools = make([]tool.BaseTool, 0, len(input.Tools))
 	available := make(map[string]bool, len(input.Tools))
@@ -95,7 +120,7 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 			// still need their server and original name authorized.
 			switch info.Name {
 			case "skill", "write_todos", "task":
-				builtin = m.trusted[info.Name] && origin.Server == "" && origin.Original == ""
+				builtin = m.isTrusted(info.Name) && origin.Server == "" && origin.Original == ""
 			}
 			if !m.sessionPolicy.allows(info.Name, builtin, origin.Server, origin.Original) {
 				continue
@@ -106,6 +131,7 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 		}
 		// Only the engine-reserved DeepAgent tools lack a native constructor
 		// marker. All other dynamically supplied tools must prove provenance.
+		m.metaMu.Lock()
 		switch info.Name {
 		case "task", "skill", "write_todos":
 			m.protected[info.Name] = m.readOnly || m.permissionMode != "" && m.permissionMode.RequiresToolPermission(info.Name, m.trusted[info.Name])
@@ -113,9 +139,11 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 			m.trusted[info.Name] = toolidentity.IsBuiltin(t, info.Name)
 			m.protected[info.Name] = m.readOnly || m.permissionMode.RequiresToolPermission(info.Name, m.trusted[info.Name])
 		}
+		trustedTool := m.trusted[info.Name]
+		m.metaMu.Unlock()
 		// A provider may add or replace a tool after role construction. Keep
 		// its identity local to this invocation, including concurrent children.
-		if !m.trusted[info.Name] {
+		if !trustedTool {
 			if origin, ok := originOf(t, info.Name); ok {
 				if injected == nil {
 					injected = make(toolOrigins)
@@ -126,10 +154,12 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 		if scoped, ok := t.(interface {
 			CredentialScope(string) (secrets.CredentialScope, error)
 		}); ok {
+			m.metaMu.Lock()
 			if m.credentialScopes == nil {
 				m.credentialScopes = make(map[string]func(string) (secrets.CredentialScope, error))
 			}
 			m.credentialScopes[info.Name] = scoped.CredentialScope
+			m.metaMu.Unlock()
 		}
 		copy.Tools = append(copy.Tools, t)
 		available[info.Name] = true
@@ -496,10 +526,10 @@ func (m *toolMiddleware) requiresPermission(name string) bool {
 	if name == "skill_edit" || m.readOnly || m.teamControlled {
 		return true
 	}
-	if protected, known := m.protected[name]; known {
+	if protected, known := m.protectedState(name); known {
 		return protected
 	}
-	return (m.policy != nil || m.permissionMode != "") && m.permissionMode.RequiresToolPermission(name, m.trusted[name])
+	return (m.policy != nil || m.permissionMode != "") && m.permissionMode.RequiresToolPermission(name, m.isTrusted(name))
 }
 
 func (m *toolMiddleware) credentialDispatchContext(ctx context.Context, tc *adk.ToolContext, args string) context.Context {
@@ -511,7 +541,7 @@ func (m *toolMiddleware) credentialDispatchContext(ctx context.Context, tc *adk.
 	if err != nil || scope == nil {
 		return ctx
 	}
-	fields, err := secrets.ApprovalFields(harness.PermissionRequest{ToolName: tc.Name, TrustedBuiltin: m.trusted[tc.Name], Arguments: raw})
+	fields, err := secrets.ApprovalFields(harness.PermissionRequest{ToolName: tc.Name, TrustedBuiltin: m.isTrusted(tc.Name), Arguments: raw})
 	if err != nil {
 		return ctx
 	}
@@ -519,7 +549,7 @@ func (m *toolMiddleware) credentialDispatchContext(ctx context.Context, tc *adk.
 }
 
 func (m *toolMiddleware) userQuestion(name string) bool {
-	return name == "ask_user_question" && m.trusted[name]
+	return name == "ask_user_question" && m.isTrusted(name)
 }
 
 func (m *toolMiddleware) askPermission(ctx context.Context, request harness.PermissionRequest) (harness.PermissionDecision, error) {
@@ -644,10 +674,10 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			return m.rejectUnavailableTool(ctx, tc, args)
 		}
 		if prepare := m.preparers[tc.Name]; prepare != nil {
-			if tc.Name == "execute" && m.trusted[tc.Name] {
+			if tc.Name == "execute" && m.isTrusted(tc.Name) {
 				args = withoutExecuteDescription(args)
 			}
-			if tc.Name == "skill_run" && m.trusted[tc.Name] {
+			if tc.Name == "skill_run" && m.isTrusted(tc.Name) {
 				digest := toolBudgetDigest(tc.Name, args)
 				ctx = context.WithValue(ctx, skillSourceDigestKey{}, digest)
 				if was, has, saved := tool.GetInterruptState[permissionState](ctx); was && has && saved.PreparedSkill != "" {
@@ -841,7 +871,22 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 		callArgs, toolErr := m.dispatchArguments(ctx, args, placeholders)
 		var output string
 		if toolErr == nil {
-			output, toolErr = next(ctx, callArgs, opts...)
+			origin := m.mcpOrigin(ctx, tc.Name)
+			toolCtx, toolSpan := telemetry.StartSpan(ctx, "execute_tool."+tc.Name, telemetry.SpanKindInternal,
+				telemetry.String("gen_ai.operation.name", "execute_tool"),
+				telemetry.String("gen_ai.tool.name", tc.Name),
+				telemetry.String("gen_ai.tool.call.id", tc.CallID),
+				telemetry.String("langfuse.observation.type", "tool"),
+				telemetry.String("deerflow.tool.mcp_server", origin.Server),
+			)
+			toolSpan.SetContent("gen_ai.tool.call.arguments", args)
+			output, toolErr = next(toolCtx, callArgs, opts...)
+			if toolErr != nil {
+				toolSpan.SetError(toolErr)
+			} else {
+				toolSpan.SetContent("gen_ai.tool.call.result", output)
+			}
+			toolSpan.End()
 		}
 		if m.externalRole != nil {
 			recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)

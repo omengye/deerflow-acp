@@ -53,13 +53,16 @@ CREATE INDEX IF NOT EXISTS harness_runs_session ON harness_runs(session_id,creat
 CREATE TABLE IF NOT EXISTS harness_approvals (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, run_id TEXT NOT NULL, intent BLOB NOT NULL, decision TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS harness_workspace_approvals (
   id TEXT PRIMARY KEY, workspace TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL,
-  digest BLOB NOT NULL UNIQUE, created_at TEXT NOT NULL
+  digest BLOB NOT NULL UNIQUE, created_at TEXT NOT NULL, operation_kind TEXT NOT NULL DEFAULT '', command_info TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS harness_tool_receipts (run_id TEXT NOT NULL REFERENCES harness_runs(id), tool_call_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES harness_sessions(id), state TEXT NOT NULL, version INTEGER NOT NULL, receipt BLOB NOT NULL, PRIMARY KEY(run_id,tool_call_id));
 CREATE INDEX IF NOT EXISTS harness_tool_receipts_session ON harness_tool_receipts(session_id,state);
 CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, version INTEGER NOT NULL, review BLOB NOT NULL, PRIMARY KEY(run_id,tool_call_id,version), FOREIGN KEY(run_id,tool_call_id) REFERENCES harness_tool_receipts(run_id,tool_call_id));
 `)
 	if err != nil {
+		return nil, err
+	}
+	if err = migrateWorkspaceApprovals(ctx, db); err != nil {
 		return nil, err
 	}
 	if err = migrateGoals(ctx, db); err != nil {

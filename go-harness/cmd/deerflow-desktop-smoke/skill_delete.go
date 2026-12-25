@@ -7,7 +7,7 @@ import "path/filepath"
 func (s *smoke) directSkillDelete() func() {
 	_, hasEvolution := s.waku.deerflow("snapshot")["skill_evolution"]
 	need(!hasEvolution, "delete fixture exposed retired skill_evolution configuration")
-	page := s.waku.deerflow("manage", obj{"operation": "skill.list", "status": "current", "name": "bootstrap", "limit": 100})
+	page := s.waku.deerflow("manage", obj{"operation": "skill.list", "status": "current", "name": "code-documentation", "limit": 100})
 	need(len(array(page["skills"])) == 1, "missing isolated deletion fixture")
 	entry := object(array(page["skills"])[0])
 	source := filepath.Join(str(entry["source_directory"]), "SKILL.md")
@@ -18,7 +18,7 @@ func (s *smoke) directSkillDelete() func() {
 	need(result["replayed"] == false && applied["exists"] == false && applied["enabled"] == false && applied["managed"] == true && applied["version"] == "", "direct deletion did not return a tombstone: %v", result)
 	need(applied["state_version"] == object(entry["head"])["state_version"].(float64)+1, "deletion did not advance the observed head")
 	check := func() {
-		page := s.waku.deerflow("manage", obj{"operation": "skill.list", "status": "current", "name": "bootstrap", "limit": 100})
+		page := s.waku.deerflow("manage", obj{"operation": "skill.list", "status": "current", "name": "code-documentation", "limit": 100})
 		need(len(array(page["skills"])) == 0, "deleted skill reappeared in the current catalog")
 		replayed := s.waku.deerflow("manage", request)
 		need(replayed["replayed"] == true && string(jsonBytes(replayed["applied_head"])) == string(jsonBytes(applied)) && object(object(replayed["skill"])["head"])["exists"] == false, "direct deletion lost its idempotent receipt")

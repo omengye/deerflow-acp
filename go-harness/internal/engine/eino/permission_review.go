@@ -8,6 +8,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
 
 // Use a fresh unbound model, never an agent, its prompts or its conversation.
@@ -19,6 +20,10 @@ func NewPermissionReviewer(ctx context.Context, route harness.ModelRoute) (*perm
 	}
 	gate := make(chan struct{}, 4)
 	return &permissionreview.Reviewer{Model: route.Model, Generate: func(ctx context.Context, payload []byte) (string, harness.Usage, error) {
+		ctx, span := telemetry.StartSpan(ctx, "deerflow.permission_review", telemetry.SpanKindInternal,
+			telemetry.String("gen_ai.request.model", route.Model),
+		)
+		defer span.End()
 		select {
 		case gate <- struct{}{}:
 			defer func() { <-gate }()

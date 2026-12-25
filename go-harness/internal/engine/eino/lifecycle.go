@@ -14,6 +14,7 @@ import (
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstream"
+	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
 
 // runIO separates checkpoint persistence from cancellable external work. Native
@@ -242,6 +243,13 @@ func (m *trackedModel) Generate(ctx context.Context, input []*schema.Message, op
 }
 
 func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (result *schema.Message, resultErr error) {
+	ctx, span := telemetry.StartSpan(ctx, "gen_ai.chat", telemetry.SpanKindClient,
+		telemetry.String("gen_ai.system", "openai"),
+		telemetry.String("gen_ai.operation.name", "chat"),
+		telemetry.String("gen_ai.request.model", m.modelName),
+		telemetry.String("langfuse.observation.type", "generation"),
+		telemetry.Bool("deerflow.permission_review", m.permissionReview),
+	)
 	if !m.permissionReview {
 		input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	}
@@ -249,26 +257,52 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 	ctx, finish, err := m.io.beginEffect(ctx)
 	if err != nil {
 		m.recordAdmissionFailure(err)
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	defer finish()
 	if m.media != nil {
 		input, err = m.media.hydrate(ctx, input, opts)
 		if err != nil {
+			span.SetError(err)
+			span.End()
 			return nil, err
 		}
 	}
 	opts, err = m.windowOptions(input, opts)
 	if err != nil {
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	reservation, opts, err := m.budget.reserveContext(ctx, input, opts)
 	if err != nil {
 		m.recordAdmissionFailure(err)
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	complete := false
-	defer func() { resultErr = errors.Join(resultErr, m.settle(ctx, reservation, complete && ctx.Err() == nil)) }()
+	defer func() {
+		resultErr = errors.Join(resultErr, m.settle(ctx, reservation, complete && ctx.Err() == nil))
+		if span != nil {
+			u := reservation.settledUsage
+			span.SetAttrs(
+				telemetry.Int64("gen_ai.usage.input_tokens", u.InputTokens),
+				telemetry.Int64("gen_ai.usage.output_tokens", u.OutputTokens),
+				telemetry.Int64("gen_ai.usage.cached_tokens", u.CachedTokens),
+				telemetry.Int64("gen_ai.usage.reasoning_tokens", u.ReasoningTokens),
+			)
+			if result != nil {
+				span.SetContent("gen_ai.completion", result.Content)
+			}
+			if resultErr != nil {
+				span.SetError(resultErr)
+			}
+			span.End()
+		}
+	}()
 	opts = m.providerOptions(opts)
 	endModel := beginRoleActivity(ctx, "model")
 	if err = m.applySteering(ctx, input); err != nil {
@@ -315,29 +349,44 @@ func (m *trackedModel) Stream(ctx context.Context, input []*schema.Message, opts
 }
 
 func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	ctx, span := telemetry.StartSpan(ctx, "gen_ai.chat", telemetry.SpanKindClient,
+		telemetry.String("gen_ai.system", "openai"),
+		telemetry.String("gen_ai.operation.name", "chat"),
+		telemetry.String("gen_ai.request.model", m.modelName),
+		telemetry.String("langfuse.observation.type", "generation"),
+		telemetry.Bool("deerflow.streaming", true),
+	)
 	input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	opts = roleModelOptions(m.settings, opts)
 	ctx, finish, err := m.io.beginEffect(ctx)
 	if err != nil {
 		m.recordAdmissionFailure(err)
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	if m.media != nil {
 		input, err = m.media.hydrate(ctx, input, opts)
 		if err != nil {
 			finish()
+			span.SetError(err)
+			span.End()
 			return nil, err
 		}
 	}
 	opts, err = m.windowOptions(input, opts)
 	if err != nil {
 		finish()
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	reservation, opts, err := m.budget.reserveContext(ctx, input, opts)
 	if err != nil {
 		m.recordAdmissionFailure(err)
 		finish()
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	opts = m.providerOptions(opts)
@@ -346,6 +395,8 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 		endModel()
 		m.settle(ctx, reservation, true)
 		finish()
+		span.SetError(err)
+		span.End()
 		return nil, err
 	}
 	m.captureContextBreakdown(ctx, input, opts)
@@ -355,13 +406,19 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 		endModel()
 		settlementErr := m.settle(ctx, reservation, false)
 		finish()
-		return nil, errors.Join(m.modelError(err), settlementErr)
+		joined := errors.Join(m.modelError(err), settlementErr)
+		span.SetError(joined)
+		span.End()
+		return nil, joined
 	}
 	if source == nil {
 		endModel()
 		m.settle(ctx, reservation, false)
 		finish()
-		return nil, m.modelError(errors.New("model returned nil stream"))
+		nilErr := m.modelError(errors.New("model returned nil stream"))
+		span.SetError(nilErr)
+		span.End()
+		return nil, nilErr
 	}
 	complete := true
 	limit := &modelImageLimit{}
@@ -376,12 +433,26 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 	}
 	settled := make(chan struct{})
 	var settlementErr error
+	var streamErr error
 	relayed := relayMappedStream(source, func() {
 		defer close(settled)
 		endModel()
 		settlementErr = m.settle(ctx, reservation, complete && ctx.Err() == nil)
+		if span != nil {
+			u := reservation.settledUsage
+			span.SetAttrs(
+				telemetry.Int64("gen_ai.usage.input_tokens", u.InputTokens),
+				telemetry.Int64("gen_ai.usage.output_tokens", u.OutputTokens),
+				telemetry.Int64("gen_ai.usage.cached_tokens", u.CachedTokens),
+				telemetry.Int64("gen_ai.usage.reasoning_tokens", u.ReasoningTokens),
+			)
+			if err := errors.Join(streamErr, settlementErr); err != nil {
+				span.SetError(err)
+			}
+			span.End()
+		}
 		finish()
-	}, project, func(err error) { complete = false; m.io.recordError(err) }, m.modelError, reservation.observe)
+	}, project, func(err error) { complete = false; streamErr = err; m.io.recordError(err) }, m.modelError, reservation.observe)
 	// EOF is the native continuation boundary. Release the previous token hold
 	// before admitting another request, not in a racing cleanup goroutine.
 	return schema.StreamReaderWithConvert(relayed, func(msg *schema.Message) (*schema.Message, error) { return msg, nil }, schema.WithOnEOF(func() (any, error) {

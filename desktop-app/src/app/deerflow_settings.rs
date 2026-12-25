@@ -28,6 +28,8 @@ mod models_dev;
 mod provider_metadata;
 mod network;
 mod permission_audit;
+mod permission_commands;
+mod permission_review;
 mod permission_rules;
 mod provider_editor;
 #[cfg(all(test, target_os = "windows"))]
@@ -84,11 +86,12 @@ fn missing_session_context(session: Option<&AgentSession>) -> Option<(Uuid, Stri
     ))
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
     #[default]
     Common,
     Advanced,
+    Remembered,
     Audit,
     SkillCenter,
     Sources,
@@ -272,6 +275,8 @@ pub(super) struct DeerFlowSettings {
     readiness: Option<Value>,
     mcp: mcp_editor::Editor,
     permission_rules: permission_rules::PermissionRulesEditor,
+    remembered: permission_review::Remembered,
+    review_anchor: Option<gpui::ScrollAnchor>,
     audit: permission_audit::Viewer,
     selected_external_agent: usize,
     fields: Vec<Field>,
@@ -375,6 +380,8 @@ impl DeerFlowSettings {
             readiness: None,
             mcp: mcp_editor::Editor::new(window, cx),
             permission_rules: permission_rules::PermissionRulesEditor::new(window, cx),
+            remembered: permission_review::Remembered::new(cx),
+            review_anchor: None,
             audit: permission_audit::Viewer::default(),
             selected_external_agent: 0,
             fields: Vec::new(),
@@ -695,6 +702,9 @@ fn request_deerflow_with_draft(
     base: Option<&Value>,
     mut request: impl FnMut(&str, Value) -> anyhow::Result<Value>,
 ) -> anyhow::Result<Value> {
+    if operation == "manage" && input["include_commands"] == true {
+        return permission_commands::request_with_previews(input, |body| request(operation, body));
+    }
     if matches!(operation, "validate" | "save" | "save-and-apply") {
         let base =
             base.ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.validation.missing_snapshot")))?;
@@ -990,6 +1000,7 @@ impl Waku {
         }
         self.deerflow_settings.request_generation += 1;
         let generation = self.deerflow_settings.request_generation;
+        let request_section = self.deerflow_settings.section;
         let edits = self.deerflow_settings.edit_generation;
         self.deerflow_settings.pending = Some(operation.into());
         if matches!(
@@ -1076,6 +1087,20 @@ impl Waku {
                     return;
                 }
                 this.deerflow_settings.pending = None;
+                if operation == "manage"
+                    && management_request["operation"].as_str().is_some_and(|op| op.starts_with("permissions."))
+                    && (skills::service_identity(&this.deerflow_settings.status) != service_identity
+                        || this.deerflow_settings.status["applied_generation"].as_u64() != service_generation
+                        || this.deerflow_settings.status["running"] != true)
+                {
+                    // A service restart invalidates session grants and any in-flight list.
+                    this.deerflow_settings.remembered.invalidate();
+                    this.deerflow_settings.audit.reset();
+                    this.deerflow_load_permission_tab(cx);
+                    this.deerflow_freeze_inputs(cx);
+                    cx.notify();
+                    return;
+                }
                 if operation == "check-readiness"
                     && (skills::service_identity(&this.deerflow_settings.status) != service_identity
                         || this.deerflow_settings.status["applied_generation"].as_u64() != service_generation)
@@ -1319,6 +1344,9 @@ impl Waku {
                 }
                 if this.deerflow_settings.error.is_none() {
                     this.deerflow_flush_skill_center(cx);
+                    if operation == "snapshot" || this.deerflow_settings.section != request_section {
+                        this.deerflow_load_permission_tab(cx);
+                    }
                 } else {
                     this.deerflow_settings.skill_center_loads.clear();
                 }
@@ -1384,19 +1412,12 @@ impl Waku {
                         {
                             this.deerflow_settings.skill_browser.invalidate();
                             this.deerflow_settings.confirm_manage = None;
-                            this.deerflow_settings.permission_rules.remembered_loaded = false;
+                            this.deerflow_settings.remembered.invalidate();
                             this.deerflow_settings.audit.reset();
                         }
                         this.apply_approval_default(&status);
                         this.deerflow_settings.set_status(status);
-                        if this.deerflow_settings.section == Section::Tools
-                            && !this.deerflow_settings.permission_rules.remembered_loaded
-                        {
-                            this.deerflow_load_remembered_permissions(cx);
-                        }
-                        if this.deerflow_settings.section == Section::Audit && this.deerflow_settings.audit.page.is_null() {
-                            this.deerflow_load_audit(0, cx);
-                        }
+                        this.deerflow_load_permission_tab(cx);
                         if reload_skills {
                             this.deerflow_queue_skill_center(cx);
                         }
@@ -1798,8 +1819,13 @@ impl Waku {
     }
 
     fn deerflow_select_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if !section.is_permission_review() && self.deerflow_settings.section.is_permission_review() {
+            self.deerflow_settings.remembered.invalidate();
+            self.deerflow_settings.audit.reset();
+            self.deerflow_settings.review_anchor = None;
+        }
         self.deerflow_settings.section = section;
-        self.deerflow_settings.audit.confirm_clear=false;
+        self.deerflow_settings.audit.confirm_clear = false;
         self.deerflow_settings.mcp.show_list();
         if section == Section::MCP {
             self.settings_scroll.set_offset(gpui::Point::default());
@@ -1808,13 +1834,10 @@ impl Waku {
         self.deerflow_settings.search_target = None;
         self.deerflow_settings.search_key = None;
         self.deerflow_rebind(cx);
-        if section == Section::Audit {
-            self.deerflow_load_audit(0,cx);
-        }
-        if section == Section::Tools
-            && !self.deerflow_settings.permission_rules.remembered_loaded
-        {
-            self.deerflow_load_remembered_permissions(cx);
+        match section {
+            Section::Remembered => self.deerflow_load_remembered_permissions(cx),
+            Section::Audit => self.deerflow_load_audit(0, cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -3041,8 +3064,8 @@ impl Waku {
                 )));
                 content = content.child(self.render_deerflow_data(theme, cx));
             }
-            Section::Audit => {
-                content=content.child(self.render_deerflow_audit(theme,cx));
+            Section::Remembered | Section::Audit => {
+                content = content.child(self.render_permission_review(theme, cx));
             }
             Section::Tools => {
                 content = content
@@ -3756,9 +3779,8 @@ impl Waku {
             "permissions.remembered.list"
             | "permissions.remembered.delete"
             | "permissions.remembered.clear" => {
-                self.deerflow_settings.permission_rules.remembered =
-                    data["rules"].as_array().cloned().unwrap_or_default();
-                self.deerflow_settings.permission_rules.remembered_loaded = true;
+                self.deerflow_settings.remembered.loaded(data);
+                self.load_approval_command(cx);
                 if operation == "permissions.remembered.delete" {
                     self.deerflow_settings.notice =
                         Some(crate::i18n::label("deerflow.perm_rules.revoked").into());
