@@ -66,7 +66,7 @@ enum AcpProtocol {
     V2,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Cli {
     mode: Mode,
     protocol: AcpProtocol,
@@ -1027,7 +1027,18 @@ async fn run_local_mode(cli: &Cli, path: &Path) -> Result<()> {
         }
         Mode::Manage => manage(cli, path),
         Mode::Gateway => {
-            ensure_running(cli, path)?;
+            // Register before the daemon probe. A shared daemon can still be
+            // starting when the container receives its stop signal.
+            let shutdown = gateway::shutdown_signal()?;
+            tokio::pin!(shutdown);
+            let startup_cli = cli.clone();
+            let startup_path = path.to_path_buf();
+            tokio::select! {
+                () = &mut shutdown => return Ok(()),
+                result = blocking::unblock(move || ensure_running(&startup_cli, &startup_path)) => {
+                    result?;
+                }
+            }
             let workspace = cli
                 .gateway_workspace
                 .as_deref()
@@ -1048,6 +1059,7 @@ async fn run_local_mode(cli: &Cli, path: &Path) -> Result<()> {
                 gateway_token(&cli.token_env)?,
                 cli.gateway_path.clone(),
                 cli.gateway_multi_session,
+                shutdown,
             )
             .await
         }

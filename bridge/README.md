@@ -113,6 +113,13 @@ two seconds for a replacement stream. It then releases that client's daemon
 connection, so a new Bridge can attach to the original session. Normal exit
 still closes the connection with HTTP `DELETE`.
 
+On Unix, the gateway handles `SIGTERM` and `SIGINT` directly, including when
+it runs as PID 1 in a container. On Windows, use Ctrl+C. The gateway stops
+accepting connections, ends persistent SSE streams and gives outstanding
+HTTP requests up to five seconds to finish. If a request stalls, the gateway
+logs the timeout and exits. Stopping the gateway leaves the shared Go daemon
+running. Clients must reconnect when the gateway restarts.
+
 Set one stable, random token in the gateway process environment. The external
 token is independent from the random token stored in the daemon's local
 `endpoint.json` file.

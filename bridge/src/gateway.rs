@@ -4,6 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use agent_client_protocol::{
@@ -28,11 +29,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::{HANDSHAKE_VERSION, Result, load_endpoint};
 
 mod stream_lease;
 pub(crate) use stream_lease::STREAM_LEASE_HEADER;
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct AuthState {
@@ -347,6 +351,49 @@ async fn authorize(State(state): State<AuthState>, request: Request<Body>, next:
     next.run(request).await
 }
 
+// A gateway running as PID 1 needs explicit signal handlers even when idle.
+#[cfg(unix)]
+pub(crate) fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => (),
+            _ = interrupt.recv() => (),
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
+}
+
+async fn close_sse_on_shutdown(
+    State(stopping): State<CancellationToken>,
+    response: Response,
+) -> Response {
+    // The SDK keeps both connection and session streams alive indefinitely.
+    // End those bodies at shutdown, leaving finite HTTP responses to drain.
+    if !response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value == "text/event-stream")
+    {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let stream = body
+        .into_data_stream()
+        .take_until(stopping.cancelled_owned());
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
 pub(crate) async fn run(
     listen: std::net::SocketAddr,
     endpoint_path: PathBuf,
@@ -354,6 +401,7 @@ pub(crate) async fn run(
     token: String,
     path: String,
     multi_session: bool,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let workspace = workspace
         .to_str()
@@ -390,9 +438,31 @@ pub(crate) async fn run(
         },
         authorize,
     ));
+    let stopping = CancellationToken::new();
+    let router = router.layer(middleware::map_response_with_state(
+        stopping.clone(),
+        close_sse_on_shutdown,
+    ));
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    eprintln!("deerflow-acp: gateway listening on http://{listen}");
-    axum::serve(listener, router).await?;
+    let address = listener.local_addr()?;
+    eprintln!("deerflow-acp: gateway listening on http://{address}");
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(stopping.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => return Ok(result?),
+        () = shutdown => (),
+    }
+
+    eprintln!("deerflow-acp: gateway stopping");
+    stopping.cancel();
+    // A stalled request (e.g. a partial POST body) must not keep PID 1 alive.
+    // Returning from main drops the gateway transports, never the shared daemon.
+    match tokio::time::timeout(SHUTDOWN_GRACE, server).await {
+        Ok(result) => result?,
+        Err(_) => eprintln!("deerflow-acp: gateway drain timed out after {SHUTDOWN_GRACE:?}"),
+    }
     Ok(())
 }
 
