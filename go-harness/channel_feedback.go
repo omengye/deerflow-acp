@@ -16,30 +16,32 @@ import (
 
 // Channel commands never reach the model or change an old execution's approvals.
 func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, approval string, bind func(string) error) (out automation.Outcome, err error) {
-	command := strings.Fields(strings.TrimSpace(prompt))
-	if len(command) > 0 {
-		switch command[0] {
-		case "/status", "/resume", "/review", "/approve", "/deny", "/stop":
-			return c.channelExecutionCommand(ctx, existing, workspace, command, approval)
+	if len(channels.InboundContentFromContext(ctx)) == 0 {
+		command := strings.Fields(strings.TrimSpace(prompt))
+		if len(command) > 0 {
+			switch command[0] {
+			case "/status", "/resume", "/review", "/approve", "/deny", "/stop":
+				return c.channelExecutionCommand(ctx, existing, workspace, command, approval)
+			}
 		}
-	}
-	if strings.TrimSpace(prompt) == "/new" {
-		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		owner := hr.NewID()
-		defer func() { err = errors.Join(err, c.service.Disconnect(context.Background(), owner)) }()
-		x, err := c.service.NewSession(ctx, owner, workspace)
-		if err != nil {
-			return out, err
+		if strings.TrimSpace(prompt) == "/new" {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			owner := hr.NewID()
+			defer func() { err = errors.Join(err, c.service.Disconnect(context.Background(), owner)) }()
+			x, err := c.service.NewSession(ctx, owner, workspace)
+			if err != nil {
+				return out, err
+			}
+			if err = c.setAutomationApproval(ctx, owner, x, approval); err != nil {
+				return out, err
+			}
+			// Binding and the command's session receipt commit together in the inbox.
+			if err = bind(x.ID); err != nil {
+				return out, err
+			}
+			return automation.Outcome{SessionID: x.ID, Status: "completed", Text: "已创建并切换到新会话。请发送你的问题。\n会话：" + x.ID + "\n旧会话和记录仍保留，待审批任务不会自动批准或重试。"}, nil
 		}
-		if err = c.setAutomationApproval(ctx, owner, x, approval); err != nil {
-			return out, err
-		}
-		// Binding and the command's session receipt commit together in the inbox.
-		if err = bind(x.ID); err != nil {
-			return out, err
-		}
-		return automation.Outcome{SessionID: x.ID, Status: "completed", Text: "已创建并切换到新会话。请发送你的问题。\n会话：" + x.ID + "\n旧会话和记录仍保留，待审批任务不会自动批准或重试。"}, nil
 	}
 	var tools channelTools
 	out, execution, err := c.unattendedWithEvents(ctx, existing, workspace, prompt, approval, bind, tools.observe)
@@ -161,8 +163,10 @@ func channelToolDescription(name string) string {
 		"list_directory": "列出目录", "read_file": "读取文件",
 		"read_tool_output": "读取工具输出", "execute": "执行终端命令",
 		"write_file": "写入文件", "edit_file": "编辑文件",
-		"present_files": "提交结果文件",
-		"web_fetch":     "访问网页或网络接口", "web_search": "搜索网页",
+		"present_files":    "提交结果文件",
+		"list_attachments": "列出附件", "read_attachment": "读取附件",
+		"analyze_attachment": "分析表格附件", "save_session_image": "保存会话图片",
+		"web_fetch": "访问网页或网络接口", "web_search": "搜索网页",
 		"bash": "执行终端命令", "shell": "执行终端命令", "execute_command": "执行终端命令",
 		"ask_clarification": "请求补充信息", "task": "执行子任务",
 		"skill_edit":    "修改已安装的 Skill",
@@ -176,6 +180,12 @@ func channelToolDescription(name string) string {
 }
 
 func channelAttention(session string, state *harness.ExecutionState, err error) string {
+	if errors.Is(err, harness.ErrModelVisionUnavailable) {
+		return "当前模型未开启图片输入，无法识别发送的图片。\n请在桌面「设置 → 模型设置」为当前模型开启「支持图片输入」，或切换到支持视觉的模型后重新发送。\n会话：" + session
+	}
+	if errors.Is(err, harness.ErrModelAudioUnavailable) {
+		return "当前模型未开启音频输入，无法直接识别这段语音。\n请在桌面「设置 → 模型设置」为当前模型开启「支持音频输入」，或切换到支持音频的模型后重新发送。\n会话：" + session
+	}
 	// A provider outage can exhaust the engine's bounded retries and leave a
 	// terminal run with no checkpoint. Forward only the host classification.
 	var persistence interface{ PersistenceFailure() bool }

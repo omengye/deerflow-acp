@@ -198,12 +198,44 @@ type Message struct {
 	Items     []MessageItem   `json:"item_list"`
 }
 
+type CDNMedia struct {
+	EncryptQueryParam string `json:"encrypt_query_param,omitempty"`
+	AESKey            string `json:"aes_key,omitempty"`
+	EncryptType       int    `json:"encrypt_type,omitempty"`
+	FullURL           string `json:"full_url,omitempty"`
+}
+
+type ImageItem struct {
+	Media   *CDNMedia `json:"media,omitempty"`
+	AESKey  string    `json:"aeskey,omitempty"`
+	MidSize int64     `json:"mid_size,omitempty"`
+}
+
+type VoiceItem struct {
+	Media         *CDNMedia `json:"media,omitempty"`
+	EncodeType    int       `json:"encode_type,omitempty"`
+	BitsPerSample int       `json:"bits_per_sample,omitempty"`
+	SampleRate    int       `json:"sample_rate,omitempty"`
+	Playtime      int64     `json:"playtime,omitempty"`
+	Text          string    `json:"text,omitempty"`
+}
+
+type FileItem struct {
+	Media    *CDNMedia       `json:"media,omitempty"`
+	FileName string          `json:"file_name,omitempty"`
+	Len      json.RawMessage `json:"len,omitempty"`
+	MD5      string          `json:"md5,omitempty"`
+}
+
 type MessageItem struct {
 	Type int `json:"type"`
 	Text struct {
 		Text string `json:"text"`
 	} `json:"text_item"`
-	Ref *RefMessage `json:"ref_msg,omitempty"`
+	Image *ImageItem  `json:"image_item,omitempty"`
+	Voice *VoiceItem  `json:"voice_item,omitempty"`
+	File  *FileItem   `json:"file_item,omitempty"`
+	Ref   *RefMessage `json:"ref_msg,omitempty"`
 }
 
 // RefMessage follows the provider's ref_msg schema. Newer clients may send

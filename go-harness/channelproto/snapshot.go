@@ -24,6 +24,96 @@ func ValidFileName(name string) bool {
 		}) == -1
 }
 
+// SanitizeFileName turns an untrusted provider display name into a bounded,
+// single-segment filename safe for session attachments.
+func SanitizeFileName(name, fallback string) string {
+	name = strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
+	if idx := strings.LastIndex(name, "/"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	var b strings.Builder
+	for _, r := range name {
+		if r == ':' || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		cleaned = fallback
+	}
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		cleaned = "attachment"
+	}
+	if len(cleaned) > 255 {
+		ext := filepath.Ext(cleaned)
+		if len(ext) > 32 {
+			ext = ""
+		}
+		limit := 255 - len(ext)
+		stem := cleaned[:min(len(cleaned), limit)]
+		for len(stem) > 0 && !utf8.ValidString(stem) {
+			stem = stem[:len(stem)-1]
+		}
+		if stem == "" {
+			return "attachment" + ext
+		}
+		cleaned = stem + ext
+	}
+	return cleaned
+}
+
+// WriteDownload streams bounded bytes into an empty regular staging file
+// pre-created by the host, verifying it is not a symlink and enforcing maxBytes.
+func WriteDownload(ctx context.Context, path string, maxBytes int64, r io.Reader) (string, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	if !filepath.IsAbs(path) || maxBytes <= 0 || maxBytes > MaxFileBytes {
+		return "", 0, ErrDownloadFailed
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		return "", 0, ErrDownloadFailed
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return "", 0, ErrDownloadFailed
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) || current.Size() != 0 {
+		return "", 0, ErrDownloadFailed
+	}
+	h := sha256.New()
+	limited := io.LimitReader(r, maxBytes+1)
+	n, err := io.Copy(io.MultiWriter(f, h), limited)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		return "", 0, ErrDownloadFailed
+	}
+	if n > maxBytes {
+		return "", 0, ErrAttachmentTooLarge
+	}
+	if n == 0 {
+		return "", 0, ErrDownloadFailed
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), n, nil
+}
+
+// ReadDownload verifies and reads back bytes written to a host staging file.
+func ReadDownload(ctx context.Context, path, digest string, size, maxBytes int64) ([]byte, error) {
+	if size <= 0 || maxBytes <= 0 || size > maxBytes || size > MaxFileBytes {
+		return nil, ErrAttachmentTooLarge
+	}
+	return readSnapshot(ctx, path, digest, size)
+}
+
 func (f File) ReadSnapshot(ctx context.Context) ([]byte, error) {
 	if !ValidFileName(f.Name) || f.Size > MaxFileBytes {
 		return nil, ErrFileNotSent

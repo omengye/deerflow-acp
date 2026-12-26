@@ -13,7 +13,13 @@ import (
 const receiptText = "👌 收到"
 
 func wantsReceipt(msg channelproto.Message) bool {
-	return strings.TrimSpace(msg.Context) != "" && strings.TrimSpace(msg.Text) != "" && !receiptExcludedCommand(msg.Text)
+	if strings.TrimSpace(msg.Context) == "" {
+		return false
+	}
+	if len(msg.Attachments) > 0 {
+		return true
+	}
+	return strings.TrimSpace(msg.Text) != "" && !receiptExcludedCommand(msg.Text)
 }
 
 func receiptExcludedCommand(text string) bool {

@@ -122,7 +122,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 			continue
 		}
 		if !allowed(cfg, auth, msg.Sender) {
-			if auth.Owner == "" && len(cfg.LegacyAllowed) == 0 && i.pairCode != "" && time.Now().Before(i.pairExpires) && !msg.Unsupported && msg.QuotedText == "" && strings.TrimSpace(msg.Text) == "/pair "+i.pairCode {
+			if auth.Owner == "" && len(cfg.LegacyAllowed) == 0 && i.pairCode != "" && time.Now().Before(i.pairExpires) && !msg.Unsupported && len(msg.Attachments) == 0 && msg.QuotedText == "" && strings.TrimSpace(msg.Text) == "/pair "+i.pairCode {
 				copy := auth
 				copy.Owner = msg.Sender
 				plain, _ := json.Marshal(copy)
@@ -156,23 +156,37 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 				continue
 			}
 		}
+		attachments, attachmentsOK := validateInboundAttachments(i.manifest.Descriptor, msg.Attachments)
+		if !attachmentsOK {
+			msg.Unsupported = true
+			attachments = nil
+		}
 		status, reply, text := "queued", "", msg.Text
-		if controlCommand(text) {
+		if len(attachments) == 0 && controlCommand(text) {
 			text = strings.TrimSpace(text)
 		}
-		if msg.QuotedText != "" && !hostCommand(text) {
+		if msg.QuotedText != "" && (len(attachments) > 0 || !hostCommand(text)) {
 			if !strings.HasPrefix(msg.QuotedText, "【引用") {
 				msg.QuotedText = "【引用消息】\n" + msg.QuotedText
 			}
-			text += "\n\n" + msg.QuotedText
+			if text != "" {
+				text += "\n\n" + msg.QuotedText
+			} else {
+				text = msg.QuotedText
+			}
 		}
-		if msg.Unsupported || strings.TrimSpace(text) == "" || len(text) > 16384 {
+		if msg.Unsupported || (strings.TrimSpace(text) == "" && len(attachments) == 0) || len(text) > 16384 {
 			status = "ready"
-			reply = "This channel accepts text and complete text quotes only (up to 16 KiB). Paste the quoted text and resend, or use the desktop for attachments."
+			reply = "This channel accepts text (up to 16 KiB), complete text quotes, images, files, and voice messages. Paste the quoted text and resend, or use the desktop for other attachments."
 			if feishu {
-				reply = "请发送 16 KiB 以内的文字。引用消息请粘贴完整原文，较长内容请分条发送，图片或文件请在桌面端提交。"
+				reply = "此渠道支持 16 KiB 以内文字，以及图片、文件、语音和图文消息。引用回复请粘贴完整原文，较长内容请分条发送，其他类型附件请在桌面端提交。"
 			}
 			text = ""
+			attachments = nil
+		}
+		attachmentsJSON, err := marshalInboundAttachments(attachments)
+		if err != nil {
+			return err
 		}
 		if i.manifest.Descriptor.RequiresReplyContext && strings.TrimSpace(msg.Context) == "" {
 			// Definitely unsendable input is recorded for dedupe, but must never
@@ -194,20 +208,21 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 			return userError("channel inbox is full; cursor not advanced")
 		}
 		_, _, explicitCommand := commandDecision(text)
-		if status == "queued" && (msg.QuotedText == "" || explicitCommand) {
+		if status == "queued" && len(attachments) == 0 && (msg.QuotedText == "" || explicitCommand) {
 			d := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, i.revision}
 			text, err = bindApprovalShortcut(ctx, tx, d, text, msg.CreatedMS)
 			if err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,client_id,workspace,created_ms,binding_since_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, i.id, auth.Account, msg.ID, msg.Conversation, msg.Sender, msg.Context, text, status, reply, "df-"+rand.Text(), cfg.Workspace, time.Now().UnixMilli(), cfg.bindingEpoch())
+		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,client_id,workspace,created_ms,binding_since_ms,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, i.id, auth.Account, msg.ID, msg.Conversation, msg.Sender, msg.Context, text, status, reply, "df-"+rand.Text(), cfg.Workspace, time.Now().UnixMilli(), cfg.bindingEpoch(), attachmentsJSON)
 		if err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_admissions VALUES(?,?,?,?)`, i.id, auth.Account, msg.ID, effectiveApproval(cfg, auth)); err != nil {
 			return err
 		}
+		msg.Attachments = attachments
 		if i.manifest.supportsTaskMessages() && status == "queued" && wantsReceipt(msg) {
 			if _, err = tx.ExecContext(ctx, `INSERT INTO harness_channel_receipts(instance,account,id,client_id,status) VALUES(?,?,?,?,'pending')`, i.id, auth.Account, msg.ID, "df-receipt-"+rand.Text()); err != nil {
 				return err
@@ -233,7 +248,7 @@ func (m *Manager) accept(ctx context.Context, i *instance, auth channelproto.Aut
 }
 func (m *Manager) process(ctx context.Context, i *instance, p transport, auth channelproto.Auth, cfg Config) (bool, error) {
 	var msg channelproto.Message
-	var state, reply, session, key, workspace, kind, offered string
+	var state, reply, session, key, workspace, kind, offered, rawAttachments string
 	i.mu.Lock()
 	if auth.Account != i.auth.Account || auth.Owner != i.auth.Owner || !harnesssession.SameWorkspace(cfg.Workspace, i.cfg.Workspace) {
 		i.mu.Unlock()
@@ -245,14 +260,20 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	busy := i.active != nil
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
-	controlSQL := `(trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %')`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind,offered_confirmation FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	controlSQL := `(attachments='' AND (trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %'))`
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind,offered_confirmation,attachments FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
 	query += ` ORDER BY CASE WHEN (` + controlSQL + `) THEN 0 ELSE 1 END,rowid LIMIT 1`
-	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind, &offered)
+	err := m.db.QueryRowContext(ctx, query, i.id, auth.Account).Scan(&msg.ID, &msg.Conversation, &msg.Sender, &msg.Context, &msg.Text, &state, &reply, &session, &key, &workspace, &kind, &offered, &rawAttachments)
 	empty := errors.Is(err, sql.ErrNoRows)
+	if err == nil && rawAttachments != "" {
+		msg.Attachments, err = unmarshalInboundAttachments(rawAttachments)
+		if err != nil {
+			return false, err
+		}
+	}
 	if !busy && m.Continue != nil && i.manifest.supportsTaskMessages() && (empty || err == nil && state == "queued" && !hostCommand(msg.Text)) {
 		if handled, waitErr := m.continueWaiting(ctx, i, auth, cfg, revision); handled || waitErr != nil {
 			return handled, waitErr
@@ -293,7 +314,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 		}
 		dispatch := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, revision}
 		ctx = WithDispatch(ctx, dispatch)
-		if controlCommand(msg.Text) {
+		if len(msg.Attachments) == 0 && controlCommand(msg.Text) {
 			if err = m.control(ctx, i, auth, cfg, msg, session); err != nil {
 				return true, err
 			}
@@ -587,6 +608,21 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		_, err := m.db.ExecContext(parent, `UPDATE harness_channel_messages SET status='ready',reply=? WHERE instance=? AND account=? AND id=? AND status='running'`,
 			"消息的权限记录无效，未执行。请重新发送。", i.id, auth.Account, msg.ID)
 		return err
+	}
+	if len(msg.Attachments) > 0 {
+		contents, notice, prepErr := m.prepareInboundContent(ctx, i, auth, cfg, msg)
+		if prepErr != nil {
+			return prepErr
+		}
+		if notice != "" {
+			persist, cancel := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+			defer cancel()
+			_, err := m.db.ExecContext(persist, `UPDATE harness_channel_messages SET status='ready',reply=?,session_id=? WHERE instance=? AND account=? AND id=? AND status='running'`,
+				boundedText(notice), session, i.id, auth.Account, msg.ID)
+			m.wakeWorker(i)
+			return err
+		}
+		ctx = WithInboundContent(ctx, contents)
 	}
 	ctx, feedback := m.withFeedback(ctx, i, auth, cfg, msg)
 	defer feedback.close()

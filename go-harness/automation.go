@@ -86,7 +86,11 @@ func (c *Client) unattendedWithEvents(ctx context.Context, existing, workspace, 
 	}
 	channels.StartFeedback(ctx)
 	ctx = c.withChannelRunAdmission(ctx)
-	result, err := c.service.Run(ctx, owner, x.ID, []harness.Content{{Type: "text", Text: prompt}}, emit, approve)
+	input := channels.InboundContentFromContext(ctx)
+	if len(input) == 0 {
+		input = []harness.Content{{Type: "text", Text: prompt}}
+	}
+	result, err := c.service.Run(ctx, owner, x.ID, input, emit, approve)
 	if result.Execution != nil {
 		out.RunID = result.Execution.RunID
 		out.WaitForTasks = channelTaskWait(result.Execution)

@@ -161,6 +161,17 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 			batch.ServerTimeMS = p.serverTimeMS()
 		}
 		return batch, err
+	case "download":
+		var in channelproto.Download
+		if err := channelproto.Decode(raw, &in); err != nil {
+			return nil, err
+		}
+		c, err := storedCredentials(in.Auth)
+		if err != nil {
+			return nil, err
+		}
+		p.use(c)
+		return p.download(ctx, in)
 	case "send":
 		var in channelproto.Send
 		if err := channelproto.Decode(raw, &in); err != nil {

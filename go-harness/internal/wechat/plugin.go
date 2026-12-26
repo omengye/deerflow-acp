@@ -25,10 +25,11 @@ func NewPlugin() *Plugin { return &Plugin{client: NewClient()} }
 
 func Descriptor() channelproto.Descriptor {
 	return channelproto.Descriptor{
-		ID: "wechat", Name: "WeChat", Version: "1.3.0", Protocol: channelproto.Version,
-		Login: []string{"qr"}, Messages: []string{"text"},
+		ID: "wechat", Name: "WeChat", Version: "1.4.0", Protocol: channelproto.Version,
+		Login: []string{"qr"}, Messages: []string{"text", "image", "file", "voice"},
 		RequiresReplyContext: true, IndependentPoll: true, IndependentFeedback: true,
 		OutboundImages: true, OutboundFiles: true,
+		InboundImages: true, InboundFiles: true, InboundVoice: true,
 		Fields: []channelproto.Field{
 			{Key: "progress_mode", Label: "工具进度：native（默认）或 summary（文字摘要）"},
 			{Key: "typing", Label: "正在输入：true（默认）或 false"},
@@ -171,11 +172,19 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 			var text strings.Builder
 			var quotes strings.Builder
 			for _, item := range m.Items {
-				if item.Type != 1 {
-					msg.Unsupported = true
-				} else {
+				switch item.Type {
+				case 1:
 					text.WriteString(item.Text.Text)
 					text.WriteByte('\n')
+				case 2, 3, 4:
+					att, ok := wechatInboundAttachment(len(msg.Attachments), item)
+					if !ok || len(msg.Attachments) >= channelproto.MaxInboundAttachments {
+						msg.Unsupported = true
+					} else {
+						msg.Attachments = append(msg.Attachments, att)
+					}
+				default:
+					msg.Unsupported = true
 				}
 				if item.Ref != nil {
 					quoted, complete := quotedText(item.Ref, 0)
@@ -226,6 +235,24 @@ func (p *Plugin) Handle(ctx context.Context, method string, raw json.RawMessage)
 			err = channelproto.ErrAuthExpired
 		}
 		return result, err
+	case "download":
+		var in channelproto.Download
+		if err := channelproto.Decode(raw, &in); err != nil {
+			return nil, err
+		}
+		var cred Credentials
+		if err := json.Unmarshal(in.Auth.Secret, &cred); err != nil {
+			return nil, err
+		}
+		if in.Message.Group || (in.Auth.Owner != "" && in.Message.Sender != in.Auth.Owner) ||
+			(in.Message.Conversation != "" && in.Message.Conversation != in.Message.Sender) {
+			return nil, channelproto.ErrDownloadDenied
+		}
+		res, err := p.client.DownloadMedia(ctx, in)
+		if errors.Is(err, ErrExpired) {
+			err = channelproto.ErrAuthExpired
+		}
+		return res, err
 	case "send":
 		var in channelproto.Send
 		if err := channelproto.Decode(raw, &in); err != nil {

@@ -300,8 +300,22 @@ receipts for both kinds, committed atomically with the ready reply. Error codes
 `-32002` (image), `-32008` (file) and `-32009` (upload denied) apply only before
 a message-send attempt. A lost send acknowledgement stops delivery in
 `unknown` for manual review. Scheduled retries after explicit rate limits
-skip already acknowledged parts, including after restart. Incoming attachments
-remain unsupported.
+skip already acknowledged parts, including after restart.
+
+## Inbound images, files and voice
+
+WeChat 1.4.0+ and Feishu 1.2.0+ support inbound images, files and voice messages
+(including Feishu `post` rich text with inline images). Plugins return bounded
+attachment metadata during `poll` and download verified bytes into a host-owned
+temporary staging file via the separate `download` RPC (AES-128-ECB decryption
+for WeChat CDN media; `MessageResource.Get` for Feishu). Images and WAV/MP3
+audio enter the session's immutable asset store; WeChat server-transcribed voice
+text (`voice_item.text`) is injected directly as text, and non-WAV/MP3 voice
+clips (such as Feishu OGG/Opus) are transcoded to 16 kHz mono WAV when `ffmpeg`
+(or `DEERFLOW_FFMPEG`) is available. Supported documents (PDF/DOCX/XLSX and
+UTF-8 text/CSV/JSON/YAML/code) enter the session attachment pipeline
+(`read_attachment` / `analyze_attachment`). Groups and interactive cards remain
+unsupported.
 
 ## Local administration
 

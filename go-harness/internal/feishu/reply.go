@@ -32,14 +32,19 @@ func (e *rejectedHTTP) Unwrap() error { return e.reason }
 
 func (t restTransport) Do(req *http.Request) (*http.Response, error) {
 	client := t.client
-	if strings.HasPrefix(req.Header.Get("Content-Type"), "multipart/form-data") {
-		// Keep short timeouts for token and message calls. Large uploads have
-		// their own budget and reuse the same transport and redirect policy.
+	isResourceDownload := req.Method == http.MethodGet && req.URL != nil && strings.Contains(req.URL.Path, "/resources/")
+	if strings.HasPrefix(req.Header.Get("Content-Type"), "multipart/form-data") || isResourceDownload {
+		// Keep short timeouts for token and message calls. Large uploads and
+		// resource downloads have their own budget and reuse the same transport.
 		client = &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect, Timeout: 90 * time.Second}
 	}
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
+	}
+	if isResourceDownload && res.StatusCode == http.StatusOK && res.ContentLength > channelproto.MaxFileBytes {
+		res.Body.Close()
+		return nil, &rejectedHTTP{channelproto.ErrAttachmentTooLarge, res.Header}
 	}
 	var reason error
 	switch res.StatusCode {

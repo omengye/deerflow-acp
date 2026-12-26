@@ -39,6 +39,23 @@ type replyContext struct {
 	Root    string `json:"root_id,omitempty"`
 }
 
+type resourceSource struct {
+	MessageID string `json:"message_id"`
+	FileKey   string `json:"file_key"`
+	Type      string `json:"type"` // "image" or "file"
+}
+
+func marshalResourceSource(messageID, fileKey, resourceType string) (json.RawMessage, bool) {
+	if !identifier(messageID, "om_") || !identifier(fileKey, "") || (resourceType != "image" && resourceType != "file") {
+		return nil, false
+	}
+	raw, err := json.Marshal(resourceSource{MessageID: messageID, FileKey: fileKey, Type: resourceType})
+	if err != nil || len(raw) > channelproto.MaxInboundSourceBytes {
+		return nil, false
+	}
+	return raw, true
+}
+
 func normalize(appID string, e *larkim.P2MessageReceiveV1) (channelproto.Message, bool) {
 	if e == nil || e.EventV2Base == nil || e.EventV2Base.Header == nil || e.Event == nil || e.Event.Message == nil || e.Event.Sender == nil {
 		return channelproto.Message{}, false
@@ -66,16 +83,176 @@ func normalize(appID string, e *larkim.P2MessageReceiveV1) (channelproto.Message
 	msg := channelproto.Message{ID: tenant + ":" + to.Message, CreatedMS: created, Sender: to.Sender, Conversation: to.Chat, Context: string(raw)}
 	// Feishu's reply event contains the parent's ID, not its complete text.
 	// Returning Unsupported with empty text also keeps /pair out of admission.
-	var body struct {
-		Text string `json:"text"`
-	}
-	if value(m.MessageType) != "text" || to.Parent != "" || to.Root != "" ||
-		m.Content == nil || len(*m.Content) > 100000 || json.Unmarshal([]byte(*m.Content), &body) != nil ||
-		strings.TrimSpace(body.Text) == "" || len(body.Text) > 16384 ||
-		strings.HasPrefix(strings.TrimSpace(body.Text), "/pair ") && value(m.UpdateTime) != "" && value(m.UpdateTime) != value(m.CreateTime) {
+	if to.Parent != "" || to.Root != "" || m.Content == nil || len(*m.Content) > 100000 {
 		msg.Unsupported = true
-	} else {
-		msg.Text = body.Text
+		return msg, true
+	}
+	switch value(m.MessageType) {
+	case "text":
+		var body struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(*m.Content), &body) != nil ||
+			strings.TrimSpace(body.Text) == "" || len(body.Text) > 16384 ||
+			strings.HasPrefix(strings.TrimSpace(body.Text), "/pair ") && value(m.UpdateTime) != "" && value(m.UpdateTime) != value(m.CreateTime) {
+			msg.Unsupported = true
+		} else {
+			msg.Text = body.Text
+		}
+	case "image":
+		var body struct {
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(*m.Content), &body) != nil {
+			msg.Unsupported = true
+			return msg, true
+		}
+		src, ok := marshalResourceSource(to.Message, body.ImageKey, "image")
+		if !ok {
+			msg.Unsupported = true
+			return msg, true
+		}
+		msg.Attachments = []channelproto.InboundAttachment{{ID: "0", Kind: "image", Source: src}}
+	case "file":
+		var body struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(*m.Content), &body) != nil {
+			msg.Unsupported = true
+			return msg, true
+		}
+		src, ok := marshalResourceSource(to.Message, body.FileKey, "file")
+		if !ok {
+			msg.Unsupported = true
+			return msg, true
+		}
+		msg.Attachments = []channelproto.InboundAttachment{{
+			ID:     "0",
+			Kind:   "file",
+			Name:   channelproto.SanitizeFileName(body.FileName, "attachment"),
+			Source: src,
+		}}
+	case "audio":
+		var body struct {
+			FileKey  string `json:"file_key"`
+			Duration int64  `json:"duration"`
+		}
+		if json.Unmarshal([]byte(*m.Content), &body) != nil {
+			msg.Unsupported = true
+			return msg, true
+		}
+		src, ok := marshalResourceSource(to.Message, body.FileKey, "file")
+		if !ok {
+			msg.Unsupported = true
+			return msg, true
+		}
+		msg.Attachments = []channelproto.InboundAttachment{{
+			ID:         "0",
+			Kind:       "voice",
+			MimeType:   "audio/ogg",
+			DurationMS: body.Duration,
+			Source:     src,
+		}}
+	case "post":
+		text, attachments, ok := parsePostContent(to.Message, *m.Content)
+		if !ok || len(text) > 16384 || (strings.TrimSpace(text) == "" && len(attachments) == 0) {
+			msg.Unsupported = true
+			return msg, true
+		}
+		msg.Text = text
+		msg.Attachments = attachments
+	default:
+		msg.Unsupported = true
 	}
 	return msg, true
+}
+
+type postNode struct {
+	Tag      string `json:"tag"`
+	Text     string `json:"text"`
+	Href     string `json:"href"`
+	UserName string `json:"user_name"`
+	ImageKey string `json:"image_key"`
+}
+
+type postBody struct {
+	Title   string       `json:"title"`
+	Content [][]postNode `json:"content"`
+}
+
+func parsePostContent(messageID, raw string) (string, []channelproto.InboundAttachment, bool) {
+	var body postBody
+	if json.Unmarshal([]byte(raw), &body) != nil {
+		return "", nil, false
+	}
+	if body.Title == "" && len(body.Content) == 0 {
+		var localized map[string]postBody
+		if json.Unmarshal([]byte(raw), &localized) == nil {
+			for _, key := range []string{"zh_cn", "en_us", "ja_jp"} {
+				if v, ok := localized[key]; ok && (v.Title != "" || len(v.Content) > 0) {
+					body = v
+					break
+				}
+			}
+			if body.Title == "" && len(body.Content) == 0 {
+				for _, v := range localized {
+					if v.Title != "" || len(v.Content) > 0 {
+						body = v
+						break
+					}
+				}
+			}
+		}
+	}
+	var text strings.Builder
+	if title := strings.TrimSpace(body.Title); title != "" {
+		text.WriteString(title)
+		text.WriteString("\n\n")
+	}
+	var attachments []channelproto.InboundAttachment
+	for _, line := range body.Content {
+		var lineText strings.Builder
+		for _, node := range line {
+			switch node.Tag {
+			case "text", "md":
+				lineText.WriteString(node.Text)
+			case "a":
+				if node.Text != "" {
+					lineText.WriteString(node.Text)
+				}
+				if node.Href != "" {
+					if node.Text != "" {
+						lineText.WriteString(" (")
+						lineText.WriteString(node.Href)
+						lineText.WriteByte(')')
+					} else {
+						lineText.WriteString(node.Href)
+					}
+				}
+			case "at":
+				if node.UserName != "" {
+					lineText.WriteByte('@')
+					lineText.WriteString(node.UserName)
+				}
+			case "img":
+				src, ok := marshalResourceSource(messageID, node.ImageKey, "image")
+				if !ok || len(attachments) >= channelproto.MaxInboundAttachments {
+					return "", nil, false
+				}
+				attachments = append(attachments, channelproto.InboundAttachment{
+					ID:     strconv.Itoa(len(attachments)),
+					Kind:   "image",
+					Source: src,
+				})
+			case "media":
+				return "", nil, false
+			}
+		}
+		if s := strings.TrimSpace(lineText.String()); s != "" {
+			text.WriteString(s)
+			text.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(text.String()), attachments, true
 }

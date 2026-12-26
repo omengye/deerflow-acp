@@ -107,7 +107,7 @@ func New(ctx context.Context, db *sql.DB, run Runner) (*Manager, error) {
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS harness_channels(id TEXT PRIMARY KEY,manifest BLOB NOT NULL,config BLOB NOT NULL,revision INTEGER NOT NULL,auth BLOB,cursor TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,history_deleted INTEGER NOT NULL DEFAULT 0,binding_since_ms INTEGER NOT NULL DEFAULT 0,offered_confirmation TEXT NOT NULL DEFAULT '',confirmation_sent_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(instance,account,id));
+CREATE TABLE IF NOT EXISTS harness_channel_messages(instance TEXT NOT NULL,account TEXT NOT NULL,id TEXT NOT NULL,conversation TEXT NOT NULL,sender TEXT NOT NULL,context TEXT NOT NULL,text TEXT NOT NULL,status TEXT NOT NULL,reply TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',client_id TEXT NOT NULL,workspace TEXT NOT NULL,created_ms INTEGER NOT NULL,history_deleted INTEGER NOT NULL DEFAULT 0,binding_since_ms INTEGER NOT NULL DEFAULT 0,offered_confirmation TEXT NOT NULL DEFAULT '',confirmation_sent_ms INTEGER NOT NULL DEFAULT 0,attachments TEXT NOT NULL DEFAULT '',PRIMARY KEY(instance,account,id));
 CREATE INDEX IF NOT EXISTS harness_channel_pending ON harness_channel_messages(instance,status,created_ms);
 CREATE INDEX IF NOT EXISTS harness_channel_message_id ON harness_channel_messages(id);
 CREATE INDEX IF NOT EXISTS harness_channel_session_messages ON harness_channel_messages(instance,account,session_id,created_ms);
@@ -145,8 +145,8 @@ ALTER TABLE harness_channel_messages ADD COLUMN confirmation_sent_ms INTEGER NOT
 			return nil, err
 		}
 	}
-	var retryColumns bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='retry_at_ms')`).Scan(&retryColumns); err != nil {
+	var retryColumns, attachmentColumn bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='retry_at_ms'), EXISTS(SELECT 1 FROM pragma_table_info('harness_channel_messages') WHERE name='attachments')`).Scan(&retryColumns, &attachmentColumn); err != nil {
 		return nil, err
 	}
 	if !retryColumns {
@@ -154,6 +154,11 @@ ALTER TABLE harness_channel_messages ADD COLUMN confirmation_sent_ms INTEGER NOT
 		// limiting are known to be unsent and may be retried with backoff.
 		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE harness_channel_messages ADD COLUMN retry_at_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
+		}
+	}
+	if !attachmentColumn {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_channel_messages ADD COLUMN attachments TEXT NOT NULL DEFAULT ''`); err != nil {
 			return nil, err
 		}
 	}

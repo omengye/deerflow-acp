@@ -158,7 +158,7 @@ type messagePage struct {
 func (m *Manager) SessionMessages(ctx context.Context, id, account, session string, before int64) (messagePage, error) {
 	const limit = 50
 	page := messagePage{Items: []sessionMessage{}}
-	rows, err := m.db.QueryContext(ctx, `SELECT rowid,id,status,created_ms,substr(text,1,1024) FROM harness_channel_messages
+	rows, err := m.db.QueryContext(ctx, `SELECT rowid,id,status,created_ms,substr(text,1,1024),attachments FROM harness_channel_messages
 WHERE instance=? AND account=? AND session_id=? AND history_deleted=0 AND delivery_mode='' AND (?=0 OR rowid<?) ORDER BY rowid DESC LIMIT ?`, id, account, session, before, before, limit+1)
 	if err != nil {
 		return page, err
@@ -171,11 +171,14 @@ WHERE instance=? AND account=? AND session_id=? AND history_deleted=0 AND delive
 			break
 		}
 		var message sessionMessage
-		var prompt string
-		if err := rows.Scan(&cursor, &message.ID, &message.Status, &message.CreatedMS, &prompt); err != nil {
+		var prompt, rawAttachments string
+		if err := rows.Scan(&cursor, &message.ID, &message.Status, &message.CreatedMS, &prompt, &rawAttachments); err != nil {
 			return page, err
 		}
 		message.Preview = messagePreview(prompt)
+		if message.Preview == "" {
+			message.Preview = attachmentSummaryPreview(rawAttachments)
+		}
 		page.Items = append(page.Items, message)
 	}
 	return page, rows.Err()

@@ -39,6 +39,10 @@ type Descriptor struct {
 	// Independent opt-ins for Send.Image and Send.File. Messages describes inbound types.
 	OutboundImages bool `json:"outbound_images,omitempty"`
 	OutboundFiles  bool `json:"outbound_files,omitempty"`
+	// Independent opt-ins for inbound Message.Attachments and the download RPC.
+	InboundImages bool `json:"inbound_images,omitempty"`
+	InboundFiles  bool `json:"inbound_files,omitempty"`
+	InboundVoice  bool `json:"inbound_voice,omitempty"`
 }
 type Auth struct {
 	Account string          `json:"account"`
@@ -53,17 +57,29 @@ type Login struct {
 	Auth         *Auth  `json:"auth,omitempty"`
 	ServerTimeMS int64  `json:"server_time_ms,omitempty"`
 }
+type InboundAttachment struct {
+	ID         string          `json:"id"`
+	Kind       string          `json:"kind"` // "image", "file", "voice"
+	Name       string          `json:"name,omitempty"`
+	MimeType   string          `json:"mime_type,omitempty"`
+	Size       int64           `json:"size,omitempty"`
+	DurationMS int64           `json:"duration_ms,omitempty"`
+	Transcript string          `json:"transcript,omitempty"`
+	Source     json.RawMessage `json:"source,omitempty"`
+}
+
 type Message struct {
 	ID string `json:"id"`
 	// CreatedMS is the provider's creation time, preserved across redelivery.
-	CreatedMS    int64  `json:"created_ms,omitempty"`
-	Conversation string `json:"conversation"`
-	Sender       string `json:"sender"`
-	Context      string `json:"context"`
-	Text         string `json:"text"`
-	QuotedText   string `json:"quoted_text,omitempty"`
-	Unsupported  bool   `json:"unsupported,omitempty"`
-	Group        bool   `json:"group,omitempty"`
+	CreatedMS    int64               `json:"created_ms,omitempty"`
+	Conversation string              `json:"conversation"`
+	Sender       string              `json:"sender"`
+	Context      string              `json:"context"`
+	Text         string              `json:"text"`
+	QuotedText   string              `json:"quoted_text,omitempty"`
+	Attachments  []InboundAttachment `json:"attachments,omitempty"`
+	Unsupported  bool                `json:"unsupported,omitempty"`
+	Group        bool                `json:"group,omitempty"`
 }
 type Batch struct {
 	Messages     []Message `json:"messages"`
@@ -86,11 +102,32 @@ type Send struct {
 }
 
 const (
-	MaxImageBytes       int64 = 20 << 20
-	MaxFileBytes        int64 = 30 << 20
-	MaxReplyAttachments       = 16
-	MaxReplyImages            = MaxReplyAttachments
+	MaxImageBytes         int64 = 20 << 20
+	MaxFileBytes          int64 = 30 << 20
+	MaxVoiceBytes         int64 = 20 << 20
+	MaxReplyAttachments         = 16
+	MaxReplyImages              = MaxReplyAttachments
+	MaxInboundAttachments       = 8
+	MaxInboundSourceBytes       = 8192
 )
+
+// Download fetches an inbound attachment into a host-owned empty staging file.
+// Bytes stay out of bounded stdio frames.
+type Download struct {
+	Auth       Auth              `json:"auth"`
+	Message    Message           `json:"message"`
+	Attachment InboundAttachment `json:"attachment"`
+	Path       string            `json:"path"`
+	MaxBytes   int64             `json:"max_bytes"`
+	Options    map[string]string `json:"options,omitempty"`
+}
+
+type DownloadResult struct {
+	SHA256   string `json:"sha256"`
+	Size     int64  `json:"size"`
+	MimeType string `json:"mime_type,omitempty"`
+	Name     string `json:"name,omitempty"`
+}
 
 // Image names a host-authorized immutable snapshot on the shared filesystem.
 // Bytes stay out of bounded stdio frames. The plugin must verify size and digest
@@ -176,6 +213,13 @@ var ErrImageNotSent = errors.New("image was not sent")
 var ErrFileNotSent = errors.New("file was not sent")
 var ErrUploadDenied = errors.New("provider denied attachment upload")
 
+// Inbound attachment download failures.
+var (
+	ErrDownloadFailed     = errors.New("attachment download failed")
+	ErrDownloadDenied     = errors.New("provider denied attachment download")
+	ErrAttachmentTooLarge = errors.New("attachment exceeds size limit")
+)
+
 // These errors describe a definite provider rejection. Transport failures and
 // ambiguous sends must retain the generic wire error.
 var (
@@ -202,6 +246,9 @@ var knownErrors = []struct {
 	{-32007, ErrSendRejected, "message was not sent"},
 	{-32008, ErrFileNotSent, "file was not sent"},
 	{-32009, ErrUploadDenied, "attachment upload denied"},
+	{-32010, ErrDownloadFailed, "attachment download failed"},
+	{-32011, ErrDownloadDenied, "attachment download denied"},
+	{-32012, ErrAttachmentTooLarge, "attachment exceeds size limit"},
 }
 
 func (e *Error) KnownCause() error {
