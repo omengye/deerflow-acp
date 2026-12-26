@@ -293,6 +293,9 @@ func (p *mediaProjection) hydrate(ctx context.Context, input []*schema.Message, 
 	if err := json.Unmarshal(encoded, &output); err != nil {
 		return nil, err
 	}
+	if err := offloadImages(output, p.sessionID); err != nil {
+		return nil, err
+	}
 	selectedModel := p.model
 	if override := model.GetCommonOptions(&model.Options{}, opts...).Model; override != nil {
 		selectedModel = *override

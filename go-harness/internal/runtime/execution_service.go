@@ -160,6 +160,9 @@ func (a *executionAttempt) publish(emit harness.EventHandler) harness.EventHandl
 		defer cancel()
 		persist = context.WithValue(persist, executionAttemptKey{}, a)
 		saved, err := a.service.Store.Append(persist, e, a.service.Assets)
+		if err == interaction.ErrSteered && interaction.SteeringFenced(ctx) {
+			return err
+		}
 		if err != nil {
 			return &runPersistenceError{err: err}
 		}

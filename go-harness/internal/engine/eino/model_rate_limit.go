@@ -19,6 +19,17 @@ import (
 
 const maxModelRateLimitRetries = 3
 
+// Responses can produce arguments before its SDK publishes a message. A late
+// provider error must not trigger the ADK's empty-context-overflow retry.
+var errModelOutputStarted = errors.New("provider already returned output")
+
+func (a *modelAttempt) protectPartialOutput(err error) error {
+	if err != nil && a != nil && a.output.Load() && errors.Is(err, harness.ErrContextLimit) {
+		return errors.Join(err, errModelOutputStarted)
+	}
+	return err
+}
+
 // Transient provider failures (5xx, overload, dropped connections) are retried
 // more patiently than 429s so a multi-hour task survives a short outage:
 // 2s, 4s, 8s, 16s, 32s, 60s (about two minutes in total).
@@ -36,7 +47,8 @@ func transientStatus(code int) bool {
 // modelTransientResponse classifies one error node. Cancellation and caller
 // deadlines are never transient, even when wrapped by a network error.
 func modelTransientResponse(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	var stop harness.ModelStreamStop
+	if errors.As(err, &stop) || errors.Is(err, errCacheControlRejected) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	switch api := err.(type) {
@@ -188,19 +200,37 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 			m.breaker.ReleaseProbe(m.circuitKey)
 		}
 	}
-	if !m.nativeEndpoint {
-		result, err := call(ctx)
-		recordOutcome(err)
-		return result, err
-	}
-	for attempt := 0; ; attempt++ {
-		result, err := call(ctx)
-		transient, retryable := retryableRejection(err)
-		limit, delay := maxModelRateLimitRetries, time.Second<<attempt
-		if transient {
-			limit, delay = maxModelTransientRetries, min(2*time.Second<<attempt, maxModelTransientBackoff)
+	bypassCache := false
+	for attempt, retries := 1, 0; ; attempt++ {
+		info := &modelAttempt{number: attempt, bypassCache: bypassCache}
+		if m.nativeEndpoint {
+			info.prefix = m.stablePrefix
 		}
-		if attempt >= limit || !retryable || ctx.Err() != nil {
+		result, err := call(context.WithValue(ctx, modelAttemptKey{}, info))
+		err = info.protectPartialOutput(err)
+		if !m.nativeEndpoint || ctx.Err() != nil {
+			recordOutcome(err)
+			return result, err
+		}
+		// A compatibility retry has no backoff and consumes a new reservation.
+		// A joined storage/budget failure must remain terminal.
+		if !bypassCache && info.marked && !info.output.Load() {
+			if remaining, found := removeErrorLeaves(err, func(e error) bool { return e == errCacheControlRejected }); found && remaining == nil {
+				if failure := m.io.failure(); failure != nil {
+					recordOutcome(err)
+					return result, errors.Join(err, failure)
+				}
+				info.route.reject()
+				bypassCache = true
+				continue
+			}
+		}
+		transient, retryable := retryableRejection(err)
+		limit, delay := maxModelRateLimitRetries, time.Second<<retries
+		if transient {
+			limit, delay = maxModelTransientRetries, min(2*time.Second<<retries, maxModelTransientBackoff)
+		}
+		if retries >= limit || !retryable || info.output.Load() {
 			recordOutcome(err)
 			return result, err
 		}
@@ -208,6 +238,7 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 			recordOutcome(err)
 			return result, errors.Join(err, failure)
 		}
+		retries++
 		// Waiting must join cancellation without occupying a role's model/tool
 		// concurrency slot; the next actual request acquires its own slot.
 		work, finish, waitErr := m.io.begin(ctx)

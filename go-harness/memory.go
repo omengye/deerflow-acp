@@ -2,6 +2,7 @@ package deerflow
 
 import (
 	"context"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -36,6 +37,37 @@ func (c *Client) FlushMemoryWithStatus(ctx context.Context, sessionID string) (h
 	}
 	defer done()
 	return c.service.FlushMemoryWithStatus(ctx, c.owner, sessionID)
+}
+
+// PreviewMemorySleep returns a read-only review of the current scope.
+func (c *Client) PreviewMemorySleep(ctx context.Context, sessionID string, kind harness.MemoryScope) (harness.MemorySleepPreview, error) {
+	done, err := c.operation()
+	if err != nil {
+		return harness.MemorySleepPreview{}, err
+	}
+	defer done()
+	return c.service.PreviewMemorySleep(ctx, c.owner, sessionID, kind)
+}
+
+// ConfirmMemorySleep archives one reviewed candidate if its preview is still current.
+func (c *Client) ConfirmMemorySleep(ctx context.Context, sessionID string, kind harness.MemoryScope, revision int64, item harness.MemorySleepCandidate) error {
+	done, err := c.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return c.service.ConfirmMemorySleep(ctx, c.owner, sessionID, kind, revision, item)
+}
+
+// SetMemoryExpiry sets an explicit expiration on the current fact head.
+// Pass a zero time to revoke it before archiving.
+func (c *Client) SetMemoryExpiry(ctx context.Context, sessionID string, kind harness.MemoryScope, id string, revision int64, expires time.Time) error {
+	done, err := c.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return c.service.SetMemoryExpiry(ctx, c.owner, sessionID, kind, id, revision, expires)
 }
 
 // MemoryFacts lists descriptive facts in one attached scope. Memory operations

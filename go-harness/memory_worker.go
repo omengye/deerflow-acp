@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -12,6 +14,26 @@ import (
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
+
+func memorySleepMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DEERFLOW_MEMORY_SLEEP"))) {
+	case "", "auto", "preview":
+		return "preview"
+	case "archive":
+		return "archive"
+	default:
+		return "off"
+	}
+}
+
+func memoryExtractorFor(ctx context.Context, cfg Config) (*einoengine.MemoryExtractor, error) {
+	return einoengine.NewMemoryExtractor(ctx, einoengine.Config{
+		AuxiliaryModel: cfg.AuxiliaryModel, Models: cfg.Models, ModelRoutes: cfg.ModelRoutes,
+		ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network,
+		Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model,
+		OutputTokenParameter: cfg.OutputTokenParameter,
+	})
+}
 
 func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 	c.memoryWorkerMu.Lock()
@@ -29,7 +51,7 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 			return nil
 		}
 	}
-	extract, err := einoengine.NewMemoryExtractor(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter})
+	extract, err := memoryExtractorFor(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -41,6 +63,9 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 	go func() {
 		defer close(done)
 		defer c.service.Memory.SetExtractionWorkerRunning(false)
+		sleepMode := memorySleepMode()
+		sleepEnabled := sleepMode == "preview" || sleepMode == "archive"
+		var nextSleepCheck time.Time
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -51,6 +76,17 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 			}
 			j, err := c.service.Memory.ClaimJob(workerCtx)
 			if errors.Is(err, harness.ErrNotFound) {
+				// Sleep work is due at minute granularity. Avoid opening a
+				// second SQLite transaction every second on idle desktops.
+				if sleepEnabled && !time.Now().Before(nextSleepCheck) {
+					nextSleepCheck = time.Now().Add(10 * time.Second)
+					step, stop := context.WithTimeout(workerCtx, 2*time.Second)
+					err = c.service.Memory.SleepStep(step, time.Now(), sleepMode == "archive")
+					stop()
+					if err != nil && workerCtx.Err() == nil {
+						slog.Warn("memory sleep deferred")
+					}
+				}
 				continue
 			}
 			if err != nil {
@@ -63,6 +99,10 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 			}
 			if err = c.processMemoryJob(workerCtx, currentExtract, j); err != nil && workerCtx.Err() == nil {
 				slog.Warn("memory job requires retry or reconciliation", "job_id", j.ID)
+			} else if err == nil && sleepEnabled {
+				if err = c.service.Memory.ScheduleSleep(workerCtx, j.ID, time.Now()); err != nil && workerCtx.Err() == nil {
+					slog.Warn("memory sleep scheduling deferred")
+				}
 			}
 		}
 	}()

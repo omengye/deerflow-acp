@@ -170,7 +170,18 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	extensions := RunExtensions{}
 	if e.config.ExtensionFactory != nil && !req.Session.Coordinates() {
 		var err error
-		extensions, err = e.config.ExtensionFactory(ctx, req, append(json.RawMessage(nil), pinned...))
+		factoryCtx := ctx
+		if len(pinned) == 0 && len(role) == 0 && !req.Session.TeamControlled() && !IsDelegatedToolContext(ctx) && !envDisabled("DEERFLOW_MEMORY_QUERY_REWRITE") && auxiliaryReference(snap.AuxiliaryModel, "query_rewrite") != "" {
+			ref := req.Session.Model
+			if ref == "" {
+				ref = snap.Model
+			}
+			main := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, tuning: compactionTuningWith(snap, ref), contextWindow: snap.ContextWindows[ref], outputLimits: snap.ModelOutputLimits[ref], breaker: e.breaker, circuitKey: providerCircuitKey(snap, ref), modelName: ref}
+			if tm := e.optionalAuxiliary(ctx, snap, main, "query_rewrite"); tm != nil {
+				factoryCtx = context.WithValue(ctx, queryModelKey{}, tm)
+			}
+		}
+		extensions, err = e.config.ExtensionFactory(factoryCtx, req, append(json.RawMessage(nil), pinned...))
 		if extensions.Cleanup != nil {
 			p.cleanups = append(p.cleanups, extensions.Cleanup)
 		}
@@ -390,7 +401,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		privateMedia.importer, privateMedia.publish = nil, nil
 		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		if extensions.BindToolModel != nil {
-			extensions.BindToolModel(metered)
+			extensions.BindToolModel(e.auxiliary(ctx, snap, metered, "classification"))
 		}
 		if extensions.ModelHandlerFactory != nil {
 			modelHandlers, err := extensions.ModelHandlerFactory(ctx, metered)
@@ -401,13 +412,13 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		}
 		if extensions.PostRunFactory != nil {
 			var err error
-			p.postRun, err = extensions.PostRunFactory(ctx, metered)
+			p.postRun, err = extensions.PostRunFactory(ctx, e.auxiliary(ctx, snap, metered, "memory"))
 			if err != nil {
 				return p, fmt.Errorf("build tracked post-run model: %w", err)
 			}
 		}
 	}
-	handlers = append(handlers, &stoppedToolHistory{}, &progressGuard{})
+	handlers = append(handlers, &stoppedToolHistory{}, &progressGuard{}, &observationHistory{sink: sink})
 	if rootContext && e.config.ToolPolicy.Allows("task_note") {
 		handlers = append(handlers, &taskContextMiddleware{store: e.config.TaskContextStore, req: req})
 	}
@@ -419,7 +430,8 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		effectiveCompaction := windowCompaction(e.config.Compaction, snap.ContextWindows[selectedModel], snap.ModelOutputLimits[selectedModel].Effective())
 		compactionThreshold = int64(effectiveCompaction.ContextTokens)
-		compaction, err = newCompactionMiddleware(ctx, effectiveCompaction, metered)
+		summary, route := e.summaryModels(ctx, snap, metered)
+		compaction, err = newCompactionMiddleware(ctx, effectiveCompaction, summary, route)
 		if err != nil {
 			return p, fmt.Errorf("build context compaction: %w", err)
 		}
@@ -441,7 +453,8 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		}
 		return false
 	}
-	handlers = append(handlers, &steeringHistory{}, &outputContinuationHistory{}, &modelLifecycle{settings: top.ModelSettings, io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
+	instruction, prefix := agentInstruction(ctx, e.config.Instruction, extensions.InstructionAppend+extensions.ForegroundInstructionAppend, media)
+	handlers = append(handlers, &steeringHistory{}, newProtocolHistory(snap, selectedModel, req.Session.ID), &outputContinuationHistory{}, &modelLifecycle{stablePrefix: prefix, settings: top.ModelSettings, io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
 	delegationEnabled := !req.Session.TeamControlled() && !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
 	var children []adk.Agent
 	if snap.Roles != nil && delegationEnabled {
@@ -456,11 +469,13 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		privateMedia.importer, privateMedia.publish = nil, nil
 		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		retryPolicy = goalRetryPolicy(retryPolicy, e.config.GoalStore, req, goal, metered, e.config.GoalAutoContinue, sink)
+	} else if !req.Session.TeamControlled() && req.Session.Mode != "plan" && !req.Session.IsReadOnly() && (req.RootBudgetID == "" || req.RootBudgetID == req.RunID) {
+		retryPolicy = actionRetryPolicy(retryPolicy, b)
 	}
 	node := compose.ToolsNodeConfig{Tools: tools, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, e.config.ToolPolicy, sessionTools(req.Session, hostPolicy, e.config.ToolPolicy))
 	p.Agent, err = deep.New(ctx, &deep.Config{
-		Name: name, Description: "DeerFlow workspace assistant", Instruction: e.config.Instruction + extensions.InstructionAppend + extensions.ForegroundInstructionAppend + toolFailureInstruction + stoppedToolInstruction(ctx) + media.imageGenerationInstruction(),
+		Name: name, Description: "DeerFlow workspace assistant", Instruction: instruction,
 		ChatModel: chatModel, MaxIteration: nativeMaxIterations(e.config.MaxIterations),
 		ModelRetryConfig: withToolArgumentRecovery(retryPolicy),
 		ToolsConfig:      adk.ToolsConfig{ToolsNodeConfig: node},

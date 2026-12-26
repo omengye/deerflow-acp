@@ -17,6 +17,8 @@ import (
 // non-streaming endpoint for synchronous auxiliary calls.
 type outputTokenModel struct {
 	inner     model.ToolCallingChatModel
+	policy    *streamPolicy
+	route     cacheRoute
 	provider  string
 	parameter harness.OutputTokenParameter
 	responses bool
@@ -55,11 +57,36 @@ func (m *outputTokenModel) Stream(ctx context.Context, input []*schema.Message, 
 	if !m.responses && (m.provider == "" || m.provider == "openai" || m.provider == "openai-compatible") {
 		input = openAIToolImageMessages(input)
 	}
+	var monitor *modelStream
+	tracked := attemptFrom(ctx)
+	if m.policy != nil {
+		a := tracked
+		if a == nil {
+			a = &modelAttempt{number: 1}
+		}
+		monitor = &modelStream{attempt: a, policy: *m.policy}
+		ctx = context.WithValue(ctx, modelStreamKey{}, monitor)
+		if !m.responses && stablePromptEnabled() {
+			a.route = m.route
+			opts = append(append([]model.Option(nil), opts...), openai.WithRequestPayloadModifier(a.chatPayload))
+		}
+	}
 	stream, err := m.inner.Stream(ctx, input, m.options(opts)...)
 	if stream == nil {
 		err = rejectedRateLimitRequest(err)
 	} else if err == nil {
+		if monitor != nil && !m.responses {
+			stream = monitor.chatStream(stream)
+		}
 		stream, err = primeModelStream(stream)
+		if err == nil && monitor != nil {
+			cancelRead := func() { monitor.finish(context.Canceled) }
+			if tracked != nil {
+				tracked.cancelRead = cancelRead
+			} else if !m.responses {
+				stream = relayProviderStream(stream, cancelRead)
+			}
+		}
 	}
 	return stream, classifyModelToolsCompatibilityError(classifyModelContextError(err))
 }
@@ -69,7 +96,15 @@ func (m *outputTokenModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallin
 	if err != nil {
 		return nil, err
 	}
-	return &outputTokenModel{inner: inner, provider: m.provider, parameter: m.parameter, responses: m.responses}, nil
+	copy := *m
+	copy.inner = inner
+	return &copy, nil
+}
+
+// Advertise the injected adapter's replay requirements through the SDK wrapper.
+func (m *outputTokenModel) RequiresThinkingSignature() bool {
+	signed, ok := m.inner.(interface{ RequiresThinkingSignature() bool })
+	return m.provider == "injected" && ok && signed.RequiresThinkingSignature()
 }
 
 func (m *outputTokenModel) GetType() string {

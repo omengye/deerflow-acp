@@ -111,7 +111,10 @@ func withToolArgumentRecovery(base *adk.ModelRetryConfig) *adk.ModelRetryConfig 
 	policy.ShouldRetry = func(ctx context.Context, attempt *adk.RetryContext) *adk.RetryDecision {
 		msg := attempt.OutputMessage
 		if attempt.Err == nil && msg != nil && !outputExhausted(msg) && hasInvalidToolArguments(msg) {
-			return retryToolArguments(ctx, attempt, policy.MaxRetries)
+			fixed := repairedGroup(msg, model.GetCommonOptions(nil, attempt.Options...).Tools)
+			if hasInvalidToolArguments(fixed) {
+				return retryToolArguments(ctx, attempt, policy.MaxRetries)
+			}
 		}
 		return base.ShouldRetry(ctx, attempt)
 	}
@@ -189,7 +192,7 @@ func outputContinuationPolicy(compaction adk.ChatModelAgentMiddleware) *adk.Mode
 			// The provider (or window preflight) rejected the whole request before
 			// any output: nothing was streamed or executed, so summarize older
 			// history once and resend instead of ending the session's usefulness.
-			if attempt.Err != nil && attempt.OutputMessage == nil && attempt.RetryAttempt == 1 && errors.Is(attempt.Err, harness.ErrContextLimit) && ctx.Err() == nil {
+			if attempt.Err != nil && attempt.OutputMessage == nil && attempt.RetryAttempt == 1 && errors.Is(attempt.Err, harness.ErrContextLimit) && !errors.Is(attempt.Err, errModelOutputStarted) && ctx.Err() == nil {
 				common := model.GetCommonOptions(nil, attempt.Options...)
 				input, recovered, err := recoverContextOverflow(ctx, compaction, attempt.InputMessages, common.Tools, common.DeferredTools)
 				if err != nil {

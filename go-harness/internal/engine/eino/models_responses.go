@@ -1,6 +1,7 @@
 package eino
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -66,7 +67,7 @@ func newResponsesModel(_ context.Context, cfg Config, name string, client *http.
 	if client != nil {
 		opts = append(opts, option.WithHTTPClient(client))
 	}
-	return &responsesModel{client: openaisdk.NewClient(opts...), name: name, origin: fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimRight(baseURL, "/")))), imageGenerationModel: responsesImageModel(baseURL)}, nil
+	return &responsesModel{client: openaisdk.NewClient(opts...), name: name, origin: fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimRight(baseURL, "/")+"\x00"+name))), imageGenerationModel: responsesImageModel(baseURL)}, nil
 }
 
 func (m *responsesModel) GetType() string          { return "OpenAIResponses" }
@@ -101,13 +102,18 @@ func responsesTools(tools []*schema.ToolInfo) ([]map[string]any, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err = json.Unmarshal(encoded, &parameters); err != nil {
+			decoder := json.NewDecoder(bytes.NewReader(encoded))
+			decoder.UseNumber()
+			if err = decoder.Decode(&parameters); err != nil {
 				return nil, err
 			}
 		}
 		// Preserve existing optional parameters; Responses otherwise defaults
 		// function schemas to strict mode, which changes their required fields.
 		result = append(result, map[string]any{"type": "function", "name": tool.Name, "description": tool.Desc, "parameters": parameters, "strict": false})
+	}
+	if stablePromptEnabled() {
+		canonicalTools(result, false)
 	}
 	return result, nil
 }
@@ -127,7 +133,11 @@ func (m *responsesModel) request(input []*schema.Message, opts ...model.Option) 
 	if len(common.DeferredTools) > 0 || common.ToolSearchTool != nil || common.AgenticToolChoice != nil {
 		return invalid("Responses chat adapter does not support deferred or agentic tools")
 	}
-	items, err := responsesInputForOrigin(input, m.origin)
+	origin := m.origin
+	if common.Model != nil && *common.Model != m.name {
+		origin = "different-model"
+	}
+	items, err := responsesInputForOrigin(input, origin)
 	if err != nil {
 		return responses.ResponseNewParams{}, err
 	}
@@ -218,6 +228,7 @@ func (m *responsesModel) Generate(ctx context.Context, input []*schema.Message, 
 }
 
 func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	monitor := streamFrom(ctx)
 	validateAtDispatch := model.GetImplSpecificOptions(&responsesTuning{}, opts...).validateAtDispatch
 	request, err := m.request(input, opts...)
 	if err != nil {
@@ -297,6 +308,12 @@ func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, op
 				fail(fmt.Errorf("%w: Responses event after terminal response", harness.ErrModelResponseInvalid))
 				return
 			}
+			if monitor != nil {
+				if err := monitor.responsesEvent(&event); err != nil {
+					fail(err)
+					return
+				}
+			}
 			switch event.Type {
 			case "response.output_text.delta", "response.refusal.delta":
 				text.WriteString(event.Delta)
@@ -320,6 +337,12 @@ func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, op
 					fail(err)
 					return
 				}
+				if monitor != nil {
+					if err := monitor.responsesFinal(message); err != nil {
+						fail(err)
+						return
+					}
+				}
 				// Standalone probes and maintenance models have no ADK retry policy.
 				if !validateAtDispatch && event.Type == "response.completed" && hasInvalidToolArguments(message) {
 					fail(fmt.Errorf("%w: invalid Responses function call", harness.ErrModelResponseInvalid))
@@ -330,7 +353,9 @@ func (m *responsesModel) Stream(ctx context.Context, input []*schema.Message, op
 					return
 				}
 				message.Content = strings.TrimPrefix(message.Content, text.String())
-				message.Extra[responsesOriginKey] = m.origin
+				if common := model.GetCommonOptions(nil, opts...); common.Model == nil || *common.Model == m.name {
+					message.Extra[responsesOriginKey] = m.origin
+				}
 				if writer.Send(message, nil) {
 					return
 				}

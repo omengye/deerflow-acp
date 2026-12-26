@@ -205,6 +205,11 @@ func TestSteeringDuringFinalStreamIsRejectedWithoutNewTurn(t *testing.T) {
 }
 
 func TestSteeringWaitingApprovalDoesNotGrantPermission(t *testing.T) {
+	for _, decision := range []harness.PermissionDecision{harness.RejectOnce, harness.AllowOnce} {
+		t.Run(string(decision), func(t *testing.T) { steeringDuringApproval(t, decision) })
+	}
+}
+func steeringDuringApproval(t *testing.T, decision harness.PermissionDecision) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	permissionReached, release := make(chan struct{}), make(chan struct{})
@@ -217,7 +222,7 @@ func TestSteeringWaitingApprovalDoesNotGrantPermission(t *testing.T) {
 			close(permissionReached)
 			select {
 			case <-release:
-				return harness.RejectOnce, nil
+				return decision, nil
 			case <-ctx.Done():
 				return harness.PermissionCancelled, ctx.Err()
 			}
@@ -252,6 +257,68 @@ func TestSteeringWaitingApprovalDoesNotGrantPermission(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("directive count after permission resume=%d", count)
+	}
+	if decision == harness.AllowOnce {
+		receipts, err := s.Store.ListToolReceipts(ctx, session.ID)
+		if err != nil || len(receipts) != 1 || receipts[0].State != harness.ReceiptNotExecuted || receipts[0].FailureCode != "steered" {
+			t.Fatalf("unsettled permission %+v %v", receipts, err)
+		}
+	}
+}
+
+func TestSteeringDuringParameterGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start, release := make(chan struct{}), make(chan struct{})
+	var effects, approvals atomic.Int32
+	fake := &scriptedModel{stream: func(ctx context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+		if call == 0 {
+			close(start)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return steeringToolMessage("obsolete"), nil
+		}
+		return textStream("ok"), nil
+	}}
+	s, session, _ := runtimeWithDurableInteractionMode(t, fake, &receiptEffectTool{run: func(context.Context) (string, error) { effects.Add(1); return "effect", nil }}, false, harness.PermissionModeAsk)
+	done := make(chan steeringRunResult, 1)
+	go func() {
+		result, err := s.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "original"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+			approvals.Add(1)
+			return harness.AllowOnce, nil
+		})
+		done <- steeringRunResult{result, err}
+	}()
+	awaitSteeringSignal(t, start)
+	state, err := s.Execution(ctx, "owner", session.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := s.SubmitSteering(ctx, "owner", session.ID, harness.SteeringRequest{RunID: state.RunID, ExpectedVersion: state.Version, RequestID: "early", Text: "skip this tool"})
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitSteeringResult(t, done)
+	if finished.err != nil || effects.Load() != 0 || approvals.Load() != 0 {
+		t.Fatalf("err=%v effects=%d approvals=%d", finished.err, effects.Load(), approvals.Load())
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	var results, corrections int
+	for _, msg := range fake.seen[len(fake.seen)-1] {
+		if msg.Role == schema.Tool && msg.ToolCallID == "obsolete" {
+			results++
+		}
+		if msg.Content == item.Text {
+			corrections++
+		}
+	}
+	if results != 1 || corrections != 1 {
+		t.Fatalf("results=%d corrections=%d", results, corrections)
 	}
 }
 

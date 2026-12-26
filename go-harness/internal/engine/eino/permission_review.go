@@ -65,6 +65,9 @@ func (d *reviewDenial) Error() string { return harness.ErrPermissionDenied.Error
 func (d *reviewDenial) Unwrap() error { return harness.ErrPermissionDenied }
 
 func deniedToolResult(err error) string {
+	if errors.Is(err, errSteered) {
+		return "Not executed. Reassess this action using the newer user instruction before proceeding."
+	}
 	const msg = "Tool permission denied; no operation was performed."
 	var denied *reviewDenial
 	if errors.As(err, &denied) {

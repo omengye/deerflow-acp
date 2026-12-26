@@ -250,6 +250,16 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		// interrupt here would be mistaken for its own child interrupt, so the
 		// boundary uses the live session broker; child effects remain durable.
 		was, _, _ := tool.GetInterruptState[any](ctx)
+		if !was {
+			var err error
+			ctx, err = fenceDispatch(ctx)
+			if err == errSteered {
+				return m.denyBeforeDispatch(ctx, tc, arguments, err, trace)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if needPermission && !was {
 			// Persist a terminal receipt for the orchestration boundary before
 			// entering the child. The child may suspend; an open parent receipt
@@ -275,6 +285,10 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 				return failure
 			}
 			if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"}); err != nil {
+				if err == errSteered {
+					endErr := m.sink.emit(context.WithoutCancel(ctx), harness.RunEvent{Kind: "tool_end", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "failed", Receipt: &harness.ToolReceipt{Error: err.Error(), FailureCode: toolFailureCode(err)}})
+					return errors.Join(err, endErr)
+				}
 				return err
 			}
 			if err := m.sink.emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: tc.CallID, ToolName: tc.Name, Status: "completed"}); err != nil {
@@ -302,7 +316,14 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			}
 			admission = trace
 		}
-		return m.sink.emit(ctx, harness.RunEvent{Kind: kind, PermissionTrace: admission, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"})
+		err := m.sink.emit(ctx, harness.RunEvent{Kind: kind, PermissionTrace: admission, ToolCallID: tc.CallID, ToolName: tc.Name, Status: "in_progress"})
+		if err == errSteered && admission != nil {
+			m.sink.mu.Lock()
+			delete(m.sink.delegations, tc.CallID)
+			m.sink.mu.Unlock()
+			return m.denyBeforeDispatch(ctx, tc, arguments, err, trace)
+		}
+		return err
 	}
 	hooks := executionHooks(ctx)
 	wasInterrupted, _, _ := tool.GetInterruptState[permissionState](ctx)
@@ -343,6 +364,13 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			}
 		}
 	}()
+	if !wasInterrupted {
+		var err error
+		ctx, err = fenceDispatch(ctx)
+		if err != nil {
+			return harness.MarkToolNotExecuted(err)
+		}
+	}
 	if !governed {
 		if err := m.admitTool(ctx, tc, args, nil); err != nil {
 			return err
@@ -406,6 +434,13 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 			return err
 		}
 		m.permits.Store(tc, release)
+	}
+	if needPermission {
+		var err error
+		ctx, err = fenceDispatch(ctx)
+		if err != nil {
+			return harness.MarkToolNotExecuted(err)
+		}
 	}
 	if value, ok := m.grants.Load(tc); ok {
 		first, err := m.budget.ledger.MarkDispatched(ctx, value.(durablebudget.Reservation))
@@ -510,6 +545,10 @@ func (m *toolMiddleware) nativeDelegation(ctx context.Context, tc *adk.ToolConte
 
 // A denial can be shown to the model only if closing the receipt succeeded.
 func (m *toolMiddleware) toolStartDenied(err error) bool {
+	if errors.Is(err, errSteered) && m.sink.failure() == nil {
+		remaining, _ := removeErrorLeaves(err, func(e error) bool { return e == errSteered })
+		return remaining == nil
+	}
 	if !errors.Is(err, harness.ErrPermissionDenied) || isPermissionInterrupt(err) || m.sink.failure() != nil {
 		return false
 	}
@@ -922,7 +961,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 		}
 		if (err == nil || recoverable) && tc.Name != "read_tool_output" {
 			var snapshotErr error
-			modelOutput, snapshotErr = m.modelToolOutput(ctx, modelOutput)
+			modelOutput, snapshotErr = m.modelToolOutput(ctx, modelOutput, tc.Name)
 			err = errors.Join(err, snapshotErr)
 			recoverable = recoverable && snapshotErr == nil
 		}

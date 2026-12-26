@@ -101,15 +101,18 @@ func (r *runIO) recordUnconfirmedEffect(err error) {
 // error before deferred HTTP/process cleanup runs, so merely reading one error
 // does not establish teardown. Providers must honor their cancelled context.
 func relayStream[T any](source *schema.StreamReader[T], finish func(), onChunk func(T) (T, error), onError func(error), observers ...func(T) error) *schema.StreamReader[T] {
-	return relayMappedStream(source, finish, onChunk, onError, nil, observers...)
+	return relayMappedStream(source, finish, onChunk, onError, nil, nil, observers...)
 }
 
-func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onChunk func(T) (T, error), onError func(error), sourceError func(error) error, observers ...func(T) error) *schema.StreamReader[T] {
+func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onChunk func(T) (T, error), onError func(error), sourceError func(error) error, cancelRead func(), observers ...func(T) error) *schema.StreamReader[T] {
 	reader, writer := schema.Pipe[T](1)
 	go func() {
 		defer finish()
 		defer source.Close()
 		defer writer.Close()
+		if cancelRead != nil {
+			defer modelClosePulse(writer, cancelRead)()
+		}
 		draining := false
 		for {
 			chunk, err := source.Recv()
@@ -159,6 +162,9 @@ func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onC
 				chunk = mapped
 			}
 			if closed := writer.Send(chunk, nil); closed {
+				if cancelRead != nil {
+					cancelRead()
+				}
 				draining = true
 			}
 		}
@@ -167,6 +173,7 @@ func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onC
 }
 
 type modelLifecycle struct {
+	stablePrefix string
 	adk.BaseChatModelAgentMiddleware
 	outputLimits        harness.ModelOutputLimits
 	contextWindow       int
@@ -186,10 +193,12 @@ type modelLifecycle struct {
 }
 
 func (m *modelLifecycle) WrapModel(_ context.Context, inner model.BaseModel[*schema.Message], _ *adk.ModelContext) (model.BaseModel[*schema.Message], error) {
-	return &trackedModel{inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, compactionThreshold: m.compactionThreshold, isMCPTool: m.isMCPTool, contextCapture: m.contextCapture, breaker: m.breaker, circuitKey: m.circuitKey, modelName: m.modelName, outputLimits: m.outputLimits}, nil
+	return &trackedModel{stablePrefix: m.stablePrefix, inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, compactionThreshold: m.compactionThreshold, isMCPTool: m.isMCPTool, contextCapture: m.contextCapture, breaker: m.breaker, circuitKey: m.circuitKey, modelName: m.modelName, outputLimits: m.outputLimits}, nil
 }
 
 type trackedModel struct {
+	purpose             string
+	stablePrefix        string
 	permissionReview    bool
 	outputLimits        harness.ModelOutputLimits
 	contextWindow       int
@@ -237,9 +246,7 @@ func (m *trackedModel) captureContextBreakdown(ctx context.Context, input []*sch
 }
 
 func (m *trackedModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	return retryRejectedModel(ctx, m, func(work context.Context) (*schema.Message, error) {
-		return m.generateAttempt(work, input, opts...)
-	})
+	return m.boundedGenerate(ctx, input, opts...)
 }
 
 func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Message, opts ...model.Option) (result *schema.Message, resultErr error) {
@@ -251,6 +258,9 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 		telemetry.Bool("deerflow.permission_review", m.permissionReview),
 	)
 	if !m.permissionReview {
+		if !m.nativeEndpoint {
+			input = auxiliaryInput(input)
+		}
 		input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	}
 	opts = roleModelOptions(m.settings, opts)
@@ -285,15 +295,8 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 	}
 	complete := false
 	defer func() {
-		resultErr = errors.Join(resultErr, m.settle(ctx, reservation, complete && ctx.Err() == nil))
+		resultErr = errors.Join(resultErr, m.settle(ctx, reservation, complete && ctx.Err() == nil, resultErr, span))
 		if span != nil {
-			u := reservation.settledUsage
-			span.SetAttrs(
-				telemetry.Int64("gen_ai.usage.input_tokens", u.InputTokens),
-				telemetry.Int64("gen_ai.usage.output_tokens", u.OutputTokens),
-				telemetry.Int64("gen_ai.usage.cached_tokens", u.CachedTokens),
-				telemetry.Int64("gen_ai.usage.reasoning_tokens", u.ReasoningTokens),
-			)
 			if result != nil {
 				span.SetContent("gen_ai.completion", result.Content)
 			}
@@ -313,7 +316,7 @@ func (m *trackedModel) generateAttempt(ctx context.Context, input []*schema.Mess
 	m.captureContextBreakdown(ctx, input, opts)
 	reservation.startedAt = time.Now()
 	observe := func(chunk *schema.Message) error {
-		if chunk != nil && reservation.firstTokenAt.IsZero() && (chunk.Content != "" || len(chunk.ToolCalls) > 0) {
+		if reservation.firstTokenAt.IsZero() && effectiveMessage(chunk) {
 			reservation.firstTokenAt = time.Now()
 		}
 		return reservation.observe(chunk)
@@ -356,6 +359,9 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 		telemetry.String("langfuse.observation.type", "generation"),
 		telemetry.Bool("deerflow.streaming", true),
 	)
+	if !m.nativeEndpoint {
+		input = auxiliaryInput(input)
+	}
 	input = m.budget.inputWithBudgetAdvice(ctx, argumentRetryInput(input, opts))
 	opts = roleModelOptions(m.settings, opts)
 	ctx, finish, err := m.io.beginEffect(ctx)
@@ -393,7 +399,7 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 	endModel := beginRoleActivity(ctx, "model")
 	if err = m.applySteering(ctx, input); err != nil {
 		endModel()
-		m.settle(ctx, reservation, true)
+		err = errors.Join(err, m.settle(ctx, reservation, true, err, span))
 		finish()
 		span.SetError(err)
 		span.End()
@@ -404,18 +410,19 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 	source, err := m.inner.Stream(ctx, input, opts...)
 	if err != nil {
 		endModel()
-		settlementErr := m.settle(ctx, reservation, false)
+		providerErr := m.modelError(err)
+		settlementErr := m.settle(ctx, reservation, false, providerErr, span)
 		finish()
-		joined := errors.Join(m.modelError(err), settlementErr)
+		joined := errors.Join(providerErr, settlementErr)
 		span.SetError(joined)
 		span.End()
 		return nil, joined
 	}
 	if source == nil {
 		endModel()
-		m.settle(ctx, reservation, false)
-		finish()
 		nilErr := m.modelError(errors.New("model returned nil stream"))
+		nilErr = errors.Join(nilErr, m.settle(ctx, reservation, false, nilErr, span))
+		finish()
 		span.SetError(nilErr)
 		span.End()
 		return nil, nilErr
@@ -423,7 +430,7 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 	complete := true
 	limit := &modelImageLimit{}
 	project := func(msg *schema.Message) (*schema.Message, error) {
-		if msg != nil && reservation.firstTokenAt.IsZero() && (msg.Content != "" || len(msg.ToolCalls) > 0) {
+		if reservation.firstTokenAt.IsZero() && effectiveMessage(msg) {
 			reservation.firstTokenAt = time.Now()
 		}
 		if m.media != nil {
@@ -434,28 +441,27 @@ func (m *trackedModel) streamAttempt(ctx context.Context, input []*schema.Messag
 	settled := make(chan struct{})
 	var settlementErr error
 	var streamErr error
+	var cancelRead func()
+	attempt := attemptFrom(ctx)
+	if attempt != nil {
+		cancelRead = attempt.cancelRead
+	}
+	mapStreamError := func(err error) error { return attempt.protectPartialOutput(m.modelError(err)) }
 	relayed := relayMappedStream(source, func() {
 		defer close(settled)
 		endModel()
-		settlementErr = m.settle(ctx, reservation, complete && ctx.Err() == nil)
+		settlementErr = m.settle(ctx, reservation, complete && ctx.Err() == nil, streamErr, span)
 		if span != nil {
-			u := reservation.settledUsage
-			span.SetAttrs(
-				telemetry.Int64("gen_ai.usage.input_tokens", u.InputTokens),
-				telemetry.Int64("gen_ai.usage.output_tokens", u.OutputTokens),
-				telemetry.Int64("gen_ai.usage.cached_tokens", u.CachedTokens),
-				telemetry.Int64("gen_ai.usage.reasoning_tokens", u.ReasoningTokens),
-			)
 			if err := errors.Join(streamErr, settlementErr); err != nil {
 				span.SetError(err)
 			}
 			span.End()
 		}
 		finish()
-	}, project, func(err error) { complete = false; streamErr = err; m.io.recordError(err) }, m.modelError, reservation.observe)
+	}, project, func(err error) { complete = false; streamErr = err; m.io.recordError(err) }, mapStreamError, cancelRead, reservation.observe)
 	// EOF is the native continuation boundary. Release the previous token hold
 	// before admitting another request, not in a racing cleanup goroutine.
-	return schema.StreamReaderWithConvert(relayed, func(msg *schema.Message) (*schema.Message, error) { return msg, nil }, schema.WithOnEOF(func() (any, error) {
+	return schema.StreamReaderWithConvert(relayed, filterModelPulse, schema.WithOnEOF(func() (any, error) {
 		<-settled
 		if settlementErr != nil {
 			return nil, settlementErr
@@ -489,7 +495,7 @@ func (m *trackedModel) providerOptions(opts []model.Option) []model.Option {
 
 const persistenceCleanupTimeout = 15 * time.Second
 
-func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete bool) error {
+func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete bool, cause error, span *telemetry.Span) error {
 	finishedAt := time.Now()
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 	defer cancel()
@@ -498,7 +504,24 @@ func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete
 		// Private calls (including role history compaction) use a separate tracked model.
 		contextWindow = &m.contextWindow
 	}
+	// Some compatible endpoints report prompt_cache_hit_tokens separately
+	// from the SDK's token details. This never changes the charged total.
+	if a := attemptFrom(ctx); a != nil && r.known && r.usage.CachedTokens == 0 {
+		if cached := a.reportedCache.Load(); cached != nil && *cached <= r.usage.InputTokens {
+			r.usage.CachedTokens = *cached
+		}
+	}
 	u, err := r.settleContext(cleanup, complete, contextWindow)
+	var timing *harness.ModelTiming
+	if !r.startedAt.IsZero() {
+		reason := modelStopReason(errors.Join(cause, ctx.Err()), complete)
+		if err != nil {
+			reason = "settlement_failed"
+		}
+		timing = r.timing(ctx, finishedAt, reason)
+		timing.Purpose = m.purpose
+		traceModelTiming(span, timing, u.ReasoningTokens)
+	}
 	if err != nil {
 		m.io.recordError(err)
 		return err
@@ -506,12 +529,7 @@ func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete
 	if err = m.sink.emit(cleanup, harness.RunEvent{Kind: "usage", Usage: &u}); err != nil {
 		m.io.recordError(err)
 	}
-	if !r.startedAt.IsZero() {
-		timing := &harness.ModelTiming{StartedAt: r.startedAt, DurationMS: finishedAt.Sub(r.startedAt).Milliseconds()}
-		if !r.firstTokenAt.IsZero() {
-			ms := r.firstTokenAt.Sub(r.startedAt).Milliseconds()
-			timing.FirstTokenMS = &ms
-		}
+	if timing != nil {
 		if scope, ok := durablebudget.ScopeFromContext(ctx); ok {
 			timing.RootBudgetID, timing.AttemptID = scope.RootBudgetID, scope.AttemptID
 		}

@@ -28,6 +28,18 @@ type MemoryRequest struct {
 // Provider retries are disabled. The worker must reserve and dispatch every
 // request, and durably save its response/usage before closing the attempt.
 func NewMemoryExtractor(ctx context.Context, cfg Config) (*MemoryExtractor, error) {
+	if ref := auxiliaryReference(cfg.AuxiliaryModel, "memory"); ref != "" && ref != cfg.Model {
+		if r, ok := cfg.ModelRoutes[ref]; ok {
+			cfg.ProviderOwnsKey, cfg.API, cfg.Provider, cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.OutputTokenParameter = r.ProviderOwnsKey, r.API, r.Provider, r.APIKey, r.BaseURL, r.Model, r.OutputTokenParameter
+		} else if cfg.ModelRoutes == nil {
+			for _, choice := range cfg.Models {
+				if choice.Value == ref {
+					cfg.Model = ref
+					break
+				}
+			}
+		}
+	}
 	chat, err := newModel(ctx, cfg, cfg.Model)
 	if err != nil {
 		return nil, err

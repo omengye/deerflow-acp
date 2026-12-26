@@ -95,6 +95,7 @@ type runtimeDocument struct {
 		MemoryScope            string                    `yaml:"memory_scope"`
 		PermissionMode         string                    `yaml:"permission_mode"`
 		PermissionReviewModel  string                    `yaml:"permission_review_model"`
+		AuxiliaryModel         string                    `yaml:"auxiliary_model"`
 		AuditDays              *int                      `yaml:"permission_audit_retention_days"`
 		AuditRecords           *int                      `yaml:"permission_audit_max_records"`
 		PermissionRules        harness.PermissionRuleSet `yaml:"permission_rules"`
@@ -738,6 +739,15 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			cfg.Media.ImageGenerationModels = append(cfg.Media.ImageGenerationModels, choice)
 		}
 	}
+	// Resolve the settings name once, including provider-qualified aliases.
+	// Never send an unresolved name to the primary provider as a model ID.
+	cfg.AuxiliaryModel = ""
+	if name := source.LocalACP.AuxiliaryModel; name != "" {
+		cfg.AuxiliaryModel = modelChoices[name]
+		if cfg.AuxiliaryModel == "" {
+			return result, fmt.Errorf("auxiliary model %q is missing or unavailable", name)
+		}
+	}
 	cfg.PermissionReviewModel = source.LocalACP.PermissionReviewModel
 	reviewName := cfg.PermissionReviewModel
 	if reviewName == "" {
@@ -790,7 +800,7 @@ func (result *ConfigSource) computeDigests(document map[string]any) error {
 	for _, key := range []string{"api", "local_acp"} {
 		extract(key, models, "model_name")
 	}
-	extract("local_acp", models, "permission_review_model", "permission_audit_retention_days", "permission_audit_max_records")
+	extract("local_acp", models, "auxiliary_model", "permission_review_model", "permission_audit_retention_days", "permission_audit_max_records")
 	extract("subagents", roles, "agents", "custom_agents")
 	for _, item := range []struct {
 		area   map[string]any

@@ -51,6 +51,14 @@ func WorkspaceFactory(ctx context.Context, req harness.RunRequest) ([]tool.BaseT
 }
 
 func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]tool.BaseTool, func() error, error) {
+	mode := WorkspaceHashline(req, harness.ToolPolicy{}, configured)
+	return mode.WorkspaceTools(ctx, req, configured, loadImage)
+}
+
+func (mode HashlineMode) WorkspaceTools(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]tool.BaseTool, func() error, error) {
+	if mode != HashlineOff && mode != HashlineCode && mode != HashlineAll {
+		return nil, nil, fmt.Errorf("%w: unknown hashline mode", harness.ErrInvalidInput)
+	}
 	cwd, err := session.NormalizeWorkspace(req.Session.CWD)
 	if err != nil {
 		return nil, nil, err
@@ -78,7 +86,7 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 		_ = root.Close()
 		return nil, nil, fmt.Errorf("workspace directory changed while opening")
 	}
-	paths := workspacePaths{root, req.Session, session.RootsFromContext(ctx)}
+	paths := workspacePaths{root, req.Session, session.RootsFromContext(ctx), mode}
 	result, err := workspaceTools(ctx, req, paths)
 	if err == nil && len(configured) > 0 {
 		result, err = migratedWorkspaceTools(ctx, req, paths, result, configured)
@@ -96,9 +104,10 @@ func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, con
 }
 
 type workspacePaths struct {
-	primary *os.Root
-	session harness.Session
-	roots   *session.WorkspaceRoots
+	primary  *os.Root
+	session  harness.Session
+	roots    *session.WorkspaceRoots
+	hashline HashlineMode
 }
 
 func (w workspacePaths) document(ctx context.Context, path string, migrated, write bool) (*os.Root, string, func(), error) {
@@ -178,9 +187,9 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 		}
 		defer done()
 		if in.Offset == 0 && in.Limit == 0 {
-			return readVersionedFile(ctx, root, path)
+			return paths.hashline.readVersionedFile(ctx, root, path)
 		}
-		return readVersionedFileRange(ctx, root, path, in.Offset, in.Limit)
+		return paths.hashline.readVersionedFileRange(ctx, root, path, in.Offset, in.Limit)
 	})
 	if err != nil {
 		return nil, err
@@ -333,6 +342,12 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 	})
 	if err != nil {
 		return nil, err
+	}
+	if paths.hashline != HashlineOff {
+		edit, err = hashlineTool(paths, false, edit)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return append(result, write, edit), nil
 }

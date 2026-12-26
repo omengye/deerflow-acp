@@ -14,6 +14,49 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 )
 
+func TestAuxiliaryModelSettingsRoundTripAndReload(t *testing.T) {
+	opts := setup(t)
+	doc := run(t, opts, "snapshot", nil)
+	const key = "auxiliary_model"
+	if readObject(doc, "runtime")[key] != "" {
+		t.Fatal("new optional selection must start empty")
+	}
+	load := func() (deerflow.Config, launch.ConfigSource) {
+		t.Helper()
+		var cfg deerflow.Config
+		n := 0
+		source, err := launch.ApplyConfig(opts.Config, &cfg, &n, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg, source
+	}
+	doc = run(t, opts, "save", doc)
+	before, baseline := load()
+	runtime := readObject(doc, "runtime")
+	runtime[key] = "absent"
+	if validateRuntime(runtime, map[string]bool{"first": true, "second": true}) == nil {
+		t.Fatal("unconfigured auxiliary model accepted")
+	}
+	runtime[key] = "second"
+	doc = run(t, opts, "save", doc)
+	after, change := load()
+	if before.AuxiliaryModel != "" || before.Model != after.Model || after.ModelRoutes[after.AuxiliaryModel].Model != "gpt-b" ||
+		change.Settings.Fields["/runtime/auxiliary_model"].Value != "second" || baseline.ModelDigest == change.ModelDigest || baseline.HostRestartDigest != change.HostRestartDigest {
+		t.Fatal("auxiliary selection not applied independently as a model change")
+	}
+	delete(readObject(doc, "runtime"), key)
+	doc = run(t, opts, "save", doc)
+	if readObject(doc, "runtime")[key] != "second" {
+		t.Fatal("legacy client reset auxiliary model")
+	}
+	readObject(doc, "runtime")[key] = ""
+	run(t, opts, "save", doc)
+	if cfg, _ := load(); cfg.AuxiliaryModel != "" || cfg.Model != before.Model {
+		t.Fatal("clearing did not restore the original model selection")
+	}
+}
+
 func TestSettingsContractSaveIsConsumedByNativeLaunch(t *testing.T) {
 	options := setup(t)
 	doc := run(t, options, "snapshot", nil)

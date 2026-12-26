@@ -360,14 +360,15 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 			return nil, err
 		}
 	}
-	handlers = append(handlers, &stoppedToolHistory{}, &progressGuard{})
+	handlers = append(handlers, &stoppedToolHistory{}, &progressGuard{}, &observationHistory{sink: sink})
 	var compaction adk.ChatModelAgentMiddleware
 	if e.config.Compaction.Enabled {
 		private := media
 		private.importer, private.publish = nil, nil
 		roleCircuitKey := providerCircuitKey(snap, spec.Model)
 		metered := &trackedModel{inner: chat, io: lifecycle, budget: budget, sink: sink, media: &private, settings: harness.AgentModelSettings{MaxTokens: spec.ModelSettings.MaxTokens}, tuning: compactionTuningWith(snap, spec.Model), role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: roleCircuitKey, modelName: spec.Model}
-		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[spec.Model], outputReserve(snap.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), metered)
+		summary, route := e.summaryModels(ctx, snap, metered)
+		compaction, err = newCompactionMiddleware(ctx, windowCompaction(e.config.Compaction, snap.ContextWindows[spec.Model], outputReserve(snap.ModelOutputLimits[spec.Model].Effective(), spec.ModelSettings)), summary, route)
 		if err != nil {
 			return nil, err
 		}
@@ -376,14 +377,15 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	if e.config.Delegations.Durable() {
 		handlers = append(handlers, &roleContextMiddleware{request: req})
 	}
+	instruction, prefix := agentInstruction(ctx, e.config.Instruction+"\n\n"+spec.Instruction, extensions.InstructionAppend, &media)
 	handlers = append(handlers,
-		&outputContinuationHistory{},
-		&modelLifecycle{io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: providerCircuitKey(snap, spec.Model), modelName: spec.Model},
+		newProtocolHistory(snap, spec.Model, req.Session.ID+"/"+name), &outputContinuationHistory{},
+		&modelLifecycle{stablePrefix: prefix, io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: snap.ContextWindows[spec.Model], outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: providerCircuitKey(snap, spec.Model), modelName: spec.Model},
 		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, origins: origins, mcp: extensions.MCP, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.IsReadOnly(), durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
 	node := compose.ToolsNodeConfig{Tools: selected, UnknownToolsHandler: unavailableToolHandler}
 	handlers = withMCPDiscovery(handlers, &node, extensions, spec.Tools)
 	child, err := deep.New(ctx, &deep.Config{
-		Name: name, Description: spec.Description, Instruction: e.config.Instruction + "\n\n" + spec.Instruction + extensions.InstructionAppend + toolFailureInstruction + stoppedToolInstruction(ctx) + media.imageGenerationInstruction(),
+		Name: name, Description: spec.Description, Instruction: instruction,
 		ChatModel: chat, MaxIteration: nativeMaxIterations(spec.MaxTurns),
 		ModelRetryConfig: withToolArgumentRecovery(outputContinuationPolicy(compaction)),
 		ToolsConfig:      adk.ToolsConfig{ToolsNodeConfig: node},

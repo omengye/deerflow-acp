@@ -21,15 +21,16 @@ func fileVersion(content string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 }
 
-func readVersionedFile(ctx context.Context, root *os.Root, path string) (string, error) {
+func (mode HashlineMode) readVersionedFile(ctx context.Context, root *os.Root, path string) (string, error) {
 	content, err := readRootFile(ctx, root, path)
 	if err != nil {
 		return "", err
 	}
 	return marshalString(struct {
-		Version string `json:"version"`
-		Content string `json:"content"`
-	}{fileVersion(content), content})
+		Version string   `json:"version"`
+		Content string   `json:"content"`
+		Anchors []string `json:"anchors,omitempty"`
+	}{fileVersion(content), secrets.MaskRange(content, 0, len(content)), mode.anchors(path, content, 0, len(content))})
 }
 
 const maxRangedFileBytes = 8 << 20
@@ -38,7 +39,7 @@ const maxReadRangeBytes = 256 << 10
 
 // readVersionedFileRange returns a line range. The version still identifies the
 // complete file, so a ranged read can authorize a later write or edit.
-func readVersionedFileRange(ctx context.Context, root *os.Root, path string, offset, limit int) (string, error) {
+func (mode HashlineMode) readVersionedFileRange(ctx context.Context, root *os.Root, path string, offset, limit int) (string, error) {
 	if offset < 0 || limit < 0 {
 		return "", errors.New("offset and limit must not be negative")
 	}
@@ -57,12 +58,13 @@ func readVersionedFileRange(ctx context.Context, root *os.Root, path string, off
 		lines = lines[:len(lines)-1]
 	}
 	result := struct {
-		Version    string `json:"version"`
-		StartLine  int    `json:"startLine"`
-		EndLine    int    `json:"endLine"`
-		TotalLines int    `json:"totalLines"`
-		Truncated  bool   `json:"truncated,omitempty"`
-		Content    string `json:"content"`
+		Version    string   `json:"version"`
+		StartLine  int      `json:"startLine"`
+		EndLine    int      `json:"endLine"`
+		TotalLines int      `json:"totalLines"`
+		Truncated  bool     `json:"truncated,omitempty"`
+		Content    string   `json:"content"`
+		Anchors    []string `json:"anchors,omitempty"`
 	}{Version: fileVersion(content), StartLine: offset, EndLine: offset - 1, TotalLines: len(lines)}
 	rangeStart, rangeEnd := 0, 0
 	for i := 0; i < offset-1 && i < len(lines); i++ {
@@ -78,6 +80,7 @@ func readVersionedFileRange(ctx context.Context, root *os.Root, path string, off
 		result.EndLine = i + 1
 	}
 	result.Content = secrets.MaskRange(content, rangeStart, rangeEnd)
+	result.Anchors = mode.anchors(path, content, rangeStart, rangeEnd)
 	return marshalString(result)
 }
 

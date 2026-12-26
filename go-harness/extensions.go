@@ -42,6 +42,7 @@ type extensionState struct {
 	Version               int                        `json:"version"`
 	TaskCommandTools      bool                       `json:"taskCommandTools,omitempty"`
 	SaveSessionImage      bool                       `json:"saveSessionImage,omitempty"`
+	Hashline              tools.HashlineMode         `json:"hashline,omitempty"`
 	Skills                []harness.SkillRef         `json:"skills"`
 	MCPGeneration         string                     `json:"mcpGeneration,omitempty"`
 	MCPResources          *harness.MCPResourceRef    `json:"mcpResources,omitempty"`
@@ -149,8 +150,7 @@ func injectMemory(cfg Config) bool {
 	return cfg.MemoryMode != "tool" && (cfg.MemoryInjectionEnabled == nil || *cfg.MemoryInjectionEnabled)
 }
 
-func selectMemory(ctx context.Context, store *memory.Store, req harness.RunRequest, cfg Config) ([]memorySnapshot, error) {
-	query := memoryQuery(req.Input)
+func selectMemoryForQuery(ctx context.Context, store *memory.Store, req harness.RunRequest, cfg Config, query string) ([]memorySnapshot, error) {
 	snapshots := make([]memorySnapshot, 0, 3)
 	bytesLeft := 4096
 	for _, kind := range modelMemoryScopes(cfg) {
@@ -381,6 +381,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		}
 		state.MemoryGuidanceVersion = 1
 		state.TaskCommandTools = commandPolicy.Enabled
+		state.Hashline = tools.WorkspaceHashline(req, cfg.ToolPolicy, cfg.BuiltinTools)
 		state.SaveSessionImage = !readOnly && !req.Session.TeamControlled() && cfg.commandStore != nil && assetStore != nil && cfg.ToolPolicy.Allows("save_session_image")
 		if cfg.MemorySingleUser && memoryStore != nil {
 			state.MemoryWriteProtocol = personalMemoryWriteProtocol
@@ -488,6 +489,8 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 			state.MemoryWriteProtocol = previous.MemoryWriteProtocol
 			state.TaskCommandTools = previous.TaskCommandTools
+			// Keep the exact tool schema seen when an approval was requested.
+			state.Hashline = previous.Hashline
 			// Resuming an older checkpoint must not add a new write capability.
 			state.SaveSessionImage = state.SaveSessionImage && previous.SaveSessionImage
 			if previous.MemoryGuidanceVersion < 0 || previous.MemoryGuidanceVersion > 1 {
@@ -649,7 +652,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 				return assetStore.Resolve(ctx, req.Session.ID, ref)
 			}
 		}
-		out.Tools, out.Cleanup, err = tools.ConfiguredWorkspaceFactory(ctx, req, cfg.BuiltinTools, loadImage)
+		out.Tools, out.Cleanup, err = state.Hashline.WorkspaceTools(ctx, req, cfg.BuiltinTools, loadImage)
 		if err != nil {
 			return out, err
 		}

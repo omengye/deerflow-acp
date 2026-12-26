@@ -193,6 +193,9 @@ CREATE TABLE IF NOT EXISTS memory_fact_revisions (
 	if err = store.initSourceProtocol(ctx); err != nil {
 		return nil, err
 	}
+	if _, err = db.ExecContext(ctx, sleepSchema); err != nil {
+		return nil, err
+	}
 	if _, err = db.ExecContext(ctx, semanticSchema); err != nil {
 		return nil, err
 	}

@@ -60,10 +60,14 @@ func recentRetainedByteLimit(contextWindow int) int {
 	return min(256*1024, max(maxRetainedBytes, contextWindow*2))
 }
 
-func newCompactionMiddleware(ctx context.Context, c harness.CompactionConfig, tracked model.BaseModel[*schema.Message]) (adk.ChatModelAgentMiddleware, error) {
+func newCompactionMiddleware(ctx context.Context, c harness.CompactionConfig, tracked model.BaseModel[*schema.Message], options ...summaryRoute) (adk.ChatModelAgentMiddleware, error) {
 	window := 0
 	if tm, ok := tracked.(*trackedModel); ok {
 		window = tm.contextWindow
+	}
+	var route summaryRoute
+	if len(options) > 0 {
+		route = options[0]
 	}
 	recentLimit := recentRetainedByteLimit(window)
 	inner, err := summarization.New(ctx, &summarization.Config{
@@ -80,8 +84,13 @@ func newCompactionMiddleware(ctx context.Context, c harness.CompactionConfig, tr
 			}
 			return int(float64(tokens) * contextEstimateScale(ctx)), nil
 		},
-		Finalize: func(_ context.Context, original []*schema.Message, summary *schema.Message) ([]*schema.Message, error) {
-			return finalizeCompactionWithOptions(original, summary, c.KeepRecentMessages, recentLimit, true)
+		Finalize: func(ctx context.Context, original []*schema.Message, summary *schema.Message) ([]*schema.Message, error) {
+			result, err := compactHistory(ctx, original, summary, c.KeepRecentMessages, recentLimit, true, false, route.gap)
+			if err != nil {
+				return nil, err
+			}
+			stampBaseline(ctx, original, result)
+			return result, nil
 		},
 		// compactionModel owns one bounded retry through the tracked model.
 		// SDK retries stay disabled, and failed summaries never replace history.
@@ -90,25 +99,34 @@ func newCompactionMiddleware(ctx context.Context, c harness.CompactionConfig, tr
 	if err != nil {
 		return nil, err
 	}
-	return &guardedCompaction{ChatModelAgentMiddleware: inner, keep: c.KeepRecentMessages, recentLimit: recentLimit}, nil
+	return &guardedCompaction{model: route.main, ChatModelAgentMiddleware: inner, keep: c.KeepRecentMessages, recentLimit: recentLimit}, nil
 }
 
+type summaryRoute struct {
+	main string
+	gap  *trackedModel
+}
 type guardedCompaction struct {
+	model string
 	adk.ChatModelAgentMiddleware
 	keep        int
 	recentLimit int
 }
 
 func (m *guardedCompaction) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, modelCtx *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
+	if !forcedCompaction(ctx) && !envDisabled("DEERFLOW_MODEL_COMPACTION_PAUSE") && m.pause(state) {
+		return ctx, state, nil
+	}
 	// An oversized fresh request has no older history to summarize. Let normal
 	// window preflight enforce capacity instead of making a futile paid summary.
 	limit := m.recentLimit
 	if limit <= 0 {
 		limit = maxRetainedBytes
 	}
-	if _, err := finalizeCompactionWithOptions(state.Messages, schema.AssistantMessage("compaction eligibility", nil), m.keep, limit, true); err != nil {
+	if _, err := compactHistory(ctx, state.Messages, schema.AssistantMessage("compaction eligibility", nil), m.keep, limit, true, true, nil); err != nil {
 		return ctx, state, nil
 	}
+	ctx = context.WithValue(ctx, compactionBaselineKeyType{}, baselineContext{m.model, fixedOverhead(state), state.ToolInfos})
 	return m.ChatModelAgentMiddleware.BeforeModelRewriteState(ctx, state, modelCtx)
 }
 
@@ -144,7 +162,7 @@ func recoverContextOverflow(ctx context.Context, compaction adk.ChatModelAgentMi
 	if compaction == nil {
 		return nil, false, nil
 	}
-	if _, err := finalizeCompactionWithOptions(input, schema.AssistantMessage("compaction eligibility", nil), keepRecent(compaction), recentLimitOf(compaction), true); err != nil {
+	if _, err := compactHistory(ctx, input, schema.AssistantMessage("compaction eligibility", nil), keepRecent(compaction), recentLimitOf(compaction), true, true, nil); err != nil {
 		return nil, false, nil
 	}
 	// Run-local values are checkpointed; keep the same plain-string encoding
@@ -199,6 +217,9 @@ func finalizeCompaction(original []*schema.Message, summary *schema.Message, kee
 }
 
 func finalizeCompactionWithOptions(original []*schema.Message, summary *schema.Message, keep, maxBytes int, allowOversizedFinal bool) ([]*schema.Message, error) {
+	return compactHistory(context.Background(), original, summary, keep, maxBytes, allowOversizedFinal, false, nil)
+}
+func compactHistory(ctx context.Context, original []*schema.Message, summary *schema.Message, keep, maxBytes int, allowOversizedFinal, probe bool, gap *trackedModel) ([]*schema.Message, error) {
 	if maxBytes <= 0 {
 		maxBytes = maxRetainedBytes
 	}
@@ -230,7 +251,7 @@ func finalizeCompactionWithOptions(original []*schema.Message, summary *schema.M
 	// could never compact. Never retain a tool result without its call.
 	activeUser := -1
 	for i := len(original) - 1; i >= systemEnd; i-- {
-		if original[i] != nil && original[i].Role == schema.User && !isOutputContinuation(original[i]) && !isGoalContinuation(original[i]) {
+		if realRequest(original[i]) {
 			activeUser = i
 			break
 		}
@@ -281,9 +302,7 @@ func finalizeCompactionWithOptions(original []*schema.Message, summary *schema.M
 			if m == nil || m.Role != schema.Tool || !safeCompactionReadTool(m.ToolName) || m.Content == "" || len(m.MultiContent) > 0 || len(m.UserInputMultiContent) > 0 || len(m.AssistantGenMultiContent) > 0 {
 				continue
 			}
-			copyMessage := *m
-			copyMessage.Content = compactReadToolText(m.Content)
-			recentMessages[i] = &copyMessage
+			recentMessages[i] = cleanObservation(m, true)
 			recent, err = json.Marshal(recentMessages)
 			if err != nil {
 				return nil, err
@@ -313,9 +332,7 @@ func finalizeCompactionWithOptions(original []*schema.Message, summary *schema.M
 				}
 				lastIdx := len(recentMessages) - 1
 				if m := recentMessages[lastIdx]; m != nil && m.Role == schema.Tool && safeCompactionReadTool(m.ToolName) && m.Content != "" && len(m.MultiContent) == 0 && len(m.UserInputMultiContent) == 0 && len(m.AssistantGenMultiContent) == 0 {
-					copyMessage := *m
-					copyMessage.Content = compactReadToolText(m.Content)
-					recentMessages[lastIdx] = &copyMessage
+					recentMessages[lastIdx] = cleanObservation(m, true)
 					recent, err = json.Marshal(recentMessages)
 					if err != nil {
 						return nil, err
@@ -339,10 +356,15 @@ func finalizeCompactionWithOptions(original []*schema.Message, summary *schema.M
 			}
 		}
 	}
+	if probe {
+		return nil, nil
+	}
+	work := collectWork(original)
+	work.rankGaps(ctx, gap, summary.Content)
 	skills := preserveSkillEvidence(original[systemEnd:start])
 	result := make([]*schema.Message, 0, systemEnd+len(original)-start+2)
 	result = append(result, original[:systemEnd]...)
-	result = append(result, schema.UserMessage("<conversation_summary>\n"+summary.Content+"\n</conversation_summary>"))
+	result = append(result, workSummary(summary.Content, work))
 	if skills != "" {
 		result = append(result, schema.UserMessage(skills))
 	}
@@ -360,17 +382,6 @@ func safeCompactionReadTool(name string) bool {
 	default:
 		return false
 	}
-}
-
-func compactReadToolText(content string) string {
-	const note = " [Earlier preview summarized in conversation_summary; re-read the snapshot if exact text is needed.]"
-	if strings.HasPrefix(content, "[Tool output:") {
-		line, _, _ := strings.Cut(content, "\n")
-		if len(line) <= 256 {
-			return line + note
-		}
-	}
-	return "[Earlier read-only tool result summarized in conversation_summary; repeat its read call if exact text is needed.]"
 }
 
 func preserveSkillEvidence(messages []*schema.Message) string {

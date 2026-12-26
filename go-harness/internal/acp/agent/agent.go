@@ -205,6 +205,19 @@ func mapError(err error) (mapped error) {
 		return checkpointError(err)
 	case errors.Is(err, harness.ErrInvalidInput):
 		return rpcError(protocol.InvalidParams, "Invalid request parameters")
+	case errors.Is(err, harness.StopToolInputLoop), errors.Is(err, harness.StopReasoningLoop),
+		errors.Is(err, harness.StopFirstTokenTimeout), errors.Is(err, harness.StopProgressTimeout), errors.Is(err, harness.StopHeartbeatTimeout):
+		var persistence interface{ PersistenceFailure() bool }
+		if errors.As(err, &persistence) && persistence.PersistenceFailure() {
+			return err
+		}
+		var reason harness.ModelStreamStop
+		errors.As(err, &reason)
+		message := "模型响应超时，本轮已停止。请检查网络和已完成的工具结果后再继续。"
+		if reason == harness.StopToolInputLoop || reason == harness.StopReasoningLoop {
+			message = "模型反复生成相同的工具参数或推理内容，本轮已停止。请检查已完成的工具结果后再继续。"
+		}
+		return &protocol.Error{Code: -32026, Message: message, Data: map[string]any{"kind": "model_stream_stopped", "reason": string(reason), "automaticReplay": false}}
 	case errors.Is(err, harness.ErrModelResponseInvalid):
 		return &protocol.Error{Code: -32026, Message: "模型返回的流式数据不完整或格式异常，本轮已停止。请检查已执行的工具结果后再继续。", Data: map[string]any{"kind": "model_response_invalid", "automaticReplay": false}}
 	case errors.Is(err, harness.ErrModelRateLimited):

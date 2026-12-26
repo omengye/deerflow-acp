@@ -63,6 +63,7 @@ func Describe() Schema {
 		{Path: "/config_migration_ack", Type: "string", Default: ""},
 		{Path: "/skills_enabled", Type: "boolean", Default: true},
 		{Path: "/runtime/model_name", Type: "string", Nullable: true, Default: nil},
+		{Path: "/runtime/auxiliary_model", Type: "string", Default: ""},
 		numeric("runtime", "max_active_connections", "integer", 16, 1, 128),
 		numeric("runtime", "max_active_runs", "integer", 2, 1, 128),
 		numeric("runtime", "max_run_tokens", "integer", 0, 0, 1<<53-1),

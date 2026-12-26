@@ -15,6 +15,9 @@ func toolFailureCode(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, errSteered) {
+		return "steered"
+	}
 	if errors.Is(err, harness.ErrCommandUncertain) {
 		return "uncertain"
 	}

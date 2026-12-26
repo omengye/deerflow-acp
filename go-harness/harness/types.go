@@ -155,11 +155,22 @@ type RunEvent struct {
 
 // ModelTiming contains operational metadata only, never request or response text.
 type ModelTiming struct {
-	StartedAt    time.Time `json:"started_at"`
-	DurationMS   int64     `json:"duration_ms"`
-	FirstTokenMS *int64    `json:"first_token_ms,omitempty"`
-	RootBudgetID string    `json:"root_budget_id,omitempty"`
-	AttemptID    string    `json:"attempt_id,omitempty"`
+	Purpose        string    `json:"purpose,omitempty"`
+	StartedAt      time.Time `json:"started_at"`
+	DurationMS     int64     `json:"duration_ms"`
+	FirstTokenMS   *int64    `json:"first_token_ms,omitempty"`
+	RequestAttempt int       `json:"request_attempt,omitempty"`
+	StopReason     string    `json:"stop_reason,omitempty"`
+	FinishReason   string    `json:"finish_reason,omitempty"`
+	Estimated      bool      `json:"estimated,omitempty"`
+	InputTokens    int64     `json:"input_tokens"`
+	OutputTokens   int64     `json:"output_tokens"`
+	// A missing cache counter means unknown, even if other usage is available.
+	CachedTokens   *int64   `json:"cached_tokens,omitempty"`
+	UncachedTokens *int64   `json:"uncached_tokens,omitempty"`
+	CacheHitRatio  *float64 `json:"cache_hit_ratio,omitempty"`
+	RootBudgetID   string   `json:"root_budget_id,omitempty"`
+	AttemptID      string   `json:"attempt_id,omitempty"`
 }
 
 // ServiceCredentialScope is assigned by the host to the exact approved consumer.

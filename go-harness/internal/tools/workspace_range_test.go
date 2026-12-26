@@ -25,10 +25,10 @@ func TestReadFileLineRangesCoverLargeFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if _, err := readVersionedFile(context.Background(), root, "big.txt"); err == nil || !strings.Contains(err.Error(), "offset and limit") {
+	if _, err := HashlineCode.readVersionedFile(context.Background(), root, "big.txt"); err == nil || !strings.Contains(err.Error(), "offset and limit") {
 		t.Fatalf("whole-file read should point to ranged reads: %v", err)
 	}
-	raw, err := readVersionedFileRange(context.Background(), root, "big.txt", 5000, 3)
+	raw, err := HashlineCode.readVersionedFileRange(context.Background(), root, "big.txt", 5000, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +44,11 @@ func TestReadFileLineRangesCoverLargeFiles(t *testing.T) {
 	if got.StartLine != 5000 || got.EndLine != 5002 || !strings.HasPrefix(got.Content, "line 005000 ") || strings.Count(got.Content, "\n") != 3 || got.Version != fileVersion(content) || got.TotalLines != strings.Count(content, "\n") {
 		t.Fatalf("unexpected range: %+v", got)
 	}
-	raw, err = readVersionedFileRange(context.Background(), root, "big.txt", got.TotalLines+10, 0)
+	raw, err = HashlineCode.readVersionedFileRange(context.Background(), root, "big.txt", got.TotalLines+10, 0)
 	if err != nil || !strings.Contains(raw, `"content":""`) {
 		t.Fatalf("past-end read: %s %v", raw, err)
 	}
-	if _, err := readVersionedFileRange(context.Background(), root, "big.txt", -1, 0); err == nil {
+	if _, err := HashlineCode.readVersionedFileRange(context.Background(), root, "big.txt", -1, 0); err == nil {
 		t.Fatal("negative offset accepted")
 	}
 }

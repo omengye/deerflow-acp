@@ -94,8 +94,10 @@ func (s service) save(document map[string]any, validateOnly bool) (any, error) {
 			}
 		}
 	}
-	if _, exists := runtime["permission_review_model"]; !exists {
-		runtime["permission_review_model"] = str(readObject(data, "local_acp"), "permission_review_model", "")
+	for _, key := range []string{"permission_review_model", "auxiliary_model"} {
+		if _, exists := runtime[key]; !exists {
+			runtime[key] = str(readObject(data, "local_acp"), key, "")
+		}
 	}
 	if _, exists := runtime["permission_rules"]; !exists {
 		if existing := readObject(data, "local_acp")["permission_rules"]; existing != nil {
@@ -409,6 +411,9 @@ func validateRuntime(runtime map[string]any, models map[string]bool) error {
 	}
 	if selected := str(runtime, "permission_review_model", ""); selected != "" && !models[selected] {
 		return errors.New("权限审核模型必须引用已配置模型")
+	}
+	if selected := str(runtime, "auxiliary_model", ""); selected != "" && !models[selected] {
+		return errors.New("辅助模型必须引用已配置模型")
 	}
 	return nil
 }

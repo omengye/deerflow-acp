@@ -89,6 +89,12 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 		if err != nil {
 			return err
 		}
+		if info.Name == "str_replace" && paths.hashline != HashlineOff {
+			t, err = hashlineTool(paths, true, t.(tool.InvokableTool))
+			if err != nil {
+				return err
+			}
+		}
 		for i, existing := range standard {
 			old, err := existing.Info(ctx)
 			if err != nil {
@@ -171,7 +177,7 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 					return "", err
 				}
 				defer done()
-				return migratedReadFile(ctx, root, p, in)
+				return paths.hashline.migratedReadFile(ctx, root, p, in)
 			}))
 		case "write_file":
 			if req.Session.Mode == "plan" {
@@ -495,7 +501,7 @@ func truncateRunes(s string, n int) string {
 	return s
 }
 
-func migratedReadFile(ctx context.Context, root *os.Root, path string, in migratedRead) (string, error) {
+func (mode HashlineMode) migratedReadFile(ctx context.Context, root *os.Root, path string, in migratedRead) (string, error) {
 	if in.Offset < 0 || in.StartLine < 0 || in.EndLine < 0 || in.EndLine > 0 && in.StartLine > in.EndLine {
 		return "", errors.New("invalid read range")
 	}
@@ -574,10 +580,11 @@ func migratedReadFile(ctx context.Context, root *os.Root, path string, in migrat
 		next = end
 	}
 	return marshalString(struct {
-		Version    string `json:"version"`
-		Offset     int    `json:"offset"`
-		NextOffset int    `json:"next_offset"`
-		Truncated  bool   `json:"truncated"`
-		Content    string `json:"content"`
-	}{version, start, next, next > 0, secrets.MaskRange(string(body), start, end)})
+		Version    string   `json:"version"`
+		Offset     int      `json:"offset"`
+		NextOffset int      `json:"next_offset"`
+		Truncated  bool     `json:"truncated"`
+		Content    string   `json:"content"`
+		Anchors    []string `json:"anchors,omitempty"`
+	}{version, start, next, next > 0, secrets.MaskRange(string(body), start, end), mode.anchors(path, string(body), start, end)})
 }

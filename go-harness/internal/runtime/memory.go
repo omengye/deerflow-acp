@@ -199,6 +199,31 @@ func memoryConflict(err error) error {
 	return err
 }
 
+func (s *Service) PreviewMemorySleep(ctx context.Context, owner, sessionID string, kind harness.MemoryScope) (harness.MemorySleepPreview, error) {
+	ctx, scope, done, err := s.memoryScope(ctx, owner, sessionID, kind)
+	if err != nil {
+		return harness.MemorySleepPreview{}, err
+	}
+	defer done()
+	return s.Memory.PreviewSleep(ctx, scope)
+}
+func (s *Service) ConfirmMemorySleep(ctx context.Context, owner, sessionID string, kind harness.MemoryScope, revision int64, item harness.MemorySleepCandidate) error {
+	ctx, scope, done, err := s.memoryScope(ctx, owner, sessionID, kind)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return memoryConflict(s.Memory.ConfirmSleep(ctx, scope, revision, item, owner))
+}
+func (s *Service) SetMemoryExpiry(ctx context.Context, owner, sessionID string, kind harness.MemoryScope, id string, revision int64, expires time.Time) error {
+	ctx, scope, done, err := s.memoryScope(ctx, owner, sessionID, kind)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return memoryConflict(s.Memory.SetExpiry(ctx, scope, id, revision, expires))
+}
+
 func (s *Service) MemoryFacts(ctx context.Context, owner, sessionID string, kind harness.MemoryScope, after string, limit int) (harness.MemoryPage, error) {
 	ctx, scope, done, err := s.memoryScope(ctx, owner, sessionID, kind)
 	if err != nil {

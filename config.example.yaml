@@ -34,6 +34,9 @@ local_acp:
   # Auto reviews uncertain tool calls with an independent, tool-free request.
   # Empty inherits default_model, even when a task selects a different model.
   permission_review_model: ""
+  # Optional local model name for classification, memory and summary gap checks.
+  # Leave empty to use the main model for existing work and skip extra calls.
+  auxiliary_model: ""
   # Local permission log for every task source. Applies without a restart.
   permission_audit_retention_days: 7  # 1-30 days
   permission_audit_max_records: 10000  # 1-100000 entries

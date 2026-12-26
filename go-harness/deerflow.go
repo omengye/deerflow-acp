@@ -84,6 +84,9 @@ type Config struct {
 	// IDs to host-owned backends; credentials never become session configuration.
 	Models      []harness.ConfigValue
 	ModelRoutes map[string]harness.ModelRoute
+	// AuxiliaryModel is a trusted catalog choice. Empty follows the main model
+	// for existing work and skips optional extra inference.
+	AuxiliaryModel string
 	// ModelReasoningEfforts allowlists the effort levels supported by each
 	// configured model. Missing/empty entries do not expose an ACP selector.
 	ModelReasoningEfforts map[string][]string
@@ -821,7 +824,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
-		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
+		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, AuxiliaryModel: cfg.AuxiliaryModel, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
 		if err != nil {
 			return nil, err
 		}
@@ -1115,8 +1118,16 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		}
 	}
 
+	next.Network = c.baseCfg.Network
+	var nextExtract *einoengine.MemoryExtractor
+	if c.memoryExtractor.Load() != nil {
+		// Validate the new worker before changing any active model references.
+		nextExtract, err = memoryExtractorFor(ctx, next)
+		if err != nil {
+			return err
+		}
+	}
 	if c.engine != nil {
-		next.Network = c.baseCfg.Network
 		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(next))
 		if err != nil {
 			return err
@@ -1131,6 +1142,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 			Model:                 next.Model,
 			OutputTokenParameter:  next.OutputTokenParameter,
 			ModelRoutes:           routes,
+			AuxiliaryModel:        next.AuxiliaryModel,
 			ModelReasoningEfforts: efforts,
 			ModelThinking:         thinking,
 			ModelOutputLimits:     outputLimits,
@@ -1160,6 +1172,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	c.baseCfg.PermissionReviewChoice = next.PermissionReviewChoice
 	c.baseCfg.OutputTokenParameter = next.OutputTokenParameter
 	c.baseCfg.ModelRoutes = routes
+	c.baseCfg.AuxiliaryModel = next.AuxiliaryModel
 	c.baseCfg.ModelReasoningEfforts = efforts
 	c.baseCfg.ModelThinking = thinking
 	c.baseCfg.ModelOutputLimits = outputLimits
@@ -1169,25 +1182,13 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	c.baseCfg.ContextWindow = next.ContextWindow
 	c.baseCfg.Subagents = next.Subagents
 	c.baseCfg.DisableSubagents = disableSubagents
+	if nextExtract != nil {
+		c.memoryExtractor.Store(nextExtract)
+	}
 
 	if c.background != nil {
 		if err := c.background.reloadModels(c.baseCfg); err != nil {
 			return err
-		}
-	}
-
-	if c.memoryExtractor.Load() != nil {
-		if nextExtract, err := einoengine.NewMemoryExtractor(ctx, einoengine.Config{
-			ProviderOwnsKey:      c.baseCfg.ProviderOwnsKey,
-			API:                  c.baseCfg.API,
-			Network:              c.baseCfg.Network,
-			Provider:             c.baseCfg.Provider,
-			APIKey:               c.baseCfg.APIKey,
-			BaseURL:              c.baseCfg.BaseURL,
-			Model:                c.baseCfg.Model,
-			OutputTokenParameter: c.baseCfg.OutputTokenParameter,
-		}); err == nil {
-			c.memoryExtractor.Store(nextExtract)
 		}
 	}
 

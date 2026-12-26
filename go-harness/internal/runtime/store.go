@@ -13,6 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/learning"
 )
 
@@ -369,6 +370,14 @@ func (s *Store) Append(ctx context.Context, e harness.RunEvent, stores ...*asset
 		err := withExecutionTransaction(ctx, s, func(tx *sql.Tx) error {
 			if _, err := checkExecutionLease(ctx, tx, attempt.lease); err != nil {
 				return err
+			}
+			// Native orchestration without a permission receipt starts here.
+			if (e.Kind == "subagent_start" || e.Kind == "background_wait_start") && e.PermissionTrace != nil && interaction.SteeringFenced(ctx) {
+				if pending, err := pendingSteering(ctx, tx, e.SessionID, e.RunID); err != nil {
+					return err
+				} else if pending {
+					return interaction.ErrSteered
+				}
 			}
 			var err error
 			saved, err = appendEventTx(ctx, tx, e)

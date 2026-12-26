@@ -60,7 +60,7 @@ func (m *toolMiddleware) BeforeModelRewriteState(ctx context.Context, state *adk
 // modelToolOutput keeps a complete, private snapshot before replacing an
 // oversized result in the native model history. Durable tool events and
 // receipts retain the original result; only the next model input is bounded.
-func (m *toolMiddleware) modelToolOutput(ctx context.Context, output string) (string, error) {
+func (m *toolMiddleware) modelToolOutput(ctx context.Context, output string, names ...string) (string, error) {
 	if m.outputs == nil {
 		return output, nil
 	}
@@ -93,6 +93,21 @@ func (m *toolMiddleware) modelToolOutput(ctx context.Context, output string) (st
 		head, tail = exhaustedPreviewHead, exhaustedPreviewTail
 		m.chargeInlineToolOutput(head + tail)
 	}
+	for head > 0 && head < len(output) && !utf8.RuneStart(output[head]) {
+		head--
+	}
+	for tail > 0 && tail < len(output) && !utf8.RuneStart(output[len(output)-tail]) {
+		tail--
+	}
+	visible := fmt.Sprintf("[0,%d)", len(output))
+	if head+tail < len(output) {
+		visible = fmt.Sprintf("[0,%d) + [%d,%d)", head, len(output)-tail, len(output))
+	}
+	extent := "unknown"
+	if len(names) > 0 {
+		extent = sourceExtent(names[0], output)
+	}
+	marker = strings.TrimSuffix(marker, "]") + " Source extent " + extent + "; coverage " + visible + "]"
 	return marker + "\n" + previewToolOutput(output, head, tail), nil
 }
 

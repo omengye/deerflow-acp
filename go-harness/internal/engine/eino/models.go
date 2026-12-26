@@ -52,11 +52,15 @@ func newModel(ctx context.Context, cfg Config, name string) (model.ToolCallingCh
 	if err != nil {
 		return nil, err
 	}
+	policy, err := modelStreamPolicy()
+	if err != nil {
+		return nil, err
+	}
 	wrap := func(inner model.ToolCallingChatModel, err error) (model.ToolCallingChatModel, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &outputTokenModel{inner: inner, provider: strings.ToLower(cfg.Provider), parameter: parameter, responses: api == harness.ModelAPIResponses}, nil
+		return &outputTokenModel{policy: &policy, route: enabledCacheRoute(cfg.BaseURL, name, string(api)), inner: inner, provider: strings.ToLower(cfg.Provider), parameter: parameter, responses: api == harness.ModelAPIResponses}, nil
 	}
 	var client *http.Client
 	if cfg.Network.Proxy.Enabled {
@@ -65,6 +69,14 @@ func newModel(ctx context.Context, cfg Config, name string) (model.ToolCallingCh
 			return nil, err
 		}
 	}
+	if client == nil {
+		client = &http.Client{}
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	client.Transport = modelTransport{base: base}
 	if api == harness.ModelAPIResponses {
 		return wrap(newResponsesModel(ctx, cfg, name, client))
 	}

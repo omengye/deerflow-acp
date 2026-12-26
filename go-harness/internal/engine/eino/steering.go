@@ -11,6 +11,26 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 )
 
+var errSteered = interaction.ErrSteered
+
+func fenceDispatch(ctx context.Context) (context.Context, error) {
+	feed, ok := interaction.Steering(ctx)
+	if !ok || feed.Pending == nil || IsDelegatedToolContext(ctx) {
+		return ctx, nil
+	}
+	if _, active, err := CurrentRole(ctx); err != nil || active {
+		return ctx, err
+	}
+	pending, err := feed.Pending(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	if pending {
+		return ctx, errSteered
+	}
+	return interaction.WithSteeringFence(ctx), nil
+}
+
 const steeringCursorKey = "deerflow_steering_cursor_v1"
 const steeringSequenceKey = "deerflow_steering_sequence_v1"
 

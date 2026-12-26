@@ -182,8 +182,26 @@ func rejectPendingSteeringTx(ctx context.Context, tx *sql.Tx, runID, reason stri
 	return err
 }
 
+func pendingSteering(ctx context.Context, tx *sql.Tx, sessionID, runID string) (bool, error) {
+	var pending bool
+	err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM harness_steering WHERE session_id=? AND run_id=? AND status='accepted')", sessionID, runID).Scan(&pending)
+	return pending, err
+}
+
 func (s *Service) steeringContext(ctx context.Context, lease ExecutionLease, emit harness.EventHandler) context.Context {
 	return interaction.WithSteering(ctx, interaction.SteeringFeed{
+		Pending: func(ctx context.Context) (bool, error) {
+			var pending bool
+			err := withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
+				row, err := checkExecutionLease(ctx, tx, lease)
+				if err != nil || row.SourceKind != "" {
+					return err
+				}
+				pending, err = pendingSteering(ctx, tx, lease.Scope.SessionID, lease.Scope.MemberID)
+				return err
+			})
+			return pending, err
+		},
 		Read: func(ctx context.Context, after int64) ([]harness.SteeringRecord, error) {
 			var items []harness.SteeringRecord
 			err := withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {

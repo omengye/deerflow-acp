@@ -72,6 +72,10 @@ func appliedSettings(document map[string]any, cfg *deerflow.Config, maxConnectio
 	add("/network/proxy/no_proxy", cfg.Network.Proxy.NoProxy, "", "network.proxy.no_proxy")
 	add("/network/proxy/url_configured", cfg.Network.Proxy.URL != "", "", "network.proxy.url")
 	add("/runtime/model_name", cfg.Model, "model", "local_acp.model_name", "api.model_name", "default_model", "models")
+	// This field uses the same local configuration key as the desktop picker.
+	local, _ := document["local_acp"].(map[string]any)
+	auxiliary, _ := local["auxiliary_model"].(string)
+	add("/runtime/auxiliary_model", auxiliary, "", "local_acp.auxiliary_model")
 	add("/runtime/provider", cfg.Provider, "provider", "models")
 	add("/runtime/max_active_connections", maxConnections, "max-connections", "local_acp.max_active_connections")
 	add("/runtime/max_active_runs", cfg.MaxActiveRuns, "max-active-runs", "local_acp.max_active_runs")

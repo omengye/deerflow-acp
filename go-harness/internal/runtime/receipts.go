@@ -108,6 +108,14 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 			}
 		}
 		if governed {
+			// Serialize the final check with both grant consumption and receipt start.
+			if e.Kind == "tool_execute" && interaction.SteeringFenced(ctx) {
+				if pending, err := pendingSteering(ctx, tx, e.SessionID, e.RunID); err != nil {
+					return e, err
+				} else if pending {
+					return e, interaction.ErrSteered
+				}
+			}
 			grant, hasGrant := attempt.grants[e.ToolCallID]
 			endsPending := e.Kind == "tool_end" && e.Status == "failed" && receipt.State == harness.ReceiptPending
 			// A pending receipt cannot have dispatched. If a host check stops
@@ -148,7 +156,7 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 			}
 			if e.Status == "failed" && e.Receipt != nil {
 				switch e.Receipt.FailureCode {
-				case "network", "permission", "quota", "cancelled", "uncertain", "unknown", "rate_limit", "remote", "invalid_skill_edit_arguments":
+				case "network", "permission", "quota", "cancelled", "uncertain", "unknown", "rate_limit", "remote", "invalid_skill_edit_arguments", "steered":
 					receipt.FailureCode = e.Receipt.FailureCode
 				}
 			}

@@ -195,6 +195,7 @@ func (b *runBudget) tool() error {
 type modelReservation struct {
 	startedAt                                  time.Time
 	firstTokenAt                               time.Time
+	finishReason                               string
 	budget                                     *runBudget
 	input, outputBytes, outputImages, reserved int64
 	usage                                      harness.Usage
@@ -379,6 +380,14 @@ func (r *modelReservation) observe(msg *schema.Message) error {
 	}
 	for _, c := range msg.ToolCalls {
 		r.outputBytes += int64(len(c.Function.Arguments) + len(c.Function.Name))
+	}
+	if meta := msg.ResponseMeta; meta != nil && meta.FinishReason != "" {
+		switch meta.FinishReason {
+		case "stop", "length", "tool_calls", "function_call", "content_filter":
+			r.finishReason = meta.FinishReason
+		default:
+			r.finishReason = "other"
+		}
 	}
 	if meta := msg.ResponseMeta; meta != nil && meta.Usage != nil {
 		u := meta.Usage

@@ -39,6 +39,7 @@ type Config struct {
 	Provider, APIKey, BaseURL, Model, Instruction string
 	OutputTokenParameter                          harness.OutputTokenParameter
 	ModelRoutes                                   map[string]harness.ModelRoute
+	AuxiliaryModel                                string
 	ModelReasoningEfforts                         map[string][]string
 	ModelThinking                                 map[string]harness.ThinkingConfig
 	ModelOutputLimits                             map[string]harness.ModelOutputLimits
@@ -999,6 +1000,7 @@ type eventSink struct {
 	err         error
 	active      map[string]string
 	finished    map[string]bool
+	outcomes    map[string]string
 	delegations map[string]bool
 }
 
@@ -1025,6 +1027,9 @@ func (s *eventSink) emit(ctx context.Context, event harness.RunEvent) error {
 	event.SessionID, event.RunID = s.request.Session.ID, s.request.RunID
 	if s.callback != nil {
 		if err := s.callback(ctx, event); err != nil {
+			if err == interaction.ErrSteered && interaction.SteeringFenced(ctx) {
+				return err
+			}
 			s.err = err
 			if s.cancel != nil {
 				s.cancel()
@@ -1032,6 +1037,7 @@ func (s *eventSink) emit(ctx context.Context, event harness.RunEvent) error {
 			return err
 		}
 	}
+	s.noteOutcome(event)
 	return nil
 }
 func (s *eventSink) failure() error { s.mu.Lock(); defer s.mu.Unlock(); return s.err }

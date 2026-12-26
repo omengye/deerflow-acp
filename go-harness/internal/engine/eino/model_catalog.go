@@ -25,6 +25,7 @@ type ModelCatalog struct {
 	Model                 string
 	OutputTokenParameter  harness.OutputTokenParameter
 	ModelRoutes           map[string]harness.ModelRoute
+	AuxiliaryModel        string
 	ModelReasoningEfforts map[string][]string
 	ModelThinking         map[string]harness.ThinkingConfig
 	ModelOutputLimits     map[string]harness.ModelOutputLimits
@@ -60,6 +61,7 @@ func (e *Engine) modelSnapshot() ModelCatalog {
 		Model:                 e.config.Model,
 		OutputTokenParameter:  e.config.OutputTokenParameter,
 		ModelRoutes:           e.config.ModelRoutes,
+		AuxiliaryModel:        e.config.AuxiliaryModel,
 		ModelReasoningEfforts: e.config.ModelReasoningEfforts,
 		ModelThinking:         e.config.ModelThinking,
 		ModelOutputLimits:     e.config.ModelOutputLimits,
@@ -228,6 +230,7 @@ func normalizeModelCatalog(ctx context.Context, cfg Config, chatModelOverride mo
 		Model:                 cfg.Model,
 		OutputTokenParameter:  cfg.OutputTokenParameter,
 		ModelRoutes:           routes,
+		AuxiliaryModel:        cfg.AuxiliaryModel,
 		ModelReasoningEfforts: efforts,
 		ModelThinking:         thinkingCfg,
 		ModelOutputLimits:     outputLimits,
