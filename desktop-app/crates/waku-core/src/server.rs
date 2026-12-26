@@ -1539,14 +1539,9 @@ mod tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[cfg(unix)]
     use crate::daemon::WakuBackend;
-    #[cfg(unix)]
-    use crate::model::Project;
-    use crate::model::{AgentSession, ProviderKind};
-    #[cfg(unix)]
+    use crate::model::{AgentSession, Project, ProviderKind};
     use crate::persistence::StateStore;
-    #[cfg(unix)]
     use crate::settings::DaemonSettingsStore;
     use crate::{DaemonSettings, WireDriverStartOptions};
     #[cfg(unix)]
@@ -1764,9 +1759,9 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn stale_projection_cannot_resurrect_a_removed_session() {
+    fn with_deletion_clients(
+        test: impl FnOnce(&DaemonClient, &DaemonClient, Project, &StateStore),
+    ) {
         let root = std::env::temp_dir().join(format!("waku-remove-race-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let backend = WakuBackend::new(
@@ -1792,12 +1787,23 @@ mod tests {
             .unwrap()
         });
 
-        let stale_client = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
+        let writer = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
         let remover = DaemonClient::connect(&address.to_string(), "secret".into()).unwrap();
         let project = Project::from_path(root.join("repo"));
-        let mut session = AgentSession::new(project.id, ProviderKind::DeerFlow);
-        session.begin_turn("persist me");
-        stale_client
+        let store = StateStore::daemon(root.join("app.db"));
+        test(&writer, &remover, project, &store);
+        writer.shutdown();
+        server.join().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn save_projection(
+        client: &DaemonClient,
+        project: &Project,
+        session: &AgentSession,
+    ) -> Vec<AgentSession> {
+        let ResponsePayload::TaskStateSaved { sessions } = client
             .request(
                 Uuid::nil(),
                 Uuid::nil(),
@@ -1807,36 +1813,79 @@ mod tests {
                     sessions: vec![session.clone()],
                 },
             )
-            .unwrap();
-        remover
-            .request(session.id, Uuid::nil(), Command::RemoveSession)
-            .unwrap();
-        let ResponsePayload::TaskStateSaved { sessions } = stale_client
-            .request(
-                Uuid::nil(),
-                Uuid::nil(),
-                Command::SaveTaskState {
-                    projects: vec![project],
-                    live_session_ids: vec![session.id],
-                    sessions: vec![session],
-                },
-            )
             .unwrap()
         else {
             panic!("expected task-state save response");
         };
-        assert!(sessions.is_empty());
-        let ResponsePayload::TaskState { sessions, .. } = stale_client
+        sessions
+    }
+
+    fn visible_session_ids(client: &DaemonClient) -> Vec<Uuid> {
+        let ResponsePayload::TaskState { sessions, .. } = client
             .request(Uuid::nil(), Uuid::nil(), Command::LoadTaskState)
             .unwrap()
         else {
             panic!("expected task state");
         };
-        assert!(sessions.is_empty());
+        sessions.into_iter().map(|session| session.id).collect()
+    }
 
-        stale_client.shutdown();
-        server.join().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+    #[test]
+    fn stale_projection_cannot_resurrect_a_removed_session() {
+        with_deletion_clients(|writer, remover, project, store| {
+            let mut session = AgentSession::new(project.id, ProviderKind::DeerFlow);
+            let saved = save_projection(writer, &project, &session);
+            assert_eq!(saved[0].id, session.id);
+            assert!(!saved[0].has_started());
+            assert_eq!(visible_session_ids(remover), [session.id]);
+
+            // Only the writer has started the turn. The other client still sees
+            // a removable local draft when it wins the race against that save.
+            session.begin_turn("late first message");
+            assert!(matches!(
+                remover
+                    .request(session.id, Uuid::nil(), Command::RemoveSession)
+                    .unwrap(),
+                ResponsePayload::Ack
+            ));
+            assert!(save_projection(writer, &project, &session).is_empty());
+            assert!(visible_session_ids(writer).is_empty());
+            assert!(store.load().unwrap().sessions.is_empty());
+            let deletions = store.session_deletions().unwrap();
+            assert_eq!(deletions.len(), 1);
+            assert_eq!(deletions[0].session_id, session.id);
+            assert_eq!(deletions[0].stage, "completed");
+        });
+    }
+
+    #[test]
+    fn unverified_session_deletion_preserves_the_saved_transcript() {
+        with_deletion_clients(|writer, remover, project, store| {
+            let mut session = AgentSession::new(project.id, ProviderKind::DeerFlow);
+            session.begin_turn("persist me");
+            session.finish_active_turn(crate::model::TurnStatus::Completed);
+            let saved = save_projection(writer, &project, &session);
+            assert_eq!(saved[0].id, session.id);
+
+            let error = remover
+                .request(session.id, Uuid::nil(), Command::RemoveSession)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RpcError>().unwrap().diagnostic,
+                Some(waku_protocol::Diagnostic::SessionUnverified)
+            );
+            assert!(store.session_deletions().unwrap().is_empty());
+            assert_eq!(visible_session_ids(writer), [session.id]);
+            let mut stored = store.load().unwrap();
+            assert_eq!(stored.sessions.len(), 1);
+            let saved = &mut stored.sessions[0];
+            assert_eq!(saved.id, session.id);
+            store.hydrate(saved).unwrap();
+            assert_eq!(saved.messages[0].content, "persist me");
+            // A rejected delete must not leave an in-memory write fence either.
+            let saved = save_projection(writer, &project, &session);
+            assert_eq!(saved[0].id, session.id);
+        });
     }
 
     #[test]
