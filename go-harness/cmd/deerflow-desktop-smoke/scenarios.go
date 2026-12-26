@@ -512,6 +512,25 @@ func (s *smoke) run() {
 	need(containsID(a.rpc("session/list", obj{})["sessions"], "sessionId", original), "hot reload lost the original ACP session")
 	s.log("Model hot reload keeps the existing ACP connection usable", obj{})
 
+	// Exercise the native desktop settings channel, including the cross-
+	// provider alias and clearing the selection with an open ACP session.
+	need(object(saved["runtime"])["auxiliary_model"] == "", "unexpected default auxiliary model")
+	for _, choice := range []string{"smoke-alt", ""} {
+		changed = clone(saved)
+		object(changed["runtime"])["auxiliary_model"] = choice
+		applied = w.deerflow("save-and-apply", changed)
+		saved = object(applied["document"])
+		status = object(applied["status"])
+		need(status["hot_reloaded"] == true && str(status["apply_error"]) == "", "auxiliary-only change did not hot reload")
+		state = s.settled()
+		need(state["config_revision"] == saved["config_revision"] && object(saved["runtime"])["auxiliary_model"] == choice, "auxiliary selection did not round-trip")
+		fields := object(object(state["applied_settings"])["fields"])
+		need(object(fields["/runtime/auxiliary_model"])["value"] == choice, "daemon did not apply the auxiliary selection")
+		need(object(fields["/runtime/model_name"])["value"] == "smoke-local" && saved["default_model"] == "smoke-local", "auxiliary changed the main model")
+		need(containsID(a.rpc("session/list", obj{})["sessions"], "sessionId", original), "auxiliary change dropped ACP session")
+	}
+	s.log("Auxiliary selection and reset hot reload without changing the main model or ACP session", obj{})
+
 	// A non-model change still needs a restart. Exercise both paths so a
 	// dropped connection on reload cannot masquerade as a successful apply.
 	generation = state["applied_generation"]

@@ -22,6 +22,7 @@ pub(super) fn read(status: &Value) -> Vec<Row> {
     let mut rows = Vec::new();
     for (path, label, section, overview) in [
         ("/runtime/model_name", crate::i18n::label("deerflow.effective.model"), Section::Models, true),
+        ("/runtime/auxiliary_model", crate::i18n::label("deerflow.runtime.auxiliary_model"), Section::Runtime, false),
         (
             "/runtime/provider",
             crate::i18n::label("deerflow.effective.provider"),

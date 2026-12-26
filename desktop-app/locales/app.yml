@@ -3089,6 +3089,12 @@ deerflow.tools.denylist:
 deerflow.tools.denylist_hint:
   en: "One name per line. Blank or [] adds no restrictions."
 
+deerflow.runtime.auxiliary_model:
+  en: "Auxiliary model (optional)"
+deerflow.runtime.follow_main:
+  en: "Follow main model"
+deerflow.runtime.auxiliary_model_hint:
+  en: "Choose a fast, low-cost model for classification and memory extraction. A separate model also checks summaries for omissions and rewrites memory searches when needed. Its provider receives relevant conversation content and may charge for these calls."
 deerflow.runtime.override_model:
   en: "Override default chat model"
 deerflow.runtime.override_model_hint:
@@ -3443,7 +3449,7 @@ deerflow.groups.sources_hint:
 deerflow.groups.runtime:
   en: "Runtime and data"
 deerflow.groups.runtime_hint:
-  en: "Connections, timeouts, retention and extra instructions"
+  en: "Auxiliary model, connections, timeouts, retention and extra instructions"
 deerflow.groups.diagnostics:
   en: "Service and diagnostics"
 deerflow.groups.diagnostics_hint:

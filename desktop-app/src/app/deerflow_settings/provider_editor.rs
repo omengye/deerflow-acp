@@ -493,7 +493,10 @@ fn model_removal_guard(doc: &Value, model: &Value) -> Option<&'static str> {
     if doc["default_model"] == name {
         return Some(crate::i18n::label("deerflow.provider.default"));
     }
-    if doc["runtime"]["model_name"] == name || doc["runtime"]["permission_review_model"] == name {
+    if ["model_name", "auxiliary_model", "permission_review_model"]
+        .iter()
+        .any(|key| doc["runtime"][*key] == name)
+    {
         return Some(crate::i18n::label("deerflow.provider.in_runtime"));
     }
     if name != "inherit"
@@ -649,6 +652,11 @@ mod tests {
         assert_eq!(model_removal_guard(&doc, &doc["models"][0]), None);
         assert!(model_removal_guard(&doc, &doc["models"][1]).is_some());
         doc["runtime"]["permission_review_model"] = json!("");
+        assert_eq!(model_removal_guard(&doc, &doc["models"][1]), None);
+        doc["runtime"]["auxiliary_model"] = json!("judge");
+        assert!(model_removal_guard(&doc, &doc["models"][1]).is_some());
+        assert_eq!(model_removal_guard(&doc, &doc["models"][0]), None);
+        doc["runtime"]["auxiliary_model"] = json!("");
         assert_eq!(model_removal_guard(&doc, &doc["models"][1]), None);
     }
 

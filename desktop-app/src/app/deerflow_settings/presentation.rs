@@ -296,6 +296,12 @@ const SEARCH_TARGETS: &[SearchSeed] = &[
         "permission audit log 权限审核日志"
     ),
     target!(
+        "deerflow.runtime.auxiliary_model",
+        "/runtime/auxiliary_model",
+        Runtime,
+        "auxiliary model tool model gap pass query rewrite 辅助模型 轻量模型 摘要补漏 检索改写"
+    ),
+    target!(
         "deerflow.tools.review_model",
         "/runtime/permission_review_model",
         Tools,

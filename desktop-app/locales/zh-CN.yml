@@ -1535,6 +1535,9 @@ deerflow.tools.allowlist_hint: "每行一个名称；留空表示不限制，[] 
 deerflow.tools.denylist: "工具拒绝列表"
 deerflow.tools.denylist_hint: "每行一个名称；留空或 [] 表示不额外拒绝"
 
+deerflow.runtime.auxiliary_model: "辅助模型（可选）"
+deerflow.runtime.follow_main: "跟随主模型"
+deerflow.runtime.auxiliary_model_hint: "选择响应快、成本低的模型处理分类和记忆提取。选用独立模型后，系统会按需补全摘要和改写记忆检索词。该服务商会收到相关对话内容，可能产生额外费用。"
 deerflow.runtime.override_model: "覆盖默认聊天模型"
 deerflow.runtime.override_model_hint: "默认继承常用页的默认模型，也可单独指定；显式值优先"
 deerflow.runtime.max_connections: "最大连接数"
@@ -1724,7 +1727,7 @@ deerflow.groups.memory_hint: "注入、检索、作用域及已保存内容"
 deerflow.groups.sources: "技能来源"
 deerflow.groups.sources_hint: "托管目录、作用域与导出目录"
 deerflow.groups.runtime: "运行与数据"
-deerflow.groups.runtime_hint: "连接、超时、保留规则及附加指令"
+deerflow.groups.runtime_hint: "辅助模型、连接、超时、保留规则及附加指令"
 deerflow.groups.diagnostics: "服务与诊断"
 deerflow.groups.diagnostics_hint: "实际运行值、日志、启动与配置重读"
 

@@ -631,6 +631,7 @@ fn remap_model_references(document: &mut Value, names: &HashMap<String, String>)
     for path in [
         "/default_model",
         "/runtime/model_name",
+        "/runtime/auxiliary_model",
         "/runtime/permission_review_model",
     ] {
         if let Some(value) = document.pointer_mut(path) {
@@ -2251,6 +2252,12 @@ fn fields_for_section(state: &DeerFlowSettings, section: Section) -> Vec<Field> 
         Section::Runtime => {
             for (key, label, hint, kind) in [
                 (
+                    "auxiliary_model",
+                    crate::i18n::label("deerflow.runtime.auxiliary_model"),
+                    crate::i18n::label("deerflow.runtime.auxiliary_model_hint"),
+                    Kind::ConfiguredModelReference,
+                ),
+                (
                     "model_name",
                     crate::i18n::label("deerflow.runtime.override_model"),
                     crate::i18n::label("deerflow.runtime.override_model_hint"),
@@ -3208,7 +3215,7 @@ impl Waku {
                     .flex_col()
                     .gap(px(8.0))
                     .child(label)
-                    .child(default_model::DefaultModelPicker(cx.entity()));
+                    .child(default_model::ModelPicker(cx.entity(), path.clone()));
             }
             Kind::OptionalBool | Kind::ModelReference | Kind::InheritableConfiguredModelReference => {
                 let options: Vec<(Value, String)> = if matches!(field.kind, Kind::OptionalBool) {
@@ -3402,11 +3409,12 @@ mod tests {
     }
     #[test]
     fn model_rename_updates_references_without_changing_remote_model_ids() {
-        let mut doc = json!({"default_model":"old","runtime":{"model_name":"old","permission_review_model":"old"},"memory":{"model_name":null},"models":[{"name":"old","model":"old"}]});
+        let mut doc = json!({"default_model":"old","runtime":{"model_name":"old","auxiliary_model":"old","permission_review_model":"old"},"memory":{"model_name":null},"models":[{"name":"old","model":"old"}]});
         rename_model_references(&mut doc, "old", "new");
         assert_eq!(doc["default_model"], "new");
         assert_eq!(doc["runtime"]["model_name"], "new");
         assert_eq!(doc["runtime"]["permission_review_model"], "new");
+        assert_eq!(doc["runtime"]["auxiliary_model"], "new");
         assert_eq!(doc["models"][0]["model"], "old");
         assert!(doc["memory"]["model_name"].is_null());
         assert!(doc.get("skill_evolution").is_none());

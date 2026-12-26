@@ -2,8 +2,6 @@ use super::evolution::{ConfiguredModel, configured_models};
 use super::*;
 use gpui::RenderOnce;
 
-const PATH: &str = "/default_model";
-
 struct Choice<'a> {
     key: &'a str,
     model_id: &'a str,
@@ -71,15 +69,21 @@ fn supplier_groups(document: &Value) -> Vec<(String, Vec<Choice<'_>>)> {
 }
 
 #[derive(IntoElement)]
-pub(super) struct DefaultModelPicker(pub(super) Entity<Waku>);
+pub(super) struct ModelPicker(pub(super) Entity<Waku>, pub(super) String);
 
-impl RenderOnce for DefaultModelPicker {
+impl RenderOnce for ModelPicker {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let path = self.1;
+        let (prefix, clear_label, group_label) = if path == "/runtime/auxiliary_model" {
+            ("df-auxiliary", "deerflow.runtime.follow_main", "deerflow.runtime.auxiliary_model")
+        } else {
+            ("df-default", "deerflow.default_model.none", "deerflow.essentials.default_model")
+        };
         self.0.update(cx, |app, cx| {
             let state = &app.deerflow_settings;
             let document = state.draft.as_ref().unwrap_or(&Value::Null);
-            let current = document["default_model"].as_str().unwrap_or_default();
-            let disabled = !state.can_edit_field(PATH);
+            let current = document.pointer(&path).and_then(Value::as_str).unwrap_or_default();
+            let disabled = !state.can_edit_field(&path);
             let theme = Theme::current(cx);
             let mut rows = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
             let mut selected_detail = None;
@@ -102,7 +106,7 @@ impl RenderOnce for DefaultModelPicker {
                         tr!("deerflow.default_model.model_id", model = model.model_id)
                     };
                     let focus = window.use_keyed_state(
-                        SharedString::from(format!("df-default-focus-{key}")),
+                        SharedString::from(format!("{prefix}-focus-{key}")),
                         cx,
                         |_, cx| cx.focus_handle(),
                     );
@@ -114,7 +118,8 @@ impl RenderOnce for DefaultModelPicker {
                         selected_detail = Some(detail.clone());
                     }
                     let label = format!("{supplier} / {}", model.caption);
-                    let button_id = SharedString::from(format!("df-default-model-{key}"));
+                    let button_id = SharedString::from(format!("{prefix}-model-{key}"));
+                    let path = path.clone();
                     let button = df_button(
                         button_id.clone(),
                         div().min_w_0().truncate().child(model.caption),
@@ -122,7 +127,7 @@ impl RenderOnce for DefaultModelPicker {
                         selected,
                         theme,
                         cx,
-                        move |app, _, cx| app.deerflow_change(PATH, json!(key), cx),
+                        move |app, _, cx| app.deerflow_change(&path, json!(key), cx),
                     )
                     .debug_selector(|| button_id.to_string())
                     .track_focus(&focus)
@@ -154,18 +159,19 @@ impl RenderOnce for DefaultModelPicker {
                         .child(buttons),
                 );
             }
+            let clear_id = SharedString::from(format!("{prefix}-clear"));
             let clear = df_button(
-                "df-default-clear",
-                crate::i18n::label("deerflow.default_model.none"),
+                clear_id.clone(),
+                crate::i18n::label(clear_label),
                 disabled,
                 current.is_empty(),
                 theme,
                 cx,
-                |app, _, cx| app.deerflow_change(PATH, json!(""), cx),
+                move |app, _, cx| app.deerflow_change(&path, json!(""), cx),
             )
-            .debug_selector(|| "df-default-clear".into())
+            .debug_selector(|| clear_id.to_string())
             .role(gpui::Role::RadioButton)
-            .aria_label(crate::i18n::label("deerflow.default_model.none"))
+            .aria_label(crate::i18n::label(clear_label))
             .aria_toggled(current.is_empty().into());
             rows.child(
                 div()
@@ -187,9 +193,9 @@ impl RenderOnce for DefaultModelPicker {
                             .child(detail)
                     })),
             )
-            .id("df-default-picker")
+            .id(SharedString::from(format!("{prefix}-picker")))
             .role(gpui::Role::RadioGroup)
-            .aria_label(crate::i18n::label("deerflow.essentials.default_model"))
+            .aria_label(crate::i18n::label(group_label))
         })
     }
 }

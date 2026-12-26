@@ -404,6 +404,7 @@ fn expected_type(path: &str) -> Option<&'static str> {
         "/subagents/agents" | "/subagents/custom_agents" => Some("agent_map"),
         "/runtime/permission_rules" => Some("permission_rules"),
         "/runtime/model_name"
+        | "/runtime/auxiliary_model"
         | "/runtime/permission_mode"
         | "/runtime/permission_review_model"
         | "/runtime/memory_scope"
@@ -635,6 +636,21 @@ mod tests {
             fields.push(json!({"path":path,"type":kind,"apply":"restart","operations":["validate","save"],"hash":"tools-v1"}));
         }
         doc
+    }
+
+    #[test]
+    fn auxiliary_model_requires_a_matching_live_descriptor() {
+        let mut doc = document();
+        let path = "/runtime/auxiliary_model";
+        let old = json!({"running":true,"config_schema":doc["config_schema"]});
+        doc["runtime"]["auxiliary_model"] = json!("");
+        doc["config_schema"]["fields"].as_array_mut().unwrap().push(
+            json!({"path":path,"type":"string","apply":"restart","operations":["validate","save"],"hash":"aux-v1"}),
+        );
+        let status = json!({"running":true,"config_schema":doc["config_schema"]});
+        let caps = Capabilities::read(&doc, &status);
+        assert!(caps.allows(path) && caps.can_save(&doc));
+        assert!(!Capabilities::read(&doc, &old).allows(path));
     }
 
     #[test]
