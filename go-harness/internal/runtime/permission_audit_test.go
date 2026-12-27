@@ -259,12 +259,37 @@ func TestPermissionAuditMigrationPreservesOrderAndBatches(t *testing.T) {
 	}
 }
 
+func TestPermissionAuditRetentionCutoff(t *testing.T) {
+	ctx := t.Context()
+	s, req := newReviewRun(t, "retention cutoff")
+	policy := harness.PermissionAuditPolicy{}.Defaults()
+	now := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	cutoff := now.AddDate(0, 0, -policy.Days).UnixMilli()
+	for i, at := range []int64{cutoff - 1, cutoff, cutoff + 1} {
+		_, err := s.Store.db.ExecContext(ctx, `INSERT INTO harness_permission_audit_logs(run_id,call_id,at_ms,source,mode,tool,route) VALUES(?,?,?,'desktop','auto','read_file','builtin_safe')`, req.RunID, i, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := s.Store.PrunePermissionAudit(ctx, now, policy, false)
+	if err != nil || deleted != 1 {
+		t.Fatalf("pruned %d records, want 1: %v", deleted, err)
+	}
+	var first, last int64
+	err = s.Store.db.QueryRowContext(ctx, "SELECT min(at_ms), max(at_ms) FROM harness_permission_audit_logs WHERE run_id=?", req.RunID).Scan(&first, &last)
+	if err != nil || first != cutoff || last != cutoff+1 {
+		t.Fatalf("retained range [%d, %d], want [%d, %d]: %v", first, last, cutoff, cutoff+1, err)
+	}
+}
+
 func TestPermissionAuditMaintenanceStartsAndReloads(t *testing.T) {
 	ctx := t.Context()
 	s, req := newReviewRun(t, "maintenance")
 	policy := harness.PermissionAuditPolicy{}.Defaults()
+	// Keep each record halfway between the worker's rolling daily cutoffs.
+	newest := time.Now().UTC().Add(-12 * time.Hour)
 	for day := 0; day <= 8; day++ {
-		_, err := s.Store.db.ExecContext(ctx, `INSERT INTO harness_permission_audit_logs(run_id,call_id,at_ms,source,mode,tool,route) VALUES(?,?,?,'desktop','auto','read_file','builtin_safe')`, req.RunID, day, time.Now().Add(-time.Duration(24*day)*time.Hour).UnixMilli())
+		_, err := s.Store.db.ExecContext(ctx, `INSERT INTO harness_permission_audit_logs(run_id,call_id,at_ms,source,mode,tool,route) VALUES(?,?,?,'desktop','auto','read_file','builtin_safe')`, req.RunID, day, newest.AddDate(0, 0, -day).UnixMilli())
 		if err != nil {
 			t.Fatal(err)
 		}
