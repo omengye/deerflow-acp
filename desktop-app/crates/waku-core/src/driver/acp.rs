@@ -548,6 +548,15 @@ async fn run_sdk_connection(
                         let mut stream = stream_state.lock();
                         deerflow_tasks::receive_update(&mut stream,deerflow_tasks::EarlyUpdate::Lifecycle(notification.params().clone()),!prompt_requests.lock().is_empty(),&events)?;
                     }
+                    if notification.method() == "_deerflow/model/retry" {
+                        let params = notification.params();
+                        if let Some(session) = params["sessionId"].as_str()
+                            && prompt_requests.lock().accepts_user_input(session)
+                            && let Ok(retry) = serde_json::from_value(params["retry"].clone())
+                        {
+                            let _ = events.send(DriverEvent::ModelRetry(retry));
+                        }
+                    }
                     if notification.method() == "_deerflow/runtime/status_changed" {
                         // Attach queues an initial snapshot. Once attached, invalidations
                         // remain independent of prompt/replay output buffering.

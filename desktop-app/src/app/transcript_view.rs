@@ -1902,6 +1902,26 @@ impl Waku {
         // A parked turn is waiting on detached work, not working.
         let label = if session.is_some_and(|session| session.status == SessionStatus::Background) {
             tr!("transcript.waiting_background")
+        } else if let Some(retry) = self.selected_runtime().and_then(|r| r.model_retry.as_ref())
+            && let Some(seconds) = retry.seconds_left(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            )
+        {
+            let reason = if retry.status_code == 0 {
+                tr!("transcript.retry_network")
+            } else {
+                format!("HTTP {}", retry.status_code)
+            };
+            tr!(
+                "transcript.model_retry",
+                reason = reason,
+                attempt = retry.attempt,
+                limit = retry.limit,
+                seconds = seconds
+            )
         } else {
             tr!(
                 "transcript.working_for",

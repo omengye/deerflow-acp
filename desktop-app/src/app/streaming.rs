@@ -272,7 +272,24 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> bool {
         runtime.last_active_at = Instant::now();
+        if matches!(
+            &event,
+            DriverEvent::TurnStarted
+                | DriverEvent::TurnFinished { .. }
+                | DriverEvent::TurnCancelled
+                | DriverEvent::TurnParked
+                | DriverEvent::ProcessExited
+                | DriverEvent::Error(_)
+                | DriverEvent::LocalSessionAttachmentFailed(_)
+        ) {
+            runtime.model_retry = None;
+        }
         match event {
+            DriverEvent::ModelRetry(retry) => {
+                runtime.model_retry =
+                    (retry.attempt > 0 && self.accepts_turn_output(session_id)).then_some(retry);
+                cx.notify();
+            }
             DriverEvent::RuntimeEventCursorAdvanced(cursor) => {
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.runtime_event_cursor = Some(cursor);

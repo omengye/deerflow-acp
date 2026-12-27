@@ -569,6 +569,7 @@ pub(crate) async fn run(transport: impl ConnectTo<Client>, first_frame: Vec<u8>)
                     notice.method(),
                     "_deerflow/executions/updated"
                         | "_deerflow/runtime/status_changed"
+                        | "_deerflow/model/retry"
                         | "_deerflow/steering/target"
                         | "_deerflow/steering/updated"
                 ) {

@@ -965,6 +965,8 @@ common.copy_named: 复制%{name}
 transcript.worked: 已完成
 transcript.worked_for: 用时 %{duration}
 transcript.you_stopped_after: 你在工作 %{duration} 后停止了
+transcript.model_retry: "%{reason} · %{seconds} 秒后重试模型请求（%{attempt}/%{limit}）"
+transcript.retry_network: "连接中断"
 transcript.working_for: 工作中 · %{duration}
 transcript.thinking: 正在思考
 transcript.thought_for: 思考用时 %{duration}

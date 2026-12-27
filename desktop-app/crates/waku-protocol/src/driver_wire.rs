@@ -135,6 +135,7 @@ pub fn event_to_wire(event: DriverEvent) -> anyhow::Result<WireDriverEvent> {
         DriverEvent::ConversationCapability { supported } => {
             ("conversationCapability", json!({ "supported": supported }))
         }
+        DriverEvent::ModelRetry(retry) => ("modelRetry", serde_json::to_value(retry)?),
         DriverEvent::SteeringUpdated(update) => ("steeringUpdated", serde_json::to_value(update)?),
         DriverEvent::SteerAccepted { message } => ("steerAccepted", json!({ "message": message })),
         DriverEvent::SteerRejected { message, reason } => (
@@ -259,6 +260,7 @@ pub fn event_from_wire(event: WireDriverEvent) -> anyhow::Result<DriverEvent> {
         "conversationCapability" => DriverEvent::ConversationCapability {
             supported: payload["supported"].as_bool().unwrap_or(false),
         },
+        "modelRetry" => DriverEvent::ModelRetry(serde_json::from_value(payload)?),
         "steeringUpdated" => DriverEvent::SteeringUpdated(serde_json::from_value(payload)?),
         "steerAccepted" => {
             let steer: AcceptedSteerWire = serde_json::from_value(payload)?;
@@ -382,6 +384,33 @@ struct TurnFinishedWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_retry_wire_and_expiry() {
+        let event = DriverEvent::ModelRetry(crate::model::ModelRetry {
+            attempt: 2,
+            limit: 6,
+            status_code: 503,
+            retry_at_ms: 10_300,
+        });
+        let wire = event_to_wire(event).unwrap();
+        assert_eq!(wire.kind, "modelRetry");
+        assert_eq!(wire.payload["retryAtMs"], 10_300);
+        let DriverEvent::ModelRetry(mut retry) = event_from_wire(wire).unwrap() else {
+            panic!("retry event changed type")
+        };
+        assert_eq!(retry.status_code, 503);
+        assert_eq!(retry.seconds_left(8000), Some(3));
+        assert_eq!(retry.seconds_left(10_300), None);
+        assert_eq!(retry.seconds_left(10_299), Some(1));
+        retry.attempt = 0;
+        assert_eq!(retry.seconds_left(8000), None);
+        retry.attempt = 7;
+        assert_eq!(retry.seconds_left(8000), None);
+        retry.attempt = 1;
+        retry.retry_at_ms = u64::MAX;
+        assert_eq!(retry.seconds_left(0), None);
+    }
 
     #[test]
     fn acp_patches_preserve_legacy_delta_payloads() {

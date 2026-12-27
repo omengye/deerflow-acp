@@ -1992,6 +1992,7 @@ impl Waku {
             session_id,
             SessionRuntime {
                 driver: prepared.handle,
+                model_retry: None,
                 steering_run_id: None,
                 options_generation: 0,
                 deerflow_options_pending: false,
@@ -2797,6 +2798,7 @@ impl Waku {
                         | DriverEvent::SteerRejected { .. }
                         | DriverEvent::SteeringCapability { .. }
                         | DriverEvent::ConversationCapability { .. }
+                        | DriverEvent::ModelRetry(_)
                         | DriverEvent::SteeringUpdated(_)
                         | DriverEvent::TurnFinished { .. } | DriverEvent::TurnCancelled
                         | DriverEvent::Diagnostic(_)

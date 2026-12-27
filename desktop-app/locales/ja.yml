@@ -1026,6 +1026,8 @@ common.copy_named: "%{name} をコピー"
 transcript.worked: 完了
 transcript.worked_for: 作業時間 %{duration}
 transcript.you_stopped_after: "%{duration} 後にタスクを停止しました"
+transcript.model_retry: "%{reason} · %{seconds} 秒後にモデルに再試行（%{attempt}/%{limit}）"
+transcript.retry_network: "接続が中断されました"
 transcript.working_for: 作業中 · %{duration}
 transcript.thinking: 思考中
 transcript.thought_for: 思考時間 %{duration}

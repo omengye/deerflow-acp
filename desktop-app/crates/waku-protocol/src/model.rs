@@ -1935,6 +1935,24 @@ impl ActivityKind {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModelRetry {
+    pub attempt: u32,
+    pub limit: u32,
+    pub status_code: u16,
+    pub retry_at_ms: u64,
+}
+
+impl ModelRetry {
+    // Expiry also protects clients replaying a stale notification after reconnect.
+    pub fn seconds_left(&self, now_ms: u64) -> Option<u64> {
+        let wait = self.retry_at_ms.saturating_sub(now_ms);
+        (self.attempt > 0 && self.attempt <= self.limit && (1..=61_000).contains(&wait))
+            .then(|| wait.div_ceil(1000))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SteeringUpdate {
     pub request_id: String,
     pub run_id: String,
@@ -2051,6 +2069,7 @@ pub enum DriverEvent {
     ConversationCapability {
         supported: bool,
     },
+    ModelRetry(ModelRetry),
     SteeringUpdated(SteeringUpdate),
     SteerAccepted {
         message: String,

@@ -106,14 +106,20 @@ func (s *smoke) runHotMCP() {
 	marker, _ := s.fake.plan("__desktop_mcp_record__", obj{"value": "hot MCP succeeded"})
 	s.prompt(session, runtime, marker)
 	approvals := 0
-	failure := w.event(runtime, "error", nil, func(p obj) {
+	var pendingEvents []obj
+	beforeRevocation := read(effect)
+	failure := w.event(runtime, "error", &pendingEvents, func(p obj) {
 		approvals++
 		// Save removal while the original turn is waiting for approval.
 		save([]any{other})
 		s.respond(session, runtime, p, "allow_once")
 	})
-	need(approvals == 1 && read(effect) != "hot MCP succeeded", "revoked MCP executed after approval")
-	need(strings.Contains(str(failure), "MCP resources are unavailable") && object(w.event(runtime, "turnFinished", nil, nil))["success"] == false, "revocation did not report a fenced call: %v", failure)
+	// The wire error carries localized display text. Assert the typed
+	// diagnostic and the terminal outcome independently of the UI locale.
+	diagnostic, _ := pendingEvents[len(pendingEvents)-1]["diagnostic"].(obj)
+	need(diagnostic["code"] == "resources_waiting" && strings.TrimSpace(str(failure)) != "", "revocation did not report a fenced call: %v %v", diagnostic, failure)
+	need(object(w.event(runtime, "turnFinished", nil, nil))["success"] == false, "revoked MCP unexpectedly completed")
+	need(approvals == 1 && read(effect) == beforeRevocation, "revoked MCP executed after approval")
 	// Rebinding owns a new per-session set. Merely reading saved catalog
 	// summaries after the edit does not launch the surviving program.
 	probe("After removing only the first desktop MCP", false, false)

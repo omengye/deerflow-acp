@@ -960,6 +960,7 @@ struct SessionRuntime {
     pending_local_prompt: Option<(Uuid, Uuid, u64)>,
     pending_local_permission: Option<SentPermission>,
     local_cancel_generation: Option<u64>,
+    model_retry: Option<waku_protocol::model::ModelRetry>,
     steering_run_id: Option<String>,
     stream_phase: Option<StreamPhase>,
     /// The parked-turn notification has fired for the turn in flight, so a

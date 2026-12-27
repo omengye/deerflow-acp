@@ -1995,6 +1995,10 @@ transcript.worked_for:
   en: Worked for %{duration}
 transcript.you_stopped_after:
   en: You stopped after %{duration}
+transcript.model_retry:
+  en: "%{reason} · Model retry %{attempt}/%{limit} in %{seconds}s"
+transcript.retry_network:
+  en: "Connection interrupted"
 transcript.working_for:
   en: Working for %{duration}
 transcript.thinking:

@@ -129,9 +129,18 @@ func (s *smoke) runRateLimits() {
 	s.prompt(session, runtime, marker+": write the fixture once and report completion.")
 	events, finished := s.waku.rateLimitTurn(runtime)
 	need(finished["success"] == true, "429 recovery turn failed: %v", finished)
+	var retryStates []string
 	for _, event := range events {
+		if event["kind"] == "modelRetry" {
+			payload := object(event["payload"])
+			retryStates = append(retryStates, fmt.Sprint(payload["attempt"]))
+			if fmt.Sprint(payload["attempt"]) != "0" {
+				need(fmt.Sprint(payload["statusCode"]) == "429" && fmt.Sprint(payload["limit"]) == "3", "unexpected retry status: %v", payload)
+			}
+		}
 		need(event["kind"] != "error", "recoverable 429 leaked an error into the desktop: %v", event)
 	}
+	need(strings.Join(retryStates, ",") == "1,0,2,0,3,0", "missing retry or clear: %v", retryStates)
 	requests := s.fake.since(start)
 	need(len(requests) == 5, "tool plus retried model boundary made %d total requests, expected 5", len(requests))
 	for _, request := range requests[1:] {
