@@ -243,7 +243,9 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 		// concurrency slot; the next actual request acquires its own slot.
 		work, finish, waitErr := m.io.begin(ctx)
 		if waitErr == nil {
+			m.showRetry(work, err, retries, limit, delay)
 			waitErr = waitModelRateLimit(work, delay)
+			m.showRetry(context.WithoutCancel(work), nil, 0, 0, 0)
 			finish()
 		}
 		if waitErr != nil {
@@ -254,6 +256,27 @@ func retryRejectedModel[T any](ctx context.Context, m *trackedModel, call func(c
 			return zero, waitErr
 		}
 	}
+}
+
+func (m *trackedModel) showRetry(ctx context.Context, cause error, attempt, limit int, delay time.Duration) {
+	if m.role || m.sink == nil || !m.nativeEndpoint || IsDelegatedToolContext(ctx) {
+		return
+	}
+	update := &harness.ModelRetry{}
+	if attempt > 0 {
+		update.Attempt, update.Limit, update.RetryAtMs = attempt, limit, time.Now().Add(delay).UnixMilli()
+		var api *openaiapi.APIError
+		var request *openaisdk.RequestError
+		switch {
+		case errors.As(cause, &api):
+			update.StatusCode = api.HTTPStatusCode
+		case errors.As(cause, &request):
+			update.StatusCode = request.HTTPStatusCode
+		case errors.Is(cause, harness.ErrModelRateLimited):
+			update.StatusCode = 429
+		}
+	}
+	_ = m.sink.emit(ctx, harness.RunEvent{Kind: "model_retry", ModelRetry: update})
 }
 
 func waitModelRateLimit(ctx context.Context, delay time.Duration) error {

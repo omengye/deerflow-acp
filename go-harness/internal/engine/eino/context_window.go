@@ -158,6 +158,7 @@ func estimateContextBreakdown(messages []*schema.Message, tools []*schema.ToolIn
 }
 
 type contextSnapshot struct {
+	effectiveWindow     int
 	breakdown           harness.ContextBreakdown
 	compactionThreshold int64
 	outputReserve       int64

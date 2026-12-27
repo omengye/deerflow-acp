@@ -128,7 +128,16 @@ type PermissionTrace struct {
 	Route, RuleID string
 }
 
+// ModelRetry is a transient foreground activity. An empty value clears it.
+type ModelRetry struct {
+	Attempt    int   `json:"attempt"`
+	Limit      int   `json:"limit"`
+	StatusCode int   `json:"statusCode"`
+	RetryAtMs  int64 `json:"retryAtMs"`
+}
+
 type RunEvent struct {
+	ModelRetry      *ModelRetry      `json:"-"`
 	PermissionTrace *PermissionTrace `json:"-"`
 	Sequence        int64            `json:"sequence,omitempty"`
 	SessionID       string           `json:"sessionId"`

@@ -173,6 +173,7 @@ func relayMappedStream[T any](source *schema.StreamReader[T], finish func(), onC
 }
 
 type modelLifecycle struct {
+	window       *windowObservation
 	stablePrefix string
 	adk.BaseChatModelAgentMiddleware
 	outputLimits        harness.ModelOutputLimits
@@ -193,10 +194,11 @@ type modelLifecycle struct {
 }
 
 func (m *modelLifecycle) WrapModel(_ context.Context, inner model.BaseModel[*schema.Message], _ *adk.ModelContext) (model.BaseModel[*schema.Message], error) {
-	return &trackedModel{stablePrefix: m.stablePrefix, inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, compactionThreshold: m.compactionThreshold, isMCPTool: m.isMCPTool, contextCapture: m.contextCapture, breaker: m.breaker, circuitKey: m.circuitKey, modelName: m.modelName, outputLimits: m.outputLimits}, nil
+	return &trackedModel{window: m.window, stablePrefix: m.stablePrefix, inner: inner, nativeEndpoint: true, io: m.io, budget: m.budget, sink: m.sink, media: m.media, settings: m.settings, tuning: m.tuning, role: m.role, contextWindow: m.contextWindow, compactionThreshold: m.compactionThreshold, isMCPTool: m.isMCPTool, contextCapture: m.contextCapture, breaker: m.breaker, circuitKey: m.circuitKey, modelName: m.modelName, outputLimits: m.outputLimits}, nil
 }
 
 type trackedModel struct {
+	window              *windowObservation
 	purpose             string
 	stablePrefix        string
 	permissionReview    bool
@@ -237,6 +239,7 @@ func (m *trackedModel) captureContextBreakdown(ctx context.Context, input []*sch
 		scale = 0
 	}
 	m.contextCapture.record(contextSnapshot{
+		effectiveWindow:     m.contextWindow,
 		breakdown:           breakdown,
 		compactionThreshold: m.compactionThreshold,
 		outputReserve:       contextOutputReserve(m.contextWindow, limit),
@@ -525,6 +528,9 @@ func (m *trackedModel) settle(ctx context.Context, r *modelReservation, complete
 	if err != nil {
 		m.io.recordError(err)
 		return err
+	}
+	if ctx.Err() == nil && m.window != nil {
+		m.window.record(cleanup, r, complete, cause)
 	}
 	if err = m.sink.emit(cleanup, harness.RunEvent{Kind: "usage", Usage: &u}); err != nil {
 		m.io.recordError(err)

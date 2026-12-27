@@ -8,10 +8,11 @@ type Goal struct {
 	Status    string `json:"status"`
 }
 type GoalEvaluation struct {
-	Status   string   `json:"status"`
-	Reason   string   `json:"reason"`
-	Evidence []string `json:"evidence"`
-	Next     string   `json:"next,omitempty"`
+	Checks   []GoalCheck `json:"checks,omitempty"`
+	Status   string      `json:"status"`
+	Reason   string      `json:"reason"`
+	Evidence []string    `json:"evidence"`
+	Next     string      `json:"next,omitempty"`
 }
 type GoalAttempt struct {
 	Goal          Goal   `json:"goal"`

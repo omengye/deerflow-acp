@@ -148,6 +148,12 @@ func (a *executionAttempt) publish(emit harness.EventHandler) harness.EventHandl
 			return a.eventErr
 		}
 		e.SessionID, e.RunID = a.lease.Scope.SessionID, a.lease.Scope.MemberID
+		if e.Kind == "model_retry" {
+			if emit != nil {
+				_ = emit(ctx, e)
+			}
+			return nil
+		}
 		if e.Kind == "tool_execute" {
 			if err := ctx.Err(); err != nil {
 				return err

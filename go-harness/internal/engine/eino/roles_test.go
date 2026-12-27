@@ -30,6 +30,7 @@ func TestConfiguredRoleUsesOwnModelAndRestrictedTools(t *testing.T) {
 		wantRead bool
 	}{
 		{"selected", []string{"read_workspace"}, nil, true},
+		{"handoff", []string{}, nil, false},
 		{"empty", []string{}, nil, false},
 		{"host-denied", []string{"read_workspace"}, []string{"read_workspace"}, false},
 	} {
@@ -75,6 +76,12 @@ func TestConfiguredRoleUsesOwnModelAndRestrictedTools(t *testing.T) {
 				call := childCalls.Add(1)
 				delta := map[string]any{"role": "assistant", "content": "child complete"}
 				finish := "stop"
+				if tc.name == "handoff" {
+					if !strings.Contains(text.String(), "CHILD_LIMIT") || !strings.Contains(text.String(), "verify-only") {
+						t.Error("missing child handoff")
+					}
+					delta["content"] = `{"status":"completed","summary":"child complete","evidenceRefs":["r1"],"remainingIssues":[]}`
+				}
 				if call == 1 && tc.wantRead {
 					delta = map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"index": 0, "id": "child-read", "type": "function", "function": map[string]string{"name": "read_workspace", "arguments": "{}"}}}}
 					finish = "tool_calls"
@@ -87,11 +94,18 @@ func TestConfiguredRoleUsesOwnModelAndRestrictedTools(t *testing.T) {
 			defer provider.Close()
 			parent := &scriptedModel{stream: func(_ context.Context, call int, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
 				if call == 0 {
-					return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "delegate-role", Type: "function", Function: schema.FunctionCall{Name: "task", Arguments: `{"subagent_type":"researcher","prompt":"CHILD_PUBLIC_TASK","description":"read evidence"}`}}}}}), nil
+					args := `{"subagent_type":"researcher","prompt":"CHILD_PUBLIC_TASK","description":"read evidence"}`
+					if tc.name == "handoff" {
+						args = args[:len(args)-1] + `,"handoff":{"goal":"inspect","constraints":["CHILD_LIMIT"],"acceptanceCriteria":["verify-only"]}}`
+					}
+					return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: "delegate-role", Type: "function", Function: schema.FunctionCall{Name: "task", Arguments: args}}}}}), nil
 				}
 				found := false
 				for _, m := range input {
 					if m.Role == schema.Tool && strings.Contains(m.Content, "child complete") {
+						if tc.name == "handoff" && !strings.Contains(m.Content, `"evidenceRefs":["r1"]`) {
+							t.Error("missing report")
+						}
 						found = true
 					}
 				}

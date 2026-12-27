@@ -69,6 +69,8 @@ type Authorizer interface {
 
 type Attempt struct {
 	Agent adk.ResumableAgent
+	// StructuredReport is set only by a validated, approved handoff.
+	StructuredReport bool
 	// JoinAndClose must not return nil until all providers, tools and process
 	// cleanup have joined. It must be safe even after Run/Resume fails.
 	JoinAndClose func(context.Context) error

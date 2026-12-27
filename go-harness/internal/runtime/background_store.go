@@ -155,18 +155,23 @@ func (s BackgroundExecutionSpec) Contract() (string, error) {
 		}
 	}
 	var arguments struct {
-		Instruction    string `json:"instruction"`
-		Description    string `json:"description,omitempty"`
-		ChildSessionID string `json:"childSessionId,omitempty"`
-		Role           string `json:"role,omitempty"`
-		ExternalAgent  string `json:"externalAgent,omitempty"`
-		FollowupTaskID string `json:"followupTaskId,omitempty"`
-		Worktree       bool   `json:"worktree,omitempty"`
+		Handoff        *harness.Delegation `json:"handoff,omitempty"`
+		Instruction    string              `json:"instruction"`
+		Description    string              `json:"description,omitempty"`
+		ChildSessionID string              `json:"childSessionId,omitempty"`
+		Role           string              `json:"role,omitempty"`
+		ExternalAgent  string              `json:"externalAgent,omitempty"`
+		FollowupTaskID string              `json:"followupTaskId,omitempty"`
+		Worktree       bool                `json:"worktree,omitempty"`
 	}
 	decoder := json.NewDecoder(bytes.NewBufferString(s.OriginArguments))
 	decoder.DisallowUnknownFields()
 	var trailing any
-	if decoder.Decode(&arguments) != nil || decoder.Decode(&trailing) != io.EOF || arguments.Instruction != s.Input[0].Text {
+	if decoder.Decode(&arguments) != nil || decoder.Decode(&trailing) != io.EOF {
+		return "", harness.ErrInvalidInput
+	}
+	expected, err := arguments.Handoff.Instruction(arguments.Instruction)
+	if err != nil || expected != s.Input[0].Text {
 		return "", fmt.Errorf("%w: background input differs from approved instruction", harness.ErrInvalidInput)
 	}
 	if s.Role == nil && arguments.Role != "" {

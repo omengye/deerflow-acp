@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 	if err = migrateWorkspaceApprovals(ctx, db); err != nil {
 		return nil, err
 	}
+	if err = migrateWindowBounds(ctx, db); err != nil {
+		return nil, err
+	}
 	if err = migrateGoals(ctx, db); err != nil {
 		return nil, err
 	}

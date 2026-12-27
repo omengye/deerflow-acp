@@ -67,6 +67,7 @@ type Config struct {
 	// secret markers in workspace writes. Masking uses every open vault.
 	Secrets          *secrets.Vault
 	TaskContextStore harness.TaskContextStore
+	WindowStore      harness.WindowStore
 	GoalStore        harness.GoalStore
 	GoalAutoContinue bool
 	Compaction       harness.CompactionConfig
@@ -772,7 +773,11 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, resumeID s
 	if selectedModel == "" {
 		selectedModel = snap.Model
 	}
-	if size := snap.ContextWindows[selectedModel]; size > 0 && lastRootUsage != nil {
+	size := snap.ContextWindows[selectedModel]
+	if captured, ok := prepared.contextCapture.snapshot(); ok && captured.effectiveWindow > 0 {
+		size = captured.effectiveWindow
+	}
+	if size > 0 && lastRootUsage != nil {
 		used := lastRootUsage.InputTokens + lastRootUsage.OutputTokens
 		contextUsage := &harness.ContextUsage{Size: int64(size), Used: used}
 		if captured, ok := prepared.contextCapture.snapshot(); ok {

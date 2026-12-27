@@ -395,11 +395,12 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		handlers = append(handlers, sealer)
 	}
 	handlers = append(append(handlers, e.config.Handlers...), extensions.Handlers...)
+	windowSize, windowMonitor := e.effectiveWindow(ctx, snap, selectedModel)
 	circuitKey := providerCircuitKey(snap, selectedModel)
 	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil || extensions.BindToolModel != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: windowSize, outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		if extensions.BindToolModel != nil {
 			extensions.BindToolModel(e.auxiliary(ctx, snap, metered, "classification"))
 		}
@@ -427,8 +428,8 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if e.config.Compaction.Enabled {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
-		effectiveCompaction := windowCompaction(e.config.Compaction, snap.ContextWindows[selectedModel], snap.ModelOutputLimits[selectedModel].Effective())
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: compactionTuningWith(snap, selectedModel), contextWindow: windowSize, outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
+		effectiveCompaction := windowCompaction(e.config.Compaction, windowSize, snap.ModelOutputLimits[selectedModel].Effective())
 		compactionThreshold = int64(effectiveCompaction.ContextTokens)
 		summary, route := e.summaryModels(ctx, snap, metered)
 		compaction, err = newCompactionMiddleware(ctx, effectiveCompaction, summary, route)
@@ -454,7 +455,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		return false
 	}
 	instruction, prefix := agentInstruction(ctx, e.config.Instruction, extensions.InstructionAppend+extensions.ForegroundInstructionAppend, media)
-	handlers = append(handlers, &steeringHistory{}, newProtocolHistory(snap, selectedModel, req.Session.ID), &outputContinuationHistory{}, &modelLifecycle{stablePrefix: prefix, settings: top.ModelSettings, io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
+	handlers = append(handlers, &steeringHistory{}, newProtocolHistory(snap, selectedModel, req.Session.ID), &outputContinuationHistory{}, &modelLifecycle{window: windowMonitor, stablePrefix: prefix, settings: top.ModelSettings, io: ioLifecycle, budget: b, sink: sink, media: media, tuning: tuning, contextWindow: windowSize, compactionThreshold: compactionThreshold, isMCPTool: isMCPTool, contextCapture: p.contextCapture, breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel, outputLimits: snap.ModelOutputLimits[selectedModel]}, mw)
 	delegationEnabled := !req.Session.TeamControlled() && !snap.DisableSubAgent && e.config.ToolPolicy.Allows("task") && !(req.Session.ConfigVersion > 0 && !req.Session.Subagents)
 	var children []adk.Agent
 	if snap.Roles != nil && delegationEnabled {
@@ -467,7 +468,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	if goal != nil {
 		privateMedia := *media
 		privateMedia.importer, privateMedia.publish = nil, nil
-		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: snap.ContextWindows[selectedModel], outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
+		metered := &trackedModel{inner: chatModel, io: ioLifecycle, budget: b, sink: sink, media: &privateMedia, tuning: tuning, contextWindow: windowSize, outputLimits: snap.ModelOutputLimits[selectedModel], breaker: e.breaker, circuitKey: circuitKey, modelName: selectedModel}
 		retryPolicy = goalRetryPolicy(retryPolicy, e.config.GoalStore, req, goal, metered, e.config.GoalAutoContinue, sink)
 	} else if !req.Session.TeamControlled() && req.Session.Mode != "plan" && !req.Session.IsReadOnly() && (req.RootBudgetID == "" || req.RootBudgetID == req.RunID) {
 		retryPolicy = actionRetryPolicy(retryPolicy, b)

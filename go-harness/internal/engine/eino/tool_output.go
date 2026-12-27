@@ -99,6 +99,16 @@ func (m *toolMiddleware) modelToolOutput(ctx context.Context, output string, nam
 	for tail > 0 && tail < len(output) && !utf8.RuneStart(output[len(output)-tail]) {
 		tail--
 	}
+	var excerpt string
+	if len(names) > 0 && names[0] == "execute" {
+		excerpt = commandExcerpt(output, head*2/3)
+		if excerpt != "" {
+			head -= len(excerpt)
+			for head > 0 && !utf8.RuneStart(output[head]) {
+				head--
+			}
+		}
+	}
 	visible := fmt.Sprintf("[0,%d)", len(output))
 	if head+tail < len(output) {
 		visible = fmt.Sprintf("[0,%d) + [%d,%d)", head, len(output)-tail, len(output))
@@ -107,8 +117,18 @@ func (m *toolMiddleware) modelToolOutput(ctx context.Context, output string, nam
 	if len(names) > 0 {
 		extent = sourceExtent(names[0], output)
 	}
+	if excerpt != "" {
+		visible += " plus partial command excerpts"
+	}
 	marker = strings.TrimSuffix(marker, "]") + " Source extent " + extent + "; coverage " + visible + "]"
-	return marker + "\n" + previewToolOutput(output, head, tail), nil
+	if len(names) > 0 && (names[0] == "execute" || names[0] == "bash") && !failedToolObservation(output) {
+		marker = strings.TrimSuffix(marker, "]") + "; commandDigest=" + commandFingerprint(output) + "]"
+	}
+	preview := previewToolOutput(output, head, tail)
+	if excerpt != "" {
+		preview += "\n" + excerpt
+	}
+	return marker + "\n" + preview, nil
 }
 
 func previewToolOutput(output string, head, tail int) string {

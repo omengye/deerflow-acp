@@ -697,6 +697,13 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 	}
 	var update map[string]any
 	switch e.Kind {
+	case "model_retry":
+		if e.ModelRetry == nil || ctx.Value(replayUpdateKey{}) != nil {
+			return nil
+		}
+		// Optional, non-persistent UI notification. It never gates execution.
+		_ = a.peer.NotifyAsync(ctx, "_deerflow/model/retry", map[string]any{"sessionId": e.SessionID, "runId": e.RunID, "retry": e.ModelRetry})
+		return nil
 	case "steering_updated":
 		if e.Steering == nil {
 			return nil

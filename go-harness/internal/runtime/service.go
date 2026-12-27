@@ -62,14 +62,14 @@ type Service struct {
 	PrepareContinuationResources func(context.Context, string, string, string, string) (context.Context, func(), error)
 	// SessionCleanup runs after a successful durable session purge while the
 	// coordinator still holds its deletion fence.
-	SessionCleanup func(string) error
-	Assets         *assets.Store
-	Media          harness.MediaConfig
-	Memory         *memory.Store
-	MemoryAsync    bool
-	MemoryUserID   string
-	MemoryGlobalID string
-	runQueue       *runQueue
+	SessionCleanup            func(string) error
+	Assets                    *assets.Store
+	Media                     harness.MediaConfig
+	Memory                    *memory.Store
+	MemoryAsync               bool
+	MemoryUserID              string
+	MemoryGlobalID            string
+	runQueue                  *runQueue
 	mu                        sync.Mutex
 	approvalCommandsRecovered atomic.Bool
 	decisions                 map[permissionKey]permissionChoice
@@ -509,6 +509,12 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		eventMu.Lock()
 		defer eventMu.Unlock()
 		e.SessionID, e.RunID = id, req.RunID
+		if e.Kind == "model_retry" {
+			if emit != nil {
+				_ = emit(eventCtx, e)
+			}
+			return nil
+		}
 		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(eventCtx), 10*time.Second)
 		defer cancel()
 		e, err := s.Store.Append(persistCtx, e, s.Assets)

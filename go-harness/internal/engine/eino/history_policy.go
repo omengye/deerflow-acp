@@ -53,6 +53,7 @@ func readCoverage(text string, removed bool, name string) string {
 		}
 		if _, rest, ok := strings.Cut(line, "; coverage "); ok {
 			visible, _, _ = strings.Cut(rest, "]")
+			visible, _, _ = strings.Cut(visible, "; commandDigest=")
 		}
 		if strings.Contains(line, "keeps only") {
 			snapshot += "(partial)"

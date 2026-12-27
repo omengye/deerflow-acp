@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -65,16 +66,47 @@ func (s *Store) GoalForRun(ctx context.Context, req harness.RunRequest) (*harnes
 	return &a, nil
 }
 
+// GoalReceipts intentionally excludes command text and results. Only the
+// current run's visible model observations may supply text to the evaluator.
+func (s *Store) GoalReceipts(ctx context.Context, req harness.RunRequest) (map[string]harness.ToolReceipt, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT tool_call_id, state,
+ coalesce(json_extract(receipt,'$.toolName'),''), coalesce(json_extract(receipt,'$.argumentsDigest'),''),
+ coalesce(json_extract(receipt,'$.agentRecoverable'),0), coalesce(json_extract(receipt,'$.failureCode'),''),
+ coalesce(json_extract(receipt,'$.error'),'')<>'', coalesce(json_extract(receipt,'$.createdAt'),''),
+ coalesce(json_extract(receipt,'$.updatedAt'),'') FROM harness_tool_receipts WHERE session_id=? AND run_id=?`, req.Session.ID, req.RunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]harness.ToolReceipt)
+	for rows.Next() {
+		var r harness.ToolReceipt
+		var failed bool
+		var created, updated string
+		if err := rows.Scan(&r.ToolCallID, &r.State, &r.ToolName, &r.ArgumentsDigest, &r.AgentRecoverable, &r.FailureCode, &failed, &created, &updated); err != nil {
+			return nil, err
+		}
+		if failed {
+			r.Error = "failed"
+		}
+		r.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		r.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+		out[r.ToolCallID] = r
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) RecordGoalEvaluation(ctx context.Context, req harness.RunRequest, a harness.GoalAttempt, evaluation harness.GoalEvaluation, progress string, continued bool) error {
 	// A processed tool error may precede a successful repair. Preserve the
 	// failure's receipt while allowing the agent to evaluate later evidence.
 	// Unfinished calls and errors never delivered as ToolResults still block.
 	if continued || evaluation.Status == "achieved" {
-		var blocked bool
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_tool_receipts WHERE run_id=? AND (state IN ('pending','started') OR (COALESCE(json_extract(receipt,'$.agentRecoverable'),0)=0 AND (state IN ('uncertain','failed','not_executed') OR COALESCE(json_extract(receipt,'$.error'),'')<>''))))`, req.RunID).Scan(&blocked); err != nil {
+		receipts, err := s.GoalReceipts(ctx, req)
+		if err != nil {
 			return err
 		}
-		if blocked {
+		if !harness.ValidGoalChecks(harness.GoalCriteria(a.Goal.Objective), evaluation, func(id string) bool { return receipts[id].CanVerifyGoal() }) ||
+			!harness.GoalRecoveryVerified(receipts, evaluation) {
 			return fmt.Errorf("%w: goal evaluation cannot override incomplete or failed tool receipts", harness.ErrReconciliationRequired)
 		}
 	}
@@ -104,7 +136,7 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 		return false, nil
 	}
 	text := strings.TrimSpace(input[0].Text)
-	if text != "/goal" && !strings.HasPrefix(text, "/goal ") {
+	if text != "/goal" && !strings.HasPrefix(text, "/goal ") && !strings.HasPrefix(text, "/goal\n") && !strings.HasPrefix(text, "/goal\r\n") {
 		return false, nil
 	}
 	arg := strings.TrimSpace(strings.TrimPrefix(text, "/goal"))
@@ -114,6 +146,9 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 		}
 		if !utf8.ValidString(arg) || len(arg) > 8192 {
 			return true, fmt.Errorf("%w: goal must be UTF-8 and at most 8192 bytes", harness.ErrInvalidInput)
+		}
+		if len(harness.GoalCriteria(arg)) > harness.MaxAcceptanceCriteria {
+			return true, fmt.Errorf("%w: at most %d goal checks", harness.ErrInvalidInput, harness.MaxAcceptanceCriteria)
 		}
 	}
 	var runID string
@@ -155,6 +190,12 @@ func (s *Service) goalCommand(ctx context.Context, id string, input []harness.Co
 	message := "No active goal. Use /goal <objective> to set one; /goal clear to remove it."
 	if g != nil {
 		message = fmt.Sprintf("Goal (%s): %s\nThe next prompt will use this objective. Evaluation is evidence-based but not a correctness guarantee; normal permission and budget limits still apply.", g.Status, g.Objective)
+		if items := harness.GoalCriteria(g.Objective); len(items) > 0 {
+			message += "\nAcceptance checks require verified tool results:"
+			for _, item := range items {
+				message += "\n" + item.ID + " " + item.Text
+			}
+		}
 	}
 	e, err := s.Store.Append(ctx, harness.RunEvent{SessionID: id, RunID: runID, Kind: "text_delta", Text: message}, nil)
 	if err == nil && emit != nil {

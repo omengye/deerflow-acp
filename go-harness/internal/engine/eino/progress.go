@@ -19,11 +19,15 @@ import (
 const progressStateKey = "deerflow_progress_v1"
 
 type progressState struct {
-	Last     string   `json:"last"`
-	Recent   []string `json:"recent"`
-	Failures []bool   `json:"failures,omitempty"`
-	Warning  string   `json:"warning"`
-	Warned   bool     `json:"warned"`
+	RequestKey      string   `json:"requestKey,omitempty"`
+	CommandKey      string   `json:"commandKey,omitempty"`
+	CommandCount    int      `json:"commandCount,omitempty"`
+	RepeatRequested bool     `json:"repeatRequested,omitempty"`
+	Last            string   `json:"last"`
+	Recent          []string `json:"recent"`
+	Failures        []bool   `json:"failures,omitempty"`
+	Warning         string   `json:"warning"`
+	Warned          bool     `json:"warned"`
 }
 
 type noProgressError struct{}
@@ -86,7 +90,19 @@ func advanceProgress(s *progressState, messages []*schema.Message) {
 			start = i + 1
 			break
 		}
-		if m != nil && m.Role == schema.User && !isOutputContinuation(m) && !isGoalContinuation(m) {
+		if realRequest(m) {
+			text := messageText(m)
+			key := fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+			// After compaction the last observation may have disappeared even
+			// though this is still the same instruction.
+			if key != s.RequestKey {
+				if s.CommandCount > 0 {
+					s.Warning, s.Warned = "", false
+				}
+				s.CommandKey, s.CommandCount = "", 0
+				s.RequestKey = key
+			}
+			s.RepeatRequested = explicitRepetition.MatchString(text)
 			start = i + 1
 			break
 		}
@@ -111,18 +127,22 @@ func advanceProgress(s *progressState, messages []*schema.Message) {
 			continue
 		}
 		s.Last = m.ToolCallID
+		arguments, known := args[m.ToolCallID]
+		failed := failedToolObservation(m.Content)
+		if known && !failed && !s.RepeatRequested && guardCompletedCommand(s, m, arguments) {
+			continue
+		}
+		s.CommandKey, s.CommandCount = "", 0
 		if m.ToolName == "task_wait" || m.ToolName == "task_status" {
 			s.Recent, s.Failures, s.Warning, s.Warned = nil, nil, "", false
 			continue
 		}
 		// Successful mutations/commands may change state despite returning "OK".
-		failed := failedToolObservation(m.Content)
 		eligible := failed
 		switch m.ToolName {
 		case "read_file", "search_files", "web_search", "web_fetch", "glob", "grep", "ls", "list_directory", "history_search":
 			eligible = true
 		}
-		arguments, known := args[m.ToolCallID]
 		if !eligible || !known {
 			s.Recent = nil
 			s.Failures = nil
@@ -149,6 +169,61 @@ func advanceProgress(s *progressState, messages []*schema.Message) {
 	}
 }
 
+// Successful commands can have effects even if their output is unchanged.
+// Use a separate, more conservative threshold, and never retry on a stop.
+const commandWarn = 5
+const commandStop = 12
+
+var explicitRepetition = regexp.MustCompile(`(?i)(?:重复执行|循环执行|轮询|持续监[测控]|每隔|(?:执行|运行|重复|连续)[^，。\n]{0,12}[0-9一二三四五六七八九十百]+\s*次|\b(?:poll(?:ing)?|repeat(?:edly)?|every \d+|\d+ times)\b)`)
+
+func commandFingerprint(content string) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(content), &fields) == nil && fields["stdout"] != nil && fields["exitCode"] != nil {
+		for _, key := range []string{"id", "pid", "resourceId", "startedAt", "finishedAt", "durationMs"} {
+			delete(fields, key)
+		}
+		b, _ := json.Marshal(fields)
+		return fmt.Sprintf("%x", sha256.Sum256(b))
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+}
+
+func guardCompletedCommand(s *progressState, m *schema.Message, arguments string) bool {
+	switch m.ToolName {
+	case "execute", "bash":
+	case "edit_file", "write_file", "str_replace":
+		// Never interpret an opaque OK as a version comparison.
+		var v struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal([]byte(m.Content), &v) != nil || v.Version == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	result := commandFingerprint(m.Content)
+	if strings.HasPrefix(m.Content, "[Tool output:") {
+		header, _, _ := strings.Cut(m.Content, "\n")
+		_, key, ok := strings.Cut(header, "; commandDigest=")
+		if !ok || len(key) != 65 || key[64] != ']' {
+			return false
+		}
+		result = key[:64]
+	}
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(m.ToolName+"\x00"+arguments+"\x00"+result)))
+	s.Recent, s.Failures = nil, nil
+	if s.CommandKey != key {
+		s.CommandKey, s.CommandCount = key, 0
+		s.Warning, s.Warned = "", false
+	}
+	s.CommandCount++
+	if s.CommandCount >= commandWarn {
+		s.Warning = "Progress warning: identical successful commands or versioned edits keep returning the same result. Check actual state and change strategy. Do not repeat side effects. Continued repetition will stop this run."
+	}
+	return true
+}
+
 // Identical successful observations stop after five cycles. Identical failures
 // get more room for deliberate recovery (for example waiting for a service),
 // but an unchanged failing call can no longer loop without bound.
@@ -160,6 +235,9 @@ const (
 func shouldStopWithoutProgress(s progressState) bool {
 	if !s.Warned {
 		return false
+	}
+	if s.CommandCount >= commandStop {
+		return true
 	}
 	cycles := repeatedCycles(s.Recent)
 	if hasRecoveryObservations(s) {

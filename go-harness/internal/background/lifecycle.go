@@ -376,7 +376,11 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt
 	if release, ok := ctx.Value(resourceAdmissionKey{}).(func()); ok {
 		release()
 	}
-	return e.inner.Execute(ctx, task, runtime)
+	result, returnErr = e.inner.Execute(ctx, task, runtime)
+	if returnErr == nil && v.attempt != nil && v.attempt.StructuredReport && result != nil && result.Status == bt.StatusCompleted && result.Error == "" {
+		result.Data = []byte(harness.FormatDelegationReport(string(result.Data)))
+	}
+	return result, returnErr
 }
 
 func joinAttempt(ctx context.Context, attempt *Attempt) (executionErr, cleanupErr error) {

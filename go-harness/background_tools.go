@@ -35,10 +35,11 @@ type backgroundToolService interface {
 }
 
 type backgroundAgentInput struct {
-	Instruction    string `json:"instruction" jsonschema:"required,description=Self-contained plain text instructions for an isolated child agent"`
-	Description    string `json:"description,omitempty" jsonschema:"description=Short description of this task"`
-	ChildSessionID string `json:"childSessionId,omitempty" jsonschema:"description=Optional child session ID returned by an earlier task in this parent session; omit for a new child"`
-	Role           string `json:"role,omitempty" jsonschema:"description=Configured role name; omit for general-purpose. The host fixes its model, tools and skills."`
+	Handoff        *harness.Delegation `json:"handoff,omitempty" jsonschema_description:"Optional child goal, constraints, acceptance checks and references. Reports require verification."`
+	Instruction    string              `json:"instruction" jsonschema:"required,description=Self-contained plain text instructions for an isolated child agent"`
+	Description    string              `json:"description,omitempty" jsonschema:"description=Short description of this task"`
+	ChildSessionID string              `json:"childSessionId,omitempty" jsonschema:"description=Optional child session ID returned by an earlier task in this parent session; omit for a new child"`
+	Role           string              `json:"role,omitempty" jsonschema:"description=Configured role name; omit for general-purpose. The host fixes its model, tools and skills."`
 }
 
 type backgroundTaskInput struct {
@@ -354,6 +355,10 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		callID := compose.GetToolCallID(ctx)
 		if callID == "" {
 			return "", fmt.Errorf("%w: background submission requires an active tool call", harness.ErrPermissionDenied)
+		}
+		in.Instruction, err = in.Handoff.Instruction(in.Instruction)
+		if err != nil {
+			return "", harness.MarkToolNotExecuted(err)
 		}
 		spec := hr.BackgroundExecutionSpec{Version: 1, Parent: t.run.Session, AgentVersion: backgroundAgentVersion, HostPolicy: t.policy, Input: []harness.Content{{Type: "text", Text: in.Instruction}}, Extension: bytes.Clone(t.state), OriginArguments: args}
 		if in.ExternalAgent != "" || in.FollowupTaskID != "" || in.Worktree {

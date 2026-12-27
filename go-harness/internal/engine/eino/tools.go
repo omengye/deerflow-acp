@@ -161,6 +161,14 @@ func (m *toolMiddleware) BeforeAgent(ctx context.Context, input *adk.ChatModelAg
 			m.credentialScopes[info.Name] = scoped.CredentialScope
 			m.metaMu.Unlock()
 		}
+		if info.Name == "task" && trustedTool {
+			if task, ok := t.(tool.InvokableTool); ok {
+				t, err = withDelegation(task, info)
+				if err != nil {
+					return ctx, nil, err
+				}
+			}
+		}
 		copy.Tools = append(copy.Tools, t)
 		available[info.Name] = true
 	}
@@ -1047,7 +1055,7 @@ func (m *toolMiddleware) WrapStreamableToolCall(_ context.Context, next adk.Stre
 			modelOutput := ""
 			if recoverable {
 				var snapshotErr error
-				modelOutput, snapshotErr = m.modelToolOutput(ctx, failedToolModelText(output, err))
+				modelOutput, snapshotErr = m.modelToolOutput(ctx, failedToolModelText(output, err), tc.Name)
 				recoverable = snapshotErr == nil
 				err = errors.Join(err, snapshotErr)
 			}

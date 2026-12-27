@@ -15,7 +15,7 @@ import (
 )
 
 func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
-	for _, scenario := range []string{"task_status", "task_status_failed", "task_cancel", "task_wait", "task_status_missing"} {
+	for _, scenario := range []string{"task_status", "task_status_failed", "task_cancel", "task_wait", "task_status_missing", "handoff"} {
 		t.Run(scenario, func(t *testing.T) {
 			var childCalls atomic.Int32
 			var target atomic.Value
@@ -42,6 +42,9 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 				}
 				if strings.Contains(lastUser, "STREAM_CHILD") {
 					childCalls.Add(1)
+					if scenario == "handoff" && !strings.Contains(lastUser, "only inspect") {
+						t.Error("missing delegated constraint")
+					}
 					if scenario == "task_status_failed" {
 						http.Error(w, `{"error":{"message":"fixture model request rejected"}}`, http.StatusBadRequest)
 						return
@@ -58,6 +61,9 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 				if toolResult != "" {
 					if lastUser == "INSPECT_PREVIOUS_TURN" {
 						want := `"status":"completed"`
+						if scenario == "handoff" {
+							want = `"status":"partial"`
+						}
 						if scenario == "task_wait" {
 							want = "permission denied"
 						} else if scenario == "task_status_failed" {
@@ -77,7 +83,7 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 					id := target.Load().(string)
 					if scenario == "task_status_missing" {
 						name, id = "task_status", "missing-task"
-					} else if scenario == "task_status_failed" {
+					} else if scenario == "task_status_failed" || scenario == "handoff" {
 						name = "task_status"
 					}
 					args := fmt.Sprintf(`{"taskId":%q}`, id)
@@ -87,7 +93,11 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 					skillToolResponse(w, req.Stream, name, args, "")
 					return
 				}
-				skillToolResponse(w, req.Stream, "background_agent", `{"instruction":"STREAM_CHILD: reply BG-CHILD-OK without tools"}`, "")
+				args := `{"instruction":"STREAM_CHILD: reply BG-CHILD-OK without tools"}`
+				if scenario == "handoff" {
+					args = `{"instruction":"STREAM_CHILD: reply BG-CHILD-OK without tools","handoff":{"goal":"read","constraints":["only inspect"]}}`
+				}
+				skillToolResponse(w, req.Stream, "background_agent", args, "")
 			}))
 			defer provider.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -122,6 +132,12 @@ func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
 			}
 			if task.Status != wantStatus || childCalls.Load() != 1 || wantStatus == "completed" && !strings.Contains(string(task.Result), "BG-CHILD-OK") {
 				t.Fatalf("child calls=%d task=%+v", childCalls.Load(), task)
+			}
+			if scenario == "handoff" {
+				var report harness.DelegationReport
+				if json.Unmarshal(task.Result, &report) != nil || report.Status != "partial" || report.Summary != "BG-CHILD-OK" {
+					t.Fatalf("child report=%s", task.Result)
+				}
 			}
 			target.Store(task.ID)
 			second, err := c.Run(ctx, session.ID, []harness.Content{{Type: "text", Text: "INSPECT_PREVIOUS_TURN"}}, nil, nil)

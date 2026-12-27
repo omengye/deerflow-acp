@@ -523,7 +523,12 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 		return nil, err
 	}
 	var executionErr error
-	attempt := &background.Attempt{JoinAndClose: func(cleanup context.Context) error {
+	var packet struct {
+		Handoff *harness.Delegation `json:"handoff"`
+	}
+	// The approved origin was validated against the durable child input by Load.
+	structured := json.Unmarshal([]byte(spec.OriginArguments), &packet) == nil && packet.Handoff != nil
+	attempt := &background.Attempt{StructuredReport: structured, JoinAndClose: func(cleanup context.Context) error {
 		defer cancel()
 		defer finishResources()
 		var joinErr error
