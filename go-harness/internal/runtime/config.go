@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -399,6 +400,13 @@ func (s *Store) SaveConfig(ctx context.Context, x harness.Session) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err = saveSessionConfigTx(ctx, tx, x); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveSessionConfigTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
 	result, err := tx.ExecContext(ctx, `UPDATE harness_sessions SET model=?,mode=?,updated_at=? WHERE id=?`, x.Model, x.Mode, timestamp(), x.ID)
 	if err != nil {
 		return err
@@ -415,8 +423,5 @@ func (s *Store) SaveConfig(ctx context.Context, x harness.Session) error {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO harness_session_configs(session_id,approval_mode,subagents,version,reasoning_effort,thinking_mode,max_run_tokens,max_run_model_calls,max_run_tool_calls,budget_version,role_config) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET role_config=excluded.role_config, approval_mode=excluded.approval_mode,subagents=excluded.subagents,version=excluded.version,reasoning_effort=excluded.reasoning_effort,thinking_mode=excluded.thinking_mode,max_run_tokens=excluded.max_run_tokens,max_run_model_calls=excluded.max_run_model_calls,max_run_tool_calls=excluded.max_run_tool_calls,budget_version=excluded.budget_version`, x.ID, x.ApprovalMode, x.Subagents, x.ConfigVersion, x.ReasoningEffort, x.ThinkingMode, x.MaxRunTokens, x.MaxRunModelCalls, x.MaxRunToolCalls, x.BudgetVersion, string(selection))
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }

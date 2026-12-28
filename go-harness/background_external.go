@@ -169,6 +169,31 @@ func (q *externalPermissionQueue) current(root, id string) *externalPermission {
 	return entries[0]
 }
 
+func (q *externalPermissionQueue) pendingTasks() map[string]string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.byTask) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(q.byTask))
+	for taskID, entries := range q.byTask {
+		if len(entries) > 0 && !entries[0].answered {
+			out[taskID] = entries[0].id
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (h *backgroundHost) PendingExternalPermissions() map[string]string {
+	if h == nil {
+		return nil
+	}
+	return h.externalPermissions.pendingTasks()
+}
+
 func (p *externalPermission) interaction(version int64) *harness.BackgroundInteraction {
 	r := p.request
 	return &harness.BackgroundInteraction{ID: p.id, TaskVersion: version, Kind: "permission", Resumable: true, WaitingInputs: []harness.ExecutionInteraction{{ID: p.id, Kind: "tool_permission", Version: 1, ToolCallID: r.ToolCallID, ToolName: r.ToolName, ArgumentsDigest: fmt.Sprintf("%x", sha256.Sum256(r.Arguments)), ConfigVersion: r.ConfigVersion}}}

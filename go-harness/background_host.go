@@ -329,6 +329,14 @@ func (h *backgroundHost) Validate(ctx context.Context, binding background.Bindin
 	if err = h.specs.CheckParentPolicyTx(ctx, tx, binding, spec); err != nil {
 		return err
 	}
+	if _, proposing := ctx.Value(backgroundSpecKey{}).(hr.BackgroundExecutionSpec); proposing {
+		if err = h.specs.CheckChildReuseTx(ctx, tx, binding, spec); err != nil {
+			if errors.Is(err, harness.ErrTaskOriginConflict) {
+				return harness.MarkToolNotExecuted(err)
+			}
+			return err
+		}
+	}
 	return tx.Commit()
 }
 

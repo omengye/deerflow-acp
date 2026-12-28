@@ -273,6 +273,23 @@ func (w *wakuClient) deerflow(operation string, input ...obj) obj {
 	w.log("DeerFlow "+operation, obj{"elapsed_ms": time.Since(start).Milliseconds()})
 	return object(r["data"])
 }
+
+// Task requests share the event stream with tree and execution invalidations.
+func (w *wakuClient) task(session, runtime string, ready, action obj, events *[]obj) obj {
+	id := uuid()
+	command := obj{"requestId": id, "connectionId": ready["connectionId"], "sessionId": ready["sessionId"], "action": action}
+	need(w.rpc(obj{"type": "deerFlowTasks", "command": command}, session, runtime)["type"] == "ack", "task request not acknowledged")
+	for {
+		event := object(w.event(runtime, "deerflowTasks", events, nil))
+		if event["kind"] == "ready" || event["kind"] == "invalidated" {
+			continue
+		}
+		need(object(event["command"])["requestId"] == id, "task response request mismatch: %v", event)
+		need(event["kind"] == "reply", "task %v failed: %v", action["kind"], event)
+		return object(event["response"])
+	}
+}
+
 func (w *wakuClient) event(runtime, kind string, collect *[]obj, permission func(obj)) any {
 	deadline := time.Now().Add(120 * time.Second)
 	for time.Now().Before(deadline) {

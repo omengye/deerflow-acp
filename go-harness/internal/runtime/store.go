@@ -115,6 +115,10 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 	if err != nil {
 		return nil, err
 	}
+	if err = migratePersonalHome(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
 	if err = learning.Migrate(ctx, tx); err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -139,9 +143,15 @@ func NewID() string     { return rand.Text() }
 func timestamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 func (s *Store) CreateSession(ctx context.Context, cwd, model string) (harness.Session, error) {
+	return createSession(ctx, s.db, cwd, model)
+}
+
+func createSession(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, cwd, model string) (harness.Session, error) {
 	x := harness.Session{ID: NewID(), CWD: cwd, Mode: "default", Model: model, CreatedAt: time.Now().UTC()}
 	x.UpdatedAt = x.CreatedAt
-	_, err := s.db.ExecContext(ctx, `INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, x.ID, x.CWD, x.Title, x.Mode, x.Model, x.CreatedAt.Format(time.RFC3339Nano), x.UpdatedAt.Format(time.RFC3339Nano))
+	_, err := db.ExecContext(ctx, `INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, x.ID, x.CWD, x.Title, x.Mode, x.Model, x.CreatedAt.Format(time.RFC3339Nano), x.UpdatedAt.Format(time.RFC3339Nano))
 	return x, err
 }
 

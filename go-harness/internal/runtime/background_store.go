@@ -247,6 +247,57 @@ func validateBackgroundSpec(binding background.Binding, spec BackgroundExecution
 
 func backgroundInputID(binding background.Binding) string { return binding.TaskID + "/input" }
 
+// An explicit childSessionId is a reference, never a request to allocate an
+// arbitrary ID. Check before submission and again under the task writer lock.
+// Automatic continuations and external agents have their own admission rules.
+func (s *BackgroundExecutionStore) CheckChildReuseTx(ctx context.Context, tx *sql.Tx, b background.Binding, spec BackgroundExecutionSpec) error {
+	if spec.Continuation != nil || spec.External != nil {
+		return nil
+	}
+	var args struct {
+		Child string `json:"childSessionId"`
+	}
+	if json.Unmarshal([]byte(spec.OriginArguments), &args) != nil {
+		return harness.ErrTaskOriginConflict
+	}
+	if args.Child == "" {
+		return nil
+	}
+	if args.Child != b.ChildSessionID {
+		return harness.ErrTaskOriginConflict
+	}
+	var id, parent, status, run, blocked string
+	var data []byte
+	err := tx.QueryRowContext(ctx, `SELECT s.task_id,a.parent_session_id,t.status,r.status,a.blocked_reason,s.payload
+		FROM harness_background_specs s JOIN harness_background_bindings a ON a.task_id=s.task_id
+		JOIN eino_background_tasks t ON t.id=s.task_id JOIN harness_runs r ON r.id=s.task_id
+		WHERE s.child_session_id=? ORDER BY s.rowid DESC LIMIT 1`, args.Child).Scan(&id, &parent, &status, &run, &blocked, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return harness.ErrTaskOriginConflict
+	}
+	if err != nil {
+		return err
+	}
+	if parent != b.ParentSessionID {
+		return harness.ErrTaskOriginConflict
+	}
+	// The native task store validates immutable replays.
+	if id == b.TaskID {
+		return nil
+	}
+	var prior BackgroundExecutionSpec
+	if status != "completed" || run != "completed" || blocked != "" || json.Unmarshal(data, &prior) != nil ||
+		prior.External != nil || prior.Parent.ID != parent || prior.Parent.ConfigVersion != spec.Parent.ConfigVersion ||
+		prior.HostPolicy != spec.HostPolicy || (prior.Role == nil) != (spec.Role == nil) ||
+		(prior.Role != nil && prior.Role.Name != spec.Role.Name) {
+		return harness.ErrTaskOriginConflict
+	}
+	if _, err = backgroundChildPolicy(ctx, tx, b, spec); err != nil {
+		return err
+	}
+	return nil
+}
+
 // BindTx runs inside the native task creation transaction, alongside the real
 // budget binding. No model, resource creation or nested pool access occurs.
 // Duplicate bindings are accepted only when every immutable value agrees.
@@ -274,6 +325,9 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		return nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err = s.CheckChildReuseTx(ctx, tx, binding, spec); err != nil {
 		return err
 	}
 	if spec.Continuation != nil {

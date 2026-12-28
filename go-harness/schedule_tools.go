@@ -74,6 +74,7 @@ func (c *Client) scheduleTools(ctx context.Context, req harness.RunRequest) ([]t
 	}
 	items := []tool.BaseTool{&scheduleTool{toolidentity.Builtin(read.Name), c, req, source, read}, &scheduleTool{toolidentity.Builtin(write.Name), c, req, source, write}}
 	instruction := "\nDeerFlow supports native scheduled tasks through schedule_read and schedule_manage (including Desktop, Buzz and WeChat conversations). Use these tools for reminders, future or recurring agent work, not shell scripts or claims that future work is unsupported. Requires the local daemon to remain running, not an open chat. Desktop schedules push completion results back to the originating desktop conversation and Scheduled tasks in the desktop sidebar by default; use schedule_read (list/history) when the user refers to a recent scheduled result. Read status for the current clock and authorization. Never claim a task was saved or a notification delivered without a tool receipt. Only the foreground user may request schedule management; do not delegate it.\n"
+	instruction += "For explicit future execution, reuse the same create request_id on retry and read back uncertain results first. Report the saved timezone, next_local, workspace, approval and notification destination. notify_when=failure filters execution failures only. A successful report of a business problem is still a success. Explain this limitation for alerts. Offer changed with stable text (first success, changed trimmed result and failures are sent), without timestamps.\n"
 	return items, instruction, nil
 }
 

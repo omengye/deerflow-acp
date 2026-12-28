@@ -13,6 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
+	"github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
@@ -153,6 +154,46 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		value, err := c.managementChannel(ctx, request)
 		return value, channelManagementError(err)
 	}
+	if request.Operation == "personal.today" {
+		var revision *int64
+		var zone string
+		raw, supplied := request.Fields["timezone"]
+		if supplied && (json.Unmarshal(raw, &zone) != nil || zone == "") ||
+			len(request.Fields) != 2 && !(supplied && len(request.Fields) == 3) ||
+			json.Unmarshal(request.Fields["expected_revision"], &revision) != nil || revision == nil || *revision < 0 {
+			return nil, managementInvalid("expected_revision and an optional IANA timezone are required")
+		}
+		var extPerms map[string]string
+		if c.background != nil {
+			extPerms = c.background.PendingExternalPermissions()
+		}
+		view, err := c.service.Store.PersonalTodayWithLive(ctx, *revision, zone, time.Now(), extPerms)
+		if errors.Is(err, runtime.ErrHomeChanged) {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "The Bot session changed. Refresh before choosing again."}
+		}
+		if errors.Is(err, harness.ErrInvalidInput) {
+			return nil, managementInvalid("invalid timezone")
+		}
+		var occurrences []string
+		for _, item := range view.Items {
+			if item.Occurrence != "" {
+				occurrences = append(occurrences, item.Occurrence)
+			}
+		}
+		if len(occurrences) > 0 && c.channels != nil {
+			states, readErr := c.channels.ScheduleDeliveryStates(ctx, occurrences)
+			if readErr != nil {
+				view.Partial = true
+			}
+			for i, item := range view.Items {
+				switch state := states[item.Occurrence]; state {
+				case "delivered", "failed", "unknown", "sent", "ready", "queued", "sending", "expired", "cancelled", "send_failed", "blocked":
+					view.Items[i].Delivery = state
+				}
+			}
+		}
+		return view, err
+	}
 	c.manageMu.Lock()
 	defer c.manageMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -242,6 +283,68 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 			tasks = c.background.service.Activity()
 		}
 		return managementStatus(activity, tasks, request.ActiveConnections), nil
+	case "personal.home.get":
+		if len(request.Fields) != 1 {
+			return nil, managementInvalid("personal.home.get accepts only operation")
+		}
+		return c.service.Store.PersonalHome(ctx)
+	case "personal.topic.new", "personal.topic.resume", "personal.topic.rename", "personal.topic.delete":
+		var rev *int64
+		if json.Unmarshal(request.Fields["expected_revision"], &rev) != nil || rev == nil || *rev < 0 {
+			return nil, managementInvalid("expected_revision is required")
+		}
+		var home runtime.PersonalHome
+		if request.Operation == "personal.topic.new" {
+			var cwd, approval string
+			if len(request.Fields) != 4 || json.Unmarshal(request.Fields["approval_mode"], &approval) != nil || !harness.ValidApproval(approval) || json.Unmarshal(request.Fields["cwd"], &cwd) != nil || strings.TrimSpace(cwd) == "" {
+				return nil, managementInvalid("cwd and approval_mode are required")
+			}
+			home, err = c.service.NewPersonalTopic(ctx, cwd, approval, *rev)
+		} else {
+			id, e := managementID(request.Fields, "session_id")
+			if e != nil {
+				return nil, e
+			}
+			if request.Operation == "personal.topic.rename" {
+				var title string
+				if len(request.Fields) != 4 || json.Unmarshal(request.Fields["title"], &title) != nil {
+					return nil, managementInvalid("title is required")
+				}
+				home, err = c.service.Store.RenamePersonalTopic(ctx, id, title, *rev)
+			} else if len(request.Fields) != 3 {
+				return nil, managementInvalid("unexpected topic fields")
+			} else if request.Operation == "personal.topic.delete" {
+				_, err = c.service.DeletePersonalTopic(ctx, id, *rev)
+				if err == nil {
+					return map[string]any{"deleted": []string{id}}, nil
+				}
+				if errors.Is(err, harness.ErrBusy) || errors.Is(err, harness.ErrAttachedElsewhere) || errors.Is(err, harness.ErrReceiptConflict) {
+					return nil, &localhost.ManagementError{Code: "busy", Message: "Finish tasks, approvals and pending reviews before deleting this topic."}
+				}
+			} else {
+				home, err = c.service.Store.ResumePersonalTopic(ctx, id, *rev)
+			}
+		}
+		if errors.Is(err, runtime.ErrHomeChanged) {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "Bot topics changed. Refresh and try again."}
+		}
+		if errors.Is(err, harness.ErrInvalidInput) {
+			return nil, managementInvalid("Invalid workspace or Bot history selection.")
+		}
+		return home, err
+	case "personal.home.restore":
+		var revision *int64
+		if len(request.Fields) != 2 || json.Unmarshal(request.Fields["expected_revision"], &revision) != nil || revision == nil || *revision < 0 {
+			return nil, managementInvalid("expected_revision is required")
+		}
+		home, err := c.service.Store.RestorePersonalHome(ctx, *revision)
+		if errors.Is(err, runtime.ErrHomeChanged) {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "The Bot session changed. Refresh before choosing again."}
+		}
+		if errors.Is(err, harness.ErrInvalidInput) {
+			return nil, managementInvalid("Only an archived Bot topic can be restored.")
+		}
+		return home, err
 	case "session.list":
 		if len(request.Fields) != 1 {
 			return nil, managementInvalid("session list accepts only operation")

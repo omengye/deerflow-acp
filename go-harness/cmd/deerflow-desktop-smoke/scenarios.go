@@ -457,6 +457,8 @@ func (s *smoke) run() {
 	wakuProcess := s.startWaku(token, "waku-daemon")
 	saved := s.configure(true)
 	object(array(saved["models"])[0])["supports_vision"] = true
+	// The isolated setup disables delegation for the other focused probes.
+	object(saved["subagents"])["enabled"] = true
 	s.waku.deerflow("save", saved)
 	saved = s.startupRecovery()
 	s.preparePythonSkill()
@@ -470,6 +472,7 @@ func (s *smoke) run() {
 	state := s.settled()
 	checkGlobalMemory := s.globalMemory()
 	s.schedules()
+	s.botBackground()
 	generation := state["applied_generation"]
 	a := s.acp("acp-before-apply")
 	s.route()

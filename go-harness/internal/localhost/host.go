@@ -382,6 +382,9 @@ func (h *Host) manage(reader *bufio.Reader, out io.Writer) {
 			return
 		}
 		delete(request, "expected_instance_id")
+	} else if strings.HasPrefix(operation, "personal.topic.") || operation == "personal.home.restore" || operation == "personal.today" {
+		_ = json.NewEncoder(out).Encode(map[string]any{"ok": false, "code": "invalid_request", "error": "expected_instance_id is required", "runtime": runtime})
+		return
 	}
 	ctx, cancel := context.WithTimeout(h.ctx, h.cfg.ManagementTimeout)
 	defer cancel()

@@ -106,6 +106,10 @@ func (s *Store) ExpiredSessionIDsPage(ctx context.Context, now time.Time, policy
 	if children {
 		childFilter = ` AND NOT EXISTS(SELECT 1 FROM harness_background_specs b WHERE b.child_session_id=s.id)`
 	}
+	mainID, err := s.personalHomeMainID(ctx)
+	if err != nil {
+		return nil, "", err
+	}
 	query := `SELECT s.id,s.closed_at,s.updated_at FROM harness_sessions s WHERE s.id>? AND s.archived_at=''` + childFilter + ` ORDER BY s.id LIMIT ?`
 	rows, err := s.db.QueryContext(ctx, query, after, limit)
 	if err != nil {
@@ -121,6 +125,9 @@ func (s *Store) ExpiredSessionIDsPage(ctx context.Context, now time.Time, policy
 		}
 		seen++
 		last = id
+		if mainID != "" && id == mainID {
+			continue
+		}
 		raw, days := updated, policy.InactiveDays
 		if closed != "" {
 			raw, days = closed, policy.ClosedDays
@@ -150,6 +157,9 @@ func (s *Store) ExpiredSessionIDsPage(ctx context.Context, now time.Time, policy
 // IsExpiredSession rechecks a candidate after a cleanup reservation excludes
 // foreground reconnects. A missing row is harmless after a prior deletion.
 func (s *Store) IsExpiredSession(ctx context.Context, id string, now time.Time, policy harness.RetentionPolicy) (bool, error) {
+	if protected, err := s.IsPersonalHomeMain(ctx, id); err != nil || protected {
+		return false, err
+	}
 	var closed, updated string
 	err := s.db.QueryRowContext(ctx, `SELECT closed_at,updated_at FROM harness_sessions WHERE id=? AND archived_at=''`, id).Scan(&closed, &updated)
 	if errors.Is(err, sql.ErrNoRows) {

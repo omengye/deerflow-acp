@@ -27,6 +27,9 @@ func TestManagementInstanceBindingRejectsOtherHostBeforeMutation(t *testing.T) {
 		t.Fatal("invalid instance identity")
 	}
 	request := json.RawMessage(fmt.Sprintf(`{"operation":"skill.set_enabled","expected_instance_id":%q}`, a.InstanceID))
+	if _, err := ManagementCall(context.Background(), dir2, json.RawMessage(fmt.Sprintf(`{"operation":"personal.topic.resume","expected_instance_id":%q}`, a.InstanceID))); err == nil || calls.Load() != 0 {
+		t.Fatal("wrong host received a Bot mutation", err)
+	}
 	if _, err := ManagementCall(context.Background(), dir2, request); err == nil || calls.Load() != 0 {
 		t.Fatal("wrong host received a mutation", err)
 	}
@@ -45,6 +48,22 @@ func TestManagementInstanceBindingRejectsOtherHostBeforeMutation(t *testing.T) {
 	line, _ := reader.ReadString('\n')
 	if !strings.Contains(line, "instance_mismatch") || calls.Load() != 0 {
 		t.Fatal(line)
+	}
+	for _, input := range []string{`{"operation":"personal.topic.resume","session_id":"unused","expected_revision":0}`, `{"operation":"personal.home.restore","expected_revision":0}`, `{"operation":"personal.today","expected_revision":0}`} {
+		unbound, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", b.Port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unbound.Close()
+		fmt.Fprintf(unbound, "DFACP/1 %s MANAGE\n", b.Token)
+		reader = bufio.NewReader(unbound)
+		if line, _ = reader.ReadString('\n'); line != "OK\n" {
+			t.Fatal(line)
+		}
+		fmt.Fprintln(unbound, input)
+		if line, _ = reader.ReadString('\n'); !strings.Contains(line, "invalid_request") || calls.Load() != 0 {
+			t.Fatal(line)
+		}
 	}
 	response, err := ManagementCall(context.Background(), dir1, request)
 	if err != nil || calls.Load() != 1 || !strings.Contains(string(response), "profile-one") || strings.Contains(string(response), a.Token) {

@@ -34,28 +34,17 @@ func (s *smoke) sessionBudgetRead(session, runtime string, cursor any, restored 
 	need(str(ready["connectionId"]) != "" && object(ready["capabilities"])["sessionBudget"] == true, "budget capability missing from runtime Ready")
 
 	readBudget := func(connection obj) obj {
-		id := uuid()
-		command := obj{"requestId": id, "connectionId": connection["connectionId"], "sessionId": native, "action": obj{"kind": "budgetGet"}}
-		need(s.waku.rpc(obj{"type": "deerFlowTasks", "command": command}, session, runtime)["type"] == "ack", "budget request not acknowledged")
-		for {
-			event := object(s.waku.event(runtime, "deerflowTasks", &events, nil))
-			if event["kind"] == "ready" || event["kind"] == "invalidated" {
-				continue
-			}
-			need(object(event["command"])["requestId"] == id, "budget response request mismatch: %v", event)
-			need(event["kind"] == "reply", "budget read failed: %v", event)
-			response := object(event["response"])
-			need(response["kind"] == "budget", "budget read returned wrong response: %v", response)
-			budget := object(response["data"])
-			need(budget["sessionId"] == native && budget["version"] == float64(1), "budget identity/version mismatch: %v", budget)
-			requested, host, effective := object(budget["requested"]), object(budget["host"]), object(budget["effective"])
-			for _, key := range []string{"maxTokens", "maxModelCalls", "maxToolCalls"} {
-				limit, ok := host[key].(float64)
-				need(ok && limit >= 0 && math.Trunc(limit) == limit, "invalid host budget %s: %v", key, host[key])
-				need(requested[key] == float64(0) && effective[key] == host[key], "unmodified session does not inherit host %s: %v", key, budget)
-			}
-			return budget
+		response := s.waku.task(session, runtime, connection, obj{"kind": "budgetGet"}, &events)
+		need(response["kind"] == "budget", "budget read returned wrong response: %v", response)
+		budget := object(response["data"])
+		need(budget["sessionId"] == native && budget["version"] == float64(1), "budget identity/version mismatch: %v", budget)
+		requested, host, effective := object(budget["requested"]), object(budget["host"]), object(budget["effective"])
+		for _, key := range []string{"maxTokens", "maxModelCalls", "maxToolCalls"} {
+			limit, ok := host[key].(float64)
+			need(ok && limit >= 0 && math.Trunc(limit) == limit, "invalid host budget %s: %v", key, host[key])
+			need(requested[key] == float64(0) && effective[key] == host[key], "unmodified session does not inherit host %s: %v", key, budget)
 		}
+		return budget
 	}
 
 	before := readBudget(ready)

@@ -50,6 +50,11 @@ func (s *Store) archiveSession(ctx context.Context, id string, now time.Time, po
 	if _, err = tx.ExecContext(ctx, `UPDATE harness_sessions SET updated_at=updated_at WHERE id=?`, id); err != nil {
 		return false, nil, err
 	}
+	if mainID, err := personalHomeMainIDTx(ctx, tx); err != nil {
+		return false, nil, err
+	} else if mainID != "" && mainID == id {
+		return false, nil, nil
+	}
 	var closed, updated, archived string
 	err = tx.QueryRowContext(ctx, `SELECT closed_at,updated_at,archived_at FROM harness_sessions WHERE id=?`, id).Scan(&closed, &updated, &archived)
 	if errors.Is(err, sql.ErrNoRows) || archived != "" {

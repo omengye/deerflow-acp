@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -16,7 +17,7 @@ import (
 // state in one transaction. The caller must hold a coordinator deletion fence.
 // Terminal background task graphs are removed with their parent and children.
 func (s *Store) purgeSession(ctx context.Context, id string, automatic bool) (bool, []string, error) {
-	return s.purgeSessionWithHistory(ctx, id, automatic, nil)
+	return s.purgeSessionWithHistory(ctx, id, automatic, nil, nil)
 }
 
 func (s *Store) checkSessionDeletion(ctx context.Context, id string) error {
@@ -62,7 +63,7 @@ func sessionDeletionTargetsTx(ctx context.Context, tx *sql.Tx, id string, tables
 	return targets, tasks, nil
 }
 
-func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automatic bool, history *channelSessionHistory) (bool, []string, error) {
+func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automatic bool, history *channelSessionHistory, topicRevision *int64) (bool, []string, error) {
 	if id == "" {
 		return false, nil, harness.ErrInvalidInput
 	}
@@ -77,6 +78,21 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 		}
 		if !history.releaseLocal {
 			return false, nil, tx.Commit()
+		}
+	}
+	if topicRevision != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE harness_node_meta SET value=value WHERE key=?", personalHomeKey); err != nil {
+			return false, nil, err
+		}
+		if err = requirePastTopic(ctx, tx, id, *topicRevision); err != nil {
+			return false, nil, err
+		}
+		var pending bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM harness_approvals WHERE session_id=? AND decision='pending')", id).Scan(&pending); err != nil {
+			return false, nil, err
+		}
+		if pending {
+			return false, nil, harness.ErrBusy
 		}
 	}
 	var exists bool
@@ -210,6 +226,26 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 			}
 		}
 	}
+	// Delete only the reference. A malformed optional preference must not
+	// block normal session deletion.
+	if tables["harness_node_meta"] {
+		home, err := readHomeTx(ctx, tx)
+		if err != nil {
+			return false, nil, err
+		}
+		before := len(home.PastSessions)
+		home.PastSessions = slices.DeleteFunc(home.PastSessions, func(ref PastSession) bool {
+			return slices.Contains(targets, ref.SessionID)
+		})
+		if cleared := slices.Contains(targets, home.MainSessionID); cleared || len(home.PastSessions) != before {
+			if cleared {
+				home.MainSessionID, home.MainOrigin = "", ""
+			}
+			if err = writeHomeTx(ctx, tx, &home); err != nil {
+				return false, nil, err
+			}
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return false, nil, err
 	}
@@ -234,16 +270,20 @@ func sessionTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
 }
 
 func (s *Service) DeleteSession(ctx context.Context, id string) (bool, error) {
-	return s.deleteDetachedSession(ctx, id, nil)
+	return s.deleteDetachedSession(ctx, id, nil, nil)
 }
 
-func (s *Service) deleteDetachedSession(ctx context.Context, id string, history *channelSessionHistory) (bool, error) {
+func (s *Service) DeletePersonalTopic(ctx context.Context, id string, expected int64) (bool, error) {
+	return s.deleteDetachedSession(ctx, id, nil, &expected)
+}
+
+func (s *Service) deleteDetachedSession(ctx context.Context, id string, history *channelSessionHistory, topicRevision *int64) (bool, error) {
 	release, err := s.Coordinator.ReserveCleanup(id)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	alreadyDeleted, paths, err := s.Store.purgeSessionWithHistory(ctx, id, false, history)
+	alreadyDeleted, paths, err := s.Store.purgeSessionWithHistory(ctx, id, false, history, topicRevision)
 	if err != nil {
 		return false, err
 	}

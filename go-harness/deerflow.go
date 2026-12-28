@@ -802,6 +802,11 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			if err != nil {
 				return out, err
 			}
+			if req.Session.AutomationScope == "" && req.Session.Mode != "plan" && !req.Session.IsReadOnly() && hasToolNamed(ctx, tools, "background_agent") {
+				if isBotMain, homeErr := business.IsPersonalHomeMain(ctx, req.Session.ID); homeErr == nil && isBotMain {
+					out.ForegroundInstructionAppend += "\nPersonal assistant foreground behavior: Answer quick or dependent questions directly. When the user asks to delegate independent or long-running work in the background while keeping the chat responsive, call background_agent with a short description and self-contained instruction (plus handoff goal, constraints and acceptanceCriteria when helpful), report the returned task ID, and end this turn immediately without task_wait or polling. Call task_wait only when the user wants this turn to wait for the result before answering. For follow-up questions about an earlier background task in this chat, call task_status first; if the user wants to continue executing in a completed task's context, pass its returned childSessionId (native) or followupTaskId (external) to background_agent.\n"
+				}
+			}
 			schedules, instruction, err := client.scheduleTools(ctx, req)
 			if err != nil {
 				return out, err
@@ -1397,4 +1402,16 @@ func (c *Client) Close() error {
 	c.closeErr = errors.Join(disconnectErr, collectorErr, c.mcp.Close(), c.skills.Close(), c.assets.Close(), c.secrets.Close(), c.store.Close(), c.lock.Close())
 	close(c.closeDone)
 	return c.closeErr
+}
+
+func hasToolNamed(ctx context.Context, tools []tool.BaseTool, name string) bool {
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if info, err := t.Info(ctx); err == nil && info != nil && info.Name == name {
+			return true
+		}
+	}
+	return false
 }

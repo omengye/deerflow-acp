@@ -19,7 +19,7 @@ func (s *Service) DeleteChannelSession(ctx context.Context, instance, account, i
 		return false, harness.ErrInvalidInput
 	}
 	history := channelSessionHistory{instance: instance, account: account}
-	_, err := s.deleteDetachedSession(ctx, id, &history)
+	_, err := s.deleteDetachedSession(ctx, id, &history, nil)
 	return err == nil && history.releaseLocal, err
 }
 
