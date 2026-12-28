@@ -3427,8 +3427,14 @@ mod tests {
 
 const LOCAL_SANDBOX: &str = "local";
 
+// Go's session.list reports an idle connection as "attached". It still has
+// an owner, so only the owning desktop can close it before requesting deletion.
+fn idle_connection_phase(phase: &Value) -> bool {
+    matches!(phase.as_str(), Some("attached" | "idle"))
+}
+
 fn deletable_phase(phase: &Value) -> bool {
-    phase.is_null() || phase.as_str() == Some("idle")
+    phase.is_null() || idle_connection_phase(phase)
 }
 
 /// Runs entirely on a worker. Close only this desktop's matching drivers,
@@ -3483,7 +3489,9 @@ pub(super) fn delete_deerflow_history(
                 released = true;
                 break;
             }
-            if !matches!(current.as_str(), Some("idle" | "disconnecting")) {
+            if !idle_connection_phase(&current)
+                && !matches!(current.as_str(), Some("closing" | "disconnecting"))
+            {
                 anyhow::bail!(crate::i18n::label("deerflow.history.state_changed"));
             }
             wait();
@@ -3552,8 +3560,14 @@ mod deletion_tests {
     fn idle_connection_is_released_before_both_stores_are_deleted() {
         let local = Uuid::new_v4();
         let events = RefCell::new(Vec::new());
-        let mut phases = [json!("idle"), json!("disconnecting"), Value::Null].into_iter();
-        delete_deerflow_history(None,"native", &[local], true, |id, command| {
+        let mut phases = [
+            json!("attached"),
+            json!("attached"),
+            json!("closing"),
+            Value::Null,
+        ]
+        .into_iter();
+        delete_deerflow_history(None, "native", &[local], true, |id, command| {
             match command {
                 Command::DeerFlow { input, .. } if input["operation"] == "session.list" => {
                     events.borrow_mut().push("list");
@@ -3580,6 +3594,8 @@ mod deletion_tests {
                 "list",
                 "wait",
                 "list",
+                "wait",
+                "list",
                 "delete-history",
                 "delete-desktop"
             ]
@@ -3592,7 +3608,10 @@ mod deletion_tests {
             ("running", true),
             ("loading", true),
             ("mutating", true),
+            ("closing", true),
+            ("deleting", true),
             ("disconnecting", true),
+            ("attached", false),
             ("idle", false),
         ] {
             let result = delete_deerflow_history(
@@ -3940,7 +3959,7 @@ impl Waku {
                 let cwd = session["cwd"].as_str().unwrap_or("");
                 let status = if session["cleanup_eligible"].as_bool() == Some(true) {
                     crate::i18n::label("deerflow.history.expired")
-                } else if session["phase"] == "idle" {
+                } else if idle_connection_phase(&session["phase"]) {
                     crate::i18n::label("deerflow.history.idle")
                 } else if !session["phase"].is_null() {
                     crate::i18n::label("deerflow.history.busy")

@@ -122,6 +122,9 @@ fn bot_navigation_preserves_the_original_chat_and_drafts(cx: &mut TestAppContext
     let metadata = json!({"cwd":path, "title":"Topic A","approval_mode":"auto","model":"fixture"});
     let approval = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pending = approval.clone();
+    // Resuming the first topic leaves the second attached until the desktop
+    // closes its idle driver. Match the Go coordinator's session.list phases.
+    let mut phases = [json!("attached"), json!("closing"), Value::Null].into_iter();
     let daemon = fixture_daemon(profile, move |request| {
         match request["operation"].as_str()? {
             "personal.home.get" => {}
@@ -181,10 +184,17 @@ fn bot_navigation_preserves_the_original_chat_and_drafts(cx: &mut TestAppContext
                 item["session"]["title"] = request["title"].clone();
                 revision += 1;
             }
-            "session.list" => return Some(json!({"sessions":[]})),
+            "session.list" => {
+                return Some(json!({"sessions":[
+                    {"session_id":"native","phase":"attached"},
+                    {"session_id":"second","phase":phases.next().unwrap()}
+                ]}));
+            }
             "personal.topic.delete" => {
+                assert_eq!(phases.len(), 0, "delete attempted before detachment");
                 assert_eq!(request["expected_revision"], revision);
                 let native = &request["session_id"];
+                assert_eq!(native, "second");
                 assert!(past.iter().any(|e| e["session_id"] == *native));
                 past.retain(|e| e["session_id"] != *native);
                 revision += 1;
@@ -580,9 +590,21 @@ fn bot_navigation_preserves_the_original_chat_and_drafts(cx: &mut TestAppContext
     window
         .update(cx, |app, window, cx| {
             assert_eq!(app.bot_history_items("Updated title").len(), 1);
-            app.delete_bot_topic("second".into(), window, cx);
+            let search = app.command_palette.test_topic_input(None);
+            window.focus(&search.read(cx).focus(), cx);
         })
         .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window.into(), "shift-f10");
+    window
+        .update(cx, |app, window, cx| {
+            let menu = app.menu_handle("bot-history-0", cx);
+            assert!(menu.is_open());
+            window.focus(menu.focus_handle(), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window.into(), "end enter");
     cx.simulate_prompt_answer(crate::i18n::label("bot.delete"));
     cx.run_until_parked();
     app.update(cx, |app, _cx| {
