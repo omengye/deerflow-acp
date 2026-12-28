@@ -1438,7 +1438,7 @@ impl Waku {
                         // pane) keeps the tick from busting sibling islands.
                         motion::pulse_lease(window.current_view(), cx);
                     }
-                    match self.external_results_for_message(message.id, cx) {
+                    match self.task_cards_for_message(message.id, cx) {
                         Some(results) => div()
                             .w_full()
                             .flex()
@@ -2164,6 +2164,9 @@ impl Waku {
                 _ => None,
             };
             let native_tool_name = activity.tool_name.as_deref().unwrap_or(&activity.title);
+            let unconfirmed = activity.complete
+                && deerflow_tasks::is_background_dispatch(activity)
+                && self.unconfirmed_dispatch(id);
             let memory_button = (activity.complete && !activity.failed && activity.mcp_server.is_none()
                 && (matches!(native_tool_name, "remember_memory" | "search_memory" | "get_memory_state")
                     || native_tool_name == "forget_memory" && activity.output.as_deref().or(activity.detail.as_deref())
@@ -2240,7 +2243,9 @@ impl Waku {
                                 .text_color(theme.text_secondary)
                                 .child(SharedString::from(action_label)),
                         )
-                        .when(!row_detail.is_empty(), |element| {
+                        .when(unconfirmed, |element| element.child(div().min_w_0().truncate()
+                            .text_color(theme.warning).child(tr!("bot.unconfirmed"))))
+                        .when(!unconfirmed && !row_detail.is_empty(), |element| {
                             element.child(
                                 div()
                                     .flex_1()

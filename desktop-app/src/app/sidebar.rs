@@ -22,7 +22,7 @@ pub fn init(cx: &mut App) {
     )]);
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub(super) enum SessionDateGroup {
     Today,
     Yesterday,
@@ -53,7 +53,7 @@ impl SessionDateGroup {
         }
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         match self {
             Self::Today => tr!("sidebar.today"),
             Self::Yesterday => tr!("sidebar.yesterday"),
@@ -107,7 +107,7 @@ fn sidebar_ordering_label(ordering: SidebarOrdering) -> String {
     }
 }
 
-fn session_date_group(timestamp: u64, today: NaiveDate) -> SessionDateGroup {
+pub(super) fn session_date_group(timestamp: u64, today: NaiveDate) -> SessionDateGroup {
     let session_date = i64::try_from(timestamp)
         .ok()
         .and_then(|timestamp| DateTime::<Utc>::from_timestamp(timestamp, 0))
@@ -1021,6 +1021,74 @@ impl Waku {
             .child(search)
     }
 
+    fn render_sidebar_bot(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = Theme::current(cx);
+        let session = self.bot_session();
+        let target = self
+            .pending_session_activation
+            .map(|p| p.session_id)
+            .or(self.state.selected_session);
+        let selected = self.settings_page.is_none()
+            && (self.bot.opening
+                || self.workspace_page == WorkspacePage::Chat
+                    && target.is_some()
+                    && (target == session
+                        || target == self.bot.draft
+                        || self
+                            .state
+                            .sessions
+                            .iter()
+                            .any(|s| Some(s.id) == target && self.bot.history(s))));
+        let loading = self.bot.opening
+            || self
+                .pending_session_activation
+                .is_some_and(|p| Some(p.session_id) == session);
+        let badge = self.bot_sidebar_badge(session);
+        self.render_sidebar_action_row("sidebar-bot", "icons/bot.svg", tr!("sidebar.bot"), cx)
+            .when(selected, |row| row.bg(theme.sidebar_item_background))
+            .when(loading || badge.is_some(), |row| {
+                row.child(div().flex_1()).child(if loading {
+                    icon("icons/loader-circle.svg", 14.0, theme.text_secondary).into_any_element()
+                } else {
+                    div().text_color(theme.accent).child(badge.unwrap_or_default()).into_any_element()
+                })
+            })
+            .on_activation(cx, Self::open_bot)
+    }
+
+    pub(super) fn bot_sidebar_badge(&self, session: Option<Uuid>) -> Option<String> {
+        let current = session.filter(|_| self.bot.topics());
+        let hidden = self.visible_bot_approval();
+        let needs_input = current
+            .and_then(|id| self.runtimes.get(&id))
+            .is_some_and(|r| {
+                (hidden.is_none() && (r.pending_permission.is_some() || !r.permission_queue.is_empty()))
+                    || r.pending_user_input.is_some()
+                    || r.pending_computer_approval.is_some()
+            });
+        if needs_input || session.is_some_and(|id| self.schedule_inbox.has_unread_session(id)) {
+            return Some("●".into());
+        }
+
+        let (summary, partial) = self.bot.today_attention_count(hidden);
+        // The chat cache tracks background and external tasks, never the
+        // foreground card. The overview also covers other topics and schedules.
+        let (local, incomplete) = current
+            .and_then(|id| self.deerflow_tasks.get(&id))
+            .filter(|tasks| tasks.has_attention_baseline())
+            .map(|tasks| tasks.bot_attention())
+            .unwrap_or_default();
+        if local == 0 && summary == 0 {
+            return None;
+        }
+        // The two sources can overlap. Avoid claiming an exact total when
+        // their counts disagree or one of the snapshots is incomplete.
+        if partial || incomplete || (local > 0 && summary > 0 && local != summary) {
+            return Some("●".into());
+        }
+        Some(local.max(summary).to_string())
+    }
+
     fn render_sidebar_schedules(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
         let unread = self.schedule_inbox.unread_fallback_count();
@@ -1640,8 +1708,9 @@ impl Waku {
         let team = &self.sidebar_lists.team;
         let local = &self.sidebar_lists.local;
         let team_count = self.team_workbench.work.threads.len();
+        let bot_height = if self.bot.available() { px(SIDEBAR_ACTION_ROW_HEIGHT) } else { Pixels::ZERO };
         let team_height = sidebar_team_height(
-            window.viewport_size().height,
+            window.viewport_size().height - bot_height,
             team_count,
             history
                 .as_ref()
@@ -1720,6 +1789,7 @@ impl Waku {
             .child(
                 controls()
                     .child(self.render_sidebar_schedules(cx))
+                    .when(self.bot.available(), |rows| rows.child(self.render_sidebar_bot(cx)))
                     .child(self.render_sidebar_section(SidebarSection::Local, cx)),
             )
             .when(history.is_none(), |sidebar| sidebar.child(div().flex_1()))
@@ -1773,6 +1843,12 @@ impl Waku {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn local_history_contains(&self, session_id: Uuid) -> bool {
+        let history = self.sidebar_rows_cached(Local::now().date_naive(), unix_time());
+        sidebar_session_row_index(&history.rows, session_id).is_some()
+    }
+
     /// Keep a newly selected session visible without disturbing local history when
     /// its row is already fully inside the viewport.
     pub(super) fn reveal_sidebar_session(&self, session_id: Uuid) {
@@ -1812,7 +1888,7 @@ impl Waku {
             },
         );
         for session in &self.state.sessions {
-            if !session.has_started() {
+            if !session.has_started() || self.bot.hidden(session) {
                 continue;
             }
             fingerprint = mix_uuid(fingerprint, session.id);
@@ -1871,7 +1947,7 @@ impl Waku {
             .state
             .sessions
             .iter()
-            .filter(|session| session.has_started())
+            .filter(|session| session.has_started() && !self.bot.hidden(session))
             .collect::<Vec<_>>();
         sort_sidebar_sessions(&mut sorted_sessions, self.state.sidebar_ordering);
         match self.state.sidebar_grouping {
@@ -2363,6 +2439,8 @@ impl Waku {
             return div().into_any_element();
         };
         let selected = self.workspace_page == WorkspacePage::Chat
+            && !self.bot.opening
+            && self.bot.draft != Some(session.id)
             && sidebar_session_selected(
                 self.state.selected_session,
                 self.pending_session_activation
@@ -2590,7 +2668,7 @@ impl Waku {
                 move |_| {
                     let rename_waku = waku.clone();
                     let remove_waku = waku.clone();
-                    vec![
+                    let items = vec![
                         MenuItem::new(tr!("common.rename"), move |window, cx| {
                             let _ = rename_waku.update(cx, |waku, cx| {
                                 waku.begin_session_rename(session_id, window, cx);
@@ -2601,7 +2679,8 @@ impl Waku {
                             let _ = remove_waku
                                 .update(cx, |waku, cx| waku.remove_session(session_id, cx));
                         }),
-                    ]
+                    ];
+                    items
                 },
             )
         };
@@ -2728,9 +2807,21 @@ impl Waku {
     ) -> impl IntoElement {
         let theme = Theme::current(cx);
         let session = self.selected_session();
-        let title = session
-            .map(localized_session_title)
-            .unwrap_or_else(|| tr!("session.new_task"));
+        let bot = session.filter(|s| self.bot.matches(s) || self.bot.draft == Some(s.id));
+        let title = if let Some(old) = session.filter(|s| self.bot.history(s)) {
+            format!(
+                "Bot · {}  ·  {}",
+                tr!("bot.history"),
+                localized_session_title(old)
+            )
+        } else if bot.is_some() {
+            let name = tr!("bot.title");
+            self.selected_workspace_path()
+                .map(|p| format!("{name}  ·  {}", p.display()))
+                .unwrap_or(name)
+        } else {
+            session.map(localized_session_title).unwrap_or_else(|| tr!("session.new_task"))
+        };
         let activity = session.filter(|chat| chat.provider == ProviderKind::DeerFlow)
             .and_then(|chat| {
                 self.deerflow_tasks.get(&chat.id).and_then(|b| b.external_activity_label())
@@ -2853,6 +2944,7 @@ impl Waku {
             .when_some(self.render_deerflow_task_chip(cx), |element, chip| {
                 element.child(chip)
             })
+            .when_some(bot, |row, session| row.children(self.bot_today_header(cx)).child(self.render_bot_menu(session.id, cx)))
             .when(!self.right_panel_visible, |element| {
                 element
                     .when(self.fps_counter_visible, |element| {
@@ -3068,7 +3160,7 @@ impl Waku {
     }
 }
 
-fn localized_session_title(session: &AgentSession) -> String {
+pub(super) fn localized_session_title(session: &AgentSession) -> String {
     let title = session.display_title();
     if title == AgentSession::DEFAULT_TITLE {
         tr!("session.new_task")

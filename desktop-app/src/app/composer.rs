@@ -2414,6 +2414,14 @@ impl Waku {
         prompt: &str,
         cx: &mut Context<Self>,
     ) -> Option<ComposerSubmission> {
+        if self.bot_blocks_input() {
+            return None;
+        }
+        if !self.valid_task_reference(prompt) {
+            self.show_toast(tr!("bot.stale_task"));
+            cx.notify();
+            return None;
+        }
         if let Some(id) = self.state.selected_session
             && self.local_session_unavailable(id)
         {
@@ -2895,6 +2903,9 @@ impl Waku {
     pub(super) fn render_composer(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::current(cx);
         let session = self.selected_session();
+        if let Some(old) = session.filter(|s| self.bot.history(s)) {
+            return self.render_history_actions(old.id, cx);
+        }
         if let Some(archived) = session.filter(|session| !session.provider.is_available()) {
             return div().p(px(12.)).text_color(theme.text_secondary)
                 .child(tr!("session.archived_provider", provider = archived.provider.display_name()));
@@ -2909,7 +2920,7 @@ impl Waku {
                     .is_some_and(|runtime| runtime.deerflow_options_pending)
         });
         let submit_action =
-            composer_submit_action(session.map(|session| session.status), preparing);
+            composer_submit_action(session.map(|session| session.status), preparing || self.bot_blocks_input());
         let escape_stop_armed = session.is_some_and(|session| {
             self.escape_stop_confirmation
                 .is_armed_for(EscapeStopTarget::for_session(session), Instant::now())
@@ -3553,7 +3564,9 @@ impl Waku {
                     let add_project = weak.clone();
                     items.push(
                         MenuItem::new(tr!("project.new_project"), move |_, cx| {
-                            let _ = add_project.update(cx, |this, cx| this.add_project(cx));
+                            let _ = add_project.update(cx, |this, cx| {
+                                this.pick_new_project(this.editable_bot_draft(), cx)
+                            });
                         })
                         .icon("icons/folder-new.svg"),
                     );

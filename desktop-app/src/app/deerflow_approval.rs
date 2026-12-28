@@ -75,8 +75,13 @@ pub(super) fn approval_dialog(card: impl IntoElement, theme: Theme, count: usize
 }
 
 impl Waku {
-    pub(super) fn tool_approval_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.selected_session()?.provider != ProviderKind::DeerFlow {
+    // The overview may suppress a duplicate only when this exact chat can
+    // render the approval. Other prompts take precedence over tool cards.
+    pub(super) fn visible_tool_approval(&self) -> Option<(&PendingPermission, usize)> {
+        if self.workspace_page != WorkspacePage::Chat
+            || self.settings_page.is_some()
+            || self.selected_session()?.provider != ProviderKind::DeerFlow
+        {
             return None;
         }
         let runtime = self.selected_runtime()?;
@@ -84,10 +89,15 @@ impl Waku {
         if runtime.pending_user_input.is_some() || runtime.pending_computer_approval.is_some() {
             return None;
         }
+        Some((p, 1 + runtime.permission_queue.len()))
+    }
+
+    pub(super) fn tool_approval_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (p, count) = self.visible_tool_approval()?;
         Some(approval_dialog(
             self.render_deerflow_permission_card(p, "composer", cx),
             Theme::current(cx),
-            1 + runtime.permission_queue.len(),
+            count,
         ))
     }
 

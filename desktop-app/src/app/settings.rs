@@ -172,6 +172,8 @@ pub(super) fn visible_settings_pages(
 
 impl Waku {
     pub(super) fn open_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.bot.leave();
+        self.pending_session_activation = None;
         let page = if page.is_visible_in_navigation() || page == SettingsPage::DeerFlowSkillCenter {
             page
         } else {

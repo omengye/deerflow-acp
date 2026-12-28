@@ -125,7 +125,8 @@ impl Waku {
             let turn_id = session.active_turn_id();
             let provider = session.provider;
             let scoped_to_turn = item.kind == ActivityKind::Plan
-                || (provider == ProviderKind::DeerFlow && item.external_acp.is_some());
+                || (provider == ProviderKind::DeerFlow
+                    && (item.external_acp.is_some() || deerflow_tasks::is_background_dispatch(&item)));
             for block in session.transcript_blocks.iter_mut().rev() {
                 let same_turn = block.turn_id == turn_id;
                 if !same_turn && scoped_to_turn {
@@ -521,6 +522,8 @@ impl Waku {
             }
             DriverEvent::DeerFlowTasks(event) => self.handle_deerflow_task_event(session_id, event, cx),
             DriverEvent::PermissionResolved { request_id } => {
+                let known = runtime.pending_permission.iter().chain(&runtime.permission_queue)
+                    .any(|p| p.request_id == request_id);
                 if runtime.pending_local_permission.as_ref().is_some_and(|sent| sent.request_id == request_id) {
                     runtime.pending_local_permission = None;
                 }
@@ -541,6 +544,9 @@ impl Waku {
                             SessionStatus::Working
                         };
                     }
+                }
+                if known {
+                    self.bot_permission_changed(session_id, runtime.pending_permission.is_none(), cx);
                 }
             }
             DriverEvent::Permission {
@@ -575,6 +581,7 @@ impl Waku {
                     if let Some(session) = self.state.session_mut(session_id) {
                         session.status = SessionStatus::Waiting;
                     }
+                    self.bot_permission_changed(session_id, false, cx);
                 }
             }
             DriverEvent::UserInputRequested {
@@ -849,6 +856,7 @@ impl Waku {
                         TurnStatus::Failed
                     },
                 );
+                self.refresh_settled_bot_turn(session_id, cx);
                 runtime.pending_permission = None;
                 runtime.permission_queue.clear();
                 runtime.pending_user_input = None;
@@ -889,7 +897,13 @@ impl Waku {
                 self.fail_deerflow_budget_connection(session_id, error.clone());
                 runtime.last_driver_error = Some(error.clone());
                 if self.state.selected_session == Some(session_id) {
-                    self.show_toast(error.clone());
+                    if self.selected_session().is_some_and(|s| self.bot.hidden(s))
+                        && error.to_ascii_lowercase().contains("attached to another connection")
+                    {
+                        self.show_toast(tr!("bot.today_other_client"));
+                    } else {
+                        self.show_toast(error.clone());
+                    }
                 }
                 // An optimistic pursuit turn has no submission to fail with.
                 // Unwind it so the error cannot strand a spinner; if the
@@ -912,8 +926,9 @@ impl Waku {
                 }
             }
             DriverEvent::LocalSessionAttachmentFailed(error) => {
+                let message = tr!("deerflow.session.reconnect_failed", error = compact_driver_error(&error));
                 if self.state.selected_session == Some(session_id) {
-                    self.show_toast(tr!("deerflow.session.reconnect_failed", error = compact_driver_error(&error)));
+                    self.show_toast(message);
                 }
                 // Drop this adapter. An explicit session attach can query the
                 // running daemon again without resubmitting a provider command.
@@ -1076,8 +1091,11 @@ fn activity_patch_matches(
     provider: ProviderKind,
     same_turn: bool,
 ) -> bool {
-    // Even a patch without tool metadata must not reopen a previous invocation.
-    if !same_turn && provider == ProviderKind::DeerFlow && activity.external_acp.is_some() {
+    // Providers can reuse call IDs. A later turn, even an untyped update,
+    // must not overwrite the original dispatch and its persisted task ID.
+    if !same_turn && provider == ProviderKind::DeerFlow
+        && (activity.external_acp.is_some() || deerflow_tasks::is_background_dispatch(activity))
+    {
         return false;
     }
     match &patch.source_id {
@@ -1114,6 +1132,20 @@ fn merge_external_acp_update(activity: &mut ActivityItem, update: &mut ActivityI
 mod external_acp_stream_tests {
     use super::*;
     use crate::model::{ExternalAcpActivity, ExternalAcpOutcome};
+
+    #[test]
+    fn a_reused_tool_call_id_cannot_replace_a_previous_dispatch_receipt() {
+        let dispatch = ActivityItem::new(
+            Some("call".into()), ActivityKind::Tool, "background_agent", None, true,
+        ).with_output(Some(r#"{"id":"first"}"#.into()));
+        for title in ["background_agent", "task_status", "Tool"] {
+            let patch = ActivityItem::new(
+                Some("call".into()), ActivityKind::Tool, title, None, false,
+            );
+            assert!(!activity_patch_matches(&dispatch, &patch, ProviderKind::DeerFlow, false));
+            assert!(activity_patch_matches(&dispatch, &patch, ProviderKind::DeerFlow, true));
+        }
+    }
 
     #[test]
     fn terminal_receipt_keeps_first_observation_and_survives_late_progress() {

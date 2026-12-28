@@ -1021,6 +1021,7 @@ impl RightPanelSurface {
 
     fn label(&self) -> String {
         match self {
+            Self::BotToday => crate::i18n::label("bot.today").into(),
             Self::DeerFlowTasks => crate::i18n::label("deerflow.runtime.title").into(),
             Self::Browser(_) => tr!("right_panel.browser"),
             Self::Terminal(_) => tr!("right_panel.terminal"),
@@ -1044,7 +1045,7 @@ impl RightPanelSurface {
 
     fn icon_path(&self) -> &'static str {
         match self {
-            Self::DeerFlowTasks => "icons/bot.svg",
+            Self::BotToday | Self::DeerFlowTasks => "icons/bot.svg",
             Self::Browser(_) => "icons/globe.svg",
             Self::Terminal(_) => "icons/terminal.svg",
             Self::BackgroundWork { key, .. } => work_kind_icon(key.kind),
@@ -1091,7 +1092,7 @@ fn reusable_surface_index(
         RightPanelSurface::BackgroundWork { key, .. } => surfaces.iter().position(|surface| {
             matches!(surface, RightPanelSurface::BackgroundWork { key: candidate, .. } if candidate == key)
         }),
-        RightPanelSurface::DeerFlowTasks | RightPanelSurface::Files | RightPanelSurface::Diff | RightPanelSurface::File(_) => {
+        RightPanelSurface::BotToday | RightPanelSurface::DeerFlowTasks | RightPanelSurface::Files | RightPanelSurface::Diff | RightPanelSurface::File(_) => {
             surfaces.iter().position(|surface| surface == requested)
         }
     }
@@ -2513,6 +2514,7 @@ impl Waku {
             Some(RightPanelSurface::Published(file)) => self
                 .render_published_file(file, width, window, cx)
                 .into_any_element(),
+            Some(RightPanelSurface::BotToday) => self.render_bot_today(cx),
             Some(RightPanelSurface::DeerFlowTasks) => self.render_deerflow_runtime(cx),
             None => self.render_right_panel_chooser(cx).into_any_element(),
             Some(RightPanelSurface::BackgroundWork { key, .. }) => self

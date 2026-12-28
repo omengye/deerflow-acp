@@ -475,6 +475,7 @@ impl Waku {
                     let id = id.clone();
                     move |this, _, cx| {
                         let s = &mut this.schedule_page;
+                        s.today_occurrence = None;
                         s.history_id = if s.history_id == id {
                             String::new()
                         } else {
@@ -914,7 +915,10 @@ impl Waku {
             .skip(s.history_page * PAGE_SIZE)
             .take(PAGE_SIZE)
         {
-            let mut run = column(4.0).child(
+            let mut run = column(4.0)
+                .when(s.today_occurrence.as_deref() == Some(text(entry, "id")), |row| {
+                    row.border_l_2().border_color(theme.accent).pl(px(6.0)).bg(theme.overlay)
+                }).child(
                 row()
                     .justify_between()
                     .child(format!(

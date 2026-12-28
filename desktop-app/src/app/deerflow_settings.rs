@@ -1397,6 +1397,9 @@ impl Waku {
                             .observed_applied_generation
                             .is_some_and(|previous| applied_generation > previous);
                         let ready = model_refresh_ready(&status);
+                        if ready && (this.deerflow_settings.status["running"] != true || applied) {
+                            this.refresh_bot(cx);
+                        }
                         if ready && !this.search_plugins.loaded {
                             this.search_plugins_request("search-status", json!({}), cx);
                         }
@@ -1482,6 +1485,7 @@ impl Waku {
                             match phase {
                                 DeerFlowServicePhase::Ready => {
                                     this.deerflow_settings.startup_completion_pending = false;
+                                    this.refresh_bot(cx);
                                     this.deerflow_settings.notice =
                                         Some(crate::i18n::label("deerflow.settings.ready_notice").into());
                                     this.show_success_toast(crate::i18n::label("deerflow.settings.ready"));
@@ -3430,7 +3434,8 @@ fn deletable_phase(phase: &Value) -> bool {
 /// Runs entirely on a worker. Close only this desktop's matching drivers,
 /// wait for the ACP coordinator to release ownership, and verify both
 /// persistent stores before reporting success to the UI.
-fn delete_deerflow_history(
+pub(super) fn delete_deerflow_history(
+    topic: Option<Value>,
     native_id: &str,
     local_ids: &[Uuid],
     owns_connection: bool,
@@ -3487,10 +3492,36 @@ fn delete_deerflow_history(
             anyhow::bail!(crate::i18n::label("deerflow.history.not_released"));
         }
     }
-    let deleted = manage(
-        &mut request,
-        json!({"operation":"session.delete","session_id":native_id}),
-    )?;
+    let deleted = if let Some(input) = topic {
+        // Topic deletion also checks membership and revision in the native
+        // deletion transaction. Preserve its error code for the history UI.
+        let ResponsePayload::DeerFlow { data } = request(
+            Uuid::nil(),
+            Command::DeerFlow {
+                operation: "manage-envelope".into(),
+                input,
+            },
+        )?
+        else {
+            anyhow::bail!(crate::i18n::label("deerflow.history.invalid_response"));
+        };
+        if data["ok"] != true {
+            let message = match data["code"].as_str() {
+                Some("busy") => tr!("bot.busy"),
+                Some("revision_conflict" | "instance_mismatch" | "invalid_request") => {
+                    tr!("bot.conflict")
+                }
+                _ => tr!("deerflow.history.delete_unconfirmed"),
+            };
+            anyhow::bail!(message);
+        }
+        data["data"].clone()
+    } else {
+        manage(
+            &mut request,
+            json!({"operation":"session.delete","session_id":native_id}),
+        )?
+    };
     if !deleted["deleted"]
         .as_array()
         .is_some_and(|ids| ids.iter().any(|id| id == native_id))
@@ -3522,7 +3553,7 @@ mod deletion_tests {
         let local = Uuid::new_v4();
         let events = RefCell::new(Vec::new());
         let mut phases = [json!("idle"), json!("disconnecting"), Value::Null].into_iter();
-        delete_deerflow_history("native", &[local], true, |id, command| {
+        delete_deerflow_history(None,"native", &[local], true, |id, command| {
             match command {
                 Command::DeerFlow { input, .. } if input["operation"] == "session.list" => {
                     events.borrow_mut().push("list");
@@ -3565,6 +3596,7 @@ mod deletion_tests {
             ("idle", false),
         ] {
             let result = delete_deerflow_history(
+                None,
                 "native",
                 &[],
                 owned,
@@ -3585,6 +3617,7 @@ mod deletion_tests {
     fn unconfirmed_purge_does_not_remove_desktop_record() {
         for deleted in [json!([]), json!(["another-session"]), Value::Null] {
             let result = delete_deerflow_history(
+                None,
                 "native",
                 &[Uuid::new_v4()],
                 false,
@@ -3607,6 +3640,7 @@ mod deletion_tests {
         let waits = RefCell::new(0);
         let mut closes = 0;
         let result = delete_deerflow_history(
+            None,
             "native",
             &[],
             true,
@@ -3627,6 +3661,7 @@ mod deletion_tests {
     #[test]
     fn desktop_cleanup_failure_is_reported_for_retry() {
         let result = delete_deerflow_history(
+            None,
             "native",
             &[Uuid::new_v4()],
             false,
@@ -3704,6 +3739,7 @@ impl Waku {
                 .background_executor()
                 .spawn(async move {
                     delete_deerflow_history(
+                        None,
                         &session_id,
                         &ids,
                         !drivers.is_empty(),

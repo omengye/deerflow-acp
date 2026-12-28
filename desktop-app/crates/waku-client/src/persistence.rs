@@ -1018,6 +1018,66 @@ pub fn hydrate_session(
     }
 }
 
+// Device-only UI preference. Never persist task IDs, titles, or session details.
+pub fn load_bot_reminder() -> Option<[String; 2]> {
+    let path = default_app_state_path().with_file_name("bot-reminder.json");
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub fn save_bot_reminder(value: &[String; 2]) -> io::Result<()> {
+    write_json_atomically(&default_app_state_path().with_file_name("bot-reminder.json"), value)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct BotNotificationPreference {
+    #[serde(default)]
+    pub system_approvals: bool,
+    #[serde(default)]
+    pub quiet_hours_enabled: bool,
+    #[serde(default = "default_quiet_start_hour")]
+    pub quiet_start_hour: u8,
+    #[serde(default = "default_quiet_end_hour")]
+    pub quiet_end_hour: u8,
+}
+
+fn default_quiet_start_hour() -> u8 {
+    22
+}
+
+fn default_quiet_end_hour() -> u8 {
+    8
+}
+
+impl BotNotificationPreference {
+    pub fn in_quiet_hours(self, hour: u8) -> bool {
+        if !self.quiet_hours_enabled {
+            return false;
+        }
+        let start = self.quiet_start_hour % 24;
+        let end = self.quiet_end_hour % 24;
+        if start == end {
+            return false;
+        }
+        if start < end {
+            hour >= start && hour < end
+        } else {
+            hour >= start || hour < end
+        }
+    }
+}
+
+pub fn load_bot_notification_preference() -> BotNotificationPreference {
+    let path = default_app_state_path().with_file_name("bot-notify.json");
+    fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_bot_notification_preference(value: &BotNotificationPreference) -> io::Result<()> {
+    write_json_atomically(&default_app_state_path().with_file_name("bot-notify.json"), value)
+}
+
 fn write_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

@@ -393,6 +393,18 @@ impl Waku {
         self.remeasure_transcript_row(TranscriptRowKind::Message(message_index));
     }
 
+    pub(super) fn reveal_dispatch(&self,session:Uuid,message:Uuid,cx:&mut Context<Self>) {
+        let Some(chat)=self.selected_session().filter(|s|s.id==session) else {return};
+        let Some(index)=chat.messages.iter().position(|m|m.id==message) else {return};
+        self.sync_transcript_rows();
+        let Some(row)=self.transcript_row_kinds.borrow().iter()
+            .position(|kind|*kind==TranscriptRowKind::Message(index)) else {return};
+        self.transcript_anchor_following.set(false);
+        self.active_transcript_rows().scroll_to(ListOffset{item_ix:row,offset_in_item:Pixels::ZERO});
+        self.transcript_is_scrolled.set(true);
+        cx.notify();
+    }
+
     pub(super) fn remeasure_changed_files(&self, turn_id: Uuid) {
         let target = self
             .selected_session()

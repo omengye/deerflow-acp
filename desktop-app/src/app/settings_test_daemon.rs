@@ -38,7 +38,21 @@ pub(super) fn fixture_daemon(
                             default_cwd: root.clone(),
                             projectless_root: Some(root.clone()),
                         },
-                        Command::DeerFlow { operation, input } if operation == "manage" => {
+                        Command::HydrateSession { .. } => {
+                            ResponsePayload::Session { session: None }
+                        }
+                        Command::Start { .. } => ResponsePayload::Started {
+                            supports_steer: false,
+                        },
+                        Command::ReplayEvents { .. } => ResponsePayload::ReplayEvents {
+                            epoch: uuid::Uuid::nil(),
+                            events: Vec::new(),
+                            through_sequence: 0,
+                            next_sequence: 0,
+                            has_more: false,
+                        },
+                        Command::DeerFlow { operation, input }
+                            if matches!(operation.as_str(), "manage" | "manage-envelope") => {
                             manage(&input)
                                 .map(|data| ResponsePayload::DeerFlow { data })
                                 .unwrap_or(ResponsePayload::Ack)

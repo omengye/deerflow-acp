@@ -93,7 +93,7 @@ fn load_remote_task_state(
     for session in &mut sessions {
         session.detail_loaded = false;
     }
-    Ok(RemoteTaskStateSnapshot { projects, sessions })
+    Ok(RemoteTaskStateSnapshot { connection: client.connection_id(), projects, sessions })
 }
 
 /// The running turn and the user message that opened it — the identity other
@@ -220,11 +220,26 @@ fn prepare_submission(
     // and spawn children. It belongs behind the same animated preparation
     // boundary as Git work, otherwise the last spinner frame visibly freezes
     // just before Stop appears.
+    let mut driver_start = driver_start;
+    let mut created_topic = None;
+    if let Some(Ok(request)) = driver_start.as_mut()
+        && let Some(input) = request.new_topic.take()
+    {
+        let reply = super::bot::create_topic(&request.daemon.client(), input, project_path)?;
+        let native = reply["data"]["main_session_id"]
+            .as_str()
+            .expect("validated Bot response");
+        request.options.provider_cursor = Some(ProviderResumeCursor::DeerFlow {
+            session_id: native.to_owned(),
+        });
+        created_topic = Some(reply);
+    }
     let driver = driver_start.map(|request| {
         request.and_then(|request| start_driver(request, project_path.to_path_buf()))
     });
 
     Ok(PreparedSubmission {
+        created_topic,
         workspace,
         checkpoint_warning,
         driver,
@@ -370,6 +385,7 @@ impl Waku {
         snapshot: RemoteTaskStateSnapshot,
         cx: &mut Context<Self>,
     ) {
+        self.bot_reconnected(snapshot.connection, cx);
         let runtime_ids = self.runtimes.keys().copied().collect::<HashSet<_>>();
         let removed = merge_remote_session_catalog(
             &mut self.state.sessions,
@@ -377,6 +393,7 @@ impl Waku {
             |session_id| runtime_ids.contains(&session_id),
         );
         for session_id in &removed {
+            self.bot.forget(*session_id);
             self.runtime_attach_pending.remove(session_id);
             self.runtime_attach_misses.remove(session_id);
             self.runtimes.remove(session_id);
@@ -1251,6 +1268,9 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot_blocks_input() {
+            return;
+        }
         let UserMessageAction {
             session_id,
             message_id,
@@ -1368,6 +1388,9 @@ impl Waku {
     }
 
     fn submit_message_edit_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if self.bot_blocks_input() {
+            return;
+        }
         let Some(edit) = self.message_edit.clone() else {
             return;
         };
@@ -1786,6 +1809,7 @@ impl Waku {
             context_window,
         } = self.session_options(&session);
         Ok(DriverStartRequest {
+            new_topic: self.bot_creation_request(session)?,
             session_id: session.id,
             provider: session.provider,
             options: DriverStartOptions {
@@ -1809,6 +1833,13 @@ impl Waku {
 
     /// Attach or start an idle runtime for approvals, tasks and session controls.
     pub(super) fn start_idle_runtime(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        // A Bot draft has no native identity until its first real submission.
+        if self.bot.draft == Some(session_id) {
+            self.fail_deerflow_budget_connection(session_id, tr!("bot.send_first"));
+            self.show_toast(tr!("bot.send_first"));
+            cx.notify();
+            return;
+        }
         if self.runtimes.contains_key(&session_id)
             || self.idle_runtime_starts.contains(&session_id)
             || self.submission_preparations.contains(&session_id)
@@ -1821,7 +1852,10 @@ impl Waku {
             .iter()
             .find(|session| session.id == session_id)
         else {
-            self.fail_deerflow_budget_connection(session_id, crate::i18n::label("deerflow.runtime.chat_gone").into());
+            self.fail_deerflow_budget_connection(
+                session_id,
+                crate::i18n::label("deerflow.runtime.chat_gone").into(),
+            );
             return;
         };
         if !session.provider.is_available() {
@@ -1846,8 +1880,6 @@ impl Waku {
                 session_id,
                 tr!("errors.prepare_task_project_not_found"),
             );
-            self.show_toast(tr!("errors.prepare_task_project_not_found"));
-            cx.notify();
             return;
         };
         let naming_prompt = session.display_title().to_owned();
@@ -1910,12 +1942,15 @@ impl Waku {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                    // behind this start resubmit through the ordinary path,
+                // behind this start resubmit through the ordinary path,
                 // which starts its own runtime.
                 self.pending_deerflow_approvals.remove(&session_id);
                 self.fail_deerflow_budget_connection(session_id, error.to_string());
-                if self.daemon.is_remote() || !waku_client::DaemonClient::is_transport_lost(&error) {
-                    self.show_toast(error.to_string());
+                let toast = (self.daemon.is_remote()
+                    || !waku_client::DaemonClient::is_transport_lost(&error))
+                .then(|| error.to_string());
+                if let Some(message) = toast {
+                    self.show_toast(message);
                 }
                 self.drain_queued_message(session_id, cx);
                 cx.notify();
@@ -1925,6 +1960,7 @@ impl Waku {
         let PreparedSubmission {
             workspace,
             checkpoint_warning: _,
+            created_topic: _,
             driver,
         } = prepared;
         if !self
@@ -1969,8 +2005,11 @@ impl Waku {
             Some(Err(error)) => {
                 self.pending_deerflow_approvals.remove(&session_id);
                 self.fail_deerflow_budget_connection(session_id, error.to_string());
-                if self.daemon.is_remote() || !waku_client::DaemonClient::is_transport_lost(&error) {
-                    self.show_toast(error.to_string());
+                let toast = (self.daemon.is_remote()
+                    || !waku_client::DaemonClient::is_transport_lost(&error))
+                .then(|| error.to_string());
+                if let Some(message) = toast {
+                    self.show_toast(message);
                 }
                 self.drain_queued_message(session_id, cx);
                 cx.notify();
@@ -2357,6 +2396,15 @@ impl Waku {
                 .unwrap_or_default();
             self.driver_start_request_for_session(session, provisional_cwd)
         });
+        if self.bot.draft == Some(session_id)
+            && let Some(Err(error)) = &driver_start
+        {
+            self.restore_unsent_submission(session_id, submission, cx);
+            self.show_toast(error.to_string());
+            self.refresh_bot(cx);
+            cx.notify();
+            return;
+        }
         let Some(project) = self
             .state
             .projects
@@ -2505,10 +2553,17 @@ impl Waku {
                     }
                     self.splice_transcript_rows_after_visibility_change(&previous_kinds);
                     if !recovery {
-                        self.show_toast(tr!("errors.create_worktree", error = error));
+                        if self.bot.draft == Some(session_id) {
+                            self.show_toast(error.to_string());
+                        } else {
+                            self.show_toast(tr!("errors.create_worktree", error = error));
+                        }
                     }
                 }
                 self.restore_unsent_submission(session_id, submission, cx);
+                if self.bot.draft == Some(session_id) {
+                    self.refresh_bot(cx);
+                }
                 cx.notify();
                 return;
             }
@@ -2517,7 +2572,11 @@ impl Waku {
             workspace,
             checkpoint_warning,
             driver: prepared_driver,
+            created_topic,
         } = prepared;
+        if let Some(reply) = created_topic {
+            self.accept_created_topic(session_id, reply, cx);
+        }
         // The turn began at accept time; it must still be the untouched one
         // this preparation belongs to. Cancellation is blocked while the
         // preparation set holds the session, so a mismatch means the session

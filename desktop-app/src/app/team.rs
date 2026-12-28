@@ -854,6 +854,8 @@ impl Waku {
     }
 
     pub(super) fn open_team_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot.leave();
+        self.pending_session_activation = None;
         self.settings_page = None;
         self.workspace_page = WorkspacePage::Team;
         let focus = self.team_workbench.composer_input.read(cx).focus();

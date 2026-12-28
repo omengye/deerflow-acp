@@ -888,6 +888,8 @@ pub struct ProviderSessionHistory {
     /// user prompts. Never infer these from the user's own words.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub media_offsets: std::collections::BTreeMap<Uuid, Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_blocks: Vec<TranscriptBlock>,
     #[serde(default)]
     pub turns: Vec<AgentTurn>,
 }

@@ -585,6 +585,7 @@ fn fitted_panel_widths(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RightPanelSurface {
+    BotToday,
     DeerFlowTasks,
     Browser(Uuid),
     Terminal(Uuid),
@@ -612,6 +613,7 @@ struct PendingCheckpointCapture {
 /// from [`SessionStatus`] lets the composer distinguish that non-cancellable
 /// preparation window from a connecting provider that can already be stopped.
 struct PreparedSubmission {
+    created_topic: Option<serde_json::Value>,
     workspace: SessionWorkspace,
     checkpoint_warning: Option<anyhow::Error>,
     /// `None` reuses an already-live runtime. `Some` contains the result of a
@@ -623,6 +625,7 @@ struct PreparedSubmission {
 /// is still on the UI thread. `cwd` is replaced with the materialized
 /// worktree path by the background preparation task.
 struct DriverStartRequest {
+    new_topic: Option<serde_json::Value>,
     session_id: Uuid,
     provider: ProviderKind,
     options: DriverStartOptions,
@@ -638,6 +641,7 @@ struct PreparedDriver {
 }
 
 struct RemoteTaskStateSnapshot {
+    connection: Uuid,
     projects: Vec<Project>,
     sessions: Vec<AgentSession>,
 }
@@ -1278,6 +1282,7 @@ pub struct Waku {
     channel_settings: channels::ChannelSettings,
     schedule_page: schedules::SchedulePage,
     schedule_inbox: schedules::ScheduleNotificationInbox,
+    bot: bot::Bot,
     workspace_page: WorkspacePage,
     team_workbench: team::TeamWorkbench,
     deerflow_approval_states: HashMap<Uuid, String>,
@@ -1708,6 +1713,7 @@ mod autocomplete;
 mod background_work;
 mod branches;
 mod cancel_drain;
+mod bot;
 mod channels;
 #[cfg(all(test, target_os = "windows"))]
 mod settings_test_daemon;
@@ -2054,6 +2060,9 @@ impl Waku {
         entity.update(cx, |this, cx| {
             this.restart_task_state_sync();
             this.auto_start_deerflow(cx);
+            if this.daemon.is_remote() {
+                this.refresh_bot(cx);
+            }
             for session_id in startup_live_session_ids {
                 this.start_runtime_attachment(session_id, cx);
             }
@@ -2459,6 +2468,7 @@ impl Waku {
 
             cx.observe_window_activation(window, |this: &mut Self, window, cx| {
                 if window.is_window_active() {
+                    this.refresh_bot(cx);
                     this.reload_clean_right_panel_file_editors(cx);
                     // The working tree and branch may have moved while another
                     // app had focus — a checkout in a terminal, an edit in an
@@ -2530,7 +2540,7 @@ impl Waku {
                         // the text field is empty. Preserve the shortcut's
                         // previous no-op behavior until that draft is sent or
                         // cleared.
-                        if this.composer_attachments.is_empty() {
+                        if this.composer_attachments.is_empty() && !this.bot_blocks_input() {
                             this.steer_oldest_queued_message(cx);
                         }
                     }
@@ -3033,6 +3043,7 @@ impl Waku {
                 channel_settings,
                 schedule_page,
                 schedule_inbox: schedules::ScheduleNotificationInbox::default(),
+                bot: bot::Bot::default(),
                 workspace_page: WorkspacePage::Chat,
                 team_workbench,
                 deerflow_approval_states: HashMap::new(),

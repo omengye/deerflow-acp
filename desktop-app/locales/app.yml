@@ -491,6 +491,160 @@ common.rename:
 session.new_task:
   en: New task
 
+sidebar.bot:
+  en: "Bot"
+bot.title:
+  en: "Bot · Personal assistant"
+bot.options:
+  en: "Bot options"
+bot.topic:
+  en: "New topic"
+bot.history:
+  en: "Chat history"
+bot.filter:
+  en: "Filter Bot history by title"
+bot.return:
+  en: "Back to current topic"
+bot.resume:
+  en: "Continue this chat"
+bot.past_pending:
+  en: "The previous chat stays in Bot history with %{count} active agents and %{approvals} pending approvals."
+bot.delegate:
+  en: "Run in background"
+bot.delegate_draft:
+  en: "Use background_agent for the work below. Give it a short title and only the goal, constraints and acceptance criteria it needs. Report the returned task ID and end this turn without task_wait or polling. If you cannot delegate, explain why."
+bot.review:
+  en: "Review approval"
+bot.unconfirmed:
+  en: "Task creation unconfirmed. Check the task panel before retrying."
+bot.follow:
+  en: "Ask about result"
+bot.locate:
+  en: "Go to original message"
+bot.follow_draft:
+  en: "Ask about “%{title}”. Check task_status in this chat first. Do not dispatch again."
+bot.stale_task:
+  en: "The task reference has changed or is unavailable. Reopen the original card or remove the reference before sending."
+bot.report:
+  en: "Agent report · %{text}"
+bot.shortened:
+  en: "Excerpt"
+bot.resume_first:
+  en: "Continue this chat before asking about the result."
+bot.today_dismiss:
+  en: "Dismiss this reminder for today"
+bot.today_updated:
+  en: "Updated %{time}"
+bot.today_loading:
+  en: "Updating…"
+bot.today_refresh:
+  en: "Refresh"
+bot.today_error:
+  en: "Could not refresh. Check your connection and try again."
+bot.today_partial:
+  en: "Partial list. Check tasks or schedules for more."
+bot.today_attention:
+  en: "Needs your attention"
+bot.today_running:
+  en: "In progress"
+bot.today_result:
+  en: "Today’s results"
+bot.today_quiet:
+  en: "Quiet records"
+bot.today_schedule:
+  en: "Scheduled task"
+bot.today_foreground:
+  en: "Current turn"
+bot.today_background:
+  en: "Background task"
+bot.today_approval:
+  en: "Confirmation required"
+bot.today_pending:
+  en: "Queued"
+bot.today_wait:
+  en: "Waiting for dependencies"
+bot.today_cancelled_roles:
+  en: "Role cancelled"
+bot.today_suspended:
+  en: "Paused"
+bot.today_blocked:
+  en: "Blocked · Check the original task"
+bot.today_unknown:
+  en: "Check the outcome"
+bot.today_failed:
+  en: "Failed"
+bot.today_done:
+  en: "Completed"
+bot.today_cancelled:
+  en: "Cancelled"
+bot.today_skipped:
+  en: "Skipped"
+bot.today_refresh_needed:
+  en: "Status needs refresh"
+bot.today_due:
+  en: "Scheduled for %{time}"
+bot.today_save_failed:
+  en: "Could not save this reminder preference."
+bot.today_missing:
+  en: "Check the original schedule. This run is outside its available history."
+bot.today_schedule_busy:
+  en: "Finish editing the schedule first."
+bot.today_other_client:
+  en: "This chat is open on another client. Handle the task there."
+bot.today:
+  en: "Task overview"
+bot.today_prompt:
+  en: "Task overview · Needs attention"
+bot.today_unavailable:
+  en: "Open the current Bot topic to see the task overview."
+bot.today_empty:
+  en: "No pending work or results for today."
+bot.conflict:
+  en: "Bot topics changed or the selected chat is unavailable. Refresh and try again."
+bot.send_first:
+  en: "Send a message to start this topic first."
+bot.delete:
+  en: "Delete chat"
+bot.delete_confirm:
+  en: "Delete “%{title}” and its completed task records? This cannot be undone. Workspace files will be kept."
+bot.busy:
+  en: "Finish active tasks and pending approvals before deleting this chat."
+bot.rename_hint:
+  en: "Edit the title and press Enter to save or Esc to cancel."
+bot.history_menu:
+  en: "Chat actions (Shift+F10)"
+bot.invalid_title:
+  en: "Enter a title of 1–256 characters."
+bot.info:
+  en: "Chat details"
+bot.failed:
+  en: "Could not open Bot. Check the connection and try again."
+bot.plan_no_delegate:
+  en: "Plan mode is read-only and cannot dispatch background tasks. Switch out of plan mode first."
+bot.subagents_disabled:
+  en: "Subagents are disabled for this chat. Enable subagents before delegating background tasks."
+bot.os_notify_on:
+  en: "Enable approval system notifications"
+bot.os_notify_off:
+  en: "Disable approval system notifications"
+bot.os_notify_enabled:
+  en: "System notifications enabled for Bot approvals."
+bot.os_notify_disabled:
+  en: "System notifications disabled for Bot approvals."
+bot.os_approval_body:
+  en: "An action requires your confirmation."
+bot.continue_task:
+  en: "Continue task"
+bot.continue_native_draft:
+  en: "Continue “%{title}”. Check task_status first, then call background_agent with its returned childSessionId and the next step below. Return the new task ID without task_wait unless asked."
+bot.continue_external_draft:
+  en: "Continue “%{title}”. Check task_status first, then call background_agent with the same externalAgent and followupTaskId=%{task} for the next step below."
+bot.stop:
+  en: "Stop"
+bot.descendants_active:
+  en: "Waiting for %{count} subtasks"
+bot.artifacts_count:
+  en: "%{count} artifacts"
 sidebar.new_session:
   en: New Chat
 sidebar.today:

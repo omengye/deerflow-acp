@@ -26,6 +26,7 @@ alacritty_terminal = { version = "0.26", default-features = false }
 anyhow = "1.0"
 base64 = "0.22"
 chrono = "0.4"
+iana-time-zone = "0.1"
 crossbeam-channel = "0.5"
 dirs = "6.0"
 flate2 = "1"

@@ -612,6 +612,43 @@ mod tests {
     }
 
     #[test]
+    fn native_detached_work_does_not_block_foreground_queue() {
+        use super::super::tests::{load, node};
+        let mut b = browser();
+        let mut child = node("native", "root/run", "background", 1);
+        load(&mut b, vec![child.clone()]);
+        assert_eq!(b.live_chat_tasks, 1);
+        assert!(b.external_updates.is_empty());
+        // A real foreground lookup still gates the queue until the root ends.
+        let lookup = Action::ExecutionGet { run_id: String::new() };
+        let command = b.begin(lookup.clone()).unwrap();
+        assert!(b.defer_queue_for_foreground());
+        let mut done = state("run", 2);
+        done.status = "completed".into();
+        done.resumable = false;
+        b.accept(&command, Response::Execution(done)).unwrap();
+        assert!(!b.defer_queue_for_foreground());
+        assert!(b.has_live_detached(), "exit protection remains active");
+
+        // A child waiting for approval belongs in task details, not the
+        // foreground recovery controls of an unrelated question.
+        child.version += 1;
+        child.status = "waiting_input".into();
+        child.waiting = Some(waku_protocol::deerflow_tasks::Waiting {
+            kind: "permission".into(),
+            intent_count: 1,
+            task_ids: vec![],
+            resumable: false,
+        });
+        load(&mut b, vec![child.clone()]);
+        assert!(approvals::needs_approval(&b.chat_nodes[&key(&child)].node));
+        assert!(!b.defer_queue_for_foreground());
+        let command = b.begin(lookup).unwrap();
+        b.accept(&command, Response::Execution(state("later", 1))).unwrap();
+        assert!(b.defer_queue_for_foreground());
+    }
+
+    #[test]
     fn foreground_recovery_keeps_queued_input_until_discovery_completes() {
         let mut b = browser();
         b.foreground.refresh_needed = true;

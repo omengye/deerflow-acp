@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn projectless_workspace(
+    workspace: waku_client::WorkspaceClient,
+) -> anyhow::Result<Project> {
+    match workspace
+        .request(waku_client::WorkspaceOperation::CreateProjectlessWorkspace { prompt: None })?
+    {
+        waku_client::WorkspaceResult::ProjectlessWorkspace { cwd } => {
+            let mut project = Project::from_path(cwd);
+            project.name = Project::PROJECTLESS_NAME.to_owned();
+            Ok(project)
+        }
+        _ => anyhow::bail!("the daemon returned an invalid projectless response"),
+    }
+}
+
 fn permission_response_allowed(
     permission: Option<&PendingPermission>,
     request_id: &str,
@@ -71,6 +86,7 @@ impl Waku {
         {
             return;
         }
+        self.bot.leave();
         self.reveal_sidebar_session(session_id);
         let needs_hydration = self
             .state
@@ -242,7 +258,7 @@ impl Waku {
         }
         if self
             .selected_session()
-            .is_some_and(|session| !session.has_started())
+            .is_some_and(|session| !session.has_started() && self.bot.draft != Some(session.id))
         {
             self.session_navigation.remember_new_task(session_id);
         }
@@ -269,6 +285,13 @@ impl Waku {
         {
             self.start_runtime_attachment(session_id, cx);
         }
+        if self
+            .selected_session()
+            .is_some_and(|session| self.bot.matches(session) || self.bot.draft == Some(session.id))
+        {
+            self.bot_entered_main_session();
+        }
+        self.activate_today_target(session_id, cx);
         cx.notify();
     }
 
@@ -298,7 +321,8 @@ impl Waku {
             .state
             .sessions
             .iter()
-            .find(|session| session.project_id == project_id && session.provider.is_available() && !session.has_started())
+            .find(|session| session.project_id == project_id && session.provider.is_available()
+                && self.bot.draft != Some(session.id) && !session.has_started())
             .map(|session| session.id)
         {
             self.select_session(draft_id, cx);
@@ -389,8 +413,8 @@ impl Waku {
             return;
         };
         let project_id = self.state.sessions[index].project_id;
-        let composer_draft_key =
-            crate::persistence::ComposerDraftKey::for_session(&self.state.sessions[index]);
+        let composer_draft_key = self.draft_key(&self.state.sessions[index]);
+        self.bot.forget(session_id);
         let projectless = self
             .state
             .projects
@@ -482,6 +506,7 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.bot.leave();
         self.settings_page = None;
         self.workspace_page = WorkspacePage::Chat;
         self.set_section_collapsed(sidebar::SidebarSection::Local, false, cx);
@@ -756,6 +781,10 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot.opening {
+            self.cancel_bot_open(window, cx);
+            return;
+        }
         if self.settings_page.take().is_some() {
             let focus_handle = self.composer_focus(cx);
             window.focus(&focus_handle, cx);
@@ -845,6 +874,10 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.bot.opening {
+            self.cancel_bot_open(window, cx);
+            return;
+        }
         // The switcher focus lands after its deferred overlay is painted.
         // Route the root Escape action here too so an immediate press always
         // cancels the provisional selection instead of reaching the session.
@@ -1446,11 +1479,11 @@ impl Waku {
         } else {
             runtime.pending_permission = runtime.permission_queue.pop_front();
         }
-        if self.daemon.is_remote()
-            && runtime.pending_permission.is_none()
-            && let Some(session) = self.selected_session_mut()
-        {
-            session.status = SessionStatus::Working;
+        if self.daemon.is_remote() && runtime.pending_permission.is_none() {
+            if let Some(session) = self.selected_session_mut() {
+                session.status = SessionStatus::Working;
+            }
+            self.bot_permission_changed(session_id, true, cx);
         }
         cx.notify();
     }
@@ -1733,6 +1766,10 @@ impl Waku {
     }
 
     pub(super) fn add_project(&mut self, cx: &mut Context<Self>) {
+        self.pick_new_project(None, cx);
+    }
+
+    pub(super) fn pick_new_project(&mut self, bot_draft: Option<Uuid>, cx: &mut Context<Self>) {
         if self.daemon.is_remote() {
             self.show_toast(tr!("errors.remote_project_picker"));
             cx.notify();
@@ -1749,6 +1786,25 @@ impl Waku {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |this, cx| {
+                    if let Some(id) = bot_draft {
+                        if this.editable_bot_draft() != Some(id) {
+                            return;
+                        }
+                        let project = this
+                            .state
+                            .projects
+                            .iter()
+                            .find(|p| p.path == path)
+                            .map(|p| p.id)
+                            .unwrap_or_else(|| {
+                                let project = Project::from_path(path);
+                                let id = project.id;
+                                this.state.projects.push(project);
+                                id
+                            });
+                        this.bot_change_project(id, project, cx);
+                        return;
+                    }
                     if let Some(existing) = this.state.projects.iter().find(|p| p.path == path) {
                         this.select_project(existing.id, cx);
                         return;
@@ -1770,6 +1826,7 @@ impl Waku {
             .iter()
             .find(|session| {
                 !session.has_started()
+                    && self.bot.draft != Some(session.id)
                     && self.state.projects.iter().any(|project| {
                         project.id == session.project_id
                             && project.is_projectless()
@@ -1786,21 +1843,10 @@ impl Waku {
         cx.spawn(async move |waku, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    match workspace.request(
-                        waku_client::WorkspaceOperation::CreateProjectlessWorkspace {
-                            prompt: None,
-                        },
-                    )? {
-                        waku_client::WorkspaceResult::ProjectlessWorkspace { cwd } => Ok(cwd),
-                        _ => anyhow::bail!("the daemon returned an invalid projectless response"),
-                    }
-                })
+                .spawn(async move { projectless_workspace(workspace) })
                 .await;
             let _ = waku.update(cx, |waku, cx| match result {
-                Ok(cwd) => {
-                    let mut project = Project::from_path(cwd);
-                    project.name = Project::PROJECTLESS_NAME.to_owned();
+                Ok(project) => {
                     let project_id = project.id;
                     waku.state.projects.push(project);
                     waku.create_session_for(project_id, cx);

@@ -65,7 +65,7 @@ impl Waku {
         let Some(session) = self.state.sessions.iter().find(|session| session.id == session_id) else {
             return;
         };
-        let key = crate::persistence::ComposerDraftKey::for_session(session);
+        let key = self.draft_key(session);
         let selected = self.state.selected_session == Some(session_id);
         // Unwinding the first optimistic turn can return a session to its
         // project-scoped draft key. A navigation during preparation may have
@@ -94,6 +94,14 @@ impl Waku {
         cx.notify();
     }
 
+    pub(super) fn draft_key(&self, session: &AgentSession) -> crate::persistence::ComposerDraftKey {
+        if self.bot.draft == Some(session.id) {
+            crate::persistence::ComposerDraftKey::Session(session.id)
+        } else {
+            crate::persistence::ComposerDraftKey::for_session(session)
+        }
+    }
+
     pub(super) fn selected_composer_draft_key(
         &self,
     ) -> Option<crate::persistence::ComposerDraftKey> {
@@ -105,7 +113,7 @@ impl Waku {
                     .iter()
                     .find(|session| session.id == selected)
             })
-            .map(crate::persistence::ComposerDraftKey::for_session)
+            .map(|session| self.draft_key(session))
     }
 
     fn current_composer_draft(&self, cx: &App) -> crate::persistence::ComposerDraft {
@@ -160,12 +168,20 @@ impl Waku {
         project_id: Uuid,
         cx: &mut Context<Self>,
     ) {
+        if let Some(id) = self.editable_bot_draft() {
+            self.bot_change_project(id, project_id, cx);
+            return;
+        }
         let source = self.selected_composer_draft_key();
         self.select_project(project_id, cx);
         self.move_composer_draft_after_project_change(source, cx);
     }
 
     pub(super) fn create_projectless_session_from_composer(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.editable_bot_draft() {
+            self.bot_projectless(Some(id), None, cx);
+            return;
+        }
         let source = self.selected_composer_draft_key();
         self.create_projectless_session(cx);
         self.move_composer_draft_after_project_change(source, cx);

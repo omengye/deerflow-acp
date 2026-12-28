@@ -318,6 +318,10 @@ impl ContextMenuHandle {
         open_menu(self, position, SurfaceFocus::Card, false, window, cx);
     }
 
+    pub(crate) fn open_at_pointer(&self, window: &mut Window, cx: &mut App) {
+        open_menu(self, window.mouse_position(), SurfaceFocus::Card, false, window, cx);
+    }
+
     pub fn close(&self, window: &mut Window, cx: &mut App) {
         let was_open = {
             let mut state = self.state.borrow_mut();
@@ -918,6 +922,20 @@ pub fn context_menu<E>(
 where
     E: ParentElement + Styled + InteractiveElement + IntoElement + 'static,
 {
+    context_menu_with_priority(1, element, id, handle, items)
+}
+
+/// A menu in a deferred overlay must paint above the overlay itself.
+pub(crate) fn context_menu_with_priority<E>(
+    priority: usize,
+    element: E,
+    id: impl Into<ElementId>,
+    handle: &ContextMenuHandle,
+    items: impl Fn(&mut App) -> Vec<MenuItem> + 'static,
+) -> AnyElement
+where
+    E: ParentElement + Styled + InteractiveElement + IntoElement + 'static,
+{
     let id: ElementId = id.into();
     let open_at = handle.state.borrow().open;
     let handle_for_down = handle.clone();
@@ -968,7 +986,7 @@ where
                         items,
                     }),
             )
-            .with_priority(1),
+            .with_priority(priority),
         )
         .into_any_element()
 }

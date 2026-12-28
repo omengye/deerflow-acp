@@ -50,7 +50,7 @@ impl Waku {
         let session = self.selected_session()?.id;
         let browser = self.deerflow_tasks.get(&session)?;
         let key = browser.external_updates.first()?;
-        let node = &browser.external_nodes.get(key)?.node;
+        let node = &browser.chat_nodes.get(key)?.node;
         let report = node.external.as_ref()?;
         let theme = Theme::current(cx);
         let syncing = browser.activity_syncing();
@@ -186,7 +186,7 @@ impl Waku {
             })
     }
 
-    fn open_external_task_detail(&mut self, session: Uuid, key: &Key, cx: &mut Context<Self>) {
+    pub(in crate::app) fn open_external_task_detail(&mut self, session: Uuid, key: &Key, cx: &mut Context<Self>) {
         let Some(active) = self
             .selected_session()
             .filter(|active| active.id == session)
@@ -199,6 +199,7 @@ impl Waku {
         };
         self.open_right_panel_surface(RightPanelSurface::DeerFlowTasks, cx);
         let browser = self.deerflow_tasks.entry(session).or_default();
+        browser.attention.opening = Some(key.clone());
         browser.show_receipts = false;
         browser.show_management = true;
         let action = Action::Get {

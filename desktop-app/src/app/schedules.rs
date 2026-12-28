@@ -321,6 +321,7 @@ pub(super) struct SchedulePage {
     delete: Option<Guard>,
     confirm_full: Option<Guard>,
     history_id: String,
+    today_occurrence: Option<String>,
     history: Vec<Value>,
     page: usize,
     history_page: usize,
@@ -352,6 +353,7 @@ impl SchedulePage {
             delete: None,
             confirm_full: None,
             history_id: String::new(),
+            today_occurrence: None,
             history: vec![],
             page: 0,
             history_page: 0,
@@ -383,6 +385,7 @@ impl SchedulePage {
     }
 
     fn change_page(&mut self, page: usize) {
+        self.today_occurrence = None;
         self.page = page;
         self.details_id = None;
         self.history_id.clear();
@@ -510,7 +513,7 @@ fn notify_when_label(notify: &Value) -> &'static str {
     }
 }
 
-fn notification_label(status: &str) -> &'static str {
+pub(super) fn notification_label(status: &str) -> &'static str {
     match status {
         "ready" => crate::i18n::label("deerflow.schedules.pending"),
         "sending" => crate::i18n::label("deerflow.schedules.sending"),
@@ -608,7 +611,21 @@ impl Waku {
         cx.notify();
     }
 
+    pub(super) fn open_today_schedule(&mut self, id: String, occurrence: String, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.schedule_page;
+        if s.busy() || s.pending_id().is_some() {
+            self.show_toast(tr!("bot.today_schedule_busy"));
+            return;
+        }
+        s.history_id = id;
+        s.history.clear();
+        s.history_page = 0;
+        s.today_occurrence = Some(occurrence);
+        self.open_schedules(window, cx);
+    }
+
     pub(super) fn open_schedules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot.leave();
         self.close_team_page(window, cx);
         self.pending_session_activation = None;
         self.settings_page = None;
@@ -711,6 +728,7 @@ impl Waku {
         let mut changed = false;
 
         for delivery in deliveries {
+            self.invalidate_bot_today(&delivery.source_session_id, cx);
             let matched = (!delivery.source_session_id.is_empty()).then(|| {
                 self.state
                     .sessions
@@ -1047,9 +1065,20 @@ impl Waku {
                                     s.history.clear();
                                     s.history_page = 0;
                                 }
+                                let reveal = s.history.is_empty() && !poll;
                                 if sent["id"] == s.history_id {
                                     s.history = data["history"].as_array().cloned().unwrap_or_default();
                                     s.history_page = s.history_page.min(s.history.len().saturating_sub(1) / PAGE_SIZE);
+                                }
+                                if reveal && let Some(occurrence) = s.today_occurrence.as_deref() {
+                                    s.page = schedule_list_page(&s.items, s.page, Some(&s.history_id));
+                                    s.reveal_task(&s.history_id);
+                                    if let Some(i) = s.history.iter().position(|v| v["id"] == occurrence) {
+                                        s.history_page = i / PAGE_SIZE;
+                                    } else {
+                                        s.today_occurrence = None;
+                                        s.notice = Some(tr!("bot.today_missing"));
+                                    }
                                 }
                                 // A poll never overwrites a draft or hides an actionable error.
                                 s.connection_error = None;

@@ -26,8 +26,9 @@ use uuid::Uuid;
 use waku_protocol::workspace::DEERFLOW_OUTPUT_FRAGMENT;
 
 use crate::model::{
-    AgentTurn, Message, MessageRole, ProviderKind, ProviderResumeCursor, ProviderSessionHistory,
-    ProviderSessionSummary, TurnStatus,
+    ActivityItem, ActivityKind, AgentTurn, Message, MessageRole, ProviderKind,
+    ProviderResumeCursor, ProviderSessionHistory, ProviderSessionSummary, TranscriptBlock,
+    TurnStatus,
 };
 
 const MAX_CATALOG_PAGES: usize = 20;
@@ -372,6 +373,13 @@ fn history_from_updates_with_images(
         ) {
             saw_agent_activity = true;
         }
+        if matches!(kind, Some("tool_call" | "tool_call_update")) {
+            let Some(turn_id) = history.turns.last().map(|turn| turn.id) else {
+                continue;
+            };
+            record_replayed_tool_activity(&mut history, turn_id, update);
+            continue;
+        }
         if kind != Some("agent_message_chunk") {
             continue;
         }
@@ -507,6 +515,124 @@ fn store_image_content(
         .store_image_bytes(mime, &bytes)?)
 }
 
+fn replayed_tool_output(update: &Value) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput").filter(|v| !v.is_null()) {
+        return Some(
+            raw.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| raw.to_string()),
+        );
+    }
+    let items = update.get("content").and_then(Value::as_array)?;
+    for item in items {
+        if let Some(text) = item.pointer("/content/text").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+        if let Some(text) = item.get("text").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+fn record_replayed_tool_activity(
+    history: &mut ProviderSessionHistory,
+    turn_id: Uuid,
+    update: &Value,
+) {
+    let source_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status = update.get("status").and_then(Value::as_str);
+    let complete = matches!(status, Some("completed" | "failed"));
+    let failed = status == Some("failed");
+    let tool_name = update
+        .pointer("/_meta/deerflow/toolName")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            update
+                .pointer("/_meta/deerflow/tool_name")
+                .and_then(Value::as_str)
+        });
+    let mcp_server = update
+        .pointer("/_meta/deerflow/mcpServer")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            update
+                .pointer("/_meta/deerflow/mcp_server")
+                .and_then(Value::as_str)
+        });
+    let output = replayed_tool_output(update);
+    if let Some(ref call_id) = source_id {
+        for block in history
+            .transcript_blocks
+            .iter_mut()
+            .rev()
+            .filter(|b| b.turn_id == Some(turn_id))
+        {
+            if let Some(existing) = block
+                .activities
+                .iter_mut()
+                .rev()
+                .find(|item| item.source_id.as_deref() == Some(call_id.as_str()))
+            {
+                if let Some(name) = title {
+                    existing.title = name.to_owned();
+                }
+                if let Some(name) = tool_name {
+                    existing.tool_name = Some(name.to_owned());
+                }
+                if let Some(server) = mcp_server {
+                    existing.mcp_server = Some(server.to_owned());
+                }
+                if complete {
+                    existing.complete = true;
+                }
+                if failed {
+                    existing.failed = true;
+                }
+                if let Some(text) = output {
+                    existing.output = Some(text);
+                }
+                return;
+            }
+        }
+    }
+    let label = title.or(tool_name).unwrap_or("Tool");
+    let mut item = ActivityItem::new(source_id, ActivityKind::Tool, label, None, complete)
+        .with_tool_name(tool_name)
+        .with_failed(failed)
+        .with_output(output);
+    if let Some(server) = mcp_server {
+        item.mcp_server = Some(server.to_owned());
+    }
+    let after_message = history.messages.len();
+    if let Some(block) = history
+        .transcript_blocks
+        .last_mut()
+        .filter(|b| b.turn_id == Some(turn_id) && b.after_message == after_message)
+    {
+        block.activities.push(item);
+    } else {
+        history.transcript_blocks.push(TranscriptBlock {
+            after_message,
+            turn_id: Some(turn_id),
+            activities: vec![item],
+        });
+    }
+}
+
 fn retain_recent_messages(history: &mut ProviderSessionHistory, limit: usize) {
     let retained = history
         .turns
@@ -515,9 +641,17 @@ fn retain_recent_messages(history: &mut ProviderSessionHistory, limit: usize) {
         .take(limit)
         .map(|turn| turn.id)
         .collect::<HashSet<_>>();
+    let before = history.messages.len();
     history
         .messages
         .retain(|message| message.turn_id.is_some_and(|id| retained.contains(&id)));
+    let removed = before.saturating_sub(history.messages.len());
+    history
+        .transcript_blocks
+        .retain(|block| block.turn_id.is_some_and(|id| retained.contains(&id)));
+    for block in &mut history.transcript_blocks {
+        block.after_message = block.after_message.saturating_sub(removed);
+    }
 }
 
 #[cfg(test)]
@@ -626,6 +760,29 @@ mod tests {
             update,
         ]);
         assert_eq!(history.messages[1].content, expected);
+    }
+
+    #[test]
+    fn replayed_background_dispatch_receipts_survive_import_and_trimming() {
+        let mut history = history_from_updates(&[
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"old turn"}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old answer"}}),
+            json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"run background"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"call-bg","title":"background_agent","status":"pending","_meta":{"deerflow":{"toolName":"background_agent"}}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"call-bg","status":"completed","content":[{"type":"content","content":{"type":"text","text":"{\"id\":\"task-42\"}"}}]}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Dispatched task-42"}}),
+        ]);
+        assert_eq!(history.transcript_blocks.len(), 1);
+        let item = &history.transcript_blocks[0].activities[0];
+        assert_eq!(item.source_id.as_deref(), Some("call-bg"));
+        assert_eq!(item.tool_name.as_deref(), Some("background_agent"));
+        assert!(item.complete && !item.failed);
+        assert_eq!(item.output.as_deref(), Some("{\"id\":\"task-42\"}"));
+        assert_eq!(history.transcript_blocks[0].after_message, 3);
+        retain_recent_messages(&mut history, 1);
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.transcript_blocks.len(), 1);
+        assert_eq!(history.transcript_blocks[0].after_message, 1);
     }
 
     #[test]

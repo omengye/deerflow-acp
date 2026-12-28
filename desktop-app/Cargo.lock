@@ -8236,6 +8236,7 @@ dependencies = [
  "futures-lite",
  "gpui",
  "gpui_platform",
+ "iana-time-zone",
  "image",
  "libc",
  "mermaid-rs-renderer",

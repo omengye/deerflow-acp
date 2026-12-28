@@ -22,6 +22,7 @@ actions!(
         SelectPageDown,
         SelectPageUp,
         Confirm,
+        TopicMenu,
         Dismiss
     ]
 );
@@ -48,6 +49,17 @@ const MAX_CARD_HEIGHT: f32 = 480.0;
 /// win either way.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(
+            "escape",
+            Dismiss,
+            Some("CommandPalette > TopicRename > TextInput"),
+        ),
+        KeyBinding::new(
+            "enter",
+            Confirm,
+            Some("CommandPalette > TopicRename > TextInput"),
+        ),
+        KeyBinding::new("shift-f10", TopicMenu, Some(SEARCH_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(SEARCH_CONTEXT)),
         KeyBinding::new("up", SelectPrevious, Some(SEARCH_CONTEXT)),
         KeyBinding::new("ctrl-n", SelectNext, Some(SEARCH_CONTEXT)),
@@ -68,6 +80,7 @@ pub fn init(cx: &mut App) {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum PaletteSection {
+    Topic(super::sidebar::SessionDateGroup),
     Suggested,
     Tasks,
     Sessions,
@@ -79,6 +92,7 @@ enum PaletteSection {
 impl PaletteSection {
     fn label(self) -> String {
         crate::i18n::translate(match self {
+            Self::Topic(group) => return group.label(),
             Self::Suggested => "command_palette.suggested",
             Self::Tasks => "command_palette.tasks",
             Self::Sessions => "command_palette.sessions",
@@ -91,7 +105,7 @@ impl PaletteSection {
     fn query_rank(self) -> usize {
         match self {
             Self::Commands | Self::Suggested | Self::Sessions | Self::Providers => 0,
-            Self::Tasks => 1,
+            Self::Tasks | Self::Topic(_) => 1,
             Self::Settings => 2,
         }
     }
@@ -146,6 +160,7 @@ impl PaletteIdentifier {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PaletteAction {
+    Topic(String),
     NewTask,
     Resume,
     ChooseResumeProvider,
@@ -167,6 +182,7 @@ enum PaletteAction {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum CommandPaletteView {
+    Topics,
     #[default]
     Commands,
     Resume,
@@ -369,6 +385,7 @@ pub(super) struct CommandPaletteUi {
     focus_generation: u64,
     previous_focus: Option<FocusHandle>,
     view: CommandPaletteView,
+    renaming_topic: Option<String>,
     results: Vec<CommandPaletteItem>,
     message_searches: QueryCache<String, Vec<crate::persistence::SessionMessageMatch>>,
     active_message_query: Option<String>,
@@ -387,6 +404,13 @@ pub(super) struct CommandPaletteUi {
 }
 
 impl CommandPaletteUi {
+    #[cfg(test)]
+    pub(super) fn test_topic_input(&self, editing: Option<&str>) -> &Entity<TextInput> {
+        assert!(self.open && self.view == CommandPaletteView::Topics);
+        assert_eq!(self.renaming_topic.as_deref(), editing);
+        &self.search
+    }
+
     pub(super) fn new(search: Entity<TextInput>) -> Self {
         Self {
             search,
@@ -394,6 +418,7 @@ impl CommandPaletteUi {
             focus_generation: 0,
             previous_focus: None,
             view: CommandPaletteView::Commands,
+            renaming_topic: None,
             results: Vec::new(),
             message_searches: QueryCache::new(MESSAGE_SEARCH_CACHE_CAPACITY),
             active_message_query: None,
@@ -444,6 +469,14 @@ impl Waku {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_view(CommandPaletteView::Commands, window, cx);
+    }
+
+    pub(super) fn open_history_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette_view(CommandPaletteView::Topics, window, cx);
+    }
+
+    fn open_palette_view(&mut self, view: CommandPaletteView, window: &mut Window, cx: &mut Context<Self>) {
         let open_menus = self
             .menus
             .borrow()
@@ -459,8 +492,9 @@ impl Waku {
             Some(self.page_focus(cx))
         };
 
+        self.command_palette.renaming_topic = None;
         self.command_palette.open = true;
-        self.command_palette.view = CommandPaletteView::Commands;
+        self.command_palette.view = view;
         self.command_palette.focus_generation =
             self.command_palette.focus_generation.wrapping_add(1);
         self.command_palette.message_searches.clear();
@@ -480,7 +514,7 @@ impl Waku {
         self.command_palette
             .search
             .update(cx, |input, cx| input.clear(cx));
-        self.refresh_command_palette_results("", false, cx);
+        self.refresh_command_palette_localized_text(cx);
 
         // Closing an open GPUI menu can call its toggle observers back into
         // this entity, so release this action listener's mutable borrow first.
@@ -515,6 +549,7 @@ impl Waku {
         if !self.command_palette.open {
             return;
         }
+        self.command_palette.renaming_topic = None;
         self.command_palette.open = false;
         self.command_palette.focus_generation =
             self.command_palette.focus_generation.wrapping_add(1);
@@ -561,8 +596,12 @@ impl Waku {
     }
 
     fn dismiss_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.renaming_topic.is_some() {
+            self.cancel_topic_rename(window, cx);
+            return;
+        }
         match self.command_palette.view {
-            CommandPaletteView::Commands => self.close_command_palette(window, cx),
+            CommandPaletteView::Commands | CommandPaletteView::Topics => self.close_command_palette(window, cx),
             CommandPaletteView::Resume => self.leave_command_palette_resume_view(cx),
             CommandPaletteView::ResumeProviders => {
                 self.leave_command_palette_resume_provider_view(cx)
@@ -573,6 +612,7 @@ impl Waku {
     pub(super) fn refresh_command_palette_localized_text(&mut self, cx: &mut Context<Self>) {
         let placeholder = match self.command_palette.view {
             CommandPaletteView::Commands => tr!("command_palette.placeholder"),
+            CommandPaletteView::Topics => tr!("bot.filter"),
             CommandPaletteView::Resume => tr!("command_palette.resume_placeholder"),
             CommandPaletteView::ResumeProviders => {
                 tr!("command_palette.resume_provider_placeholder")
@@ -593,7 +633,7 @@ impl Waku {
         }
         if matches!(
             self.command_palette.view,
-            CommandPaletteView::Resume | CommandPaletteView::ResumeProviders
+            CommandPaletteView::Resume | CommandPaletteView::ResumeProviders | CommandPaletteView::Topics
         ) {
             self.refresh_command_palette_results(query, false, cx);
             cx.notify();
@@ -1135,6 +1175,35 @@ impl Waku {
         _cx: &App,
     ) {
         match self.command_palette.view {
+            CommandPaletteView::Topics => {
+                if self.command_palette.renaming_topic.is_some() {
+                    self.command_palette.results.clear();
+                    return;
+                }
+                let today = chrono::Local::now().date_naive();
+                self.command_palette.results = self
+                    .bot_history_items(query)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (id, title, cwd, time))| {
+                        let group = super::sidebar::session_date_group(time, today);
+                        let mut item = CommandPaletteItem::command(
+                            PaletteSection::Topic(group),
+                            title,
+                            "icons/bot.svg",
+                            None,
+                            PaletteAction::Topic(id),
+                            "",
+                            index,
+                        );
+                        item.detail = Some(cwd);
+                        item
+                    })
+                    .collect();
+                self.command_palette.selected = 0;
+                self.command_palette.scroll.scroll_to_item(0);
+                return;
+            }
             CommandPaletteView::Resume => {
                 self.refresh_command_palette_resume_results(query, preserve_selection);
                 return;
@@ -1374,6 +1443,19 @@ impl Waku {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Uuid {
+        let mode = self.selected_session().map(|s| s.runtime_mode)
+            .unwrap_or(self.state.last_runtime_mode);
+        self.import_provider_session_with_mode(summary, history, mode, window, cx)
+    }
+
+    pub(super) fn import_provider_session_with_mode(
+        &mut self,
+        summary: ProviderSessionSummary,
+        history: ProviderSessionHistory,
+        runtime_mode: RuntimeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Uuid {
         if let Some(session_id) = self
             .state
             .sessions
@@ -1408,10 +1490,6 @@ impl Waku {
             project_id
         };
         let provider = summary.provider();
-        let runtime_mode = self
-            .selected_session()
-            .map(|session| session.runtime_mode)
-            .unwrap_or(self.state.last_runtime_mode);
         let now = unix_time();
         let created_at = if summary.created_at == 0 {
             now
@@ -1429,6 +1507,7 @@ impl Waku {
         session.last_reply_at = has_history.then_some(updated_at);
         session.messages = history.messages;
         session.media_offsets = history.media_offsets;
+        session.transcript_blocks = history.transcript_blocks;
         session.turns = history.turns;
         let session_id = session.id;
         self.state.push_session(session);
@@ -1527,12 +1606,91 @@ impl Waku {
         .detach();
     }
 
+    pub(super) fn refresh_history_palette(&mut self, cx: &mut Context<Self>) {
+        if self.command_palette.open && self.command_palette.view == CommandPaletteView::Topics {
+            let query = self.command_palette.search.read(cx).content().to_owned();
+            self.refresh_command_palette_results(&query, true, cx);
+        }
+    }
+
+    fn cancel_topic_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette.renaming_topic = None;
+        self.command_palette
+            .search
+            .update(cx, |input, cx| input.clear(cx));
+        self.refresh_history_palette(cx);
+        window.focus(&self.command_palette.search.read(cx).focus(), cx);
+        cx.notify();
+    }
+
+    fn edit_topic_title(&mut self, native: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.topic_title(&native) else {
+            return;
+        };
+        self.command_palette.renaming_topic = Some(native);
+        self.command_palette.results.clear();
+        self.command_palette.search.update(cx, |input, cx| {
+            input.set_content(title, cx);
+            input.select_all_text(cx);
+        });
+        window.focus(&self.command_palette.search.read(cx).focus(), cx);
+        cx.notify();
+    }
+
+    fn topic_menu_items(weak: &WeakEntity<Self>, native: &str) -> Vec<MenuItem> {
+        let resume = weak.clone();
+        let rename = weak.clone();
+        let delete = weak.clone();
+        let resume_id = native.to_owned();
+        let rename_id = native.to_owned();
+        let delete_id = native.to_owned();
+        vec![
+            MenuItem::new(tr!("bot.resume"), move |window, cx| {
+                let _ = resume.update(cx, |this, cx| {
+                    this.close_command_palette(window, cx);
+                    this.resume_bot_topic(resume_id.clone(), window, cx);
+                });
+            }),
+            MenuItem::new(tr!("common.rename"), move |window, cx| {
+                let _ = rename.update(cx, |this, cx| this.edit_topic_title(rename_id.clone(), window, cx));
+            }),
+            MenuItem::Separator,
+            MenuItem::new(tr!("bot.delete"), move |window, cx| {
+                let _ = delete.update(cx, |this, cx| this.delete_bot_topic(delete_id.clone(), window, cx));
+            }),
+        ]
+    }
+
     fn execute_command_palette_selection(
         &mut self,
         index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(native) = self.command_palette.renaming_topic.clone() {
+            let title = self
+                .command_palette
+                .search
+                .read(cx)
+                .content()
+                .trim()
+                .to_owned();
+            if title.is_empty()
+                || title.chars().count() > 256
+                || title.chars().any(char::is_control)
+            {
+                self.show_toast(tr!("bot.invalid_title"));
+                return;
+            }
+            self.command_palette.renaming_topic = None;
+            self.command_palette
+                .search
+                .update(cx, |input, cx| input.clear(cx));
+            self.refresh_history_palette(cx);
+            self.rename_bot_topic(native, title, cx);
+            cx.notify();
+            return;
+        }
         let index = index.unwrap_or(self.command_palette.selected);
         let Some(action) = self
             .command_palette
@@ -1566,6 +1724,7 @@ impl Waku {
         self.close_command_palette(window, cx);
         match action {
             PaletteAction::NewTask => self.new_session_action(&NewSession, window, cx),
+            PaletteAction::Topic(native) => self.open_bot_history(native, window, cx),
             PaletteAction::OpenProject => self.new_project_action(&NewProject, window, cx),
             PaletteAction::FocusComposer => self.focus_composer_action(&FocusComposer, window, cx),
             PaletteAction::CopyIdentifier(identifier) => {
@@ -1651,7 +1810,7 @@ impl Waku {
         let results_pending = match self.command_palette.view {
             CommandPaletteView::Resume => self.command_palette.provider_sessions_pending,
             CommandPaletteView::Commands => self.command_palette.message_search_pending,
-            CommandPaletteView::ResumeProviders => false,
+            CommandPaletteView::ResumeProviders | CommandPaletteView::Topics => false,
         };
         let show_empty_state = should_show_command_palette_empty_state(
             if resume_view {
@@ -1683,35 +1842,43 @@ impl Waku {
             let error = resume_view
                 .then(|| self.command_palette.provider_session_error.clone())
                 .flatten();
-            let (icon_path, title, hint, spinning) = if show_loading_state {
-                (
-                    "icons/loader-circle.svg",
-                    tr!("command_palette.loading_sessions"),
-                    None,
-                    true,
-                )
-            } else if let Some(error) = error {
-                (
-                    "icons/alert.svg",
-                    tr!("command_palette.could_not_load_sessions"),
-                    Some(error),
-                    false,
-                )
-            } else if resume_view {
-                (
-                    "icons/search.svg",
-                    tr!("command_palette.no_resume_sessions"),
-                    Some(tr!("command_palette.no_resume_sessions_hint")),
-                    false,
-                )
-            } else {
-                (
-                    "icons/search.svg",
-                    tr!("command_palette.no_results"),
-                    Some(tr!("command_palette.no_results_hint")),
-                    false,
-                )
-            };
+            let (icon_path, title, hint, spinning) =
+                if self.command_palette.renaming_topic.is_some() {
+                    (
+                        "icons/bot.svg",
+                        tr!("common.rename"),
+                        Some(tr!("bot.rename_hint")),
+                        false,
+                    )
+                } else if show_loading_state {
+                    (
+                        "icons/loader-circle.svg",
+                        tr!("command_palette.loading_sessions"),
+                        None,
+                        true,
+                    )
+                } else if let Some(error) = error {
+                    (
+                        "icons/alert.svg",
+                        tr!("command_palette.could_not_load_sessions"),
+                        Some(error),
+                        false,
+                    )
+                } else if resume_view {
+                    (
+                        "icons/search.svg",
+                        tr!("command_palette.no_resume_sessions"),
+                        Some(tr!("command_palette.no_resume_sessions_hint")),
+                        false,
+                    )
+                } else {
+                    (
+                        "icons/search.svg",
+                        tr!("command_palette.no_results"),
+                        Some(tr!("command_palette.no_results_hint")),
+                        false,
+                    )
+                };
             let empty_icon = icon(icon_path, 18.0, theme.text_ghost);
             results = results.child(
                 div()
@@ -1852,128 +2019,160 @@ impl Waku {
                 };
                 let content_match = item.content_match.clone();
                 let shortcut = item.shortcut;
-                results = results.child(
-                    div()
-                        .id(SharedString::from(format!("command-palette-row-{index}")))
-                        .when(
-                            starts_section && item.section == PaletteSection::Providers,
-                            |row| row.mt(px(PROVIDER_SECTION_TOP_MARGIN)),
-                        )
-                        .h(px(command_palette_row_height(item)))
-                        .px(px(11.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(if highlighted {
-                            theme.border_strong
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .cursor_default()
-                        .when(highlighted, |row| row.bg(theme.overlay_strong))
-                        .hover(|row| row.bg(theme.overlay))
-                        .active(|row| row.opacity(0.82))
-                        .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                            if *hovering {
-                                this.set_command_palette_selection(index, cx);
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.execute_command_palette_selection(Some(index), window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .child(
+                let row = div()
+                    .id(SharedString::from(format!("command-palette-row-{index}")))
+                    .when(
+                        starts_section && item.section == PaletteSection::Providers,
+                        |row| row.mt(px(PROVIDER_SECTION_TOP_MARGIN)),
+                    )
+                    .h(px(command_palette_row_height(item)))
+                    .px(px(11.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(if highlighted {
+                        theme.border_strong
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_default()
+                    .when(highlighted, |row| row.bg(theme.overlay_strong))
+                    .hover(|row| row.bg(theme.overlay))
+                    .active(|row| row.opacity(0.82))
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        if *hovering {
+                            this.set_command_palette_selection(index, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.execute_command_palette_selection(Some(index), window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if importing {
+                                motion::spin(icon("icons/loader-circle.svg", 16.0, icon_color))
+                            } else {
+                                row_mark
+                            }),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(sp(14.0))
+                                            .font_weight(if highlighted {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if highlighted {
+                                                theme.text
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .child(item.label.clone()),
+                                    )
+                                    .when_some(detail, |row, detail| {
+                                        row.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(sp(12.5))
+                                                .text_color(theme.text_tertiary)
+                                                .child(detail),
+                                        )
+                                    }),
+                            )
+                            .when_some(content_match, |column, matched| {
+                                column.child(
+                                    div()
+                                        .min_w_0()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(sp(12.5))
+                                        .child(palette_content_match_text(
+                                            &matched,
+                                            &search_query,
+                                            window,
+                                            theme,
+                                        )),
+                                )
+                            }),
+                    )
+                    .when_some(shortcut, |row, shortcut| {
+                        row.child(
                             div()
-                                .size(px(20.0))
+                                .h(px(22.0))
+                                .min_w(px(28.0))
+                                .px(px(7.0))
+                                .rounded(px(7.0))
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(if importing {
-                                    motion::spin(icon("icons/loader-circle.svg", 16.0, icon_color))
-                                } else {
-                                    row_mark
-                                }),
+                                .bg(theme.overlay_strong)
+                                .text_size(sp(12.5))
+                                .text_color(theme.text_tertiary)
+                                .child(shortcut),
                         )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_baseline()
-                                        .gap(px(7.0))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(sp(14.0))
-                                                .font_weight(if highlighted {
-                                                    FontWeight::MEDIUM
-                                                } else {
-                                                    FontWeight::NORMAL
-                                                })
-                                                .text_color(if highlighted {
-                                                    theme.text
-                                                } else {
-                                                    theme.text_secondary
-                                                })
-                                                .child(item.label.clone()),
-                                        )
-                                        .when_some(detail, |row, detail| {
-                                            row.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(sp(12.5))
-                                                    .text_color(theme.text_tertiary)
-                                                    .child(detail),
-                                            )
-                                        }),
-                                )
-                                .when_some(content_match, |column, matched| {
-                                    column.child(
-                                        div()
-                                            .min_w_0()
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(sp(12.5))
-                                            .child(palette_content_match_text(
-                                                &matched,
-                                                &search_query,
-                                                window,
-                                                theme,
-                                            )),
-                                    )
-                                }),
-                        )
-                        .when_some(shortcut, |row, shortcut| {
-                            row.child(
-                                div()
-                                    .h(px(22.0))
-                                    .min_w(px(28.0))
-                                    .px(px(7.0))
-                                    .rounded(px(7.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(theme.overlay_strong)
-                                    .text_size(sp(12.5))
-                                    .text_color(theme.text_tertiary)
-                                    .child(shortcut),
-                            )
-                        }),
-                );
+                    });
+                if let PaletteAction::Topic(native) = &item.action {
+                    let menu = self.menu_handle(format!("bot-history-{index}"), cx);
+                    let more = menu.clone();
+                    let native = native.clone();
+                    let weak = cx.entity().downgrade();
+                    let row = row.child(
+                        div()
+                            .id(SharedString::from(format!("topic-actions-{index}")))
+                            .size(px(28.0))
+                            .flex_none()
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.overlay_strong))
+                            .tooltip(Tooltip::text(tr!("bot.history_menu")))
+                            .child(icon("icons/ellipsis.svg", 16.0, theme.text_secondary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                more.open_at_pointer(window, cx);
+                            }),
+                    );
+                    results = results.child(crate::ui::menu::context_menu_with_priority(
+                        4,
+                        div().w_full().child(row),
+                        SharedString::from(format!("bot-history-menu-{index}")),
+                        &menu,
+                        move |_| Self::topic_menu_items(&weak, &native),
+                    ));
+                } else {
+                    results = results.child(row);
+                }
             }
         }
 
@@ -1999,6 +2198,17 @@ impl Waku {
                 }))
                 .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| {
                     this.move_command_palette_selection(-PAGE_STEP, cx)
+                }))
+                .on_action(cx.listener(|this, _: &TopicMenu, window, cx| {
+                    let i = this.command_palette.selected;
+                    if this.command_palette.view == CommandPaletteView::Topics
+                        && i < this.command_palette.results.len()
+                    {
+                        this.menu_handle(format!("bot-history-{i}"), cx)
+                            .open_context_menu(window, cx);
+                    } else {
+                        cx.propagate()
+                    }
                 }))
                 .on_action(cx.listener(|this, _: &Confirm, window, cx| {
                     this.execute_command_palette_selection(None, window, cx)
@@ -2030,10 +2240,37 @@ impl Waku {
                         .text_color(theme.text)
                         .child(
                             div()
+                                .id("command-palette-input")
                                 .min_w_0()
                                 .flex_1()
+                                .when(self.command_palette.renaming_topic.is_some(), |s| {
+                                    s.key_context("TopicRename")
+                                })
                                 .child(self.command_palette.search.clone()),
-                        ),
+                        )
+                        .when(self.command_palette.renaming_topic.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .id("cancel-topic-name")
+                                    .px(px(8.))
+                                    .cursor_pointer()
+                                    .child(tr!("common.cancel"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_topic_rename(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("save-topic-name")
+                                    .px(px(8.))
+                                    .cursor_pointer()
+                                    .text_color(theme.accent)
+                                    .child(tr!("common.save_action"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.execute_command_palette_selection(None, window, cx)
+                                    })),
+                            )
+                        }),
                 )
                 .child(results);
 

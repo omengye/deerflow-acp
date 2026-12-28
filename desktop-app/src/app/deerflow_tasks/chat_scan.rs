@@ -5,7 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct ChatScan {
     request: Option<String>,
-    cursor: Option<String>,
+    pub(super) cursor: Option<String>,
     seen: HashSet<Key>,
     pub(super) started: Option<Instant>,
     pub(super) stale: bool,
@@ -51,7 +51,7 @@ mod tests {
             }))
             .unwrap();
         assert!(browser.external_updates.is_empty());
-        assert_eq!(browser.external_nodes[&key(&task)].node.status, "completed");
+        assert_eq!(browser.chat_nodes[&key(&task)].node.status, "completed");
         assert_eq!(browser.root_filter.as_deref(), Some("other"));
         assert!(browser.nodes.is_empty());
     }
@@ -88,7 +88,7 @@ impl TaskBrowser {
                 || isolated && self.capabilities.status_updates && self.chat_scan.dirty
                 || isolated && !self.capabilities.status_updates
                     && (self.finished_turn_at.is_some()
-                        || !self.external_updates.is_empty()
+                        || self.live_chat_tasks > 0
                         || self.refresh_needed)
                     && self
                         .chat_scan
@@ -141,20 +141,30 @@ impl TaskBrowser {
                 && (!page.has_more || self.chat_scan.cursor.as_ref() != Some(&page.next_cursor)),
             crate::i18n::label("deerflow.task_page.invalid_chat_page")
         );
-        for node in page
-            .nodes
-            .into_iter()
-            .filter(|node| node.external.is_some())
-        {
+        let mut bytes = self.chat_nodes.values().map(|c| c.bytes).sum::<usize>();
+        for node in page.nodes.into_iter().filter(chat_node) {
             let key = key(&node);
             let cached = Rc::new(CachedNode::parse(node, &self.session)?);
+            let old = self.chat_nodes.get(&key);
+            if old.is_some_and(|v| superseded(&v.node, &cached.node)) {
+                self.chat_scan.seen.insert(key);
+                continue;
+            }
+            bytes = bytes - old.map_or(0, |c| c.bytes) + cached.bytes;
+            anyhow::ensure!(
+                (old.is_some() || self.chat_nodes.len() < MAX_NODES) && bytes <= MAX_CACHE_BYTES,
+                crate::i18n::label("deerflow.tasks.cache_full")
+            );
             self.chat_scan.seen.insert(key.clone());
-            self.cache_external(&key, &cached);
+            self.cache_chat_node(&key, &cached);
         }
         self.chat_scan.cursor = page.has_more.then_some(page.next_cursor);
         if !page.has_more {
-            self.external_nodes
+            let before = self.chat_nodes.len();
+            self.chat_nodes
                 .retain(|key, _| self.chat_scan.seen.contains(key));
+            self.result_history.dirty |= before != self.chat_nodes.len();
+            self.attention.baseline = true;
             self.chat_scan.stale = false;
         }
         self.pending = None;
