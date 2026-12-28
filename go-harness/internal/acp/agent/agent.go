@@ -431,6 +431,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 	case "session/load", "session/resume":
 		var sessionID, cwd string
 		var additional []string
+		tailTurns := 0
 		if method == "session/load" {
 			var req acp.LoadSessionRequest
 			if err := decode(raw, &req); err != nil {
@@ -440,6 +441,16 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 				return nil, rpcError(protocol.InvalidParams, err.Error())
 			}
 			sessionID, cwd, additional = string(req.SessionId), req.Cwd, req.AdditionalDirectories
+			var meta struct {
+				Meta struct {
+					DeerFlow struct {
+						TailTurns int `json:"tailTurns"`
+					} `json:"deerflow"`
+				} `json:"_meta"`
+			}
+			if json.Unmarshal(raw, &meta) == nil && meta.Meta.DeerFlow.TailTurns > 0 {
+				tailTurns = min(meta.Meta.DeerFlow.TailTurns, 5000)
+			}
 		} else {
 			var req acp.ResumeSessionRequest
 			if err := decode(raw, &req); err != nil {
@@ -464,7 +475,7 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		if err = a.checkTeamAttachment(ctx, raw, sessionID, servers, len(dirs)); err != nil {
 			return nil, err
 		}
-		x, err := a.service.Load(ctx, a.owner, sessionID, cwd, method == "session/load", a.replayEmitter(), servers...)
+		x, err := a.service.LoadTail(ctx, a.owner, sessionID, cwd, method == "session/load", tailTurns, a.replayEmitter(), servers...)
 		if err != nil {
 			return nil, err
 		}

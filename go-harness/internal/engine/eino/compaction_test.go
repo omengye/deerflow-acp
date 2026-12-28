@@ -264,3 +264,19 @@ func TestProviderContextOverflowCompactsAndRetries(t *testing.T) {
 	}
 	t.Fatal("overflow compaction was not persisted to the session")
 }
+
+func TestHandoffPreservesBackgroundTaskIDs(t *testing.T) {
+	id := "harness-bg-0123456789abcdef0123456789abcdef"
+	var w workEvidence
+	w.identifiers("assistant", "Dispatched background job "+id+" for build triage.")
+	found := false
+	for _, entry := range w.IDs {
+		if strings.Contains(entry, id) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("background task id lost from handoff evidence: %+v", w.IDs)
+	}
+}

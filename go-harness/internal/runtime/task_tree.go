@@ -23,6 +23,9 @@ type taskTreeCursor struct {
 	Owner   string `json:"owner"`
 	Session string `json:"session"`
 	Filter  string `json:"filter"`
+	Order   string `json:"order,omitempty"`
+	Rank    int    `json:"rank,omitempty"`
+	LastNS  int64  `json:"lastNs,omitempty"`
 	Root    string `json:"root"`
 	Node    string `json:"node"`
 }
@@ -32,7 +35,7 @@ func treeIdentity(s string) bool {
 }
 func treeOwner(owner string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(owner))) }
 func treeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('budget_roots','budget_operation_owners','budget_invocation_context','harness_agent_invocations','harness_agent_states','harness_background_bindings','harness_background_specs','harness_background_resources','harness_background_intent_roles','harness_task_tree_stops','harness_artifacts','harness_assets','harness_artifact_owners')`)
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name IN ('budget_roots','budget_attempts','budget_operation_owners','budget_invocation_context','harness_executions','harness_agent_invocations','harness_agent_states','harness_background_bindings','harness_background_specs','harness_background_resources','harness_background_intent_roles','harness_task_tree_stops','harness_artifacts','harness_assets','harness_artifact_owners','eino_background_tasks')`)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +53,11 @@ func treeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
 
 func (s *Service) TaskTree(ctx context.Context, actor harness.TaskActor, q harness.TaskTreeQuery) (harness.TaskTreePage, error) {
 	page := harness.TaskTreePage{SessionID: actor.SessionID, Nodes: []harness.TaskTreeNode{}, Consistency: "live_keyset"}
-	if q.Limit < 0 || q.Limit > 100 || q.RootID != "" && !treeIdentity(q.RootID) || len(q.Cursor) > 16384 {
+	order := q.Order
+	if order == "" {
+		order = "key"
+	}
+	if (order != "key" && order != "recent") || q.Limit < 0 || q.Limit > 100 || q.RootID != "" && !treeIdentity(q.RootID) || len(q.Cursor) > 16384 {
 		return page, harness.ErrInvalidInput
 	}
 	if q.Limit == 0 {
@@ -59,12 +66,20 @@ func (s *Service) TaskTree(ctx context.Context, actor harness.TaskActor, q harne
 	if err := s.AuthorizeTaskAccess(ctx, actor); err != nil {
 		return page, err
 	}
-	cursor := taskTreeCursor{Version: 1, Owner: treeOwner(actor.OwnerID), Session: actor.SessionID, Filter: q.RootID}
+	cursor := taskTreeCursor{Version: 1, Owner: treeOwner(actor.OwnerID), Session: actor.SessionID, Filter: q.RootID, Order: order}
 	if q.Cursor != "" {
 		data, err := base64.RawURLEncoding.DecodeString(q.Cursor)
 		if err != nil || json.Unmarshal(data, &cursor) != nil || cursor.Version != 1 || cursor.Owner != treeOwner(actor.OwnerID) || cursor.Session != actor.SessionID || cursor.Filter != q.RootID || !treeIdentity(cursor.Root) || !treeIdentity(cursor.Node) {
 			return page, harness.ErrInvalidInput
 		}
+		cursorOrder := cursor.Order
+		if cursorOrder == "" {
+			cursorOrder = "key"
+		}
+		if cursorOrder != order {
+			return page, harness.ErrInvalidInput
+		}
+		cursor.Order = order
 	}
 	tx, err := s.Store.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -86,37 +101,95 @@ func (s *Service) TaskTree(ctx context.Context, actor harness.TaskActor, q harne
 			return page, err
 		}
 	}
-	query := `SELECT r.id AS root_id,'root/'||r.id AS node_id FROM budget_roots r WHERE r.session_id=?`
-	args := []any{actor.SessionID}
-	if tables["harness_agent_invocations"] {
-		query += ` UNION ALL SELECT i.root_id,i.id FROM harness_agent_invocations i JOIN budget_roots r ON r.id=i.root_id WHERE r.session_id=?`
-		args = append(args, actor.SessionID)
+	type pair struct {
+		root   string
+		node   string
+		rank   int
+		lastNS int64
 	}
-	if tables["harness_background_bindings"] {
-		query += ` UNION SELECT json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID'),COALESCE(NULLIF(json_extract(CAST(b.payload AS TEXT),'$.InvocationID'),''),'background/'||b.task_id) FROM harness_background_bindings b JOIN budget_roots r ON r.id=json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID') WHERE r.session_id=?`
-		args = append(args, actor.SessionID)
-	}
-	query = `SELECT root_id,node_id FROM (` + query + `) WHERE (?='' OR root_id=?) AND (root_id>? OR (root_id=? AND node_id>?)) ORDER BY root_id,node_id LIMIT ?`
-	args = append(args, q.RootID, q.RootID, cursor.Root, cursor.Root, cursor.Node, q.Limit+1)
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return page, err
-	}
-	type pair struct{ root, node string }
 	var ids []pair
-	for rows.Next() {
-		var p pair
-		if err = rows.Scan(&p.root, &p.node); err != nil {
-			break
+	if order == "recent" {
+		var activeConds []string
+		if tables["budget_attempts"] {
+			activeConds = append(activeConds, `EXISTS(SELECT 1 FROM budget_attempts a WHERE a.root_id=r.id AND a.state='active')`)
 		}
-		ids = append(ids, p)
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return page, err
+		if tables["harness_executions"] {
+			activeConds = append(activeConds, `EXISTS(SELECT 1 FROM harness_executions e WHERE e.root_budget_id=r.id AND e.status IN ('running','waiting_input','suspending','suspended','resuming'))`)
+		}
+		if tables["harness_background_bindings"] && tables["eino_background_tasks"] {
+			activeConds = append(activeConds, `EXISTS(SELECT 1 FROM harness_background_bindings bb JOIN eino_background_tasks bt ON bt.id=bb.task_id WHERE json_extract(CAST(bb.payload AS TEXT),'$.RootBudgetID')=r.id AND bt.status IN ('pending','running','waiting_input','suspended'))`)
+		}
+		rankExpr := "1"
+		if len(activeConds) > 0 {
+			rankExpr = "CASE WHEN (" + strings.Join(activeConds, " OR ") + ") THEN 0 ELSE 1 END"
+		}
+		query := `SELECT r.id AS root_id,'root/'||r.id AS node_id,r.last_ns AS last_ns,` + rankExpr + ` AS active_rank FROM budget_roots r WHERE r.session_id=?`
+		args := []any{actor.SessionID}
+		if tables["harness_agent_invocations"] {
+			query += ` UNION ALL SELECT i.root_id,i.id,r.last_ns,` + rankExpr + ` FROM harness_agent_invocations i JOIN budget_roots r ON r.id=i.root_id WHERE r.session_id=?`
+			args = append(args, actor.SessionID)
+		}
+		if tables["harness_background_bindings"] {
+			query += ` UNION SELECT json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID'),COALESCE(NULLIF(json_extract(CAST(b.payload AS TEXT),'$.InvocationID'),''),'background/'||b.task_id),r.last_ns,` + rankExpr + ` FROM harness_background_bindings b JOIN budget_roots r ON r.id=json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID') WHERE r.session_id=?`
+			args = append(args, actor.SessionID)
+		}
+		where := `WHERE (?='' OR root_id=?)`
+		args = append(args, q.RootID, q.RootID)
+		if q.Cursor != "" {
+			where += ` AND (active_rank>? OR (active_rank=? AND (last_ns<? OR (last_ns=? AND (root_id<? OR (root_id=? AND node_id>?))))))`
+			args = append(args, cursor.Rank, cursor.Rank, cursor.LastNS, cursor.LastNS, cursor.Root, cursor.Root, cursor.Node)
+		}
+		query = `SELECT root_id,node_id,active_rank,last_ns FROM (` + query + `) ` + where + ` ORDER BY active_rank ASC,last_ns DESC,root_id DESC,node_id ASC LIMIT ?`
+		args = append(args, q.Limit+1)
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return page, err
+		}
+		for rows.Next() {
+			var p pair
+			if err = rows.Scan(&p.root, &p.node, &p.rank, &p.lastNS); err != nil {
+				break
+			}
+			ids = append(ids, p)
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		rows.Close()
+		if err != nil {
+			return page, err
+		}
+	} else {
+		query := `SELECT r.id AS root_id,'root/'||r.id AS node_id FROM budget_roots r WHERE r.session_id=?`
+		args := []any{actor.SessionID}
+		if tables["harness_agent_invocations"] {
+			query += ` UNION ALL SELECT i.root_id,i.id FROM harness_agent_invocations i JOIN budget_roots r ON r.id=i.root_id WHERE r.session_id=?`
+			args = append(args, actor.SessionID)
+		}
+		if tables["harness_background_bindings"] {
+			query += ` UNION SELECT json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID'),COALESCE(NULLIF(json_extract(CAST(b.payload AS TEXT),'$.InvocationID'),''),'background/'||b.task_id) FROM harness_background_bindings b JOIN budget_roots r ON r.id=json_extract(CAST(b.payload AS TEXT),'$.RootBudgetID') WHERE r.session_id=?`
+			args = append(args, actor.SessionID)
+		}
+		query = `SELECT root_id,node_id FROM (` + query + `) WHERE (?='' OR root_id=?) AND (root_id>? OR (root_id=? AND node_id>?)) ORDER BY root_id,node_id LIMIT ?`
+		args = append(args, q.RootID, q.RootID, cursor.Root, cursor.Root, cursor.Node, q.Limit+1)
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return page, err
+		}
+		for rows.Next() {
+			var p pair
+			if err = rows.Scan(&p.root, &p.node); err != nil {
+				break
+			}
+			ids = append(ids, p)
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		rows.Close()
+		if err != nil {
+			return page, err
+		}
 	}
 	page.HasMore = len(ids) > q.Limit
 	if page.HasMore {
@@ -134,7 +207,10 @@ func (s *Service) TaskTree(ctx context.Context, actor harness.TaskActor, q harne
 	}
 	if page.HasMore {
 		last := ids[len(ids)-1]
-		cursor.Root, cursor.Node = last.root, last.node
+		cursor.Root, cursor.Node, cursor.Rank, cursor.LastNS = last.root, last.node, last.rank, last.lastNS
+		if order == "key" {
+			cursor.Order = ""
+		}
 		data, _ := json.Marshal(cursor)
 		page.NextCursor = base64.RawURLEncoding.EncodeToString(data)
 	}

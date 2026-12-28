@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS budget_roots (
  elapsed_ns INTEGER NOT NULL DEFAULT 0, last_ns INTEGER NOT NULL,
  revision INTEGER NOT NULL DEFAULT 1, blocked_reason TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS budget_roots_session_recent ON budget_roots(session_id, last_ns DESC, id);
 CREATE TABLE IF NOT EXISTS budget_members (
  id TEXT PRIMARY KEY, root_id TEXT NOT NULL REFERENCES budget_roots(id),
  session_id TEXT NOT NULL, origin_id TEXT NOT NULL, parent_id TEXT NOT NULL, kind TEXT NOT NULL

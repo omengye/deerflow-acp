@@ -192,3 +192,85 @@ func TestTaskTreeLegacyBackgroundIdentityPrivateChildAndCancellation(t *testing.
 		t.Fatalf("legacy native stop missing=%d %v", stopped, err)
 	}
 }
+
+func TestTaskTreeRecentOrderAndTailHistoryCursor(t *testing.T) {
+	f := newBackgroundHostFixture(t)
+	ctx := context.Background()
+	s := NewService(f.store, nil, f.spec.Parent.Model)
+	sid := f.binding.RootSession()
+	actor := harness.TaskActor{SessionID: sid, OwnerID: "owner"}
+	if _, err := s.Coordinator.Attach(sid, actor.OwnerID); err != nil {
+		t.Fatal(err)
+	}
+	// Insert three roots: oldest terminal (last_ns=100), active old (last_ns=200), newest terminal (last_ns=300).
+	for _, r := range []struct {
+		id     string
+		lastNS int64
+		active bool
+	}{
+		{"root-aaa", 100, false},
+		{"root-bbb", 200, true},
+		{"root-ccc", 300, false},
+	} {
+		if _, err := f.store.db.Exec(`INSERT INTO budget_roots(id,session_id,root_run_id,policy_hash,limits_json,last_ns) VALUES(?,?,?,'h','{}',?)`, r.id, sid, r.id, r.lastNS); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.db.Exec(`INSERT INTO harness_runs(id,session_id,input_id,status,created_at,updated_at) VALUES(?,?,?,'completed','','')`, r.id, sid, "in-"+r.id); err != nil {
+			t.Fatal(err)
+		}
+		if r.active {
+			if _, err := f.store.db.Exec(`INSERT INTO budget_members(id,root_id,session_id,origin_id,parent_id,kind) VALUES(?,?,?,?,?,'root')`, r.id, r.id, sid, r.id, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.db.Exec(`INSERT INTO budget_attempts(id,root_id,member_id,session_id,fence,lease_ns,state) VALUES(?,?,?,?,1,999,'active')`, "att-"+r.id, r.id, r.id, sid); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Recent order must return active root-bbb first, then root-ccc (300), then root-aaa (100).
+	var got []string
+	cursor := ""
+	for {
+		page, err := s.TaskTree(ctx, actor, harness.TaskTreeQuery{Order: "recent", Limit: 1, Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range page.Nodes {
+			got = append(got, n.RootID)
+		}
+		if !page.HasMore {
+			break
+		}
+		// Reject cursor reused with a different order.
+		if _, err := s.TaskTree(ctx, actor, harness.TaskTreeQuery{Order: "key", Limit: 1, Cursor: page.NextCursor}); !errors.Is(err, harness.ErrInvalidInput) {
+			t.Fatalf("accepted mismatched order cursor: %v", err)
+		}
+		cursor = page.NextCursor
+	}
+	want := []string{f.binding.RootBudgetID, "root-bbb", "root-ccc", "root-aaa"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
+		t.Fatalf("recent order = %v, want %v", got, want)
+	}
+
+	// Tail history cursor jumps straight to the last N active turns.
+	for i := 1; i <= 5; i++ {
+		e, err := f.store.Append(ctx, harness.RunEvent{SessionID: sid, RunID: "r", Kind: "user_message", Text: "turn"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.db.Exec(`INSERT INTO harness_conversation_turns(session_id,event_id,turn_id,run_id,native_sequence,event_sequence,ordinal,active) VALUES(?,?,?,?,?,?,?,1)`, sid, "ev-"+string(rune('0'+i)), "t-"+string(rune('0'+i)), "r", i, e.Sequence, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur, _, err := f.store.initialHistoryCursor(ctx, sid, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := f.store.HistoryPage(ctx, sid, cur, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Events) != 2 {
+		t.Fatalf("tailTurns=2 replayed %d events, want 2", len(page.Events))
+	}
+}

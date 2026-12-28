@@ -88,8 +88,23 @@ func (s *Store) SetTaskNote(ctx context.Context, req harness.RunRequest, key, co
 	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN content<>'' THEN 1 ELSE 0 END),0) FROM harness_task_notes WHERE session_id=?`, req.Session.ID).Scan(&total, &active); err != nil {
 		return note, err
 	}
-	if revision == 0 && total >= 64 || old == "" && content != "" && active >= 8 {
-		return note, harness.MarkToolNotExecuted(errors.New("task note capacity: at most 8 active notes and 64 named slots; reuse an existing key"))
+	if old == "" && content != "" && active >= 8 {
+		return note, harness.MarkToolNotExecuted(errors.New("task note capacity: at most 8 active notes; clear or reuse an existing key"))
+	}
+	if revision == 0 && total >= 64 {
+		// Reclaim the oldest cleared tombstone so a long-lived session never
+		// runs out of named slots while keeping recent tombstones for CAS.
+		var evicted string
+		evictErr := tx.QueryRowContext(ctx, `SELECT name FROM harness_task_notes WHERE session_id=? AND content='' ORDER BY rowid ASC LIMIT 1`, req.Session.ID).Scan(&evicted)
+		if errors.Is(evictErr, sql.ErrNoRows) {
+			return note, harness.MarkToolNotExecuted(errors.New("task note capacity: at most 8 active notes and 64 named slots; reuse an existing key"))
+		}
+		if evictErr != nil {
+			return note, evictErr
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM harness_task_notes WHERE session_id=? AND name=?`, req.Session.ID, evicted); err != nil {
+			return note, err
+		}
 	}
 	note = harness.TaskNote{Key: key, Content: content, Revision: revision + 1}
 	_, err = tx.ExecContext(ctx, `INSERT INTO harness_task_notes(session_id,name,content,revision) VALUES(?,?,?,?) ON CONFLICT(session_id,name) DO UPDATE SET content=excluded.content,revision=excluded.revision`, req.Session.ID, key, content, note.Revision)

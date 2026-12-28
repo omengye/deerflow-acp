@@ -953,6 +953,8 @@ impl TaskBrowser {
             root_id: self.root_filter.clone(),
             cursor,
             limit: PAGE_SIZE,
+            order: (self.root_filter.is_none() && self.capabilities.recent_order)
+                .then(|| "recent".into()),
         }
     }
     fn queue_learning_recovery(
@@ -976,6 +978,7 @@ impl TaskBrowser {
                 root_id: None,
                 cursor: None,
                 limit: PAGE_SIZE,
+                order: None,
             }
         };
         self.queue_task_navigation(native_session, action)
@@ -1461,6 +1464,7 @@ impl TaskBrowser {
                     root_id,
                     cursor,
                     limit,
+                    ..
                 },
                 Response::Page(page),
             ) => {
@@ -3249,7 +3253,8 @@ mod tests {
             Action::List {
                 root_id: Some("older".into()),
                 cursor: None,
-                limit: PAGE_SIZE
+                limit: PAGE_SIZE,
+                order: None,
             }
         );
         assert_eq!(b.root_filter.as_deref(), Some("older"));

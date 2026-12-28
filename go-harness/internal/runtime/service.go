@@ -218,6 +218,10 @@ func (s *Service) NewManagedSession(ctx context.Context, owner, cwd string, mana
 }
 
 func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, emit harness.EventHandler, servers ...harness.MCPServer) (harness.Session, error) {
+	return s.LoadTail(ctx, owner, id, cwd, replay, 0, emit, servers...)
+}
+
+func (s *Service) LoadTail(ctx context.Context, owner, id, cwd string, replay bool, tailTurns int, emit harness.EventHandler, servers ...harness.MCPServer) (harness.Session, error) {
 	if err := s.Store.requireForegroundSession(ctx, id); err != nil {
 		return harness.Session{}, err
 	}
@@ -272,8 +276,11 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 	}
 	s.clearDecisions(owner, id)
 	if replay {
-		cursor := ""
-		for {
+		cursor, _, cursorErr := s.Store.initialHistoryCursor(ctx, id, tailTurns)
+		if cursorErr != nil {
+			return x, cursorErr
+		}
+		for cursor != "" {
 			var page harness.EventPage
 			page, err = s.Store.HistoryPage(ctx, id, cursor, 128)
 			if err != nil {
@@ -288,9 +295,6 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 				}
 			}
 			cursor = page.NextCursor
-			if cursor == "" {
-				break
-			}
 		}
 	}
 	if err = s.Store.MarkOpen(ctx, id); err != nil {

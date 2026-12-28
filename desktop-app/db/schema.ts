@@ -12,7 +12,7 @@
  * fetched only when a session is opened.
  */
 
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const projects = sqliteTable("projects", {
   id: text("id").primaryKey(),
@@ -78,12 +78,29 @@ export const messages = sqliteTable(
 );
 
 /**
- * The rest of `AgentSession` as JSON — transcript blocks, turns, provider
- * cursor.
+ * Tool and reasoning activity blocks, one row each.
  *
- * Split from `sessions` because it is large and rarely read: keeping it in the
- * row would mean listing sessions pages through every transcript, and every
- * title edit rewrites a transcript-sized row.
+ * Split out of `session_details.data` so streaming saves touch only the active
+ * block instead of re-serializing an entire long conversation's tool outputs.
+ */
+export const sessionTranscriptBlocks = sqliteTable(
+  "session_transcript_blocks",
+  {
+    sessionId: text("session_id").notNull(),
+    position: integer("position").notNull(),
+    turnId: text("turn_id"),
+    afterMessage: integer("after_message").notNull(),
+    data: text("data").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionId, table.position] })],
+);
+
+/**
+ * The rest of `AgentSession` as JSON — turns, provider cursor, and session
+ * metadata.
+ *
+ * Split from `sessions` because it is larger than list columns and rarely read
+ * when listing sessions.
  */
 export const sessionDetails = sqliteTable("session_details", {
   sessionId: text("session_id").primaryKey(),

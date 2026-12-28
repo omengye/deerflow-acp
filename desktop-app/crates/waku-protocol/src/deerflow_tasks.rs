@@ -8,7 +8,10 @@ use serde_json::Value;
 pub struct Capabilities {
     #[serde(default)]
     pub session_budget: bool,
+    #[serde(default)]
     pub tree: bool,
+    #[serde(default)]
+    pub recent_order: bool,
     #[serde(default)]
     pub status_updates: bool,
     pub cancel: bool,
@@ -69,6 +72,8 @@ pub enum Action {
         root_id: Option<String>,
         cursor: Option<String>,
         limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<String>,
     },
     Get {
         root_id: String,

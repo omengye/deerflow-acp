@@ -474,6 +474,7 @@ fn capabilities(value: &Value) -> Capabilities {
             && value["_meta"]["deerflow"]["sessionBudget"]["setMethod"]
                 == "_deerflow/session/budget/set",
         tree: supported,
+        recent_order: supported && tree["recentOrder"] == true,
         status_updates: supported && tree["statusNotification"] == "_deerflow/runtime/status_changed",
         cancel: supported && tree["cancelMethod"] == "_deerflow/tasks/tree/cancel",
         permission: background["version"] == 1
@@ -620,13 +621,17 @@ impl TaskConnection {
                 root_id,
                 cursor,
                 limit,
+                order,
             } => {
                 anyhow::ensure!(
                     (1..=100).contains(limit)
                         && root_id
                             .as_ref()
                             .is_none_or(|id| !id.is_empty() && id.len() <= 4096)
-                        && cursor.as_ref().is_none_or(|c| c.len() <= 16384),
+                        && cursor.as_ref().is_none_or(|c| c.len() <= 16384)
+                        && order
+                            .as_ref()
+                            .is_none_or(|o| matches!(o.as_str(), "key" | "recent")),
                     Diagnostic::TaskPage
                 );
                 let mut value = json!({"limit":limit});
@@ -635,6 +640,9 @@ impl TaskConnection {
                 }
                 if let Some(cursor) = cursor {
                     value["cursor"] = json!(cursor);
+                }
+                if let Some(order) = order {
+                    value["order"] = json!(order);
                 }
                 ("_deerflow/tasks/tree", value)
             }
@@ -2061,6 +2069,7 @@ mod tests {
                             root_id: None,
                             cursor: None,
                             limit: 40,
+                            order: None,
                         },
                         Action::Cancel {
                             root_id: "run".into(),

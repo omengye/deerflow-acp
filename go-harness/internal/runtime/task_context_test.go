@@ -79,6 +79,29 @@ func TestTaskNotesCASCapacityAndScope(t *testing.T) {
 	if err != nil || len(notes) != 9 {
 		t.Fatal(notes, err)
 	}
+	// Clearing and creating past 64 distinct keys reclaims the oldest tombstone
+	// instead of permanently locking a long-lived session out of new notes.
+	for i := 1; i < 8; i++ {
+		if _, err = s.SetTaskNote(ctx, req, fmt.Sprintf("note%d", i), "", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = s.SetTaskNote(ctx, req, "ninth", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 70; i++ {
+		key := fmt.Sprintf("cycle_%d", i)
+		if _, err = s.SetTaskNote(ctx, req, key, "active", 0); err != nil {
+			t.Fatalf("create %s: %v", key, err)
+		}
+		if _, err = s.SetTaskNote(ctx, req, key, "", 1); err != nil {
+			t.Fatalf("clear %s: %v", key, err)
+		}
+	}
+	notes, err = s.TaskNotes(ctx, req)
+	if err != nil || len(notes) > 64 {
+		t.Fatalf("notes unbounded after rotation: len=%d err=%v", len(notes), err)
+	}
 }
 
 func TestUserImageVisibleInputOnly(t *testing.T) {

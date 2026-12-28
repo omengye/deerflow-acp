@@ -75,6 +75,42 @@ mod tests {
         );
         assert_eq!(browser.external_updates.len(), 1);
     }
+
+    #[test]
+    fn recent_chat_scan_stops_gracefully_at_cache_limit_without_becoming_stale() {
+        let mut browser = browser();
+        browser.capabilities.recent_order = true;
+        let cmd = browser.begin_chat_scan();
+        assert!(matches!(
+            &cmd.action,
+            Action::List { order: Some(o), .. } if o == "recent"
+        ));
+        // Fill chat_nodes up to MAX_NODES with active/recent tasks, then feed
+        // one more page with has_more=true; scan must cap cleanly instead of failing.
+        for i in 0..MAX_NODES {
+            let mut n = node(&format!("n-{i}"), "root/run", "background", 1);
+            n.task_id = format!("t-{i}");
+            let k = key(&n);
+            let cached = Rc::new(CachedNode::parse(n, "session").unwrap());
+            browser.chat_nodes.insert(k.clone(), cached);
+            browser.chat_scan.seen.insert(k);
+        }
+        let mut overflow = node("overflow", "root/old", "background", 1);
+        overflow.task_id = "t-overflow".into();
+        browser
+            .accept_chat_page(Response::Page(Page {
+                session_id: "session".into(),
+                consistency: "live_keyset".into(),
+                nodes: vec![overflow],
+                next_cursor: "more-older".into(),
+                has_more: true,
+            }))
+            .unwrap();
+        assert!(!browser.chat_scan.stale);
+        assert!(browser.chat_scan.cursor.is_none());
+        assert!(browser.attention.baseline);
+        assert_eq!(browser.chat_nodes.len(), MAX_NODES);
+    }
 }
 
 impl TaskBrowser {
@@ -110,6 +146,7 @@ impl TaskBrowser {
                 root_id: None,
                 cursor: self.chat_scan.cursor.clone(),
                 limit: PAGE_SIZE,
+                order: self.capabilities.recent_order.then(|| "recent".into()),
             },
         };
         self.chat_scan.request = Some(command.request_id.clone());
@@ -142,6 +179,7 @@ impl TaskBrowser {
             crate::i18n::label("deerflow.task_page.invalid_chat_page")
         );
         let mut bytes = self.chat_nodes.values().map(|c| c.bytes).sum::<usize>();
+        let mut capped = false;
         for node in page.nodes.into_iter().filter(chat_node) {
             let key = key(&node);
             let cached = Rc::new(CachedNode::parse(node, &self.session)?);
@@ -150,21 +188,28 @@ impl TaskBrowser {
                 self.chat_scan.seen.insert(key);
                 continue;
             }
-            bytes = bytes - old.map_or(0, |c| c.bytes) + cached.bytes;
-            anyhow::ensure!(
-                (old.is_some() || self.chat_nodes.len() < MAX_NODES) && bytes <= MAX_CACHE_BYTES,
-                crate::i18n::label("deerflow.tasks.cache_full")
-            );
+            let next_bytes = bytes - old.map_or(0, |c| c.bytes) + cached.bytes;
+            if (!old.is_some() && self.chat_nodes.len() >= MAX_NODES)
+                || next_bytes > MAX_CACHE_BYTES
+            {
+                // Under recent-first ordering, remaining pages hold older terminal
+                // history. Stop gracefully without marking active chat state stale.
+                capped = true;
+                break;
+            }
+            bytes = next_bytes;
             self.chat_scan.seen.insert(key.clone());
             self.cache_chat_node(&key, &cached);
         }
-        self.chat_scan.cursor = page.has_more.then_some(page.next_cursor);
-        if !page.has_more {
+        self.chat_scan.cursor = (!capped && page.has_more).then_some(page.next_cursor);
+        if capped || !page.has_more {
             let before = self.chat_nodes.len();
             self.chat_nodes
                 .retain(|key, _| self.chat_scan.seen.contains(key));
             self.result_history.dirty |= before != self.chat_nodes.len();
-            self.attention.baseline = true;
+            if !capped || self.capabilities.recent_order {
+                self.attention.baseline = true;
+            }
             self.chat_scan.stale = false;
         }
         self.pending = None;

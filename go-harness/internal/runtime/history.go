@@ -23,6 +23,10 @@ type historyCursor struct {
 // lease or replacing its tools. Replay is bounded by an immutable sequence
 // so a still-running model cannot extend the snapshot or duplicate new chunks.
 func (s *Service) SyncSession(ctx context.Context, owner, id, cwd string, replay bool, emit harness.EventHandler) (harness.Session, int64, error) {
+	return s.SyncSessionTail(ctx, owner, id, cwd, replay, 0, emit)
+}
+
+func (s *Service) SyncSessionTail(ctx context.Context, owner, id, cwd string, replay bool, tailTurns int, emit harness.EventHandler) (harness.Session, int64, error) {
 	if err := s.Coordinator.Authorize(id, owner); err != nil {
 		return harness.Session{}, 0, err
 	}
@@ -40,15 +44,11 @@ func (s *Service) SyncSession(ctx context.Context, owner, id, cwd string, replay
 	if !replay {
 		return x, 0, nil
 	}
-	position := historyCursor{Version: 1, Session: id}
-	if err = s.Store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, id).Scan(&position.Through); err != nil {
-		return x, 0, err
-	}
-	encoded, err := json.Marshal(position)
+	cursor, through, err := s.Store.initialHistoryCursor(ctx, id, tailTurns)
 	if err != nil {
 		return x, 0, err
 	}
-	for cursor := base64.RawURLEncoding.EncodeToString(encoded); cursor != ""; {
+	for cursor != "" {
 		if err := s.Coordinator.Authorize(id, owner); err != nil {
 			return x, 0, err
 		}
@@ -65,7 +65,32 @@ func (s *Service) SyncSession(ctx context.Context, owner, id, cwd string, replay
 		}
 		cursor = page.NextCursor
 	}
-	return x, position.Through, s.Coordinator.Authorize(id, owner)
+	return x, through, s.Coordinator.Authorize(id, owner)
+}
+
+func (s *Store) initialHistoryCursor(ctx context.Context, id string, tailTurns int) (string, int64, error) {
+	position := historyCursor{Version: 1, Session: id}
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, id).Scan(&position.Through); err != nil {
+		return "", 0, err
+	}
+	if tailTurns > 0 {
+		var hasTurns bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_conversation_turns')`).Scan(&hasTurns); err != nil {
+			return "", 0, err
+		}
+		if hasTurns {
+			var after int64
+			err := s.db.QueryRowContext(ctx, `SELECT event_sequence FROM harness_conversation_turns WHERE session_id=? AND active=1 ORDER BY ordinal DESC LIMIT 1 OFFSET ?`, id, tailTurns).Scan(&after)
+			if err == nil && after > 0 && after <= position.Through {
+				position.After = after
+			}
+		}
+	}
+	encoded, err := json.Marshal(position)
+	if err != nil {
+		return "", 0, err
+	}
+	return base64.RawURLEncoding.EncodeToString(encoded), position.Through, nil
 }
 
 // HistoryPage bounds row count and page memory; a single large immutable event

@@ -29,7 +29,7 @@ type workEvidence struct {
 	IDs         []string
 }
 
-var evidenceID = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\.{0,2}/|[a-z0-9_.-]+/)[a-z0-9_./\\-]{1,128}|[a-z0-9_-]+\.(?:go|md|json|ya?ml|py|tsx?|rs|sql|toml)|\bv?\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.-]+)?\b|\b(?:task|issue|pr|[a-z]{2,10})[-#_]\d+\b|(?:branch|分支)\s*[=:：]?\s*[a-z0-9_./-]+`)
+var evidenceID = regexp.MustCompile(`(?i)\bharness-bg-[0-9a-f]{16,64}\b|(?:[a-z]:[\\/]|\.{0,2}/|[a-z0-9_.-]+/)[a-z0-9_./\\-]{1,128}|[a-z0-9_-]+\.(?:go|md|json|ya?ml|py|tsx?|rs|sql|toml)|\bv?\d+\.\d+(?:\.\d+)?(?:-[a-z0-9.-]+)?\b|\b(?:task|issue|pr|[a-z]{2,10})[-#_]\d+\b|(?:branch|分支)\s*[=:：]?\s*[a-z0-9_./-]+`)
 var revisionCue = regexp.MustCompile(`(?i)纠正|更正|撤回|改为|改用|作废|不再|取消之前|换成|forget|instead|supersed|correction|replace previous`)
 var continuationCue = regexp.MustCompile(`(?i)^(?:请|好[的，, ]*)?(?:继续|接着|下一步|按(?:上面|之前|原来)|照此|再补|还有|continue\b|go on\b|keep going\b|proceed\b|resume\b|also\b)`)
 var constraintCue = regexp.MustCompile(`(?i)不要|禁止|必须|不得|仅限|只能|不能|只允许|不允许|\b(must|never|only|avoid|do not|don't)\b`)

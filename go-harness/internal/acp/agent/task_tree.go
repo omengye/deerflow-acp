@@ -22,7 +22,7 @@ func taskTreeCapabilities(controller harness.BackgroundController) map[string]an
 	if _, ok := controller.(harness.TaskTreeController); !ok {
 		return nil
 	}
-	result := map[string]any{"version": 1, "listMethod": taskTreeListMethod, "getMethod": taskTreeGetMethod}
+	result := map[string]any{"version": 1, "listMethod": taskTreeListMethod, "getMethod": taskTreeGetMethod, "recentOrder": true}
 	if _, ok := controller.(harness.TaskTreeCanceller); ok {
 		result["cancelMethod"] = taskTreeCancelMethod
 	}
@@ -64,7 +64,7 @@ func (a *Agent) taskTreeRequest(ctx context.Context, method string, raw json.Raw
 	keys := []string{"sessionId", "rootId"}
 	switch method {
 	case taskTreeListMethod:
-		keys = append(keys, "cursor", "limit")
+		keys = append(keys, "cursor", "limit", "order")
 	case taskTreeGetMethod:
 		keys = append(keys, "nodeId")
 	case taskTreeCancelMethod:
@@ -81,6 +81,7 @@ func (a *Agent) taskTreeRequest(ctx context.Context, method string, raw json.Raw
 		NodeID          string `json:"nodeId"`
 		Cursor          string `json:"cursor"`
 		Limit           int    `json:"limit"`
+		Order           string `json:"order"`
 		ExpectedVersion int64  `json:"expectedVersion"`
 	}
 	if json.Unmarshal(raw, &request) != nil || !validID(request.SessionID, 256) {
@@ -88,10 +89,10 @@ func (a *Agent) taskTreeRequest(ctx context.Context, method string, raw json.Raw
 	}
 	actor := harness.TaskActor{OwnerID: a.owner, SessionID: request.SessionID}
 	if method == taskTreeListMethod {
-		if request.RootID != "" && !validTreeID(request.RootID) || len(request.Cursor) > 16384 || request.Limit < 0 || request.Limit > 100 {
+		if request.RootID != "" && !validTreeID(request.RootID) || len(request.Cursor) > 16384 || request.Limit < 0 || request.Limit > 100 || (request.Order != "" && request.Order != "key" && request.Order != "recent") {
 			return nil, invalid
 		}
-		page, err := controller.TaskTree(ctx, actor, harness.TaskTreeQuery{RootID: request.RootID, Cursor: request.Cursor, Limit: request.Limit})
+		page, err := controller.TaskTree(ctx, actor, harness.TaskTreeQuery{RootID: request.RootID, Cursor: request.Cursor, Limit: request.Limit, Order: request.Order})
 		if page.Nodes == nil {
 			page.Nodes = []harness.TaskTreeNode{}
 		}

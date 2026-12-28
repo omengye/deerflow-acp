@@ -30,6 +30,7 @@ type TaskTreeQuery struct {
 	RootID string `json:"rootId,omitempty"`
 	Cursor string `json:"cursor,omitempty"`
 	Limit  int    `json:"limit,omitempty"`
+	Order  string `json:"order,omitempty"` // "", "key" (default), or "recent" (active-first, last_ns DESC)
 }
 
 // Pages use live keyset pagination, not a point-in-time snapshot. Clients must

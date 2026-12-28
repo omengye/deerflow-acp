@@ -278,10 +278,14 @@ pub fn provider_session_history(
                     "the agent does not support session/load",
                 ));
             }
-            connection
-                .send_request(LoadSessionRequest::new(session_id, cwd))
-                .block_task()
-                .await?;
+            let mut load = LoadSessionRequest::new(session_id, cwd);
+            if provider == ProviderKind::DeerFlow && visible_turn_limit > 0 {
+                load = load.meta(serde_json::Map::from_iter([(
+                    "deerflow".into(),
+                    serde_json::json!({ "tailTurns": visible_turn_limit }),
+                )]));
+            }
+            connection.send_request(load).block_task().await?;
             // ACP ordering places replay before the load response. A short
             // grace still covers providers that flush their final queued
             // notification immediately after that response.

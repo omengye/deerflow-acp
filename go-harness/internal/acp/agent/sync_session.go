@@ -73,6 +73,7 @@ func (a *Agent) syncSession(ctx context.Context, raw json.RawMessage) (any, erro
 		SessionID             string   `json:"sessionId"`
 		CWD                   string   `json:"cwd"`
 		Replay                bool     `json:"replay"`
+		TailTurns             int      `json:"tailTurns"`
 	}
 	if err := decode(raw, &req); err != nil {
 		return nil, err
@@ -94,7 +95,11 @@ func (a *Agent) syncSession(ctx context.Context, raw json.RawMessage) (any, erro
 	if !ok || bound != resourceHash(servers) {
 		return nil, rpcError(protocol.InvalidParams, "active synchronization requires the same MCP servers")
 	}
-	x, through, err := a.service.SyncSession(ctx, a.owner, req.SessionID, req.CWD, req.Replay, a.replayEmitter())
+	tailTurns := 0
+	if req.TailTurns > 0 {
+		tailTurns = min(req.TailTurns, 5000)
+	}
+	x, through, err := a.service.SyncSessionTail(ctx, a.owner, req.SessionID, req.CWD, req.Replay, tailTurns, a.replayEmitter())
 	if err != nil {
 		return nil, err
 	}
