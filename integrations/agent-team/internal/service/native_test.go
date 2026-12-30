@@ -152,6 +152,7 @@ func nativeModel(t *testing.T, final string, observers ...func(system, user, las
 	var firstVerdict atomic.Value
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			Stream   bool `json:"stream"`
 			Messages []struct {
 				Role    string          `json:"role"`
 				Content json.RawMessage `json:"content"`
@@ -200,6 +201,14 @@ func nativeModel(t *testing.T, final string, observers ...func(system, user, las
 		}
 		reply, call, args := "ok", "", ""
 		switch {
+		case final == "team-auto-script" && strings.Contains(system, "independent permission reviewer"):
+			reply = `[{"id":"1","decision":"ALLOW","reason":"in_scope"}]`
+			if !req.Stream {
+				w.Header().Set("Content-Type", "application/json")
+				message := map[string]string{"role": "assistant", "content": reply}
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "fixture", "choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": "stop"}}})
+				return
+			}
 		case strings.Contains(user, `"request": "batch-discovery"`):
 			switch toolCount {
 			case 0:
@@ -235,6 +244,37 @@ func nativeModel(t *testing.T, final string, observers ...func(system, user, las
 					t.Errorf("fixture did not run: %.300s", lastTool)
 				}
 				reply = "Reviewed command completed"
+			}
+		case strings.Contains(user, `"request": "team-auto-`):
+			const command = `{"script":". './check.ps1'; Write-Output 'check-complete'"}`
+			if strings.Contains(user, `"request": "team-auto-unread"`) {
+				if !toolResult {
+					call, args = tool("execute"), command
+				} else if strings.Contains(lastTool, "check-complete") && strings.Contains(lastTool, "team-script-ok") {
+					reply = "Reviewed existing script"
+				} else {
+					t.Errorf("missing reviewed script result: %.300s", lastTool)
+				}
+				break
+			}
+			switch toolCount {
+			case 0:
+				call, args = tool("read_file"), `{"path":"check.ps1"}`
+			case 1:
+				if !strings.Contains(lastTool, "team-script-ok") {
+					t.Errorf("missing script read: %.300s", lastTool)
+				}
+				call, args = tool("execute"), command
+			case 2:
+				if !strings.Contains(lastTool, "team-script-ok") || !strings.Contains(lastTool, "check-complete") {
+					t.Errorf("script execution failed: %.300s", lastTool)
+				}
+				call, args = tool("present_files"), `{"paths":[".deerflow/outputs/report.txt"]}`
+			default:
+				if !strings.Contains(lastTool, "report.txt") || !strings.Contains(lastTool, "resource_link") {
+					t.Errorf("missing local artifact: %.300s", lastTool)
+				}
+				reply = "Team report ready"
 			}
 		case strings.Contains(user, `"request": "compile-inherited"`):
 			if !toolResult {

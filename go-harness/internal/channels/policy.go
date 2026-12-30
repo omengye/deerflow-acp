@@ -132,7 +132,7 @@ func (m *Manager) CommandReviewEnabled(d Dispatch, x harness.Session) bool {
 		return false
 	}
 	defer i.mu.Unlock()
-	return i.commandReviewEnabled() && bindingAllowsSession(i, x)
+	return i.commandReviewEnabled() && x.CWD == i.cfg.Workspace && bindingAllowsSession(i, x)
 }
 
 // SetPermissions changes the approval mode for this binding.
@@ -248,7 +248,7 @@ func (m *Manager) ApprovalScope(d Dispatch) (string, error) {
 }
 func bindingAllowsSession(i *instance, x harness.Session) bool {
 	mode := effectiveApproval(i.cfg, i.auth)
-	return i.cfg.Enabled && i.auth.Owner != "" && len(i.auth.Secret) > 0 && x.AutomationScope == bindingScope(i) && x.CWD == i.cfg.Workspace &&
+	return i.cfg.Enabled && i.auth.Owner != "" && len(i.auth.Secret) > 0 && x.PermissionScope() == bindingScope(i) && (x.BotChannel != nil || x.CWD == i.cfg.Workspace) &&
 		harness.ValidApproval(x.ApprovalMode) && harness.LimitApproval(x.ApprovalMode, mode) == x.ApprovalMode
 }
 
@@ -274,7 +274,7 @@ func policyTx(ctx context.Context, tx *sql.Tx, id string) (*instance, error) {
 }
 
 func CheckScopeTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
-	parts := strings.SplitN(x.AutomationScope, ":", 3)
+	parts := strings.SplitN(x.PermissionScope(), ":", 3)
 	if len(parts) != 3 || parts[0] != "channel" {
 		return harness.ErrPermissionDenied
 	}
@@ -284,6 +284,18 @@ func CheckScopeTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
 	}
 	if !bindingAllowsSession(i, x) {
 		return harness.ErrPermissionDenied
+	}
+	if x.BotChannel != nil {
+		// Bot follows the topic workspace, pinned by the execution config.
+		// The binding still has to belong to the original paired owner.
+		var bound bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_bot_channel_bindings
+			WHERE instance=? AND account=? AND sender=? AND enabled=1)`, i.id, i.auth.Account, i.auth.Owner).Scan(&bound); err != nil {
+			return err
+		}
+		if !bound {
+			return harness.ErrPermissionDenied
+		}
 	}
 	return nil
 }

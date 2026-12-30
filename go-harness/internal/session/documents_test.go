@@ -132,3 +132,31 @@ func TestDocumentShellRespectsTeamScope(t *testing.T) {
 	check("Write-Output 'text' | Select-String 'Duration|Stream #0:|frame=|Error'", true)
 	check("gc '"+path+"' | Set-Content '"+path+"'", false)
 }
+
+func TestCheckShellDocumentsAllowsInWorkspaceParentTraversal(t *testing.T) {
+	cwd := testutil.CanonicalTempDir(t)
+	if err := os.MkdirAll(filepath.Join(cwd, "wechat-hub", "desktop"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cwd, "wechat-hub", "tools"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	x := harness.Session{CWD: cwd, ApprovalMode: harness.ApprovalAuto}
+	ctx := WithLocalDocuments(t.Context())
+	check := func(cmd string, allowed bool) {
+		t.Helper()
+		args, _ := json.Marshal(map[string]string{"script": cmd})
+		err := CheckShellDocuments(ctx, x, harness.PermissionRequest{TrustedBuiltin: true, ToolName: "execute", Arguments: args})
+		if allowed && err != nil {
+			t.Fatalf("expected allowed for %q, got %v", cmd, err)
+		}
+		if !allowed && !errors.Is(err, harness.ErrPermissionDenied) {
+			t.Fatalf("expected permission denied for %q, got %v", cmd, err)
+		}
+	}
+	check(`Set-Location wechat-hub/desktop; Get-Content ../tools/prebuild.log -TotalCount 20`, true)
+	check(`Set-Location wechat-hub -ErrorAction Stop; Get-Content ../tools/prebuild.log`, true)
+	check(`Set-Location missing/desktop; Get-Content ../tools/prebuild.log`, false)
+	check(`Set-Location wechat-hub; Get-Content ../../outside.log`, false)
+	check(`Get-Content ../outside.log`, false)
+}

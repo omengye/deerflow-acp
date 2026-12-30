@@ -90,6 +90,7 @@ func TestChannelResumeVaultReadRequiresFullAccessOnSessionAndChannel(t *testing.
 		want    bool
 	}{
 		{"both full", full, harness.ApprovalFullAccess, read, true},
+		{"mandatory human review", full, harness.ApprovalFullAccess, harness.PermissionRequest{ToolName: "execute", RequiresHuman: true}, false},
 		{"channel only", harness.Session{ApprovalMode: harness.ApprovalAuto}, harness.ApprovalFullAccess, read, false},
 		{"session only", full, harness.ApprovalAuto, read, false},
 		{"plan", harness.Session{Mode: "plan", ApprovalMode: harness.ApprovalFullAccess}, harness.ApprovalFullAccess, read, false},

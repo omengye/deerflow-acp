@@ -41,22 +41,26 @@ type Message struct {
 
 type Session struct {
 	SessionSelection
-	ID               string    `json:"id"`
-	CWD              string    `json:"cwd"`
-	Title            string    `json:"title,omitempty"`
-	Mode             string    `json:"mode"`
-	Model            string    `json:"model"`
-	ReasoningEffort  string    `json:"reasoningEffort,omitempty"`
-	ThinkingMode     string    `json:"thinkingMode,omitempty"`
-	ApprovalMode     string    `json:"approvalMode"`
-	Subagents        bool      `json:"subagents"`
-	ConfigVersion    int64     `json:"configVersion"`
-	BudgetVersion    int64     `json:"budgetVersion,omitempty"`
-	MaxRunTokens     int64     `json:"maxRunTokens,omitempty"`
-	MaxRunModelCalls int       `json:"maxRunModelCalls,omitempty"`
-	MaxRunToolCalls  int       `json:"maxRunToolCalls,omitempty"`
-	CreatedAt        time.Time `json:"createdAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	ID              string `json:"id"`
+	CWD             string `json:"cwd"`
+	Title           string `json:"title,omitempty"`
+	Mode            string `json:"mode"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	ThinkingMode    string `json:"thinkingMode,omitempty"`
+	ApprovalMode    string `json:"approvalMode"`
+	// Per-execution authority is persisted with the run, never in SessionSelection
+	// or the desktop session settings. Old runs carry neither capability.
+	BotChannel       *BotChannelPolicy `json:"botChannel,omitempty"`
+	DesktopAuto      bool              `json:"desktopAuto,omitempty"`
+	Subagents        bool              `json:"subagents"`
+	ConfigVersion    int64             `json:"configVersion"`
+	BudgetVersion    int64             `json:"budgetVersion,omitempty"`
+	MaxRunTokens     int64             `json:"maxRunTokens,omitempty"`
+	MaxRunModelCalls int               `json:"maxRunModelCalls,omitempty"`
+	MaxRunToolCalls  int               `json:"maxRunToolCalls,omitempty"`
+	CreatedAt        time.Time         `json:"createdAt"`
+	UpdatedAt        time.Time         `json:"updatedAt"`
 }
 
 // RetentionPolicy controls automatic cleanup of detached sessions. A zero
@@ -157,9 +161,27 @@ type RunEvent struct {
 	Receipt         *ToolReceipt     `json:"receipt,omitempty"`
 	// UserMessageID preserves a client-supplied identity on user_message events.
 	UserMessageID string `json:"userMessageId,omitempty"`
+	// Replay-only RFC3339 timestamps from the owning run, never from stored
+	// message content. The end time is absent for non-terminal runs.
+	ReplayStartedAt   string `json:"-"`
+	ReplayCompletedAt string `json:"-"`
 	// Public title from a foreground external ACP tool_call notification.
-	ExternalToolActivity string          `json:"externalToolActivity,omitempty"`
-	Steering             *SteeringRecord `json:"steering,omitempty"`
+	ExternalToolActivity string              `json:"externalToolActivity,omitempty"`
+	Steering             *SteeringRecord     `json:"steering,omitempty"`
+	Schedule             *ScheduleResultMeta `json:"schedule,omitempty"`
+}
+
+// ScheduleResultMeta carries host-authored provenance for a schedule_result
+// event recorded in a target conversation (for example, the Bot main session).
+type ScheduleResultMeta struct {
+	ScheduleID      string `json:"scheduleId"`
+	ScheduleName    string `json:"scheduleName"`
+	OccurrenceID    string `json:"occurrenceId"`
+	RunSessionID    string `json:"runSessionId,omitempty"`
+	Status          string `json:"status"`
+	Trigger         string `json:"trigger,omitempty"`
+	Due             string `json:"due,omitempty"`
+	AttentionReason string `json:"attentionReason,omitempty"`
 }
 
 // ModelTiming contains operational metadata only, never request or response text.
@@ -209,6 +231,9 @@ type PermissionRequest struct {
 	// A session cache entry is valid only for the same origin.
 	MCPServer string `json:"mcpServer,omitempty"`
 	MCPTool   string `json:"mcpTool,omitempty"`
+	// Advisory data from the bound adapter, never part of the permission
+	// identity, a saved grant, the tool arguments or the client prompt.
+	MCPReviewInfo json.RawMessage `json:"-"`
 	// OnceOnly limits the live prompt without changing persisted request identity.
 	OnceOnly bool `json:"-"`
 	// CanRefreshSecrets is set only by the live permission broker. It permits

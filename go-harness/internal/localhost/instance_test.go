@@ -49,7 +49,7 @@ func TestManagementInstanceBindingRejectsOtherHostBeforeMutation(t *testing.T) {
 	if !strings.Contains(line, "instance_mismatch") || calls.Load() != 0 {
 		t.Fatal(line)
 	}
-	for _, input := range []string{`{"operation":"personal.topic.resume","session_id":"unused","expected_revision":0}`, `{"operation":"personal.home.restore","expected_revision":0}`, `{"operation":"personal.today","expected_revision":0}`} {
+	for _, input := range []string{`{"operation":"personal.topic.resume","session_id":"unused","expected_revision":0}`, `{"operation":"personal.home.restore","expected_revision":0}`, `{"operation":"personal.today","expected_revision":0}`, `{"operation":"schedule.history.delete","ids":["example"]}`} {
 		unbound, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", b.Port))
 		if err != nil {
 			t.Fatal(err)

@@ -54,7 +54,7 @@ func migratePermissionAudit(ctx context.Context, db *sql.DB) error {
  SELECT r.run_id,CASE WHEN json_extract(CAST(r.summary AS TEXT),'$.tool')='external_acp' THEN 'external/'||r.id ELSE r.call_id END call_id,
    CAST(r.summary AS TEXT) body,r.intent_id,(SELECT count(*) FROM json_each(r.scripts)) scripts,
    json_extract(CAST(r.summary AS TEXT),'$.source') source,
-   json_extract(CAST(x.config AS TEXT),'$.automationScope') scope
+   coalesce(json_extract(CAST(x.config AS TEXT),'$.botChannel.scope'),json_extract(CAST(x.config AS TEXT),'$.automationScope')) scope
  FROM harness_permission_reviews r LEFT JOIN harness_executions x ON x.run_id=r.run_id
 ), prior AS (
  SELECT run_id,source, CASE WHEN scope LIKE 'channel:%:%' THEN substr(substr(scope,9),1,instr(substr(scope,9),':')-1) ELSE '' END channel
@@ -104,16 +104,10 @@ func auditName(name string) string {
 }
 
 func auditScope(x harness.Session, background bool) (string, string, string) {
-	source, channel, mode := reviewSource(x), "", x.ApprovalMode
-	if kind, rest, ok := strings.Cut(x.AutomationScope, ":"); ok && kind == "channel" {
+	source, channel, mode := reviewSource(x), "", x.EffectiveApproval(harness.PermissionModeAuto)
+	if kind, rest, ok := strings.Cut(x.PermissionScope(), ":"); ok && kind == "channel" {
 		id, _, _ := strings.Cut(rest, ":")
 		channel = auditName(id)
-	}
-	if x.Team != nil && x.Team.PermissionCeiling != "" {
-		mode = x.Team.PermissionCeiling
-	}
-	if mode == "" {
-		mode = harness.ApprovalAuto
 	}
 	if x.IsReadOnly() || x.Mode == "plan" {
 		mode = harness.ApprovalReadOnly

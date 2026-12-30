@@ -75,6 +75,7 @@ func TestAuditExpiryPaginationAndLivePins(t *testing.T) {
 func TestPermissionAuditIndirectExecutableAndClear(t *testing.T) {
 	ctx := t.Context()
 	s, req := newReviewRun(t, "inspect selected page")
+	ctx = context.WithValue(WithWorkspaceApprovals(ctx), desktopAutoRunKey{}, req.RunID)
 	root := req.Session.CWD
 	exe := filepath.Join(root, "helper.exe")
 	pointer := filepath.Join(root, "tool-path.txt")
@@ -100,11 +101,14 @@ func TestPermissionAuditIndirectExecutableAndClear(t *testing.T) {
 	} {
 		candidate := p
 		candidate.Arguments, _ = json.Marshal(map[string]string{"script": bad})
-		if _, ok := pr.OperationFor(req.Session, candidate, nil); ok {
+		if _, ok := pr.OperationForWithOptions(req.Session, candidate, nil, pr.OperationOptions{AllowWorkspaceScripts: true}); ok {
 			t.Fatal("unsupported indirect program treated as complete")
 		}
 	}
-	if d, err := s.Reviews.review(ctx, req, p, "desktop", ""); err != nil || d != pr.Allow {
+	if _, ok := pr.OperationFor(req.Session, p, nil); ok {
+		t.Fatal("read an indirect executable reference without workspace access")
+	}
+	if d, err := s.Reviews.review(ctx, req, p, "desktop", "", s.PermissionRules); err != nil || d != pr.Allow {
 		t.Fatal(d, err)
 	}
 	policy := harness.PermissionAuditPolicy{}.Defaults()

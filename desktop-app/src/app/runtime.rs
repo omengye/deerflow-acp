@@ -149,6 +149,9 @@ pub(super) fn merge_remote_session_catalog(
             local.model = remote.model;
             local.created_at = remote.created_at;
             local.last_reply_at = remote.last_reply_at;
+            if !local.detail_loaded && remote.provider == ProviderKind::DeerFlow {
+                local.provider_cursor = remote.provider_cursor;
+            }
             if !has_local_runtime(local.id) {
                 local.status = remote.status;
                 local.updated_at = remote.updated_at;
@@ -358,6 +361,71 @@ impl Waku {
                 }
             })
             .ok();
+    }
+
+    pub(super) fn restart_schedule_event_sync(&self) {
+        let clients = self.daemon.subscribe_clients();
+        let results = self.schedule_event_tx.clone();
+        let event_wake = self.event_wake_tx.clone();
+        std::thread::Builder::new()
+            .name("waku-schedule-event-sync".into())
+            .spawn(move || {
+                let Ok(mut client) = clients.recv() else {
+                    return;
+                };
+                let mut reconnected = false;
+                loop {
+                    while let Ok(newer) = clients.try_recv() {
+                        client = newer;
+                    }
+                    let events = client.subscribe_schedule_events();
+                    if reconnected {
+                        if results.send(serde_json::json!({"kind": "resync_needed"})).is_err() {
+                            return;
+                        }
+                        signal_event_pump(&event_wake);
+                    }
+                    reconnected = true;
+                    client = loop {
+                        crossbeam_channel::select! {
+                            recv(clients) -> replacement => {
+                                let Ok(mut replacement) = replacement else {
+                                    return;
+                                };
+                                while let Ok(newer) = clients.try_recv() {
+                                    replacement = newer;
+                                }
+                                break replacement;
+                            }
+                            recv(events) -> event => {
+                                match event {
+                                    Ok(payload) => {
+                                        if results.send(payload).is_err() {
+                                            return;
+                                        }
+                                        signal_event_pump(&event_wake);
+                                    }
+                                    Err(_) => {
+                                        let Ok(replacement) = clients.recv() else {
+                                            return;
+                                        };
+                                        break replacement;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                }
+            })
+            .ok();
+    }
+
+    fn drain_deerflow_schedule_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.schedule_events.try_recv() {
+            changed |= self.handle_deerflow_schedule_event(event, cx);
+        }
+        changed
     }
 
     fn drain_task_state_sync_events(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2126,6 +2194,7 @@ impl Waku {
                     status: "rejected".into(), message: submission.prompt,
                     reason: "The current run is no longer available for intervention. Submit explicitly as a new turn to continue.".into(),
                     reply: None,
+                    queue_followup: false,
                 });
             }
             cx.notify();
@@ -2747,6 +2816,7 @@ impl Waku {
             | self.drain_provider_detection_events()
             | self.drain_computer_permission_events()
             | self.drain_task_state_sync_events(cx)
+            | self.drain_deerflow_schedule_events(cx)
         {
             cx.notify();
         }
@@ -2759,6 +2829,8 @@ impl Waku {
         if std::mem::take(&mut self.composer_sources_stale) {
             self.refresh_composer_sources(cx);
         }
+        // Flush scoped invalidations once per wake, after restoring all drivers.
+        self.maybe_refresh_deerflow_tasks(cx);
         self.maybe_refresh_background_work(cx);
         // A finished turn asks for a checkpoint from a handler with no
         // `Context`; this is where that `git` work leaves the UI thread.

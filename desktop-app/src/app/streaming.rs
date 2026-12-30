@@ -652,6 +652,15 @@ impl Waku {
                             .iter()
                             .any(|message| message.id.to_string() == update.request_id)
                     });
+                let reply_already_present = update.reply.as_ref().is_some_and(|reply| {
+                    self.state
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == session_id)
+                        .is_some_and(|session| {
+                            session.messages.iter().any(|message| message.id == reply.id)
+                        })
+                });
                 if !exists {
                     if let Some(index) = runtime
                         .pending_steers
@@ -661,8 +670,47 @@ impl Waku {
                         runtime.pending_steers.remove(index);
                     }
                 }
+                let mut mark_dirty = false;
+                let mut should_enqueue = false;
                 if let Some(session) = self.state.session_mut(session_id) {
                     session.apply_steering_update(&update);
+                    if update.status == "answered"
+                        && let Some(reply) = &update.reply
+                    {
+                        let badge = match reply.kind.as_str() {
+                            "side_reply" => Some(tr!("bot.side_reply_badge")),
+                            "queued_ack" => Some(tr!("bot.queued_ack_badge")),
+                            _ => None,
+                        };
+                        if let Some(badge) = badge
+                            && let Some(answer) =
+                                session.messages.iter_mut().find(|m| m.id == reply.id)
+                        {
+                            answer.display_content = Some(format!("{badge}\n\n{}", reply.text));
+                            mark_dirty = true;
+                        }
+                        if !reply_already_present
+                            && update.queue_followup
+                            && !update.message.trim().is_empty()
+                            && session.is_busy()
+                            && !session
+                                .queued_messages
+                                .iter()
+                                .any(|queued| queued.content.trim() == update.message.trim())
+                        {
+                            should_enqueue = true;
+                        }
+                    }
+                }
+                if mark_dirty {
+                    self.state.mark_session_dirty(session_id);
+                }
+                if should_enqueue {
+                    self.enqueue_follow_up_submission(
+                        session_id,
+                        ComposerSubmission::plain(update.message.clone()),
+                        cx,
+                    );
                 }
             }
             DriverEvent::SteerAccepted { message } => {

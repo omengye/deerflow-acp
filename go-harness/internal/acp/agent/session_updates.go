@@ -55,6 +55,11 @@ func (a *Agent) startSessionUpdates(sessionID string) {
 				defer watch.Close()
 				err := watch.Serve(ctx, func(change statusfeed.Change) error {
 					if err := a.service.Coordinator.Authorize(sessionID, a.owner); err != nil {
+						if errors.Is(err, harness.ErrNotAttached) {
+							if isBot, botErr := a.service.Store.IsPersonalHomeMain(ctx, sessionID); botErr == nil && isBot {
+								return a.peer.Notify(ctx, runtimeStatusMethod, change)
+							}
+						}
 						return err
 					}
 					return a.peer.Notify(ctx, runtimeStatusMethod, change)

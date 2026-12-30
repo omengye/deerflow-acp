@@ -255,7 +255,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		case "task_note", "history_search", "history_read", "save_session_image", "skill_edit", "skill_inspect", "remember_memory", "forget_memory", "get_memory_state":
 			// A delegated role never borrows the parent's conversation authority.
 			return nil
-		case "background_agent", "task_status", "task_wait", "task_cancel":
+		case "background_agent", "task_status", "task_wait", "task_cancel", "task_send":
 			if !ownedBackground[info.Name] {
 				return nil
 			}
@@ -380,6 +380,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 	}
 	instruction, prefix := agentInstruction(ctx, e.config.Instruction+"\n\n"+spec.Instruction, extensions.InstructionAppend, &media)
 	handlers = append(handlers,
+		&steeringHistory{},
 		newProtocolHistory(snap, spec.Model, req.Session.ID+"/"+name), &outputContinuationHistory{},
 		&modelLifecycle{window: windowMonitor, stablePrefix: prefix, io: lifecycle, budget: budget, sink: sink, media: &media, settings: spec.ModelSettings, tuning: tuning, role: true, contextWindow: windowSize, outputLimits: snap.ModelOutputLimits[spec.Model], breaker: e.breaker, circuitKey: providerCircuitKey(snap, spec.Model), modelName: spec.Model},
 		&toolMiddleware{sink: sink, permissions: permissions, protected: protected, trusted: trusted, origins: origins, mcp: extensions.MCP, preparers: preparers, policy: roleToolPolicy(spec, len(children) > 0, ownedBackground), permissionMode: e.config.PermissionMode, permissionRules: e.config.PermissionRules, workspace: req.Session.CWD, teamControlled: req.Session.TeamControlled(), readOnly: req.Session.Mode == "plan" || req.Session.IsReadOnly(), durableTaskWait: ownedBackground["task_wait"], io: lifecycle, budget: budget, images: e.config.ToolImageImporter, outputs: e.config.ToolOutputStore, disallowSecrets: true})
@@ -401,7 +402,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 func roleToolPolicy(spec agents.Spec, canDelegate bool, owned ...map[string]bool) *harness.ToolPolicy {
 	policy := spec.Tools
 	policy.Denylist = append([]string(nil), policy.Denylist...)
-	for _, name := range []string{"background_agent", "task_status", "task_wait", "task_cancel"} {
+	for _, name := range []string{"background_agent", "task_status", "task_wait", "task_cancel", "task_send"} {
 		if len(owned) == 0 || !owned[0][name] {
 			policy.Denylist = append(policy.Denylist, name)
 		}

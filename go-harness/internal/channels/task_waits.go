@@ -43,12 +43,12 @@ coalesce(max(m.id<>? AND m.status='waiting_task'),0) FROM harness_channel_runs r
 		return nil
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET session_id=? WHERE instance=? AND account=? AND id=? AND session_id='' AND status='running' AND
-EXISTS(SELECT 1 FROM harness_channel_threads WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=? AND session_id=?)`,
+(bot_bridged=1 OR EXISTS(SELECT 1 FROM harness_channel_threads WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=? AND session_id=?))`,
 		sessionID, d.Instance, d.Account, d.MessageID, d.Instance, d.Account, d.Conversation, d.Sender, d.Workspace, sessionID); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO harness_channel_runs(run_id,session_id,instance,account,id)
-SELECT ?,session_id,instance,account,id FROM harness_channel_messages WHERE instance=? AND account=? AND id=? AND session_id=? AND conversation=? AND sender=? AND workspace=? AND status='running'
+	result, err := tx.ExecContext(ctx, `INSERT INTO harness_channel_runs(run_id,session_id,instance,account,id,bot_bridged)
+SELECT ?,session_id,instance,account,id,bot_bridged FROM harness_channel_messages WHERE instance=? AND account=? AND id=? AND session_id=? AND conversation=? AND sender=? AND workspace=? AND status='running'
 ON CONFLICT(instance,account,id) DO UPDATE SET id=excluded.id WHERE run_id=excluded.run_id AND session_id=excluded.session_id`, runID, d.Instance, d.Account, d.MessageID, sessionID, d.Conversation, d.Sender, d.Workspace)
 	if err != nil {
 		return err

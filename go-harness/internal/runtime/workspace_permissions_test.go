@@ -351,3 +351,34 @@ func TestSecretRefreshNeverWidensAskOrHighRiskCommands(t *testing.T) {
 		checkWorkspacePermission(t, s, ctx, x, p, harness.RejectOnce, harness.RejectOnce, true)
 	}
 }
+
+func TestRememberedShellGrantsIgnoreTimeoutChanges(t *testing.T) {
+	s := newSessionTestService(t)
+	s.PermissionMode = harness.PermissionModeAuto
+	ctx := WithWorkspaceApprovals(t.Context())
+	x := harness.Session{ID: "one", CWD: t.TempDir(), Mode: "default", ApprovalMode: harness.ApprovalAuto}
+
+	// execute: AllowWorkspace with timeout_seconds=65 matches timeout_seconds=85 and omitted timeout_seconds.
+	p1 := harness.PermissionRequest{ToolName: "execute", TrustedBuiltin: true, Arguments: json.RawMessage(`{"script":"./wechat-hub/verify-takeover.ps1","timeout_seconds":65}`)}
+	checkWorkspacePermission(t, s, ctx, x, p1, harness.AllowWorkspace, harness.AllowAlways, true)
+
+	p2 := p1
+	p2.Arguments = json.RawMessage(`{"script":"./wechat-hub/verify-takeover.ps1","timeout_seconds":85}`)
+	checkWorkspacePermission(t, s, ctx, x, p2, "", harness.AllowAlways, false)
+
+	p3 := p1
+	p3.Arguments = json.RawMessage(`{"script":"./wechat-hub/verify-takeover.ps1"}`)
+	checkWorkspacePermission(t, s, ctx, x, p3, "", harness.AllowAlways, false)
+
+	// Changing the script itself must still prompt.
+	pDiff := p1
+	pDiff.Arguments = json.RawMessage(`{"script":"./wechat-hub/other.ps1","timeout_seconds":65}`)
+	checkWorkspacePermission(t, s, ctx, x, pDiff, harness.RejectOnce, harness.RejectOnce, true)
+
+	// bash: AllowAlways (session) with timeout=30 matches timeout=90.
+	b1 := harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true, Arguments: json.RawMessage(`{"command":"./verify.sh","timeout":30}`)}
+	checkWorkspacePermission(t, s, ctx, x, b1, harness.AllowAlways, harness.AllowAlways, true)
+	b2 := b1
+	b2.Arguments = json.RawMessage(`{"command":"./verify.sh","timeout":90}`)
+	checkWorkspacePermission(t, s, ctx, x, b2, "", harness.AllowAlways, false)
+}

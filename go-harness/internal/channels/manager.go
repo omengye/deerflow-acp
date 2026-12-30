@@ -98,6 +98,12 @@ type Manager struct {
 	ResolveAttachment func(context.Context, string, string, harness.AssetRef) (string, error)
 	// Continue inspects an already accepted run. A nil outcome is still pending.
 	Continue func(context.Context, Dispatch, TaskWait) (*automation.Outcome, error)
+	// ResolveBotTarget optionally maps an authenticated private owner chat onto
+	// the Bot home topic instead of an isolated channel thread.
+	ResolveBotTarget func(context.Context, string, string, string) (BotTarget, error)
+	// BotBindingStatus optionally returns read-only Bot bridge status metadata
+	// for channel.status responses.
+	BotBindingStatus func(context.Context, string, string, string) map[string]any
 }
 
 func New(ctx context.Context, db *sql.DB, run Runner) (*Manager, error) {
@@ -163,6 +169,9 @@ ALTER TABLE harness_channel_messages ADD COLUMN retry_at_ms INTEGER NOT NULL DEF
 		}
 	}
 	if err = migrateMessageKind(ctx, tx); err != nil {
+		return nil, err
+	}
+	if err = migrateBotBridged(ctx, tx); err != nil {
 		return nil, err
 	}
 	if err = migrateOutbox(ctx, tx); err != nil {
@@ -454,6 +463,11 @@ func (m *Manager) status(ctx context.Context, i *instance) (any, error) {
 	status := map[string]any{"id": i.id, "descriptor": i.manifest.Descriptor, "enabled": i.cfg.Enabled, "workspace": i.cfg.Workspace, "options": options, "revision": i.revision, "authenticated": authenticated, "bound": bound, "connected": i.cfg.Enabled && i.connected, "account": i.auth.Account, "owner": i.auth.Owner, "phase": phase, "last_success": i.lastSuccess, "error": i.lastError, "queued": queued, "unknown": unknown, "legacy_policy": len(i.cfg.LegacyAllowed) > 0, "permissions": ApprovalLabel(approval), "approval": approval, "full_access_authorized": fullAccessAuthorized(i.cfg, i.auth)}
 	if i.supportsCommandReview() {
 		status["command_review"] = i.cfg.CommandReview
+	}
+	if m.BotBindingStatus != nil && bound && i.auth.Owner != "" {
+		if bridge := m.BotBindingStatus(ctx, i.id, i.auth.Account, i.auth.Owner); bridge != nil {
+			status["bot_binding"] = bridge
+		}
 	}
 	return status, nil
 }

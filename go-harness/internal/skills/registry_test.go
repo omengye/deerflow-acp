@@ -336,8 +336,26 @@ func TestReferenceTraversalAndSymlinkIsolation(t *testing.T) {
 	}
 	rootLink := filepath.Join(t.TempDir(), "linked-root")
 	createDirectoryLink(t, root, rootLink)
-	if _, err := openSource(harness.SkillSource{ID: "linked", Root: rootLink, Scope: harness.SkillScopeGlobal}); !errors.Is(err, harness.ErrPermissionDenied) {
-		t.Fatal("linked root accepted", err)
+	checkLinkedRoot := func(t *testing.T, link string) {
+		t.Helper()
+		for _, path := range []string{link, filepath.Join(link, "safe")} {
+			src, err := openSource(harness.SkillSource{ID: "linked", Root: path, Scope: harness.SkillScopeGlobal})
+			if src != nil {
+				_ = src.root.Close()
+			}
+			if !errors.Is(err, harness.ErrPermissionDenied) {
+				t.Errorf("expected permission denied for linked source %q, got %v", path, err)
+			}
+		}
+	}
+	checkLinkedRoot(t, rootLink)
+	if runtime.GOOS == "windows" {
+		// Exercise junctions even on hosts that can create symlinks.
+		t.Run("junction", func(t *testing.T) {
+			junction := filepath.Join(t.TempDir(), "junction")
+			createDirectoryJunction(t, root, junction)
+			checkLinkedRoot(t, junction)
+		})
 	}
 }
 
@@ -351,6 +369,11 @@ func createDirectoryLink(t *testing.T, target, link string) {
 	} else if runtime.GOOS != "windows" {
 		t.Skipf("symlink creation unavailable: %v", err)
 	}
+	createDirectoryJunction(t, target, link)
+}
+
+func createDirectoryJunction(t *testing.T, target, link string) {
+	t.Helper()
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:HARNESS_SKILL_TEST_LINK -Target $env:HARNESS_SKILL_TEST_TARGET | Out-Null`)
 	cmd.Env = append(os.Environ(), "HARNESS_SKILL_TEST_LINK="+link, "HARNESS_SKILL_TEST_TARGET="+target)
 	if out, err := cmd.CombinedOutput(); err != nil {

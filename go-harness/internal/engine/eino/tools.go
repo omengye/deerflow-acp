@@ -525,6 +525,23 @@ func (m *toolMiddleware) finish(ctx context.Context, tc *adk.ToolContext, conten
 	}
 	status := "completed"
 	var receipt *harness.ToolReceipt
+	if err == nil && (tc.Name == "read_file" || tc.Name == "edit_file" || tc.Name == "str_replace" || tc.Name == "write_file") && m.isTrusted(tc.Name) && m.mcpOrigin(ctx, tc.Name).Server == "" {
+		switch tc.Name {
+		case "read_file":
+			if version := permissionreview.ReadVersion(content); version != "" {
+				receipt = &harness.ToolReceipt{ReadVersion: version}
+			}
+		case "edit_file", "str_replace", "write_file":
+			var edit struct {
+				Written bool
+				Version string
+			}
+			if len(content) == 1 && content[0].Type == "text" && json.Unmarshal([]byte(content[0].Text), &edit) == nil &&
+				edit.Written && len(edit.Version) == sha256.Size*2 {
+				receipt = &harness.ToolReceipt{EditVersion: edit.Version}
+			}
+		}
+	}
 	if err != nil {
 		status = "failed"
 		content = append(content, harness.Content{Type: "text", Text: err.Error()})

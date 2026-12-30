@@ -32,7 +32,10 @@ fn permission_label(option: &PermissionOption) -> &str {
 fn workspace_allow(option: &PermissionOption) -> bool {
     option.allow
         && option.credential_form.is_none()
-        && matches!(option.id.as_str(), "allow_workspace" | "allow_workspace_secret_refresh")
+        && matches!(
+            option.id.as_str(),
+            "allow_workspace" | "allow_workspace_secret_refresh"
+        )
 }
 
 fn session_allow(option: &PermissionOption) -> bool {
@@ -149,69 +152,16 @@ fn operation_detail(
         .p(px(8.0))
         .rounded(px(6.0))
         .bg(theme.inset)
-        .when_some(header, |div, header| div.child(task_text(header, theme).whitespace_normal()))
-        .child(task_text(text, theme).whitespace_normal())
-}
-
-impl TaskBrowser {
-    fn attention_node(&self) -> Option<&CachedNode> {
-        self.selected()
-            .filter(|cached| needs_approval(&cached.node))
-            .or_else(|| {
-                self.approval_target
-                    .as_ref()
-                    .and_then(|key| self.nodes.get(key)).map(Rc::as_ref)
-            })
-    }
-
-    pub(super) fn current_permission_action(&self) -> Option<Action> {
-        let detail = self.detail.as_ref()?;
-        let interaction = detail.interaction.as_ref()?;
-        let intent = interaction.inputs().get(self.intent_index)?;
-        (!self.stale
-            && detail.status == "waiting_input"
-            && self.capabilities.permission
-            && self.selected_allows("approve"))
-        .then(|| Action::Permission {
-            task_id: detail.id.clone(),
-            interaction_id: interaction.id.clone(),
-            task_version: interaction.task_version,
-            intent_id: intent.id.clone(),
+        .when_some(header, |div, header| {
+            div.child(task_text(header, theme).whitespace_normal())
         })
-    }
-
-    fn decide_intent(&mut self, expected: &Action, decision: Decision) -> Option<Action> {
-        if self.controls_busy() || self.current_permission_action().as_ref() != Some(expected) {
-            return None;
-        }
-        let Action::Permission { intent_id, .. } = expected else {
-            return None;
-        };
-        let inputs = self.detail.as_ref()?.interaction.as_ref()?.inputs();
-        if inputs.get(self.intent_index)?.id != *intent_id {
-            return None;
-        }
-        self.previews.get_mut(intent_id)?.decision = Some(decision);
-        if let Some(action) = self.approval_action() {
-            return Some(action);
-        }
-        if let Some(index) = inputs.iter().position(|intent| {
-            self.previews
-                .get(&intent.id)
-                .is_none_or(|preview| preview.decision.is_none())
-        }) {
-            self.intent_index = index;
-            self.next = self.current_permission_action();
-        }
-        None
-    }
+        .child(task_text(text, theme).whitespace_normal())
 }
 
 impl Waku {
     pub(in crate::app) fn render_deerflow_permission_card(
         &self,
         permission: &PendingPermission,
-        location: &'static str,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = Theme::current(cx);
@@ -221,14 +171,10 @@ impl Waku {
         let in_menu = |option: &PermissionOption| {
             option.id == "reject_always" || (has_workspace && session_allow(option))
         };
-        for option in permission
-            .options
-            .iter()
-            .filter(|option| !in_menu(option))
-        {
+        for option in permission.options.iter().filter(|option| !in_menu(option)) {
             let request = permission.request_id.clone();
             let option_id = option.id.clone();
-            let id = format!("df-{location}-permission-{request}-{option_id}");
+            let id = format!("df-composer-permission-{request}-{option_id}");
             let enroll = option.credential_form.is_some();
             let respond = move |this: &mut Waku, window: &mut Window, cx: &mut Context<Waku>| {
                 if this.state.selected_session == session {
@@ -256,11 +202,7 @@ impl Waku {
                     .line_clamp(2),
             )
             .child(operation_detail(
-                if location == "panel" {
-                    "df-panel-operation"
-                } else {
-                    "df-composer-operation"
-                },
+                "df-composer-operation",
                 None,
                 permission.detail.clone(),
                 theme,
@@ -274,7 +216,7 @@ impl Waku {
             .cloned()
             .collect();
         if !policies.is_empty() {
-            let id = SharedString::from(format!("df-{location}-permission-policy"));
+            let id = SharedString::from(format!("df-composer-permission-policy"));
             let handle = self.menu_handle(id.clone(), cx);
             let weak = cx.entity().downgrade();
             let request = permission.request_id.clone();
@@ -282,12 +224,13 @@ impl Waku {
                 MenuChip::new(id)
                     .label(crate::i18n::label("deerflow.approvals.more"))
                     .selected(handle.is_open()),
-                SharedString::from(format!("df-{location}-permission-policy-menu")),
+                SharedString::from(format!("df-composer-permission-policy-menu")),
                 &handle,
                 MenuAlign::AboveLeft,
                 move |_| {
-                    let mut items =
-                        vec![MenuItem::Header(crate::i18n::label("deerflow.approvals.scope").into())];
+                    let mut items = vec![MenuItem::Header(
+                        crate::i18n::label("deerflow.approvals.scope").into(),
+                    )];
                     for option in &policies {
                         let weak = weak.clone();
                         let request = request.clone();
@@ -314,241 +257,480 @@ impl Waku {
         card
     }
 
-    pub(super) fn render_deerflow_attention(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    // Operational confirmations (stop, resume, reconnect resources) remain
+    // explicit dialogs. They are never rendered in the task inspector.
+    pub(in crate::app) fn task_confirmation_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let session = self.selected_session()?.id;
+        let browser = self.deerflow_tasks.get(&session)?;
+        let (message, action) = browser.confirmation.as_ref()?;
+        let theme = Theme::current(cx);
+        let action = action.clone();
+        let cancel = matches!(action, Action::Cancel { .. });
+        let mut card = approval_card(
+            crate::i18n::label(if cancel {
+                "deerflow.approvals.stop_title"
+            } else {
+                "deerflow.approvals.title"
+            }),
+            theme,
+        );
+        if let Some(selected) = browser.selected() {
+            card = card.child(task_text(selected.title.clone(), theme).line_clamp(2));
+        }
+        if matches!(action, Action::AuthorizeResources { .. })
+            && let Some(summary) = &browser.resource_summary
+        {
+            card = card.child(task_text(summary.clone(), theme));
+        }
+        let unavailable = browser.connection.is_empty()
+            || browser.controls_busy()
+            || browser.transfer.is_some()
+            || browser.save_selecting
+            || browser.stale;
+        let card = card
+            .child(task_text(crate::i18n::label(message), theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(decision_button(
+                        self,
+                        "df-attention-confirm".into(),
+                        crate::i18n::label(if cancel {
+                            "deerflow.approvals.stop"
+                        } else {
+                            "deerflow.approvals.run"
+                        }),
+                        true,
+                        unavailable,
+                        cx,
+                        move |this, _, cx| {
+                            if this.state.selected_session == Some(session)
+                                && this.deerflow_tasks.get(&session).is_some_and(|b| {
+                                    !b.stale
+                                        && b.confirmation
+                                            .as_ref()
+                                            .is_some_and(|(_, a)| a == &action)
+                                })
+                            {
+                                this.request_deerflow_task(session, action.clone(), cx);
+                            }
+                        },
+                    ))
+                    .child(decision_button(
+                        self,
+                        "df-attention-dismiss".into(),
+                        crate::i18n::label("deerflow.approvals.back"),
+                        false,
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            if let Some(browser) = this.deerflow_tasks.get_mut(&session) {
+                                browser.confirmation = None;
+                            }
+                            cx.notify();
+                        },
+                    )),
+            );
+        Some(crate::app::deerflow_approval::approval_dialog(
+            card, theme, 1,
+        ))
+    }
+
+    pub(in crate::app) fn locate_chat_approval(
+        &mut self,
+        session: Uuid,
+        key: Key,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self
+            .selected_session()
+            .filter(|s| s.id == session && s.provider == ProviderKind::DeerFlow)
+        else {
+            return;
+        };
+        let native = match &active.provider_cursor {
+            Some(ProviderResumeCursor::DeerFlow { session_id }) => Some(session_id.clone()),
+            _ => None,
+        };
+        let browser = self.deerflow_tasks.entry(session).or_default();
+        if browser
+            .pending
+            .as_ref()
+            .is_some_and(|cmd| browser.chat_command(cmd))
+        {
+            self.show_toast(crate::i18n::label("deerflow.tasks.busy"));
+            return;
+        }
+        if let Some(native) = native {
+            if browser.session != native || !browser.review.select(&key) {
+                browser.review.locate = Some((native, key));
+                browser.invalidate_status(true, true, false);
+            } else {
+                browser.review.locate = None;
+            }
+        } else {
+            browser.review.select(&key);
+        }
+        if browser.connection.is_empty()
+            && !self.runtimes.contains_key(&session)
+            && !self.idle_runtime_starts.contains(&session)
+        {
+            self.start_idle_runtime(session, cx);
+        }
+        self.maybe_refresh_deerflow_tasks(cx);
+        cx.notify();
+    }
+
+    pub(super) fn locate_approval_button(
+        &self,
+        session: Uuid,
+        key: &Key,
+        source: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let key = key.clone();
+        let busy = self
+            .deerflow_tasks
+            .get(&session)
+            .is_some_and(|b| b.pending.as_ref().is_some_and(|cmd| b.chat_command(cmd)));
+        task_button(
+            SharedString::from(format!("df-locate-{source}-{session}-{}-{}", key.0, key.1)),
+            crate::i18n::label("deerflow.approvals.locate"),
+            busy,
+            cx,
+            move |this, _, cx| this.locate_chat_approval(session, key.clone(), cx),
+        )
+    }
+
+    /// The single background decision surface. Drawing it only reads cached data.
+    pub(in crate::app) fn render_chat_approval(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let session = self
             .selected_session()
             .filter(|s| s.provider == ProviderKind::DeerFlow)?
             .id;
+        let browser = self.deerflow_tasks.get(&session)?;
+        let review = &browser.review;
+        let node = &browser.chat_approval_node()?.node;
+        let count = review.len();
+        let pos = review.position() + 1;
         let theme = Theme::current(cx);
-        let browser = self.deerflow_tasks.get(&session);
-        let unavailable = browser.is_none_or(|browser| {
-            browser.connection.is_empty()
-                || browser.controls_busy()
-                || browser.transfer.is_some()
-                || browser.save_selecting
-                || browser.stale
-        });
-        if let Some((message, action)) = browser.and_then(|b| b.confirmation.as_ref()) {
-            let action = action.clone();
-            let cancel = matches!(action, Action::Cancel { .. });
-            return Some(
-                approval_card(
-                    if cancel {
-                        crate::i18n::label("deerflow.approvals.stop_title")
-                    } else {
-                        crate::i18n::label("deerflow.approvals.title")
-                    },
+        let submitting = browser
+            .pending
+            .as_ref()
+            .is_some_and(|c| matches!(c.action, Action::Approve { .. }));
+        let busy = browser
+            .pending
+            .as_ref()
+            .is_some_and(|c| browser.chat_command(c));
+        let mut header = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon("icons/alert.svg", 16.0, theme.warning))
+            .child(
+                task_text(
+                    tr!("deerflow.approvals.child", current = pos, total = count),
                     theme,
                 )
-                .child(task_text(crate::i18n::label(message), theme))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(decision_button(
+                .text_color(theme.text)
+                .font_weight(FontWeight::SEMIBOLD),
+            );
+        if !review.collapsed {
+            for (next, label) in [
+                (false, "deerflow.approvals.previous"),
+                (true, "deerflow.approvals.next"),
+            ] {
+                if let Some(key) = review.adjacent(next) {
+                    header = header.child(task_button(
+                        SharedString::from(format!("df-review-switch-{next}")),
+                        crate::i18n::label(label),
+                        busy,
+                        cx,
+                        move |this, _, cx| this.locate_chat_approval(session, key.clone(), cx),
+                    ));
+                }
+            }
+        }
+        header = header.child(div().flex_1()).child(
+            task_button(
+                "df-review-collapse",
+                crate::i18n::label(if review.collapsed {
+                    "deerflow.approvals.expand"
+                } else {
+                    "deerflow.approvals.collapse"
+                }),
+                submitting,
+                cx,
+                move |this, _, cx| {
+                    if let Some(b) = this.deerflow_tasks.get_mut(&session) {
+                        b.review.collapsed = !b.review.collapsed;
+                    }
+                    this.maybe_refresh_deerflow_tasks(cx);
+                    cx.notify();
+                },
+            )
+            .debug_selector(|| "df-chat-collapse".into()),
+        );
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(theme.warning.opacity(0.65))
+            .bg(theme.raised)
+            .child(header);
+        if !review.collapsed {
+            let title = node
+                .description
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let name = if title.is_empty() {
+                node.role.clone()
+            } else {
+                format!("{} · {title}", node.role)
+            };
+            card = card.child(task_text(name, theme).text_color(theme.text).line_clamp(2));
+            if submitting {
+                card = card.child(task_text(
+                    crate::i18n::label("deerflow.approvals.waiting"),
+                    theme,
+                ));
+            } else if review.error.is_some()
+                || browser.connection.is_empty()
+                || browser.chat_scan.stale
+                || !browser.capabilities.permission
+            {
+                let error = review.error.clone().unwrap_or_else(|| {
+                    crate::i18n::label(if browser.connection.is_empty() {
+                        "deerflow.tasks.disconnected"
+                    } else if !browser.capabilities.permission {
+                        "deerflow.approvals.unsupported"
+                    } else {
+                        "deerflow.approvals.stale"
+                    })
+                    .to_owned()
+                });
+                card = card
+                    .child(task_text(error, theme).text_color(theme.danger))
+                    .child(task_button(
+                        "df-review-retry",
+                        crate::i18n::label("deerflow.approvals.reconnect"),
+                        busy || self.idle_runtime_starts.contains(&session),
+                        cx,
+                        move |this, _, cx| {
+                            if this.state.selected_session != Some(session) {
+                                return;
+                            }
+                            if let Some(b) = this.deerflow_tasks.get_mut(&session) {
+                                b.review.reset_active();
+                                b.invalidate_status(true, true, false);
+                            }
+                            if !this.runtimes.contains_key(&session) {
+                                this.start_idle_runtime(session, cx);
+                            }
+                            this.maybe_refresh_deerflow_tasks(cx);
+                            cx.notify();
+                        },
+                    ));
+            } else if let Some(interaction) =
+                review.detail.as_ref().and_then(|d| d.interaction.as_ref())
+                && let Some(intent) = interaction.inputs().get(review.intent_index())
+                && let Some(preview) = &review.preview
+            {
+                let step = tr!(
+                    "deerflow.approvals.step",
+                    current = review.intent_index() + 1,
+                    total = interaction.inputs().len()
+                );
+                let tool = tr!("deerflow.approvals.tool", tool = intent.tool_name);
+                card = card.child(task_text(
+                    if interaction.inputs().len() > 1 {
+                        format!("{tool} · {step}")
+                    } else {
+                        tool
+                    },
+                    theme,
+                ));
+                let text = preview
+                    .command
+                    .as_ref()
+                    .unwrap_or(&preview.arguments)
+                    .clone();
+                let expanded = review.expanded;
+                let copy_text = if expanded || preview.options.is_some() {
+                    preview.arguments.clone()
+                } else {
+                    text.clone()
+                };
+                let id = format!(
+                    "df-chat-{session}-{}-{}-{}",
+                    node.task_id, interaction.id, intent.id
+                );
+                let mut operation = div()
+                    .id(SharedString::from(format!("{id}-args")))
+                    .w_full()
+                    .max_h(px(if expanded { 230. } else { 104. }))
+                    .overflow_y_scroll()
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(theme.inset)
+                    .child(
+                        task_text(text.clone(), theme)
+                            .text_color(theme.text)
+                            .whitespace_normal(),
+                    );
+                if !expanded && let Some(options) = &preview.options {
+                    operation =
+                        operation.child(task_text(options.clone(), theme).whitespace_normal());
+                }
+                if expanded {
+                    if preview.command.is_some() {
+                        operation = operation
+                            .child(task_text(preview.arguments.clone(), theme).whitespace_normal());
+                    }
+                    operation = operation.child(
+                        task_text(
+                            tr!(
+                                "deerflow.tasks.tool_preview",
+                                call = intent.tool_call_id,
+                                digest = intent.arguments_digest
+                            ),
+                            theme,
+                        )
+                        .whitespace_normal(),
+                    );
+                }
+                card = card.child(operation);
+                let mut buttons = div().w_full().flex().flex_wrap().gap(px(6.0));
+                for (label, decision) in [
+                    ("deerflow.approvals.allow_once", Decision::AllowOnce),
+                    ("deerflow.approvals.reject_once", Decision::RejectOnce),
+                ] {
+                    let expected = browser.current_permission_action();
+                    let connection = browser.connection.clone();
+                    let allow = decision == Decision::AllowOnce;
+                    buttons = buttons.child(
+                        decision_button(
                             self,
-                            "df-attention-confirm".into(),
-                            if cancel {
-                                crate::i18n::label("deerflow.approvals.stop")
-                            } else {
-                                crate::i18n::label("deerflow.approvals.run")
-                            },
-                            true,
-                            unavailable,
+                            format!("{id}-{allow}"),
+                            crate::i18n::label(label),
+                            allow,
+                            expected.is_none()
+                                || browser.pending.is_some()
+                                || browser.controls_busy()
+                                || browser.transfer.is_some()
+                                || browser.save_selecting,
                             cx,
                             move |this, _, cx| {
-                                this.request_deerflow_task(session, action.clone(), cx)
-                            },
-                        ))
-                        .child(decision_button(
-                            self,
-                            "df-attention-dismiss".into(),
-                            crate::i18n::label("deerflow.approvals.back"),
-                            false,
-                            false,
-                            cx,
-                            move |this, _, cx| {
-                                if let Some(browser) = this.deerflow_tasks.get_mut(&session) {
-                                    browser.confirmation = None;
+                                if this.state.selected_session != Some(session)
+                                    || this.workspace_page != WorkspacePage::Chat
+                                    || this.settings_page.is_some()
+                                    || this.selected_runtime().is_none_or(|r| {
+                                        r.pending_permission.is_some()
+                                            || r.pending_user_input.is_some()
+                                            || r.pending_computer_approval.is_some()
+                                    })
+                                {
+                                    return;
+                                }
+                                let action = this
+                                    .deerflow_tasks
+                                    .get_mut(&session)
+                                    .filter(|b| b.connection == connection)
+                                    .and_then(|b| {
+                                        b.decide_intent(expected.as_ref()?, decision.clone())
+                                    });
+                                if let Some(action) = action {
+                                    this.request_deerflow_task(session, action, cx);
+                                } else {
+                                    this.maybe_refresh_deerflow_tasks(cx);
                                 }
                                 cx.notify();
                             },
-                        )),
-                )
-                .into_any_element(),
-            );
+                        )
+                        .debug_selector(move || {
+                            if allow {
+                                "df-chat-allow".into()
+                            } else {
+                                "df-chat-reject".into()
+                            }
+                        }),
+                    );
+                }
+                buttons = buttons
+                    .child(task_button(
+                        "df-review-details",
+                        crate::i18n::label(if expanded {
+                            "deerflow.receipts.collapse"
+                        } else {
+                            "deerflow.receipts.expand"
+                        }),
+                        false,
+                        cx,
+                        move |this, _, cx| {
+                            if let Some(b) = this.deerflow_tasks.get_mut(&session) {
+                                b.review.expanded = !expanded;
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(task_button(
+                        "df-review-copy",
+                        crate::i18n::label("common.copy"),
+                        false,
+                        cx,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.to_string()))
+                        },
+                    ));
+                card = card.child(buttons);
+                if interaction.inputs().len() > 1 {
+                    card = card.child(task_text(
+                        crate::i18n::label("deerflow.approvals.review"),
+                        theme,
+                    ));
+                }
+            } else {
+                card = card.child(task_text(
+                    crate::i18n::label("deerflow.approvals.loading"),
+                    theme,
+                ));
+            }
         }
-        if let Some(permission) = self
-            .runtimes
-            .get(&session)
-            .and_then(|r| r.pending_permission.as_ref())
-        {
-            return Some(
-                self.render_deerflow_permission_card(permission, "panel", cx)
-                    .into_any_element(),
-            );
-        }
-        let browser = browser?;
-        if let Some(detail) = &browser.detail
-            && let Some(interaction) = &detail.interaction
-            && let Some(intent) = interaction.inputs().get(browser.intent_index)
-            && browser.selected_allows("approve")
-            && detail.status == "waiting_input"
-        {
-            let preview = browser.previews.get(&intent.id);
-            let submitting = browser
-                .pending
-                .as_ref()
-                .is_some_and(|command| matches!(command.action, Action::Approve { .. }));
-            let mut card = approval_card(
-                if submitting {
-                    crate::i18n::label("deerflow.approvals.submitting").to_owned()
-                } else {
-                    tr!("deerflow.approvals.step", current = browser.intent_index + 1, total = interaction.inputs().len())
-                },
-                theme,
-            )
-            .child(task_text(tr!("deerflow.approvals.tool", tool = intent.tool_name), theme).text_color(theme.text))
-            .child(operation_detail(
-                "df-background-operation",
-                preview.map(|_| tr!(
-                    "deerflow.tasks.tool_preview",
-                    call = intent.tool_call_id,
-                    digest = intent.arguments_digest
-                )),
-                preview.map_or_else(
-                    || SharedString::from(intent.arguments_summary.clone()),
-                    |preview| preview.arguments.clone(),
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .px(px(if width < 540.0 { 16. } else { 24. }))
+                .pt(px(8.))
+                .child(
+                    div()
+                        .id("df-chat-approval")
+                        .debug_selector(|| "df-chat-approval".into())
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_WIDTH))
+                        .mx_auto()
+                        .max_h(px((height * 0.48).clamp(88., 460.)))
+                        .overflow_y_scroll()
+                        .child(card),
                 ),
-                theme,
-            ));
-            if preview.is_none() {
-                let action = browser.current_permission_action();
-                card = card.child(task_button(
-                    "df-attention-preview",
-                    if browser.pending.is_some() {
-                        crate::i18n::label("deerflow.approvals.loading")
-                    } else {
-                        crate::i18n::label("deerflow.approvals.read_first")
-                    },
-                    unavailable || action.is_none(),
-                    cx,
-                    move |this, _, cx| {
-                        if let Some(action) = &action {
-                            this.request_deerflow_task(session, action.clone(), cx);
-                        }
-                    },
-                ));
-            }
-            let mut actions = div().flex().flex_wrap().gap(px(8.0));
-            for (label, decision) in [
-                (crate::i18n::label("deerflow.approvals.run"), Decision::AllowOnce),
-                (crate::i18n::label("deerflow.approvals.cancel"), Decision::RejectOnce),
-            ] {
-                let expected = browser.current_permission_action();
-                let allow = decision == Decision::AllowOnce;
-                actions = actions.child(decision_button(
-                    self,
-                    format!("df-background-decision-{allow}"),
-                    label,
-                    allow,
-                    unavailable || preview.is_none() || expected.is_none(),
-                    cx,
-                    move |this, _, cx| {
-                        let action = this.deerflow_tasks.get_mut(&session).and_then(|browser| {
-                            browser.decide_intent(expected.as_ref()?, decision.clone())
-                        });
-                        if let Some(action) = action {
-                            this.request_deerflow_task(session, action, cx);
-                        }
-                        cx.notify();
-                    },
-                ));
-            }
-            card = card.child(actions).child(task_text(
-                if submitting {
-                    crate::i18n::label("deerflow.approvals.waiting")
-                } else if interaction.inputs().len() > 1 {
-                    crate::i18n::label("deerflow.approvals.review")
-                } else {
-                    crate::i18n::label("deerflow.approvals.immediate")
-                },
-                theme,
-            ));
-            if let Some(error) = &browser.error {
-                card = card.child(task_text(error.clone(), theme).text_color(theme.danger));
-            }
-            if browser.stale {
-                card = card.child(task_text(crate::i18n::label("deerflow.approvals.stale"), theme));
-            }
-            return Some(card.into_any_element());
-        }
-        let node = &browser.attention_node()?.node;
-        let mut card = approval_card(crate::i18n::label("deerflow.approvals.pending"), theme).child(
-            task_text(
-                tr!(
-                        "deerflow.approvals.pending_count",
-                        name = node.role,
-                        count = node.waiting.as_ref().map_or(0, |w| w.intent_count)
-                    ),
-                theme,
-            )
-            .text_color(theme.text),
-        );
-        let selected = browser
-            .selected()
-            .is_some_and(|cached| key(&cached.node) == key(node));
-        let restore = selected
-            .then(|| browser.execution_resume_action())
-            .flatten();
-        let action = restore.clone().unwrap_or_else(|| Action::Get {
-            root_id: node.root_id.clone(),
-            node_id: node.id.clone(),
-        });
-        card = card.child(task_text(
-            if restore.is_some() {
-                crate::i18n::label("deerflow.approvals.not_visible")
-            } else {
-                crate::i18n::label("deerflow.approvals.load_hint")
-            },
-            theme,
-        ));
-        let actions = div().flex().flex_wrap().gap(px(8.0)).child(decision_button(
-            self,
-            "df-attention-load".into(),
-            if browser.controls_busy() {
-                crate::i18n::label("deerflow.approvals.syncing")
-            } else if restore.is_some() {
-                crate::i18n::label("deerflow.approvals.resume")
-            } else {
-                crate::i18n::label("deerflow.approvals.load")
-            },
-            true,
-            unavailable,
-            cx,
-            move |this, _, cx| {
-                this.deerflow_tasks
-                    .get_mut(&session)
-                    .unwrap()
-                    .show_management = true;
-                this.request_deerflow_task(session, action.clone(), cx);
-            },
-        ));
-        card = card.child(actions);
-        if browser.connection.is_empty() || browser.stale {
-            card = card.child(task_button(
-                "df-attention-reconnect",
-                crate::i18n::label("deerflow.approvals.reconnect"),
-                browser.pending.is_some() || self.idle_runtime_starts.contains(&session),
-                cx,
-                |this, _, cx| this.open_deerflow_tasks(cx),
-            ));
-        }
-        if let Some(error) = &browser.error {
-            card = card.child(task_text(error.clone(), theme).text_color(theme.danger));
-        }
-        Some(card.into_any_element())
+        )
     }
 }
 
@@ -559,7 +741,8 @@ mod tests {
 
     fn preview_current(browser: &mut TaskBrowser) {
         let action = browser.current_permission_action().unwrap();
-        let command = browser.begin(action).unwrap();
+        let command = browser.begin_chat_read().unwrap();
+        assert_eq!(command.action, action);
         browser
             .accept(
                 &command,
@@ -574,13 +757,41 @@ mod tests {
     #[test]
     fn approval_labels_distinguish_once_session_and_workspace() {
         for (id, allow, label) in [
-            ("allow_once", true, crate::i18n::label("deerflow.approvals.run")),
-            ("reject_once", false, crate::i18n::label("deerflow.approvals.cancel")),
-            ("allow_always", true, crate::i18n::label("deerflow.approvals.allow_session")),
-            ("allow_secret_refresh", true, crate::i18n::label("deerflow.approvals.allow_session")),
-            ("allow_workspace", true, crate::i18n::label("deerflow.approvals.allow_workspace")),
-            ("allow_workspace_secret_refresh", true, crate::i18n::label("deerflow.approvals.allow_workspace")),
-            ("reject_always", false, crate::i18n::label("deerflow.approvals.deny_session")),
+            (
+                "allow_once",
+                true,
+                crate::i18n::label("deerflow.approvals.run"),
+            ),
+            (
+                "reject_once",
+                false,
+                crate::i18n::label("deerflow.approvals.cancel"),
+            ),
+            (
+                "allow_always",
+                true,
+                crate::i18n::label("deerflow.approvals.allow_session"),
+            ),
+            (
+                "allow_secret_refresh",
+                true,
+                crate::i18n::label("deerflow.approvals.allow_session"),
+            ),
+            (
+                "allow_workspace",
+                true,
+                crate::i18n::label("deerflow.approvals.allow_workspace"),
+            ),
+            (
+                "allow_workspace_secret_refresh",
+                true,
+                crate::i18n::label("deerflow.approvals.allow_workspace"),
+            ),
+            (
+                "reject_always",
+                false,
+                crate::i18n::label("deerflow.approvals.deny_session"),
+            ),
             ("custom", true, "Provider label"),
         ] {
             assert_eq!(
@@ -606,14 +817,32 @@ mod tests {
         for (id, hint, remembered) in [
             ("allow_once", "deerflow.approvals.single", false),
             ("allow_always", "deerflow.approvals.match_hint", true),
-            ("allow_secret_refresh", "deerflow.approvals.refresh_hint", true),
-            ("allow_workspace", "deerflow.approvals.workspace_match_hint", true),
-            ("allow_workspace_secret_refresh", "deerflow.approvals.workspace_refresh_hint", true),
+            (
+                "allow_secret_refresh",
+                "deerflow.approvals.refresh_hint",
+                true,
+            ),
+            (
+                "allow_workspace",
+                "deerflow.approvals.workspace_match_hint",
+                true,
+            ),
+            (
+                "allow_workspace_secret_refresh",
+                "deerflow.approvals.workspace_refresh_hint",
+                true,
+            ),
             ("custom", "deerflow.approvals.single", false),
         ] {
             option.id = id.into();
-            assert_eq!(workspace_allow(&option) || session_allow(&option), remembered);
-            assert_eq!(permission_hint(std::slice::from_ref(&option)), crate::i18n::label(hint));
+            assert_eq!(
+                workspace_allow(&option) || session_allow(&option),
+                remembered
+            );
+            assert_eq!(
+                permission_hint(std::slice::from_ref(&option)),
+                crate::i18n::label(hint)
+            );
         }
         option.id = "allow_secret_refresh".into();
         let mut durable = option.clone();
@@ -625,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_finds_waiting_task_without_selection_and_ignores_finished_nodes() {
+    fn background_queue_ignores_foreground_waits_and_finished_nodes() {
         let mut browser = browser();
         let mut root = node("root/run", "", "root", 0);
         root.status = "waiting_input".into();
@@ -636,11 +865,14 @@ mod tests {
             resumable: true,
         });
         load(&mut browser, vec![root.clone()]);
-        assert_eq!(browser.attention_node().unwrap().node.id, "root/run");
+        assert!(
+            browser.chat_approval_node().is_none(),
+            "foreground approvals never enter the background queue"
+        );
         root.status = "completed".into();
         root.version += 1;
         load(&mut browser, vec![root]);
-        assert!(browser.attention_node().is_none());
+        assert!(browser.chat_approval_node().is_none());
     }
 
     #[test]
@@ -648,7 +880,7 @@ mod tests {
         for decision in [Decision::AllowOnce, Decision::RejectOnce] {
             let mut browser = approval_browser();
             let action = browser.current_permission_action().unwrap();
-            assert_eq!(browser.next.as_ref(), Some(&action));
+            assert!(browser.next.is_none(), "inspector has no approval work");
             assert!(browser.decide_intent(&action, decision.clone()).is_none());
             preview_current(&mut browser);
             assert!(
@@ -675,27 +907,28 @@ mod tests {
             *task_version += 1;
         }
         assert!(browser.decide_intent(&wrong, Decision::AllowOnce).is_none());
-        assert!(browser.previews["intent"].decision.is_none());
-        browser.stale = true;
+        assert!(browser.review.intent_index() == 0);
+        browser.chat_scan.stale = true;
         assert!(
             browser
                 .decide_intent(&action, Decision::AllowOnce)
                 .is_none()
         );
-        browser.stale = false;
+        browser.chat_scan.stale = false;
         browser.begin(action.clone()).unwrap();
         assert!(
             browser
                 .decide_intent(&action, Decision::AllowOnce)
                 .is_none()
         );
-        assert!(browser.previews["intent"].decision.is_none());
+        assert!(browser.review.intent_index() == 0);
     }
 
     #[test]
     fn background_batch_advances_without_approving_unreviewed_calls() {
         let mut browser = approval_browser();
         let interaction = browser
+            .review
             .detail
             .as_mut()
             .unwrap()
@@ -713,8 +946,8 @@ mod tests {
                 .decide_intent(&first, Decision::RejectOnce)
                 .is_none()
         );
-        assert_eq!(browser.intent_index, 1);
-        assert!(browser.approval_action().is_none());
+        assert_eq!(browser.review.intent_index(), 1);
+        assert!(browser.review.preview.is_none());
         assert!(browser.decide_intent(&first, Decision::AllowOnce).is_none());
         preview_current(&mut browser);
         let second = browser.current_permission_action().unwrap();

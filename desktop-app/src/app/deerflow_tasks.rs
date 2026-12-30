@@ -4,7 +4,10 @@ use super::*;
 mod approvals;
 mod attention;
 mod artifacts;
+mod chat_approvals;
 mod chat_scan;
+#[cfg(all(test, target_os = "windows"))]
+mod chat_window_tests;
 mod external;
 mod result_history;
 mod foreground;
@@ -16,7 +19,7 @@ use session_budget::BudgetLoadState;
 use std::collections::BTreeMap;
 use waku_protocol::deerflow_tasks::{
     Action, ApprovalDecision, Artifact, ArtifactPage, BackgroundDetail, CancelScope, Capabilities,
-    Command, Decision, Event, Execution, Node, Resources, Response,
+    Command, Decision, Event, Execution, Node, Resources, Response, StatusChange,
 };
 
 const PAGE_SIZE: u32 = 40;
@@ -540,10 +543,43 @@ impl CachedNode {
     }
 }
 
+fn validate_detail(session: &str, task_id: &str, detail: &BackgroundDetail) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        detail.id == task_id && detail.version > 0 && version(detail.version)
+            && (detail.root_session_id == session
+                || (detail.root_session_id.is_empty() && detail.session_id == session)),
+        crate::i18n::label("deerflow.tasks.background_mismatch")
+    );
+    if let Some(interaction) = &detail.interaction {
+        anyhow::ensure!(
+            bounded(&interaction.id, 256)
+                && interaction.task_version == detail.version
+                && interaction.inputs().len() <= 128,
+            crate::i18n::label("deerflow.tasks.invalid_interaction")
+        );
+        let mut ids = HashSet::new();
+        for intent in interaction.inputs() {
+            anyhow::ensure!(
+                bounded(&intent.id, 256)
+                    && ids.insert(&intent.id)
+                    && intent.version > 0
+                    && version(intent.version)
+                    && bounded(&intent.tool_call_id, 256)
+                    && bounded(&intent.tool_name, 512)
+                    && digest(&intent.arguments_digest)
+                    && intent.arguments_summary.len() <= 16384,
+                crate::i18n::label("deerflow.tasks.invalid_approval")
+            );
+        }
+    }
+    Ok(())
+}
+
 struct Preview {
     // Only cache the unmodified arguments. The header follows the UI locale.
     arguments: SharedString,
-    decision: Option<Decision>,
+    command: Option<SharedString>,
+    options: Option<SharedString>,
 }
 pub(super) struct TaskBrowser {
     budget: Option<waku_protocol::deerflow_tasks::SessionBudget>,
@@ -571,7 +607,7 @@ pub(super) struct TaskBrowser {
     detached_count: usize,
     live_chat_tasks: usize,
     child_active_count: usize,
-    approval_target: Option<Key>,
+    review: chat_approvals::ChatApprovals,
     external_updates: Vec<Key>,
     external_approval_count: usize,
     finished_turn_at: Option<Instant>,
@@ -597,7 +633,6 @@ pub(super) struct TaskBrowser {
     stale: bool,
     seen: HashSet<Key>,
     traversing: bool,
-    last_refresh: Instant,
     error: Option<String>,
     detail: Option<BackgroundDetail>,
     external_diff: Option<usize>,
@@ -605,8 +640,6 @@ pub(super) struct TaskBrowser {
     foreground: foreground::ForegroundRecovery,
     foreground_queue_wait: bool,
     resource_summary: Option<SharedString>,
-    previews: HashMap<String, Preview>,
-    intent_index: usize,
     confirmation: Option<(&'static str, Action)>,
     receipts: receipts::ReceiptBrowser,
     transfer: Option<artifacts::Transfer>,
@@ -644,7 +677,7 @@ impl Default for TaskBrowser {
             detached_count: 0,
             live_chat_tasks: 0,
             child_active_count: 0,
-            approval_target: None,
+            review: Default::default(),
             external_updates: Vec::new(),
             external_approval_count: 0,
             finished_turn_at: None,
@@ -670,7 +703,6 @@ impl Default for TaskBrowser {
             stale: true,
             seen: HashSet::new(),
             traversing: false,
-            last_refresh: Instant::now(),
             error: None,
             detail: None,
             external_diff: None,
@@ -678,8 +710,6 @@ impl Default for TaskBrowser {
             foreground: Default::default(),
             foreground_queue_wait: false,
             resource_summary: None,
-            previews: HashMap::new(),
-            intent_index: 0,
             confirmation: None,
             receipts: Default::default(),
             transfer: None,
@@ -714,6 +744,10 @@ impl TaskBrowser {
         self.transfer = None;
         self.save_selecting = false;
         self.artifact_page = None;
+        self.review.invalidate();
+        if self.review.locate.as_ref().is_some_and(|(expected, _)| expected != &session_id) {
+            self.review.locate = None;
+        }
         if self.session != session_id {
             self.finished_turn_at = None;
             self.budget = None;
@@ -843,17 +877,25 @@ impl TaskBrowser {
         true
     }
 
+    /// Apply the session scopes first. Only accepted notifications can
+    /// invalidate the shared Bot overview, including a missed revision.
+    fn apply_notification(&mut self, connection: &str, session: &str, change: &StatusChange) -> bool {
+        let gap = change.revision != self.status_revision.saturating_add(1);
+        self.apply_status_change(
+            connection, session, change.revision, change.tree, change.execution, change.budget,
+        ) && (gap || change.overview.unwrap_or(change.tree || change.execution))
+    }
+
     fn queue_panel_snapshot(&mut self) {
         self.invalidate_status(true, true, true);
         self.panel_execution_requested = self.capabilities.executions;
     }
 
-    fn periodic_tree_read_due(&self) -> bool {
-        self.capabilities.tree
-            && !self.capabilities.status_updates
-            && !self.has_more
-            && !self.partial_view
-            && self.last_refresh.elapsed() >= Duration::from_secs(5)
+    fn panel_snapshot_pending(&self) -> bool {
+        self.panel_execution_requested || self.budget_open_requested
+            || self.pending.as_ref().is_some_and(|command| matches!(
+                &command.action, Action::List { .. } | Action::BudgetGet
+            ) || matches!(&command.action, Action::ExecutionGet { run_id } if run_id.is_empty()))
     }
 
     pub(super) fn has_live(&self) -> bool {
@@ -863,6 +905,9 @@ impl TaskBrowser {
         self.detached_count > 0 || self.uncached_detached
     }
     pub(super) fn external_activity_label(&self) -> Option<String> {
+        if self.review.len() > 0 {
+            return Some(tr!("deerflow.approvals.waiting_tasks", count = self.review.len()));
+        }
         let count = self.external_updates.len();
         if count == 0 && self.live_chat_tasks > 0 {
             return None;
@@ -901,6 +946,7 @@ impl TaskBrowser {
         true
     }
     fn disconnect(&mut self) {
+        self.review.invalidate();
         self.attention.opening = None;
         self.chat_scan = Default::default();
         self.chat_scan.stale = true;
@@ -929,8 +975,6 @@ impl TaskBrowser {
         self.external_diff = None;
         self.execution = None;
         self.resource_summary = None;
-        self.previews.clear();
-        self.intent_index = 0;
         self.confirmation = None;
     }
     fn drop_cached_nodes(&mut self) {
@@ -1040,7 +1084,7 @@ impl TaskBrowser {
         self.partial_view = false;
         self.traversing = false;
         // Establish a filtered list before selecting the historical root. The
-        // same filter then applies to polling and cannot evict that selection.
+        // same filter then applies to updates and cannot evict that selection.
         if matches!(action, Action::Get { .. }) {
             self.next = Some(action);
         }
@@ -1088,7 +1132,17 @@ impl TaskBrowser {
         self.live_count = 0;
         self.detached_count = 0;
         self.child_active_count = 0;
-        self.approval_target = None;
+        self.review.sync(&self.chat_nodes);
+        // An overview link can outlive its request. A complete, fresh snapshot
+        // must retire an unmatched link so it cannot steal focus later.
+        if !self.chat_scan.stale && !self.chat_scan.dirty && self.chat_scan.cursor.is_none()
+            && self.review.locate.as_ref().is_some_and(|(native, _)| native == &self.session)
+        {
+            self.review.locate = None;
+        }
+        if self.result_history.dirty {
+            self.result_history.update_summaries(&self.chat_nodes);
+        }
         self.external_updates.clear();
         self.external_approval_count = 0;
         self.live_chat_tasks = 0;
@@ -1100,9 +1154,6 @@ impl TaskBrowser {
             }
         }
         for (key, cached) in &self.nodes {
-            if approvals::needs_approval(&cached.node) && self.approval_target.is_none() {
-                self.approval_target = Some(key.clone());
-            }
             if !cached.node.task_id.is_empty() {
                 self.task_index
                     .insert(cached.node.task_id.clone(), key.clone());
@@ -1195,7 +1246,7 @@ impl TaskBrowser {
         } else if self.capabilities.status_updates {
             crate::i18n::label("deerflow.tasks.synced")
         } else {
-            crate::i18n::label("deerflow.tasks.polling")
+            crate::i18n::label("deerflow.tasks.manual_sync")
         }
     }
     fn begin(&mut self, action: Action) -> Option<Command> {
@@ -1226,7 +1277,7 @@ impl TaskBrowser {
         }
         if self.refreshing() && !matches!(action, Action::List { .. }) {
             // The ACP driver is serial. Retain the explicit, version-bound
-            // action and send it after the harmless poll, never concurrently.
+            // action and send it after the read, never concurrently.
             if matches!(action, Action::BudgetSet { .. }) {
                 self.budget_state = BudgetLoadState::QueuedSave;
             }
@@ -1280,9 +1331,6 @@ impl TaskBrowser {
         }
         if !matches!(command.action, Action::BudgetGet) {
             self.confirmation = None;
-        }
-        if matches!(command.action, Action::List { .. }) {
-            self.last_refresh = Instant::now();
         }
         Some(command)
     }
@@ -1356,6 +1404,8 @@ impl TaskBrowser {
                 || old.node.version != cached.node.version
                 || old.node.origin_tool_call_id != cached.node.origin_tool_call_id
                 || old.node.status != cached.node.status
+                || old.node.artifacts.len() != cached.node.artifacts.len()
+                || approvals::needs_approval(&old.node) != approvals::needs_approval(&cached.node)
                 || old.progress != cached.progress
                 || old.subtitle != cached.subtitle
                 || old.node.blocked_reason != cached.node.blocked_reason
@@ -1371,6 +1421,9 @@ impl TaskBrowser {
     }
     fn accept(&mut self, command: &Command, response: Response) -> anyhow::Result<()> {
         anyhow::ensure!(self.accepts(command), crate::i18n::label("deerflow.tasks.expired"));
+        if self.chat_command(command) {
+            return self.accept_review(command, response);
+        }
         match (&command.action, response) {
             (Action::BudgetGet | Action::BudgetSet { .. }, Response::Budget(budget)) => {
                 anyhow::ensure!(
@@ -1612,20 +1665,15 @@ impl TaskBrowser {
                 self.foreground.refresh_needed = true;
                 self.next = Some(self.list_action(None));
             }
+            (Action::SteerTask { .. }, Response::Steer(_)) => {
+                self.next = Some(self.list_action(None));
+            }
             (Action::BackgroundGet { task_id }, Response::Background(detail))
-            | (Action::Approve { task_id, .. }, Response::Background(detail))
             | (Action::Resume { task_id, .. }, Response::Background(detail))
             | (Action::AuthorizeResources { task_id, .. }, Response::Background(detail)) => {
+                validate_detail(&self.session, task_id, &detail)?;
                 anyhow::ensure!(
-                    detail.id == *task_id
-                        && detail.version > 0
-                        && version(detail.version)
-                        && self
-                            .selected()
-                            .is_some_and(|n| background_id(&n.node) == Some(task_id.as_str()))
-                        && (detail.root_session_id == self.session
-                            || (detail.root_session_id.is_empty()
-                                && detail.session_id == self.session)),
+                    self.selected().is_some_and(|n| background_id(&n.node) == Some(task_id.as_str())),
                     crate::i18n::label("deerflow.tasks.background_mismatch")
                 );
                 if matches!(command.action, Action::BackgroundGet { .. })
@@ -1643,28 +1691,6 @@ impl TaskBrowser {
                         crate::i18n::label("deerflow.tasks.interaction_changed")
                     );
                 }
-                if let Some(interaction) = &detail.interaction {
-                    anyhow::ensure!(
-                        bounded(&interaction.id, 256)
-                            && interaction.task_version == detail.version
-                            && interaction.inputs().len() <= 128,
-                        crate::i18n::label("deerflow.tasks.invalid_interaction")
-                    );
-                    let mut ids = HashSet::new();
-                    for intent in interaction.inputs() {
-                        anyhow::ensure!(
-                            bounded(&intent.id, 256)
-                                && ids.insert(&intent.id)
-                                && intent.version > 0
-                                && version(intent.version)
-                                && bounded(&intent.tool_call_id, 256)
-                                && bounded(&intent.tool_name, 512)
-                                && digest(&intent.arguments_digest)
-                                && intent.arguments_summary.len() <= 16384,
-                            crate::i18n::label("deerflow.tasks.invalid_approval")
-                        );
-                    }
-                }
                 self.clear_detail();
                 if let Some(resources) = &detail.resources {
                     self.resource_summary = Some(describe_resources(resources)?);
@@ -1677,93 +1703,18 @@ impl TaskBrowser {
                         && bounded(&pending.agent, 64), crate::i18n::label("deerflow.tasks.invalid_receipt"));
                 }
                 self.detail = Some(detail);
-                if matches!(command.action, Action::BackgroundGet { .. }) {
-                    self.next = self.current_permission_action();
-                } else if let Some(node) = self.selected() {
+                if !matches!(command.action, Action::BackgroundGet { .. }) && let Some(node) = self.selected() {
                     self.next = Some(Action::Get {
                         root_id: node.node.root_id.clone(),
                         node_id: node.node.id.clone(),
                     });
                 }
             }
-            (
-                Action::Permission {
-                    task_id,
-                    interaction_id,
-                    task_version,
-                    intent_id,
-                },
-                Response::Permission(data),
-            ) => {
-                let detail = self
-                    .detail
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.approval_changed")))?;
-                let interaction = detail
-                    .interaction
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.approval_closed")))?;
-                let intent = interaction
-                    .inputs()
-                    .iter()
-                    .find(|i| i.id == *intent_id)
-                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::label("deerflow.tasks.item_changed")))?;
-                anyhow::ensure!(
-                    detail.id == *task_id
-                        && interaction.id == *interaction_id
-                        && interaction.task_version == *task_version
-                        && data["sessionId"] == detail.child_session_id
-                        && !detail.child_session_id.is_empty()
-                        && data["toolCallId"] == intent.tool_call_id
-                        && data["toolName"] == intent.tool_name
-                        && data["configVersion"].as_u64() == Some(intent.config_version)
-                        && data["arguments"].is_object()
-                        && serde_json::to_vec(&data)?.len() <= 131072,
-                    crate::i18n::label("deerflow.tasks.preview_mismatch")
-                );
-                let arguments = serde_json::to_string_pretty(&data["arguments"])?;
-                self.previews.insert(
-                    intent_id.clone(),
-                    Preview {
-                        arguments: arguments.into(),
-                        decision: None,
-                    },
-                );
-            }
             _ => anyhow::bail!(crate::i18n::label("deerflow.tasks.response_mismatch")),
         }
         self.pending = None;
         self.rebuild();
         Ok(())
-    }
-    fn approval_action(&self) -> Option<Action> {
-        let detail = self.detail.as_ref()?;
-        let interaction = detail.interaction.as_ref()?;
-        if self.stale
-            || detail.status != "waiting_input"
-            || interaction.inputs().is_empty()
-            || !self.capabilities.permission
-            || !self.selected_allows("approve")
-        {
-            return None;
-        }
-        let decisions = interaction
-            .inputs()
-            .iter()
-            .map(|intent| {
-                Some(ApprovalDecision {
-                    intent_id: intent.id.clone(),
-                    version: intent.version,
-                    decision: self.previews.get(&intent.id)?.decision.clone()?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Action::Approve {
-            task_id: detail.id.clone(),
-            interaction_id: interaction.id.clone(),
-            task_version: interaction.task_version,
-            decisions,
-        })
     }
     fn selected_allows(&self, action: &str) -> bool {
         self.selected().is_some_and(|selected| {
@@ -1858,9 +1809,6 @@ impl Waku {
         cx.notify();
     }
     pub(super) fn handle_deerflow_task_event(&mut self, session: Uuid, event: Event, cx: &mut Context<Self>) {
-        if let Event::Invalidated { session_id, .. } = &event {
-            self.invalidate_bot_today(session_id, cx);
-        }
         let viewing = self.state.selected_session == Some(session)
             && self.right_panel_visible && self.workspace_page == WorkspacePage::Chat
             && matches!(self.active_right_panel_surface(),Some(RightPanelSurface::DeerFlowTasks));
@@ -1875,10 +1823,13 @@ impl Waku {
                 if let Some(status) = status {
                     // The event pump restores the driver and dispatches queued reads
                     // once after the batch, so multiple notices share one snapshot.
-                    browser.apply_status_change(
-                        &connection_id, &session_id, status.revision,
-                        status.tree, status.execution, status.budget,
-                    );
+                    if browser.apply_notification(&connection_id, &session_id, &status) {
+                        self.invalidate_bot_today(&session_id, cx);
+                        self.poll_desktop_schedule_notifications(cx);
+                        if self.viewing_schedules() {
+                            self.schedule_refresh(true, cx);
+                        }
+                    }
                     return;
                 }
                 if browser.connection == connection_id && browser.session == session_id {
@@ -1889,9 +1840,13 @@ impl Waku {
                         && turn.status == TurnStatus::Running
                     {
                         turn.pending_cleanup = Some(Box::new(target));
-                        browser.foreground.confirming_cleanup = true;
                     }
                     browser.invalidate_status(true, true, false);
+                    // Local prompt completion also invalidates the inspector.
+                    // A server with a status stream sends its own scoped notice.
+                    if !browser.capabilities.status_updates {
+                        self.invalidate_bot_today(&session_id, cx);
+                    }
                 }
             }
             Event::Ready {
@@ -1899,7 +1854,11 @@ impl Waku {
                 session_id,
                 capabilities,
             } => {
-                browser.ready(connection_id, session_id, capabilities);
+                let reconnected = browser.connection != connection_id || browser.session != session_id;
+                browser.ready(connection_id, session_id.clone(), capabilities);
+                if reconnected && browser.session == session_id {
+                    self.invalidate_bot_today(&session_id, cx);
+                }
             }
             Event::Reply { command, response } => {
                 if !browser.accepts(&command) {
@@ -1926,6 +1885,10 @@ impl Waku {
                     browser.accept(&command, response)
                 };
                 if let Err(error) = result {
+                    if browser.chat_command(&command) {
+                        browser.fail_review(error.to_string());
+                        return;
+                    }
                     if chat_scan {
                         browser.fail_chat_scan();
                         return;
@@ -1962,8 +1925,6 @@ impl Waku {
                         browser.attention.rebuild(&browser.chat_nodes);
                     }
                 } else if let Some(execution) = discovery {
-                    browser.foreground.confirming_cleanup =
-                        matches!(execution.status.as_str(), "running" | "resuming" | "suspending");
                     if let Some(chat) = self.state.sessions.iter_mut().find(|s| s.id == session)
                         && foreground::settle_cleanup_notice(chat, &execution)
                     {
@@ -2015,6 +1976,10 @@ impl Waku {
                     None => waku_client::Diagnostic::localize_legacy(&message),
                 };
                 let message = localized.as_ref();
+                if browser.chat_command(&command) {
+                    browser.fail_review(message.to_owned());
+                    return;
+                }
                 if browser.foreground.failed(&command.action, &code, message) {
                     browser.pending = None;
                     return;
@@ -2047,6 +2012,31 @@ impl Waku {
             browser.disconnect();
         }
     }
+    // The maintenance clock only expires existing requests. A timeout can
+    // unblock queued work, but never schedules a retry of the expired read.
+    pub(super) fn expire_deerflow_requests(&mut self, cx: &mut Context<Self>) {
+        for (session, browser) in &mut self.deerflow_tasks {
+            if !self.runtimes.get(session).is_some_and(|r| r.driver.is_local_reconnecting())
+                && (browser.expire_budget_connection() || browser.expire_budget_request())
+            {
+                signal_event_pump(&self.event_wake_tx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn task_panel_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_session().is_some_and(|s| s.provider == ProviderKind::DeerFlow) {
+            return;
+        }
+        if self.right_panel_visible
+            && self.active_right_panel_surface() == Some(&RightPanelSurface::BotToday)
+        {
+            self.refresh_visible_today(cx);
+        }
+        signal_event_pump(&self.event_wake_tx);
+    }
+
     pub(super) fn maybe_refresh_deerflow_tasks(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.state.selected_session && self.sync_task_result_history(id) {
             cx.notify();
@@ -2098,9 +2088,6 @@ impl Waku {
             if browser.observe_budget_panel(panel_visible, can_connect) {
                 opened_panels.push(*session);
             }
-            if browser.expire_budget_connection() || browser.expire_budget_request() {
-                cx.notify();
-            }
         }
         for session in opened_panels {
             self.queue_deerflow_panel_snapshot(session, cx);
@@ -2137,10 +2124,8 @@ impl Waku {
             {
                 continue;
             }
-            // The pinned decision card remains visible across all subpages.
-            let reviewing = browser.show_receipts
-                || browser.confirmation.is_some()
-                || !browser.previews.is_empty();
+            // A chat review must not pin the inspector's page, selection or filters.
+            let reviewing = browser.show_receipts || browser.confirmation.is_some();
             if let Some(action) = browser.take_learning_recovery() {
                 requests.push((*session, action));
             } else if let Some(action) = browser.queued_action.take() {
@@ -2166,6 +2151,12 @@ impl Waku {
                 requests.push((*session, Action::BudgetGet));
             } else if let Some(action) = browser.next.take() {
                 requests.push((*session, action));
+            } else if selected == Some(*session) && self.workspace_page == WorkspacePage::Chat
+                && self.settings_page.is_none()
+                && let Some(runtime) = self.runtimes.get(session)
+                && let Some(command) = browser.begin_chat_read()
+            {
+                chat_requests.push((runtime.driver.clone(), command));
             } else if browser.chat_scan_due(reviewing || browser.root_filter.is_some()
                 || browser.partial_view || browser.has_more && browser.nodes.len() + PAGE_SIZE as usize > MAX_NODES)
                 && let Some(runtime) = self.runtimes.get(session)
@@ -2194,13 +2185,6 @@ impl Waku {
                 // Only the visible runtime overview follows historical pages
                 // automatically, until the bounded cache is full.
                 requests.push((*session, browser.runtime_page_action().unwrap()));
-            } else if (selected == Some(*session) && visible
-                    || browser.live_chat_tasks > 0
-                    || browser.finished_turn_at.is_some())
-                && !reviewing
-                && browser.periodic_tree_read_due()
-            {
-                requests.push((*session, browser.list_action(None)));
             }
         }
         for (session, action) in requests {
@@ -2307,7 +2291,6 @@ impl Waku {
         )
     }
     pub(super) fn render_deerflow_runtime(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // Decisions stay outside every scrolling subpage, including task details.
         let theme = Theme::current(cx);
         let header = self
             .selected_session()
@@ -2318,12 +2301,7 @@ impl Waku {
                 let disconnected = browser.is_none_or(|b| b.connection.is_empty());
                 let connecting = self.idle_runtime_starts.contains(&id)
                     || self.runtime_attach_pending.contains(&id);
-                let disabled = connecting
-                    || (session.provider_cursor.is_none() && !self.runtimes.contains_key(&id))
-                    || browser.is_some_and(|b| {
-                        !disconnected
-                            && (b.pending.is_some() || b.panel_execution_requested || b.budget_open_requested)
-                    });
+                let has_cursor = session.provider_cursor.is_some();
                 let label = if connecting {
                     crate::i18n::label("deerflow.tasks.connecting")
                 } else if disconnected {
@@ -2339,13 +2317,24 @@ impl Waku {
                     .px(px(12.0))
                     .py(px(6.0))
                     .child(task_text(crate::i18n::label("deerflow.tasks.title"), theme))
-                    .child(task_button("df-runtime-refresh", label, disabled, cx, move |this, _, cx| {
+                    .child(task_button("df-runtime-refresh", label, false, cx, move |this, _, cx| {
+                        // Recheck on click. Background I/O must not dim the button
+                        // or enqueue another snapshot for every click.
+                        if this.state.selected_session != Some(id)
+                            || this.idle_runtime_starts.contains(&id)
+                            || this.runtime_attach_pending.contains(&id)
+                            || (!has_cursor && !this.runtimes.contains_key(&id))
+                            || this.deerflow_tasks.get(&id).is_some_and(|b| {
+                                !b.connection.is_empty() && b.panel_snapshot_pending()
+                            })
+                        {
+                            return;
+                        }
                         this.queue_deerflow_panel_snapshot(id, cx);
                         this.maybe_refresh_deerflow_tasks(cx);
                         cx.notify();
                     }))
             });
-        let attention = self.render_deerflow_attention(cx);
         let subpage = self
             .state
             .selected_session
@@ -2362,13 +2351,13 @@ impl Waku {
             .w_full()
             .flex()
             .flex_col()
+            .debug_selector(|| "df-task-inspector".into())
             .children(header)
             .when(subpage, |panel| {
                 panel
                     .children(self.render_conversation_capability(cx))
                     .children(self.render_session_budget(cx))
             })
-            .children(attention.map(|card| div().flex_none().px(px(12.0)).pt(px(12.0)).child(card)))
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .into_any_element()
     }
@@ -2551,6 +2540,9 @@ impl Waku {
                         this.request_deerflow_task(session, action, cx);
                     },
                 ));
+            if approvals::needs_approval(node) && node.mode == "background" {
+                detail = detail.child(self.locate_approval_button(session, &key(node), "panel", cx));
+            }
             if let Some(action) = browser.stop_selected_agent(node) {
                 detail = detail.child(task_button(
                     "df-task-cancel",
@@ -2910,17 +2902,7 @@ impl Waku {
                 .get(&detail.id)
                 .and_then(|key| browser.nodes.get(key))
             {
-                let action = Action::Get {
-                    root_id: target.node.root_id.clone(),
-                    node_id: target.node.id.clone(),
-                };
-                group = group.child(task_button(
-                    "df-task-parent-background-approval",
-                    crate::i18n::label("deerflow.tasks.open_background"),
-                    unavailable,
-                    cx,
-                    move |this, _, cx| this.request_deerflow_task(session, action.clone(), cx),
-                ));
+                group = group.child(self.locate_approval_button(session, &key(&target.node), "role", cx));
             }
         }
         if let Some(execution) = &browser.execution {
@@ -2989,14 +2971,46 @@ mod tests {
     use waku_protocol::deerflow_tasks::Page;
 
     #[test]
-    fn status_push_replaces_periodic_reads_and_reconciles_gaps() {
+    fn legacy_server_reads_only_on_invalidation_even_with_live_tasks() {
         let mut b = browser();
-        b.last_refresh = Instant::now() - Duration::from_secs(60);
-        assert!(b.periodic_tree_read_due());
+        b.live_chat_tasks = 1;
+        b.finished_turn_at = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!b.chat_scan_due(true));
+        b.invalidate_status(true, false, false);
+        assert!(b.chat_scan_due(true));
+        b.begin_chat_scan();
+        assert!(!b.chat_scan_due(true));
+    }
+
+    #[test]
+    fn overview_ignores_usage_stale_and_duplicate_events_but_recovers_gaps() {
+        let mut b = browser();
+        b.capabilities.status_updates = true;
+        let mut event = StatusChange {
+            revision: 1, tree: true, execution: false, budget: true, overview: Some(false),
+        };
+        assert!(!b.apply_notification("connection", "session", &event));
+        assert!(b.refresh_needed);
+        event.overview = Some(true);
+        assert!(!b.apply_notification("connection", "session", &event));
+        event.revision = 2;
+        assert!(!b.apply_notification("old", "session", &event));
+        assert!(!b.apply_notification("connection", "foreign", &event));
+        assert!(b.apply_notification("connection", "session", &event));
+        event.revision = 3;
+        event.overview = None;
+        assert!(b.apply_notification("connection", "session", &event));
+        event.revision = 5;
+        event.overview = Some(false);
+        assert!(b.apply_notification("connection", "session", &event));
+    }
+
+    #[test]
+    fn status_push_reconciles_gaps() {
+        let mut b = browser();
         b.capabilities.status_updates = true;
         b.capabilities.session_budget = true;
         b.budget_panel_visible = true;
-        assert!(!b.periodic_tree_read_due());
         assert!(b.apply_status_change("connection", "session", 1, false, false, true));
         assert!(b.budget_open_requested && !b.refresh_needed && !b.foreground.refresh_needed);
         b.budget_open_requested = false;
@@ -3016,7 +3030,9 @@ mod tests {
         b.capabilities.status_updates = true;
         b.capabilities.session_budget = true;
         b.budget_panel_visible = true;
+        assert!(!b.panel_snapshot_pending());
         b.queue_panel_snapshot();
+        assert!(b.panel_snapshot_pending());
         assert!(b.panel_execution_requested && b.budget_open_requested && b.refresh_needed);
         let command = b.begin(b.list_action(None)).unwrap();
         assert!(!b.refresh_needed);
@@ -3235,7 +3251,7 @@ mod tests {
         assert_eq!(b.next, Some(Action::BackgroundGet { task_id: "task".into() }));
     }
     #[test]
-    fn learning_recovery_waits_for_list_then_pins_historical_root_through_polling() {
+    fn learning_recovery_waits_for_list_then_pins_historical_root_through_updates() {
         let mut b = browser();
         b.root_filter = Some("run".into());
         let current = node("root/run", "", "root", 0);
@@ -3360,32 +3376,24 @@ mod tests {
         assert!(b.next.is_none());
         assert!(b.pending.is_none());
     }
-    fn background() -> BackgroundDetail {
+    pub(super) fn background() -> BackgroundDetail {
         serde_json::from_value(json!({"id":"task","sessionId":"session","rootSessionId":"session","childSessionId":"child","status":"waiting_input","version":4,
         "interaction":{"id":"batch","taskVersion":4,"kind":"permission","resumable":false,"waitingInputs":[{"id":"intent","kind":"tool_permission","version":1,"toolCallId":"call","toolName":"write_file","argumentsDigest":"a".repeat(64),"argumentsSummary":"path/content","configVersion":2}]}})).unwrap()
     }
+    pub(super) fn waiting_node(id: &str, task: &str) -> Node {
+        let mut child = node(id, "root/run", "background", 1);
+        child.task_id = task.into();
+        child.status = "waiting_input".into();
+        child.waiting = Some(serde_json::from_value(json!({"kind":"permission","intentCount":1,"resumable":false})).unwrap());
+        child.allowed_actions.push("approve".into());
+        child
+    }
     pub(super) fn approval_browser() -> TaskBrowser {
         let mut b = browser();
-        load(
-            &mut b,
-            vec![
-                node("root/run", "", "root", 0),
-                node("worker", "root/run", "background", 1),
-            ],
-        );
+        load(&mut b, vec![node("root/run", "", "root", 0), waiting_node("worker","task")]);
+        let command = b.begin_chat_read().unwrap();
+        b.accept(&command, Response::Background(background())).unwrap();
         b.selected = Some(("run".into(), "worker".into()));
-        Rc::make_mut(b.nodes
-            .get_mut(b.selected.as_ref().unwrap())
-            .unwrap()).node
-            .allowed_actions
-            .push("approve".into());
-        let command = b
-            .begin(Action::BackgroundGet {
-                task_id: "task".into(),
-            })
-            .unwrap();
-        b.accept(&command, Response::Background(background()))
-            .unwrap();
         b
     }
 
@@ -3665,7 +3673,7 @@ mod tests {
     #[test]
     fn deerflow_tree_permission_requires_exact_preview_and_explicit_decision() {
         let mut b = approval_browser();
-        assert!(b.approval_action().is_none());
+        assert!(b.review.preview.is_none());
         let action = Action::Permission {
             task_id: "task".into(),
             interaction_id: "batch".into(),
@@ -3678,28 +3686,27 @@ mod tests {
             b.accept(&command, Response::Permission(preview.clone()))
                 .is_err()
         );
-        assert!(b.previews.is_empty());
+        assert!(b.review.preview.is_none());
         b.pending = None;
         preview["sessionId"] = json!("child");
-        let command = b.begin(action).unwrap();
+        let command = b.begin(action.clone()).unwrap();
         b.accept(&command, Response::Permission(preview)).unwrap();
-        assert!(b.approval_action().is_none());
-        b.previews.get_mut("intent").unwrap().decision = Some(Decision::RejectOnce);
+        assert_eq!(b.review.intent_index(), 0);
         b.refresh_localized_text();
-        assert!(b.previews["intent"].arguments.contains("report.md"));
+        assert!(b.review.preview.as_ref().unwrap().arguments.contains("report.md"));
         let Action::Approve {
             decisions,
             task_version,
             ..
-        } = b.approval_action().unwrap()
+        } = b.decide_intent(&action, Decision::RejectOnce).unwrap()
         else {
             panic!("expected approval");
         };
         assert_eq!(task_version, 4);
         assert_eq!(decisions[0].decision, Decision::RejectOnce);
         b.disconnect();
-        assert!(b.approval_action().is_none());
-        assert!(b.previews.is_empty());
+        assert!(b.current_permission_action().is_none());
+        assert!(b.review.preview.is_none());
     }
     #[test]
     fn deerflow_tree_resource_v2_opens_completed_external_delivery() {
@@ -3749,7 +3756,10 @@ mod tests {
     }
     #[test]
     fn deerflow_tree_resource_authorization_and_descendant_wait_never_approve_tools() {
-        let mut b = approval_browser();
+        let mut b = browser();
+        let task = node("worker", "root/run", "background", 1);
+        b.selected = Some(key(&task));
+        load(&mut b, vec![task]);
         let mut detail = background();
         detail.status = "suspended".into();
         detail.interaction = None;
@@ -3761,7 +3771,7 @@ mod tests {
             .unwrap();
         b.accept(&command, Response::Background(detail)).unwrap();
         assert!(b.resource_summary.as_ref().unwrap().contains("mcp/search"));
-        assert!(b.approval_action().is_none());
+        assert!(b.current_permission_action().is_none());
         Rc::make_mut(b.nodes
             .get_mut(b.selected.as_ref().unwrap())
             .unwrap()).node
@@ -3804,24 +3814,18 @@ mod tests {
             Response::Background(serde_json::from_value(waiting).unwrap()),
         )
         .unwrap();
-        assert!(b.approval_action().is_none());
+        assert!(b.current_permission_action().is_none());
     }
     #[test]
     fn deerflow_tree_preview_expires_when_a_fresh_tree_reports_new_task_version() {
         let mut b = approval_browser();
-        b.previews.insert(
-            "intent".into(),
-            Preview {
-                arguments: "old".into(),
-                decision: Some(Decision::AllowOnce),
-            },
-        );
+        b.review.preview = Some(Preview { arguments: "old".into(), command: None, options: None });
         let mut changed = node("worker", "root/run", "background", 1);
         changed.version = 5;
         load(&mut b, vec![node("root/run", "", "root", 0), changed]);
-        assert!(b.detail.is_none());
-        assert!(b.previews.is_empty());
-        assert!(b.approval_action().is_none());
+        assert!(b.review.detail.is_none());
+        assert!(b.review.preview.is_none());
+        assert!(b.current_permission_action().is_none());
     }
     #[test]
     fn deerflow_tree_execution_resume_requires_fresh_resumable_host_state() {
@@ -3933,6 +3937,6 @@ mod tests {
         assert!(
             matches!(b.resume_action(),Some(Action::Resume {task_id,version:4}) if task_id=="task")
         );
-        assert!(b.approval_action().is_none());
+        assert!(b.current_permission_action().is_none());
     }
 }

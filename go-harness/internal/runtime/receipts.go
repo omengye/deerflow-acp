@@ -174,6 +174,12 @@ func (s *Store) appendToolEvent(ctx context.Context, e harness.RunEvent, stores 
 			switch {
 			case e.Status == "completed" && receipt.State == harness.ReceiptStarted:
 				receipt.State = harness.ReceiptCompleted
+				if receipt.ToolName == "read_file" && e.Receipt != nil {
+					receipt.ReadVersion = e.Receipt.ReadVersion
+				}
+				if (receipt.ToolName == "edit_file" || receipt.ToolName == "str_replace" || receipt.ToolName == "write_file") && e.Receipt != nil {
+					receipt.EditVersion = e.Receipt.EditVersion
+				}
 				if len(e.Content) > 0 {
 					// Enhanced streams already recorded text and image references in
 					// tool_update. Their terminal image list validates the staged

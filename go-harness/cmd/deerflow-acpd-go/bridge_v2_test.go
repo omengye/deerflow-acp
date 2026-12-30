@@ -394,9 +394,13 @@ func TestExistingRustBridgeV2RuntimeStatus(t *testing.T) {
 				SessionID               string
 				Revision                int
 				Budget, Tree, Execution bool
+				Overview                *bool
 			}
 			if err := json.Unmarshal(frame.Params, &change); err != nil || change.SessionID != session.SessionID || change.Revision < 1 {
 				t.Fatalf("invalid notification: %s %v", frame.Params, err)
+			}
+			if change.Overview == nil || *change.Overview {
+				t.Fatalf("initial/budget notice must explicitly exclude overview: %s", frame.Params)
 			}
 			notified = change.Budget && !change.Tree && !change.Execution
 		}

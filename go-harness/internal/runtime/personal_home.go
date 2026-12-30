@@ -40,6 +40,8 @@ type PastSession struct {
 // A desktop without a local record must not guess its workspace or permissions.
 type HomeSession struct {
 	CWD          string `json:"cwd"`
+	CreatedAt    string `json:"created_at,omitempty"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
 	Title        string `json:"title"`
 	ApprovalMode string `json:"approval_mode"`
 	Model        string `json:"model,omitempty"`
@@ -115,11 +117,13 @@ func resolveHomeTx(ctx context.Context, tx *sql.Tx, home *PersonalHome) error {
 		unused += " AND NOT EXISTS(SELECT 1 FROM eino_session_events WHERE session_id=s.id)"
 	}
 	// Batch only the referenced IDs and require an actual config row.
-	query := `SELECT s.id,s.archived_at,c.approval_mode,c.role_config,s.cwd,s.title,s.model,s.mode,c.subagents,
+	query := `SELECT s.id,s.archived_at,c.approval_mode,c.role_config,s.cwd,s.title,s.model,s.mode,c.subagents,s.created_at,s.updated_at,
 		CASE WHEN s.id=? THEN ` + unused + ` ELSE 0 END
 		FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id
 		WHERE s.id IN (SELECT value FROM json_each(?))`
 	// Older channel and scheduler sessions can predate AutomationScope.
+	// Explicitly Bot-bridged channel rows (bot_bridged=1) share the Bot topic
+	// and must not disqualify it from PersonalHome.
 	for _, source := range []string{"harness_background_specs", "harness_channel_threads", "harness_channel_messages", "harness_channel_runs", "harness_schedule_occurrences"} {
 		if !tables[source] {
 			continue
@@ -128,7 +132,17 @@ func resolveHomeTx(ctx context.Context, tx *sql.Tx, home *PersonalHome) error {
 		if source == "harness_background_specs" {
 			column = "child_session_id"
 		}
-		query += " AND NOT EXISTS(SELECT 1 FROM " + source + " WHERE " + column + "=s.id)"
+		extra := ""
+		if source == "harness_channel_messages" || source == "harness_channel_runs" {
+			var hasBridged bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('"+source+"') WHERE name='bot_bridged')").Scan(&hasBridged); err != nil {
+				return err
+			}
+			if hasBridged {
+				extra = " AND bot_bridged=0"
+			}
+		}
+		query += " AND NOT EXISTS(SELECT 1 FROM " + source + " WHERE " + column + "=s.id" + extra + ")"
 	}
 	raw, err := json.Marshal(ids)
 	if err != nil {
@@ -142,9 +156,9 @@ func resolveHomeTx(ctx context.Context, tx *sql.Tx, home *PersonalHome) error {
 	available := make(map[string]*HomeSession)
 	for rows.Next() {
 		var x harness.Session
-		var archived, selection string
+		var archived, selection, created, updated string
 		var subagents, empty bool
-		if err := rows.Scan(&x.ID, &archived, &x.ApprovalMode, &selection, &x.CWD, &x.Title, &x.Model, &x.Mode, &subagents, &empty); err != nil {
+		if err := rows.Scan(&x.ID, &archived, &x.ApprovalMode, &selection, &x.CWD, &x.Title, &x.Model, &x.Mode, &subagents, &created, &updated, &empty); err != nil {
 			return err
 		}
 		if x.CWD == "" || selection == "null" || json.Unmarshal([]byte(selection), &x.SessionSelection) != nil || x.TeamControlled() ||
@@ -158,7 +172,7 @@ func resolveHomeTx(ctx context.Context, tx *sql.Tx, home *PersonalHome) error {
 			continue
 		}
 		sub := subagents
-		session := &HomeSession{CWD: x.CWD, Title: x.Title, ApprovalMode: x.ApprovalMode, Model: x.Model, Mode: x.Mode, Subagents: &sub}
+		session := &HomeSession{CWD: x.CWD, Title: x.Title, ApprovalMode: x.ApprovalMode, Model: x.Model, Mode: x.Mode, Subagents: &sub, CreatedAt: created, UpdatedAt: updated}
 		if x.ID == home.MainSessionID {
 			home.State, home.Session, home.Unused = "ready", session, &empty
 		} else {

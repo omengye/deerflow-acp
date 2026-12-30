@@ -258,7 +258,7 @@ func (s *Service) recoverApprovalCommands(ctx context.Context) error {
 		var x harness.Session
 		if decodeExecutionPermission(request, &p) != nil || !commandTool(p.ToolName) || !p.TrustedBuiltin ||
 			p.RunID != run || p.ToolCallID != call || json.Unmarshal(config, &x) != nil ||
-			p.SessionID != x.ID || x.ID == "" || x.AutomationScope != "" {
+			p.SessionID != x.ID || x.ID == "" || x.PermissionScope() != "" {
 			continue
 		}
 		key, err := s.workspaceMatchKey(x, p, x.CWD, nil)

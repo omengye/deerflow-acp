@@ -778,10 +778,8 @@ impl Paths {
         decode_envelope(&self.bridge_command("--manage", Some(input))?)
     }
 
-    fn direct_manage_envelope(&self, input: &Value) -> Result<Option<Value>> {
+    fn read_validated_endpoint(&self) -> Result<Option<(DaemonEndpoint, IpAddr)>> {
         const MAX_ENDPOINT_BYTES: usize = 16 * 1024;
-        const MAX_REQUEST_BYTES: usize = 64 * 1024;
-        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         let endpoint_path = self.runtime.join("endpoint.json");
         let file = match std::fs::File::open(&endpoint_path) {
             Ok(file) => file,
@@ -818,6 +816,15 @@ impl Paths {
         {
             bail!(Diagnostic::RuntimeDirectory);
         }
+        Ok(Some((endpoint, ip)))
+    }
+
+    fn direct_manage_envelope(&self, input: &Value) -> Result<Option<Value>> {
+        const MAX_REQUEST_BYTES: usize = 64 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let Some((endpoint, ip)) = self.read_validated_endpoint()? else {
+            return Ok(None);
+        };
         let mut request = input.clone();
         let Some(object) = request.as_object_mut() else {
             bail!(Diagnostic::ManageJson);
@@ -968,6 +975,121 @@ enum ApplyIntent {
 impl DeerFlowService {
     pub fn shutdown(&self) {
         self.state.cancel.store(true, Ordering::Release);
+    }
+
+    /// Starts a lightweight background watcher that subscribes to the local
+    /// DeerFlow daemon's DFACP/1 WATCH stream and forwards sanitized schedule
+    /// lifecycle, progress, and live execution events to `publish`.
+    pub fn start_schedule_watcher(
+        &self,
+        shutdown: Arc<AtomicBool>,
+        publish: Arc<dyn Fn(Value) + Send + Sync>,
+    ) {
+        let state = self.state.clone();
+        let _ = std::thread::Builder::new()
+            .name("waku-deerflow-schedule-watcher".into())
+            .spawn(move || {
+                const MAX_EVENT_BYTES: usize = 256 * 1024;
+                const READ_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+                const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
+                let stopped = || {
+                    shutdown.load(Ordering::Acquire) || state.cancel.load(Ordering::Acquire)
+                };
+                let mut backoff_ms: u64 = 500;
+                let mut ever_connected = false;
+                while !stopped() {
+                    let connected_once = (|| -> Result<bool> {
+                        let paths = Paths::discover()?;
+                        let Some((endpoint, ip)) = paths.read_validated_endpoint()? else {
+                            return Ok(false);
+                        };
+                        let addr = SocketAddr::new(ip, endpoint.port);
+                        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+                        let _ = stream.set_nodelay(true);
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                        write!(stream, "DFACP/1 {} WATCH\n", endpoint.token)?;
+                        stream.flush()?;
+
+                        let mut reader = BufReader::new(stream);
+                        let handshake = read_bounded_line(&mut reader, 4096)?;
+                        if handshake != "OK" {
+                            bail!("unexpected WATCH handshake: {handshake}");
+                        }
+                        reader.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT))?;
+                        let mut last_activity = Instant::now();
+                        backoff_ms = 500;
+                        let was_reconnect = ever_connected;
+                        ever_connected = true;
+                        let mut sent_resync = false;
+
+                        while !stopped() {
+                            match read_bounded_line(&mut reader, MAX_EVENT_BYTES) {
+                                Ok(line) => {
+                                    last_activity = Instant::now();
+                                    if line.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(mut ev) = serde_json::from_str::<Value>(&line) {
+                                        let kind = ev["kind"].as_str().unwrap_or("");
+                                        if kind == "heartbeat" {
+                                            continue;
+                                        }
+                                        if kind == "connected" {
+                                            if was_reconnect && !sent_resync {
+                                                sent_resync = true;
+                                                let mut resync = json!({"kind": "resync_needed"});
+                                                if let Some(unread) = ev.get("unread_count") {
+                                                    resync["unread_count"] = unread.clone();
+                                                }
+                                                publish(resync);
+                                            } else if ev.get("unread_count").is_some() {
+                                                ev["kind"] = json!("schedule_changed");
+                                                publish(ev);
+                                            }
+                                            continue;
+                                        }
+                                        publish(ev);
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(io_err) = error.downcast_ref::<std::io::Error>()
+                                        && matches!(
+                                            io_err.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        )
+                                    {
+                                        if last_activity.elapsed() > HEARTBEAT_TIMEOUT {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })();
+                    if stopped() {
+                        break;
+                    }
+                    let wait = if matches!(connected_once, Ok(true)) {
+                        backoff_ms = 500;
+                        500
+                    } else {
+                        let d = backoff_ms;
+                        backoff_ms = (backoff_ms * 2).min(5_000);
+                        d
+                    };
+                    let mut slept = 0u64;
+                    while slept < wait && !stopped() {
+                        let step = (wait - slept).min(250);
+                        std::thread::sleep(Duration::from_millis(step));
+                        slept += step;
+                    }
+                }
+            });
     }
 
     pub fn request(&self, operation: &str, input: Value) -> Result<Value> {

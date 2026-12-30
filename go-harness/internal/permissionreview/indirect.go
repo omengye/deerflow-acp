@@ -26,7 +26,29 @@ var variableSet = regexp.MustCompile(`(?i)\$([a-z_]\w*)\s*(?:\+|-|\*|/)?=`)
 var pathLoad = regexp.MustCompile(`(?im)^\s*\$([a-z_]\w*)\s*=\s*(?:\(\s*)?Get-Content\b([^\r\n;]*)`)
 var invokeVariable = regexp.MustCompile(`(?i)&\s*\$([a-z_]\w*)\b`)
 var rawPath = regexp.MustCompile(`(?i)^\s*-Raw\s+(?:-(?:Literal)?Path\s+)?(?:'([^']+)'|"([^"]+)"|([^\s;'"]+))\s*$`)
-var indirectCall = regexp.MustCompile(`(?i)&\s*\(\s*Get-Content\b`)
+var indirectCall = regexp.MustCompile(`(?i)&\s*(?:\(|\$\{)`)
+var directProgram = regexp.MustCompile(`(?im)(?:^|;)\s*\$([a-z_]\w*)\s*=\s*(?:join-path\s+\$env:([a-z_]\w*)\s+(?:'[^'$\x60\r\n]+\.exe'|"[^"$\x60\r\n]+\.exe")|(?:'[^'$\x60\r\n]+\.exe'|"[^"$\x60\r\n]+\.exe")|"\$env:(USERPROFILE|LOCALAPPDATA|APPDATA|PROGRAMFILES|PROGRAMDATA)[\\/][^"$\x60\r\n]+\.exe")[ \t]*(?:;|\r?$)`)
+var envVarSet = regexp.MustCompile(`(?i)\$env:([a-z_]\w*)\s*(?:\+|-|\*|/)?=`)
+
+func safeEnvVar(prefix, fullCmd, envName string) bool {
+	if envName == "" {
+		return true
+	}
+	count := 0
+	for _, m := range envVarSet.FindAllStringSubmatch(fullCmd, -1) {
+		if strings.EqualFold(m[1], envName) {
+			count++
+		}
+	}
+	if count == 0 {
+		return true
+	}
+	if count > 1 {
+		return false
+	}
+	lit := regexp.MustCompile(`(?im)(?:^|;)\s*\$env:` + regexp.QuoteMeta(envName) + `\s*=\s*(?:'[^'$\x60\r\n]+'|"[^"$\x60\r\n]+")[ \t]*(?:;|\r?$)`)
+	return lit.MatchString(prefix)
+}
 
 func readProgram(cwd, ref string) (*ProgramEvidence, bool) {
 	if !filepath.IsAbs(cwd) || !filepath.IsLocal(ref) || strings.ContainsAny(ref, "$*?[]:") || sensitive.MatchString(ref) || secretAccess.MatchString(ref) {
@@ -83,19 +105,20 @@ func readProgram(cwd, ref string) (*ProgramEvidence, bool) {
 	return &ProgramEvidence{path, fmt.Sprintf("%x", hash.Sum(nil)), Digest(string(raw))}, true
 }
 
-func programFor(cwd, cmd string) (*ProgramEvidence, bool) {
+func programFor(cwd, cmd string, opts OperationOptions) (*ProgramEvidence, bool) {
 	if indirectCall.MatchString(cmd) {
 		return nil, false
 	}
-	if !readsContent.MatchString(cmd) {
-		// Directly assigned paths are already part of the submitted command.
-		return nil, true
-	}
 	calls := invokeVariable.FindAllStringSubmatchIndex(cmd, -1)
-	if len(calls) != 1 {
+	if len(calls) < 1 || len(calls) > 6 {
 		return nil, false
 	}
 	name := cmd[calls[0][2]:calls[0][3]]
+	for _, call := range calls[1:] {
+		if !strings.EqualFold(cmd[call[2]:call[3]], name) {
+			return nil, false
+		}
+	}
 	assignments := 0
 	for _, match := range variableSet.FindAllStringSubmatch(cmd, -1) {
 		if strings.EqualFold(match[1], name) {
@@ -105,15 +128,41 @@ func programFor(cwd, cmd string) (*ProgramEvidence, bool) {
 	if assignments != 1 {
 		return nil, false
 	}
-	for _, load := range pathLoad.FindAllStringSubmatch(cmd[:calls[0][0]], -1) {
-		if !strings.EqualFold(load[1], name) {
+	beforeFirst := cmd[:calls[0][0]]
+	if readsContent.MatchString(cmd) {
+		for _, load := range pathLoad.FindAllStringSubmatch(beforeFirst, -1) {
+			if !strings.EqualFold(load[1], name) {
+				continue
+			}
+			if len(calls) != 1 {
+				return nil, false
+			}
+			match := rawPath.FindStringSubmatch(load[2])
+			if match == nil {
+				return nil, false
+			}
+			ref := strings.Join(match[1:], "")
+			if !opts.AllowWorkspaceScripts || opts.AllowRead != nil && !opts.AllowRead(ref) {
+				return nil, false
+			}
+			return readProgram(cwd, ref)
+		}
+	}
+	// Only a single explicit program assignment is visible to the model.
+	// Unknown variables, computed command names and reassignments are not.
+	for _, idx := range directProgram.FindAllStringSubmatchIndex(beforeFirst, -1) {
+		if !strings.EqualFold(beforeFirst[idx[2]:idx[3]], name) {
 			continue
 		}
-		match := rawPath.FindStringSubmatch(load[2])
-		if match == nil {
-			return nil, false
+		envName := ""
+		if idx[4] >= 0 {
+			envName = beforeFirst[idx[4]:idx[5]]
+		} else if idx[6] >= 0 {
+			envName = beforeFirst[idx[6]:idx[7]]
 		}
-		return readProgram(cwd, strings.Join(match[1:], ""))
+		if safeEnvVar(beforeFirst[:idx[0]], cmd, envName) {
+			return nil, true
+		}
 	}
 	return nil, false
 }

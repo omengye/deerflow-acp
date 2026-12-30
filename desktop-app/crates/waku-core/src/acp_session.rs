@@ -335,6 +335,15 @@ fn history_from_updates_with_images(
             let len = text.len();
             if history.turns.is_empty() || saw_agent_activity {
                 let turn_id = Uuid::new_v4();
+                // The run belongs to the user message. Its metadata survives
+                // chunking, tool calls and tail-only replays.
+                let meta = &update["_meta"];
+                let times = meta
+                    .get("deerflow")
+                    .unwrap_or(&meta["io.github.omengye.deerflow/extensions"]);
+                let started_at = timestamp(times["turnStartedAt"].as_str());
+                let end = timestamp(times["turnCompletedAt"].as_str());
+                let completed_at = (end > 0 && end >= started_at).then_some(end);
                 history.turns.push(AgentTurn {
                     id: turn_id,
                     turn_count: history.turns.len() + 1,
@@ -342,13 +351,13 @@ fn history_from_updates_with_images(
                     pending_cleanup: None,
                     provider_turn_started: true,
                     provider_resume_at: None,
-                    started_at: 0,
-                    completed_at: Some(0),
+                    started_at,
+                    completed_at,
                     checkpoint: None,
                 });
-                history
-                    .messages
-                    .push(Message::new_for_turn(MessageRole::User, text, turn_id));
+                let mut message = Message::new_for_turn(MessageRole::User, text, turn_id);
+                message.created_at = started_at;
+                history.messages.push(message);
                 saw_agent_activity = false;
             } else if let Some(message) = history.messages.last_mut().filter(|message| {
                 message.role == MessageRole::User
@@ -393,17 +402,18 @@ fn history_from_updates_with_images(
         else {
             continue;
         };
-        let Some(turn_id) = history.turns.last().map(|turn| turn.id) else {
+        let Some(turn) = history.turns.last() else {
             continue;
         };
+        let turn_id = turn.id;
         if let Some(message) = history.messages.last_mut().filter(|message| {
             message.role == MessageRole::Assistant && message.turn_id == Some(turn_id)
         }) {
             message.content.push_str(&text);
         } else {
-            history
-                .messages
-                .push(Message::new_for_turn(MessageRole::Assistant, text, turn_id));
+            let mut message = Message::new_for_turn(MessageRole::Assistant, text, turn_id);
+            message.created_at = turn.completed_at.unwrap_or_default();
+            history.messages.push(message);
         }
     }
     history
@@ -736,6 +746,59 @@ mod tests {
             content_text(&json!({"type":"resource_link","name":"bad","uri":"javascript:alert(1)"}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn replay_turn_times_survive_typed_acp_chunks_and_tail_selection() {
+        let updates = ["deerflow", "io.github.omengye.deerflow/extensions"]
+            .iter()
+            .flat_map(|key| {
+                let user = json!({
+                    "sessionId":"s",
+                    "update":{
+                        "sessionUpdate":"user_message_chunk",
+                        "_meta":{(*key):{
+                            "turnStartedAt":"2026-12-29T10:27:51.120+08:00",
+                            "turnCompletedAt":"2026-12-29T03:02:39.3281407Z"
+                        }},
+                        "content":{"type":"text","text":"report"}
+                    }
+                });
+                let notification: SessionNotification = serde_json::from_value(user).unwrap();
+                [
+                    serde_json::to_value(notification.update).unwrap(),
+                    json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":" today"}}),
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready"}}),
+                ]
+            }).collect::<Vec<_>>();
+        let mut history = history_from_updates(&updates);
+        assert_eq!(history.turns.len(), 2);
+        for turn in &history.turns {
+            assert_eq!(turn.started_at, 1798511271);
+            assert_eq!(turn.completed_at, Some(1798513359));
+        }
+        retain_recent_messages(&mut history, 1);
+        assert_eq!(history.messages.len(), 2);
+        assert_eq!(history.messages[0].content, "report today");
+        assert_eq!(history.messages[0].created_at, 1798511271);
+        assert_eq!(history.messages[1].created_at, 1798513359);
+    }
+
+    #[test]
+    fn replay_never_substitutes_import_time_or_epoch_for_missing_history() {
+        for times in [
+            Value::Null,
+            json!({"turnStartedAt":"invalid","turnCompletedAt":"1970-01-01T00:00:00Z"}),
+            json!({"turnStartedAt":"2026-12-29T03:02:39Z","turnCompletedAt":"2026-12-29T02:00:00Z"}),
+        ] {
+            let history = history_from_updates(&[
+                json!({"sessionUpdate":"user_message_chunk","_meta":{"deerflow":times},"content":{"type":"text","text":"ask"}}),
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}),
+            ]);
+            assert_eq!(history.turns[0].completed_at, None);
+            assert_eq!(history.messages[1].created_at, 0);
+            assert_eq!(history.messages[0].created_at, history.turns[0].started_at);
+        }
     }
 
     #[test]

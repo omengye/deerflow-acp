@@ -107,6 +107,9 @@ type Settlement struct {
 	// ContextWindow is display metadata for delegated conversation calls. Zero means
 	// unknown. Settlement replays use the original snapshot and accounting digest.
 	ContextWindow *int `json:"-"`
+	// DailyBucket optionally records settled model usage into an additional daily
+	// bucket (e.g. proactive_auto) without altering the settlement digest.
+	DailyBucket string `json:"-"`
 }
 
 type LimitError struct {

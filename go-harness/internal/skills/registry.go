@@ -217,8 +217,11 @@ func noSymlinkPath(p string) error {
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("symlink")
+		// Windows junctions have ModeIrregular without ModeDir. Other
+		// reparse points, such as cloud-backed directories, retain ModeDir.
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 || (runtime.GOOS == "windows" && mode.Type() == os.ModeIrregular) {
+			return errors.New("link or irregular path component")
 		}
 		parent := filepath.Dir(p)
 		if parent == p {

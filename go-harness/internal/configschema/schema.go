@@ -117,7 +117,9 @@ func Describe() Schema {
 	schema.HostSettings = append(schema.HostSettings,
 		HostSetting{ConfigPath: "memory.index_max_attempts", Apply: "restart", Edit: "host_yaml", Description: "Embedding failure cap per fact revision/model; default 3, range 1–20."},
 		HostSetting{ConfigPath: "memory.index_retry_seconds", Apply: "restart", Edit: "host_yaml", Description: "Initial exponential embedding retry delay; default 60 seconds."},
-		HostSetting{ConfigPath: "memory.index_max_retry_seconds", Apply: "restart", Edit: "host_yaml", Description: "Embedding retry delay cap; default 3600 seconds, at most 86400."})
+		HostSetting{ConfigPath: "memory.index_max_retry_seconds", Apply: "restart", Edit: "host_yaml", Description: "Embedding retry delay cap; default 3600 seconds, at most 86400."},
+		HostSetting{ConfigPath: "local_acp.daily_proactive_tokens", Apply: "restart", Edit: "host_yaml", Description: "Optional daily token cap for proactive/automatic Bot model calls; 0 disables (default)."},
+		HostSetting{ConfigPath: "local_acp.daily_proactive_calls", Apply: "restart", Edit: "host_yaml", Description: "Optional daily call cap for proactive/automatic Bot model calls; 0 disables (default)."})
 	schema.HostSettings = append(schema.HostSettings,
 		HostSetting{ConfigPath: "memory.daily_attempts", Apply: "restart", Edit: "host_yaml", Description: "Additional UTC daily memory-worker dispatch cap (default 200, 0 disables new calls); saved results may still replay. Does not replace root-budget accounting."},
 		HostSetting{ConfigPath: "local_acp.goal_auto_continue", Apply: "restart", Edit: "host_yaml", Description: "Enable at most 3 evidence-based native goal continuations; /goal works without auto-continuation. Calls share the run budget."},

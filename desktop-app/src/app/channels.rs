@@ -809,6 +809,11 @@ impl Waku {
                                 this.channel_settings.notice = Some(crate::i18n::label("deerflow.channels.permissions_saved").into());
                                 this.channel_request(json!({"operation":"channel.list"}),cx);
                             }
+                            "personal.channel.bind" | "personal.channel.unbind" => {
+                                this.channel_settings.notice = Some(crate::i18n::label("bot.channel_bridge_saved").into());
+                                this.channel_request(json!({"operation":"channel.list"}), cx);
+                                this.refresh_bot(cx);
+                            }
                             "channel.login.start" | "channel.login.poll" | "channel.pair.refresh" => {
                                 changed |= channel_login_changed(&this.channel_settings.login, &data);
                                 if image.is_some()

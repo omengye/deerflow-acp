@@ -14,6 +14,7 @@
 //! applied by [`apply_migrations`].
 
 mod history;
+mod replay_times;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -744,6 +745,9 @@ pub fn apply_migrations(connection: &Connection) -> io::Result<usize> {
         transaction
             .execute_batch(sql)
             .map_err(|error| io::Error::other(format!("migration {tag} failed: {error}")))?;
+        if *tag == "0006_deerflow_session_identity" {
+            replay_times::repair(&transaction).map_err(to_io_error)?;
+        }
         transaction
             .execute(
                 "INSERT INTO migrations(tag, applied_at) VALUES(?1, ?2)",
@@ -1160,7 +1164,7 @@ impl StateStore {
         let mut sessions = transaction
             .prepare(
                 "SELECT id, project_id, title, auto_title, provider, model, status,
-                        created_at, updated_at, last_reply_at
+                        created_at, updated_at, last_reply_at, deerflow_session_id
                  FROM sessions WHERE NOT EXISTS(SELECT 1 FROM session_deletions d WHERE d.session_id=sessions.id AND d.stage='completed') ORDER BY updated_at",
             )
             .map_err(to_io_error)?;
@@ -1178,6 +1182,7 @@ impl StateStore {
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
                     row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             })
             .map_err(to_io_error)?
@@ -1591,6 +1596,7 @@ type SessionColumns = (
     i64,
     i64,
     Option<i64>,
+    Option<String>,
 );
 
 /// Earlier DeerFlow resume snapshots could clear the prompt-derived title.
@@ -1647,7 +1653,11 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         created_at,
         updated_at,
         last_reply_at,
+        deerflow_session_id,
     ) = row;
+    let provider_cursor = deerflow_session_id
+        .filter(|id| provider == "deerFlow" && !id.trim().is_empty())
+        .map(|session_id| crate::model::ProviderResumeCursor::DeerFlow { session_id });
     Some(AgentSession {
         id: Uuid::parse_str(&id).ok()?,
         history_revision: 0,
@@ -1669,7 +1679,7 @@ fn session_skeleton(row: SessionColumns) -> Option<AgentSession> {
         created_at: created_at as u64,
         updated_at: updated_at as u64,
         last_reply_at: last_reply_at.map(|at| at as u64),
-        provider_cursor: None,
+        provider_cursor,
         conversation_capability: None,
         available_commands: Vec::new(),
         thread_goal: None,
@@ -2039,8 +2049,8 @@ fn message_fingerprint(message: &Message, position: usize) -> u64 {
 /// listing sessions never has to deserialize a transcript.
 const UPSERT_SESSION: &str = "INSERT INTO sessions(
          id, project_id, title, auto_title, provider, model, status,
-         created_at, updated_at, last_reply_at
-     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         created_at, updated_at, last_reply_at, deerflow_session_id
+     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
      ON CONFLICT(id) DO UPDATE SET
          project_id    = excluded.project_id,
          title         = excluded.title,
@@ -2050,7 +2060,8 @@ const UPSERT_SESSION: &str = "INSERT INTO sessions(
          status        = excluded.status,
          created_at    = excluded.created_at,
          updated_at    = excluded.updated_at,
-         last_reply_at = excluded.last_reply_at";
+         last_reply_at = excluded.last_reply_at,
+         deerflow_session_id = excluded.deerflow_session_id";
 
 const INSERT_PROJECT: &str = "INSERT INTO projects(id, name, path, position, created_at)
      VALUES(?1, ?2, ?3, ?4, ?5)
@@ -2089,6 +2100,11 @@ fn session_params(session: &AgentSession) -> Vec<rusqlite::types::Value> {
         session
             .last_reply_at
             .map_or(Value::Null, |at| Value::Integer(at as i64)),
+        match &session.provider_cursor {
+            Some(crate::model::ProviderResumeCursor::DeerFlow { session_id })
+                if session.provider == ProviderKind::DeerFlow => Value::Text(session_id.clone()),
+            _ => Value::Null,
+        },
     ]
 }
 
@@ -3751,6 +3767,38 @@ mod tests {
         fresh.last_reply_at = None;
         fresh.backfill_last_reply_at();
         assert_eq!(fresh.last_reply_at, Some(started_at));
+    }
+
+    #[test]
+    fn cold_deerflow_session_keeps_identity_without_loading_messages() {
+        let directory = temporary_directory();
+        let store = store_in(&directory);
+        let mut state = PersistedState::fresh(PathBuf::from("/tmp/project"));
+        let session = &mut state.sessions[0];
+        session.provider = ProviderKind::DeerFlow;
+        session.provider_cursor = Some(crate::model::ProviderResumeCursor::DeerFlow {
+            session_id: "native-bot".into(),
+        });
+        session.begin_turn("historical message");
+        session.finish_active_turn(crate::model::TurnStatus::Completed);
+        let id = session.id;
+        let mut other = state.new_session(state.projects[0].id);
+        other.begin_turn("other session");
+        other.finish_active_turn(crate::model::TurnStatus::Completed);
+        state.selected_session = Some(other.id);
+        state.sessions.push(other);
+        store.save(&mut state).unwrap();
+        let reopened = store_in(&directory);
+        let mut restored = reopened.load().unwrap();
+        let cold = restored.sessions.iter_mut().find(|s| s.id == id).unwrap();
+        assert!(!cold.detail_loaded && cold.messages.is_empty());
+        let list = cold.list_projection();
+        assert_eq!(list.provider_native_id(), Some("native-bot"));
+        assert!(list.turns.is_empty() && list.messages.is_empty());
+        reopened.hydrate(cold).unwrap();
+        assert_eq!(cold.provider_native_id(), Some("native-bot"));
+        assert_eq!(cold.messages[0].content, "historical message");
+        fs::remove_dir_all(directory).ok();
     }
 
     #[test]

@@ -25,7 +25,7 @@ func (s *Service) validateSessionRole(x harness.Session) error {
 	}
 	// The same role revision on a restarted host can see a different
 	// deployment policy. Do not let that enlarge an existing binding.
-	changedPolicy := x.Team != nil && (actual.Team == nil || actual.Team.ToolPolicyDigest != x.Team.ToolPolicyDigest || actual.Team.SkillPolicyDigest != x.Team.SkillPolicyDigest)
+	changedPolicy := x.Team != nil && (actual.Team == nil || actual.Team.ToolPolicyDigest != x.Team.ToolPolicyDigest || actual.Team.SkillPolicyDigest != x.Team.SkillPolicyDigest || x.Team.ReadFile && !actual.Team.ReadFile)
 	if changedPolicy || actual.RoleRevision != x.RoleRevision || actual.RouteRevision != x.RouteRevision || actual.Model != x.Model || actual.ReasoningEffort != x.ReasoningEffort {
 		return fmt.Errorf("%w: %w: role_changed", harness.ErrExecutionUnresumable, errRoleChanged)
 	}

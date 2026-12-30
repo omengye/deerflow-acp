@@ -92,15 +92,47 @@ func readExecution(ctx context.Context, q executionQuery, sessionID, runID strin
 	return row, err
 }
 
+func desktopAutoEligible(x harness.Session) bool {
+	return x.ApprovalMode == harness.ApprovalAuto && !x.TeamControlled() &&
+		x.PermissionScope() == "" && !x.IsReadOnly() && x.Mode != "plan"
+}
+
+func applyBotChannelPolicy(x *harness.Session, p *harness.BotChannelPolicy) bool {
+	if p == nil || x.BotChannel != nil || x.DesktopAuto || x.TeamControlled() || x.AutomationScope != "" ||
+		x.IsReadOnly() || !x.UsesSessionApproval() || x.ApprovalMode != p.SessionApproval || !harness.ValidApproval(p.Ceiling) {
+		return false
+	}
+	x.BotChannel = p
+	x.ApprovalMode = harness.LimitApproval(x.ApprovalMode, p.Ceiling)
+	return true
+}
+
+// Recompute the effective mode from the live saved config and the original
+// ceiling. Never ignore approval changes or accept an arbitrary lower mode.
+func matchesExecutionConfig(current, pinned harness.Session) bool {
+	if pinned.BotChannel != nil && !applyBotChannelPolicy(&current, pinned.BotChannel) {
+		return false
+	}
+	if pinned.DesktopAuto {
+		if !desktopAutoEligible(current) {
+			return false
+		}
+		current.DesktopAuto = true
+	}
+	return executionConfigDigest(current) == executionConfigDigest(pinned)
+}
+
 func executionConfigDigest(x harness.Session) string {
 	data, _ := json.Marshal(struct {
 		ID, CWD, Model, Mode, Approval string
 		Selection                      harness.SessionSelection
 		Subagents                      bool
 		Version                        int64
-		ReasoningEffort                string `json:",omitempty"`
-		ThinkingMode                   string `json:",omitempty"`
-	}{x.ID, x.CWD, x.Model, x.Mode, x.ApprovalMode, x.SessionSelection, x.Subagents, x.ConfigVersion, x.ReasoningEffort, x.ThinkingMode})
+		ReasoningEffort                string                    `json:",omitempty"`
+		ThinkingMode                   string                    `json:",omitempty"`
+		BotChannel                     *harness.BotChannelPolicy `json:",omitempty"`
+		DesktopAuto                    bool                      `json:",omitempty"`
+	}{x.ID, x.CWD, x.Model, x.Mode, x.ApprovalMode, x.SessionSelection, x.Subagents, x.ConfigVersion, x.ReasoningEffort, x.ThinkingMode, x.BotChannel, x.DesktopAuto})
 	return executionDigest(data)
 }
 func executionDigest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
@@ -147,8 +179,13 @@ func (s *Store) BeginExecutionTx(ctx context.Context, tx *sql.Tx, req harness.Ru
 	if err != nil {
 		return lease, err
 	}
-	if executionConfigDigest(current) != executionConfigDigest(req.Session) {
+	if !matchesExecutionConfig(current, req.Session) {
 		return lease, harness.ErrExecutionConflict
+	}
+	if req.Session.BotChannel != nil {
+		if err := s.checkAutomationTx(ctx, tx, req.Session); err != nil {
+			return lease, err
+		}
 	}
 	var occupied bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_executions WHERE session_id=? AND status IN ('running','suspending','waiting_input','resuming'))`, sid).Scan(&occupied); err != nil {
@@ -220,7 +257,7 @@ func (s *Store) CheckExecutionEffectTx(ctx context.Context, tx *sql.Tx, scope bu
 		return err
 	}
 	_, err = checkExecutionLease(ctx, tx, ExecutionLease{Scope: scope, OwnerID: owner, InputID: row.State.InputID})
-	if err == nil && row.SourceKind != "" {
+	if err == nil && (row.SourceKind != "" || row.Config.BotChannel != nil) {
 		err = validateExecutionConfig(ctx, tx, row)
 	}
 	if err != nil {
@@ -302,7 +339,7 @@ func validateExecutionConfig(ctx context.Context, tx *sql.Tx, row executionRow) 
 	if err != nil {
 		return err
 	}
-	if !session.SameWorkspace(x.CWD, row.Config.CWD) || executionConfigDigest(x) != executionConfigDigest(row.Config) {
+	if !session.SameWorkspace(x.CWD, row.Config.CWD) || !matchesExecutionConfig(x, row.Config) {
 		return fmt.Errorf("%w: session configuration changed", harness.ErrExecutionUnresumable)
 	}
 	var input []byte

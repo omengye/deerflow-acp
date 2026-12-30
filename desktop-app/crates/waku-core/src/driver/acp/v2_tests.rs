@@ -568,6 +568,47 @@ fn repeated_message_snapshots_append_only_new_text_and_replay_applies_replacemen
 }
 
 #[test]
+fn replay_keeps_user_turn_times_after_the_bridge_resets_chunked_content() {
+    run(async {
+        let mut peers = Peers::new();
+        peers.negotiate_v2().await;
+        send(
+            &peers.desktop,
+            request(
+                2,
+                "session/load",
+                json!({"sessionId":"s","cwd":"/workspace","mcpServers":[]}),
+            ),
+        );
+        assert_eq!(receive(&mut peers.agent).await["method"], "session/resume");
+        // The bridge clears the previous snapshot before sending real chunks.
+        let times = json!({
+            "turnStartedAt":"2026-12-29T02:27:51Z",
+            "turnCompletedAt":"2026-12-29T03:02:39Z"
+        });
+        for item in [
+            json!({"sessionUpdate":"user_message","messageId":"u","content":[],"_meta":null}),
+            json!({"sessionUpdate":"user_message_chunk","messageId":"u",
+                "content":{"type":"text","text":"hello"},
+                "_meta":{"io.github.omengye.deerflow/extensions":times}}),
+            json!({"sessionUpdate":"user_message_chunk","messageId":"u",
+                "content":{"type":"text","text":" again"}}),
+            json!({"sessionUpdate":"replay_complete"}),
+        ] {
+            send(&peers.agent, update("s", item));
+        }
+        send(&peers.agent, result(2, json!({})));
+        for text in ["hello", " again"] {
+            let event = receive(&mut peers.desktop).await;
+            let update = &event["params"]["update"];
+            assert_eq!(update["content"]["text"], text);
+            assert_eq!(update["_meta"]["deerflow"], times);
+        }
+        assert_eq!(receive(&mut peers.desktop).await["id"], 2);
+    });
+}
+
+#[test]
 fn cancelled_uninserted_prompt_and_end_turn_race_do_not_swallow_next_cancel() {
     let prompt = |id, text: &str| {
         request(

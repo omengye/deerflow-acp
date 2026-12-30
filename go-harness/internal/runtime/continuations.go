@@ -388,6 +388,9 @@ func (s *Service) beginContinuationTx(ctx context.Context, tx *sql.Tx, owner, se
 		err = continuationConflict("terminal notification no longer matches the task")
 		return
 	}
+	if err = s.checkDailyProactiveContinuationTx(ctx, tx, b, n); err != nil {
+		return harness.RunRequest{}, ExecutionLease{}, "", err
+	}
 	if err = chargeAutomaticContinuationTx(ctx, tx, b, spec, n); err != nil {
 		return
 	}
@@ -395,6 +398,13 @@ func (s *Service) beginContinuationTx(ctx context.Context, tx *sql.Tx, owner, se
 	if e != nil {
 		err = e
 		return
+	}
+	if spec.Parent.BotChannel != nil || spec.Parent.DesktopAuto {
+		if !matchesExecutionConfig(parent, spec.Parent) {
+			err = continuationConflict("parent permissions changed")
+			return
+		}
+		parent.BotChannel, parent.DesktopAuto, parent.ApprovalMode = spec.Parent.BotChannel, spec.Parent.DesktopAuto, spec.Parent.ApprovalMode
 	}
 	actual, e := session.NormalizeWorkspace(parent.CWD)
 	if e != nil {

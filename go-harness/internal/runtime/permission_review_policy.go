@@ -3,11 +3,36 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"slices"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	pr "github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 )
+
+type desktopAutoRunKey struct{}
+
+func desktopAutoRun(ctx context.Context, run string) bool {
+	return run != "" && ctx.Value(desktopAutoRunKey{}) == run && ctx.Value(workspaceApprovalsKey{}) == true
+}
+
+// Team decisions still go through the coordinator. Never transfer the local
+// desktop's approvals to a member, a delegated role or a background session.
+func teamAutoTool(x harness.Session, p harness.PermissionRequest) bool {
+	return x.ApprovalMode == harness.ApprovalTeamTools && x.TeamDocumentAllowed(false) &&
+		x.Team.PermissionCeiling == harness.ApprovalAuto && slices.Contains(x.Team.ExtraTools, p.ToolName) &&
+		p.TrustedBuiltin && p.MCPServer == "" && p.MCPTool == "" && p.ExternalACPParentID == ""
+}
+
+func (s *Service) teamOutputSafe(x harness.Session, p harness.PermissionRequest, action harness.PermissionAction) bool {
+	return teamAutoTool(x, p) && x.Team.ReadFile && s.outputSafe(x, p, action)
+}
+
+func (s *Service) outputSafe(x harness.Session, p harness.PermissionRequest, action harness.PermissionAction) bool {
+	return p.ToolName == "present_files" && !p.OnceOnly && p.TrustedBuiltin && p.MCPServer == "" &&
+		p.MCPTool == "" && p.ExternalACPParentID == "" && s.Assets != nil &&
+		pr.Eligible(x, s.PermissionMode, p, action) && s.Assets.CanPresentLocally(x.CWD, p.Arguments)
+}
 
 func reviewDecision(verdict string) harness.PermissionDecision {
 	switch verdict {
@@ -23,20 +48,24 @@ func reviewDecision(verdict string) harness.PermissionDecision {
 // falls through to the ordinary Eino checkpoint. Resume never calls the model.
 func (a *executionAttempt) ResolvePolicyPermission(ctx context.Context, p harness.PermissionRequest, intent interaction.PermissionIntent) (harness.PermissionDecision, bool, error) {
 	s, x := a.service, a.req.Session
-	if s.Reviews == nil || x.Mode == "plan" || x.IsReadOnly() {
+	if x.Mode == "plan" || x.IsReadOnly() {
 		return "", false, nil
 	}
-	approval := x.ApprovalMode
-	if approval == "" {
-		approval = s.PermissionMode.DefaultApproval()
-	}
-	if !x.TeamControlled() && approval != harness.ApprovalAuto {
+	if x.EffectiveApproval(s.PermissionMode) != harness.ApprovalAuto {
 		return "", false, nil
 	}
 	p.ID = intent.ID
 	action := permissionAction(s.PermissionRules, x, p)
 	policy := permissionPolicyForAction(s.PermissionMode, action, x, p)
 	eligible := pr.Eligible(x, s.PermissionMode, p, action)
+	if eligible && p.ToolName == "delete_path" && (a.continuation || intent.RoleID != "" || !desktopAutoEligible(x) || !desktopAutoRun(ctx, a.req.RunID)) {
+		eligible = false
+	}
+	localPresentation := eligible && p.ToolName == "present_files" && !a.continuation &&
+		intent.RoleID == "" && desktopAutoEligible(x) && desktopAutoRun(ctx, a.req.RunID)
+	if s.Reviews == nil && !localPresentation {
+		return "", false, nil
+	}
 	if !eligible && policy.decision == "" || x.TeamControlled() && !eligible {
 		return "", false, nil
 	}
@@ -56,7 +85,15 @@ func (a *executionAttempt) ResolvePolicyPermission(ctx context.Context, p harnes
 	// from the reviewer can create, refresh or revoke a remembered approval.
 	var choice auditChoice
 	decision, _, err := s.choosePermission(choice.ctx(ctx), a.lease.OwnerID, x, p, func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
-		verdict, err := s.Reviews.review(ctx, a.req, p, reviewSource(x), intent.RoleID)
+		if x.TeamControlled() && p.Risk == harness.RiskLow {
+			// Only the bound coordinator may turn this assessment into a grant.
+			return harness.PermissionCancelled, nil
+		}
+		if localPresentation && s.outputSafe(x, p, action) {
+			pickAudit(ctx, "policy_allow")
+			return harness.AllowOnce, nil
+		}
+		verdict, err := s.Reviews.review(ctx, a.req, p, reviewSource(x), intent.RoleID, s.PermissionRules)
 		if err != nil {
 			return "", err
 		}
@@ -115,7 +152,7 @@ func (s *Service) reviewLiveHandler(req harness.RunRequest, next harness.Permiss
 	return func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 		x := req.Session
 		if pr.Eligible(x, s.PermissionMode, p, permissionAction(s.PermissionRules, x, p)) {
-			verdict, err := s.Reviews.review(ctx, req, p, reviewSource(x), "")
+			verdict, err := s.Reviews.review(ctx, req, p, reviewSource(x), "", s.PermissionRules)
 			if err != nil {
 				return "", err
 			}
@@ -149,7 +186,7 @@ func (s *Service) BackgroundPermission(ctx context.Context, req harness.RunReque
 	if s.Reviews == nil || req.Session.TeamControlled() || !pr.Eligible(req.Session, s.PermissionMode, p, permissionAction(s.PermissionRules, req.Session, p)) {
 		return "", false, nil
 	}
-	verdict, err := s.Reviews.review(ctx, req, p, "background", "")
+	verdict, err := s.Reviews.review(ctx, req, p, "background", "", s.PermissionRules)
 	d := reviewDecision(verdict)
 	if d != "" && err == nil {
 		err = s.Store.auditLive(ctx, req.Session, p, d, auditChoice{route: "ai_review"}, true)

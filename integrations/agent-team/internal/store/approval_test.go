@@ -7,7 +7,7 @@ import (
 	"github.com/omengye/deerflow-acp/integrations/agent-team/internal/team"
 )
 
-func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
+func permissionFixture() (Scope, team.Job, *acp.PermissionRequest) {
 	job := team.Job{TeamID: "team", MemberID: "dev", SessionID: "session", ScopeID: "scope", RunID: "run", ToolKey: "node"}
 	scope := Scope{
 		Kind: "work", Ceiling: "full_access", Connection: job.ToolKey,
@@ -15,14 +15,73 @@ func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
 		Grant:   team.Grant{MemberID: job.MemberID, WriteFiles: []string{"docs/plan.md"}},
 		Binding: acp.Binding{Valid: true, Scope: job.ScopeID, SessionID: job.SessionID, ID: "binding", Version: 1, Resource: "resource"},
 	}
-	req := acp.PermissionRequest{SessionID: job.SessionID}
+	req := &acp.PermissionRequest{SessionID: job.SessionID}
 	m := &req.Meta.DeerFlow
 	m.BindingID, m.ConfigVersion, m.ResourceIdentity = scope.Binding.ID, scope.Binding.Version, scope.Binding.Resource
 	m.ToolCallID, m.ApprovalID, m.ArgumentsDigest, m.ExecutionRunID = "call", "approval", "args", job.RunID
+	return scope, job, req
+}
+
+func TestAutoRequiresLiveTeamGrants(t *testing.T) {
+	for _, op := range []string{"execute", "bash", "present_files"} {
+		t.Run(op, func(t *testing.T) {
+			scope, job, req := permissionFixture()
+			scope.Ceiling = "auto"
+			m := &req.Meta.DeerFlow
+			m.TrustedBuiltin, m.Operation, m.Risk = true, op, "low"
+			check := func(want string) {
+				t.Helper()
+				if got := authorization(scope, job, req); got != want {
+					t.Fatalf("got %s, want %s", got, want)
+				}
+			}
+			check("deny")
+			scope.Grant.ExtraTools = []string{op}
+			check("allow_once")
+			m.Risk = "high"
+			check("ask")
+			m.ReviewDecision = "DENY"
+			check("deny")
+			m.ReviewDecision = "ALLOW"
+			check("allow_once")
+			m.RequiresHuman = true
+			check("ask")
+			m.RequiresHuman = false
+			scope.Ceiling = "ask"
+			check("ask")
+			scope.Ceiling = "deny"
+			check("deny")
+			scope.Ceiling = "auto"
+			scope.Purpose, scope.Binding.Effective.Purpose = "review", "review"
+			check("deny")
+			scope.Purpose, scope.Binding.Effective.Purpose = "work", "work"
+			m.ResourceIdentity = "other-workspace"
+			check("deny")
+			m.ResourceIdentity = scope.Binding.Resource
+			m.TrustedBuiltin, m.MCPServer, m.MCPTool = false, "external", op
+			check("deny")
+			m.TrustedBuiltin, m.MCPServer, m.MCPTool = true, "", ""
+			if op == "present_files" {
+				scope.Grant.ReadWorkspace = new(false)
+				check("deny")
+				scope.Grant.ReadWorkspace = new(true)
+				m.ExternalDocumentRead = true
+				check("deny")
+				m.ExternalDocumentRead = false
+			}
+			scope.Grant.ExtraTools = nil
+			check("deny")
+		})
+	}
+}
+
+func TestAutomaticApprovalRequiresAnEligibleScopedOperation(t *testing.T) {
+	scope, job, req := permissionFixture()
+	m := &req.Meta.DeerFlow
 	m.TrustedBuiltin, m.Operation, m.NormalizedTarget, m.ExpectedFileVersion = true, "write_file", "docs/plan.md", "v"
 	check := func(want string) {
 		t.Helper()
-		if got := authorization(scope, job, &req); got != want {
+		if got := authorization(scope, job, req); got != want {
 			t.Fatalf("got %s, want %s", got, want)
 		}
 	}

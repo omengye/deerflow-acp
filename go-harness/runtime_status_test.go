@@ -117,7 +117,7 @@ func TestRuntimeStatusBudgetRollbackAndReconnect(t *testing.T) {
 	if err := peer.Call(f.ctx, "_deerflow/session/budget/set", request, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := await(); got.Revision != 2 || !got.Budget || got.Tree || got.Execution {
+	if got := await(); got.Revision != 2 || !got.Budget || got.Tree || got.Execution || got.Overview {
 		t.Fatalf("budget-only change: %+v", got)
 	}
 	tx, err := db.Begin()
@@ -157,7 +157,99 @@ func TestRuntimeStatusBudgetRollbackAndReconnect(t *testing.T) {
 	if err := peer.Call(f.ctx, "_deerflow/session/budget/get", map[string]string{"sessionId": f.sess.ID}, &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if got := await(); got.Revision != 1 || !got.Budget || snapshot.Version != 3 || snapshot.Effective.MaxToolCalls != 3 {
+	if got := await(); got.Revision != 1 || !got.Budget || got.Overview || snapshot.Version != 3 || snapshot.Effective.MaxToolCalls != 3 {
 		t.Fatalf("reattach notification=%+v snapshot=%+v", got, snapshot)
+	}
+}
+
+func TestRuntimeStatusOverviewScopes(t *testing.T) {
+	f := newAutomaticUpdatesFixture(t)
+	db, feed, id := f.c.store.DB(), f.c.store.Status, f.sess.ID
+	past, err := f.c.NewSession(f.ctx, f.sess.CWD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(f.ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT OR REPLACE INTO harness_node_meta(key,value) VALUES ('personal.home.v1',
+ json_object('revision',2,'main_session_id',?,'main_origin','bot','past_sessions',json_array(json_object('session_id',?))))`, id, past.ID)
+	ctx, cancel := context.WithCancel(f.ctx)
+	w := feed.Subscribe(id)
+	changes := make(chan statusfeed.Change, 16)
+	done := make(chan error, 1)
+	go func() {
+		done <- w.Serve(ctx, func(change statusfeed.Change) error {
+			changes <- change
+			return nil
+		})
+	}()
+	defer func() { cancel(); <-done; w.Close() }()
+	var revision int64
+	expect := func(tree, execution, overview bool) {
+		t.Helper()
+		revision++
+		select {
+		case got := <-changes:
+			want := statusfeed.Change{SessionID: id, Revision: revision, Tree: tree, Execution: execution, Overview: overview}
+			if got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		case err := <-done:
+			done <- err
+			t.Fatalf("subscription failed: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no notification for revision %d", revision)
+		}
+	}
+	expect(false, false, false)
+	// Neither usage nor ordinary execution changes affect personal.today.
+	exec(`BEGIN;
+ INSERT INTO harness_runs(id,session_id,input_id,status,created_at,updated_at) VALUES('r',?1,'i','running','','');
+ INSERT INTO harness_inputs(id,run_id,content) VALUES('i','r','[]');
+ INSERT INTO harness_executions(run_id,session_id,input_id,status,version,attempt_id,attempt,root_budget_id,config,input_digest,created_at,updated_at)
+ VALUES ('r',?1,'i','running',1,'a',1,'root','{}','digest','','');
+ COMMIT;`, id)
+	expect(true, true, false)
+	feed.ActivityChanged(id)
+	expect(true, false, false)
+	feed.ExecutionChanged(id)
+	expect(false, true, false)
+	exec(`UPDATE harness_executions SET status='waiting_input',version=version+1 WHERE run_id='r'`)
+	expect(false, true, true)
+	exec(`UPDATE harness_executions SET status='resuming',version=version+1 WHERE run_id='r'`)
+	expect(false, true, true)
+	exec(`UPDATE harness_executions SET status='running',blocked_reason='review',version=version+1 WHERE run_id='r'`)
+	expect(false, true, true)
+	exec(`UPDATE harness_executions SET blocked_reason='',version=version+1 WHERE run_id='r'`)
+	expect(false, true, true)
+	exec(`UPDATE harness_executions SET status='completed',version=version+1 WHERE run_id='r'`)
+	expect(false, true, false)
+	feed.ExternalChanged(id)
+	expect(true, false, true)
+	feed.ExternalChanged(past.ID)
+	expect(false, false, true)
+	// The current Bot must see its detached topic's schedule changes, even
+	// after the physical SQLite connection has been replaced.
+	db.SetMaxIdleConns(0)
+	db.SetMaxIdleConns(1)
+	exec(`INSERT INTO harness_schedules(id,spec,paused,next_ms) VALUES('p',json_object('source',json_object('kind','desktop','session_id',?)),1,0)`, past.ID)
+	exec(`INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status) VALUES('o','p',1,'running')`)
+	expect(false, false, true)
+	exec(`UPDATE harness_schedule_occurrences SET status='completed' WHERE id='o'`)
+	expect(false, false, true)
+	exec(`UPDATE harness_schedules SET pause_reason='needs_attention' WHERE id='p'`)
+	expect(false, false, true)
+	exec(`UPDATE harness_schedule_occurrences SET is_read=1 WHERE id='o'`)
+	exec(`INSERT INTO harness_schedules(id,spec,paused,next_ms) VALUES('foreign',json_object('source',json_object('kind','wechat','session_id',?)),1,0)`, id)
+	exec(`INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status) VALUES('x','foreign',2,'completed')`)
+	exec(`BEGIN; UPDATE harness_schedule_occurrences SET status='failed' WHERE id='o'; ROLLBACK;`)
+	select {
+	case got := <-changes:
+		t.Fatalf("unrelated or rolled back event: %+v", got)
+	case <-time.After(350 * time.Millisecond):
 	}
 }

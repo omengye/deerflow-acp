@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -188,5 +189,42 @@ func TestDocumentRulesCannotBeBypassedThroughShell(t *testing.T) {
 		if a, _, _ := rules.Evaluate(p, cwd); a != PermissionActionDeny {
 			t.Fatalf("write rule: %s", a)
 		}
+	}
+}
+
+func TestDocumentAccessesInResolvesRelativeParentInsideWorkspace(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "wechat-hub", "desktop"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cwd, "wechat-hub", "tools"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := documentRequest("execute", "script", `Set-Location wechat-hub/desktop; Get-Content ../tools/prebuild.log -TotalCount 20`)
+	refs := p.DocumentAccessesIn(cwd)
+	if len(refs) != 1 || refs[0].Path != "wechat-hub/tools/prebuild.log" || refs[0].Write || refs[0].Outside(cwd) {
+		t.Fatalf("expected resolved in-workspace path, got %+v", refs)
+	}
+	// Workspace path rules must still match resolved parent-relative paths.
+	rules := PermissionRuleSet{{Action: PermissionActionDeny, Tool: "read_file", PathPattern: "wechat-hub/tools/prebuild.log"}}
+	if a, _, _ := rules.Evaluate(p, cwd); a != PermissionActionDeny {
+		t.Fatalf("resolved workspace rule bypassed: %s", a)
+	}
+	// Missing dir or escape past workspace root must stay unresolved/outside.
+	missing := documentRequest("execute", "script", `Set-Location missing/desktop; Get-Content ../tools/prebuild.log`)
+	if refs := missing.DocumentAccessesIn(cwd); len(refs) != 1 || !refs[0].Outside(cwd) {
+		t.Fatalf("missing dir resolved parent path: %+v", refs)
+	}
+	escape := documentRequest("execute", "script", `Set-Location wechat-hub; Get-Content ../../outside.log`)
+	if refs := escape.DocumentAccessesIn(cwd); len(refs) != 1 || !refs[0].Outside(cwd) {
+		t.Fatalf("escaping parent path accepted: %+v", refs)
+	}
+	// Common PowerShell flags on Set-Location and -First on Get-Content.
+	withFlags := documentRequest("execute", "script", `Set-Location wechat-hub -ErrorAction Stop; Get-Content .nsh/types/net.d.ts -First 28`)
+	if refs := withFlags.DocumentAccessesIn(cwd); len(refs) != 1 || refs[0].Path != ".nsh/types/net.d.ts" {
+		t.Fatalf("unexpected refs with common flags: %+v", refs)
+	}
+	if ToolRisk(withFlags, cwd, "") != RiskLow {
+		t.Fatalf("expected RiskLow for Set-Location -ErrorAction Stop + Get-Content -First")
 	}
 }

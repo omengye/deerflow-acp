@@ -378,3 +378,357 @@ func TestScheduleRechecksAuthorityBeforeEachEffect(t *testing.T) {
 	}
 	check(false)
 }
+
+func TestScheduleReuseBindsOnlyTheAdmittedRun(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("example"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Stream bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			skillToolResponse(w, in.Stream, "", "", "first run")
+		case 2:
+			skillToolResponse(w, in.Stream, "read_file", `{"path":"note.txt"}`, "", "read-second")
+		default:
+			skillToolResponse(w, in.Stream, "", "", "second run")
+		}
+	}))
+	defer provider.Close()
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true}
+	c, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if c != nil {
+			c.Close()
+		}
+	}()
+	item, err := c.scheduler.Create(ctx, automation.Spec{Name: "read", Workspace: dir, Prompt: "read note.txt", Kind: "interval", EverySeconds: 3600, Approval: "ask", ReuseSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := c.scheduler.Tick(ctx, item.Next.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		item, err = c.scheduler.Get(ctx, item.Spec.ID)
+		if err != nil || item.Last == nil {
+			t.Fatal(item, err)
+		}
+	}
+	if item.Failures != 1 || calls.Load() != 2 || item.Last.Outcome.Status != "skipped" || item.Last.Outcome.AttentionReason != "previous_run_waiting" || item.Last.Notification != "suppressed" {
+		t.Fatalf("overlap must skip without a new run, failure or notification: %+v %+v calls=%d", item, item.Last, calls.Load())
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := c.scheduleHistory(ctx, item.Spec.ID)
+	if err != nil || len(history) != 3 {
+		t.Fatal(history, err)
+	}
+	first, second, skipped := history[2], history[1], history[0]
+	if first.Outcome.SessionID == "" || first.Outcome.SessionID != second.Outcome.SessionID || first.Outcome.RunID == "" || second.Outcome.RunID == "" || first.Outcome.RunID == second.Outcome.RunID {
+		t.Fatalf("expected distinct runs in the same session: %+v", history)
+	}
+	if len(second.PendingApprovals) != 1 || second.ExecutionVersion < 1 || len(skipped.PendingApprovals) != 0 || skipped.Outcome.RunID != "" || skipped.Outcome.SessionID != "" {
+		t.Fatalf("only the second run owns the approval: %+v", history)
+	}
+	approve := func(id, intent string, version int64) error {
+		_, err := c.scheduleOccurrenceApprove(ctx, id, intent, string(harness.AllowOnce), version)
+		return err
+	}
+	intent, version := second.PendingApprovals[0].ID, second.ExecutionVersion
+	for _, invalid := range []struct {
+		id, intent string
+		version    int64
+	}{
+		{skipped.ID, intent, version}, {first.ID, intent, version},
+		{second.ID, "", version}, {second.ID, "wrong", version}, {second.ID, intent, 0}, {second.ID, intent, version + 1},
+	} {
+		if err := approve(invalid.id, invalid.intent, invalid.version); err == nil {
+			t.Fatalf("accepted %+v", invalid)
+		}
+	}
+	events := func(id string) string {
+		t.Helper()
+		var answer strings.Builder
+		var after int64
+		for {
+			page, err := c.scheduleOccurrenceEvents(ctx, id, after, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := page.(map[string]any)
+			for _, e := range p["events"].([]ScheduleEventView) {
+				answer.WriteString(e.Text)
+			}
+			if !p["has_more"].(bool) {
+				return answer.String()
+			}
+			next := p["next_sequence"].(int64)
+			if next <= after {
+				t.Fatal("pagination stalled")
+			}
+			after = next
+		}
+	}
+	// A pre-migration row can point at the same session but cannot inherit
+	// another occurrence's logs or claim its waiting execution.
+	if _, err = c.store.DB().ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status,session_id)
+VALUES('legacy',?,1,'needs_attention',?)`, item.Spec.ID, second.Outcome.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := c.scheduler.GetOccurrence(ctx, "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.enrichOccurrenceApprovals(ctx, []*automation.Occurrence{&legacy}); err != nil || len(legacy.PendingApprovals) != 0 || legacy.Outcome.AttentionReason != "unverified_execution" || events(legacy.ID) != "" || approve(legacy.ID, intent, version) == nil {
+		t.Fatal("unverified legacy execution exposed", legacy, err)
+	}
+	if err := approve(second.ID, intent, version); err != nil {
+		t.Fatal(err)
+	}
+	if err := approve(second.ID, intent, version); err == nil {
+		t.Fatal("duplicate approval accepted")
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		current, err := c.scheduler.GetOccurrence(ctx, second.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.Outcome.Status != "running" || time.Now().After(deadline) {
+			if current.Outcome.Status != "completed" || current.Outcome.RunID != second.Outcome.RunID || current.Outcome.Text != "second run" || calls.Load() != 3 {
+				t.Fatalf("second run did not resume: %+v calls=%d", current, calls.Load())
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if events(first.ID) != "first run" || events(second.ID) != "second run" || events(skipped.ID) != "" {
+		t.Fatal("events leaked across occurrences")
+	}
+}
+
+func TestScheduleReuseFirstRunRejectionAndSecondApproval(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Stream bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			skillToolResponse(w, in.Stream, "write_file", `{"path":".env.first","content":"first"}`, "", "first-request")
+		case 2:
+			skillToolResponse(w, in.Stream, "write_file", `{"path":".env.second","content":"second"}`, "", "second-request")
+		default:
+			skillToolResponse(w, in.Stream, "", "", "done")
+		}
+	}))
+	defer provider.Close()
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	item, err := c.scheduler.Create(ctx, automation.Spec{Name: "write", Workspace: dir, Prompt: "write the requested file", Kind: "interval", EverySeconds: 3600, Approval: "ask", ReuseSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tick := func() automation.Occurrence {
+		t.Helper()
+		if err := c.scheduler.Tick(ctx, item.Next.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		item, err = c.scheduler.Get(ctx, item.Spec.ID)
+		if err != nil || item.Last == nil {
+			t.Fatal(item, err)
+		}
+		return *item.Last
+	}
+	original := tick()
+	if skipped := tick(); skipped.Outcome.Status != "skipped" || skipped.Outcome.AttentionReason != "previous_run_waiting" || calls.Load() != 1 || item.Failures != 1 {
+		t.Fatal("waiting first run must block new work before any completed session", skipped, item.Failures, calls.Load())
+	}
+	read := func() automation.Occurrence {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			occ, err := c.scheduler.GetOccurrence(ctx, original.ID)
+			if err != nil || occ.Outcome.RunID == "" || occ.Outcome.RunID != original.Outcome.RunID {
+				t.Fatal(occ, err)
+			}
+			if occ.Outcome.Status != "running" {
+				if err := c.enrichOccurrenceApprovals(ctx, []*automation.Occurrence{&occ}); err != nil {
+					t.Fatal(err)
+				}
+				return occ
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("still running: %+v", occ)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	first := read()
+	if len(first.PendingApprovals) != 1 {
+		t.Fatal(first)
+	}
+	if _, err = c.scheduleOccurrenceApprove(ctx, original.ID, first.PendingApprovals[0].ID, string(harness.RejectOnce), first.ExecutionVersion); err != nil {
+		t.Fatal(err)
+	}
+	second := read()
+	if len(second.PendingApprovals) != 1 || second.PendingApprovals[0].ID == first.PendingApprovals[0].ID || second.ExecutionVersion <= first.ExecutionVersion {
+		t.Fatalf("expected a separate second permission checkpoint: %+v", second)
+	}
+	if _, err = c.scheduleOccurrenceApprove(ctx, original.ID, first.PendingApprovals[0].ID, string(harness.AllowOnce), second.ExecutionVersion); err == nil {
+		t.Fatal("accepted a previous intent at the new version")
+	}
+	if _, err = c.scheduleOccurrenceApprove(ctx, original.ID, second.PendingApprovals[0].ID, string(harness.AllowOnce), first.ExecutionVersion); err == nil {
+		t.Fatal("accepted a new intent at the previous version")
+	}
+	if _, err = c.scheduleOccurrenceApprove(ctx, original.ID, second.PendingApprovals[0].ID, string(harness.AllowOnce), second.ExecutionVersion); err != nil {
+		t.Fatal(err)
+	}
+	if final := read(); final.Outcome.Status != "completed" || final.Outcome.Text != "done" || len(final.PendingApprovals) != 0 {
+		t.Fatal(final)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".env.first")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rejected write executed", err)
+	}
+	if body, err := os.ReadFile(filepath.Join(dir, ".env.second")); err != nil || string(body) != "second" {
+		t.Fatal("approved write missing", string(body), err)
+	}
+}
+
+func TestScheduleInlineApproveResumesExecutionAndUpdatesBotEvent(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Stream bool `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if calls.Add(1) == 1 {
+			skillToolResponse(w, req.Stream, "write_file", `{"path":".env.test","content":"approved-ok"}`, "")
+		} else {
+			skillToolResponse(w, req.Stream, "", "", "inline approval succeeded")
+		}
+	}))
+	defer provider.Close()
+
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	dir := t.TempDir()
+	topic, err := c.service.NewPersonalTopic(ctx, dir, harness.ApprovalAuto, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, err := c.scheduler.Create(ctx, automation.Spec{
+		Name:      "Write env",
+		Workspace: dir,
+		Prompt:    "Write .env.test",
+		Kind:      "once",
+		At:        time.Now().Add(time.Hour),
+		Notify: &automation.NotificationTarget{
+			Channel:      "desktop",
+			Account:      "local",
+			Conversation: "bot_current",
+			Sender:       "desktop",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, time.Now().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	call := func(input map[string]any) (any, error) {
+		raw, _ := json.Marshal(input)
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &fields)
+		return c.ManageLocal(ctx, localhost.ManagementRequest{Operation: input["operation"].(string), Fields: fields})
+	}
+	inboxResp, err := call(map[string]any{"operation": "schedule.inbox", "limit": 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawInbox, _ := json.Marshal(inboxResp)
+	var inbox struct {
+		Items []automation.Occurrence `json:"items"`
+	}
+	if err = json.Unmarshal(rawInbox, &inbox); err != nil || len(inbox.Items) != 1 {
+		t.Fatalf("unexpected inbox: %s %v", rawInbox, err)
+	}
+	occ := inbox.Items[0]
+	if occ.ScheduleID != item.Spec.ID || occ.Outcome.Status != "needs_attention" || len(occ.PendingApprovals) != 1 || occ.PendingApprovals[0].ToolName != "write_file" || occ.ExecutionVersion <= 0 {
+		t.Fatalf("expected enriched pending approval on needs_attention occurrence: %+v", occ)
+	}
+
+	// Approve inline via schedule.occurrence.approve!
+	if _, err = call(map[string]any{
+		"operation":        "schedule.occurrence.approve",
+		"id":               occ.ID,
+		"intent_id":        occ.PendingApprovals[0].ID,
+		"decision":         "allow_once",
+		"expected_version": occ.ExecutionVersion,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	var after automation.Occurrence
+	for time.Now().Before(deadline) {
+		after, err = c.scheduler.GetOccurrence(ctx, occ.ID)
+		if err == nil && after.Outcome.Status == "completed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if after.Outcome.Status != "completed" || !strings.Contains(after.Outcome.Text, "inline approval succeeded") {
+		t.Fatalf("expected inline approval to complete occurrence, got: %+v", after)
+	}
+	content, err := os.ReadFile(filepath.Join(dir, ".env.test"))
+	if err != nil || string(content) != "approved-ok" {
+		t.Fatalf("expected approved write_file output, got %q (%v)", string(content), err)
+	}
+	// Bot's schedule_result event should be updated in-place to completed!
+	events, err := c.service.Store.History(ctx, topic.MainSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schedEv *harness.RunEvent
+	for i := range events {
+		if events[i].Kind == "schedule_result" && events[i].Schedule != nil && events[i].Schedule.OccurrenceID == occ.ID {
+			schedEv = &events[i]
+		}
+	}
+	if schedEv == nil || schedEv.Schedule.Status != "completed" {
+		t.Fatalf("expected updated completed schedule_result event in Bot session, got: %+v", schedEv)
+	}
+}

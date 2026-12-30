@@ -38,23 +38,31 @@ func BindExecutionHooks(agent adk.ResumableAgent, hooks ExecutionHooks) adk.Resu
 	return &executionHookAgent{ResumableAgent: agent, hooks: hooks}
 }
 
-// BindExecutionAttempt also binds the current host-validated budget attempt.
-// Native background runners replace the preparation context on Run/Resume;
-// tools must still see this attempt's scope, not the submitting parent's scope.
-func BindExecutionAttempt(agent adk.ResumableAgent, hooks ExecutionHooks, scope durablebudget.Scope) adk.ResumableAgent {
-	return &executionHookAgent{ResumableAgent: agent, hooks: hooks, scope: scope}
+// Native runners supply fresh Run/Resume contexts. Carry the validated budget
+// scope and lease-bound task feed across, without inheriting the foreground
+// feed or the preparation context's cancellation.
+func BindExecutionAttempt(ctx context.Context, agent adk.ResumableAgent, hooks ExecutionHooks, scope durablebudget.Scope) adk.ResumableAgent {
+	a := &executionHookAgent{ResumableAgent: agent, hooks: hooks, scope: scope}
+	if feed, ok := interaction.TaskSteering(ctx); ok {
+		a.taskSteering = &feed
+	}
+	return a
 }
 
 type executionHookAgent struct {
 	adk.ResumableAgent
-	hooks ExecutionHooks
-	scope durablebudget.Scope
+	hooks        ExecutionHooks
+	scope        durablebudget.Scope
+	taskSteering *interaction.SteeringFeed
 }
 
 func (a *executionHookAgent) context(ctx context.Context) context.Context {
 	ctx = WithExecutionHooks(ctx, a.hooks)
 	if a.scope.RootBudgetID != "" {
 		ctx = durablebudget.WithScope(ctx, a.scope)
+	}
+	if a.taskSteering != nil {
+		ctx = interaction.WithTaskSteering(ctx, *a.taskSteering)
 	}
 	return ctx
 }
@@ -128,7 +136,7 @@ func (m *toolMiddleware) requestFor(ctx context.Context, tc *adk.ToolContext, ar
 		}
 	}
 	origin := m.mcpOrigin(ctx, tc.Name)
-	return harness.PermissionRequest{
+	request := harness.PermissionRequest{
 		ID: m.sink.request.RunID + "/" + tc.CallID, SessionID: m.sink.request.Session.ID,
 		RunID: m.sink.request.RunID, ConfigVersion: m.sink.request.Session.ConfigVersion,
 		ToolCallID: tc.CallID, ToolName: tc.Name, Arguments: append(json.RawMessage(nil), arguments...),
@@ -136,18 +144,28 @@ func (m *toolMiddleware) requestFor(ctx context.Context, tc *adk.ToolContext, ar
 		MCPServer:      origin.Server, MCPTool: origin.Original,
 		CredentialScope: scope, CredentialTarget: destination,
 	}
+	if origin.Server != "" && scope == nil && destination == "" {
+		if m.sink.request.Session.EffectiveApproval(m.permissionMode) == harness.ApprovalAuto {
+			request.MCPReviewInfo = origin.reviewInfo(ctx)
+		}
+	}
+	return request
 }
 
 type injectedOriginsKey struct{}
-type toolOrigins map[string]mcp.CatalogTool
+type toolOrigin struct {
+	mcp.CatalogTool
+	adapter tool.BaseTool
+}
+type toolOrigins map[string]toolOrigin
 
-func originOf(t tool.BaseTool, name string) (mcp.CatalogTool, bool) {
+func originOf(t tool.BaseTool, name string) (toolOrigin, bool) {
 	provider, ok := t.(interface{ MCPOrigin() (string, string) })
 	if !ok {
-		return mcp.CatalogTool{}, false
+		return toolOrigin{}, false
 	}
 	server, original := provider.MCPOrigin()
-	return mcp.CatalogTool{ToolPin: mcp.ToolPin{Server: server, Name: name}, Original: original}, true
+	return toolOrigin{CatalogTool: mcp.CatalogTool{ToolPin: mcp.ToolPin{Server: server, Name: name}, Original: original}, adapter: t}, true
 }
 
 func (origins toolOrigins) bind(t tool.BaseTool, name string, trusted bool) {
@@ -161,7 +179,7 @@ func (origins toolOrigins) bind(t tool.BaseTool, name string, trusted bool) {
 // mcpOrigin finds the MCP server and original tool name behind an exposed
 // MCP tool name: an eagerly bound tool reports it, a discovered one is in the
 // lease's catalog. Built-in tools have no origin.
-func (m *toolMiddleware) mcpOrigin(ctx context.Context, name string) mcp.CatalogTool {
+func (m *toolMiddleware) mcpOrigin(ctx context.Context, name string) toolOrigin {
 	if batch, _ := ctx.Value(mcpBatchKey{}).(map[string]tool.BaseTool); batch[name] != nil {
 		if origin, ok := originOf(batch[name], name); ok {
 			return origin
@@ -173,22 +191,22 @@ func (m *toolMiddleware) mcpOrigin(ctx context.Context, name string) mcp.Catalog
 		}
 	}
 	if m.isTrusted(name) {
-		return mcp.CatalogTool{}
+		return toolOrigin{}
 	}
 	if origin, ok := m.origins[name]; ok {
 		return origin
 	}
 	if m.mcp == nil {
-		return mcp.CatalogTool{}
+		return toolOrigin{}
 	}
 	for _, server := range m.mcp.Catalog() {
 		for _, t := range server.Tools {
 			if t.Name == name {
-				return t
+				return toolOrigin{CatalogTool: t}
 			}
 		}
 	}
-	return mcp.CatalogTool{}
+	return toolOrigin{}
 }
 
 // admitTool handles the one-time logical tool admission. A native permission

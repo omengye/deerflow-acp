@@ -95,7 +95,7 @@ impl Waku {
     pub(super) fn tool_approval_dialog(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (p, count) = self.visible_tool_approval()?;
         Some(approval_dialog(
-            self.render_deerflow_permission_card(p, "composer", cx),
+            self.render_deerflow_permission_card(p, cx),
             Theme::current(cx),
             count,
         ))

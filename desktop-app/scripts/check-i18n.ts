@@ -39,7 +39,7 @@ function intentional(file: string, source: string, index: number, literal: strin
       return line.includes("matches!(prompt,") && /^"(继续|继续执行|恢复执行)"$/.test(literal);
     case "src/app/schedules.rs":
       return index > source.indexOf("fn schedule_delivery_body(") &&
-        /^"(定时任务（手动运行）|定时任务|已完成|需要处理|已跳过|结果未知|（本次执行没有文字结果）|会话：\{\})"$/.test(literal);
+        /^"(定时任务（手动运行）|定时任务|已完成|需要处理|已跳过|结果未知|已取消|（本次执行没有文字结果）|会话：\{\})"$/.test(literal);
     case "crates/waku-protocol/src/i18n.rs":
       return literal === '"简体中文"' || literal === '"日本語"';
     default:

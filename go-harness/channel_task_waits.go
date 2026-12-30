@@ -30,7 +30,9 @@ func (c *Client) continueChannelRun(ctx context.Context, d channels.Dispatch, wa
 	ctx = hr.WithTransportCancellation(ctx)
 	sessionID, runID := wait.SessionID, wait.RunID
 	var status harness.ExecutionStatus
-	err := c.store.DB().QueryRowContext(ctx, `SELECT status FROM harness_executions WHERE session_id=? AND run_id=?`, sessionID, runID).Scan(&status)
+	var botChannel bool
+	err := c.store.DB().QueryRowContext(ctx, `SELECT status, json_type(CAST(config AS TEXT),'$.botChannel') IS NOT NULL
+		FROM harness_executions WHERE session_id=? AND run_id=?`, sessionID, runID).Scan(&status, &botChannel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &automation.Outcome{Text: "原任务记录已移除。"}, nil
 	}
@@ -54,8 +56,18 @@ func (c *Client) continueChannelRun(ctx context.Context, d channels.Dispatch, wa
 	default:
 		return nil, nil
 	}
+	workspace := d.Workspace
+	var pinned harness.Session
+	if botChannel {
+		pinned, err = c.channelExecutionConfig(ctx, sessionID, runID)
+		if err != nil {
+			return nil, err
+		}
+		workspace = pinned.CWD
+		wait.Approval = harness.LimitApproval(wait.Approval, pinned.ApprovalMode)
+	}
 	owner := hr.NewID()
-	x, err := c.service.Load(ctx, owner, sessionID, d.Workspace, false, nil)
+	x, err := c.service.Load(ctx, owner, sessionID, workspace, false, nil)
 	if err != nil {
 		if errors.Is(err, harness.ErrAttachedElsewhere) || errors.Is(err, harness.ErrBusy) {
 			return nil, nil // The desktop owner may already be completing this run.
@@ -63,6 +75,9 @@ func (c *Client) continueChannelRun(ctx context.Context, d channels.Dispatch, wa
 		return nil, err
 	}
 	defer c.service.Disconnect(context.Background(), owner)
+	if pinned.BotChannel != nil {
+		x = pinned
+	}
 	state, err := c.service.Execution(ctx, owner, sessionID, runID)
 	if err != nil || state.Status != harness.ExecutionWaitingInput {
 		return nil, err

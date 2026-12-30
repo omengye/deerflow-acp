@@ -21,6 +21,7 @@ type binding struct {
 	closing      bool
 	cancel       context.CancelCauseFunc
 	done         chan struct{}
+	onIdle       func()
 	cleanup      func(context.Context) error
 	closeAttempt *closeAttempt
 }
@@ -243,11 +244,20 @@ func (c *Coordinator) Begin(parent context.Context, id, owner string) (context.C
 // AttachAndBegin and CancelOrBegin wait for it to release instead of failing
 // with ErrBusy or mistaking it for an active run to cancel.
 func (c *Coordinator) BeginMaintenance(parent context.Context, id, owner string) (context.Context, func(), error) {
+	return c.BeginMaintenanceOrNotify(parent, id, owner, nil)
+}
+
+// BeginMaintenanceOrNotify registers a single wake-up when a status read
+// finds the session busy. Register under the admission lock so the release
+// cannot race ahead of the subscription. Repeated reads share the wake-up.
+func (c *Coordinator) BeginMaintenanceOrNotify(parent context.Context, id, owner string, onIdle func()) (context.Context, func(), error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ctx, release, err := c.beginLocked(parent, id, owner)
 	if err == nil {
 		c.bindings[id].maintenance = true
+	} else if b := c.bindings[id]; onIdle != nil && err == harness.ErrBusy && b != nil && b.owner == owner && b.busy && !b.closing {
+		b.onIdle = onIdle
 	}
 	return ctx, release, err
 }
@@ -293,12 +303,17 @@ func (c *Coordinator) beginLocked(parent context.Context, id, owner string) (con
 		once.Do(func() {
 			cancel(nil)
 			c.mu.Lock()
-			defer c.mu.Unlock()
 			b.busy, b.maintenance = false, false
 			b.cancel = nil
+			notify := b.onIdle
+			b.onIdle = nil
 			close(b.done)
 			if b.closing && b.cleanup == nil && b.closeAttempt != nil {
 				c.finishCloseLocked(id, b, b.closeAttempt, nil)
+			}
+			c.mu.Unlock()
+			if notify != nil {
+				notify()
 			}
 		})
 	}, nil
@@ -315,6 +330,45 @@ func (c *Coordinator) Cancel(id, owner string) error {
 		b.cancel(ErrExplicitCancel)
 	}
 	return nil
+}
+
+// ReleaseIdle detaches an idle foreign owner from a single session so a trusted
+// local runner (such as a Bot-bound channel) can take a single turn without
+// breaking the single-writer invariant. Active, closing, or deleting sessions
+// are never stolen and return ErrBusy.
+func (c *Coordinator) ReleaseIdle(ctx context.Context, id, requester string, cleanup func(context.Context, string, string) error) (string, error) {
+	c.mu.Lock()
+	if err := c.awaitMaintenanceLocked(ctx, id); err != nil {
+		c.mu.Unlock()
+		return "", err
+	}
+	if c.draining || c.cleanups[id] {
+		c.mu.Unlock()
+		return "", harness.ErrBusy
+	}
+	b := c.bindings[id]
+	if b == nil || b.owner == requester {
+		c.mu.Unlock()
+		return "", nil
+	}
+	if b.busy || b.closing {
+		c.mu.Unlock()
+		return "", harness.ErrBusy
+	}
+	evicted := b.owner
+	var fn func(context.Context) error
+	if cleanup != nil {
+		fn = func(cleanCtx context.Context) error { return cleanup(cleanCtx, evicted, id) }
+	}
+	attempt, work := c.startCloseLocked(id, b, fn)
+	c.mu.Unlock()
+	if work != nil {
+		go work()
+	}
+	if err := awaitClose(ctx, attempt); err != nil {
+		return evicted, err
+	}
+	return evicted, nil
 }
 
 func (c *Coordinator) Detach(ctx context.Context, id, owner string) error {

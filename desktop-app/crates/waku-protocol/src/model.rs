@@ -1076,7 +1076,12 @@ impl AgentSession {
             created_at: self.created_at,
             updated_at: self.updated_at,
             last_reply_at: self.last_reply_at,
-            provider_cursor: None,
+            // A cold Bot must be identifiable before loading any transcript.
+            provider_cursor: match &self.provider_cursor {
+                Some(cursor @ ProviderResumeCursor::DeerFlow { .. })
+                    if self.provider == ProviderKind::DeerFlow => Some(cursor.clone()),
+                _ => None,
+            },
             conversation_capability: None,
             available_commands: Vec::new(),
             thread_goal: None,
@@ -1964,12 +1969,17 @@ pub struct SteeringUpdate {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ProgressReply>,
+    #[serde(default)]
+    pub queue_followup: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProgressReply {
     pub id: Uuid,
     pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3738,11 +3748,12 @@ mod tests {
         let mut progress = SteeringUpdate {
             request_id: Uuid::new_v4().to_string(), run_id: "build".into(),
             status: "pending".into(), message: "检查下构建完成了吗？".into(), reason: String::new(), reply: None,
+            queue_followup: false,
         };
         session.apply_steering_update(&progress);
         session.messages.push(Message::new(MessageRole::User, "next"));
         progress.status = "answered".into();
-        progress.reply = Some(ProgressReply { id: Uuid::new_v4(), text: "compiling".into() });
+        progress.reply = Some(ProgressReply { id: Uuid::new_v4(), text: "compiling".into(), kind: String::new() });
         session.apply_steering_update(&progress);
         session.apply_steering_update(&progress);
         assert_eq!(session.messages.len(), 3);
@@ -3751,6 +3762,51 @@ mod tests {
         assert_eq!(session.messages[1].id, progress.reply.as_ref().unwrap().id);
         assert_eq!(session.messages[1].content, "compiling");
         assert_eq!(session.messages[2].content, "next");
+    }
+
+    #[test]
+    fn side_reply_and_queued_ack_roundtrip_and_apply_idempotently() {
+        let req_id = Uuid::new_v4();
+        let reply_id = Uuid::new_v4();
+        let json_payload = serde_json::json!({
+            "requestId": req_id.to_string(),
+            "runId": "run-1",
+            "status": "answered",
+            "message": "帮我顺便重构一下配置模块",
+            "queueFollowup": true,
+            "reply": {
+                "id": reply_id.to_string(),
+                "text": "收到，当前任务完成后会自动开始。",
+                "kind": "queued_ack"
+            }
+        });
+        let update: SteeringUpdate = serde_json::from_value(json_payload).unwrap();
+        assert!(update.queue_followup);
+        assert_eq!(update.reply.as_ref().unwrap().kind, "queued_ack");
+
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+        session.apply_steering_update(&update);
+        session.apply_steering_update(&update);
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].id, req_id);
+        assert_eq!(session.messages[1].id, reply_id);
+        assert_eq!(session.messages[1].role, MessageRole::Assistant);
+        assert_eq!(session.messages[1].content, "收到，当前任务完成后会自动开始。");
+
+        let side_json = serde_json::json!({
+            "requestId": Uuid::new_v4().to_string(),
+            "runId": "run-1",
+            "status": "answered",
+            "message": "今天周几？",
+            "reply": {
+                "id": Uuid::new_v4().to_string(),
+                "text": "今天是周一。",
+                "kind": "side_reply"
+            }
+        });
+        let side: SteeringUpdate = serde_json::from_value(side_json).unwrap();
+        assert!(!side.queue_followup);
+        assert_eq!(side.reply.as_ref().unwrap().kind, "side_reply");
     }
 
     #[test]
@@ -4989,6 +5045,21 @@ mod tests {
         assert_eq!(prompt.turn_id, Some(provider_turn));
         assert_eq!(prompt.role, MessageRole::User);
         assert_eq!(session.status, SessionStatus::Working);
+    }
+
+    #[test]
+    fn deerflow_list_projection_preserves_only_the_native_identity() {
+        let mut session = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+        session.provider_cursor = Some(ProviderResumeCursor::DeerFlow {
+            session_id: "native".to_owned(),
+        });
+        session.begin_turn("a private prompt");
+        let projection = session.list_projection();
+        assert_eq!(projection.provider_native_id(), Some("native"));
+        assert!(!projection.detail_loaded);
+        assert!(projection.turns.is_empty() && projection.messages.is_empty());
+        session.provider = ProviderKind::Codex;
+        assert!(session.list_projection().provider_cursor.is_none());
     }
 
     #[test]

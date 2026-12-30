@@ -223,6 +223,17 @@ impl Waku {
             .when(s.loaded, |el| {
                 el.child(tr!("deerflow.schedules.count", count = s.items.len()))
             })
+            .when(self.schedule_inbox.server_unread_count() > 0, |el| {
+                el.child(badge(
+                    crate::i18n::label("deerflow.schedules.unread_badge"),
+                    theme.accent,
+                    theme,
+                ))
+                .child(tr!(
+                    "deerflow.schedules.unread_count",
+                    count = self.schedule_inbox.server_unread_count()
+                ))
+            })
             .child(tr!(
                 "deerflow.schedules.auto_refresh",
                 seconds = REFRESH_SECONDS
@@ -252,8 +263,73 @@ impl Waku {
                 |this, _, cx| this.schedule_refresh(false, cx),
             ));
         let mut body = column(10.0)
-            .child(row().justify_between().child(summary).child(actions))
-            .when(s.show_info, |el| {
+            .child(row().justify_between().child(summary).child(actions));
+        if s.loaded {
+            let inbox_active_count = s.inbox_counts["running"].as_u64().unwrap_or(0)
+                + s.inbox_counts["needs_attention"].as_u64().unwrap_or(0)
+                + s.inbox_counts["unread"].as_u64().unwrap_or(0);
+            let unread_only = s.inbox_counts["unread"].as_u64().unwrap_or(0);
+            let inbox_label = if inbox_active_count > 0 {
+                format!(
+                    "{} ({})",
+                    crate::i18n::label("deerflow.schedules.tab_inbox"),
+                    inbox_active_count
+                )
+            } else {
+                crate::i18n::label("deerflow.schedules.tab_inbox").to_owned()
+            };
+            let plans_label = format!(
+                "{} ({})",
+                crate::i18n::label("deerflow.schedules.tab_plans"),
+                s.items.len()
+            );
+            let tab_bar = row()
+                .justify_between()
+                .child(
+                    row()
+                        .child(df_button(
+                            "schedule-tab-inbox",
+                            inbox_label,
+                            busy,
+                            s.tab == ScheduleTab::Inbox,
+                            theme,
+                            cx,
+                            |this, _, cx| {
+                                this.schedule_page.tab = ScheduleTab::Inbox;
+                                this.schedule_page.tab_initialized = true;
+                                cx.notify();
+                            },
+                        ))
+                        .child(df_button(
+                            "schedule-tab-plans",
+                            plans_label,
+                            busy,
+                            s.tab == ScheduleTab::Plans,
+                            theme,
+                            cx,
+                            |this, _, cx| {
+                                this.schedule_page.tab = ScheduleTab::Plans;
+                                this.schedule_page.tab_initialized = true;
+                                cx.notify();
+                            },
+                        )),
+                )
+                .when(s.tab == ScheduleTab::Inbox && unread_only > 0, |el| {
+                    el.child(df_button(
+                        "schedule-archive-all-unread",
+                        crate::i18n::label("deerflow.schedules.archive_all_unread"),
+                        busy || !s.ready(),
+                        false,
+                        theme,
+                        cx,
+                        |this, _, cx| {
+                            this.schedule_triage(vec![], "archive_all_unread", cx);
+                        },
+                    ))
+                });
+            body = body.child(tab_bar);
+        }
+        body = body.when(s.show_info, |el| {
                 el.child(
                     column(6.0)
                         .text_color(theme.text_secondary)
@@ -389,6 +465,34 @@ impl Waku {
         let guard = Guard::from_item(item, &s.instance);
         let id = guard.id.clone();
         row()
+            .when(!active, |el| {
+                let run_guard = guard.clone();
+                el.child(df_button(
+                    SharedString::from(format!("schedule-run-now-{}", guard.id)),
+                    crate::i18n::label("deerflow.schedules.run_now"),
+                    locked,
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, cx| this.schedule_run_now(run_guard.clone(), cx),
+                ))
+            })
+            .when(active, |el| {
+                let cancel_id = guard.id.clone();
+                el.child(
+                    df_button(
+                        SharedString::from(format!("schedule-stop-{}", guard.id)),
+                        crate::i18n::label("deerflow.schedules.stop_run"),
+                        s.busy() || !s.ready(),
+                        false,
+                        theme,
+                        cx,
+                        move |this, _, cx| this.schedule_cancel_running(cancel_id.clone(), cx),
+                    )
+                    .text_color(theme.danger)
+                    .border_color(theme.danger),
+                )
+            })
             .child(df_button(
                 SharedString::from(format!("schedule-edit-{id}")),
                 if ended {
@@ -425,11 +529,53 @@ impl Waku {
             .child(self.schedule_more(item, theme, cx))
     }
 
-    fn schedule_session_link(
+    fn schedule_log_link(
         &self,
         task: &str,
         entry: &Value,
         latest: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let entry_id = text(entry, "id");
+        if entry_id.is_empty() {
+            return None;
+        }
+        let running = entry["outcome"]["status"] == "running";
+        let expanded = self.schedule_page.log_occurrence_id.as_deref() == Some(entry_id);
+        let label = if expanded {
+            crate::i18n::label("deerflow.schedules.hide_log")
+        } else if running {
+            crate::i18n::label("deerflow.schedules.live_log")
+        } else {
+            crate::i18n::label("deerflow.schedules.view_result")
+        };
+        let key = if latest {
+            format!("schedule-log-latest-{task}")
+        } else {
+            format!("schedule-log-{entry_id}")
+        };
+        let task = task.to_owned();
+        let entry_id = entry_id.to_owned();
+        Some(
+            quiet_action(SharedString::from(key), theme)
+                .text_color(if running || expanded {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                })
+                .child(label)
+                .on_activation(cx, move |this, _, cx| {
+                    this.schedule_toggle_log(task.clone(), entry_id.clone(), cx);
+                }),
+        )
+    }
+
+    fn schedule_session_link(
+        &self,
+        task: &str,
+        entry: &Value,
+        key_prefix: &str,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
@@ -438,10 +584,10 @@ impl Waku {
         }
         let entry_id = text(entry, "id").to_owned();
         let task = task.to_owned();
-        let key = if latest {
-            format!("schedule-open-{task}")
+        let key = if key_prefix == "schedule-open" {
+            format!("{key_prefix}-{task}")
         } else {
-            format!("schedule-history-open-{entry_id}")
+            format!("{key_prefix}-{entry_id}")
         };
         let disabled = self.schedule_page.busy() || entry["outcome"]["status"] == "running";
         Some(
@@ -496,15 +642,149 @@ impl Waku {
         if last.is_null() {
             summary = summary.child(crate::i18n::label("deerflow.schedules.no_runs"));
         } else {
+            let unread = last["read"] == false
+                && text(last, "notification") != "suppressed"
+                && matches!(
+                    text(&last["outcome"], "status"),
+                    "completed" | "needs_attention" | "unknown" | "cancelled"
+                );
             summary = summary
+                .when(unread, |el| {
+                    el.child(badge(
+                        crate::i18n::label("deerflow.schedules.unread_badge"),
+                        theme.accent,
+                        theme,
+                    ))
+                })
                 .child(tr!(
                     "deerflow.schedules.last_short",
                     time = compact_time(text(last, "due")),
                     status = occurrence_label(last)
                 ))
-                .children(self.schedule_session_link(&id, last, true, theme, cx));
+                .children(self.schedule_log_link(&id, last, true, theme, cx))
+                .children(self.schedule_session_link(&id, last, "schedule-open", theme, cx));
         }
         row().justify_between().child(summary).child(history)
+    }
+
+    fn schedule_followup_link(
+        &self,
+        entry: &Value,
+        fallback_name: &str,
+        key_prefix: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let occ_id = text(entry, "id");
+        let entry_clone = entry.clone();
+        let fallback_name = fallback_name.to_owned();
+        let disabled = self.schedule_page.busy() || entry["outcome"]["status"] == "running";
+        quiet_action(SharedString::from(format!("{key_prefix}-{occ_id}")), theme)
+            .text_color(theme.text_secondary)
+            .child(crate::i18n::label("deerflow.schedules.followup_bot"))
+            .when(disabled, |el| el.opacity(0.5).tab_stop(false))
+            .when(!disabled, |el| {
+                el.on_activation(cx, move |this, window, cx| {
+                    this.schedule_followup_in_bot(&entry_clone, &fallback_name, window, cx);
+                })
+            })
+    }
+
+    fn render_inline_approvals(
+        &self,
+        entry: &Value,
+        key_prefix: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let (id, expected_version, approvals) = inline_approvals(entry)?;
+        let s = &self.schedule_page;
+        let disabled = s.busy() || !s.ready();
+        let occ_id = id.to_owned();
+        let mut box_col = column(6.0)
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme.overlay)
+            .border_1()
+            .border_color(theme.warning);
+        for req in approvals {
+            let intent_id = text(req, "id").to_owned();
+            let tool_name = text(req, "toolName");
+            let summary = text(req, "argumentsSummary");
+            let allow_occ = occ_id.clone();
+            let allow_intent = intent_id.clone();
+            let reject_occ = occ_id.clone();
+            let reject_intent = intent_id.clone();
+            let mut item_col = column(4.0).child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.warning)
+                            .text_size(sp(12.5))
+                            .child(tr!(
+                                "deerflow.schedules.approval_prompt",
+                                tool = tool_name
+                            )),
+                    )
+                    .child(
+                        row()
+                            .child(df_button(
+                                SharedString::from(format!(
+                                    "{key_prefix}-allow-{occ_id}-{intent_id}"
+                                )),
+                                crate::i18n::label("deerflow.schedules.approve_allow"),
+                                disabled,
+                                true,
+                                theme,
+                                cx,
+                                move |this, _, cx| {
+                                    this.schedule_approve_occurrence(
+                                        allow_occ.clone(),
+                                        allow_intent.clone(),
+                                        "allow_once",
+                                        expected_version,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(
+                                df_button(
+                                    SharedString::from(format!(
+                                        "{key_prefix}-reject-{occ_id}-{intent_id}"
+                                    )),
+                                    crate::i18n::label("deerflow.schedules.approve_reject"),
+                                    disabled,
+                                    false,
+                                    theme,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.schedule_approve_occurrence(
+                                            reject_occ.clone(),
+                                            reject_intent.clone(),
+                                            "reject_once",
+                                            expected_version,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .text_color(theme.danger)
+                                .border_color(theme.danger),
+                            ),
+                    ),
+            );
+            if !summary.is_empty() {
+                item_col = item_col.child(
+                    div()
+                        .text_size(sp(12.0))
+                        .text_color(theme.text_secondary)
+                        .child(summary.to_owned()),
+                );
+            }
+            box_col = box_col.child(item_col);
+        }
+        Some(box_col)
     }
 
     fn render_schedule_card(&self, item: &Value, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -578,18 +858,59 @@ impl Waku {
             .child(timing)
             .child(self.schedule_latest(item, theme, cx))
             .when(active, |el| {
+                let last = &item["last"];
+                let phase = progress_phase_label(
+                    text(last, "progress_phase"),
+                    text(last, "current_tool"),
+                );
+                let elapsed = format_elapsed_ms(
+                    last["started_ms"].as_i64().unwrap_or(0),
+                    last["finished_ms"].as_i64().unwrap_or(0),
+                );
+                let tools = last["outcome"]["tool_calls"].as_u64().unwrap_or(0);
                 el.child(
                     div()
-                        .text_color(theme.text_secondary)
-                        .text_size(sp(12.0))
-                        .child(crate::i18n::label("deerflow.schedules.running_hint")),
+                        .text_color(theme.accent)
+                        .text_size(sp(12.5))
+                        .child(tr!(
+                            "deerflow.schedules.progress_line",
+                            phase = phase,
+                            elapsed = elapsed,
+                            tools = tools
+                        )),
                 )
             })
+            .when_some(
+                {
+                    let last = &item["last"];
+                    let status = text(&last["outcome"], "status");
+                    if matches!(status, "needs_attention" | "unknown" | "cancelled") {
+                        attention_reason_label(text(&last["outcome"], "attention_reason"))
+                    } else {
+                        None
+                    }
+                },
+                |el, reason| {
+                    el.child(
+                        div()
+                            .text_color(theme.warning)
+                            .text_size(sp(12.5))
+                            .child(reason),
+                    )
+                },
+            )
+            .when_some(
+                self.render_inline_approvals(&item["last"], "plan-approval", theme, cx),
+                |el, box_col| el.child(box_col),
+            )
             .when_some(failure_streak(item), |el, warning| {
                 el.child(div().text_color(theme.warning).child(warning))
             });
         if s.pending_id() == Some(id) {
             card = card.child(self.render_schedule_pending(theme, cx));
+        }
+        if s.log_schedule_id == id && s.log_occurrence_id.is_some() {
+            card = card.child(self.render_schedule_log_drawer(id, name, theme, cx));
         }
         if s.details_id.as_deref() == Some(id) {
             card = card.child(self.render_schedule_details(item, theme, cx));
@@ -851,7 +1172,7 @@ impl Waku {
                 notification = if spec["notify"].is_object() {
                     tr!(
                         "deerflow.schedules.notify_rule",
-                        channel = notify_channel_label(text(&spec["notify"], "channel")),
+                        channel = notify_destination_label(&spec["notify"]),
                         when = notify_when_label(&spec["notify"])
                     )
                 } else if !text(spec, "notify_wechat").is_empty() {
@@ -860,6 +1181,31 @@ impl Waku {
                     crate::i18n::label("deerflow.schedules.history_only").to_owned()
                 }
             ))
+            .child({
+                let notify = &spec["notify"];
+                if is_bot_current_notify(notify) {
+                    row()
+                        .child(badge(
+                            crate::i18n::label("deerflow.schedules.routed_to_bot"),
+                            theme.accent,
+                            theme,
+                        ))
+                } else {
+                    let guard = Guard::from_item(item, &page.instance);
+                    let existing_when = text(notify, "when").to_owned();
+                    row().child(df_button(
+                        SharedString::from(format!("schedule-route-bot-{id}")),
+                        crate::i18n::label("deerflow.schedules.route_to_bot"),
+                        disabled,
+                        false,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.schedule_set_notify_bot(guard.clone(), existing_when.clone(), cx);
+                        },
+                    ))
+                }
+            })
             .child(div().text_color(theme.text_secondary).child(tr!(
                 "deerflow.schedules.workspace",
                 path = text(spec, "workspace")
@@ -895,6 +1241,229 @@ impl Waku {
         )
     }
 
+    fn render_schedule_log_drawer(
+        &self,
+        task_id: &str,
+        fallback_name: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let s = &self.schedule_page;
+        let occ = s.log_occurrence.as_ref();
+        let status_text = occ.map(occurrence_status_label).unwrap_or_else(|| outcome_label("running"));
+        let started_ms = occ.and_then(|o| o["started_ms"].as_i64()).unwrap_or(0);
+        let finished_ms = occ.and_then(|o| o["finished_ms"].as_i64()).unwrap_or(0);
+        let tool_calls = occ
+            .and_then(|o| o["outcome"]["tool_calls"].as_u64())
+            .unwrap_or(0);
+        let mut panel = section(theme)
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(theme.overlay)
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(tr!(
+                                        "deerflow.schedules.log_title",
+                                        status = status_text
+                                    )),
+                            )
+                            .when(started_ms > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(theme.text_secondary)
+                                        .text_size(sp(12.0))
+                                        .child(format_elapsed_ms(started_ms, finished_ms)),
+                                )
+                            })
+                            .when(tool_calls > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(theme.text_secondary)
+                                        .text_size(sp(12.0))
+                                        .child(tr!(
+                                            "deerflow.schedules.log_tools",
+                                            count = tool_calls
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .children(occ.map(|o| {
+                                self.schedule_followup_link(
+                                    o,
+                                    fallback_name,
+                                    "schedule-log-followup",
+                                    theme,
+                                    cx,
+                                )
+                            }))
+                            .children(
+                                occ.and_then(|o| {
+                                    self.schedule_session_link(
+                                        task_id,
+                                        o,
+                                        "schedule-log-open",
+                                        theme,
+                                        cx,
+                                    )
+                                }),
+                            )
+                            .child(df_button(
+                                "schedule-log-refresh",
+                                crate::i18n::label("common.refresh"),
+                                s.log_in_flight,
+                                false,
+                                theme,
+                                cx,
+                                |this, _, cx| this.schedule_poll_occurrence_events(false, cx),
+                            ))
+                            .child(quiet_action("schedule-log-close", theme)
+                                .child(crate::i18n::label("deerflow.schedules.hide_log"))
+                                .on_activation(cx, |this, _, cx| {
+                                    this.schedule_page.clear_log();
+                                    cx.notify();
+                                })),
+                    ),
+            );
+
+        if let Some(error) = &s.log_error {
+            panel = panel.child(div().text_color(theme.danger).child(error.clone()));
+        }
+        if let Some(o) = occ
+            && let Some(reason) = attention_reason_label(text(&o["outcome"], "attention_reason"))
+        {
+            panel = panel.child(div().text_color(theme.warning).child(reason));
+        }
+        if let Some(o) = occ
+            && let Some(approval_box) =
+                self.render_inline_approvals(o, "drawer-approval", theme, cx)
+        {
+            panel = panel.child(approval_box);
+        }
+
+        if s.log_loading && s.log_events.is_empty() && occ.is_none() {
+            return panel.child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .child(crate::i18n::label("deerflow.schedules.reading")),
+            );
+        }
+
+        let mut tool_rows: Vec<Div> = Vec::new();
+        let mut live_text = String::new();
+        for ev in &s.log_events {
+            match text(ev, "kind") {
+                "text_delta" => {
+                    live_text.push_str(text(ev, "text"));
+                }
+                "tool_start" => {
+                    let name = text(ev, "tool_name");
+                    let summary = text(ev, "summary");
+                    let line = if summary.is_empty() {
+                        format!("▶ {name}")
+                    } else {
+                        format!("▶ {name} · {summary}")
+                    };
+                    tool_rows.push(
+                        div()
+                            .text_size(sp(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(line),
+                    );
+                }
+                "tool_end" => {
+                    let name = text(ev, "tool_name");
+                    let status = text(ev, "status");
+                    let summary = text(ev, "summary");
+                    let line = if summary.is_empty() {
+                        format!("✓ {name} ({status})")
+                    } else {
+                        format!("✓ {name} ({status}) · {summary}")
+                    };
+                    tool_rows.push(
+                        div()
+                            .text_size(sp(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(line),
+                    );
+                }
+                "plan_update" | "budget_exhausted" | "output_limit" | "no_progress" => {
+                    let summary = text(ev, "summary");
+                    if !summary.is_empty() {
+                        tool_rows.push(
+                            div()
+                                .text_size(sp(12.0))
+                                .text_color(theme.warning)
+                                .child(format!("[{}] {}", text(ev, "kind"), summary)),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !tool_rows.is_empty() {
+            let mut trace = column(3.0).child(
+                div()
+                    .text_size(sp(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(tr!(
+                        "deerflow.schedules.log_tools",
+                        count = tool_rows.len()
+                    )),
+            );
+            for row_el in tool_rows.into_iter().rev().take(24).rev() {
+                trace = trace.child(row_el);
+            }
+            panel = panel.child(trace);
+        }
+
+        let final_text = occ
+            .map(|o| text(&o["outcome"], "text"))
+            .unwrap_or("")
+            .trim();
+        let display_text = if !final_text.is_empty() {
+            final_text.to_owned()
+        } else {
+            live_text.trim().to_owned()
+        };
+        if !display_text.is_empty() {
+            panel = panel.child(
+                column(4.0)
+                    .child(
+                        div()
+                            .text_size(sp(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(crate::i18n::label("deerflow.schedules.log_output")),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(theme.raised)
+                            .text_size(sp(12.5))
+                            .child(display_text),
+                    ),
+            );
+        } else if s.log_events.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .child(crate::i18n::label("deerflow.schedules.log_empty")),
+            );
+        }
+        panel
+    }
+
     fn render_schedule_history(&self, item: &Value, theme: Theme, cx: &mut Context<Self>) -> Div {
         let s = &self.schedule_page;
         let busy = s.busy();
@@ -915,25 +1484,62 @@ impl Waku {
             .skip(s.history_page * PAGE_SIZE)
             .take(PAGE_SIZE)
         {
+            let unread = entry["read"] == false
+                && text(entry, "notification") != "suppressed"
+                && matches!(
+                    text(&entry["outcome"], "status"),
+                    "completed" | "needs_attention" | "unknown" | "cancelled"
+                );
             let mut run = column(4.0)
                 .when(s.today_occurrence.as_deref() == Some(text(entry, "id")), |row| {
                     row.border_l_2().border_color(theme.accent).pl(px(6.0)).bg(theme.overlay)
-                }).child(
-                row()
-                    .justify_between()
-                    .child(format!(
-                        "{} · {}",
-                        compact_time(text(entry, "due")),
-                        occurrence_label(entry)
-                    ))
-                    .children(self.schedule_session_link(
-                        text(&item["spec"], "id"),
-                        entry,
-                        false,
-                        theme,
-                        cx,
-                    )),
-            );
+                })
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            row()
+                                .when(unread, |el| {
+                                    el.child(badge(
+                                        crate::i18n::label("deerflow.schedules.unread_badge"),
+                                        theme.accent,
+                                        theme,
+                                    ))
+                                })
+                                .child(format!(
+                                    "{} · {}",
+                                    compact_time(text(entry, "due")),
+                                    occurrence_label(entry)
+                                )),
+                        )
+                        .child(
+                            row()
+                                .children(self.schedule_log_link(
+                                    text(&item["spec"], "id"),
+                                    entry,
+                                    false,
+                                    theme,
+                                    cx,
+                                ))
+                                .children(self.schedule_session_link(
+                                    text(&item["spec"], "id"),
+                                    entry,
+                                    "schedule-history-open",
+                                    theme,
+                                    cx,
+                                )),
+                        ),
+                );
+            if let Some(reason) =
+                attention_reason_label(text(&entry["outcome"], "attention_reason"))
+            {
+                run = run.child(
+                    div()
+                        .text_color(theme.warning)
+                        .text_size(sp(12.0))
+                        .child(reason),
+                );
+            }
             if !text(&entry["outcome"], "text").is_empty() {
                 run = run.child(
                     div()
@@ -982,6 +1588,258 @@ impl Waku {
         card
     }
 
+    fn render_inbox_card(&self, entry: &Value, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let s = &self.schedule_page;
+        let occ_id = text(entry, "id").to_owned();
+        let schedule_id = text(entry, "schedule_id").to_owned();
+        let name = {
+            let n = text(entry, "schedule_name");
+            if n.is_empty() {
+                schedule_id.as_str()
+            } else {
+                n
+            }
+        };
+        let status = text(&entry["outcome"], "status");
+        let bucket = inbox_triage_bucket(entry);
+        let running = status == "running";
+        let status_color = match status {
+            "running" => theme.accent,
+            "completed" => theme.success,
+            "needs_attention" | "unknown" => theme.warning,
+            _ => theme.text_secondary,
+        };
+        let busy = s.busy() || !s.ready();
+        let mut actions = row()
+            .children(self.schedule_log_link(&schedule_id, entry, false, theme, cx))
+            .children(self.schedule_session_link(
+                &schedule_id,
+                entry,
+                "schedule-inbox-open",
+                theme,
+                cx,
+            ));
+        if !running {
+            actions = actions.child(self.schedule_followup_link(
+                entry,
+                name,
+                "inbox-followup",
+                theme,
+                cx,
+            ));
+        }
+        if running {
+            let cancel_id = schedule_id.clone();
+            actions = actions.child(
+                df_button(
+                    SharedString::from(format!("inbox-stop-{occ_id}")),
+                    crate::i18n::label("deerflow.schedules.stop_run"),
+                    busy,
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, cx| this.schedule_cancel_running(cancel_id.clone(), cx),
+                )
+                .text_color(theme.danger)
+                .border_color(theme.danger),
+            );
+        } else if matches!(bucket, "archived" | "auto_archived") {
+            let unread_id = occ_id.clone();
+            actions = actions.child(df_button(
+                SharedString::from(format!("inbox-unread-{occ_id}")),
+                crate::i18n::label("deerflow.schedules.mark_unread"),
+                busy,
+                false,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    this.schedule_triage(vec![unread_id.clone()], "unread", cx);
+                },
+            ));
+        } else {
+            let archive_id = occ_id.clone();
+            actions = actions.child(df_button(
+                SharedString::from(format!("inbox-archive-{occ_id}")),
+                crate::i18n::label("deerflow.schedules.archive"),
+                busy,
+                false,
+                theme,
+                cx,
+                move |this, _, cx| {
+                    this.schedule_triage(vec![archive_id.clone()], "archive", cx);
+                },
+            ));
+        }
+        let title_row = row()
+            .flex_1()
+            .min_w(px(150.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(sp(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name.to_owned()),
+            )
+            .child(badge(occurrence_status_label(entry), status_color, theme))
+            .when(bucket == "auto_archived", |el| {
+                el.child(badge(
+                    crate::i18n::label("deerflow.schedules.auto_archived"),
+                    theme.text_secondary,
+                    theme,
+                ))
+            });
+        let mut card = column(7.0)
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(theme.raised)
+            .child(row().justify_between().child(title_row).child(actions))
+            .child(
+                div()
+                    .text_size(sp(12.0))
+                    .text_color(theme.text_secondary)
+                    .child(format!(
+                        "{} · {}",
+                        compact_time(text(entry, "due")),
+                        occurrence_label(entry)
+                    )),
+            );
+        if running {
+            let phase =
+                progress_phase_label(text(entry, "progress_phase"), text(entry, "current_tool"));
+            let elapsed = format_elapsed_ms(
+                entry["started_ms"].as_i64().unwrap_or(0),
+                entry["finished_ms"].as_i64().unwrap_or(0),
+            );
+            let tools = entry["outcome"]["tool_calls"].as_u64().unwrap_or(0);
+            card = card.child(
+                div()
+                    .text_color(theme.accent)
+                    .text_size(sp(12.5))
+                    .child(tr!(
+                        "deerflow.schedules.progress_line",
+                        phase = phase,
+                        elapsed = elapsed,
+                        tools = tools
+                    )),
+            );
+        }
+        if let Some(reason) = attention_reason_label(text(&entry["outcome"], "attention_reason")) {
+            card = card.child(
+                div()
+                    .text_color(theme.warning)
+                    .text_size(sp(12.5))
+                    .child(reason),
+            );
+        }
+        if let Some(approval_box) = self.render_inline_approvals(entry, "inbox-approval", theme, cx)
+        {
+            card = card.child(approval_box);
+        }
+        if !text(&entry["outcome"], "text").is_empty() {
+            card = card.child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .text_size(sp(12.5))
+                    .child(text(&entry["outcome"], "text").to_owned()),
+            );
+        }
+        if s.log_occurrence_id.as_deref() == Some(occ_id.as_str()) {
+            card = card.child(self.render_schedule_log_drawer(&schedule_id, name, theme, cx));
+        }
+        card
+    }
+
+    fn render_schedule_inbox(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<Div> {
+        let s = &self.schedule_page;
+        let mut running_items = Vec::new();
+        let mut attention_items = Vec::new();
+        let mut unread_items = Vec::new();
+        let mut archived_items = Vec::new();
+        for entry in &s.inbox {
+            match inbox_triage_bucket(entry) {
+                "running" => running_items.push(entry),
+                "needs_attention" => attention_items.push(entry),
+                "unread" => unread_items.push(entry),
+                _ => archived_items.push(entry),
+            }
+        }
+        let mut sections = Vec::new();
+        if running_items.is_empty() && attention_items.is_empty() && unread_items.is_empty() {
+            sections.push(
+                div()
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(theme.raised)
+                    .text_color(theme.text_secondary)
+                    .child(crate::i18n::label("deerflow.schedules.inbox_zero")),
+            );
+        }
+        for (title, color, group) in [
+            (
+                tr!("deerflow.schedules.group_running", count = running_items.len()),
+                theme.accent,
+                running_items,
+            ),
+            (
+                tr!(
+                    "deerflow.schedules.group_needs_attention",
+                    count = attention_items.len()
+                ),
+                theme.warning,
+                attention_items,
+            ),
+            (
+                tr!("deerflow.schedules.group_unread", count = unread_items.len()),
+                theme.text,
+                unread_items,
+            ),
+        ] {
+            if group.is_empty() {
+                continue;
+            }
+            let mut sec = column(8.0).child(
+                div()
+                    .text_size(sp(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color)
+                    .child(title),
+            );
+            for entry in group {
+                sec = sec.child(self.render_inbox_card(entry, theme, cx));
+            }
+            sections.push(sec);
+        }
+        if !archived_items.is_empty() {
+            let mut sec = column(8.0).child(
+                quiet_action("schedule-toggle-archived", theme)
+                    .child(tr!(
+                        "deerflow.schedules.group_archived",
+                        count = archived_items.len()
+                    ))
+                    .child(icon(
+                        if s.show_archived {
+                            "icons/chevron-up.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        12.0,
+                        theme.text_secondary,
+                    ))
+                    .on_activation(cx, |this, _, cx| {
+                        this.schedule_page.show_archived = !this.schedule_page.show_archived;
+                        cx.notify();
+                    }),
+            );
+            if s.show_archived {
+                for entry in archived_items {
+                    sec = sec.child(self.render_inbox_card(entry, theme, cx));
+                }
+            }
+            sections.push(sec);
+        }
+        sections
+    }
+
     fn render_schedule_list(&self, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let s = &self.schedule_page;
         let busy = s.busy() || s.pending_id().is_some();
@@ -1000,6 +1858,12 @@ impl Waku {
             .pt(px(16.0))
             .pb(px(40.0))
             .child(content(status));
+        if s.tab == ScheduleTab::Inbox && s.loaded {
+            for sec in self.render_schedule_inbox(theme, cx) {
+                body = body.child(content(sec));
+            }
+            return body;
+        }
         for item in s.items.iter().skip(s.page * PAGE_SIZE).take(PAGE_SIZE) {
             body = body.child(content(self.render_schedule_card(item, theme, cx)));
         }

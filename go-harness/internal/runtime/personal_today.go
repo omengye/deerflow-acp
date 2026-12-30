@@ -29,26 +29,30 @@ type PersonalToday struct {
 	Revision         int64       `json:"revision"`
 	Timezone         string      `json:"timezone"`
 	Day              string      `json:"day"`
+	Days             int         `json:"days,omitempty"`
 	GeneratedAt      time.Time   `json:"generated_at"`
 	Items            []TodayItem `json:"items"`
 	Partial          bool        `json:"partial"`
 }
 
 type TodayItem struct {
-	Kind       string    `json:"kind"`
-	Key        string    `json:"key"`
-	Source     string    `json:"source_session_id"`
-	Title      string    `json:"title,omitempty"`
-	Group      string    `json:"group"`
-	Status     string    `json:"status"`
-	At         time.Time `json:"at"`
-	Root       string    `json:"root_id,omitempty"`
-	Node       string    `json:"node_id,omitempty"`
-	Run        string    `json:"run_id,omitempty"`
-	Schedule   string    `json:"schedule_id,omitempty"`
-	Occurrence string    `json:"occurrence_id,omitempty"`
-	Delivery   string    `json:"delivery,omitempty"`
-	Version    int64     `json:"version,omitempty"`
+	Kind        string    `json:"kind"`
+	Key         string    `json:"key"`
+	Source      string    `json:"source_session_id"`
+	Title       string    `json:"title,omitempty"`
+	Summary     string    `json:"summary,omitempty"`
+	FailureKind string    `json:"failure_kind,omitempty"`
+	Retries     int       `json:"retries,omitempty"`
+	Group       string    `json:"group"`
+	Status      string    `json:"status"`
+	At          time.Time `json:"at"`
+	Root        string    `json:"root_id,omitempty"`
+	Node        string    `json:"node_id,omitempty"`
+	Run         string    `json:"run_id,omitempty"`
+	Schedule    string    `json:"schedule_id,omitempty"`
+	Occurrence  string    `json:"occurrence_id,omitempty"`
+	Delivery    string    `json:"delivery,omitempty"`
+	Version     int64     `json:"version,omitempty"`
 }
 
 type todayView struct {
@@ -63,7 +67,19 @@ type todayView struct {
 	hasTurns       bool
 }
 
+const todayMaxDays = 7
+
 func todayWindow(zone string, now time.Time) (time.Time, time.Time, error) {
+	return todayWindowDays(zone, 1, now)
+}
+
+func todayWindowDays(zone string, days int, now time.Time) (time.Time, time.Time, error) {
+	if days == 0 {
+		days = 1
+	}
+	if days < 1 || days > todayMaxDays {
+		return time.Time{}, time.Time{}, harness.ErrInvalidInput
+	}
 	if zone == "" {
 		zone = automation.DefaultTimezone()
 	}
@@ -75,7 +91,7 @@ func todayWindow(zone string, now time.Time) (time.Time, time.Time, error) {
 		return time.Time{}, time.Time{}, harness.ErrInvalidInput
 	}
 	y, m, d := now.In(loc).Date()
-	start := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	start := time.Date(y, m, d-(days-1), 0, 0, 0, 0, loc)
 	return start, time.Date(y, m, d+1, 0, 0, 0, 0, loc), nil
 }
 
@@ -143,11 +159,18 @@ func precedes(a, b TodayItem) bool {
 }
 
 func (s *Store) PersonalToday(ctx context.Context, expected int64, zone string, now time.Time) (PersonalToday, error) {
-	return s.PersonalTodayWithLive(ctx, expected, zone, now, nil)
+	return s.PersonalTodayRangeWithLive(ctx, expected, zone, 1, now, nil)
 }
 
 func (s *Store) PersonalTodayWithLive(ctx context.Context, expected int64, zone string, now time.Time, externalPermissions map[string]string) (PersonalToday, error) {
-	start, end, err := todayWindow(zone, now)
+	return s.PersonalTodayRangeWithLive(ctx, expected, zone, 1, now, externalPermissions)
+}
+
+func (s *Store) PersonalTodayRangeWithLive(ctx context.Context, expected int64, zone string, days int, now time.Time, externalPermissions map[string]string) (PersonalToday, error) {
+	if days == 0 {
+		days = 1
+	}
+	start, end, err := todayWindowDays(zone, days, now)
 	if err != nil {
 		return PersonalToday{}, err
 	}
@@ -166,6 +189,9 @@ func (s *Store) PersonalTodayWithLive(ctx context.Context, expected int64, zone 
 		return PersonalToday{}, ErrHomeChanged
 	}
 	v := todayView{PersonalToday: PersonalToday{Revision: home.Revision, Timezone: start.Location().String(), Day: now.In(start.Location()).Format(time.DateOnly), GeneratedAt: now.UTC(), Items: []TodayItem{}}, start: start, end: end, extPerms: externalPermissions}
+	if days > 1 {
+		v.Days = days
+	}
 	if home.MainSessionID == "" {
 		return v.PersonalToday, nil
 	}
@@ -314,8 +340,23 @@ func (v *todayView) foreground(ctx context.Context, tx *sql.Tx) error {
 }
 
 func (v *todayView) schedules(ctx context.Context, tx *sql.Tx) error {
+	var hasAttentionReason, hasHistoryDeleted bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+        EXISTS(SELECT 1 FROM pragma_table_info('harness_schedule_occurrences') WHERE name='attention_reason'),
+        EXISTS(SELECT 1 FROM pragma_table_info('harness_schedule_occurrences') WHERE name='history_deleted')`).Scan(&hasAttentionReason, &hasHistoryDeleted); err != nil {
+		return err
+	}
+	visible := "1"
+	if hasHistoryDeleted {
+		visible = "o.history_deleted=0"
+	}
+	reasonExpr := "''"
+	if hasAttentionReason {
+		reasonExpr = "COALESCE(o.attention_reason,'')"
+	}
 	// Match provenance before applying the bound. The occurrence's execution
 	// session may be reused and is never evidence of who requested the job.
+	// Schedules explicitly routed to Bot ("bot_current") are also visible here.
 	rows, err := tx.QueryContext(ctx, `WITH plans AS (
         SELECT id,CAST(spec AS TEXT) AS doc,
           CASE WHEN paused=1 AND pause_reason='needs_attention' THEN
@@ -323,12 +364,20 @@ func (v *todayView) schedules(ctx context.Context, tx *sql.Tx) error {
              ORDER BY last.due_ms DESC,last.id DESC LIMIT 1) END AS paused_at
         FROM harness_schedules WHERE json_valid(CAST(spec AS TEXT))
     )
-    SELECT o.id,o.schedule_id,o.due_ms,o.status,o.notify_state,json_extract(p.doc,'$.source.session_id'),
-        json_extract(p.doc,'$.source.workspace'),json_extract(p.doc,'$.workspace'),substr(json_extract(p.doc,'$.name'),1,57),
-        (o.status='failed' AND o.id IS p.paused_at)
+    SELECT o.id,o.schedule_id,o.due_ms,o.status,o.notify_state,
+        COALESCE(json_extract(p.doc,'$.source.session_id'),''),
+        COALESCE(json_extract(p.doc,'$.source.workspace'),''),
+        COALESCE(json_extract(p.doc,'$.workspace'),''),
+        COALESCE(substr(json_extract(p.doc,'$.name'),1,57),''),
+        (o.status='failed' AND o.id IS p.paused_at),
+        substr(o.text,1,2048),
+        `+reasonExpr+`,
+        COALESCE(json_extract(p.doc,'$.notify.channel')='desktop' AND json_extract(p.doc,'$.notify.conversation')='bot_current', 0)
         FROM plans p JOIN harness_schedule_occurrences o ON o.schedule_id=p.id
-        WHERE json_extract(p.doc,'$.source.kind')='desktop'
-        AND json_extract(p.doc,'$.source.session_id') IN (SELECT value FROM json_each(?))
+        WHERE `+visible+` AND (
+            (json_extract(p.doc,'$.source.kind')='desktop' AND json_extract(p.doc,'$.source.session_id') IN (SELECT value FROM json_each(?)))
+            OR (json_extract(p.doc,'$.notify.channel')='desktop' AND json_extract(p.doc,'$.notify.conversation')='bot_current')
+        )
         AND (o.status IN ('running','unknown','needs_attention','waiting_input','suspended') OR (o.status='failed' AND o.id=p.paused_at) OR (o.due_ms>=? AND o.due_ms<?))
         ORDER BY CASE WHEN o.status IN ('unknown','needs_attention','waiting_input','suspended') OR (o.status='failed' AND o.id=p.paused_at) THEN 0 WHEN o.status='running' THEN 1
              WHEN o.status='skipped' OR o.notify_state='suppressed' THEN 3 ELSE 2 END,o.due_ms DESC,o.id DESC LIMIT ?`,
@@ -345,15 +394,37 @@ func (v *todayView) schedules(ctx context.Context, tx *sql.Tx) error {
 		item := TodayItem{Kind: "schedule", Group: "result"}
 		var ms int64
 		var source automation.Source
-		var cwd, title string
-		var failedAndPaused bool
-		if err = rows.Scan(&item.Occurrence, &item.Schedule, &ms, &item.Status, &item.Delivery, &source.SessionID, &source.Workspace, &cwd, &title, &failedAndPaused); err != nil {
+		var cwd, title, body, attentionReason string
+		var failedAndPaused, routedToBot bool
+		if err = rows.Scan(&item.Occurrence, &item.Schedule, &ms, &item.Status, &item.Delivery, &source.SessionID, &source.Workspace, &cwd, &title, &failedAndPaused, &body, &attentionReason, &routedToBot); err != nil {
 			return err
 		}
-		if !session.SameWorkspace(v.workspaces[source.SessionID], source.Workspace) || !session.SameWorkspace(source.Workspace, cwd) {
+		if _, inScope := v.workspaces[source.SessionID]; inScope {
+			if !session.SameWorkspace(v.workspaces[source.SessionID], source.Workspace) || !session.SameWorkspace(source.Workspace, cwd) {
+				if !routedToBot {
+					continue
+				}
+				source.SessionID = v.current
+			}
+		} else if routedToBot {
+			source.SessionID = v.current
+		} else {
 			continue
 		}
 		item.Source, item.Title, item.Key, item.At = source.SessionID, todayTitle(title), "schedule/"+item.Occurrence, time.UnixMilli(ms).UTC()
+		switch item.Status {
+		case "completed":
+			item.Summary = todayGist(body)
+		case "failed", "needs_attention", "unknown":
+			item.FailureKind, item.Retries = classifyTodayFailure(body)
+			if item.FailureKind == "" && attentionReason != "" {
+				item.FailureKind, item.Retries = classifyTodayFailure(attentionReason)
+			}
+			item.Summary = todayGist(body)
+			if item.Summary == "" && attentionReason != "" {
+				item.Summary = todayGist(attentionReason)
+			}
+		}
 		switch item.Delivery {
 		case "", "suppressed", "enqueue_failed", "pending", "queued", "delivered", "failed", "sent", "unknown":
 		default:
@@ -423,6 +494,7 @@ func (v *todayView) background(ctx context.Context, tx *sql.Tx) error {
        coalesce(nullif(json_extract(CAST(top.payload AS TEXT),'$.InvocationID'),''),'background/'||top.task_id),
        coalesce(substr(json_extract(CAST(first.payload AS TEXT),'$.Spec.Description'),1,57),''),
        json_extract(CAST(t.payload AS TEXT),'$.UpdatedAt'),
+       coalesce(substr(json_extract(CAST(t.payload AS TEXT),'$.ResultError'),1,1024),''),
        (SELECT json_group_array(json_array(i.id,i.version) ORDER BY i.id) FROM harness_background_permission_intents i WHERE i.task_id=c.task_id AND i.state='pending'
            AND NOT EXISTS(SELECT 1 FROM harness_background_role_cancellations k WHERE k.task_id=i.task_id AND k.intent_id=i.id AND k.intent_version=i.version AND k.task_version=c.version)),
        EXISTS(SELECT 1 FROM harness_background_wait_manifests m WHERE m.task_id=c.task_id AND m.state='waiting'),
@@ -445,10 +517,10 @@ func (v *todayView) background(ctx context.Context, tx *sql.Tx) error {
 			break
 		}
 		item := TodayItem{Kind: "background", Group: "active"}
-		var top, title, updated string
+		var top, title, updated, resultErr string
 		var blocked, waits, cancelled, rewound bool
 		var permission string
-		if err = rows.Scan(&item.Source, &item.Run, &item.Status, &item.Version, &blocked, &item.Root, &item.Node, &top, &title, &updated, &permission, &waits, &cancelled, &rewound); err != nil {
+		if err = rows.Scan(&item.Source, &item.Run, &item.Status, &item.Version, &blocked, &item.Root, &item.Node, &top, &title, &updated, &resultErr, &permission, &waits, &cancelled, &rewound); err != nil {
 			v.Partial = true
 			continue
 		}
@@ -465,6 +537,11 @@ func (v *todayView) background(ctx context.Context, tx *sql.Tx) error {
 				continue
 			}
 			item.Group = "result"
+			// Child replies and error text are private to the task. The overview
+			// can show the failure category and retry count without quoting either.
+			if item.Status != "completed" {
+				item.FailureKind, item.Retries = classifyTodayFailure(resultErr)
+			}
 		case blocked:
 			item.Group, item.Status = "attention", "blocked"
 		case item.Status == "suspended":

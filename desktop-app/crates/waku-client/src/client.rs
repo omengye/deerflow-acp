@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use parking_lot::Mutex;
+use serde_json::Value;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
@@ -72,6 +73,7 @@ struct ClientInner {
     pending: Mutex<HashMap<Uuid, Sender<anyhow::Result<ResponsePayload>>>>,
     delivery: Mutex<replay::Delivery>,
     task_state_subscribers: Mutex<Vec<Sender<u64>>>,
+    schedule_event_subscribers: Mutex<Vec<Sender<Value>>>,
     disconnected: AtomicBool,
 }
 
@@ -209,6 +211,7 @@ impl DaemonClient {
             pending: Mutex::new(HashMap::new()),
             delivery: Mutex::new(delivery),
             task_state_subscribers: Mutex::new(Vec::new()),
+            schedule_event_subscribers: Mutex::new(Vec::new()),
             disconnected: AtomicBool::new(false),
         });
         let thread_inner = inner.clone();
@@ -311,6 +314,12 @@ impl DaemonClient {
     pub fn subscribe_task_state(&self) -> Receiver<u64> {
         let (events, receiver) = unbounded();
         self.inner.task_state_subscribers.lock().push(events);
+        receiver
+    }
+
+    pub fn subscribe_schedule_events(&self) -> Receiver<Value> {
+        let (events, receiver) = unbounded();
+        self.inner.schedule_event_subscribers.lock().push(events);
         receiver
     }
 
@@ -522,6 +531,12 @@ fn run_client(
                             .lock()
                             .retain(|subscriber| subscriber.send(revision).is_ok());
                     }
+                    ServerMessage::DeerFlowScheduleEvent { event } => {
+                        inner
+                            .schedule_event_subscribers
+                            .lock()
+                            .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+                    }
                     ServerMessage::ShuttingDown => break closed("daemon_shutdown"),
                     ServerMessage::Hello { .. } | ServerMessage::Rejected { .. } => {}
                 }
@@ -563,6 +578,7 @@ fn run_client(
     // `processExited` event emitted by the daemon.
     inner.delivery.lock().close();
     inner.task_state_subscribers.lock().clear();
+    inner.schedule_event_subscribers.lock().clear();
 }
 
 fn replay_rejection(message: &str) -> &'static str {

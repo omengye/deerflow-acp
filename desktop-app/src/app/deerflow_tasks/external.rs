@@ -129,6 +129,9 @@ impl Waku {
                                 .min_w_0()
                                 .truncate(),
                         )
+                        .when(approval, |row| {
+                            row.child(self.locate_approval_button(session, key, "external", cx))
+                        })
                         .child(self.external_task_details_button(
                             session,
                             &key.0,

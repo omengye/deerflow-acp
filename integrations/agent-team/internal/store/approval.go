@@ -96,6 +96,11 @@ func authorization(sc Scope, j team.Job, req *acp.PermissionRequest) string {
 			allowed = !ReviewOnly(sc.Member, sc.Purpose) && targetAllowed && m.ExpectedFileVersion != ""
 		case "web_search", "web_fetch":
 			allowed = slices.Contains(g.WebTools, m.Operation)
+		case "present_files":
+			// Presenting an output reads the workspace and requires a separate
+			// tool grant. A low-risk verdict cannot supply either permission.
+			allowed = !ReviewOnly(sc.Member, sc.Purpose) && g.Reads() && slices.Contains(g.ExtraTools, m.Operation) &&
+				!m.ExternalDocumentRead && !m.ExternalDocumentWrite
 		default:
 			allowed = !ReviewOnly(sc.Member, sc.Purpose) && slices.Contains(g.ExtraTools, m.Operation)
 		}

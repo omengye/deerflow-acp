@@ -26,6 +26,7 @@ func (s *smoke) botBackground() {
 	parent, call := s.fake.plan("background_agent", obj{"description": "Bot approval test", "instruction": child + ": Write the isolated file."})
 	events := []obj{}
 	start := s.fake.count()
+	firstPrompt := time.Now().Unix()
 	s.prompt(session, runtime, parent+": Delegate to background_agent. Return the task ID and end this turn without waiting.")
 	done := w.event(runtime, "turnFinished", &events, func(p obj) { s.respond(session, runtime, p, "allow_once") })
 	need(object(done)["success"] == true, "Bot dispatch did not end its turn")
@@ -116,4 +117,18 @@ func (s *smoke) botBackground() {
 	s.log("Bot foreground resolution preserves independent child approval and clears resolved requests", obj{})
 	w.rpc(obj{"type": "closeSession"}, session, runtime)
 	s.log("Bot dispatch releases foreground before independent child approval", obj{"second_turn": true, "same_task": true})
+
+	// Import via the packaged bridge, including its replay reset before the first chunk.
+	lastReply := time.Now().Unix()
+	cursor := obj{"provider": "deerFlow", "sessionId": native}
+	replayed := object(w.rpc(obj{"type": "loadProviderSession", "cursor": cursor, "cwd": s.workspace})["history"])
+	turns := array(replayed["turns"])
+	need(len(turns) == 3, "expected three Bot turns after import, got %d", len(turns))
+	for i, raw := range turns {
+		turn := object(raw)
+		started, _ := turn["started_at"].(float64)
+		completed, _ := turn["completed_at"].(float64)
+		need(started >= float64(firstPrompt) && completed >= started && completed <= float64(lastReply), "invalid Bot replay times at turn %d: %v to %v", i+1, started, completed)
+	}
+	s.log("Bot replay preserves foreground turn times across tool calls", obj{"turns": len(turns)})
 }

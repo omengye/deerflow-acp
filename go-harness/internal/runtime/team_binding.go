@@ -78,7 +78,9 @@ func validTarget(root, path string, dir bool) bool {
 		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		// Windows directory junctions are irregular files in newer Go
+		// versions. Neither links nor junctions are valid team targets.
+		if err != nil || !info.IsDir() && !info.Mode().IsRegular() {
 			return false
 		}
 	}
@@ -148,6 +150,11 @@ func (s *Service) inheritRole(in *TeamSelection) error {
 		case "write_file", "edit_file", "str_replace":
 			if edit {
 				in.Directories = []string{"."}
+			}
+		case "present_files":
+			// Publishing a snapshot requires both a named grant and workspace read access.
+			if edit && p.Allows("read_file") && slices.Contains(p.Allowlist, name) {
+				in.Extra = append(in.Extra, name)
 			}
 		case "skill", "read_skill_file", "skill_inspect", "skill_run":
 			if edit && skills && (name != "skill_run" || p.Allows("execute")) {

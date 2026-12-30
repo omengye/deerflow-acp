@@ -3,13 +3,17 @@ package deerflow
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
+	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
 
@@ -18,10 +22,30 @@ type scheduleDelivery = channels.PullDelivery
 
 // buzzChannel is the outbox instance used by the external Buzz adapter.
 const (
-	buzzChannel    = "buzz"
-	desktopChannel = "desktop"
-	desktopAccount = "local"
+	buzzChannel            = "buzz"
+	desktopChannel         = "desktop"
+	desktopAccount         = "local"
+	desktopBotConversation = "bot_current"
 )
+
+func (c *Client) isBotSession(ctx context.Context, sessionID string) bool {
+	if c == nil || c.service == nil || c.service.Store == nil || sessionID == "" {
+		return false
+	}
+	home, err := c.service.Store.PersonalHome(ctx)
+	if err != nil {
+		return false
+	}
+	if home.MainSessionID != "" && home.MainSessionID == sessionID {
+		return true
+	}
+	for _, past := range home.PastSessions {
+		if past.SessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
 
 // Every channel shares one scheduled-notification outbox. Plugin channels are
 // pushed by the channel worker; Buzz and Desktop are pulled via local management.
@@ -36,10 +60,151 @@ func (c *Client) enqueueScheduleNotification(ctx context.Context, tx *sql.Tx, sp
 		}
 		return channels.EnqueuePullNotificationTx(ctx, tx, spec, occ)
 	case desktopChannel:
-		return channels.EnqueueDesktopNotificationTx(ctx, tx, spec, occ)
+		if err := channels.EnqueueDesktopNotificationTx(ctx, tx, spec, occ); err != nil {
+			return err
+		}
+		return c.recordScheduleResultEventTx(ctx, tx, spec, occ)
 	default:
 		return c.channels.EnqueueNotificationTx(ctx, tx, spec, occ)
 	}
+}
+
+// recordScheduleResultEventTx writes or updates a server-authored schedule_result
+// event inside the target desktop/Bot session's harness_events so the result
+// survives desktop reloads and offline runs without taking a foreground lease.
+func (c *Client) recordScheduleResultEventTx(ctx context.Context, tx *sql.Tx, spec automation.Spec, occ automation.Occurrence) error {
+	if spec.Notify == nil || spec.Notify.Channel != desktopChannel {
+		return nil
+	}
+	var targetSessionID string
+	switch spec.Notify.Conversation {
+	case "", "desktop":
+		return nil
+	case desktopBotConversation:
+		var hasMeta bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_node_meta')`).Scan(&hasMeta); err != nil || !hasMeta {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(json_extract(value,'$.main_session_id'),'') FROM harness_node_meta WHERE key='personal.home.v1'`).Scan(&targetSessionID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	default:
+		targetSessionID = spec.Notify.Conversation
+	}
+	targetSessionID = strings.TrimSpace(targetSessionID)
+	if targetSessionID == "" || targetSessionID == occ.Outcome.SessionID {
+		return nil
+	}
+	var hasEvents bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_events')`).Scan(&hasEvents); err != nil || !hasEvents {
+		return err
+	}
+	var sessionExists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_sessions WHERE id=?)`, targetSessionID).Scan(&sessionExists); err != nil || !sessionExists {
+		return err
+	}
+	dueStr := ""
+	if !occ.Due.IsZero() {
+		dueStr = occ.Due.UTC().Format(time.RFC3339)
+	}
+	runID := "schedule-" + occ.ID
+	ev := harness.RunEvent{
+		SessionID: targetSessionID,
+		RunID:     runID,
+		Kind:      "schedule_result",
+		Text:      automation.NotificationText(spec, occ),
+		Schedule: &harness.ScheduleResultMeta{
+			ScheduleID:      spec.ID,
+			ScheduleName:    spec.Name,
+			OccurrenceID:    occ.ID,
+			RunSessionID:    occ.Outcome.SessionID,
+			Status:          occ.Outcome.Status,
+			Trigger:         occ.Trigger,
+			Due:             dueStr,
+			AttentionReason: occ.Outcome.AttentionReason,
+		},
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	var existingSeq int64
+	err = tx.QueryRowContext(ctx, `SELECT sequence FROM harness_events WHERE session_id=? AND run_id=? ORDER BY sequence DESC LIMIT 1`, targetSessionID, runID).Scan(&existingSeq)
+	if err == nil && existingSeq > 0 {
+		_, err = tx.ExecContext(ctx, `UPDATE harness_events SET event=? WHERE sequence=?`, raw, existingSeq)
+		return err
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO harness_events(session_id,run_id,event) VALUES(?,?,?)`, targetSessionID, runID, raw)
+	return err
+}
+
+// recentBotSchedulePrompt returns a compact, credential-masked summary of
+// recent scheduled occurrences relevant to the Bot session so the foreground
+// model can answer follow-ups without manual copy-paste.
+func (c *Client) recentBotSchedulePrompt(ctx context.Context) string {
+	if c == nil || c.scheduler == nil || c.service == nil || c.service.Store == nil {
+		return ""
+	}
+	home, err := c.service.Store.PersonalHome(ctx)
+	if err != nil {
+		return ""
+	}
+	sessionIDs := make([]string, 0, 1+len(home.PastSessions))
+	if home.MainSessionID != "" {
+		sessionIDs = append(sessionIDs, home.MainSessionID)
+	}
+	for i, past := range home.PastSessions {
+		if i >= 10 {
+			break
+		}
+		if past.SessionID != "" {
+			sessionIDs = append(sessionIDs, past.SessionID)
+		}
+	}
+	items, err := c.scheduler.RecentForBot(ctx, sessionIDs, time.Now().Add(-24*time.Hour), 3)
+	if err != nil || len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nRecent scheduled task results (last 24h, server-recorded):\n")
+	for _, occ := range items {
+		name := strings.TrimSpace(occ.ScheduleName)
+		if name == "" {
+			name = occ.ScheduleID
+		}
+		name = boundScheduleText(secrets.Mask(strings.ReplaceAll(name, "\n", " ")), 80)
+		when := occ.Due.UTC().Format(time.RFC3339)
+		if occ.FinishedMS > 0 {
+			when = time.UnixMilli(occ.FinishedMS).UTC().Format(time.RFC3339)
+		}
+		gist := strings.TrimSpace(occ.Outcome.Text)
+		if gist == "" && occ.Outcome.AttentionReason != "" {
+			gist = occ.Outcome.AttentionReason
+		}
+		gist = strings.Join(strings.Fields(secrets.Mask(gist)), " ")
+		gist = boundScheduleText(gist, 220)
+		fmt.Fprintf(&b, "- [%s] (status=%s, at=%s, occurrence=%s", name, occ.Outcome.Status, when, occ.ID)
+		if occ.Outcome.SessionID != "" {
+			fmt.Fprintf(&b, ", run_session=%s", occ.Outcome.SessionID)
+		}
+		if occ.Outcome.AttentionReason != "" {
+			fmt.Fprintf(&b, ", reason=%s", boundScheduleText(secrets.Mask(occ.Outcome.AttentionReason), 80))
+		}
+		if gist != "" {
+			fmt.Fprintf(&b, "): %s\n", gist)
+		} else {
+			b.WriteString(")\n")
+		}
+	}
+	b.WriteString("Use schedule_list/schedule_history if the user asks for more details about a scheduled task or wants to modify one.\n")
+	return b.String()
 }
 
 func (c *Client) canNotifySchedule(target *automation.NotificationTarget) bool {
@@ -70,7 +235,24 @@ func (c *Client) managementDesktopScheduleDelivery(ctx context.Context, r localh
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"items": items}, nil
+		var botMain string
+		var botLoaded bool
+		for i := range items {
+			if items[i].TargetRoute != desktopBotConversation {
+				continue
+			}
+			if !botLoaded {
+				botLoaded = true
+				if c.service != nil && c.service.Store != nil {
+					if home, homeErr := c.service.Store.PersonalHome(ctx); homeErr == nil && home.State == "ready" {
+						botMain = home.MainSessionID
+					}
+				}
+			}
+			items[i].SourceSessionID = botMain
+		}
+		unread, _ := c.scheduler.UnreadCount(ctx)
+		return map[string]any{"items": items, "unread_count": unread}, nil
 	case "schedule.desktop.ack":
 		var in struct {
 			IDs      []string `json:"ids"`
@@ -197,11 +379,18 @@ func (c *Client) scheduleHistory(ctx context.Context, id string) ([]automation.O
 	if err != nil {
 		return nil, err
 	}
+	return items, c.enrichScheduleOccurrences(ctx, items)
+}
+
+func (c *Client) enrichScheduleOccurrences(ctx context.Context, items []automation.Occurrence) error {
 	entries := make([]*automation.Occurrence, 0, len(items))
 	for i := range items {
 		entries = append(entries, &items[i])
 	}
-	return items, c.scheduleNotifications(ctx, entries)
+	if err := c.scheduleNotifications(ctx, entries); err != nil {
+		return err
+	}
+	return c.enrichOccurrenceApprovals(ctx, entries)
 }
 
 func (c *Client) scheduleList(ctx context.Context) ([]automation.Schedule, error) {
@@ -213,5 +402,16 @@ func (c *Client) scheduleList(ctx context.Context) ([]automation.Schedule, error
 	for i := range items {
 		entries = append(entries, items[i].Last)
 	}
-	return items, c.scheduleNotifications(ctx, entries)
+	if err := c.scheduleNotifications(ctx, entries); err != nil {
+		return nil, err
+	}
+	return items, c.enrichOccurrenceApprovals(ctx, entries)
+}
+
+func (c *Client) scheduleInbox(ctx context.Context, limit int) ([]automation.Occurrence, map[string]int, error) {
+	items, counts, err := c.scheduler.Inbox(ctx, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return items, counts, c.enrichScheduleOccurrences(ctx, items)
 }

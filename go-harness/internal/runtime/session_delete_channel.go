@@ -68,15 +68,33 @@ USING(instance,account,conversation,sender,workspace) WHERE t.instance=? AND t.a
 	if _, err = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET history_deleted=1,text='',reply='',offered_confirmation='',confirmation_sent_ms=0,context='',client_id='',conversation='',sender='',workspace='',created_ms=0`+pluginScope, scope...); err != nil {
 		return err
 	}
-	// A pull adapter can still own the same session after the plugin is cleared.
-	if err = tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM harness_channel_messages WHERE session_id=? AND history_deleted=0
-UNION ALL SELECT 1 FROM harness_channel_threads WHERE session_id=?)`, id, id).Scan(&h.releaseLocal); err != nil || !h.releaseLocal {
+	// A Bot bridge borrows its topic. Keep that evidence even in a cleared
+	// message, across retries, unbinding and eviction from the limited history.
+	var shared bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_channel_messages WHERE session_id=? AND (history_deleted=0 OR bot_bridged=1)
+UNION ALL SELECT 1 FROM harness_channel_threads WHERE session_id=?)`, id, id).Scan(&shared); err != nil || shared {
 		return err
+	}
+	// Check raw references in this transaction: resolving the visible home
+	// would hide topics with an unmarked channel row. Unreadable metadata
+	// cannot establish exclusive channel ownership either.
+	home, err := readHomeTx(ctx, tx)
+	if err != nil || home.State != "" || home.MainSessionID == id {
+		return err
+	}
+	for _, past := range home.PastSessions {
+		if past.SessionID == id {
+			return nil
+		}
 	}
 	// A channel can deliver the result of a separately owned scheduled run.
 	var hasSchedules bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_schedule_occurrences')`).Scan(&hasSchedules); err != nil || !hasSchedules {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_schedule_occurrences')`).Scan(&hasSchedules); err != nil {
 		return err
+	}
+	if !hasSchedules {
+		h.releaseLocal = true
+		return nil
 	}
 	return tx.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE session_id=?)`, id).Scan(&h.releaseLocal)
 }

@@ -2307,6 +2307,9 @@ impl Waku {
         self.reveal_right_panel_tab(index);
         self.request_active_terminal_focus();
         self.request_active_browser_focus();
+        if self.right_panel_visible {
+            self.task_panel_changed(cx);
+        }
         self.set_right_panel_visible(true, cx);
         cx.notify();
     }
@@ -2425,6 +2428,7 @@ impl Waku {
         if let Some(browser_id) = self.right_panel_surfaces[index].browser_id() {
             self.right_panel_browsers.remove(&browser_id);
         }
+        let was_active = self.right_panel_active_surface == Some(index);
         self.right_panel_surfaces.remove(index);
         self.prune_right_panel_file_editors();
         self.right_panel_active_surface = if self.right_panel_surfaces.is_empty() {
@@ -2441,6 +2445,9 @@ impl Waku {
             self.reveal_right_panel_tab(active);
             self.request_active_terminal_focus();
             self.request_active_browser_focus();
+            if was_active {
+                self.task_panel_changed(cx);
+            }
         } else {
             self.right_panel_pending_tab_reveal = None;
             self.right_panel_pending_terminal_focus = None;
@@ -2834,9 +2841,13 @@ impl Waku {
                     .on_click(move |_, _, cx| {
                         let _ = activate_weak.update(cx, |this, cx| {
                             this.published_request = None;
+                            let changed = this.right_panel_active_surface != Some(index);
                             this.right_panel_active_surface = Some(index);
                             this.reveal_right_panel_tab(index);
                             this.request_active_terminal_focus();
+                            if changed {
+                                this.task_panel_changed(cx);
+                            }
                             cx.notify();
                         });
                     }),

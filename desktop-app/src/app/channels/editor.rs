@@ -385,7 +385,11 @@ impl Waku {
         if !authenticated || enabled {
             card = card.child(self.render_channel_signin(&item, theme, compact, cx));
         }
-        card.child(self.render_channel_permissions(&item, theme, cx))
+        card = card.child(self.render_channel_permissions(&item, theme, cx));
+        if item["bound"] == true && item["legacy_policy"] != true {
+            card = card.child(self.render_channel_bot_bridge(&item, theme, cx));
+        }
+        card
     }
 
     fn channel_field(&self, index: usize, field: &Value, theme: Theme) -> Div {
@@ -792,5 +796,136 @@ impl Waku {
             "deerflow.channels.hint"
         };
         access.child(hint(theme, crate::i18n::label(help)))
+    }
+
+    fn render_channel_bot_bridge(
+        &self,
+        item: &Value,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let s = &self.channel_settings;
+        let dirty = self.channel_has_draft(cx);
+        let disabled = s.busy() || dirty || s.login_pending();
+        let bridge = &item["bot_binding"];
+        let bound = bridge["bound"] == true;
+        let push_approvals = bridge["push_approvals"].as_bool().unwrap_or(true);
+        let push_failures = bridge["push_failures"].as_bool().unwrap_or(true);
+        let allow_new_topic = bridge["allow_new_topic"].as_bool().unwrap_or(true);
+
+        let mut body = section(theme)
+            .child(heading(crate::i18n::label("bot.channel_bridge_title")))
+            .child(
+                line().child(df_button(
+                    "channel-bot-bridge-toggle",
+                    line()
+                        .when(bound, |d| {
+                            d.child(icon("icons/check.svg", 12., theme.accent))
+                        })
+                        .child(crate::i18n::label("bot.channel_bridge_toggle")),
+                    disabled,
+                    bound,
+                    theme,
+                    cx,
+                    move |this, _, cx| {
+                        let instance = this.channel_settings.selected.clone();
+                        let op = if bound {
+                            json!({"operation": "personal.channel.unbind", "instance": instance})
+                        } else {
+                            json!({
+                                "operation": "personal.channel.bind",
+                                "instance": instance,
+                                "push_approvals": true,
+                                "push_failures": true,
+                                "allow_new_topic": true,
+                            })
+                        };
+                        this.channel_request(op, cx);
+                    },
+                )),
+            );
+
+        if bound {
+            body = body.child(
+                line()
+                    .child(df_button(
+                        "channel-bot-push-approvals",
+                        line()
+                            .when(push_approvals, |d| {
+                                d.child(icon("icons/check.svg", 12., theme.accent))
+                            })
+                            .child(crate::i18n::label("bot.channel_push_approvals")),
+                        disabled,
+                        push_approvals,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.channel_request(
+                                json!({
+                                    "operation": "personal.channel.bind",
+                                    "instance": this.channel_settings.selected.clone(),
+                                    "push_approvals": !push_approvals,
+                                    "push_failures": push_failures,
+                                    "allow_new_topic": allow_new_topic,
+                                }),
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(df_button(
+                        "channel-bot-push-failures",
+                        line()
+                            .when(push_failures, |d| {
+                                d.child(icon("icons/check.svg", 12., theme.accent))
+                            })
+                            .child(crate::i18n::label("bot.channel_push_failures")),
+                        disabled,
+                        push_failures,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.channel_request(
+                                json!({
+                                    "operation": "personal.channel.bind",
+                                    "instance": this.channel_settings.selected.clone(),
+                                    "push_approvals": push_approvals,
+                                    "push_failures": !push_failures,
+                                    "allow_new_topic": allow_new_topic,
+                                }),
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(df_button(
+                        "channel-bot-allow-new-topic",
+                        line()
+                            .when(allow_new_topic, |d| {
+                                d.child(icon("icons/check.svg", 12., theme.accent))
+                            })
+                            .child(crate::i18n::label("bot.channel_allow_new_topic")),
+                        disabled,
+                        allow_new_topic,
+                        theme,
+                        cx,
+                        move |this, _, cx| {
+                            this.channel_request(
+                                json!({
+                                    "operation": "personal.channel.bind",
+                                    "instance": this.channel_settings.selected.clone(),
+                                    "push_approvals": push_approvals,
+                                    "push_failures": push_failures,
+                                    "allow_new_topic": !allow_new_topic,
+                                }),
+                                cx,
+                            );
+                        },
+                    )),
+            );
+        }
+
+        body.child(hint(
+            theme,
+            crate::i18n::label("bot.channel_bridge_hint"),
+        ))
     }
 }

@@ -124,7 +124,9 @@ const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_WORK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const BACKGROUND_WORK_TICK_INTERVAL: Duration = Duration::from_secs(1);
-const SCHEDULE_NOTIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(3);
+// Safety-net fallback poll; live schedule completions arrive via DFACP/1 WATCH
+// and runtime status_changed push events.
+const SCHEDULE_NOTIFICATION_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const STREAM_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 /// Zed keeps status toasts on screen for ten seconds, pausing the countdown
 /// while the pointer is over the toast so a long message remains readable.
@@ -1368,6 +1370,8 @@ pub struct Waku {
     event_wake_tx: smol::channel::Sender<()>,
     task_state_sync_tx: Sender<Result<RemoteTaskStateSnapshot, String>>,
     task_state_sync_events: Receiver<Result<RemoteTaskStateSnapshot, String>>,
+    schedule_event_tx: Sender<serde_json::Value>,
+    schedule_events: Receiver<serde_json::Value>,
     local_recovery_notice_visible: bool,
     local_action_notice: Option<(Uuid, &'static str)>,
     retry_local_draft_save: bool,
@@ -2059,6 +2063,7 @@ impl Waku {
         // Launch discovery and synchronization once there is a view to notify.
         entity.update(cx, |this, cx| {
             this.restart_task_state_sync();
+            this.restart_schedule_event_sync();
             this.auto_start_deerflow(cx);
             if this.daemon.is_remote() {
                 this.refresh_bot(cx);
@@ -2321,6 +2326,7 @@ impl Waku {
         let (computer_permission_tx, computer_permission_events) = unbounded();
         let (event_wake_tx, event_wake_events) = smol::channel::bounded(1);
         let (task_state_sync_tx, task_state_sync_events) = unbounded();
+        let (schedule_event_tx, schedule_events) = unbounded();
         #[cfg(target_os = "macos")]
         if crate::computer_use::is_available() {
             let computer_permission_tx = computer_permission_tx.clone();
@@ -2923,6 +2929,7 @@ impl Waku {
                     if this
                         .update(cx, |this, cx| {
                             this.update_local_recovery_notice(cx);
+                            this.expire_deerflow_requests(cx);
                             this.maybe_refresh_background_work(cx);
                         })
                         .is_err()
@@ -3091,6 +3098,8 @@ impl Waku {
                 event_wake_tx,
                 task_state_sync_tx,
                 task_state_sync_events,
+                schedule_event_tx,
+                schedule_events,
                 local_recovery_notice_visible: false,
                 local_action_notice: None,
                 retry_local_draft_save: false,

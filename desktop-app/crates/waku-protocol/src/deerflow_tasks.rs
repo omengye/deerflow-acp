@@ -15,6 +15,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub status_updates: bool,
     pub cancel: bool,
+    #[serde(default)]
+    pub steer_task: bool,
     pub permission: bool,
     pub resume: bool,
     pub resource_authorize: bool,
@@ -84,6 +86,12 @@ pub enum Action {
         node_id: String,
         scope: CancelScope,
         expected_version: u64,
+    },
+    SteerTask {
+        task_id: String,
+        expected_version: u64,
+        request_id: String,
+        text: String,
     },
     BackgroundGet {
         task_id: String,
@@ -451,12 +459,28 @@ pub struct ExecutionReference {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSteeringRecord {
+    pub sequence: i64,
+    pub request_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub root_budget_id: String,
+    pub task_id: String,
+    pub text: String,
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum Response {
     Budget(SessionBudget),
     Receipts(ReceiptPage),
     Page(Page),
     Node(Node),
+    Steer(BackgroundSteeringRecord),
     Background(BackgroundDetail),
     Permission(Value),
     Execution(Execution),
@@ -521,6 +545,9 @@ pub struct StatusChange {
     pub tree: bool,
     pub execution: bool,
     pub budget: bool,
+    /// Older servers do not distinguish overview changes from ordinary usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -570,9 +597,12 @@ mod tests {
         assert_eq!(serde_json::to_value(&event).unwrap(), legacy);
         let Event::Invalidated { status, .. } = &mut event else { panic!() };
         assert!(status.is_none());
-        *status = Some(StatusChange { revision: 2, tree: true, execution: false, budget: false });
+        *status = Some(StatusChange { revision: 2, tree: true, execution: false, budget: false, overview: Some(false) });
         let mut scoped = serde_json::to_value(event).unwrap();
-        assert_eq!(scoped.as_object_mut().unwrap().remove("status").unwrap()["revision"], 2);
+        let mut payload = scoped.as_object_mut().unwrap().remove("status").unwrap();
+        assert_eq!(payload["revision"], 2);
+        assert_eq!(payload.as_object_mut().unwrap().remove("overview").unwrap(), false);
+        assert!(serde_json::from_value::<StatusChange>(payload).unwrap().overview.is_none());
         assert_eq!(scoped, legacy);
     }
 

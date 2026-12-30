@@ -86,12 +86,19 @@ impl Home {
 
 fn import_target(native: String, entry: &Value) -> Option<(ProviderSessionSummary, RuntimeMode)> {
     let mode = RuntimeMode::from_deerflow_approval(entry["approval_mode"].as_str()?)?;
+    let time = |key: &str| {
+        entry[key]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|t| u64::try_from(t.timestamp()).ok())
+            .unwrap_or_default()
+    };
     let summary = ProviderSessionSummary {
         cursor: ProviderResumeCursor::DeerFlow { session_id: native },
         cwd: PathBuf::from(entry["cwd"].as_str().filter(|s| !s.is_empty())?),
         title: entry["title"].as_str().unwrap_or_default().to_owned(),
-        created_at: 0,
-        updated_at: 0,
+        created_at: time("created_at"),
+        updated_at: time("updated_at"),
     };
     Some((summary, mode))
 }
@@ -107,13 +114,49 @@ fn native_id(session: &AgentSession) -> Option<&str> {
     }
 }
 
+// Older builds could import the same Bot more than once. Keep all local
+// history, and always prefer a copy that already holds a live ACP runtime (so
+// switching never opens a second competing connection to the same native
+// session), followed by the currently selected copy and the most recently used.
+pub(super) fn preferred_native_session(
+    sessions: &[AgentSession],
+    native: &str,
+    active_runtimes: &HashSet<Uuid>,
+    selected_session: Option<Uuid>,
+) -> Option<Uuid> {
+    sessions
+        .iter()
+        .filter(|s| native_id(s) == Some(native))
+        .max_by_key(|s| {
+            (
+                active_runtimes.contains(&s.id),
+                selected_session == Some(s.id),
+                s.is_busy(),
+                s.last_reply_at.unwrap_or(0),
+                s.updated_at,
+                s.id,
+            )
+        })
+        .map(|s| s.id)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BotPrefs {
+    loaded: bool,
+    revision: u64,
+    brief_summary: bool,
+    busy_side_reply: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Bot {
     today: today::Today,
     home: Option<Home>,
+    prefs: BotPrefs,
     draft_parked: bool,
     pub(super) opening: bool,
     pub(super) draft: Option<Uuid>,
+    pub(super) pending_followup_draft: Option<String>,
     writing: bool,
     request: u64,
     navigation: u64,
@@ -123,6 +166,10 @@ pub(super) struct Bot {
 impl Bot {
     pub(super) fn available(&self) -> bool {
         self.home.is_some()
+    }
+
+    pub(super) fn active_native_session_id(&self) -> Option<&str> {
+        self.home.as_ref().and_then(|h| h.native.as_deref())
     }
 
     pub(super) fn matches(&self, session: &AgentSession) -> bool {
@@ -208,17 +255,13 @@ impl Waku {
     }
 
     pub(super) fn bot_session(&self) -> Option<Uuid> {
-        self.bot.home.as_ref()?.native.as_ref()?;
-        self.state
-            .sessions
-            .iter()
-            .find(|s| self.bot.matches(s))
-            .map(|s| s.id)
+        self.session_for_native(self.bot.home.as_ref()?.native.as_deref()?)
     }
 
     pub(super) fn refresh_bot(&mut self, cx: &mut Context<Self>) {
         if !self.bot.opening && !self.bot.writing && !self.daemon.local_transport_unavailable() {
             self.bot_request(Action::Refresh, cx);
+            self.refresh_bot_prefs(cx);
         }
     }
 
@@ -231,9 +274,11 @@ impl Waku {
         }
         self.bot.leave();
         self.bot.today = today::Today::default();
+        self.bot.prefs = BotPrefs::default();
         self.bot.request += 1;
         self.bot.writing = false;
         self.bot.home = None;
+        self.bot.pending_followup_draft = None;
     }
 
     pub(super) fn bot_reconnected(&mut self, connection: Uuid, cx: &mut Context<Self>) {
@@ -258,12 +303,24 @@ impl Waku {
             .filter(|_| !self.bot.draft_parked && self.bot.home.is_some())
         {
             self.goto_bot(id, cx);
+            self.apply_pending_bot_followup(id, window, cx);
             window.focus(&self.composer_focus(cx), cx);
             return;
         }
         self.bot.opening = true;
         self.bot_request(Action::Open(window.window_handle()), cx);
         cx.notify();
+    }
+
+    fn apply_pending_bot_followup(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.bot.pending_followup_draft.take() {
+            self.add_bot_instruction(id, &draft, window, cx);
+        }
     }
 
     fn goto_bot(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -503,8 +560,14 @@ impl Waku {
                         if let Some(id) = this.bot_session() {
                             this.goto_bot(id, cx);
                             this.open_today_summary(cx);
-                            let _ = handle.update(cx, |_, window, cx| {
-                                window.focus(&this.composer_focus(cx), cx)
+                            let weak = cx.entity().downgrade();
+                            cx.defer(move |cx| {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.apply_pending_bot_followup(id, window, cx);
+                                        window.focus(&this.composer_focus(cx), cx);
+                                    });
+                                });
                             });
                         } else if let Some(native) = home.native {
                             this.import_bot(native, &home.session, handle, None, cx);
@@ -585,6 +648,7 @@ impl Waku {
                     } else if this.bot_session() == Some(id) {
                         this.open_today_summary(cx);
                     }
+                    this.apply_pending_bot_followup(id, window, cx);
                     cx.notify();
                 });
             });
@@ -594,12 +658,19 @@ impl Waku {
 }
 
 impl Waku {
-    fn session_for_native(&self, native: &str) -> Option<Uuid> {
-        self.state
-            .sessions
-            .iter()
-            .find(|s| native_id(s) == Some(native))
-            .map(|s| s.id)
+    pub(super) fn session_for_native(&self, native: &str) -> Option<Uuid> {
+        let active: HashSet<Uuid> = self
+            .runtimes
+            .keys()
+            .copied()
+            .chain(self.idle_runtime_starts.iter().copied())
+            .collect();
+        preferred_native_session(
+            &self.state.sessions,
+            native,
+            &active,
+            self.state.selected_session,
+        )
     }
 
     pub(super) fn bot_history_items(&self, query: &str) -> Vec<(String, String, String, u64)> {
@@ -1185,6 +1256,8 @@ impl Waku {
         let theme = Theme::current(cx);
         let w = cx.entity().downgrade();
         let entity_notify_enabled = self.bot.today.system_notifications_enabled();
+        let brief_summary_enabled = self.bot.prefs.brief_summary;
+        let busy_side_reply_enabled = self.bot.prefs.busy_side_reply;
         let can_return = self.editable_bot_draft() == Some(id)
             && self
                 .bot
@@ -1207,8 +1280,15 @@ impl Waku {
             &self.menu_handle("bot-actions", cx).with_tab_trigger(),
             MenuAlign::BelowRight,
             move |_| {
-                let (info, new, history, delegate, notify) =
-                    (w.clone(), w.clone(), w.clone(), w.clone(), w.clone());
+                let (info, new, history, delegate, notify, summary_cb, busy_cb) = (
+                    w.clone(),
+                    w.clone(),
+                    w.clone(),
+                    w.clone(),
+                    w.clone(),
+                    w.clone(),
+                    w.clone(),
+                );
                 let mut items = vec![
                     MenuItem::new(tr!("bot.topic"), move |window, cx| {
                         let _ = new.update(cx, |this, cx| this.new_topic(window, cx));
@@ -1227,6 +1307,28 @@ impl Waku {
                         let _ = info.update(cx, |this, cx| this.bot_info(id, window, cx));
                     }),
                     MenuItem::Separator,
+                    MenuItem::new(
+                        if brief_summary_enabled {
+                            tr!("bot.completion_summary_off")
+                        } else {
+                            tr!("bot.completion_summary_on")
+                        },
+                        move |_, cx| {
+                            let _ = summary_cb
+                                .update(cx, |this, cx| this.toggle_bot_completion_report(cx));
+                        },
+                    ),
+                    MenuItem::new(
+                        if busy_side_reply_enabled {
+                            tr!("bot.busy_side_reply_off")
+                        } else {
+                            tr!("bot.busy_side_reply_on")
+                        },
+                        move |_, cx| {
+                            let _ =
+                                busy_cb.update(cx, |this, cx| this.toggle_bot_busy_side_reply(cx));
+                        },
+                    ),
                     MenuItem::new(
                         if entity_notify_enabled {
                             tr!("bot.os_notify_off")
@@ -1260,6 +1362,123 @@ impl Waku {
         }
         self.bot.draft_parked = true;
         self.open_bot(window, cx);
+    }
+
+    pub(super) fn refresh_bot_prefs(&mut self, cx: &mut Context<Self>) {
+        if self.daemon.local_transport_unavailable() {
+            return;
+        }
+        let client = self.daemon.client();
+        let connection = client.connection_id();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move {
+                    manage(&client, json!({"operation": "personal.prefs.get"}))
+                })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if connection != this.daemon.client().connection_id() || reply["ok"] != true {
+                    return;
+                }
+                let data = &reply["data"];
+                this.bot.prefs = BotPrefs {
+                    loaded: true,
+                    revision: data["revision"].as_u64().unwrap_or(0),
+                    brief_summary: data["completion_report"] == "brief_summary",
+                    busy_side_reply: data["busy_side_reply"] == true,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_bot_completion_report(&mut self, cx: &mut Context<Self>) {
+        let next = if self.bot.prefs.brief_summary {
+            "card_only"
+        } else {
+            "brief_summary"
+        };
+        let payload = json!({
+            "operation": "personal.prefs.set",
+            "completion_report": next,
+        });
+        let client = self.daemon.client();
+        let connection = client.connection_id();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { manage(&client, payload) })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if connection != this.daemon.client().connection_id() {
+                    return;
+                }
+                if reply["ok"] == true {
+                    let data = &reply["data"];
+                    this.bot.prefs = BotPrefs {
+                        loaded: true,
+                        revision: data["revision"].as_u64().unwrap_or(0),
+                        brief_summary: data["completion_report"] == "brief_summary",
+                        busy_side_reply: data["busy_side_reply"] == true,
+                    };
+                    let msg = if this.bot.prefs.brief_summary {
+                        tr!("bot.completion_summary_enabled")
+                    } else {
+                        tr!("bot.completion_summary_disabled")
+                    };
+                    this.show_toast(msg);
+                } else {
+                    this.show_toast(tr!("bot.conflict"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_bot_busy_side_reply(&mut self, cx: &mut Context<Self>) {
+        let next = !self.bot.prefs.busy_side_reply;
+        let payload = json!({
+            "operation": "personal.prefs.set",
+            "busy_side_reply": next,
+        });
+        let client = self.daemon.client();
+        let connection = client.connection_id();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { manage(&client, payload) })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if connection != this.daemon.client().connection_id() {
+                    return;
+                }
+                if reply["ok"] == true {
+                    let data = &reply["data"];
+                    this.bot.prefs = BotPrefs {
+                        loaded: true,
+                        revision: data["revision"].as_u64().unwrap_or(0),
+                        brief_summary: data["completion_report"] == "brief_summary",
+                        busy_side_reply: data["busy_side_reply"] == true,
+                    };
+                    let msg = if this.bot.prefs.busy_side_reply {
+                        tr!("bot.busy_side_reply_enabled")
+                    } else {
+                        tr!("bot.busy_side_reply_disabled")
+                    };
+                    this.show_toast(msg);
+                } else {
+                    this.show_toast(tr!("bot.conflict"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_history_actions(&self, id: Uuid, cx: &mut Context<Self>) -> Div {

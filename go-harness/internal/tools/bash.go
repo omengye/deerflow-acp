@@ -31,6 +31,9 @@ func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, 
 	if o.taskOwned {
 		desc = "Run a shell command in this worker's workspace using the configured " + string(provider) + " provider. Put the shell text in command. On Windows PowerShell use PowerShell syntax. Returns bounded stdout/stderr and exit code."
 	}
+	if provider == harness.SandboxPowerShell {
+		desc += " Prefer read_file, grep, glob, and ls for reading, searching, or listing workspace files (including .d.ts declarations, source files, and logs) instead of Get-Content, Select-String, or Get-ChildItem. Prefer write_file, edit_file, or str_replace for editing workspace scripts rather than piping inline code (@'...'@ | node, python -, eval()) or modifying and running a script in one call."
+	}
 	if backend == nil {
 		return nil, errors.New("command backend is required")
 	}

@@ -117,6 +117,7 @@ impl State {
             message: text.into(),
             reason: value["reason"].as_str().unwrap_or_default().into(),
             reply,
+            queue_followup: value["queueFollowup"] == true,
         }));
     }
 }
@@ -200,6 +201,7 @@ pub(super) fn submit(
                 message: text,
                 reason: "The current run is no longer available for intervention.".into(),
                 reply: None,
+                queue_followup: false,
             }));
             return;
         }
@@ -211,6 +213,7 @@ pub(super) fn submit(
         message: text.clone(),
         reason: String::new(),
         reply: None,
+        queue_followup: false,
     };
     let _ = events.send(DriverEvent::SteeringUpdated(pending.clone()));
     // Refresh the same run, never ask for whichever run is newest. Permission
@@ -386,6 +389,49 @@ mod tests {
         };
         assert_eq!(update.reply.unwrap().id, answer);
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn side_reply_and_queued_ack_fields_survive_receive() {
+        let mut state = State::new("session");
+        let (events, received) = crossbeam_channel::unbounded();
+
+        let side_reply_id = uuid::Uuid::new_v4();
+        let side_record = json!({
+            "sessionId": "session",
+            "runId": "run-1",
+            "requestId": uuid::Uuid::new_v4(),
+            "status": "answered",
+            "text": "HTTP 418 是什么？",
+            "reply": { "id": side_reply_id.simple().to_string(), "text": "I'm a teapot", "kind": "side_reply" }
+        });
+        state.receive(&side_record, &events);
+        let DriverEvent::SteeringUpdated(side) = received.try_recv().unwrap() else {
+            panic!("expected side reply");
+        };
+        assert!(!side.queue_followup);
+        let side_reply = side.reply.unwrap();
+        assert_eq!(side_reply.id, side_reply_id);
+        assert_eq!(side_reply.kind, "side_reply");
+
+        let queued_reply_id = uuid::Uuid::new_v4();
+        let queued_record = json!({
+            "sessionId": "session",
+            "runId": "run-1",
+            "requestId": uuid::Uuid::new_v4(),
+            "status": "answered",
+            "text": "顺便帮我整理发布日志",
+            "queueFollowup": true,
+            "reply": { "id": queued_reply_id.simple().to_string(), "text": "已排队，当前完成后继续。", "kind": "queued_ack" }
+        });
+        state.receive(&queued_record, &events);
+        let DriverEvent::SteeringUpdated(queued) = received.try_recv().unwrap() else {
+            panic!("expected queued ack");
+        };
+        assert!(queued.queue_followup);
+        let queued_reply = queued.reply.unwrap();
+        assert_eq!(queued_reply.id, queued_reply_id);
+        assert_eq!(queued_reply.kind, "queued_ack");
     }
 
     fn live_stream() -> Arc<Mutex<AcpStreamState>> {

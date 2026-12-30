@@ -89,8 +89,12 @@ type ToolReceipt struct {
 	State            ReceiptState `json:"state"`
 	Result           []Content    `json:"result,omitempty"`
 	ResultTruncated  bool         `json:"resultTruncated,omitempty"`
-	Error            string       `json:"error,omitempty"`
-	FailureCode      string       `json:"failureCode,omitempty"`
+	// Only a complete, unmasked native read can supply script evidence.
+	ReadVersion string `json:"readVersion,omitempty"`
+	// A native edit can advance an already established script version.
+	EditVersion string `json:"editVersion,omitempty"`
+	Error       string `json:"error,omitempty"`
+	FailureCode string `json:"failureCode,omitempty"`
 	// AgentRecoverable means the host routed this failure into agent recovery.
 	// It does not certify the effects or prove that a model consumed the result.
 	AgentRecoverable bool           `json:"agentRecoverable,omitempty"`

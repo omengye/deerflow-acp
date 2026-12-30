@@ -429,15 +429,20 @@ func (s *BackgroundExecutionStore) CheckParentPolicyTx(ctx context.Context, tx *
 	if _, err := validateBackgroundSpec(binding, spec); err != nil {
 		return err
 	}
-	var cwd, model, mode, approval string
-	var version int64
-	var subagents bool
-	err := tx.QueryRowContext(ctx, `SELECT s.cwd,s.model,s.mode,c.approval_mode,c.subagents,c.version FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, binding.ParentSessionID).Scan(&cwd, &model, &mode, &approval, &subagents, &version)
+	current, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, binding.ParentSessionID))
 	if err != nil {
 		return err
 	}
 	parent := spec.Parent
-	if cwd != parent.CWD || model != parent.Model || mode != parent.Mode || approval != parent.ApprovalMode || version != parent.ConfigVersion || subagents != parent.Subagents || !subagents {
+	if !current.Subagents || current.Subagents != parent.Subagents || current.CWD != parent.CWD ||
+		current.Model != parent.Model || current.Mode != parent.Mode || current.ConfigVersion != parent.ConfigVersion {
+		return harness.ErrPermissionDenied
+	}
+	if parent.BotChannel != nil {
+		if !matchesExecutionConfig(current, parent) {
+			return harness.ErrPermissionDenied
+		}
+	} else if current.ApprovalMode != parent.ApprovalMode {
 		return harness.ErrPermissionDenied
 	}
 	if spec.Version >= 5 && spec.ParentInvocationID != "" {

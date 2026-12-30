@@ -61,6 +61,7 @@ type DesktopDelivery struct {
 	ScheduleName    string `json:"schedule_name"`
 	Workspace       string `json:"workspace"`
 	SourceSessionID string `json:"source_session_id,omitempty"`
+	TargetRoute     string `json:"target_route,omitempty"`
 	RunSessionID    string `json:"run_session_id,omitempty"`
 	Status          string `json:"status"`
 	Trigger         string `json:"trigger,omitempty"`
@@ -178,7 +179,8 @@ func EnqueueDesktopNotificationTx(ctx context.Context, tx *sql.Tx, spec automati
 		sourceJSON = string(raw)
 	}
 	now := time.Now().UnixMilli()
-	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,delivery_mode,notify_source,delivery_updated_ms,kind,occurrence_id,schedule_id) VALUES('desktop',?,?,?,?,?,'','ready',?,?,?,?,?,'pull',?,?,'schedule',?,?)`,
+	_, err = tx.ExecContext(ctx, `INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,created_ms,delivery_mode,notify_source,delivery_updated_ms,kind,occurrence_id,schedule_id) VALUES('desktop',?,?,?,?,?,'','ready',?,?,?,?,?,'pull',?,?,'schedule',?,?)
+ON CONFLICT(instance,account,id) DO UPDATE SET status='ready',reply=excluded.reply,context=excluded.context,session_id=excluded.session_id,delivery_updated_ms=excluded.delivery_updated_ms`,
 		account, "schedule-"+occ.ID, conversation, sender, string(metaJSON), boundedText(automation.NotificationText(spec, occ)), occ.Outcome.SessionID, "df-schedule-"+occ.ID, spec.Workspace, now, sourceJSON, now, occ.ID, occ.ScheduleID)
 	return err
 }
@@ -206,7 +208,14 @@ ORDER BY m.created_ms,m.rowid LIMIT ?`, limit)
 		if err = rows.Scan(&v.ID, &v.ScheduleID, &v.Workspace, &conversation, &v.RunSessionID, &metaRaw, &v.Text, &v.DeliveryStatus, &v.CreatedMS); err != nil {
 			return nil, err
 		}
-		if conversation != "desktop" {
+		switch conversation {
+		case "bot_current":
+			v.TargetRoute = "bot_current"
+			v.SourceSessionID = "bot_current"
+		case "", "desktop":
+			v.TargetRoute = "desktop"
+		default:
+			v.TargetRoute = "origin"
 			v.SourceSessionID = conversation
 		}
 		if metaRaw != "" {

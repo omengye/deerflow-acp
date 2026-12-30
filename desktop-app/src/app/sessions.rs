@@ -292,6 +292,7 @@ impl Waku {
             self.bot_entered_main_session();
         }
         self.activate_today_target(session_id, cx);
+        signal_event_pump(&self.event_wake_tx);
         cx.notify();
     }
 
@@ -616,6 +617,7 @@ impl Waku {
             return;
         }
         self.right_panel_visible = visible;
+        self.task_panel_changed(cx);
         self.right_panel_slide = self.begin_panel_slide(self.right_panel_rendered_width, cx);
         self.persist_panel_layout();
         cx.notify();

@@ -15,6 +15,12 @@ type DocumentAccess struct {
 	Write bool
 }
 
+type shellDocRef struct {
+	path  string
+	dir   string
+	write bool
+}
+
 func (a DocumentAccess) Outside(cwd string) bool {
 	if a.Path == "/mnt/acp-workspace" || strings.HasPrefix(a.Path, "/mnt/acp-workspace/") {
 		return false
@@ -59,6 +65,17 @@ func shellTool(name string) bool {
 }
 
 func (p PermissionRequest) DocumentAccesses() []DocumentAccess {
+	return p.documentAccesses(false, "")
+}
+
+// DocumentAccessesIn resolves relative parent-traversal operands against
+// tracked literal working directories when each directory component is verified
+// as a real non-symlink directory under cwd.
+func (p PermissionRequest) DocumentAccessesIn(cwd string) []DocumentAccess {
+	return p.documentAccesses(false, cwd)
+}
+
+func (p PermissionRequest) documentAccesses(includeAliases bool, cwd string) []DocumentAccess {
 	if !p.TrustedBuiltin || p.MCPServer != "" || p.ExternalACPParentID != "" {
 		return nil
 	}
@@ -71,25 +88,62 @@ func (p PermissionRequest) DocumentAccesses() []DocumentAccess {
 		}
 	} else if shellTool(p.ToolName) {
 		if cmd, _, ok := permissionArguments(p); ok && cmd != "" {
-			refs, _ := shellDocuments(cmd)
+			refs, _ := shellDocumentAccesses(cmd, includeAliases, cwd)
 			return refs
 		}
 	}
 	return nil
 }
 
-// Recognize literal operands, quoted paths with spaces, pipelines, command
-// separators and redirections in the two host shells. Unresolved file
-// operands require review. This does not try to execute a shell parser.
-var documentTokens = regexp.MustCompile(`"[^"\r\n]*"|'[^'\r\n]*'|>>?|<|[;|&\n]|[^\s;"'|&<>]+`)
-
 func shellDocuments(cmd string) ([]DocumentAccess, bool) {
+	return shellDocumentAccesses(cmd, false, "")
+}
+
+func shellDocumentAccesses(cmd string, includeAliases bool, cwd string) ([]DocumentAccess, bool) {
 	// The validated bootstrap also understands WriteAllText and the exact
 	// stderr merge before Out-File. Preserve both targets for file rules.
 	if probe, ok := parseEgoProbe(cmd); ok {
 		return probe.writes, false
 	}
-	return parseShellDocuments(cmd, 0)
+	rawRefs, uncertain := parseShellDocRefs(ShellReviewText(cmd), 0)
+	return materializeDocRefs(rawRefs, includeAliases, cwd), uncertain
+}
+
+func parseShellDocuments(cmd string, depth int, includeAliases bool) ([]DocumentAccess, bool) {
+	rawRefs, uncertain := parseShellDocRefs(cmd, depth)
+	return materializeDocRefs(rawRefs, includeAliases, ""), uncertain
+}
+
+func materializeDocRefs(rawRefs []shellDocRef, includeAliases bool, cwd string) []DocumentAccess {
+	if len(rawRefs) == 0 {
+		return nil
+	}
+	refs := make([]DocumentAccess, 0, len(rawRefs))
+	for _, r := range rawRefs {
+		slash := strings.ReplaceAll(r.path, `\`, "/")
+		hasParent := !filepath.IsAbs(r.path) && !filepath.IsLocal(slash)
+		if hasParent && r.dir != "" {
+			resolved := filepath.ToSlash(filepath.Clean(filepath.Join(r.dir, slash)))
+			if filepath.IsLocal(resolved) && resolved != "." {
+				if includeAliases {
+					refs = append(refs, DocumentAccess{r.path, r.write})
+					refs = append(refs, DocumentAccess{resolved, r.write})
+					continue
+				}
+				if cwd != "" && RealDirUnder(cwd, r.dir) {
+					refs = append(refs, DocumentAccess{resolved, r.write})
+					continue
+				}
+			}
+		}
+		refs = append(refs, DocumentAccess{r.path, r.write})
+		// A failed directory change may leave the shell in the old
+		// directory. Match restrictions against both spellings.
+		if includeAliases && r.dir != "" && filepath.IsLocal(slash) {
+			refs = append(refs, DocumentAccess{filepath.Join(r.dir, r.path), r.write})
+		}
+	}
+	return refs
 }
 
 // These parameters affect whether a positional operand is a file. PowerShell
@@ -107,107 +161,222 @@ func selectStringParameter(raw string) (name, attached string) {
 	return raw, ""
 }
 
-func parseShellDocuments(cmd string, depth int) (refs []DocumentAccess, uncertain bool) {
+func stripTokenQuotes(s string) string {
+	if len(s) >= 2 && (s[0] == '\'' || s[0] == '"') && s[len(s)-1] == s[0] {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func parseShellDocRefs(cmd string, depth int) (refs []shellDocRef, uncertain bool) {
 	if depth > 2 {
 		return nil, true
 	}
-	var op string
-	var want, write, multiple, redirect, skipValue, nested, fileCommand, transfer bool
-	var positionalPattern bool
-	tokens := documentTokens.FindAllString(cmd, -1)
-	for i, raw := range tokens {
-		switch raw {
-		case ";", "|", "\n", "&":
-			if want || nested || skipValue || positionalPattern {
+	prog := ParseShell(cmd)
+	if prog.Uncertain {
+		uncertain = true
+	}
+	var dir string
+	var dirStack []string
+
+	for _, pipe := range prog.Pipelines {
+		if pipe.AfterUncertainBoundary {
+			uncertain = true
+		}
+		for _, stage := range pipe.Stages {
+			if stage.Uncertain {
 				uncertain = true
 			}
-			positionalPattern = false
-			op = ""
-			want, write, nested, fileCommand, transfer = false, false, false, false, false
-			multiple = false
-			redirect = false
-			skipValue = false
-			continue
-		case ">", "<", ">>":
-			uncertain = uncertain || skipValue || nested
-			want = true
-			write = raw != "<"
-			redirect = true
-			multiple = false
-			skipValue = false
-			continue
+			stageRefs, stageUnc := inspectDocStage(stage, depth, &dir, &dirStack)
+			refs = append(refs, stageRefs...)
+			if stageUnc {
+				uncertain = true
+			}
 		}
-		word := raw
-		if len(word) >= 2 && (word[0] == '\'' || word[0] == '"') {
-			word = word[1 : len(word)-1]
-		}
-		lower := strings.ToLower(word)
-		if nested {
-			nested = false
-			if word == "" || word == raw && strings.ContainsAny(word, "$\x60%") {
+	}
+	return refs, uncertain
+}
+
+func inspectDocStage(stage ShellCommand, depth int, dir *string, dirStack *[]string) (refs []shellDocRef, uncertain bool) {
+	// Always collect explicit file redirections on this stage.
+	appendRedirects := func() {
+		for _, r := range stage.Redirects {
+			if r.Target == nil {
 				uncertain = true
 				continue
 			}
-			if word != raw {
-				inner, dynamic := parseShellDocuments(word, depth+1)
+			word := r.Target.Value
+			if word == "" || strings.ContainsAny(word, "$\x60*?%") || strings.HasPrefix(word, "~") {
+				uncertain = true
+			} else if word != "-" && !strings.HasPrefix(word, "&") {
+				refs = append(refs, shellDocRef{path: word, dir: *dir, write: r.Write})
+			}
+		}
+	}
+
+	if stage.NameToken == nil {
+		appendRedirects()
+		return refs, uncertain
+	}
+
+	op := stage.Name
+	args := stage.Args
+
+	// Handle `env [VAR=VAL ...] child args...`: mark uncertain and still
+	// collect visible operands of the direct child command.
+	if op == "env" {
+		uncertain = true
+		idx := 0
+		for idx < len(args) {
+			a := args[idx]
+			if a.Kind == ShellTokWord && a.Quote == 0 && strings.Contains(a.Raw, "=") && !strings.HasPrefix(a.Raw, "-") {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx < len(args) && args[idx].Kind == ShellTokWord {
+			child := stage
+			tok := args[idx]
+			child.NameToken = &tok
+			child.RawName = tok.Raw
+			child.Name = normalizeCommandName(tok.Value)
+			child.Args = args[idx+1:]
+			childRefs, childUnc := inspectDocStage(child, depth, dir, dirStack)
+			refs = append(refs, childRefs...)
+			uncertain = uncertain || childUnc
+			return refs, uncertain
+		}
+		appendRedirects()
+		return refs, uncertain
+	}
+
+	switch op {
+	case "source", ".":
+		// Sourcing executes the operand in the caller's shell.
+		uncertain = true
+		appendRedirects()
+		return refs, uncertain
+	case "set-location", "cd", "chdir", "sl", "push-location", "pushd", "pop-location", "popd":
+		kind, target, _, ok := ParseDirCommand(stage)
+		if !ok {
+			uncertain = true
+			appendRedirects()
+			return refs, uncertain
+		}
+		switch kind {
+		case "pop":
+			if len(*dirStack) == 0 {
+				uncertain = true
+				break
+			}
+			*dir = (*dirStack)[len(*dirStack)-1]
+			*dirStack = (*dirStack)[:len(*dirStack)-1]
+		case "cd", "push":
+			nextDir := filepath.ToSlash(filepath.Clean(filepath.Join(*dir, target)))
+			if !filepath.IsLocal(nextDir) {
+				uncertain = true
+				break
+			}
+			if nextDir == "." {
+				nextDir = ""
+			}
+			if kind == "push" {
+				*dirStack = append(*dirStack, *dir)
+			}
+			*dir = nextDir
+		}
+		appendRedirects()
+		return refs, uncertain
+	}
+
+	var want, write, multiple, skipValue, nested, fileCommand, transfer, positionalPattern bool
+	switch op {
+	case "node":
+		// Node options are case sensitive. A direct syntax check
+		// reads its operand even though it does not run the script.
+		want = len(args) > 0 && args[0].Raw == "--check"
+		// The independent reviewer validates that the directory
+		// actually exists and is still inside the workspace.
+		uncertain = uncertain || want && *dir != ""
+	case "select-string", "sls":
+		// Pipeline input needs no file. PowerShell binds named
+		// parameters first, even when -Pattern follows a path.
+		op, multiple, write = "select-string", true, false
+		positionalPattern = true
+		for _, a := range args {
+			if a.Kind == ShellTokWord && a.Quote == 0 && strings.HasPrefix(a.Raw, "-") {
+				if param, _ := selectStringParameter(a.Raw); param == "-pattern" {
+					positionalPattern = false
+					break
+				}
+			}
+		}
+	case "get-content", "gc", "type", "cat", "head", "tail", "more", "less", "wc", "import-csv", "import-clixml", "get-filehash", "format-hex":
+		want = true
+		write = false
+		multiple = true
+	case "set-content", "sc", "add-content", "ac", "out-file", "tee", "tee-object", "export-csv", "export-clixml", "touch":
+		want = true
+		write = true
+		multiple = op == "tee" || op == "touch"
+	case "cp", "copy", "copy-item", "mv", "move", "move-item":
+		transfer = true
+		want = true
+		write = false
+		multiple = true
+	}
+	fileCommand = want || op == "select-string"
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok.Kind != ShellTokWord {
+			if tok.Kind == ShellTokBlock && !fileCommand && !nested && !skipValue {
+				continue
+			}
+			if fileCommand || nested || skipValue {
+				uncertain = true
+			}
+			continue
+		}
+		raw := tok.Raw
+		word := tok.Value
+		lower := strings.ToLower(word)
+
+		if nested {
+			nested = false
+			if word == "" || tok.Quote == 0 && strings.ContainsAny(word, "$\x60%") {
+				uncertain = true
+				continue
+			}
+			if tok.Quote != 0 {
+				inner, dynamic := parseShellDocRefs(word, depth+1)
 				refs = append(refs, inner...)
 				uncertain = uncertain || dynamic
 				continue
 			}
 			// PowerShell also accepts an unquoted command and its arguments.
-			op = ""
+			child := stage
+			child.NameToken = &tok
+			child.RawName = tok.Raw
+			child.Name = normalizeCommandName(tok.Value)
+			child.Args = args[i+1:]
+			childRefs, childUnc := inspectDocStage(child, depth, dir, dirStack)
+			refs = append(refs, childRefs...)
+			uncertain = uncertain || childUnc
+			return refs, uncertain
 		}
-		if op == "" && !redirect {
-			op = strings.TrimSuffix(lower[strings.LastIndexAny(lower, "/\\")+1:], ".exe")
-			switch op {
-			case "source", ".":
-				// Sourcing executes the operand in the caller's shell.
-				uncertain = true
-			case "env":
-				// A wrapper may change command lookup or inject another
-				// program. Still collect visible operands of a direct child.
-				uncertain = true
-				op = ""
-			case "select-string", "sls":
-				// Pipeline input needs no file. PowerShell binds named
-				// parameters first, even when -Pattern follows a path.
-				op, multiple, write = "select-string", true, false
-				positionalPattern = true
-				for _, arg := range tokens[i+1:] {
-					if arg == ";" || arg == "|" || arg == "\n" || arg == "&" {
-						break
-					}
-					if param, _ := selectStringParameter(arg); param == "-pattern" {
-						positionalPattern = false
-						break
-					}
-				}
-			case "get-content", "gc", "type", "cat", "head", "tail", "more", "less", "wc", "import-csv", "import-clixml", "get-filehash":
-				want = true
-				write = false
-				multiple = true
-			case "set-content", "sc", "add-content", "ac", "out-file", "tee", "tee-object", "export-csv", "export-clixml", "touch":
-				want = true
-				write = true
-				multiple = op == "tee" || op == "touch"
-			case "cp", "copy", "copy-item", "mv", "move", "move-item":
-				transfer = true
-				want = true
-				write = false
-				multiple = true
-			}
-			fileCommand = want || op == "select-string"
-			continue
-		}
+
 		if skipValue {
-			if raw == word && strings.HasPrefix(word, "-") {
+			if tok.Quote == 0 && strings.HasPrefix(word, "-") {
 				uncertain = true
 			}
 			skipValue = false
 			continue
 		}
-		if op == "select-string" && !redirect && raw == word && strings.HasPrefix(word, "-") {
-			param, attached := selectStringParameter(word)
+
+		if op == "select-string" && tok.Quote == 0 && strings.HasPrefix(raw, "-") {
+			param, attached := selectStringParameter(raw)
 			switch param {
 			case "-pattern":
 				skipValue = attached == ""
@@ -217,10 +386,12 @@ func parseShellDocuments(cmd string, depth int) (refs []DocumentAccess, uncertai
 				if attached == "" {
 					continue
 				}
-				word = attached
+				word = stripTokenQuotes(attached)
+				raw = "" // treat as operand below
 			}
 		}
-		if strings.HasPrefix(word, "-") && !redirect && (op != "select-string" || raw == word) {
+
+		if strings.HasPrefix(word, "-") && (op != "select-string" || tok.Quote == 0 && raw != "") {
 			switch op {
 			case "bash", "sh", "zsh":
 				nested = lower == "-c" || lower == "-lc"
@@ -253,10 +424,16 @@ func parseShellDocuments(cmd string, depth int) (refs []DocumentAccess, uncertai
 				// Named switches do not consume an operand.
 			default:
 				switch {
+				case op == "node" && raw == "--check":
+					// The next operand is the script path.
+				case (op == "get-content" || op == "gc" || op == "type" || op == "cat") && (lower == "-first" || lower == "-head"):
+					skipValue = true
 				case op == "select-string" && (lower == "-inputobject" || lower == "-context" || lower == "-culture"):
 					skipValue = true
 				case op == "select-string" && (lower == "-allmatches" || lower == "-casesensitive" || lower == "-notmatch" || lower == "-list" || lower == "-noemphasis"):
 					// Switches do not consume the next operand.
+				case op == "format-hex" && (lower == "-count" || lower == "-offset"):
+					skipValue = true
 				case (op == "head" || op == "tail") && (word == "-n" || word == "-c"):
 					skipValue = true
 				case op == "wc" && (word == "-l" || word == "-w" || word == "-c"),
@@ -268,6 +445,7 @@ func parseShellDocuments(cmd string, depth int) (refs []DocumentAccess, uncertai
 			}
 			continue
 		}
+
 		if !want && !multiple {
 			continue
 		}
@@ -278,14 +456,15 @@ func parseShellDocuments(cmd string, depth int) (refs []DocumentAccess, uncertai
 		if word == "" || strings.ContainsAny(word, "$\x60*?%") || strings.HasPrefix(word, "~") {
 			uncertain = true
 		} else if word != "-" && !strings.HasPrefix(word, "&") {
-			refs = append(refs, DocumentAccess{word, write})
+			refs = append(refs, shellDocRef{path: word, dir: *dir, write: write})
 		}
 		if transfer {
 			write = true
 		}
 		want = false
-		redirect = false
 	}
+
+	appendRedirects()
 	return refs, uncertain || want || nested || skipValue || positionalPattern
 }
 

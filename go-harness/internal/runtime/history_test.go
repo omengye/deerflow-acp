@@ -13,6 +13,26 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
+func TestHistoryTurnTimesAreBoundToOriginalRun(t *testing.T) {
+	ctx := t.Context()
+	s, req := newReviewRun(t, "time fixture")
+	for _, tc := range []struct{ status, want string }{
+		{"running", ""}, {"waiting_input", ""}, {"completed", "2026-12-29T03:02:39Z"},
+		{"cancelled", "2026-12-29T03:02:39Z"}, {"failed", "2026-12-29T03:02:39Z"},
+	} {
+		if _, err := s.Store.db.ExecContext(ctx, `UPDATE harness_runs SET status=?,created_at='2026-12-29T02:27:51Z',updated_at='2026-12-29T03:02:39Z' WHERE id=?`, tc.status, req.RunID); err != nil {
+			t.Fatal(err)
+		}
+		page, err := s.Store.HistoryPage(ctx, req.Session.ID, "", 1)
+		if err != nil || len(page.Events) != 1 {
+			t.Fatal(err, len(page.Events))
+		}
+		if e := page.Events[0]; e.Kind != "user_message" || e.ReplayStartedAt != "2026-12-29T02:27:51Z" || e.ReplayCompletedAt != tc.want {
+			t.Fatalf("%s: %q %q", tc.status, e.ReplayStartedAt, e.ReplayCompletedAt)
+		}
+	}
+}
+
 func TestHistoryPagesPinSnapshotAndSession(t *testing.T) {
 	ctx := context.Background()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "db"))

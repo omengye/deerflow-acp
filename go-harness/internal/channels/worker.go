@@ -153,7 +153,17 @@ func (m *Manager) control(ctx context.Context, i *instance, auth channelproto.Au
 	}
 	i.mu.Unlock()
 	if reply == "" {
-		out, err := m.run(ctx, session, cfg.Workspace, command, policy, func(string) error { return nil })
+		runWorkspace := cfg.Workspace
+		runPolicy := policy
+		if botTarget, ok := BotBridgeFromContext(ctx); ok {
+			if botTarget.Workspace != "" {
+				runWorkspace = botTarget.Workspace
+			}
+			if botTarget.Approval != "" {
+				runPolicy = harness.LimitApproval(runPolicy, botTarget.Approval)
+			}
+		}
+		out, err := m.run(ctx, session, runWorkspace, command, runPolicy, func(string) error { return nil })
 		reply = out.Text
 		confirmationCode = out.ConfirmationCode
 		if out.Attention != "" {

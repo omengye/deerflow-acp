@@ -240,6 +240,16 @@ func TestTodayLiveExternalPermissionAndRewoundFiltering(t *testing.T) {
 	if err != nil || len(snap3.Items) != 1 || snap3.Items[0].Group != "active" || snap3.ReminderKey != "" {
 		t.Fatalf("cleared external permission still prompting: %+v %v", snap3, err)
 	}
+
+	// The overview has no authority to display raw output from the child.
+	exec(`UPDATE eino_background_tasks SET status='failed',
+		payload=json_set(payload,'$.ResultError','[Failed after 3 retries] HTTP 429: private child detail')
+		WHERE id='ext-1'`)
+	failed, err := s.PersonalToday(ctx, 1, "UTC", now)
+	if err != nil || len(failed.Items) != 1 || failed.Items[0].FailureKind != "rate_limit" ||
+		failed.Items[0].Retries != 3 || failed.Items[0].Summary != "" {
+		t.Fatalf("expected only classified failure metadata: %+v %v", failed, err)
+	}
 }
 
 func TestPersonalTodayScopeAndBoundary(t *testing.T) {
@@ -292,6 +302,8 @@ func TestPersonalTodayScopeAndBoundary(t *testing.T) {
 	occ := func(id, plan, status, delivery string, when time.Time) {
 		exec(`INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status,notify_state,session_id,text) VALUES(?,?,?,?,?,'shared','secret-body')`, id, plan, when.UnixMilli(), status, delivery)
 	}
+	occ("deleted", "a", "completed", "", now)
+	exec("UPDATE harness_schedule_occurrences SET history_deleted=1 WHERE id='deleted'")
 	occ("first", "a", "completed", "enqueue_failed", start)
 	occ("last", "a", "completed", "suppressed", end.Add(-time.Millisecond))
 	occ("outside", "a", "failed", "", end)
@@ -340,5 +352,110 @@ func TestPersonalTodayScopeAndBoundary(t *testing.T) {
 	}
 	if x, err := s.PersonalToday(ctx, 3, "UTC", now); err != nil || len(x.Items) != 0 || x.ReminderKey != "" {
 		t.Fatal(x, err)
+	}
+}
+
+func TestTodayGistFailureClassificationAndMultiDay(t *testing.T) {
+	if got := todayGist("# Summary\n好的，结论：全部 42 个测试通过。"); got != "全部 42 个测试通过。" {
+		t.Fatalf("unexpected gist: %q", got)
+	}
+	if got := todayGist("先说结论：\n- 修复了超时重试问题"); got != "修复了超时重试问题" {
+		t.Fatalf("unexpected lead-in gist: %q", got)
+	}
+	for _, unsafe := range []string{
+		"Bearer sk-abc123456",
+		"password is 123",
+		"secret-body",
+		"See https://internal.example.com/report",
+		"Failed at /Users/alice/private/file.go",
+		`Failed at C:\Users\alice\file.go`,
+	} {
+		if got := todayGist(unsafe); got != "" {
+			t.Fatalf("unsafe gist leaked for %q: %q", unsafe, got)
+		}
+	}
+	for _, tc := range []struct {
+		err     string
+		kind    string
+		retries int
+	}{
+		{"[Failed after 3 retries] HTTP 429 rate limit exceeded", "rate_limit", 3},
+		{"Failed after 2 attempts: insufficient quota on account", "quota", 2},
+		{"HTTP 401 unauthorized invalid api key", "auth", 0},
+		{"context deadline exceeded: dial tcp timed out", "network", 0},
+		{"HTTP 503 service unavailable overloaded", "overloaded", 0},
+		{"shared tokens budget exhausted", "budget", 0},
+		{"execution explicitly cancelled", "cancelled", 0},
+	} {
+		kind, retries := classifyTodayFailure(tc.err)
+		if kind != tc.kind || retries != tc.retries {
+			t.Fatalf("classifyTodayFailure(%q) = (%q, %d), want (%q, %d)", tc.err, kind, retries, tc.kind, tc.retries)
+		}
+	}
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	start3, end3, err := todayWindowDays("UTC", 3, now)
+	if err != nil || start3.Format(time.DateOnly) != "2026-12-26" || end3.Format(time.DateOnly) != "2026-12-29" {
+		t.Fatalf("unexpected 3-day window: %v .. %v (%v)", start3, end3, err)
+	}
+	if _, _, err := todayWindowDays("UTC", 8, now); !errors.Is(err, harness.ErrInvalidInput) {
+		t.Fatalf("expected error for days=8, got %v", err)
+	}
+}
+
+func TestPersonalTodayScheduleNeedsAttentionAndBotRoute(t *testing.T) {
+	s, _ := newSessionTestStore(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	main, err := s.CreateSession(ctx, dir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	main.ApprovalMode = harness.ApprovalAuto
+	if err = s.SaveConfig(ctx, main); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.seedTopic(ctx, main.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	sched, err := automation.New(ctx, s.db, func(context.Context, automation.Spec, func(string) error) (automation.Outcome, error) {
+		return automation.Outcome{Status: "completed"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sched
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	specRaw, _ := json.Marshal(automation.Spec{
+		ID:        "sched-bot",
+		Name:      "构建检查",
+		Workspace: t.TempDir(), // distinct workspace, explicitly routed to bot_current
+		Prompt:    "check",
+		Kind:      "interval",
+		EverySeconds: 3600,
+		Timezone:  "UTC",
+		Approval:  harness.ApprovalAuto,
+		Notify: &automation.NotificationTarget{
+			Channel:      "desktop",
+			Account:      "local",
+			Conversation: "bot_current",
+			Sender:       "desktop",
+		},
+	})
+	if _, err = s.db.ExecContext(ctx, `INSERT INTO harness_schedules(id,spec,paused,next_ms) VALUES('sched-bot',?,0,?)`, specRaw, now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.ExecContext(ctx, `INSERT INTO harness_schedule_occurrences(id,schedule_id,due_ms,status,session_id,text,attention_reason) VALUES('occ-attn','sched-bot',?,'needs_attention','run-sess','HTTP 429 rate limit exceeded','error:HTTP 429')`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.PersonalToday(ctx, 1, "UTC", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Items) != 1 {
+		t.Fatalf("expected 1 bot_current schedule item, got: %+v", snap.Items)
+	}
+	item := snap.Items[0]
+	if item.Source != main.ID || item.Status != "needs_attention" || item.Group != "attention" || item.FailureKind != "rate_limit" || item.Summary == "" {
+		t.Fatalf("unexpected needs_attention schedule item: %+v", item)
 	}
 }

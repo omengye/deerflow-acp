@@ -135,7 +135,7 @@ func run(args []string) (err error) {
 	}
 	// Also covers host construction/start failure. Client.Close is idempotent.
 	defer func() { err = errors.Join(err, client.Close()) }()
-	hostCfg.BuildID, hostCfg.ServeACP, hostCfg.Cleanup = buildID, client.ServeACP, client.Close
+	hostCfg.BuildID, hostCfg.ServeACP, hostCfg.ServeWatch, hostCfg.Cleanup = buildID, client.ServeACP, client.ServeScheduleWatch, client.Close
 	hostCfg.DataDir = client.DataDirectory()
 	var importedMu sync.RWMutex
 	hostCfg.Manage = func(ctx context.Context, request localhost.ManagementRequest) (any, error) {

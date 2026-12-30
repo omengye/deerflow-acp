@@ -30,6 +30,39 @@ func (p PermissionAuditPolicy) Validate() error {
 // PermissionMode is the default for new sessions, independent of hard tool limits.
 type PermissionMode string
 
+// BotChannelPolicy keeps the saved session setting separate from the effective
+// ApprovalMode. Scope identifies the authenticated channel binding, if present.
+type BotChannelPolicy struct {
+	SessionApproval string `json:"sessionApproval"`
+	Ceiling         string `json:"ceiling"`
+	Scope           string `json:"scope,omitempty"`
+}
+
+func (x Session) PermissionScope() string {
+	if x.BotChannel != nil {
+		if x.BotChannel.Scope == "" {
+			return "channel:bot"
+		}
+		return x.BotChannel.Scope
+	}
+	return x.AutomationScope
+}
+
+// EffectiveApproval controls prompting only. A team member must still pass
+// tool/role filtering and the coordinator's live grant checks.
+func (x Session) EffectiveApproval(mode PermissionMode) string {
+	if x.TeamControlled() {
+		if x.Team != nil && ValidApproval(x.Team.PermissionCeiling) {
+			return x.Team.PermissionCeiling
+		}
+		return "deny"
+	}
+	if x.ApprovalMode == "" {
+		return mode.DefaultApproval()
+	}
+	return x.ApprovalMode
+}
+
 const (
 	PermissionModeAsk        PermissionMode = ApprovalAsk
 	PermissionModeAuto       PermissionMode = ApprovalAuto
@@ -85,7 +118,7 @@ func (m PermissionMode) RequiresPermission(name string) bool {
 		case "skill", "skill_manage", "skill_inspect", "read_skill_file", "schedule_read",
 			"ls", "list_directory", "read_file", "read_tool_output", "view_image",
 			"search_files", "glob", "grep", "list_attachments", "read_attachment", "analyze_attachment",
-			"search_memory", "get_memory_state", "history_search", "history_read", "task_note", "task", "task_status", "task_wait", "web_search", "set_search_provider",
+			"search_memory", "get_memory_state", "history_search", "history_read", "task_note", "task", "task_status", "task_wait", "task_send", "web_search", "set_search_provider",
 			"secret_read", "tool_search":
 			return false
 		}

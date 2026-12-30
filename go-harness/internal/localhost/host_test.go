@@ -389,3 +389,67 @@ func TestConcurrentConnectionsAndCleanupErrors(t *testing.T) {
 		t.Fatalf("idempotent close error: %v", err)
 	}
 }
+
+func TestWatchStreamLimitsAndShutdown(t *testing.T) {
+	watchReady := make(chan struct{}, 2)
+	h, err := New(Config{
+		RuntimeDir:     t.TempDir(),
+		MaxConnections: 1,
+		MaxWatchers:    1,
+		ServeACP: func(ctx context.Context, _ io.ReadCloser, _ io.WriteCloser) error {
+			<-ctx.Done()
+			return nil
+		},
+		ServeWatch: func(ctx context.Context, out io.Writer) error {
+			_, _ = io.WriteString(out, "{\"kind\":\"connected\"}\n")
+			watchReady <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := h.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// Occupy the single ACP slot first; WATCH must still succeed independently.
+	acpConn, _, reply := command(t, ep, "ACP")
+	if reply != "OK" {
+		t.Fatalf("acp handshake: %s", reply)
+	}
+	defer acpConn.Close()
+
+	w1, r1, wReply := command(t, ep, "WATCH")
+	if wReply != "OK" {
+		t.Fatalf("watch handshake: %s", wReply)
+	}
+	defer w1.Close()
+	<-watchReady
+	line, err := r1.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != `{"kind":"connected"}` {
+		t.Fatalf("unexpected watch frame: %q %v", line, err)
+	}
+
+	// Second watcher must hit MaxWatchers=1 limit.
+	w2, _, w2Reply := command(t, ep, "WATCH")
+	_ = w2.Close()
+	if w2Reply != "BUSY" {
+		t.Fatalf("expected BUSY on second watcher, got %q", w2Reply)
+	}
+
+	// host.Close must terminate active WATCH streams cleanly without hanging.
+	done := make(chan error, 1)
+	go func() { done <- h.Close() }()
+	select {
+	case err = <-done:
+		if err != nil {
+			t.Fatalf("host.Close error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("host.Close hung with active WATCH connection")
+	}
+}

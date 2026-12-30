@@ -980,6 +980,15 @@ impl Backend for WakuBackend {
         }
     }
 
+    fn start_background_watchers(
+        &self,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        publish_schedule_event: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
+    ) {
+        self.deerflow
+            .start_schedule_watcher(shutdown, publish_schedule_event);
+    }
+
     fn shutdown(&self) {
         self.deerflow.shutdown();
         let sessions = std::mem::take(&mut *self.sessions.lock());

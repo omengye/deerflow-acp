@@ -46,6 +46,10 @@ func (e *Engine) TeamRolePolicy(name string) (harness.ToolPolicy, bool, error) {
 		return harness.ToolPolicy{}, false, fmt.Errorf("role_missing: %w", err)
 	}
 	p := intersectTools(e.config.ToolPolicy, spec.Tools)
+	// A host inventory is not a role's explicit choice to publish files.
+	if spec.Tools.Allowlist == nil && p.Allows("present_files") {
+		p.Denylist = append(p.Denylist, "present_files")
+	}
 	return p, p.Allows("skill") && (spec.Skills == nil || len(spec.Skills) > 0), nil
 }
 
@@ -64,6 +68,7 @@ func (e *Engine) ResolveSession(x harness.Session) (harness.Session, error) {
 		spec.ModelSettings = harness.AgentModelSettings{}
 	}
 	permits := func(name string) bool { return host.Allows(name) && spec.Tools.Allows(name) }
+	b.ReadFile = b.ExecutionKind == "work" && !b.ReviewOnly() && b.ReadWorkspace && permits("read_file")
 	if len(b.WriteFiles)+len(b.WriteDirectories) > 0 && !permits("write_file") && !permits("str_replace") && !permits("edit_file") {
 		return y, fmt.Errorf("%w: role does not permit text editing", harness.ErrInvalidInput)
 	}

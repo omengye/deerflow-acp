@@ -71,6 +71,9 @@ CREATE INDEX IF NOT EXISTS budget_reservation_root ON budget_reservations(root_i
 	if err = migrateUsageAttribution(db); err != nil {
 		return nil, persist("migrate usage attribution", err)
 	}
+	if err = migrateDailyUsage(db); err != nil {
+		return nil, persist("migrate daily usage", err)
+	}
 	return l, nil
 }
 
@@ -797,6 +800,17 @@ func (l *Ledger) SettleTx(ctx context.Context, tx *sql.Tx, grant Reservation, s 
 		}
 		if e = recordInvocationContextTx(ctx, tx, old, s); e != nil {
 			return e
+		}
+		if old.Kind == "model" {
+			day := l.dayNow()
+			if e = l.RecordDailyUsageTx(ctx, tx, day, DailyBucketBotAll, usage.TotalTokens, 1); e != nil {
+				return e
+			}
+			if s.DailyBucket != "" && s.DailyBucket != DailyBucketBotAll {
+				if e = l.RecordDailyUsageTx(ctx, tx, day, s.DailyBucket, usage.TotalTokens, 1); e != nil {
+					return e
+				}
+			}
 		}
 		return saveRoot(ctx, tx, r)
 	}()

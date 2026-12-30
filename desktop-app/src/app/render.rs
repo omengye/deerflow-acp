@@ -281,8 +281,23 @@ impl Render for Waku {
         let theme = Theme::current(cx);
         let empty = should_render_empty_state(self.selected_session());
         let permission = self.render_permission(cx);
-        let tool_dialog = if self.workspace_page == WorkspacePage::Chat {
-            self.tool_approval_dialog(cx)
+        // Recovery status and detached approvals can coexist after reconnect.
+        // Only a live foreground question needs exclusive access to the controls.
+        let free = self.workspace_page == WorkspacePage::Chat
+            && self.selected_runtime().is_none_or(|runtime| {
+                runtime.pending_user_input.is_none() && runtime.pending_computer_approval.is_none()
+            });
+        let tool_dialog = if free {
+            self.tool_approval_dialog(cx).or_else(|| self.task_confirmation_dialog(cx))
+        } else {
+            None
+        };
+        let chat_approval = if free && tool_dialog.is_none() {
+            self.render_chat_approval(
+                self.chat_viewport_width(window),
+                f32::from(window.viewport_size().height),
+                cx,
+            )
         } else {
             None
         };
@@ -390,6 +405,7 @@ impl Render for Waku {
                                     )
                                     .into_any_element()
                             })
+                            .children(chat_approval)
                             .children(permission)
                             .children(tool_dialog)
                             .when(self.selected_project().is_some(), |element| {
@@ -398,7 +414,7 @@ impl Render for Waku {
                                         self.chat_viewport_width(window),
                                         window,
                                         cx,
-                                    ))
+                                    ).debug_selector(|| "chat-composer".into()))
                                     .child(self.render_workspace_footer(cx))
                             })
                     })

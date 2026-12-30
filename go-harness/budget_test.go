@@ -2,6 +2,7 @@ package deerflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,56 @@ func fixtureModelOutputLimits(tokens int, routes ...string) map[string]harness.M
 		limits[route] = harness.ModelOutputLimits{MaxSupportedOutputTokens: tokens}
 	}
 	return limits
+}
+
+// Measure the output allowance actually sent to the provider. This guards
+// against tool schema and system prompt growth independently of persistence.
+func TestSDKDefaultToolsPromptBudget(t *testing.T) {
+	const maxTokens, minOutput = 10000, 700
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Stream              bool
+			MaxTokens           int `json:"max_tokens"`
+			MaxCompletionTokens int `json:"max_completion_tokens"`
+			Tools               []struct{ Function struct{ Name string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		seen := map[string]bool{}
+		for _, tool := range req.Tools {
+			seen[tool.Function.Name] = true
+		}
+		for _, name := range []string{"schedule_read", "schedule_manage", "write_file"} {
+			if !seen[name] {
+				t.Errorf("missing default tool %s", name)
+			}
+		}
+		output := max(req.MaxTokens, req.MaxCompletionTokens)
+		t.Logf("default tools: %d, remaining output tokens: %d", len(req.Tools), output)
+		if output < minOutput || output >= maxTokens {
+			t.Errorf("output allowance %d outside [%d, %d) after prompt and tools", output, minOutput, maxTokens)
+		}
+		skillToolResponse(w, req.Stream, "", "", "done")
+	}))
+	defer provider.Close()
+	ctx := t.Context()
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture",
+		APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true,
+		Budget: &harness.BudgetLimits{MaxTokens: maxTokens}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	x, err := c.NewSession(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "write budget.txt"}}, nil, nil)
+	if err != nil || result.StopReason != "end_turn" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
 }
 
 func TestSDKDurableBudgetActualToolAndRestart(t *testing.T) {

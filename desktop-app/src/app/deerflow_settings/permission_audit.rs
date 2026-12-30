@@ -131,7 +131,11 @@ fn reason(key: &str) -> &'static str {
         "sensitive" | "destructive" | "incomplete_or_sensitive" => {
             "deerflow.perm_rules.review_sensitive"
         }
-        "unavailable" | "invalid_response" | "timeout" => "deerflow.perm_rules.review_failure",
+        "local_missing_evidence" => "deerflow.perm_rules.review_local_evidence",
+        "missing_evidence" => "deerflow.perm_rules.review_evidence",
+        "uncertain" => "deerflow.perm_rules.review_model_uncertain",
+        "timeout" => "deerflow.perm_rules.review_timeout",
+        "unavailable" | "invalid_response" => "deerflow.perm_rules.review_failure",
         "repeated_denial" => "deerflow.perm_rules.review_repeat",
         _ => "deerflow.perm_rules.review_uncertain",
     })

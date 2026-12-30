@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
@@ -42,29 +40,15 @@ func PresentFilesTool(stage func(context.Context, string, []string) ([]harness.C
 
 func (t *artifactTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 func (t *artifactTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
-	if len(args) > 64<<10 {
+	paths, ok := harness.PresentationPaths(json.RawMessage(args))
+	if !ok {
 		return "", harness.ErrInvalidInput
-	}
-	var in artifactInput
-	dec := json.NewDecoder(strings.NewReader(args))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&in); err != nil {
-		return "", harness.ErrInvalidInput
-	}
-	var extra any
-	if dec.Decode(&extra) != io.EOF || len(in.Paths) == 0 || len(in.Paths) > 16 {
-		return "", harness.ErrInvalidInput
-	}
-	for _, p := range in.Paths {
-		if strings.TrimSpace(p) == "" || len(p) > 4096 || strings.ContainsRune(p, 0) {
-			return "", harness.ErrInvalidInput
-		}
 	}
 	callID := compose.GetToolCallID(ctx)
 	if callID == "" {
 		return "", errors.New("artifact publication requires an active tool call")
 	}
-	content, err := t.stage(ctx, callID, in.Paths)
+	content, err := t.stage(ctx, callID, paths)
 	if err != nil {
 		return "", err
 	}

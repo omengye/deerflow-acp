@@ -10,8 +10,7 @@ pub(super) struct ForegroundRecovery {
     pub(super) attach_requested: bool,
     lookup_error: Option<String>,
     cancel_error: Option<String>,
-    next_status_poll: Option<Instant>,
-    pub(super) confirming_cleanup: bool,
+    transitioning: bool,
 }
 
 impl ForegroundRecovery {
@@ -34,8 +33,7 @@ impl ForegroundRecovery {
         self.refresh_needed = false;
         self.initial_lookup_complete = false;
         self.lookup_error = None;
-        self.next_status_poll = None;
-        self.confirming_cleanup = false;
+        self.transitioning = false;
     }
 
     fn awaiting_initial_state(&self, has_saved_session: bool) -> bool {
@@ -67,8 +65,7 @@ impl ForegroundRecovery {
             self.cancel_error = None;
         }
         let transitioning = matches!(state.status.as_str(), "running" | "resuming" | "suspending");
-        self.confirming_cleanup &= transitioning;
-        self.next_status_poll = transitioning.then(|| Instant::now() + Duration::from_secs(2));
+        self.transitioning = transitioning;
         self.waiting = (transitioning
             || state.status == "waiting_input"
                 && (state.resumable || state.waiting_tasks.is_empty()))
@@ -80,10 +77,8 @@ impl ForegroundRecovery {
 
     pub(super) fn failed(&mut self, action: &Action, code: &str, message: &str) -> bool {
         if matches!(action, Action::ExecutionGet {run_id} if run_id.is_empty()) {
-            self.next_status_poll = (code == "execution_cleanup_pending")
-                .then(|| Instant::now() + Duration::from_secs(2));
+            self.transitioning = code == "execution_cleanup_pending";
             if code == "no_execution" {
-                self.confirming_cleanup = false;
                 self.initial_lookup_complete = true;
                 self.waiting = None;
                 self.lookup_error = None;
@@ -118,12 +113,7 @@ impl TaskBrowser {
         selected: bool,
         session_idle: impl FnOnce() -> bool,
     ) -> bool {
-        // Cleanup can release its in-memory admission fence after the last
-        // committed execution event. Keep the bounded retry for that response.
-        let retry_due = (!self.capabilities.status_updates || self.foreground.lookup_error.is_some()
-            || self.foreground.confirming_cleanup)
-            && self.foreground.next_status_poll.is_some_and(|due| Instant::now() >= due);
-        (self.foreground.refresh_needed || retry_due)
+        self.foreground.refresh_needed
             && self.capabilities.executions
             && (selected || self.foreground_queue_wait)
             && session_idle()
@@ -237,7 +227,7 @@ impl Waku {
         }
         let theme = Theme::current(cx);
         let mut card = approvals::approval_card(
-            tr!(if browser.foreground.next_status_poll.is_some() {
+            tr!(if browser.foreground.transitioning {
                 "session.foreground_active"
             } else if state.is_some() {
                 "session.foreground_waiting"
@@ -261,7 +251,9 @@ impl Waku {
         {
             card = card.child(task_text(error.clone(), theme).text_color(theme.danger));
         }
-        if browser.connection.is_empty() || browser.foreground.lookup_error.is_some() {
+        if browser.connection.is_empty() || browser.foreground.lookup_error.is_some()
+            || (browser.foreground.transitioning && !browser.capabilities.status_updates)
+        {
             buttons = buttons.child(approvals::decision_button(
                 self,
                 "df-chat-recovery-refresh".into(),
@@ -336,7 +328,7 @@ impl Waku {
         let has_saved_session = session.provider_cursor.is_some();
         let failed = session.status == SessionStatus::Failed;
         let browser = self.deerflow_tasks.entry(id).or_default();
-        let checking = browser.foreground.next_status_poll.is_some()
+        let checking = browser.foreground.transitioning
             || browser.foreground.awaiting_initial_state(has_saved_session)
             || failed
                 && (browser.foreground.refresh_needed
@@ -451,15 +443,17 @@ mod tests {
     }
 
     #[test]
-    fn provisional_cleanup_polls_until_terminal_even_with_notifications() {
+    fn provisional_cleanup_waits_for_release_notification() {
         let mut b = browser();
         b.capabilities.status_updates = true;
-        b.foreground.confirming_cleanup = true;
         let mut reply = state("run", 9);
         reply.status = "suspending".into();
         b.foreground.update("session", reply.clone()).unwrap();
-        b.foreground.next_status_poll = Some(Instant::now());
+        assert!(!b.foreground_lookup_due(true, || true));
+        assert!(b.defer_queue_for_foreground());
+        assert!(b.apply_status_change("connection", "session", 1, false, true, false));
         assert!(b.foreground_lookup_due(true, || true));
+        b.foreground.refresh_needed = false;
         reply.status = "failed".into();
         b.foreground.update("session", reply).unwrap();
         assert!(!b.foreground_lookup_due(true, || true));
@@ -536,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_recovery_holds_drafts_and_polls_while_run_is_transitioning() {
+    fn legacy_foreground_recovery_holds_drafts_without_polling() {
         let mut b = browser();
         b.capabilities.execution_cancel = true;
         for status in ["suspending", "resuming", "running"] {
@@ -546,8 +540,7 @@ mod tests {
             assert!(b.defer_queue_for_foreground());
             assert!(b.recovery_action(false).is_none() && b.recovery_action(true).is_none());
             assert!(!b.foreground_lookup_due(true, || true));
-            b.foreground.next_status_poll = Some(Instant::now());
-            assert!(b.foreground_lookup_due(true, || true));
+            assert!(b.foreground.transitioning);
         }
         let mut terminal = state("run", 9);
         terminal.status = "failed".into();
@@ -577,13 +570,12 @@ mod tests {
     }
 
     #[test]
-    fn notified_execution_waits_for_a_change_but_retries_pending_cleanup() {
+    fn pending_cleanup_holds_queue_and_waits_for_next_change() {
         let mut b = browser();
         b.capabilities.status_updates = true;
         let mut active = state("run", 8);
         active.status = "resuming".into();
         b.foreground.update("session", active).unwrap();
-        b.foreground.next_status_poll = Some(Instant::now());
         assert!(!b.foreground_lookup_due(true, || true));
         assert!(b.defer_queue_for_foreground());
         b.apply_status_change("connection", "session", 1, false, true, false);
@@ -591,7 +583,9 @@ mod tests {
         b.foreground.refresh_needed = false;
         let lookup = Action::ExecutionGet { run_id: String::new() };
         b.foreground.failed(&lookup, "execution_cleanup_pending", "cleanup pending");
-        b.foreground.next_status_poll = Some(Instant::now());
+        assert!(!b.foreground_lookup_due(true, || true));
+        assert!(b.defer_queue_for_foreground());
+        b.apply_status_change("connection", "session", 2, false, true, false);
         assert!(b.foreground_lookup_due(true, || true));
     }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
 func auxiliaryReference(configured, purpose string) string {
@@ -133,4 +134,45 @@ func (m *trackedModel) boundedGenerate(ctx context.Context, input []*schema.Mess
 		defer cancel()
 	}
 	return retryRejectedModel(ctx, m, func(work context.Context) (*schema.Message, error) { return m.generateAttempt(work, input, opts...) })
+}
+
+// AuxiliaryTextGenerate runs a strictly zero-tool single-shot text generation
+// on the explicitly configured auxiliary model. It never falls back to the main
+// model and returns ok=false when no distinct auxiliary model is configured.
+func (e *Engine) AuxiliaryTextGenerate(ctx context.Context, sessionModel, purpose, systemPrompt, userPrompt string, maxTokens int) (string, harness.Usage, bool, error) {
+	snap := e.modelSnapshot()
+	ref := auxiliaryReference(snap.AuxiliaryModel, purpose)
+	if ref == "" || snap.ChatModelInjected {
+		return "", harness.Usage{}, false, nil
+	}
+	if sessionModel == "" {
+		sessionModel = snap.Model
+	}
+	if ref == sessionModel || providerCircuitKey(snap, ref) == providerCircuitKey(snap, sessionModel) {
+		return "", harness.Usage{}, false, nil
+	}
+	route, err := roleModelWith(ctx, e.config, snap, ref, sessionModel, nil)
+	if err != nil || route == nil {
+		return "", harness.Usage{}, false, err
+	}
+	if maxTokens <= 0 || maxTokens > 1024 {
+		maxTokens = 256
+	}
+	msg, err := route.Generate(ctx, []*schema.Message{
+		schema.SystemMessage(systemPrompt),
+		schema.UserMessage(userPrompt),
+	}, model.WithMaxTokens(maxTokens))
+	if err != nil || msg == nil {
+		return "", harness.Usage{}, true, err
+	}
+	var usage harness.Usage
+	if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		u := msg.ResponseMeta.Usage
+		usage = harness.Usage{
+			InputTokens:  int64(u.PromptTokens),
+			OutputTokens: int64(u.CompletionTokens),
+			TotalTokens:  int64(u.TotalTokens),
+		}
+	}
+	return strings.TrimSpace(msg.Content), usage, true, nil
 }

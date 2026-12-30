@@ -55,6 +55,9 @@ func allowSessionTool(x harness.Session, host, role harness.ToolPolicy, name str
 		return builtin && b.ReadWorkspace
 	case "write_file", "edit_file", "str_replace":
 		return builtin && !b.ReviewOnly() && (len(b.WriteFiles)+len(b.WriteDirectories) > 0)
+	case "present_files":
+		return builtin && server == "" && host.Allows("read_file") && role.Allows("read_file") &&
+			x.TeamDocumentAllowed(false) && slices.Contains(b.ExtraTools, name)
 	case "web_search", "web_fetch":
 		return builtin && slices.Contains(b.WebTools, name)
 	case "move_path", "delete_path", "task", "background_agent", "ask_user_question", "send_member", "submit_verdict", "read_team_result", "read_team_context":

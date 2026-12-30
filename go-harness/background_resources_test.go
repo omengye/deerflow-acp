@@ -167,6 +167,10 @@ func TestSDKMCPResourceDisconnectDrainAndExplicitAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		// Reopening after disconnect can fail after the first client closed.
+		if c == nil {
+			return
+		}
 		if err := c.Close(); err != nil {
 			t.Error(err)
 		}

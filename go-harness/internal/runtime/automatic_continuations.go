@@ -172,6 +172,22 @@ func setNotificationWorkTx(ctx context.Context, tx *sql.Tx, sessionID, notificat
 
 // Runs inside source/execution/input/budget admission. No auto quota or source
 // can survive if any later write in that transaction fails.
+func (s *Service) checkDailyProactiveContinuationTx(ctx context.Context, tx *sql.Tx, b background.Binding, n bt.Notification) error {
+	automatic, _ := ctx.Value(automaticNotificationKey{}).(bool)
+	if !automatic || s.Store.BudgetLedger == nil || (s.DailyProactiveLimits.MaxTokens <= 0 && s.DailyProactiveLimits.MaxModelCalls <= 0) {
+		return nil
+	}
+	allowed, _, err := s.Store.BudgetLedger.AllowDailyTx(ctx, tx, "", budget.DailyBucketProactiveAuto, s.DailyProactiveLimits, 4096)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		_ = setNotificationWorkTx(ctx, tx, b.RootSession(), n.ID, b.TaskID, b.ParentInvocationID, "budget_capped", "Daily proactive budget cap reached; task card updated without automatic summary.", "")
+		return errAutomaticDeferred
+	}
+	return nil
+}
+
 func chargeAutomaticContinuationTx(ctx context.Context, tx *sql.Tx, b background.Binding, spec BackgroundExecutionSpec, n bt.Notification) error {
 	automatic, _ := ctx.Value(automaticNotificationKey{}).(bool)
 	if !automatic {
@@ -295,6 +311,16 @@ func (s *Service) nextAutomaticNotification(ctx context.Context, owner, sessionI
 				}
 				continue
 			}
+			if state == "queued" && s.Store.BudgetLedger != nil && (s.DailyProactiveLimits.MaxTokens > 0 || s.DailyProactiveLimits.MaxModelCalls > 0) {
+				allowed, _, capErr := s.Store.BudgetLedger.AllowDailyTx(ctx, tx, "", budget.DailyBucketProactiveAuto, s.DailyProactiveLimits, 4096)
+				if capErr != nil {
+					return capErr
+				}
+				if !allowed {
+					state = "budget_capped"
+					detail = "Daily proactive budget cap reached; task card updated without automatic summary."
+				}
+			}
 			if err = setNotificationWorkTx(ctx, tx, c.session, c.id, c.task, recipient, state, detail, ""); err != nil {
 				return err
 			}
@@ -321,8 +347,21 @@ func (s *Service) processAutomaticNotification(ctx context.Context, owner, sessi
 		return harness.RunResult{}, err
 	}
 	defer release()
+	var beforeTokens int64
+	if s.Store.BudgetLedger != nil {
+		if snap, snapErr := s.Store.BudgetLedger.DailyUsage(ctx, "", budget.DailyBucketBotAll); snapErr == nil {
+			beforeTokens = snap.SpentTokens
+		}
+	}
 	ctx = context.WithValue(ctx, automaticNotificationKey{}, true)
 	result, runErr := s.ProcessBackgroundNotification(ctx, owner, sessionID, id, handlers.Events, handlers.Permission)
+	if s.Store.BudgetLedger != nil && runErr == nil && result.StopReason != "" {
+		var deltaTokens int64
+		if snap, snapErr := s.Store.BudgetLedger.DailyUsage(context.Background(), "", budget.DailyBucketBotAll); snapErr == nil && snap.SpentTokens > beforeTokens {
+			deltaTokens = snap.SpentTokens - beforeTokens
+		}
+		_ = s.Store.BudgetLedger.RecordStandaloneDailyUsage(context.Background(), "", budget.DailyBucketProactiveAuto, deltaTokens, 1)
+	}
 	if errors.Is(runErr, harness.ErrResourcesWaiting) || errors.Is(runErr, harness.ErrResourcesIncompatible) {
 		persistErr := withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE harness_notification_work SET state='waiting_resources',detail='The saved MCP configuration and tool schemas require a compatible, explicitly authorized connection.',next_at=? WHERE notification_id=? AND state<>'admitted'`, time.Now().Add(time.Second).UnixNano(), id)

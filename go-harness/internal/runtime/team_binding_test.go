@@ -83,7 +83,7 @@ func (e roleScopeEngine) TeamRolePolicy(string) (harness.ToolPolicy, bool, error
 func TestTeamInheritedGrantGuards(t *testing.T) {
 	engine := roleScopeEngine{skills: true}
 	s := &Service{
-		TeamTools:     []string{"read_file", "write_file", "bash", "skill", "skill_run", "task", "move_path", "delete_path"},
+		TeamTools:     []string{"read_file", "write_file", "bash", "skill", "skill_run", "task", "move_path", "delete_path", "present_files"},
 		TeamWebStatus: func() map[string]string { return map[string]string{"web_search": "ready", "web_fetch": "disabled"} },
 	}
 	base := TeamSelection{Role: "architect", Kind: "work", Permission: "full_access", Seat: "worker", MCPServers: []string{"docs"}}
@@ -113,6 +113,14 @@ func TestTeamInheritedGrantGuards(t *testing.T) {
 	empty := resolve(base)
 	if *empty.Read || len(empty.Directories)+len(empty.Web)+len(empty.Extra)+len(empty.MCPServers) > 0 {
 		t.Fatal(empty)
+	}
+	engine.policy.Allowlist = []string{"present_files"}
+	if len(resolve(base).Extra) != 0 {
+		t.Fatal("presentation without read access")
+	}
+	engine.policy.Allowlist = []string{"read_file", "present_files"}
+	if !slices.Equal(resolve(base).Extra, []string{"present_files"}) || len(resolve(rev).Extra) != 0 {
+		t.Fatal("explicit worker-only presentation scope")
 	}
 	engine.policy.Allowlist = []string{"mcp_docs_lookup"}
 	if len(resolve(base).MCPServers) != 1 {

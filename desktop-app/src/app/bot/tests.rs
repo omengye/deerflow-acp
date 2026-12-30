@@ -33,8 +33,11 @@ fn bot_rejects_unknown_or_incomplete_bindings() {
 
 #[test]
 fn bot_import_requires_the_original_directory_and_permission() {
-    let entry = json!({"cwd":"workspace","approval_mode":"ask","title":"previous"});
+    let entry = json!({"cwd":"workspace","approval_mode":"ask","title":"previous",
+        "created_at":"2026-12-29T10:27:51+08:00","updated_at":"2026-12-29T03:02:39.123Z"});
     let (summary, mode) = import_target("native".into(), &entry).unwrap();
+    assert_eq!(summary.created_at, 1798511271);
+    assert_eq!(summary.updated_at, 1798513359);
     assert_eq!(mode, RuntimeMode::Ask);
     assert_eq!(summary.cwd, PathBuf::from("workspace"));
     assert_eq!(summary.title, "previous");
@@ -63,6 +66,45 @@ fn past_sessions_require_unique_native_ids_and_cannot_hide_the_current_chat() {
     let home = Home::from_envelope(&v).unwrap();
     v["data"]["unused"] = json!(false);
     assert!(home.same_binding(&Home::from_envelope(&v).unwrap()));
+}
+
+#[test]
+fn bot_prefers_latest_cold_copy_without_changing_transcripts() {
+    let mut old = AgentSession::new(Uuid::new_v4(), ProviderKind::DeerFlow);
+    old.provider_cursor = Some(ProviderResumeCursor::DeerFlow {
+        session_id: "topic".into(),
+    });
+    old.last_reply_at = Some(100);
+    old.updated_at = 400; // A rename on an older transcript.
+    let mut latest = old.clone();
+    latest.id = Uuid::new_v4();
+    latest.last_reply_at = Some(200);
+    latest.updated_at = 200;
+    let copies = [old.list_projection(), latest.list_projection()];
+    let empty_runtimes = HashSet::new();
+    assert_eq!(
+        preferred_native_session(&copies, "topic", &empty_runtimes, None),
+        Some(latest.id)
+    );
+    assert_eq!(
+        preferred_native_session(&copies, "other", &empty_runtimes, None),
+        None
+    );
+
+    // An actively attached runtime copy must NEVER be displaced even if a stale
+    // duplicate copy has a newer timestamp (prevents ErrAttachedElsewhere).
+    let mut active_runtimes = HashSet::new();
+    active_runtimes.insert(old.id);
+    assert_eq!(
+        preferred_native_session(&copies, "topic", &active_runtimes, Some(latest.id)),
+        Some(old.id)
+    );
+
+    // Without an active runtime, the currently selected copy wins over a cold sibling.
+    assert_eq!(
+        preferred_native_session(&copies, "topic", &empty_runtimes, Some(old.id)),
+        Some(old.id)
+    );
 }
 
 #[test]
@@ -521,9 +563,10 @@ fn bot_navigation_preserves_the_original_chat_and_drafts(cx: &mut TestAppContext
     window
         .update(cx, |app, window, cx| {
             assert_eq!(app.state.selected_session, Some(bot_id));
-            assert_eq!(
+            assert_ne!(
                 app.active_right_panel_surface(),
-                Some(&RightPanelSurface::DeerFlowTasks)
+                Some(&RightPanelSurface::DeerFlowTasks),
+                "approval navigation must stay in the source chat"
             );
             assert!(app.bot_blocks_input());
             assert_eq!(app.bot.home.as_ref().unwrap().revision, 2);

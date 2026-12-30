@@ -36,12 +36,14 @@ type TeamBinding struct {
 	ResourceIdentity  string             `json:"resourceIdentity,omitempty"`
 	Seat              string             `json:"seat,omitempty"`
 	ReadWorkspace     bool               `json:"readWorkspace"`
-	WriteFiles        []string           `json:"writeFiles,omitempty"`
-	WriteDirectories  []string           `json:"writeDirectories,omitempty"`
-	WebTools          []string           `json:"webTools,omitempty"`
-	MCPServers        []string           `json:"mcpServers,omitempty"`
-	ExtraTools        []string           `json:"extraTools,omitempty"`
-	DelegateTo        []string           `json:"delegateTo,omitempty"`
+	// Directory listing alone does not authorize reading script bodies.
+	ReadFile         bool     `json:"readFile,omitempty"`
+	WriteFiles       []string `json:"writeFiles,omitempty"`
+	WriteDirectories []string `json:"writeDirectories,omitempty"`
+	WebTools         []string `json:"webTools,omitempty"`
+	MCPServers       []string `json:"mcpServers,omitempty"`
+	ExtraTools       []string `json:"extraTools,omitempty"`
+	DelegateTo       []string `json:"delegateTo,omitempty"`
 }
 
 func (b TeamBinding) ReviewOnly() bool {

@@ -31,5 +31,9 @@ func (s Source) RequestKey(message, operation string) string {
 }
 
 func (s *Scheduler) Get(ctx context.Context, id string) (Schedule, error) {
-	return scanSchedule(s.db.QueryRowContext(ctx, scheduleSelect+` WHERE s.id=?`, id))
+	v, err := scanSchedule(s.db.QueryRowContext(ctx, scheduleSelect+` WHERE s.id=?`, id))
+	if err == nil {
+		s.overlayLive(v.Last)
+	}
+	return v, err
 }

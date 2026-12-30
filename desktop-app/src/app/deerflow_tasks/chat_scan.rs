@@ -120,16 +120,7 @@ impl TaskBrowser {
 
     pub(super) fn chat_scan_due(&self, isolated: bool) -> bool {
         self.capabilities.tree
-            && (self.chat_scan.cursor.is_some()
-                || isolated && self.capabilities.status_updates && self.chat_scan.dirty
-                || isolated && !self.capabilities.status_updates
-                    && (self.finished_turn_at.is_some()
-                        || self.live_chat_tasks > 0
-                        || self.refresh_needed)
-                    && self
-                        .chat_scan
-                        .started
-                        .is_none_or(|start| start.elapsed() >= Duration::from_secs(5)))
+            && (self.chat_scan.cursor.is_some() || isolated && self.chat_scan.dirty)
     }
 
     pub(super) fn begin_chat_scan(&mut self) -> Command {

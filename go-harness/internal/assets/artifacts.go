@@ -16,27 +16,47 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-const outputAlias = "/mnt/user-data/outputs/"
+const outputAlias = harness.OutputAlias
 
 func artifactKey(runID, callID string) string { return runID + "\x00" + callID }
 
 func relativeArtifactPath(cwd, path string) (string, error) {
-	outputRoot := filepath.Join(cwd, ".deerflow", "outputs")
-	if strings.HasPrefix(path, outputAlias) {
-		path = filepath.Join(outputRoot, filepath.FromSlash(strings.TrimPrefix(path, outputAlias)))
-	} else if !filepath.IsAbs(path) {
-		local := filepath.Clean(filepath.FromSlash(path))
-		if strings.HasPrefix(local, filepath.Join(".deerflow", "outputs")+string(filepath.Separator)) {
-			path = filepath.Join(cwd, local)
-		} else {
-			path = filepath.Join(outputRoot, local)
-		}
-	}
-	rel, err := filepath.Rel(outputRoot, path)
-	if err != nil || !filepath.IsLocal(rel) {
+	rel, ok := harness.OutputRelativePath(cwd, path)
+	if !ok {
 		return "", invalid("only session output files can be presented")
 	}
 	return rel, nil
+}
+
+// CanPresentLocally is a preflight only. StageArtifacts retains all its own
+// checks, including snapshot consistency, at the point of use.
+func (s *Store) CanPresentLocally(cwd string, raw json.RawMessage) bool {
+	paths, ok := harness.PresentationPaths(raw)
+	if s == nil || !ok {
+		return false
+	}
+	root := filepath.Join(cwd, ".deerflow", "outputs")
+	for _, path := range paths {
+		rel, ok := harness.OrdinaryOutput(cwd, path)
+		if !ok {
+			return false
+		}
+		full := filepath.Join(root, rel)
+		actual, err := filepath.EvalSymlinks(full)
+		if err != nil || !filepath.IsAbs(full) || filepath.Clean(actual) != full {
+			return false
+		}
+		f, err := openWorkspaceFile(root, full)
+		if err != nil {
+			return false
+		}
+		stat, err := f.Stat()
+		f.Close()
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() > s.maxArtifactBytes {
+			return false
+		}
+	}
+	return true
 }
 
 // StageArtifacts returns stable references but does not register/publish them.

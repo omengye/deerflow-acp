@@ -116,6 +116,13 @@ impl Drop for ConnectionPermit {
 pub trait Backend: Send + Sync + 'static {
     fn handle(&self, request: Request, events: EventSink) -> anyhow::Result<ResponsePayload>;
 
+    fn start_background_watchers(
+        &self,
+        _shutdown: Arc<AtomicBool>,
+        _publish_schedule_event: Arc<dyn Fn(serde_json::Value) + Send + Sync>,
+    ) {
+    }
+
     fn shutdown(&self) {}
 }
 
@@ -502,6 +509,12 @@ impl Hub {
         Self::broadcast(state, &message, Some(source_subscriber_id));
     }
 
+    pub(crate) fn broadcast_deerflow_schedule_event(&self, event: serde_json::Value) {
+        let mut state = self.state.lock();
+        let message = ServerMessage::DeerFlowScheduleEvent { event };
+        Self::broadcast(&mut state, &message, None);
+    }
+
     fn cached_response(&self, request_id: Uuid) -> Option<ResponseOutcome> {
         self.state
             .lock()
@@ -678,6 +691,13 @@ pub fn serve(
         .set_nonblocking(true)
         .context("could not configure Waku daemon listener")?;
     let hub = Arc::new(Hub::default());
+    {
+        let hub_for_schedules = hub.clone();
+        backend.start_background_watchers(
+            shutdown.clone(),
+            Arc::new(move |event| hub_for_schedules.broadcast_deerflow_schedule_event(event)),
+        );
+    }
     let dispatcher = Arc::new(RequestDispatcher::new(backend.clone(), hub.clone()));
     let options = Arc::new(options);
     let active_connections = Arc::new(AtomicUsize::new(0));

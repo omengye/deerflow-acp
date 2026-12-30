@@ -123,7 +123,11 @@ type Config struct {
 	// Nil uses DefaultBudgetLimits. A non-nil zero value disables all quotas.
 	// Token accounting is estimated until the provider reports actual usage.
 	Budget *harness.BudgetLimits
-	MCP    harness.MCPPolicy
+	// DailyProactiveTokens and DailyProactiveCalls optionally bound daily
+	// automatic/proactive Bot model spend. Zero disables each cap (default).
+	DailyProactiveTokens int64
+	DailyProactiveCalls  int
+	MCP                  harness.MCPPolicy
 	// HostMCPRecipes grants separate, exact-workspace host resource authority.
 	// Nil preserves client-owned MCP behavior and never reconstructs client data.
 	HostMCPRecipes []harness.HostMCPRecipe
@@ -226,6 +230,7 @@ type Config struct {
 type Client struct {
 	search            *websearch.Manager
 	scheduler         *automation.Scheduler
+	scheduleEvents    *scheduleEventBroker
 	channels          *channels.Manager
 	service           *hr.Service
 	engine            *einoengine.Engine
@@ -804,7 +809,10 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			}
 			if req.Session.AutomationScope == "" && req.Session.Mode != "plan" && !req.Session.IsReadOnly() && hasToolNamed(ctx, tools, "background_agent") {
 				if isBotMain, homeErr := business.IsPersonalHomeMain(ctx, req.Session.ID); homeErr == nil && isBotMain {
-					out.ForegroundInstructionAppend += "\nPersonal assistant foreground behavior: Answer quick or dependent questions directly. When the user asks to delegate independent or long-running work in the background while keeping the chat responsive, call background_agent with a short description and self-contained instruction (plus handoff goal, constraints and acceptanceCriteria when helpful), report the returned task ID, and end this turn immediately without task_wait or polling. Call task_wait only when the user wants this turn to wait for the result before answering. For follow-up questions about an earlier background task in this chat, call task_status first; if the user wants to continue executing in a completed task's context, pass its returned childSessionId (native) or followupTaskId (external) to background_agent. When recalling earlier compacted conversation details, verify with history_search/history_read instead of guessing, and keep active long-running work notes in task_note.\n"
+					out.ForegroundInstructionAppend += "\nPersonal assistant foreground behavior: Answer quick or dependent questions directly. When the user asks to delegate independent or long-running work in the background while keeping the chat responsive, call background_agent with a short description and self-contained instruction (plus handoff goal, constraints and acceptanceCriteria when helpful), report the returned task ID, and end this turn immediately without task_wait or polling. Call task_wait only when the user wants this turn to wait for the result before answering. For follow-up questions about an earlier background task in this chat, call task_status first; if the user wants to adjust a currently running native task with a known taskId, call task_send; if the user wants to continue executing in a completed task's context, pass its returned childSessionId (native) or followupTaskId (external) to background_agent. When receiving a background completion notification for a brief summary, reply in 1-3 concise sentences summarizing the outcome and artifacts without dispatching new background tasks. When recalling earlier compacted conversation details, verify with history_search/history_read instead of guessing, and keep active long-running work notes in task_note.\n"
+					if recentSchedules := client.recentBotSchedulePrompt(ctx); recentSchedules != "" {
+						out.ForegroundInstructionAppend += recentSchedules
+					}
 				}
 			}
 			schedules, instruction, err := client.scheduleTools(ctx, req)
@@ -866,6 +874,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.Memory, service.MemoryUserID = memoryStore, cfg.MemoryUserID
 	service.MemoryAsync = cfg.MemorySingleUser
 	service.MemoryGlobalID = cfg.memoryGlobalID
+	service.DailyProactiveLimits = budgetledger.DailyLimits{MaxTokens: cfg.DailyProactiveTokens, MaxModelCalls: cfg.DailyProactiveCalls}
 	service.Resources = manager
 	service.CheckExecutionResources = executionResourceChecker(manager)
 	service.Media, service.Assets = cfg.Media, assetStore
@@ -873,6 +882,20 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	var nativeEngine *einoengine.Engine
 	if native, ok := engine.(*einoengine.Engine); ok && cfg.Engine == nil {
 		nativeEngine = native
+		service.BusyClassifier = func(classifyCtx context.Context, in hr.BusyClassifyInput) (hr.BusyClassifyResult, error) {
+			sysPrompt, userPrompt := hr.BuildBusyClassifyPrompt(in)
+			text, usage, called, err := native.AuxiliaryTextGenerate(classifyCtx, in.SessionModel, "classification", sysPrompt, userPrompt, 256)
+			res := hr.BusyClassifyResult{Usage: usage, Called: called}
+			if err != nil || !called {
+				return res, err
+			}
+			decision, reply, ok := hr.ParseBusyClassification(text)
+			if !ok {
+				return res, nil
+			}
+			res.Decision, res.Reply = decision, reply
+			return res, nil
+		}
 		background, err = newBackgroundHost(ctx, cfg, store, service, native, ledger, assetStore, manager, cfg.BackgroundWorkers)
 		if err != nil {
 			return nil, err
@@ -925,6 +948,13 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if err = client.startAutomation(ctx, cfg); err != nil {
 		return nil, err
 	}
+	if background != nil {
+		background.onBotAlert = func(kind, sessionID, targetID string, version int64, summary string) {
+			alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = client.NotifyBotChannelAlert(alertCtx, kind, sessionID, targetID, version, summary)
+		}
+	}
 	if cfg.MemorySingleUser && cfg.MemoryExtraction && (cfg.MemoryEnabled == nil || *cfg.MemoryEnabled) && cfg.Engine == nil {
 		if err = client.startMemoryWorker(ctx, cfg); err != nil {
 			_ = client.Close()
@@ -947,6 +977,9 @@ func (c *Client) DataDirectory() string { return c.dataDir }
 // always constructed by ConfiguredWorkspaceFactory.
 func teamTools(cfg Config) []string {
 	names := []string{"read_file", "list_directory", "search_files", "write_file", "edit_file", "skill", "read_skill_file", "skill_inspect", "write_todos", "task_note"}
+	if cfg.ToolPolicy.Allows("present_files") && cfg.ToolPolicy.Allows("read_file") {
+		names = append(names, "present_files")
+	}
 	for _, t := range cfg.BuiltinTools {
 		switch t.Name {
 		case "ls", "grep", "glob", "str_replace", "image_search":

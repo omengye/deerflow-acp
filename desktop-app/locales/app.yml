@@ -535,8 +535,6 @@ bot.today_dismiss:
   en: "Dismiss this reminder for today"
 bot.today_updated:
   en: "Updated %{time}"
-bot.today_loading:
-  en: "Updating…"
 bot.today_refresh:
   en: "Refresh"
 bot.today_error:
@@ -633,6 +631,78 @@ bot.os_notify_disabled:
   en: "System notifications disabled for Bot approvals."
 bot.os_approval_body:
   en: "An action requires your confirmation."
+bot.os_failure_body:
+  en: "A Bot task or schedule failed."
+bot.today_range_1d:
+  en: "Today"
+bot.today_range_3d:
+  en: "3 days"
+bot.today_range_7d:
+  en: "7 days"
+bot.today_notify_failures:
+  en: "Failure alerts"
+bot.today_dnd_off:
+  en: "Quiet hours: Off"
+bot.today_dnd_active:
+  en: "Quiet %{start}–%{end}"
+bot.today_dnd_start_tip:
+  en: "Adjust quiet hours start"
+bot.today_dnd_end_tip:
+  en: "Adjust quiet hours end"
+bot.today_fail_quota:
+  en: "Quota exceeded"
+bot.today_fail_rate_limit:
+  en: "Rate limited"
+bot.today_fail_auth:
+  en: "Authentication error"
+bot.today_fail_network:
+  en: "Network / timeout"
+bot.today_fail_overloaded:
+  en: "Service overloaded"
+bot.today_fail_budget:
+  en: "Budget limit reached"
+bot.today_fail_cancelled:
+  en: "Cancelled"
+bot.today_fail_retries:
+  en: "%{reason} (%{count} retries)"
+bot.channel_bridge_title:
+  en: "Bot integration"
+bot.channel_bridge_toggle:
+  en: "Connect this chat to Bot topic"
+bot.channel_push_approvals:
+  en: "Push approvals"
+bot.channel_push_failures:
+  en: "Push failures"
+bot.channel_allow_new_topic:
+  en: "Allow /new topic"
+bot.channel_bridge_hint:
+  en: "Share the current Bot topic across desktop and this paired private chat. Permissions always use the stricter of Bot and channel settings."
+bot.channel_bridge_saved:
+  en: "Bot channel integration updated."
+bot.steer_task:
+  en: "Adjust task"
+bot.steer_task_draft:
+  en: "Adjust running task “%{title}” (taskId=%{task}) using task_send: "
+bot.completion_summary_on:
+  en: "Enable brief background completion summary"
+bot.completion_summary_off:
+  en: "Disable brief background completion summary"
+bot.completion_summary_enabled:
+  en: "Bot will post a brief summary when background tasks finish."
+bot.completion_summary_disabled:
+  en: "Bot will update task cards without automatic completion summaries."
+bot.busy_side_reply_on:
+  en: "Enable busy-turn instant side reply (auxiliary model)"
+bot.busy_side_reply_off:
+  en: "Disable busy-turn instant side reply"
+bot.busy_side_reply_enabled:
+  en: "Instant side replies enabled while Bot is busy (requires auxiliary model)."
+bot.busy_side_reply_disabled:
+  en: "Instant side replies disabled."
+bot.side_reply_badge:
+  en: "Instant reply"
+bot.queued_ack_badge:
+  en: "Queued for next turn"
 bot.continue_task:
   en: "Continue task"
 bot.continue_native_draft:
@@ -2398,6 +2468,14 @@ deerflow.perm_rules.review_repeat:
   en: "Already denied in this task"
 deerflow.perm_rules.review_uncertain:
   en: "Needs user confirmation"
+deerflow.perm_rules.review_local_evidence:
+  en: "Insufficient local evidence. AI review skipped"
+deerflow.perm_rules.review_evidence:
+  en: "Insufficient evidence for approval"
+deerflow.perm_rules.review_model_uncertain:
+  en: "The reviewer could not confirm the scope"
+deerflow.perm_rules.review_timeout:
+  en: "AI review timed out"
 deerflow.review.title:
   en: "Permission review"
 deerflow.review.approved_command:
@@ -5039,8 +5117,8 @@ deerflow.tasks.syncing_cached:
   en: "Syncing · Keeping current view"
 deerflow.tasks.synced:
   en: "Synced · Updates on change"
-deerflow.tasks.polling:
-  en: "Synced · Refreshes every 5 seconds"
+deerflow.tasks.manual_sync:
+  en: "Synced · Refresh manually for updates"
 deerflow.tasks.parent_mismatch:
   en: "Task depth inconsistent with parent"
 deerflow.tasks.depth_mismatch:
@@ -5242,7 +5320,7 @@ deerflow.tasks.reveal_saved:
 deerflow.tasks.close_preview:
   en: "Close artifact preview"
 deerflow.tasks.reauthorize:
-  en: "Reauthorize connection resources…"
+  en: "Review connection resources in chat…"
 deerflow.tasks.reauthorize_hint:
   en: "Reauthorize the listed MCP services and tools for this task. Completed tasks stay complete. Future execution remains subject to host scheduling and tool approvals."
 deerflow.tasks.resume_task:
@@ -5298,6 +5376,26 @@ deerflow.approvals.back:
   en: "Go back without running"
 deerflow.approvals.submitting:
   en: "Submitting your decision…"
+deerflow.approvals.child:
+  en: "Subagent approval · %{current}/%{total}"
+deerflow.approvals.waiting_tasks:
+  en: "%{count} awaiting approval"
+deerflow.approvals.previous:
+  en: "Previous"
+deerflow.approvals.next:
+  en: "Next"
+deerflow.approvals.expand:
+  en: "Review"
+deerflow.approvals.collapse:
+  en: "Collapse"
+deerflow.approvals.locate:
+  en: "Review in chat"
+deerflow.approvals.allow_once:
+  en: "Allow once"
+deerflow.approvals.reject_once:
+  en: "Reject once"
+deerflow.approvals.unsupported:
+  en: "This connection does not support task approvals."
 deerflow.approvals.step:
   en: "Confirm action %{current}/%{total}"
 deerflow.approvals.tool:
@@ -6043,6 +6141,10 @@ deerflow.schedules.check_chat:
   en: "Outcome unknown. Check the chat."
 deerflow.schedules.missed:
   en: "Skipped because the scheduled time was too far in the past"
+deerflow.schedules.previous_run_waiting:
+  en: "Skipped while the previous run awaits resolution"
+deerflow.schedules.unverified_execution:
+  en: "This run could not be identified. Open the original chat to review pending requests."
 deerflow.schedules.no_result:
   en: "No results yet"
 deerflow.schedules.manual_label:
@@ -6267,6 +6369,102 @@ deerflow.schedules.next_page:
   en: "Next history page"
 deerflow.schedules.page:
   en: "Page %{page} of %{pages} · %{count} items"
+deerflow.schedules.cancelled:
+  en: "Cancelled"
+deerflow.schedules.bot_current:
+  en: "Active Bot chat"
+deerflow.schedules.run_now:
+  en: "Run now"
+deerflow.schedules.stop_run:
+  en: "Stop"
+deerflow.schedules.run_requested:
+  en: "Manual run requested."
+deerflow.schedules.cancel_requested:
+  en: "Stop requested for the active run."
+deerflow.schedules.live_log:
+  en: "Live log"
+deerflow.schedules.view_result:
+  en: "View result"
+deerflow.schedules.hide_log:
+  en: "Hide log"
+deerflow.schedules.log_title:
+  en: "Execution log · %{status}"
+deerflow.schedules.log_empty:
+  en: "No execution events recorded yet."
+deerflow.schedules.log_tools:
+  en: "Tool calls (%{count})"
+deerflow.schedules.log_output:
+  en: "Agent output"
+deerflow.schedules.log_load_failed:
+  en: "Could not load execution log: %{error}"
+deerflow.schedules.phase_starting:
+  en: "Starting"
+deerflow.schedules.phase_thinking:
+  en: "Thinking"
+deerflow.schedules.phase_tool:
+  en: "Running tool · %{tool}"
+deerflow.schedules.phase_responding:
+  en: "Writing response"
+deerflow.schedules.progress_line:
+  en: "%{phase} · %{elapsed} · %{tools} tool calls"
+deerflow.schedules.attention_permission:
+  en: "Waiting for permission approval (%{tools}). Open the chat or adjust task permissions."
+deerflow.schedules.attention_permission_generic:
+  en: "Waiting for permission approval. Open the chat or adjust task permissions."
+deerflow.schedules.attention_waiting_tasks:
+  en: "Background subagents are still running. Open the chat to inspect task progress."
+deerflow.schedules.attention_cancelled:
+  en: "Stopped by user."
+deerflow.schedules.attention_blocked:
+  en: "Blocked: %{reason}"
+deerflow.schedules.attention_error:
+  en: "Error: %{error}"
+deerflow.schedules.route_to_bot:
+  en: "Deliver to active Bot chat"
+deerflow.schedules.routed_to_bot:
+  en: "Delivering to active Bot chat"
+deerflow.schedules.unread_count:
+  en: "%{count} unread"
+deerflow.schedules.unread_badge:
+  en: "Unread"
+deerflow.schedules.phase_waiting_tasks:
+  en: "Waiting for background sub-tasks"
+deerflow.schedules.tab_inbox:
+  en: "Inbox"
+deerflow.schedules.tab_plans:
+  en: "Plans"
+deerflow.schedules.archive_all_unread:
+  en: "Archive all unread"
+deerflow.schedules.group_running:
+  en: "Running (%{count})"
+deerflow.schedules.group_needs_attention:
+  en: "Needs attention (%{count})"
+deerflow.schedules.group_unread:
+  en: "Unread results (%{count})"
+deerflow.schedules.group_archived:
+  en: "Archived (%{count})"
+deerflow.schedules.inbox_zero:
+  en: "Inbox Zero — all scheduled results are triaged."
+deerflow.schedules.auto_archived:
+  en: "Auto-archived"
+deerflow.schedules.archive:
+  en: "Archive"
+deerflow.schedules.mark_unread:
+  en: "Mark unread"
+deerflow.schedules.approve_allow:
+  en: "Allow once"
+deerflow.schedules.approve_reject:
+  en: "Reject"
+deerflow.schedules.approval_prompt:
+  en: "Pending approval · %{tool}"
+deerflow.schedules.approval_submitted:
+  en: "Approval decision submitted. Resuming run…"
+deerflow.schedules.triage_updated:
+  en: "Inbox updated."
+deerflow.schedules.followup_bot:
+  en: "Follow up in Bot"
+deerflow.schedules.followup_draft:
+  en: "Follow up on scheduled task \"%{name}\" (%{status}): %{summary}"
 
 deerflow.team.message_hint:
   en: "Message the team. Type @ to choose a member…"

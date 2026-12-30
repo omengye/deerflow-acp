@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -26,6 +28,58 @@ func setArtifactLimit(t *testing.T, f *assetFixture, limit int64) {
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Error(err)
+		}
+	})
+}
+
+func TestLocalPresentationPreflight(t *testing.T) {
+	f := newAssetFixture(t)
+	setArtifactLimit(t, f, 16)
+	root := filepath.Join(f.session.CWD, ".deerflow", "outputs")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, size := range map[string]int{"report.txt": 16, "large.txt": 17, ".env": 3, "private.pem": 6} {
+		if err := os.WriteFile(filepath.Join(root, name), make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, paths := range []string{`"report.txt"`, `".deerflow/outputs/report.txt"`, `"/mnt/user-data/outputs/report.txt"`} {
+		if !f.assets.CanPresentLocally(f.session.CWD, []byte(`{"paths":[`+paths+`]}`)) {
+			t.Errorf("valid output rejected: %s", paths)
+		}
+	}
+	for _, raw := range []string{
+		`{"paths":["report.txt","large.txt"]}`, `{"paths":[".env"]}`, `{"paths":["private.pem"]}`,
+		`{"paths":["/mnt/user-data/outputs/../report.txt"]}`, `{"paths":["report.txt"],"extra":1}`,
+		`{"paths":[".env"],"paths":["report.txt"]}`, `{"paths":[]}`, `{"paths":["."]}`,
+	} {
+		if f.assets.CanPresentLocally(f.session.CWD, []byte(raw)) {
+			t.Errorf("unsafe presentation: %s", raw)
+		}
+	}
+	t.Run("redirected_directory", func(t *testing.T) {
+		dir, link := filepath.Join(root, "reports"), filepath.Join(root, "redirect")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "report.txt"), []byte("hello"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS == "windows" {
+			cmd := exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:ARTIFACT_LINK -Target $env:ARTIFACT_DIR | Out-Null`)
+			cmd.Env = append(os.Environ(), "ARTIFACT_LINK="+link, "ARTIFACT_DIR="+dir)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("cannot create test junction: %v %s", err, out)
+			}
+		} else if err := os.Symlink(dir, link); err != nil {
+			t.Skip(err)
+		}
+		if data, err := os.ReadFile(filepath.Join(link, "report.txt")); err != nil || string(data) != "hello" {
+			t.Fatal("invalid fixture", err)
+		}
+		if f.assets.CanPresentLocally(f.session.CWD, []byte(`{"paths":["redirect/report.txt"]}`)) {
+			t.Fatal("redirected output accepted")
 		}
 	})
 }

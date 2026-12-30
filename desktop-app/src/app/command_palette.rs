@@ -1504,7 +1504,12 @@ impl Waku {
         session.provider_cursor = Some(summary.cursor);
         session.created_at = created_at;
         session.updated_at = updated_at;
-        session.last_reply_at = has_history.then_some(updated_at);
+        session.last_reply_at = history
+            .turns
+            .last()
+            .and_then(|turn| turn.completed_at)
+            .filter(|at| *at > 0)
+            .or_else(|| has_history.then_some(updated_at));
         session.messages = history.messages;
         session.media_offsets = history.media_offsets;
         session.transcript_blocks = history.transcript_blocks;

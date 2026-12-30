@@ -31,6 +31,39 @@ func TestStrictReview(t *testing.T) {
 	}
 }
 
+func TestReadVersionRequiresAllOriginalBytes(t *testing.T) {
+	const body = "Write-Output 'ok'\r\n"
+	version := Digest(body)
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		want   string
+	}{
+		{"complete", nil, version},
+		{"truncated", map[string]any{"truncated": true}, ""},
+		{"offset", map[string]any{"offset": 1}, ""},
+		{"more_pages", map[string]any{"next_offset": 20}, ""},
+		{"masked", map[string]any{"content": "[REDACTED]"}, ""},
+		{"no_version", map[string]any{"version": ""}, ""},
+		{"oversized", map[string]any{"content": strings.Repeat("x", 24577), "version": Digest(strings.Repeat("x", 24577))}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := map[string]any{"version": version, "content": body}
+			for k, v := range tc.fields {
+				read[k] = v
+			}
+			b, err := json.Marshal(read)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := []harness.Content{{Type: "text", Text: string(b)}}
+			if v := ReadVersion(result); v != tc.want {
+				t.Fatalf("got version %q, want %q", v, tc.want)
+			}
+		})
+	}
+}
+
 func TestScriptEvidenceBoundToExactTaskWrites(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "step1.mjs")
@@ -89,10 +122,54 @@ func TestNeverReviewCredentialsOrForcedPrompts(t *testing.T) {
 		t.Fatal("bypassed mandatory review")
 	}
 	p.RequiresHuman = false
-	for _, raw := range []string{`{"password":"private"}`, `{"value":"Bearer secret"}`, `{"value":"\u0073k-12345678901234"}`, `{"path":".env.local"}`} {
+	for _, raw := range []string{`{"password":"private"}`, `{"value":"Bearer secret"}`, `{"value":"\u0073k-12345678901234"}`, `{"path":".env.local"}`, `{"script":"Get-Content private.key"}`, `{"script":"Get-ChildItem -Include '*.key','*.p12'"}`} {
 		p.Arguments = json.RawMessage(raw)
 		if Eligible(x, "", p, "") {
 			t.Fatalf("sensitive input %s", raw)
+		}
+	}
+	if Sensitive([]byte(`{"script":"$_.Key -match 'DEMO'"}`)) || Sensitive([]byte(`{"script":"$entry.Key"}`)) {
+		t.Fatal("PowerShell member access .Key misclassified as private key file")
+	}
+	for _, raw := range []string{`{"script":"Get-Content private.key"}`, `{"script":"Get-Content /etc/ssl/a.b.key"}`, `{"script":"Get-ChildItem -Include '*.key'"}`, `{"script":"cert.p12"}`, `{"script":"cert.pfx"}`, `{"script":"Get-Content ~/.ssh/id_ed25519"}`, `{"script":"Get-Content ~/.ssh/config"}`, `{"script":"Get-ChildItem ~/.ssh"}`, `{"script":"echo key >> ~/.ssh/known_hosts"}`, `{"script":"Set-Content ~/.ssh/known_hosts 'k'"}`} {
+		if !Sensitive([]byte(raw)) {
+			t.Fatalf("missed key/certificate/ssh access %s", raw)
+		}
+	}
+	if Sensitive([]byte(`{"script":"ssh -o UserKnownHostsFile=C:\\Users\\demo\\.ssh\\known_hosts root@192.0.2.1 ls"}`)) {
+		t.Fatal("read-only .ssh\\known_hosts wrongly flagged sensitive")
+	}
+	// File mutation tools targeting .ssh/known_hosts MUST remain ineligible.
+	for _, tool := range []string{"write_file", "edit_file", "str_replace", "delete_path"} {
+		mut := harness.PermissionRequest{ToolName: tool, TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"C:\\Users\\demo\\.ssh\\known_hosts"}`)}
+		if Eligible(harness.Session{CWD: x.CWD, ApprovalMode: "auto", DesktopAuto: true}, "", mut, "") {
+			t.Fatalf("%s targeting .ssh/known_hosts unexpectedly eligible", tool)
+		}
+	}
+	// Desktop Auto workspace delete_path eligibility boundaries.
+	deployDir := filepath.Join(x.CWD, ".blog-deploy")
+	if err := os.MkdirAll(deployDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	desktopSess := harness.Session{CWD: x.CWD, ApprovalMode: "auto", DesktopAuto: true}
+	for _, path := range []string{".blog-deploy/up.py", ".blog-deploy/bf.git", "temp.log"} {
+		delReq := harness.PermissionRequest{ToolName: "delete_path", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"` + path + `","recursive":true}`)}
+		if !Eligible(desktopSess, "", delReq, "") {
+			t.Fatalf("desktop workspace delete_path %q unexpectedly ineligible", path)
+		}
+		if _, ok := OperationFor(desktopSess, delReq, nil); !ok {
+			t.Fatalf("desktop workspace delete_path %q failed OperationFor", path)
+		}
+	}
+	// Non-desktop, channel, background, root, outside, protected dirs MUST stay ineligible.
+	nonDesktop := harness.Session{CWD: x.CWD, ApprovalMode: "auto", DesktopAuto: false}
+	if Eligible(nonDesktop, "", harness.PermissionRequest{ToolName: "delete_path", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":".blog-deploy/up.py"}`)}, "") {
+		t.Fatal("non-desktop delete_path unexpectedly eligible")
+	}
+	for _, badPath := range []string{".", "../outside.txt", ".git/HEAD", ".deerflow/outputs/a.txt", ".env", ".env.local", ".ssh/known_hosts"} {
+		delReq := harness.PermissionRequest{ToolName: "delete_path", TrustedBuiltin: true, Arguments: json.RawMessage(`{"path":"` + badPath + `"}`)}
+		if Eligible(desktopSess, "", delReq, "") {
+			t.Fatalf("protected/escaping delete_path %q unexpectedly eligible", badPath)
 		}
 	}
 	for _, goal := range []string{"my token=private", "", strings.Repeat("a", MaxBytes)} {
@@ -100,8 +177,8 @@ func TestNeverReviewCredentialsOrForcedPrompts(t *testing.T) {
 			t.Fatal("sensitive or incomplete evidence was sent")
 			return "", harness.Usage{}, nil
 		}}
-		verdict, _ := r.Review(t.Context(), Evidence{Goal: goal, Operations: []Operation{{Tool: "x"}}})
-		if verdict[0].Decision != Ask {
+		verdict, _, called := r.Review(t.Context(), Evidence{Goal: goal, Operations: []Operation{{Tool: "x"}}})
+		if called || verdict[0].Decision != Ask {
 			t.Fatal(verdict)
 		}
 	}

@@ -66,6 +66,10 @@ func (c *Client) scheduleSource(ctx context.Context, req harness.RunRequest) (au
 		if req.Session.ApprovalMode != harness.ApprovalFullAccess || req.Session.IsReadOnly() {
 			source.Grant = ""
 		}
+	} else if req.Session.BotChannel != nil {
+		// Without the dispatch, use only a previously pinned run source.
+		// A source attached to the shared topic belongs to a different caller.
+		source = automation.Source{Kind: "untrusted", Workspace: req.Session.CWD, SessionID: req.Session.ID}
 	} else {
 		err = db.QueryRowContext(ctx, `SELECT source FROM harness_schedule_sources WHERE session_id=?`, req.Session.ID).Scan(&raw)
 		if err == nil {
@@ -76,7 +80,7 @@ func (c *Client) scheduleSource(ctx context.Context, req harness.RunRequest) (au
 			source = automation.Source{Kind: "desktop", Workspace: req.Session.CWD, SessionID: req.Session.ID}
 			// Missing source metadata must not grant desktop privileges or
 			// prevent unrelated tools from running in an automated session.
-			if req.Session.AutomationScope != "" {
+			if req.Session.PermissionScope() != "" {
 				source.Kind = "untrusted"
 			}
 		} else {
@@ -84,7 +88,12 @@ func (c *Client) scheduleSource(ctx context.Context, req harness.RunRequest) (au
 		}
 	}
 	if !session.SameWorkspace(source.Workspace, req.Session.CWD) {
-		return source, harness.ErrPermissionDenied
+		if req.Session.BotChannel == nil {
+			return source, harness.ErrPermissionDenied
+		}
+		// A Bot follows its topic. The channel's scheduling grant is tied to
+		// the channel workspace and cannot follow it across that boundary.
+		source = automation.Source{Kind: "untrusted", Workspace: req.Session.CWD, SessionID: req.Session.ID}
 	}
 	raw, err = json.Marshal(source)
 	if err == nil {

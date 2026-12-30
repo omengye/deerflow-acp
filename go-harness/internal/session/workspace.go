@@ -16,7 +16,7 @@ func NormalizeWorkspace(path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("%w: cwd must be an absolute directory", harness.ErrInvalidInput)
 	}
-	real, err := filepath.EvalSymlinks(filepath.Clean(path))
+	real, err := resolveWorkspacePath(filepath.Clean(path))
 	if err != nil {
 		return "", fmt.Errorf("%w: cwd must resolve to an existing directory", harness.ErrInvalidInput)
 	}

@@ -1033,6 +1033,8 @@ pub struct BotNotificationPreference {
     #[serde(default)]
     pub system_approvals: bool,
     #[serde(default)]
+    pub system_failures: bool,
+    #[serde(default)]
     pub quiet_hours_enabled: bool,
     #[serde(default = "default_quiet_start_hour")]
     pub quiet_start_hour: u8,

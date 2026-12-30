@@ -15,7 +15,7 @@ use crate::settings::DaemonSettings;
 use crate::skills::SkillsCatalog;
 use crate::workspace::{WorkspaceOperation, WorkspaceResult};
 
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 pub const MAX_WIRE_MESSAGE_BYTES: usize = 48 * 1024 * 1024;
 pub const DAEMON_TOKEN_ENV: &str = "WAKU_DAEMON_TOKEN";
 pub const DAEMON_ADDRESS_ENV: &str = "WAKU_DAEMON_ADDRESS";
@@ -401,6 +401,11 @@ pub enum ServerMessage {
     TaskStateChanged {
         revision: u64,
     },
+    /// Sanitized, read-only schedule lifecycle, progress, or live execution
+    /// event forwarded from the local DeerFlow daemon WATCH stream.
+    DeerFlowScheduleEvent {
+        event: Value,
+    },
     ShuttingDown,
 }
 
@@ -671,7 +676,7 @@ mod tests {
     #[test]
     fn v12_android_media_and_task_commands_remain_separate_from_desktop_previews() {
         use serde_json::json;
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
         let task = |action| json!({"type":"deerFlowTasks","command":{
             "requestId":"request","connectionId":"connection","sessionId":"SESSION","action":action
         }});
@@ -700,7 +705,7 @@ mod tests {
 
         assert_eq!(json["type"], "forkSessionFromResponse");
         assert_eq!(json["turnCount"], 7);
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
     }
 
     #[test]
@@ -737,7 +742,29 @@ mod tests {
 
         assert_eq!(json["type"], "rewindSessionToMessage");
         assert_eq!(json["turnCount"], 4);
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
+    }
+
+    #[test]
+    fn deerflow_schedule_event_server_message_round_trips() {
+        let payload = serde_json::json!({
+            "kind": "occurrence_progress",
+            "schedule_id": "s1",
+            "occurrence_id": "o1",
+            "phase": "tool",
+            "current_tool": "bash",
+            "tool_calls": 2,
+        });
+        let encoded = serde_json::to_value(ServerMessage::DeerFlowScheduleEvent {
+            event: payload.clone(),
+        })
+        .unwrap();
+        assert_eq!(encoded["type"], "deerFlowScheduleEvent");
+        assert_eq!(encoded["event"], payload);
+        match serde_json::from_value::<ServerMessage>(encoded).unwrap() {
+            ServerMessage::DeerFlowScheduleEvent { event } => assert_eq!(event, payload),
+            other => panic!("unexpected server message: {other:?}"),
+        }
     }
 
     #[test]

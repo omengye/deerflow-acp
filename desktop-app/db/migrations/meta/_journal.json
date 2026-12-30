@@ -43,6 +43,13 @@
       "when": 1798447200000,
       "tag": "0005_session_transcript_blocks",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798515447523,
+      "tag": "0006_deerflow_session_identity",
+      "breakpoints": true
     }
   ]
 }

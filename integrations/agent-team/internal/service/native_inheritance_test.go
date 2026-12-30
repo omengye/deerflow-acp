@@ -31,6 +31,23 @@ func compileFixtureArgs(t *testing.T) string {
 	return string(args)
 }
 
+func nativeShellProfile(t *testing.T, cfg *config.Config, permission string) config.Profile {
+	t.Helper()
+	p := cfg.Profiles["member"]
+	p.Permission = permission
+	cfg.Profiles["member"] = p
+	if runtime.GOOS == "windows" {
+		raw, err := os.ReadFile(p.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(p.Config, []byte(strings.Replace(string(raw), "local_acp:", "local_acp:\n  enable_bash: true", 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p
+}
+
 // Exercise the same role on two nodes, ordinary architect work vs independent
 // review, and a real local build automatically approved within the role grant.
 func TestNativeTeamInheritedTools(t *testing.T) {
@@ -61,26 +78,28 @@ sandbox:
 `)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionFull
-	cfg.Profiles["member"] = p
-	if runtime.GOOS == "windows" {
-		b, err := os.ReadFile(p.Config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(p.Config, []byte(strings.Replace(string(b), "local_acp:", "local_acp:\n  enable_bash: true", 1)), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	p := nativeShellProfile(t, cfg, config.PermissionFull)
 	other, _ := nativeFixture(t, "ok", `  custom_agents:
     design:
       usage: team_only
       description: Independent policy
       system_prompt: Read only
       tools: [read_file]
+    implicit:
+      usage: team_only
+      description: No explicit tool names
+      system_prompt: Inspect the project
+      tools: null
 `)
 	q := other.Profiles["member"]
+	// Host availability alone is not an explicit grant from the team role.
+	raw, err := os.ReadFile(q.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(q.Config, []byte(strings.Replace(string(raw), "local_acp:", "local_acp:\n  tool_allowlist: [read_file, present_files]", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	q.Name = "second"
 	cfg.Profiles[q.Name] = q
 	tm, err := st.CreateTeam(ctx, "inherit", "Inherit", "Exercise role tools", []store.NewMember{
@@ -110,11 +129,23 @@ sandbox:
 	}
 	out := preflight("free", ids)
 	grant := func(i int) *team.Grant { return out[ids[i]].Work.RoleGrant }
+	if slices.Contains(grant(0).ExtraTools, "present_files") {
+		t.Fatal("unrestricted role unexpectedly inherited file publication")
+	}
 	if !grant(0).ContainsPath("src/file") || !grant(0).Reads() || grant(1).Reads() || grant(1).Writes() || !grant(2).Reads() || grant(2).Writes() || !grant(3).Reads() || grant(3).Writes() || grant(4).Reads() || grant(4).Writes() {
 		t.Fatalf("incorrect inherited scopes: %+v %+v %+v %+v %+v", grant(0), grant(1), grant(2), grant(3), grant(4))
 	}
 	if out[ids[0]].Work.Effective.NodeID == out[ids[3]].Work.Effective.NodeID {
 		t.Fatal("same-name role reused across nodes")
+	}
+	implicit := slices.Clone(ms)
+	implicit[3].Role = "implicit"
+	checked, err := service.Preflight(ctx, cfg, implicit, store.RunInput{MemberIDs: ids[3:4], Inherit: true, Policy: "free"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := checked[ids[3]].Work.RoleGrant; !g.Reads() || slices.Contains(g.ExtraTools, "present_files") {
+		t.Fatalf("host allowlist leaked publication to an implicit role: %+v", g)
 	}
 	if pr := preflight("implementation_review", ids)[ids[0]].Work.RoleGrant; pr.Writes() || !pr.Reads() {
 		t.Fatal("invalid independent review", pr)
@@ -241,18 +272,7 @@ sandbox:
 `)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	p := cfg.Profiles["member"]
-	p.Permission = config.PermissionFull
-	cfg.Profiles["member"] = p
-	if runtime.GOOS == "windows" {
-		raw, err := os.ReadFile(p.Config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(p.Config, []byte(strings.Replace(string(raw), "local_acp:", "local_acp:\n  enable_bash: true", 1)), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	p := nativeShellProfile(t, cfg, config.PermissionFull)
 	tm, err := st.CreateTeam(ctx, "external-doc", "Editor", "", []store.NewMember{{Name: "Writer", Profile: p.Name, Role: "writer", Permission: config.PermissionFull}})
 	if err != nil {
 		t.Fatal(err)

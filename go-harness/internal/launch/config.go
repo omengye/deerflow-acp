@@ -104,6 +104,8 @@ type runtimeDocument struct {
 		GoalAutoContinue       bool                      `yaml:"goal_auto_continue"`
 		RunTimeoutSeconds      *float64                  `yaml:"run_timeout_seconds"`
 		MaxRunTokens           *int64                    `yaml:"max_run_tokens"`
+		DailyProactiveTokens   *int64                    `yaml:"daily_proactive_tokens"`
+		DailyProactiveCalls    *int                      `yaml:"daily_proactive_calls"`
 		MaxIterations          *int                      `yaml:"max_iterations"`
 		MaxModelCalls          *int                      `yaml:"max_model_calls"`
 		MaxToolCalls           *int                      `yaml:"max_tool_calls"`
@@ -483,6 +485,18 @@ func ApplyConfig(path string, cfg *deerflow.Config, maxConnections *int, explici
 			}
 			cfg.Budget.MaxTokens = *source.LocalACP.MaxRunTokens
 		}
+	}
+	if source.LocalACP.DailyProactiveTokens != nil {
+		if *source.LocalACP.DailyProactiveTokens < 0 {
+			return result, fmt.Errorf("local_acp.daily_proactive_tokens must not be negative; 0 disables the daily proactive token cap")
+		}
+		cfg.DailyProactiveTokens = *source.LocalACP.DailyProactiveTokens
+	}
+	if source.LocalACP.DailyProactiveCalls != nil {
+		if *source.LocalACP.DailyProactiveCalls < 0 {
+			return result, fmt.Errorf("local_acp.daily_proactive_calls must not be negative; 0 disables the daily proactive call cap")
+		}
+		cfg.DailyProactiveCalls = *source.LocalACP.DailyProactiveCalls
 	}
 	if source.LocalACP.MaxIterations != nil {
 		if *source.LocalACP.MaxIterations < 0 {

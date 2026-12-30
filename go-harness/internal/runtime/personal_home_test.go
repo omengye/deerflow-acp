@@ -160,6 +160,14 @@ func TestPersonalHomeTopicHistory(t *testing.T) {
 	}
 	a, b, local := create(), create(), create()
 	h := set(a)
+	if h.Session == nil {
+		t.Fatal("missing Bot session")
+	}
+	for _, stamp := range []string{h.Session.CreatedAt, h.Session.UpdatedAt} {
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err != nil {
+			t.Fatal("missing Bot session time", err)
+		}
+	}
 	if h.Unused == nil || !*h.Unused || h.MainOrigin != "bot" {
 		t.Fatal(h)
 	}

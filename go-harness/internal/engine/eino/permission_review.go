@@ -2,6 +2,7 @@ package eino
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/cloudwego/eino/components/model"
@@ -10,6 +11,57 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
+
+// Use the exact adapter pinned for this call. Never discover a service for
+// review or forward arbitrary Extra values, schema defaults or examples.
+func (o toolOrigin) reviewInfo(ctx context.Context) json.RawMessage {
+	if o.Server == "" || o.Original == "" {
+		return nil
+	}
+	var info *schema.ToolInfo
+	var err error
+	if o.adapter != nil {
+		info, err = o.adapter.Info(ctx)
+	} else if o.HasDefinition() {
+		info, err = o.Definition()
+	}
+	if err != nil || info == nil || info.Name != o.Name {
+		return nil
+	}
+	type parameter struct {
+		Type        string `json:"type,omitempty"`
+		Description string `json:"description,omitempty"`
+	}
+	var meta struct {
+		Description string               `json:"description,omitempty"`
+		Parameters  map[string]parameter `json:"parameters,omitempty"`
+		Required    []string             `json:"required,omitempty"`
+		Hints       map[string]bool      `json:"annotations,omitempty"`
+	}
+	meta.Description = info.Desc
+	if spec, err := info.ToJSONSchema(); err == nil && spec != nil && spec.Properties != nil {
+		meta.Parameters = make(map[string]parameter)
+		meta.Required = spec.Required
+		for pair := spec.Properties.Oldest(); pair != nil; pair = pair.Next() {
+			if v := pair.Value; v != nil {
+				meta.Parameters[pair.Key] = parameter{Type: v.Type, Description: v.Description}
+			}
+		}
+	}
+	if hints, ok := info.Extra["mcp.annotations"].(map[string]any); ok {
+		meta.Hints = make(map[string]bool)
+		for _, name := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if v, ok := hints[name].(bool); ok {
+				meta.Hints[name] = v
+			}
+		}
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil || len(raw) > 4096 || len(raw) <= 2 || permissionreview.Sensitive(raw) {
+		return nil
+	}
+	return raw
+}
 
 // Use a fresh unbound model, never an agent, its prompts or its conversation.
 // Only accounting and cancellation are shared with the parent tool.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,7 @@ type backgroundHost struct {
 	resourceMu          sync.Mutex
 	resourceAdmission   sync.RWMutex
 	resourceAttempts    map[string]*backgroundResourceAttempt
+	onBotAlert          func(kind, sessionID, targetID string, version int64, summary string)
 }
 
 type backgroundPolicies struct {
@@ -429,7 +431,32 @@ func (h *backgroundHost) transitionTx(ctx context.Context, tx *sql.Tx, scope bac
 	if err := h.specs.TransitionTx(ctx, tx, scope, before, after); err != nil {
 		return err
 	}
-	return h.interactions.TransitionTx(ctx, tx, scope, before, after)
+	if err := h.interactions.TransitionTx(ctx, tx, scope, before, after); err != nil {
+		return err
+	}
+	if after != nil && (after.Status == bt.StatusCompleted || after.Status == bt.StatusFailed || after.Status == bt.StatusCanceled || after.Status == bt.StatusSuspended) {
+		if err := hr.RejectPendingBackgroundSteeringTx(ctx, tx, scope.Binding.TaskID, "task_ended"); err != nil {
+			return err
+		}
+	}
+	if h.onBotAlert != nil && before != nil && after != nil && before.Status != after.Status {
+		rootSession := scope.Binding.RootSession()
+		taskID := scope.Binding.TaskID
+		version := after.Version
+		desc := strings.TrimSpace(after.Spec.Description)
+		switch after.Status {
+		case bt.StatusFailed:
+			cb := h.onBotAlert
+			go cb("failure", rootSession, taskID, version, desc)
+		case bt.StatusWaitingInput:
+			var pendingPerm bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_background_permission_intents WHERE task_id=? AND state='pending')`, taskID).Scan(&pendingPerm); err == nil && pendingPerm {
+				cb := h.onBotAlert
+				go cb("approval", rootSession, taskID, version, desc)
+			}
+		}
+	}
+	return nil
 }
 
 // CheckEffectTx is called inside budget reservation/dispatch transactions.
@@ -480,6 +507,10 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 	ctx, cancel := context.WithCancel(budget.WithScope(ctx, background.BudgetScope(scope)))
 	if spec.External != nil {
 		ctx = h.externalTaskContext(ctx, scope, spec)
+	} else {
+		ctx = interaction.WithTaskSteering(ctx, h.runtime.TaskSteeringFeed(scope.Binding.RootSession(), scope.Binding.TaskID, func(checkCtx context.Context, tx *sql.Tx) error {
+			return h.checkAttemptTx(checkCtx, tx, scope, false)
+		}))
 	}
 	broker, err := h.interactions.OpenAttempt(ctx, scope, h.checkAttemptTx)
 	if err != nil {
@@ -564,7 +595,7 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 			nativeCancel.Store(true)
 		}
 	}
-	attempt.Agent = prepared.ObserveAgentWithTaskWaits(einoengine.BindExecutionAttempt(prepared.Agent, hooks, background.BudgetScope(scope)), broker.StageInterrupts, broker.StageTaskWaits, nativeCancel.Load)
+	attempt.Agent = prepared.ObserveAgentWithTaskWaits(einoengine.BindExecutionAttempt(ctx, prepared.Agent, hooks, background.BudgetScope(scope)), broker.StageInterrupts, broker.StageTaskWaits, nativeCancel.Load)
 	return attempt, nil
 }
 
@@ -572,3 +603,9 @@ var _ background.AttemptFactory = (*backgroundHost)(nil)
 var _ background.BudgetLedger = (*backgroundHost)(nil)
 var _ background.HeartbeatBudgetLedger = (*backgroundHost)(nil)
 var _ background.BudgetMonitor = (*backgroundHost)(nil)
+var _ harness.BackgroundSteeringController = (*backgroundHost)(nil)
+
+func (h *backgroundHost) SteerBackgroundTask(ctx context.Context, actor harness.TaskActor, req harness.BackgroundSteeringRequest) (out harness.BackgroundSteeringRecord, err error) {
+	defer func() { err = backgroundAPIError(err) }()
+	return h.runtime.SubmitBackgroundSteering(ctx, actor.OwnerID, actor.SessionID, req)
+}

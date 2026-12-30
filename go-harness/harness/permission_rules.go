@@ -108,8 +108,21 @@ func (s PermissionRuleSet) Evaluate(req PermissionRequest, workspace string) (Pe
 		return PermissionActionDeny, nil, true
 	}
 	var documents []DocumentAccess
+	// Include every output spelling in restrictions without granting a new
+	// path-based allow to channels or other sessions.
+	presentation := req.TrustedBuiltin && req.ToolName == "present_files"
+	if presentation {
+		if files, valid := PresentationPaths(req.Arguments); valid {
+			for _, file := range files {
+				paths = append(paths, file)
+				if rel, ok := OutputRelativePath(workspace, file); ok {
+					paths = append(paths, filepath.Join(workspace, ".deerflow", "outputs", rel))
+				}
+			}
+		}
+	}
 	if shellTool(req.ToolName) && req.TrustedBuiltin {
-		documents = req.DocumentAccesses()
+		documents = req.documentAccesses(true, workspace)
 		for _, ref := range documents {
 			paths = append(paths, ref.Path)
 		}
@@ -118,6 +131,9 @@ func (s PermissionRuleSet) Evaluate(req PermissionRequest, workspace string) (Pe
 		for i := range s {
 			rule := s[i]
 			if rule.Action != targetAction {
+				continue
+			}
+			if presentation && targetAction == PermissionActionAllow && rule.PathPattern != "" {
 				continue
 			}
 			if rule.matches(req, cmd.text, paths, workspace) || rule.matchesDocument(documents, workspace) ||

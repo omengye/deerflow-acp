@@ -69,6 +69,8 @@ type Service struct {
 	MemoryAsync               bool
 	MemoryUserID              string
 	MemoryGlobalID            string
+	DailyProactiveLimits      budget.DailyLimits
+	BusyClassifier            BusyClassifierFunc
 	runQueue                  *runQueue
 	mu                        sync.Mutex
 	approvalCommandsRecovered atomic.Bool
@@ -221,6 +223,39 @@ func (s *Service) Load(ctx context.Context, owner, id, cwd string, replay bool, 
 	return s.LoadTail(ctx, owner, id, cwd, replay, 0, emit, servers...)
 }
 
+// LoadIdleForBotChannel acquires a Bot topic for a bound channel runner. If an
+// idle desktop connection holds the session, only that idle single-session
+// binding is released first; an active foreground run is never interrupted.
+func (s *Service) LoadIdleForBotChannel(ctx context.Context, owner, id, cwd string, replay bool, emit harness.EventHandler, servers ...harness.MCPServer) (harness.Session, error) {
+	cleanup := func(cleanCtx context.Context, evictedOwner, sessionID string) error {
+		s.clearDecisions(evictedOwner, sessionID)
+		if err := joinSessionUpdates(cleanCtx, s.stopSessionUpdates(evictedOwner, sessionID)); err != nil {
+			return err
+		}
+		if s.Resources != nil {
+			if s.BeforeResourceRelease != nil {
+				if err := s.BeforeResourceRelease(cleanCtx, evictedOwner, sessionID); err != nil {
+					return err
+				}
+			}
+			return s.Resources.Release(cleanCtx, evictedOwner, sessionID)
+		}
+		return nil
+	}
+	if _, err := s.Coordinator.ReleaseIdle(ctx, id, owner, cleanup); err != nil {
+		return harness.Session{}, err
+	}
+	return s.LoadTail(ctx, owner, id, cwd, replay, 0, emit, servers...)
+}
+
+// NotifySessionChanged broadcasts a lightweight status refresh signal to any
+// clients observing sessionID.
+func (s *Service) NotifySessionChanged(sessionID string) {
+	if s.Status != nil && sessionID != "" {
+		s.Status.ExternalChanged(sessionID)
+	}
+}
+
 func (s *Service) LoadTail(ctx context.Context, owner, id, cwd string, replay bool, tailTurns int, emit harness.EventHandler, servers ...harness.MCPServer) (harness.Session, error) {
 	if err := s.Store.requireForegroundSession(ctx, id); err != nil {
 		return harness.Session{}, err
@@ -338,6 +373,27 @@ func (s *Service) Run(ctx context.Context, owner, id string, input []harness.Con
 	return s.RunSubmitted(ctx, owner, id, input, emit, approve, nil)
 }
 
+type approvalCeilingKey struct{}
+
+// WithApprovalCeiling bounds the effective approval mode for a single run
+// without mutating the session's persisted desktop approval configuration.
+func WithApprovalCeiling(ctx context.Context, ceiling string) context.Context {
+	return WithBotChannelApproval(ctx, ceiling, "")
+}
+
+func WithBotChannelApproval(ctx context.Context, ceiling, scope string) context.Context {
+	if prev, ok := ctx.Value(approvalCeilingKey{}).(harness.BotChannelPolicy); ok {
+		ceiling = harness.LimitApproval(ceiling, prev.Ceiling)
+		if prev.Scope != "" && scope != "" && scope != prev.Scope {
+			ceiling = harness.ApprovalReadOnly
+		}
+		if scope == "" {
+			scope = prev.Scope
+		}
+	}
+	return context.WithValue(ctx, approvalCeilingKey{}, harness.BotChannelPolicy{Ceiling: ceiling, Scope: scope})
+}
+
 func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []harness.Content, emit harness.EventHandler, approve harness.PermissionHandler, submission *PromptSubmission) (result harness.RunResult, runErr error) {
 	// A cancel can arrive immediately after admission, before input reaches SQL
 	// or the engine. It still completes the original ACP prompt normally.
@@ -422,6 +478,12 @@ func (s *Service) RunSubmitted(ctx context.Context, owner, id string, input []ha
 		return harness.RunResult{}, err
 	}
 	defer releaseSlot()
+	if policy, ok := ctx.Value(approvalCeilingKey{}).(harness.BotChannelPolicy); ok {
+		policy.SessionApproval = x.ApprovalMode
+		if !applyBotChannelPolicy(&x, &policy) {
+			return harness.RunResult{}, harness.ErrPermissionDenied
+		}
+	}
 	if err = s.checkAutomation(ctx, x); err != nil {
 		return harness.RunResult{}, err
 	}
@@ -667,7 +729,7 @@ func resolveToolPermission(ctx context.Context, p harness.PermissionRequest, dec
 }
 
 func (s *Service) checkAutomation(ctx context.Context, x harness.Session) error {
-	if x.AutomationScope == "" {
+	if x.AutomationScope == "" && (x.BotChannel == nil || x.BotChannel.Scope == "") {
 		return nil
 	}
 	return withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
@@ -676,7 +738,7 @@ func (s *Service) checkAutomation(ctx context.Context, x harness.Session) error 
 }
 
 func (s *Store) checkAutomationTx(ctx context.Context, tx *sql.Tx, x harness.Session) error {
-	if x.AutomationScope == "" {
+	if x.AutomationScope == "" && (x.BotChannel == nil || x.BotChannel.Scope == "") {
 		return nil
 	}
 	if s.CheckAutomationTx == nil {

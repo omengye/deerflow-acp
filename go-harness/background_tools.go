@@ -3,6 +3,7 @@ package deerflow
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,9 +59,16 @@ type backgroundTaskWaitInput struct {
 	AfterVersion int64  `json:"afterVersion" jsonschema:"required,description=Last observed task version; waiting behavior is defined by this tool's description"`
 }
 
+type backgroundTaskSendInput struct {
+	TaskID          string `json:"taskId" jsonschema:"required,description=Exact running native task ID returned by background_agent in this parent session; never guess"`
+	Message         string `json:"message" jsonschema:"required,description=Incremental adjustment or extra constraint for the running native task"`
+	ExpectedVersion int64  `json:"expectedVersion,omitempty" jsonschema:"description=Optional last observed task version; omit if unknown"`
+}
+
 type backgroundTool struct {
 	toolidentity.Native
 	externalHost     *backgroundHost
+	steering         harness.BackgroundSteeringController
 	resolveRole      func(string) (agents.Spec, error)
 	roles            *agents.Catalog
 	tree             bool
@@ -124,7 +132,7 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 		}
 		policy = policies.policy
 	}
-	tools, err := newBackgroundTools(ctx, req, state, policy, h.service, h.AuthorizeTaskAccess, resolve)
+	tools, err := newBackgroundTools(ctx, req, state, policy, h.service, h.AuthorizeTaskAccess, h, resolve)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +196,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 	resolve := func(name string) (agents.Spec, error) {
 		return engine.ResolveDescendant(name, invocation.Spec, invocation.Depth)
 	}
-	tools, err := newBackgroundTools(ctx, req, state, h.currentPolicies().policy, h.service, h.AuthorizeTaskAccess, resolve)
+	tools, err := newBackgroundTools(ctx, req, state, h.currentPolicies().policy, h.service, h.AuthorizeTaskAccess, h, resolve)
 	if err != nil {
 		return nil, err
 	}
@@ -228,8 +236,8 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 	return selected, nil
 }
 
-func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.RawMessage, policy string, service backgroundToolService, authorize func(context.Context, harness.TaskActor) error, resolve ...func(string) (agents.Spec, error)) ([]tool.BaseTool, error) {
-	base := backgroundTool{run: req, state: bytes.Clone(state), policy: policy, service: service, authorize: authorize}
+func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.RawMessage, policy string, service backgroundToolService, authorize func(context.Context, harness.TaskActor) error, steering harness.BackgroundSteeringController, resolve ...func(string) (agents.Spec, error)) ([]tool.BaseTool, error) {
+	base := backgroundTool{run: req, state: bytes.Clone(state), policy: policy, service: service, authorize: authorize, steering: steering}
 	invocation, active, err := einoengine.CurrentRole(ctx)
 	if err != nil {
 		return nil, err
@@ -278,6 +286,13 @@ func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.
 			return nil, err
 		}
 		infos = append(infos, cancel)
+		if !base.worker && steering != nil {
+			send, err := utils.GoStruct2ToolInfo[backgroundTaskSendInput]("task_send", "Send a durable follow-up instruction or correction to a currently running native background task in this parent session. Requires the exact taskId (never guess). Takes effect before the task's next model request; rejected if the task is waiting for approval, ended, or external.")
+			if err != nil {
+				return nil, err
+			}
+			infos = append(infos, send)
+		}
 	}
 	if !readOnly && req.Session.Subagents && pinned.MCPGeneration == "" {
 		if req.RootBudgetID == "" || req.RunID == "" || req.Session.ConfigVersion < 1 || policy == "" {
@@ -398,6 +413,13 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		} else if in.Role != "" {
 			return "", harness.MarkToolNotExecuted(harness.ErrInvalidInput)
 		}
+		if !t.worker && spec.External == nil && (spec.Automatic == nil || !spec.Automatic.Enabled) && t.externalHost != nil && t.externalHost.runtime != nil {
+			if isBot, botErr := t.externalHost.runtime.Store.IsPersonalHomeMain(ctx, t.run.Session.ID); botErr == nil && isBot {
+				if prefs, prefErr := t.externalHost.runtime.Store.PersonalPrefs(ctx); prefErr == nil && prefs.CompletionReport == hr.CompletionReportBriefSummary {
+					spec.Automatic = &hr.AutomaticContinuationPolicy{Version: 1, Enabled: true, Limit: 1}
+				}
+			}
+		}
 		contract, contractErr := spec.Contract()
 		if contractErr != nil {
 			return "", contractErr
@@ -488,6 +510,40 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 			task, err = t.service.Get(readCtx, actor, in.TaskID)
 			return backgroundToolResult(task, true, err)
 		}
+	case "task_send":
+		var in backgroundTaskSendInput
+		if err = decodeBackgroundArguments(args, &in); err != nil || !backgroundText(in.TaskID, 256, false) || !backgroundText(in.Message, 8192, false) || in.ExpectedVersion < 0 {
+			return "", harness.ErrInvalidInput
+		}
+		if t.steering == nil {
+			return "", harness.MarkToolNotExecuted(harness.ErrBackgroundUnavailable)
+		}
+		if t.authorizeTarget != nil {
+			if err = t.authorizeTarget(ctx, in.TaskID); err != nil {
+				return "", backgroundAdmissionError(err)
+			}
+		}
+		callID := compose.GetToolCallID(ctx)
+		if callID == "" || t.run.RunID == "" {
+			return "", harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
+		}
+		// Providers may reuse call IDs on later turns. A retry in the same
+		// run must reuse its receipt without consuming a different turn's.
+		identity, _ := json.Marshal([]string{t.run.RunID, t.workerRole, callID})
+		rec, steerErr := t.steering.SteerBackgroundTask(ctx, actor, harness.BackgroundSteeringRequest{
+			TaskID:          in.TaskID,
+			ExpectedVersion: in.ExpectedVersion,
+			RequestID:       fmt.Sprintf("tool:%x", sha256.Sum256(identity)),
+			Text:            in.Message,
+		})
+		if steerErr != nil {
+			return "", backgroundAdmissionError(steerErr)
+		}
+		data, marshalErr := json.Marshal(rec)
+		if marshalErr != nil {
+			return "", marshalErr
+		}
+		return string(data), nil
 	default:
 		return "", harness.ErrInvalidInput
 	}

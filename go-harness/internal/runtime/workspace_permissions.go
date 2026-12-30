@@ -34,7 +34,7 @@ func (s *Service) workspacePermission(ctx context.Context, x harness.Session, p 
 	// A background continuation or delegated role explicitly disables grants.
 	// A verified automation may look up its own grants without a live desktop.
 	enabled, explicit := ctx.Value(workspaceApprovalsKey{}).(bool)
-	if (!enabled && (explicit || x.AutomationScope == "")) || s.Store == nil || !p.TrustedBuiltin ||
+	if x.BotChannel != nil || (!enabled && (explicit || x.AutomationScope == "")) || s.Store == nil || !p.TrustedBuiltin ||
 		p.OnceOnly || p.RequiresHuman || p.CredentialScope != nil || p.CredentialTarget != "" ||
 		p.ExternalACPParentID != "" || p.MCPServer != "" || p.MCPTool != "" || p.ToolName == "" ||
 		x.TeamControlled() || x.Mode == "plan" || x.ID == "" {
@@ -65,6 +65,7 @@ func (s *Service) workspaceMatchKey(x harness.Session, p harness.PermissionReque
 	sort.Strings(roots)
 	// Session revisions and event identifiers are ephemeral. Match authority
 	// instead, including the mode and any additional attached directories.
+	p = canonicalRememberedRequest(p)
 	p.ID, p.SessionID, p.RunID, p.ToolCallID, p.ConfigVersion = "", "", "", "", 0
 	raw, err := json.Marshal(struct {
 		Version                                         int

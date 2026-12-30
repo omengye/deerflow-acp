@@ -15,6 +15,7 @@ const (
 	taskTreeListMethod                 = "_deerflow/tasks/tree"
 	taskTreeGetMethod                  = "_deerflow/tasks/tree/get"
 	taskTreeCancelMethod               = "_deerflow/tasks/tree/cancel"
+	taskSteerMethod                    = "_deerflow/tasks/steer"
 	authorizeBackgroundResourcesMethod = "_deerflow/tasks/resources/authorize"
 )
 
@@ -25,6 +26,9 @@ func taskTreeCapabilities(controller harness.BackgroundController) map[string]an
 	result := map[string]any{"version": 1, "listMethod": taskTreeListMethod, "getMethod": taskTreeGetMethod, "recentOrder": true}
 	if _, ok := controller.(harness.TaskTreeCanceller); ok {
 		result["cancelMethod"] = taskTreeCancelMethod
+	}
+	if _, ok := controller.(harness.BackgroundSteeringController); ok {
+		result["steerMethod"] = taskSteerMethod
 	}
 	if _, ok := controller.(harness.TaskArtifactReader); ok {
 		result["artifactReadMethod"] = taskArtifactReadMethod
@@ -133,4 +137,27 @@ func (a *Agent) authorizeBackgroundResources(ctx context.Context, raw json.RawMe
 		return nil, invalid
 	}
 	return controller.AuthorizeBackgroundResources(ctx, harness.TaskActor{OwnerID: a.owner, SessionID: request.SessionID}, request.TaskID, request.TaskVersion, request.ResourceVersion)
+}
+
+func (a *Agent) steerBackgroundTaskRequest(ctx context.Context, raw json.RawMessage) (result any, returnErr error) {
+	defer func() { returnErr = backgroundError(returnErr) }()
+	controller, ok := a.service.Background.(harness.BackgroundSteeringController)
+	if !ok {
+		return nil, rpcError(protocol.MethodNotFound, "Background task steering is unavailable")
+	}
+	invalid := rpcError(protocol.InvalidParams, "Invalid background task steering parameters")
+	if len(raw) > 32768 || rejectDuplicateKeys(raw) != nil {
+		return nil, invalid
+	}
+	if _, err := strictObject(raw, "sessionId", "taskId", "expectedVersion", "requestId", "text"); err != nil {
+		return nil, invalid
+	}
+	var request struct {
+		SessionID string `json:"sessionId"`
+		harness.BackgroundSteeringRequest
+	}
+	if json.Unmarshal(raw, &request) != nil || !validID(request.SessionID, 256) || !validID(request.TaskID, 256) || !validID(request.RequestID, 128) || request.ExpectedVersion < 1 {
+		return nil, invalid
+	}
+	return controller.SteerBackgroundTask(ctx, harness.TaskActor{OwnerID: a.owner, SessionID: request.SessionID}, request.BackgroundSteeringRequest)
 }

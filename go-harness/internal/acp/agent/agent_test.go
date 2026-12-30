@@ -251,6 +251,9 @@ func stopReason(t *testing.T, raw json.RawMessage, want string) {
 type sessionUpdate struct {
 	SessionID string `json:"sessionId"`
 	Update    struct {
+		Meta struct {
+			DeerFlow map[string]any `json:"deerflow"`
+		} `json:"_meta"`
 		Kind       string          `json:"sessionUpdate"`
 		MessageID  string          `json:"messageId"`
 		Content    json.RawMessage `json:"content"`
@@ -594,7 +597,14 @@ func TestLoadReplaysHistoryBeforeResponseAndResumeDoesNot(t *testing.T) {
 	if live.Update.MessageID == "" {
 		t.Fatal("live content lacks message ID")
 	}
+	if live.Update.Meta.DeerFlow != nil {
+		t.Fatal("live chunk received replay metadata")
+	}
 	stopReason(t, first.success(t, prompt), "end_turn")
+	const started, completed = "2026-12-28T12:21:45.8Z", "2026-12-28T12:22:34.07Z"
+	if _, err := f.db.DB().Exec("UPDATE harness_runs SET created_at=?,updated_at=? WHERE session_id=?", started, completed, sid); err != nil {
+		t.Fatal(err)
+	}
 	closed := first.request(t, "session/close", map[string]any{"sessionId": sid})
 	first.success(t, closed)
 	second := connect(t, f.service)
@@ -602,6 +612,9 @@ func TestLoadReplaysHistoryBeforeResponseAndResumeDoesNot(t *testing.T) {
 	load := second.request(t, "session/load", map[string]any{"sessionId": sid, "cwd": f.cwd, "mcpServers": []any{}})
 	question := update(t, second.read(t), sid, "user_message_chunk")
 	answer := update(t, second.read(t), sid, "agent_message_chunk")
+	if meta := question.Update.Meta.DeerFlow; meta["turnStartedAt"] != started || meta["turnCompletedAt"] != completed {
+		t.Fatalf("wrong historical times: %v", meta)
+	}
 	if chunkText(t, question) != "durable question" || chunkText(t, answer) != "durable answer" {
 		t.Fatalf("history=%+v %+v", question, answer)
 	}

@@ -17,6 +17,30 @@ import (
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 )
 
+// Use the mode admitted for the waiting execution, including after a restart
+// or a channel setting change. A different binding cannot answer this turn.
+func (c *Client) channelExecutionConfig(ctx context.Context, id, run string) (harness.Session, error) {
+	var x harness.Session
+	var raw []byte
+	if err := c.store.DB().QueryRowContext(ctx, "SELECT config FROM harness_executions WHERE session_id=? AND run_id=?", id, run).Scan(&raw); err != nil {
+		return x, err
+	}
+	if json.Unmarshal(raw, &x) != nil || x.ID != id || x.TeamControlled() {
+		return x, harness.ErrExecutionConflict
+	}
+	if x.BotChannel != nil && x.BotChannel.Scope != "" {
+		d, ok := channels.DispatchFromContext(ctx)
+		if !ok {
+			return x, harness.ErrPermissionDenied
+		}
+		scope, err := c.channels.ApprovalScope(d)
+		if err != nil || x.BotChannel.Scope != scope {
+			return x, harness.ErrPermissionDenied
+		}
+	}
+	return x, nil
+}
+
 func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace string, command []string, approval string) (out automation.Outcome, err error) {
 	out = automation.Outcome{SessionID: id, Status: "completed"}
 	deciding := command[0] == "/approve" || command[0] == "/deny"
@@ -32,9 +56,29 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	owner := hr.NewID()
-	defer func() { err = errors.Join(err, c.service.Disconnect(context.Background(), owner)) }()
-	x, err := c.service.Load(ctx, owner, id, workspace, false, nil)
+	_, botBridged := channels.BotBridgeFromContext(ctx)
+	if botBridged && (deciding || reviewing || command[0] == "/status") {
+		if altID, altCWD, ok := c.resolveBotPastApprovalTarget(ctx, id, command, deciding); ok {
+			id, workspace = altID, altCWD
+		}
+	}
+	defer func() {
+		err = errors.Join(err, c.service.Disconnect(context.Background(), owner))
+		if botBridged && id != "" {
+			c.service.NotifySessionChanged(id)
+		}
+	}()
+	var x harness.Session
+	if botBridged {
+		x, err = c.service.LoadIdleForBotChannel(ctx, owner, id, workspace, false, nil)
+	} else {
+		x, err = c.service.Load(ctx, owner, id, workspace, false, nil)
+	}
 	if err != nil {
+		if botBridged && errors.Is(err, harness.ErrBusy) {
+			out.Text = "桌面端正在处理当前 Bot 话题，请稍后再试或回到桌面查看。"
+			return out, err
+		}
 		out.Text = channelAttention(id, nil, err)
 		return out, err
 	}
@@ -45,6 +89,13 @@ func (c *Client) channelExecutionCommand(ctx context.Context, id, workspace stri
 	}
 	if err != nil {
 		return out, err
+	}
+	if botBridged && state.Status == harness.ExecutionWaitingInput {
+		x, err = c.channelExecutionConfig(ctx, id, state.RunID)
+		if err != nil {
+			return out, err
+		}
+		approval = harness.LimitApproval(approval, x.ApprovalMode)
 	}
 	if command[0] == "/stop" {
 		if state.Status != harness.ExecutionWaitingInput {
@@ -330,7 +381,7 @@ func (c *Client) channelWaitingNotice(ctx context.Context, owner string, x harne
 }
 
 func channelAutoApproves(session harness.Session, approval string, request harness.PermissionRequest) bool {
-	return request.ToolName != "" && session.Mode != "plan" && !session.IsReadOnly() && session.ApprovalMode == harness.ApprovalFullAccess && approval == harness.ApprovalFullAccess
+	return request.ToolName != "" && !request.RequiresHuman && session.Mode != "plan" && !session.IsReadOnly() && session.ApprovalMode == harness.ApprovalFullAccess && approval == harness.ApprovalFullAccess
 }
 
 func channelConfirmationReview(p harness.PermissionRequest) (string, bool) {

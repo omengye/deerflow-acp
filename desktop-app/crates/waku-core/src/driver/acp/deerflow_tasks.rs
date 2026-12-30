@@ -370,7 +370,10 @@ impl NotificationState {
             let _ = events.send(DriverEvent::DeerFlowTasks(Event::Invalidated {
                 connection_id: self.connection.clone(),
                 session_id: self.session.clone(),
-                status: Some(StatusChange { revision, tree, execution, budget }),
+                status: Some(StatusChange {
+                    revision, tree, execution, budget,
+                    overview: params["overview"].as_bool(),
+                }),
                 cleanup: None,
             }));
         }
@@ -477,6 +480,7 @@ fn capabilities(value: &Value) -> Capabilities {
         recent_order: supported && tree["recentOrder"] == true,
         status_updates: supported && tree["statusNotification"] == "_deerflow/runtime/status_changed",
         cancel: supported && tree["cancelMethod"] == "_deerflow/tasks/tree/cancel",
+        steer_task: supported && tree["steerMethod"] == "_deerflow/tasks/steer",
         permission: background["version"] == 1
             && background["permissionMethod"] == "_deerflow/tasks/permission/get"
             && background["approveMethod"] == "_deerflow/tasks/approve",
@@ -668,6 +672,30 @@ impl TaskConnection {
                 (
                     "_deerflow/tasks/tree/cancel",
                     json!({"rootId":root_id,"nodeId":node_id,"expectedVersion":expected_version}),
+                )
+            }
+            Action::SteerTask {
+                task_id,
+                expected_version,
+                request_id,
+                text,
+            } => {
+                anyhow::ensure!(
+                    self.capabilities.steer_task
+                        && *expected_version > 0
+                        && !task_id.is_empty()
+                        && !request_id.is_empty()
+                        && !text.trim().is_empty(),
+                    "background task steering is unavailable"
+                );
+                (
+                    "_deerflow/tasks/steer",
+                    json!({
+                        "taskId": task_id,
+                        "expectedVersion": expected_version,
+                        "requestId": request_id,
+                        "text": text,
+                    }),
                 )
             }
             Action::BackgroundGet { task_id } => ("_deerflow/tasks/get", json!({"taskId":task_id})),
@@ -1073,6 +1101,7 @@ fn response(action: &Action, data: Value) -> anyhow::Result<Response> {
         Action::ReceiptList { .. } => Response::Receipts(serde_json::from_value(data)?),
         Action::List { .. } => Response::Page(serde_json::from_value(data)?),
         Action::Get { .. } | Action::Cancel { .. } => Response::Node(serde_json::from_value(data)?),
+        Action::SteerTask { .. } => Response::Steer(serde_json::from_value(data)?),
         Action::Permission { .. } => Response::Permission(data),
         Action::ExecutionGet { .. } | Action::ExecutionCancel { .. } => {
             Response::Execution(serde_json::from_value(data)?)
@@ -1142,10 +1171,21 @@ mod tests {
         change["tree"] = Value::Null;
         state.status_changed(&change, &events);
         change["tree"] = json!(false);
+        change["overview"] = json!(false);
+        state.status_changed(&change, &events);
+        change["revision"] = json!(3);
+        change["overview"] = json!(true);
+        state.status_changed(&change, &events);
+        change["revision"] = json!(4);
+        change.as_object_mut().unwrap().remove("overview");
         state.status_changed(&change, &events);
         let received: Vec<_> = received.try_iter().collect();
         assert!(matches!(received.as_slice(), [DriverEvent::DeerFlowTasks(Event::Invalidated {
-            connection_id, session_id, status: Some(StatusChange { revision: 2, tree: false, execution: false, budget: true }), cleanup: None,
+            connection_id, session_id, status: Some(StatusChange { revision: 2, tree: false, execution: false, budget: true, overview: Some(false) }), cleanup: None,
+        }), DriverEvent::DeerFlowTasks(Event::Invalidated {
+            status: Some(StatusChange { revision: 3, overview: Some(true), .. }), ..
+        }), DriverEvent::DeerFlowTasks(Event::Invalidated {
+            status: Some(StatusChange { revision: 4, overview: None, .. }), ..
         })] if connection_id == "connection" && session_id == "session"));
     }
 

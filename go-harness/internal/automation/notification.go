@@ -16,6 +16,8 @@ func StatusLabel(status string) string {
 		return "已跳过"
 	case "unknown":
 		return "结果未知"
+	case "cancelled", "canceled":
+		return "已取消"
 	default:
 		return status
 	}
@@ -35,6 +37,9 @@ func NotificationText(spec Spec, occ Occurrence) string {
 		b.WriteString(text)
 	} else if occ.Outcome.Status == "completed" {
 		b.WriteString("\n\n（本次执行没有文字结果）")
+	} else if occ.Outcome.AttentionReason != "" {
+		b.WriteString("\n\n原因：")
+		b.WriteString(occ.Outcome.AttentionReason)
 	}
 	if occ.Outcome.Status != "completed" && occ.Outcome.SessionID != "" {
 		fmt.Fprintf(&b, "\n\n会话：%s", occ.Outcome.SessionID)

@@ -8,6 +8,28 @@ use serde::Deserialize;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clicks_share_a_read_and_changes_supersede_it_once() {
+        let mut today = Today::default();
+        assert!(today.queue_change());
+        assert!(!today.queue_change());
+        let first = today.begin_read().unwrap();
+        assert!(!today.queued);
+        assert!(today.begin_read().is_none());
+        assert!(!today.again);
+        today.days = 3;
+        assert!(!today.queue_change());
+        today.days = 7;
+        assert!(!today.queue_change());
+        assert!(today.begin_read().is_none());
+        assert_eq!(today.finish_read(first), Some(false));
+        let next = today.begin_read().unwrap();
+        assert_eq!(today.selected_days(), 7);
+        assert_eq!(today.finish_read(first), None);
+        assert_eq!(today.finish_read(next), Some(true));
+        assert!(today.loading.is_none() && !today.again);
+    }
+
     #[cfg(target_os = "windows")]
     impl Waku {
         pub(in crate::app::bot) fn test_open_today(&mut self, cx: &mut Context<Self>) {
@@ -128,6 +150,7 @@ mod tests {
 
         let pref = waku_client::persistence::BotNotificationPreference {
             system_approvals: true,
+            system_failures: true,
             quiet_hours_enabled: true,
             quiet_start_hour: 22,
             quiet_end_hour: 8,
@@ -153,6 +176,12 @@ pub(super) struct Item {
     node_id: String,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    failure_kind: String,
+    #[serde(default)]
+    retries: u32,
     group: String,
     status: String,
     #[serde(default)]
@@ -207,6 +236,29 @@ impl Item {
             _ => "bot.today_refresh_needed",
         });
         let mut parts = vec![state.to_owned()];
+        if !self.failure_kind.is_empty() {
+            let reason = match self.failure_kind.as_str() {
+                "quota" => label("bot.today_fail_quota"),
+                "rate_limit" => label("bot.today_fail_rate_limit"),
+                "auth" => label("bot.today_fail_auth"),
+                "network" => label("bot.today_fail_network"),
+                "overloaded" => label("bot.today_fail_overloaded"),
+                "budget" => label("bot.today_fail_budget"),
+                "cancelled" => label("bot.today_fail_cancelled"),
+                _ => "",
+            };
+            if !reason.is_empty() {
+                if self.retries > 0 {
+                    parts.push(tr!(
+                        "bot.today_fail_retries",
+                        reason = reason,
+                        count = self.retries
+                    ));
+                } else {
+                    parts.push(reason.to_owned());
+                }
+            }
+        }
         if history {
             parts.push(tr!("bot.history"))
         }
@@ -288,7 +340,9 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Today {
     view: Option<Snapshot>,
+    days: u8,
     loading: Option<Uuid>,
+    queued: bool,
     again: bool,
     recheck_on_switch: bool,
     settling: HashMap<String, Uuid>,
@@ -304,6 +358,44 @@ pub(super) struct Today {
 }
 
 impl Today {
+    fn begin_read(&mut self) -> Option<Uuid> {
+        if self.loading.is_some() {
+            return None;
+        }
+        self.queued = false;
+        let request = Uuid::new_v4();
+        self.loading = Some(request);
+        Some(request)
+    }
+
+    fn invalidate_read(&mut self) {
+        self.again |= self.loading.is_some();
+    }
+
+    fn queue_change(&mut self) -> bool {
+        if self.loading.is_some() {
+            self.invalidate_read();
+            return false;
+        }
+        !std::mem::replace(&mut self.queued, true)
+    }
+
+    // A connection reset can retire a request entirely. If a change arrived
+    // during the read, skip its data and notifications and fetch once more.
+    fn finish_read(&mut self, request: Uuid) -> Option<bool> {
+        if self.loading != Some(request) {
+            return None;
+        }
+        self.loading = None;
+        Some(!std::mem::take(&mut self.again))
+    }
+
+    fn selected_days(&self) -> u8 {
+        match self.days {
+            3 | 7 => self.days,
+            _ => 1,
+        }
+    }
     pub(super) fn leave(&mut self) {
         self.pending = None;
         self.recheck_on_switch |= self.opened;
@@ -378,8 +470,7 @@ impl Waku {
         let t = &mut self.bot.today;
         // Do not allow a response started before a permission boundary
         // to overwrite the newer UI state.
-        t.loading = None;
-        t.again = false;
+        t.invalidate_read();
         if resolved {
             if let Some(view) = &mut t.view {
                 view.clear_foreground_approval(&native, current);
@@ -437,25 +528,25 @@ impl Waku {
         self.refresh_visible_today(cx);
     }
 
-    pub(super) fn toggle_bot_system_notifications(&mut self, cx: &mut Context<Self>) {
-        let mut pref = self.bot.today.notify_pref;
-        pref.system_approvals = !pref.system_approvals;
+    fn save_bot_notify_pref(
+        &mut self,
+        pref: waku_client::persistence::BotNotificationPreference,
+        toast: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.bot.today.notify_pref = pref;
         self.bot.today.preference_loaded = true;
-        let toast = if pref.system_approvals {
-            tr!("bot.os_notify_enabled")
-        } else {
-            tr!("bot.os_notify_disabled")
-        };
-        self.show_toast(toast);
+        if let Some(msg) = toast {
+            self.show_toast(msg);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let saved =
-                cx.background_executor()
-                    .spawn(async move {
-                        waku_client::persistence::save_bot_notification_preference(&pref)
-                    })
-                    .await;
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    waku_client::persistence::save_bot_notification_preference(&pref)
+                })
+                .await;
             if saved.is_err() {
                 let _ = this.update(cx, |this, cx| {
                     this.show_toast(tr!("bot.today_save_failed"));
@@ -466,14 +557,67 @@ impl Waku {
         .detach();
     }
 
+    pub(super) fn toggle_bot_system_notifications(&mut self, cx: &mut Context<Self>) {
+        let mut pref = self.bot.today.notify_pref;
+        pref.system_approvals = !pref.system_approvals;
+        let toast = if pref.system_approvals {
+            tr!("bot.os_notify_enabled")
+        } else {
+            tr!("bot.os_notify_disabled")
+        };
+        self.save_bot_notify_pref(pref, Some(toast), cx);
+    }
+
+    fn toggle_bot_failure_notifications(&mut self, cx: &mut Context<Self>) {
+        let mut pref = self.bot.today.notify_pref;
+        pref.system_failures = !pref.system_failures;
+        self.save_bot_notify_pref(pref, None, cx);
+    }
+
+    fn toggle_bot_quiet_hours(&mut self, cx: &mut Context<Self>) {
+        let mut pref = self.bot.today.notify_pref;
+        pref.quiet_hours_enabled = !pref.quiet_hours_enabled;
+        self.save_bot_notify_pref(pref, None, cx);
+    }
+
+    fn cycle_bot_quiet_hours(&mut self, start: bool, cx: &mut Context<Self>) {
+        let mut pref = self.bot.today.notify_pref;
+        pref.quiet_hours_enabled = true;
+        if start {
+            pref.quiet_start_hour = (pref.quiet_start_hour + 1) % 24;
+        } else {
+            pref.quiet_end_hour = (pref.quiet_end_hour + 1) % 24;
+        }
+        self.save_bot_notify_pref(pref, None, cx);
+    }
+
+    fn set_today_days(&mut self, days: u8, cx: &mut Context<Self>) {
+        if self.bot.today.selected_days() == days {
+            return;
+        }
+        self.bot.today.days = days;
+        self.refresh_background_today(cx);
+        cx.notify();
+    }
+
     pub(in crate::app) fn invalidate_bot_today(&mut self, native: &str, cx: &mut Context<Self>) {
         if self
             .bot
             .home
             .as_ref()
-            .is_some_and(|h| h.native.as_deref() == Some(native) || h.previous(native).is_some())
+            .is_some_and(|h| h.today_supported && (h.native.as_deref() == Some(native) || h.previous(native).is_some()))
+            && self.bot.today.queue_change()
         {
-            self.refresh_background_today(cx);
+            // One event batch can include the active Bot and its previous
+            // topic. Read their shared snapshot after the whole batch.
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if std::mem::take(&mut this.bot.today.queued) {
+                        this.request_today(cx);
+                    }
+                });
+            });
         }
     }
 
@@ -484,11 +628,12 @@ impl Waku {
             .as_ref()
             .is_some_and(|h| h.today_supported && h.native.is_some())
         {
+            self.bot.today.invalidate_read();
             self.request_today(cx);
         }
     }
 
-    pub(super) fn refresh_visible_today(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn refresh_visible_today(&mut self, cx: &mut Context<Self>) {
         if self.workspace_page == WorkspacePage::Chat
             && self.settings_page.is_none()
             && (self.bot.today.opened
@@ -515,17 +660,17 @@ impl Waku {
         if self.bot.writing || self.daemon.local_transport_unavailable() {
             return;
         }
-        if self.bot.today.loading.is_some() {
-            self.bot.today.again = true;
+        let Some(request) = self.bot.today.begin_read() else {
             return;
-        }
-        let request = Uuid::new_v4();
-        self.bot.today.loading = Some(request);
+        };
         let client = self.daemon.client();
         let connection = client.connection_id();
         let mut input = json!({"operation":"personal.today","expected_instance_id":home.instance,"expected_revision":home.revision});
+        let days = self.bot.today.selected_days();
+        if days > 1 {
+            input["days"] = json!(days);
+        }
         let read_preference = !self.bot.today.preference_loaded;
-        cx.notify();
         cx.spawn(async move |this, cx| {
             let (reply, dismissed, notify_pref) = cx
                 .background_executor()
@@ -546,13 +691,16 @@ impl Waku {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.bot.today.loading != Some(request) {
+                let Some(current) = this.bot.today.finish_read(request) else {
                     return;
-                }
-                this.bot.today.loading = None;
+                };
                 if connection != this.daemon.client().connection_id()
                     || !this.bot.home.as_ref().is_some_and(|h| home.same_binding(h))
                 {
+                    return;
+                }
+                if !current {
+                    this.request_today(cx);
                     return;
                 }
                 let reply = reply.unwrap_or_default();
@@ -593,27 +741,40 @@ impl Waku {
                 if let Some(pref) = notify_pref {
                     t.notify_pref = pref;
                 }
-                let mut os_notify = false;
+                let mut os_notify_body: Option<String> = None;
                 if let Some(ref snapshot) = data {
                     let has_approval = snapshot.items.iter().any(|i| {
                         i.group == "attention"
                             && i.status == "approval"
                             && !i.is_foreground_approval(hidden.as_deref())
                     });
-                    let next_key = has_approval
-                        .then(|| snapshot.reminder(hidden.as_deref()).map(|r| r[1].clone()))
-                        .flatten();
+                    let has_failure = snapshot.items.iter().any(|i| {
+                        i.status == "failed"
+                            && (i.group == "attention" || i.group == "result")
+                    });
+                    let next_key = if has_approval {
+                        snapshot.reminder(hidden.as_deref()).map(|r| r[1].clone())
+                    } else if has_failure && t.notify_pref.system_failures {
+                        snapshot
+                            .items
+                            .iter()
+                            .find(|i| i.status == "failed")
+                            .map(|i| format!("fail:{}:{}", i.source_session_id, i.at))
+                    } else {
+                        None
+                    };
                     if !t.notified_baseline {
                         t.notified_baseline = true;
                         t.notified_key = next_key;
                     } else if next_key.is_some() && next_key != t.notified_key {
                         t.notified_key = next_key;
                         let hour = chrono::Timelike::hour(&chrono::Local::now()) as u8;
-                        if t.notify_pref.system_approvals
-                            && !t.notify_pref.in_quiet_hours(hour)
-                            && !viewing_bot
-                        {
-                            os_notify = true;
+                        if !t.notify_pref.in_quiet_hours(hour) && !viewing_bot {
+                            if has_approval && t.notify_pref.system_approvals {
+                                os_notify_body = Some(tr!("bot.os_approval_body"));
+                            } else if has_failure && t.notify_pref.system_failures {
+                                os_notify_body = Some(tr!("bot.os_failure_body"));
+                            }
                         }
                     } else if next_key.is_none() {
                         t.notified_key = None;
@@ -622,21 +783,19 @@ impl Waku {
                 if data.is_some() || changed {
                     t.view = data;
                 }
-                if os_notify {
+                if let Some(body) = os_notify_body {
                     let tag = bot_session_id
                         .map(task_notification_tag)
                         .unwrap_or_else(|| "deerflow-bot-approval".into());
                     crate::platform::show_task_notification(
                         &tag,
                         &tr!("bot.title"),
-                        &tr!("bot.os_approval_body"),
+                        &body,
                         cx,
                     );
                 }
                 if changed {
                     this.refresh_bot(cx);
-                } else if std::mem::take(&mut t.again) {
-                    this.refresh_background_today(cx);
                 }
                 cx.notify();
             });
@@ -668,8 +827,16 @@ impl Waku {
             self.show_toast(tr!("bot.conflict"));
             return;
         }
-        // The task browser queues Get until Ready for this native session.
-        self.open_external_task_detail(id, &(item.root_id, item.node_id), cx);
+        if item.status == "approval" {
+            if item.kind == "background" {
+                self.locate_chat_approval(id, (item.root_id, item.node_id), cx);
+            } else {
+                // The chat owns both live foreground requests and recovery.
+                self.maybe_refresh_deerflow_tasks(cx);
+            }
+        } else {
+            self.open_external_task_detail(id, &(item.root_id, item.node_id), cx);
+        }
     }
 
     fn open_today_item(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,16 +951,113 @@ impl Waku {
                 )
                 .child(task_button(
                     "today-refresh",
-                    if t.loading.is_some() {
-                        tr!("bot.today_loading")
-                    } else {
-                        tr!("bot.today_refresh")
-                    },
-                    t.loading.is_some(),
+                    tr!("bot.today_refresh"),
+                    false,
                     cx,
                     |this, _, cx| this.request_today(cx),
                 )),
         );
+        let selected_days = t.selected_days();
+        let pref = t.notify_pref;
+        let range_bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        task_button("today-days-1", tr!("bot.today_range_1d"), false, cx, |this, _, cx| {
+                            this.set_today_days(1, cx)
+                        })
+                        .when(selected_days == 1, |s| {
+                            s.text_color(theme.accent).border_color(theme.accent)
+                        }),
+                    )
+                    .child(
+                        task_button("today-days-3", tr!("bot.today_range_3d"), false, cx, |this, _, cx| {
+                            this.set_today_days(3, cx)
+                        })
+                        .when(selected_days == 3, |s| {
+                            s.text_color(theme.accent).border_color(theme.accent)
+                        }),
+                    )
+                    .child(
+                        task_button("today-days-7", tr!("bot.today_range_7d"), false, cx, |this, _, cx| {
+                            this.set_today_days(7, cx)
+                        })
+                        .when(selected_days == 7, |s| {
+                            s.text_color(theme.accent).border_color(theme.accent)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_wrap()
+                    .child(
+                        task_button(
+                            "today-notify-failures",
+                            tr!("bot.today_notify_failures"),
+                            false,
+                            cx,
+                            |this, _, cx| this.toggle_bot_failure_notifications(cx),
+                        )
+                        .when(pref.system_failures, |s| {
+                            s.text_color(theme.accent).border_color(theme.accent)
+                        }),
+                    )
+                    .child(
+                        task_button(
+                            "today-quiet-hours",
+                            if pref.quiet_hours_enabled {
+                                tr!(
+                                    "bot.today_dnd_active",
+                                    start = format!("{:02}:00", pref.quiet_start_hour % 24),
+                                    end = format!("{:02}:00", pref.quiet_end_hour % 24)
+                                )
+                            } else {
+                                tr!("bot.today_dnd_off")
+                            },
+                            false,
+                            cx,
+                            |this, _, cx| this.toggle_bot_quiet_hours(cx),
+                        )
+                        .when(pref.quiet_hours_enabled, |s| {
+                            s.text_color(theme.accent).border_color(theme.accent)
+                        }),
+                    )
+                    .when(pref.quiet_hours_enabled, |row| {
+                        row.child(
+                            task_button(
+                                "today-dnd-start",
+                                format!("{:02}h→", pref.quiet_start_hour % 24),
+                                false,
+                                cx,
+                                |this, _, cx| this.cycle_bot_quiet_hours(true, cx),
+                            )
+                            .tooltip(Tooltip::text(tr!("bot.today_dnd_start_tip"))),
+                        )
+                        .child(
+                            task_button(
+                                "today-dnd-end",
+                                format!("→{:02}h", pref.quiet_end_hour % 24),
+                                false,
+                                cx,
+                                |this, _, cx| this.cycle_bot_quiet_hours(false, cx),
+                            )
+                            .tooltip(Tooltip::text(tr!("bot.today_dnd_end_tip"))),
+                        )
+                    }),
+            );
+        column = column.child(range_bar);
         if t.failed {
             column = column.child(tr!("bot.today_error"))
         }
@@ -889,6 +1153,14 @@ impl Waku {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(item.display_title().to_owned()),
                         )
+                        .when(!item.summary.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(sp(12.))
+                                    .text_color(theme.text)
+                                    .child(item.summary.clone()),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(sp(12.))

@@ -27,6 +27,24 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 		if strings.TrimSpace(prompt) == "/new" {
 			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
+			if botTarget, botBridged := channels.BotBridgeFromContext(ctx); botBridged {
+				if !botTarget.AllowNewTopic {
+					return automation.Outcome{SessionID: existing, Status: "completed", Text: "当前渠道绑定不允许在聊天中开启 Bot 新话题，请在桌面端 Bot 中开启。"}, nil
+				}
+				home, homeErr := c.service.Store.PersonalHome(ctx)
+				if homeErr != nil {
+					return out, homeErr
+				}
+				next, topicErr := c.service.NewPersonalTopic(ctx, workspace, approval, home.Revision)
+				if topicErr != nil {
+					return out, topicErr
+				}
+				if err = bind(next.MainSessionID); err != nil {
+					return out, err
+				}
+				c.service.NotifySessionChanged(next.MainSessionID)
+				return automation.Outcome{SessionID: next.MainSessionID, Status: "completed", Text: "已为 Bot 开启并切换到新话题。请发送你的问题。\n话题：" + next.MainSessionID + "\n旧话题和待审批记录仍保留在 Bot 历史中。"}, nil
+			}
 			owner := hr.NewID()
 			defer func() { err = errors.Join(err, c.service.Disconnect(context.Background(), owner)) }()
 			x, err := c.service.NewSession(ctx, owner, workspace)
@@ -49,7 +67,11 @@ func (c *Client) channelRun(ctx context.Context, existing, workspace, prompt, ap
 		out.SessionID = existing
 	}
 	if err != nil || out.Status != "completed" {
-		out.Attention = channelAttention(out.SessionID, execution, err)
+		if _, botBridged := channels.BotBridgeFromContext(ctx); botBridged && errors.Is(err, harness.ErrBusy) {
+			out.Attention = "桌面端正在处理当前 Bot 话题，请稍后再试，或发送 /status 查看状态。"
+		} else {
+			out.Attention = channelAttention(out.SessionID, execution, err)
+		}
 		if execution != nil && execution.Status == harness.ExecutionWaitingInput {
 			if _, ok := channels.DispatchFromContext(ctx); ok {
 				status, statusErr := c.channelExecutionCommand(ctx, out.SessionID, workspace, []string{"/status"}, approval)

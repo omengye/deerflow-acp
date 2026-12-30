@@ -24,9 +24,24 @@ func TestACPExecutableImageArtifactAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	encodedImage := base64.StdEncoding.EncodeToString(imageData.Bytes())
-	var calls atomic.Int32
+	var calls, reviews atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		// Plain ACP has no authenticated desktop output grant. Its independent
+		// review must not receive the image or advance the task conversation.
+		var req mcpModelRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if req.answerReview(w) {
+			reviews.Add(1)
+			if bytes.Contains(body, []byte(encodedImage)) || !bytes.Contains(body, []byte("present_files")) {
+				t.Error("unexpected evidence for file presentation")
+			}
+			return
+		}
 		if !bytes.Contains(body, []byte("data:image/png;base64,"+encodedImage)) {
 			t.Error("ACP image did not reach actual model adapter")
 		}
@@ -101,8 +116,8 @@ func TestACPExecutableImageArtifactAndRestart(t *testing.T) {
 	if replay := p.request(t, "_deerflow/artifacts/list", map[string]any{"sessionId": session.ID}); !bytes.Equal(replay, list) {
 		t.Fatalf("artifact URI changed after restart: before=%s after=%s", list, replay)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("restart caused model/tool replay: calls=%d", calls.Load())
+	if calls.Load() != 2 || reviews.Load() != 1 {
+		t.Fatalf("unexpected task or review replay: task calls=%d reviews=%d", calls.Load(), reviews.Load())
 	}
 	p.stop(t)
 }

@@ -58,6 +58,10 @@ pub(super) fn format_message_time(created_at: u64) -> String {
 }
 
 fn format_message_time_at(created_at: u64, now: DateTime<Local>) -> String {
+    // Replayed messages may have no trustworthy timestamp.
+    if created_at == 0 {
+        return String::new();
+    }
     let Ok(seconds) = i64::try_from(created_at) else {
         return String::new();
     };
@@ -1647,6 +1651,7 @@ mod message_time_tests {
     #[test]
     fn message_time_includes_calendar_context_for_older_messages() {
         let now = local_datetime(2026, 8, 9, 16, 0); // Sunday
+        assert!(format_message_time_at(0, now).is_empty());
 
         assert_eq!(
             format_message_time_at(unix_seconds(local_datetime(2026, 8, 9, 9, 5)), now),

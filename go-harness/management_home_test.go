@@ -92,6 +92,19 @@ func TestPersonalHomeManagement(t *testing.T) {
 	if err != nil || !ok || snap.Partial || snap.Timezone != "Asia/Shanghai" || len(snap.Items) > 0 || snap.Revision != 1 {
 		t.Fatalf("today: %+v %v", v, err)
 	}
+	today.Fields["days"] = json.RawMessage("3")
+	v, err = c.ManageLocal(ctx, today)
+	snap, ok = v.(runtime.PersonalToday)
+	if err != nil || !ok || snap.Days != 3 {
+		t.Fatalf("today 3 days: %+v %v", v, err)
+	}
+	for _, badDays := range []string{"0", "8", "-1", `"3"`} {
+		today.Fields["days"] = json.RawMessage(badDays)
+		if _, err = c.ManageLocal(ctx, today); err == nil {
+			t.Fatalf("accepted invalid days %s", badDays)
+		}
+	}
+	delete(today.Fields, "days")
 	c.Close()
 	reopened, err := Open(ctx, cfg)
 	if err != nil {

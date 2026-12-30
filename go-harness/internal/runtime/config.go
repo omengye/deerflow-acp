@@ -365,15 +365,14 @@ func permissionPolicyForAction(mode harness.PermissionMode, action harness.Permi
 		return permissionPolicy{decision: base}
 	}
 	// An automatic decision never creates a remembered grant.
-	approval := x.ApprovalMode
-	if approval == "" {
-		approval = mode.DefaultApproval()
+	if p.RequiresHuman {
+		return permissionPolicy{}
 	}
-	switch approval {
+	switch x.EffectiveApproval(mode) {
 	case harness.ApprovalFullAccess:
 		return permissionPolicy{decision: harness.AllowOnce}
 	case harness.ApprovalAuto:
-		if harness.ToolRisk(p, x.CWD, action) == harness.RiskLow {
+		if x.ToolRisk(p, action) == harness.RiskLow {
 			return permissionPolicy{decision: harness.AllowOnce}
 		}
 	case harness.ApprovalAsk:

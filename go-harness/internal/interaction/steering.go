@@ -34,3 +34,17 @@ func Steering(ctx context.Context) (SteeringFeed, bool) {
 	feed, ok := ctx.Value(steeringKey{}).(SteeringFeed)
 	return feed, ok
 }
+
+type taskSteeringKey struct{}
+
+// WithTaskSteering attaches a task-scoped steering feed exclusively to a
+// native background task attempt. It never shares context state with
+// foreground steering.
+func WithTaskSteering(ctx context.Context, feed SteeringFeed) context.Context {
+	return context.WithValue(ctx, taskSteeringKey{}, feed)
+}
+
+func TaskSteering(ctx context.Context) (SteeringFeed, bool) {
+	feed, ok := ctx.Value(taskSteeringKey{}).(SteeringFeed)
+	return feed, ok
+}

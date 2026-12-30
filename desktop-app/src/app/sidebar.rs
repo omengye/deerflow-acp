@@ -1091,7 +1091,7 @@ impl Waku {
 
     fn render_sidebar_schedules(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current(cx);
-        let unread = self.schedule_inbox.unread_fallback_count();
+        let unread = self.schedule_inbox.unread_badge_count();
         self.render_sidebar_action_row(
             "sidebar-schedules",
             "icons/hourglass.svg",

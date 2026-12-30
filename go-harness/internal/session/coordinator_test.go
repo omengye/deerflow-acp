@@ -9,6 +9,46 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
+func TestMaintenanceWakeOnceAfterBusyRelease(t *testing.T) {
+	c := NewCoordinator()
+	ctx := context.Background()
+	if _, err := c.Attach("s", "a"); err != nil {
+		t.Fatal(err)
+	}
+	_, release, err := c.Begin(ctx, "s", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	notify := func() {
+		calls++
+		// Callbacks run after releasing the lock and the admission fence.
+		_, done, err := c.BeginMaintenance(ctx, "s", "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done()
+	}
+	for range 3 {
+		if _, _, err = c.BeginMaintenanceOrNotify(ctx, "s", "a", notify); !errors.Is(err, harness.ErrBusy) {
+			t.Fatal(err)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("notified before cleanup")
+	}
+	release()
+	release()
+	_, done, err := c.BeginMaintenanceOrNotify(ctx, "s", "a", notify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if calls != 1 {
+		t.Fatalf("expected only one release notice, got %d", calls)
+	}
+}
+
 func TestCancelKeepsBusyUntilCleanup(t *testing.T) {
 	c := NewCoordinator()
 	if _, err := c.Attach("s", "a"); err != nil {

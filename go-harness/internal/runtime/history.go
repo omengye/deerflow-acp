@@ -116,7 +116,13 @@ func (s *Store) HistoryPage(ctx context.Context, id, cursor string, limit int) (
 			return page, fmt.Errorf("%w: invalid history cursor", harness.ErrInvalidInput)
 		}
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT sequence,event FROM harness_events e WHERE session_id=? AND sequence>? AND sequence<=? AND NOT EXISTS(SELECT 1 FROM harness_conversation_hidden_events h WHERE h.session_id=e.session_id AND e.sequence BETWEEN h.first_sequence AND h.last_sequence) ORDER BY sequence LIMIT ?`, id, position.After, position.Through, limit+1)
+	rows, err := s.db.QueryContext(ctx, `SELECT e.sequence,e.event,COALESCE(r.created_at,''),
+		CASE WHEN r.status IN ('completed','failed','cancelled') THEN r.updated_at ELSE '' END
+		FROM harness_events e LEFT JOIN harness_runs r ON r.id=e.run_id AND r.session_id=e.session_id
+		WHERE e.session_id=? AND e.sequence>? AND e.sequence<=? AND NOT EXISTS(
+			SELECT 1 FROM harness_conversation_hidden_events h WHERE h.session_id=e.session_id
+			AND e.sequence BETWEEN h.first_sequence AND h.last_sequence)
+		ORDER BY e.sequence LIMIT ?`, id, position.After, position.Through, limit+1)
 	if err != nil {
 		return page, err
 	}
@@ -125,7 +131,8 @@ func (s *Store) HistoryPage(ctx context.Context, id, cursor string, limit int) (
 	for rows.Next() {
 		var seq int64
 		var data []byte
-		if err = rows.Scan(&seq, &data); err != nil {
+		var started, completed string
+		if err = rows.Scan(&seq, &data, &started, &completed); err != nil {
 			return page, err
 		}
 		if len(page.Events) == limit || (len(page.Events) > 0 && bytesRead+len(data) > maxHistoryPageBytes) {
@@ -141,6 +148,9 @@ func (s *Store) HistoryPage(ctx context.Context, id, cursor string, limit int) (
 			return page, err
 		}
 		event.Sequence = seq
+		if event.Kind == "user_message" {
+			event.ReplayStartedAt, event.ReplayCompletedAt = started, completed
+		}
 		page.Events = append(page.Events, event)
 		bytesRead += len(data)
 		position.After = seq

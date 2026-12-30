@@ -1,10 +1,12 @@
 package deerflow
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -789,5 +791,420 @@ func TestDesktopScheduleNotificationPollAndAckLifecycle(t *testing.T) {
 	}
 	if byID[created.Spec.ID].Last.Notification != "sent" || !byID[created.Spec.ID].Last.Read {
 		t.Fatalf("expected sent+read after ack: %+v", byID[created.Spec.ID].Last)
+	}
+}
+
+func TestBotScheduleDynamicRouteLiveEventsAndCancel(t *testing.T) {
+	ctx := context.Background()
+	var c *Client
+	var created automation.Schedule
+	longBody := strings.Repeat("巡检结果完整正文。", 90)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cancelStarted := make(chan struct{})
+	var mode string
+
+	engine := engineFunc(func(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+		list, _, err := c.scheduleTools(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) > 0 {
+			tools := backgroundToolsByName(t, list)
+			raw, _ := json.Marshal(map[string]any{
+				"action": "create", "request_id": "bot-1", "name": "Bot巡检",
+				"prompt": "执行巡检",
+				"timing": map[string]any{"kind": "interval", "every_seconds": 3600, "timezone": "Asia/Shanghai"},
+			})
+			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(out), &created); err != nil {
+				t.Fatal(err)
+			}
+			return harness.RunResult{StopReason: "end_turn"}, nil
+		}
+		if mode == "live" {
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "call-1", ToolName: "bash", Status: "pending", Arguments: json.RawMessage(`{"cmd":"go test"}`)}); err != nil {
+				t.Errorf("emit tool_start: %v", err)
+			}
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: "call-1", ToolName: "bash", Status: "in_progress"}); err != nil {
+				t.Errorf("emit tool_execute: %v", err)
+			}
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: "call-1", ToolName: "bash", Status: "completed", Content: []harness.Content{{Type: "text", Text: "ok"}}}); err != nil {
+				t.Errorf("emit tool_end: %v", err)
+			}
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return harness.RunResult{StopReason: "cancelled"}, ctx.Err()
+			}
+			if err := emit(ctx, harness.RunEvent{Kind: "text_delta", Text: longBody}); err != nil {
+				t.Errorf("emit text_delta: %v", err)
+			}
+			return harness.RunResult{StopReason: "end_turn"}, nil
+		}
+		if mode == "cancel" {
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "call-2", ToolName: "bash", Status: "pending", Arguments: json.RawMessage(`{"cmd":"sleep"}`)}); err != nil {
+				t.Errorf("emit cancel tool_start: %v", err)
+			}
+			close(cancelStarted)
+			<-ctx.Done()
+			return harness.RunResult{StopReason: "cancelled"}, ctx.Err()
+		}
+		if mode == "permission" {
+			return harness.RunResult{
+				StopReason: "waiting_input",
+				Execution: &harness.ExecutionState{
+					Status: harness.ExecutionWaitingInput,
+					WaitingInputs: []harness.ExecutionInteraction{
+						{ID: "i1", ToolName: "bash"},
+					},
+				},
+			}, nil
+		}
+		return harness.RunResult{StopReason: "end_turn"}, nil
+	})
+	var err error
+	if c, err = Open(ctx, Config{DataDir: t.TempDir(), Engine: engine}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ws := t.TempDir()
+	topic1, err := c.service.NewPersonalTopic(ctx, ws, harness.ApprovalAuto, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.LoadSession(ctx, topic1.MainSessionID, ws, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Run(ctx, topic1.MainSessionID, []harness.Content{{Type: "text", Text: "create bot schedule"}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if created.Spec.Notify == nil || created.Spec.Notify.Channel != "desktop" || created.Spec.Notify.Conversation != "bot_current" {
+		t.Fatalf("expected Bot schedule to default to bot_current, got: %+v", created.Spec.Notify)
+	}
+
+	// Switch Bot to a new topic before the schedule fires.
+	topic2, err := c.service.NewPersonalTopic(ctx, ws, harness.ApprovalAuto, topic1.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger live run via schedule.run and observe progress + read-only events while active.
+	mode = "live"
+	if _, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.run", "id": created.Spec.ID, "expected_revision": created.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("live schedule run did not start")
+	}
+	snapResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapRaw, _ := json.Marshal(snapResp)
+	var snap struct {
+		Items       []automation.Schedule `json:"items"`
+		UnreadCount int                   `json:"unread_count"`
+	}
+	if err = json.Unmarshal(snapRaw, &snap); err != nil || len(snap.Items) != 1 || !snap.Items[0].Active || snap.Items[0].Last == nil {
+		t.Fatalf("expected active schedule snapshot: %s %v", snapRaw, err)
+	}
+	occID := snap.Items[0].Last.ID
+	if snap.Items[0].Last.Outcome.ToolCalls != 1 || snap.Items[0].Last.CurrentTool != "bash" {
+		t.Fatalf("expected live tool progress on snapshot: %+v", snap.Items[0].Last)
+	}
+	evResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.occurrence.events", "id": occID, "after_sequence": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRaw, _ := json.Marshal(evResp)
+	var evPage struct {
+		Occurrence   automation.Occurrence `json:"occurrence"`
+		Events       []ScheduleEventView   `json:"events"`
+		NextSequence int64                 `json:"next_sequence"`
+	}
+	if err = json.Unmarshal(evRaw, &evPage); err != nil || evPage.Occurrence.Outcome.Status != "running" || len(evPage.Events) < 2 {
+		t.Fatalf("expected live read-only events while running: %s %v", evRaw, err)
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := c.scheduler.GetOccurrence(ctx, occID)
+		if err == nil && got.Outcome.Status == "completed" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Incremental events fetch returns full untruncated outcome text.
+	evResp2, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.occurrence.events", "id": occID, "after_sequence": evPage.NextSequence})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRaw2, _ := json.Marshal(evResp2)
+	var evPage2 struct {
+		Occurrence automation.Occurrence `json:"occurrence"`
+		Events     []ScheduleEventView   `json:"events"`
+	}
+	if err = json.Unmarshal(evRaw2, &evPage2); err != nil || evPage2.Occurrence.Outcome.Text != longBody || len(evPage2.Events) == 0 {
+		t.Fatalf("expected full untruncated outcome and delta events: len=%d events=%d err=%v", len(evPage2.Occurrence.Outcome.Text), len(evPage2.Events), err)
+	}
+
+	// Desktop poll dynamically resolves bot_current to the NEW Bot topic (topic2).
+	pollResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.desktop.poll", "limit": 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRaw, _ := json.Marshal(pollResp)
+	var poll struct {
+		Items       []channels.DesktopDelivery `json:"items"`
+		UnreadCount int                        `json:"unread_count"`
+	}
+	if err = json.Unmarshal(pollRaw, &poll); err != nil || len(poll.Items) != 1 || poll.UnreadCount != 1 {
+		t.Fatalf("unexpected desktop poll response: %s %v", pollRaw, err)
+	}
+	if poll.Items[0].TargetRoute != "bot_current" || poll.Items[0].SourceSessionID != topic2.MainSessionID {
+		t.Fatalf("expected bot_current to resolve to topic2 (%s), got: %+v", topic2.MainSessionID, poll.Items[0])
+	}
+
+	// Test schedule.cancel stops an active manual run cleanly.
+	mode = "cancel"
+	cur, err := c.scheduler.Get(ctx, created.Spec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.run", "id": created.Spec.ID, "expected_revision": cur.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel test run did not start")
+	}
+	cancelResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.cancel", "id": created.Spec.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := cancelResp.(map[string]any); !ok || m["cancelled"] != true {
+		t.Fatalf("unexpected cancel response: %+v", cancelResp)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err = c.scheduler.Get(ctx, created.Spec.ID)
+		if err == nil && !cur.Active && cur.Last != nil && cur.Last.Outcome.Status == "cancelled" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cur.Active || cur.Last == nil || cur.Last.Outcome.Status != "cancelled" || cur.Last.Outcome.AttentionReason != "cancelled" {
+		t.Fatalf("expected cancelled run state: %+v", cur)
+	}
+
+	// Test permission suspension records structured attention_reason and explanatory text.
+	mode = "permission"
+	if _, err = scheduleManageTest(t, c, map[string]any{"operation": "schedule.run", "id": created.Spec.ID, "expected_revision": cur.Revision}); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, err = c.scheduler.Get(ctx, created.Spec.ID)
+		if err == nil && !cur.Active && cur.Last != nil && cur.Last.Outcome.Status == "needs_attention" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if cur.Last == nil || cur.Last.Outcome.Status != "needs_attention" || cur.Last.Outcome.AttentionReason != "permission_required:bash" || !strings.Contains(cur.Last.Outcome.Text, "bash") {
+		t.Fatalf("expected permission attention reason and explanation: %+v", cur.Last)
+	}
+}
+
+func TestPhase2ScheduleResultEventInboxTriageAndBotPrompt(t *testing.T) {
+	ctx := t.Context()
+	c, err := Open(ctx, Config{
+		DataDir: t.TempDir(),
+		Engine: engineFunc(func(ctx context.Context, r harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+			return harness.RunResult{StopReason: "end_turn"}, emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "Daily digest ready: 3 commits merged."})
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ws := t.TempDir()
+	topic, err := c.service.NewPersonalTopic(ctx, ws, harness.ApprovalAuto, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := c.scheduler.Create(ctx, automation.Spec{
+		Name:      "Daily digest",
+		Workspace: ws,
+		Prompt:    "Summarize commits",
+		Kind:      "interval",
+		EverySeconds: 3600,
+		Notify: &automation.NotificationTarget{
+			Channel:      "desktop",
+			Account:      "local",
+			Conversation: "bot_current",
+			Sender:       "desktop",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.scheduler.Tick(ctx, created.Next); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Server authored a schedule_result event directly in Bot's harness_events.
+	events, err := c.service.Store.History(ctx, topic.MainSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *harness.RunEvent
+	for i := range events {
+		if events[i].Kind == "schedule_result" {
+			found = &events[i]
+			break
+		}
+	}
+	if found == nil || found.Schedule == nil || found.Schedule.ScheduleID != created.Spec.ID || found.Schedule.Status != "completed" || !strings.Contains(found.Text, "Daily digest ready") {
+		t.Fatalf("expected server-authored schedule_result in Bot session events, got: %+v", events)
+	}
+
+	// 2. recentBotSchedulePrompt exposes the recent schedule result to Bot's LLM context.
+	promptAdd := c.recentBotSchedulePrompt(ctx)
+	if !strings.Contains(promptAdd, "Daily digest") || !strings.Contains(promptAdd, "Daily digest ready") {
+		t.Fatalf("expected recentBotSchedulePrompt to include digest summary, got: %q", promptAdd)
+	}
+
+	// 3. schedule.inbox returns the unread occurrence and schedule.triage archives it.
+	inboxResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.inbox", "limit": 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxRaw, _ := json.Marshal(inboxResp)
+	var inbox struct {
+		Items       []automation.Occurrence `json:"items"`
+		Counts      map[string]int          `json:"counts"`
+		UnreadCount int                     `json:"unread_count"`
+	}
+	if err = json.Unmarshal(inboxRaw, &inbox); err != nil || len(inbox.Items) != 1 || inbox.Counts["unread"] != 1 || inbox.UnreadCount != 1 {
+		t.Fatalf("unexpected schedule.inbox response: %s %v", inboxRaw, err)
+	}
+	triageResp, err := scheduleManageTest(t, c, map[string]any{"operation": "schedule.triage", "action": "archive_all_unread"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := triageResp.(map[string]any); !ok || m["unread_count"] != 0 {
+		t.Fatalf("expected unread_count=0 after archive_all_unread: %+v", triageResp)
+	}
+}
+
+func TestWatchStreamEndToEndScheduleEvents(t *testing.T) {
+	ctx := t.Context()
+	c, err := Open(ctx, Config{
+		DataDir: t.TempDir(),
+		Engine: engineFunc(func(ctx context.Context, r harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "tc-1", ToolName: "bash", Status: "pending", Arguments: json.RawMessage(`{"cmd":"echo hi"}`)}); err != nil {
+				return harness.RunResult{}, err
+			}
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: "tc-1", ToolName: "bash", Status: "in_progress"}); err != nil {
+				return harness.RunResult{}, err
+			}
+			if err := emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: "tc-1", ToolName: "bash", Status: "completed", Text: "hi"}); err != nil {
+				return harness.RunResult{}, err
+			}
+			return harness.RunResult{StopReason: "end_turn"}, emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "watch stream ok"})
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ws := t.TempDir()
+	if _, err = c.service.NewPersonalTopic(ctx, ws, harness.ApprovalAuto, 0); err != nil {
+		t.Fatal(err)
+	}
+	host, err := localhost.New(localhost.Config{
+		RuntimeDir: t.TempDir(),
+		ServeACP:   c.ServeACP,
+		ServeWatch: c.ServeScheduleWatch,
+		Manage:     c.ManageLocal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := host.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ep.Host, fmt.Sprint(ep.Port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = fmt.Fprintf(conn, "DFACP/1 %s WATCH\n", ep.Token); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	handshake, err := reader.ReadString('\n')
+	if err != nil || strings.TrimSpace(handshake) != "OK" {
+		t.Fatalf("unexpected watch handshake: %q %v", handshake, err)
+	}
+
+	created, err := c.scheduler.Create(ctx, automation.Spec{
+		Name: "Watch test", Workspace: ws, Prompt: "Run echo",
+		Kind: "interval", EverySeconds: 3600,
+		Notify: &automation.NotificationTarget{Channel: "desktop", Account: "local", Conversation: "bot_current", Sender: "desktop"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.scheduler.RunNow(ctx, created.Spec.ID, created.Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	var sawLiveTool bool
+	var sawDeliveryReady bool
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	for !seen["occurrence_finished"] {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("watch stream ended before occurrence_finished (seen=%v): %v", seen, err)
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		kind, _ := ev["kind"].(string)
+		seen[kind] = true
+		if kind == "occurrence_event" {
+			if inner, ok := ev["event"].(map[string]any); ok && inner["tool_name"] == "bash" {
+				sawLiveTool = true
+			}
+		}
+		if kind == "occurrence_finished" && ev["desktop_delivery_ready"] == true {
+			sawDeliveryReady = true
+		}
+	}
+	for _, want := range []string{"connected", "occurrence_started", "occurrence_progress", "occurrence_event", "occurrence_finished"} {
+		if !seen[want] {
+			t.Fatalf("missing watch event %q in %v", want, seen)
+		}
+	}
+	if !sawLiveTool || !sawDeliveryReady {
+		t.Fatalf("expected live tool event and desktop_delivery_ready: tool=%v ready=%v", sawLiveTool, sawDeliveryReady)
 	}
 }

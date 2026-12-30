@@ -34,7 +34,7 @@ func (s *Store) TrackTaskCommands(task string, attempt int64, progress func() *h
 const requestWords = `请问|麻烦|可以|能不能|能否|请|帮我|帮忙|告诉我|看看|看一下|看下|查看|检查一下|检查下|查一下|查下|查询|汇报一下|汇报|显示|更新一下|报一下`
 const buildWords = `现在|当前|目前|最新|这个|这次|的|一下|后台|子智能体|子任务|任务|构建|编译|打包|项目|android|gradle|apk|安装包|包|产物`
 const questionPrefix = `(?:(?:` + requestWords + "|" + buildWords + `)[\s，,]*)*`
-const stageQuestion = `(?:进度|进展|状态|情况)(?:如何|怎么样|怎样|到哪了)?|(?:进行到|跑到|到|卡在)(?:哪(?:里|一步|个阶段)?|什么阶段)了?`
+const stageQuestion = `(?:进度|进展|状态|情况)(?:如何|怎么样了?|怎样了?|到哪了)?|(?:进行到|跑到|到|卡在)(?:哪(?:里|一步|个阶段)?|什么阶段)了?`
 const completionQuestion = `(?:好|完|完成|结束|成功|出来)(?:了没(?:有)?|了吗|了么|没有|没)|(?:是否|是不是)(?:已经)?(?:完成|结束|成功)了?`
 const progressSubject = `(?:` + stageQuestion + "|" + completionQuestion + `|怎么样了?|还在(?:跑|运行|构建|编译)吗|(?:跑|运行|构建|编译)多久了|多久了|还要多久|还有多久|有没有(?:新包|产物))`
 

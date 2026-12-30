@@ -137,7 +137,7 @@ func TestBackgroundToolsSubmitUsesRuntimeIdentityAndExactArguments(t *testing.T)
 			}
 			return harness.BackgroundTask{ID: "accepted", SessionID: actor.SessionID, ChildSessionID: "prior-child", Status: "pending", Version: 1}, nil
 		}}
-		list, err := newBackgroundTools(ctx, req, state, "host-policy", backend, runtime.AuthorizeTaskAccess)
+		list, err := newBackgroundTools(ctx, req, state, "host-policy", backend, runtime.AuthorizeTaskAccess, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,7 +157,7 @@ func TestBackgroundToolsScopeAndInputFailuresNeverReachBackend(t *testing.T) {
 	withBackgroundToolsRun(t, func(ctx context.Context, req harness.RunRequest, runtime *hr.Service) {
 		backend := &backgroundToolsBackend{}
 		state := json.RawMessage(`{"version":1,"skills":[],"sandboxPolicy":"disabled"}`)
-		list, err := newBackgroundTools(ctx, req, state, "policy", backend, runtime.AuthorizeTaskAccess)
+		list, err := newBackgroundTools(ctx, req, state, "policy", backend, runtime.AuthorizeTaskAccess, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,7 +175,7 @@ func TestBackgroundToolsScopeAndInputFailuresNeverReachBackend(t *testing.T) {
 		}
 		foreign := req
 		foreign.Session.ID = "foreign-session"
-		if _, err := newBackgroundTools(ctx, foreign, state, "policy", backend, runtime.AuthorizeTaskAccess); !errors.Is(err, harness.ErrPermissionDenied) {
+		if _, err := newBackgroundTools(ctx, foreign, state, "policy", backend, runtime.AuthorizeTaskAccess, nil); !errors.Is(err, harness.ErrPermissionDenied) {
 			t.Fatalf("borrowed foreign actor: %v", err)
 		}
 		for name, args := range map[string]string{"task_status": `{"taskId":"id","sessionId":"foreign"}`, "task_cancel": `{"taskId":"id","reason":"model override"}`, "task_wait": `{"taskId":"id","afterVersion":0}`} {
@@ -209,7 +209,7 @@ func TestBackgroundToolsAvailabilityMatchesResourcesAndPolicy(t *testing.T) {
 				changed.Session.Subagents = false
 			}
 			data, _ := json.Marshal(pinned)
-			list, err := newBackgroundTools(ctx, changed, data, "policy", &backgroundToolsBackend{}, runtime.AuthorizeTaskAccess)
+			list, err := newBackgroundTools(ctx, changed, data, "policy", &backgroundToolsBackend{}, runtime.AuthorizeTaskAccess, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -218,7 +218,7 @@ func TestBackgroundToolsAvailabilityMatchesResourcesAndPolicy(t *testing.T) {
 				t.Fatalf("mode=%s wrong tools: %+v", mode, names)
 			}
 		}
-		if _, err := newBackgroundTools(ctx, req, []byte(`{"version":2}`), "policy", &backgroundToolsBackend{}, runtime.AuthorizeTaskAccess); !errors.Is(err, harness.ErrInvalidInput) {
+		if _, err := newBackgroundTools(ctx, req, []byte(`{"version":2}`), "policy", &backgroundToolsBackend{}, runtime.AuthorizeTaskAccess, nil); !errors.Is(err, harness.ErrInvalidInput) {
 			t.Fatalf("unknown pinned resource version: %v", err)
 		}
 	})
@@ -258,7 +258,7 @@ func TestBackgroundToolsManagementRechecksAuthorityAndBoundsWait(t *testing.T) {
 			}
 			return runtime.AuthorizeTaskAccess(ctx, actor)
 		}
-		list, err := newBackgroundTools(ctx, req, []byte(`{"version":1}`), "policy", backend, authorize)
+		list, err := newBackgroundTools(ctx, req, []byte(`{"version":1}`), "policy", backend, authorize, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +288,7 @@ func TestBackgroundToolsWaitPropagatesCallerCancellation(t *testing.T) {
 			<-ctx.Done()
 			return harness.BackgroundTask{}, ctx.Err()
 		}}
-		list, err := newBackgroundTools(waitCtx, req, []byte(`{"version":1}`), "policy", backend, runtime.AuthorizeTaskAccess)
+		list, err := newBackgroundTools(waitCtx, req, []byte(`{"version":1}`), "policy", backend, runtime.AuthorizeTaskAccess, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -304,7 +304,7 @@ func TestBackgroundStatusCertifiesOnlyKnownAdmissionFailures(t *testing.T) {
 			backend := &backgroundToolsBackend{get: func(context.Context, harness.TaskActor, string) (harness.BackgroundTask, error) {
 				return harness.BackgroundTask{}, cause
 			}}
-			list, err := newBackgroundTools(ctx, req, []byte(`{"version":1}`), "policy", backend, runtime.AuthorizeTaskAccess)
+			list, err := newBackgroundTools(ctx, req, []byte(`{"version":1}`), "policy", backend, runtime.AuthorizeTaskAccess, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

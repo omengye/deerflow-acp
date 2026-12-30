@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 	if err = migrateSteering(ctx, db); err != nil {
 		return nil, err
 	}
+	if err = migrateBackgroundSteering(ctx, db); err != nil {
+		return nil, err
+	}
 	if err = migrateContinuations(ctx, db); err != nil {
 		return nil, err
 	}
@@ -109,6 +112,9 @@ CREATE TABLE IF NOT EXISTS harness_tool_reconciliations (run_id TEXT NOT NULL, t
 		return nil, err
 	}
 	if err = migrateTaskContext(ctx, db); err != nil {
+		return nil, err
+	}
+	if err = migratePersonalChannels(ctx, db); err != nil {
 		return nil, err
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -324,9 +330,11 @@ func (s *Store) beginRun(ctx context.Context, req harness.RunRequest, submission
 		if _, err = s.BeginExecutionTx(ctx, tx, req, lease.OwnerID, lease.Scope); err != nil {
 			return err
 		}
-		if err = recordRunAdmission(ctx, tx, req.Session.ID, req.RunID); err != nil {
-			return err
-		}
+	}
+	// A scheduled run owns its event stream even on an engine without
+	// durable checkpoints. Bind it before the input and run become visible.
+	if err = recordRunAdmission(ctx, tx, req.Session.ID, req.RunID); err != nil {
+		return err
 	}
 	for _, p := range prepared {
 		if p != nil {

@@ -1,6 +1,6 @@
 # DeerFlow Personal Agent 详细设计与分阶段实施方案
 
-设计与实施记录 · 2026-12-28 · 桌面与 Go 已实现 6.1 至 6.3、7.1 和 8.1。7.2 Android Bot 暂缓，保留设计。
+设计与实施记录 · 2026-12-28 · 桌面与 Go 已实现 6.1 至 6.3、7.1、8.1 及四阶段 Bot 能力升级（阶段 A–D：任务概览摘要/失败归因/多日回看与跨任务每日主动预算账本、飞书/微信已配对私聊接入 Bot 当前话题、运行中原生子任务纠偏与可选完成简短汇报、忙时辅助模型即时回应）。7.2 Android Bot 暂缓，保留设计。
 
 设计基线为 `codex/eino-alpha10-upgrade` 的 `6faff5d7`，承接 [Harness 前三阶段](harness-three-stage-plan.md) 与 [第四、第五阶段](harness-stages-4-5.md)。6.1 的实现见[桌面 Bot 入口](../desktop-app/src/app/bot.rs)和[当前话题引用](../go-harness/internal/runtime/personal_home.go)。桌面端连接支持 `personal.home.get` 的 Go 服务后才显示入口。
 
@@ -148,7 +148,7 @@
 
 - **归属**。原生会话内按 `(rootId, node.id)` 识别逻辑节点。优先用持久化派发回执的任务编号匹配任务树，即使跨轮复用工具调用 ID，也保留各轮的原始回执。旧记录缺少任务编号时，仅在 `originToolCallId` 对应唯一一条派发记录和唯一一个任务节点时回退匹配。同轮多任务分别展示。无法唯一定位原消息的任务只留在任务面板。
 - **展示**。标题来自任务描述的短首行，显示状态、最近更新时间、必要的等待原因、简短结果和“查看详情”。任务仍在进行时不显示虚构百分比。结果为空、截断或仅为模型自述时明确标注。已完成只描述该次执行，不能推断构建通过、目标验收通过或文件已送达。产物数量若只有首批数据就显示“至少 N 项”或仅给入口。
-- **更新**。复用 [TaskBrowser](../desktop-app/src/app/deerflow_tasks.rs#L548) 和 [聊天任务扫描](../desktop-app/src/app/deerflow_tasks/chat_scan.rs)。`_deerflow/runtime/status_changed` 只让相关缓存失效。按原串行队列刷新，保留旧服务的回退轮询，不新增每卡定时器。任务面板筛选了历史根时，聊天仍用未筛选视图。页面未齐或刷新失败时显示部分数据，不据此移除任务。
+- **更新**。复用 [TaskBrowser](../desktop-app/src/app/deerflow_tasks.rs) 和 [聊天任务扫描](../desktop-app/src/app/deerflow_tasks/chat_scan.rs)。`_deerflow/runtime/status_changed` 只让相关缓存失效。运行状态和任务概览在打开、重连和手动刷新时读取快照，平时按变更通知合并读取，旧服务也不定时轮询。概览通过 `overview` 区分任务变化和普通模型、工具用量更新。读取期间保留原按钮和已有内容。任务面板筛选了历史根时，聊天仍用未筛选视图。页面未齐或刷新失败时显示部分数据，不据此移除任务。
 - **去重**。同一物理 `taskId` 只接收匹配连接和请求代次的最新版本。物理任务因续跑切换时，依据服务器返回的逻辑节点、当前 `taskId` 与 `continuationOf` 更新，不能跨物理任务比较版本数字。重连、回退和加载旧会话后按回执与任务树重建，不把 UI 卡片写成新的用户或助手消息。
 - **交互**。复用 [原有审批详情](../desktop-app/src/app/deerflow_tasks/approvals.rs)、[产物](../desktop-app/src/app/deerflow_tasks/artifacts.rs) 和子树停止。点击前重新读取目标节点，按能力、`allowedActions` 和当前版本决定可用操作。卡片只提供导航和明确操作入口。所有查询在后台执行，列表复用已有虚拟化，刷新时只更新受影响行和无障碍标签。
 
@@ -346,4 +346,17 @@ Android 端保留后续设计，使用同一份运行库的当前话题和历史
 - **开销验收**。未启用时不新增定时查询。卡片刷新、任务概览、导航和提醒新增模型调用数应为 0。建议以 1,000 条历史后台任务、100 个活动或待处理事项和跨日计划为第一组压测数据。记录首屏耗时、返回字节、SQLite 锁等待及前台消息准入时延，对比同机基线。若前台出现明显退化，先限制查询和合并刷新，不引入第二套存储。
 - **回归命令**。在 `go-harness` 运行 `go test -mod=readonly -p 4 -count=1 -timeout 40m ./...` 和 `go vet -mod=readonly ./...`。在 `desktop-app` 运行 `cargo test --offline --locked -p waku -p waku-core -p waku-protocol --lib`。桌面自动化使用隔离的 GPUI 测试窗口和模拟服务。真实环境联调及手机验收单列。
 - **回退顺序**。停止新版本后从本次备份恢复整套原程序，保留当前用户数据。旧版手动关联不会自动恢复。
-- **发布判断**。重复外部操作、错会话回复、跨权限显示、已停止任务被唤醒，任何一项出现都暂停对应功能。6.1 可单独验收和发布。后续阶段各自用测试工作区、临时数据库、可控时钟和模拟通知端验证，主动推理、外部路由和运行中子任务干预继续暂缓。
+- **发布判断**。重复外部操作、错会话回复、跨权限显示、已停止任务被唤醒，任何一项出现都暂停对应功能。6.1 可单独验收和发布。后续阶段各自用测试工作区、临时数据库、可控时钟和模拟通知端验证。
+
+## Bot 四阶段能力升级实施记录（阶段 A–D）
+
+围绕与 Alma 对照后筛选出的高价值用户体感差距，在保持 DeerFlow 单写者会话安全、零多余模型调用、脱敏与真实授权边界不变的前提下，完成以下四个阶段：
+
+| 阶段 | 核心能力 | 关键落点 | 默认值与安全边界 |
+| --- | --- | --- | --- |
+| **A. 概览可读性 + 每日主动预算账本** | `TodayItem` 纯规则首句摘要（`summary`）、失败归因与重试次数（`failureKind` / `retries`）、1/3/7 天多日窗口（`personal.today` 的 `days` 参数）；跨任务本地自然日用量账本 `budget_daily_usage`（按 `bot_all` / `proactive_auto` 分桶）；桌面端静默时段与失败提醒开关 | [daily.go](../go-harness/internal/budget/daily.go)、[personal_today_gist.go](../go-harness/internal/runtime/personal_today_gist.go)、[today.rs](../desktop-app/src/app/bot/today.rs)、[persistence.rs](../desktop-app/crates/waku-client/src/persistence.rs) | `local_acp.daily_proactive_tokens = 0`、`local_acp.daily_proactive_calls = 0`（**默认不设限**，仍持续落盘统计；配置正数后自动生效）。打开 Today 保持 0 次模型调用，脱敏规则禁止泄露密钥/路径/URL |
+| **B. 飞书/微信私聊接入 Bot 当前话题** | 已配对单人私聊绑定到 Bot 当前话题（`harness_bot_channel_bindings` + `personal.channel.list/bind/unbind`）；空闲时通过 `Coordinator.ReleaseIdle` 安全交接并反向推送 `_deerflow/runtime/status_changed`，桌面忙碌时不抢占；历史 Bot 话题待审批定位；待审批与失败主动推送到已开启提醒的渠道；桌面渠道设置页开关 | [personal_channels.go](../go-harness/internal/runtime/personal_channels.go)、[bot_bridge.go](../go-harness/internal/channels/bot_bridge.go)、[bot_channel_alerts.go](../go-harness/bot_channel_alerts.go)、[coordinator.go](../go-harness/internal/session/coordinator.go)、[editor.rs](../desktop-app/src/app/channels/editor.rs) | 每次执行记录话题原权限、渠道权限上限和已认证绑定，按较严格的模式执行。恢复、后台派发和执行前复核原配置与绑定。桌面话题设置保持不变，渠道不复用桌面工作区授权。详见[审核边界](permission-review.md#一次操作如何决定) |
+| **C. 运行中原生子任务纠偏 + 可选完成简短汇报** | 新增 `harness_background_steering` 表、`task_send` 工具、ACP `_deerflow/tasks/steer` 与桌面任务卡「补充指令」按钮，通过租约保护的 `TaskSteeringFeed` 在子任务下一次模型决策安全点注入纠偏；新增 Bot 偏好 `personal.prefs.get/set`（`completion_report: "card_only" \| "brief_summary"`），开启简短汇报时按每日主动预算限流自动汇总一次 | [background_steering.go](../go-harness/internal/runtime/background_steering.go)、[personal_prefs.go](../go-harness/internal/runtime/personal_prefs.go)、[background_tools.go](../go-harness/background_tools.go)、[task_tree.go](../go-harness/internal/acp/agent/task_tree.go)、[result_history.rs](../desktop-app/src/app/deerflow_tasks/result_history.rs)、[bot.rs](../desktop-app/src/app/bot.rs) | 仅允许原生运行中/挂起中的后台子任务接收纠偏；子角色禁用 `task_send`；`completion_report` 默认 `"card_only"` |
+| **D. 忙时辅助模型即时回应** | Bot 主会话忙碌且用户开启 `busy_side_reply` 时，先走确定性进度问答快路径，否则在 SQLite 写事务之外调用无工具单次辅助模型 `AuxiliaryTextGenerate` 分类为 `CHAT` / `STEER` / `NEW_WORK`；`CHAT` 附带 `side_reply` 徽章直接回答，`NEW_WORK` 附带 `queued_ack` 徽章并由桌面端自动排入下一回合队列，`STEER` 或异常/超时/超预算无感回退现有 `accepted` 干预链路 | [busy_classifier.go](../go-harness/internal/runtime/busy_classifier.go)、[steering.go](../go-harness/internal/runtime/steering.go)、[auxiliary.go](../go-harness/internal/engine/eino/auxiliary.go)、[deerflow_steering.rs](../desktop-app/crates/waku-core/src/driver/acp/deerflow_steering.rs)、[streaming.rs](../desktop-app/src/app/streaming.rs) | `busy_side_reply` 默认关闭；辅助模型严禁回退主付费模型、零工具权限、带 3.5s 超时并计入 `proactive_auto` 每日统计 |
+
+阶段 A–D 专项回归测试：[daily_test.go](../go-harness/internal/budget/daily_test.go)、[personal_today_test.go](../go-harness/internal/runtime/personal_today_test.go)、[bot_channel_bridge_test.go](../go-harness/bot_channel_bridge_test.go)、[background_steering_test.go](../go-harness/background_steering_test.go)、[busy_side_reply_test.go](../go-harness/busy_side_reply_test.go)。

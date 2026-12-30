@@ -68,7 +68,7 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 	}
 	ctx = acpclient.WithTaskBinding(ctx, acpclient.TaskBinding{ParentSessionID: b.RootSession(), TaskID: key, Worktree: job.Worktree, RequireExisting: job.TaskID != ""})
 	recorder := delivery.New(h.dataDir, b.RootSession(), b.TaskID, job.Agent)
-	recorder.Changed = func() { h.store.Status.ExternalChanged(b.RootSession()) }
+	recorder.Changed = func() { h.store.Status.ActivityChanged(b.RootSession()) }
 	return einoengine.WithExternalRole(ctx, &einoengine.ExternalRole{Agent: job.Agent, Prompt: spec.Input[0].Text, WorkspaceReady: recorder.Begin, Update: recorder.Update, Finish: recorder.Finish, Permission: func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 		active, err := h.store.Tasks().Get(ctx, b.TaskID)
 		if err != nil {

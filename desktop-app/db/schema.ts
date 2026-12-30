@@ -42,6 +42,8 @@ export const sessions = sqliteTable(
     updatedAt: integer("updated_at").notNull(),
     /** Completion of the most recent assistant turn, unix seconds. */
     lastReplyAt: integer("last_reply_at"),
+    /** Identity for Bot and history matching before the transcript is loaded. */
+    deerflowSessionId: text("deerflow_session_id"),
   },
   (table) => [
     index("sessions_by_project").on(table.projectId, table.updatedAt),

@@ -120,6 +120,91 @@ CREATE TRIGGER refuse_delete BEFORE DELETE ON harness_sessions BEGIN SELECT RAIS
 	}
 }
 
+func TestDeleteChannelSessionProtectsUnmarkedHomeReferences(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	store, err := hr.NewStore(ctx, m.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := hr.NewService(store, nil, "model")
+	for _, tc := range []struct{ id, home string }{
+		{"current", `{"revision":1,"main_session_id":"current","main_origin":"bot"}`},
+		{"past", `{"revision":2,"past_sessions":[{"session_id":"past"}]}`},
+		{"unknown", `{"revision":`},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if _, err := m.db.Exec(`INSERT OR REPLACE INTO harness_node_meta(key,value) VALUES('personal.home.v1',?)`, tc.home); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.db.Exec(`INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,'workspace','title','default','fixture','','')`, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.db.Exec(`INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms)
+VALUES(?,'bot',?,'chat','alice','token','prompt','sent',?,'key','workspace',1)`, i.id, tc.id, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if released, err := s.DeleteChannelSession(ctx, i.id, "bot", tc.id); err != nil || released {
+					t.Fatal("released unmarked topic", released, err)
+				}
+			}
+			var home string
+			if err := m.db.QueryRow(`SELECT value FROM harness_node_meta WHERE key='personal.home.v1'`).Scan(&home); err != nil || home != tc.home {
+				t.Fatal("changed home", home, err)
+			}
+			var cleared bool
+			if err := m.db.QueryRow(`SELECT history_deleted=1 AND text='' FROM harness_channel_messages m JOIN harness_sessions s ON s.id=m.session_id WHERE s.id=?`, tc.id).Scan(&cleared); err != nil || !cleared {
+				t.Fatal("expected only channel history to be cleared", cleared, err)
+			}
+		})
+	}
+}
+
+func TestDeleteChannelSessionProtectsEvictedBotTopic(t *testing.T) {
+	ctx := t.Context()
+	m, i := fixture(t, nil)
+	store, err := hr.NewStore(ctx, m.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := hr.NewService(store, nil, "model")
+	ws := t.TempDir()
+	h, err := s.NewPersonalTopic(ctx, ws, harness.ApprovalAsk, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := h.MainSessionID
+	// The last channel to be cleared has no marker. The previous channel's
+	// tombstone must protect the topic even after the home forgets it.
+	if _, err := m.db.Exec(`INSERT INTO harness_channel_messages(instance,account,id,conversation,sender,context,text,status,session_id,client_id,workspace,created_ms,bot_bridged)
+VALUES(?,'bot','a','chat','alice','','prompt','sent',?,'key','workspace',1,1),
+('second','bot','b','chat','alice','','prompt','sent',?,'key','workspace',1,0)`, i.id, id, id); err != nil {
+		t.Fatal(err)
+	}
+	for range 51 {
+		h, err = s.NewPersonalTopic(ctx, ws, harness.ApprovalAsk, h.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(h.PastSessions) != 50 {
+		t.Fatalf("history length = %d", len(h.PastSessions))
+	}
+	var raw string
+	if err := m.db.QueryRow(`SELECT value FROM harness_node_meta WHERE key='personal.home.v1'`).Scan(&raw); err != nil || strings.Contains(raw, id) {
+		t.Fatal("expected topic to have left the stored history", err)
+	}
+	for _, instance := range []string{i.id, "second", "second", i.id} {
+		if released, err := s.DeleteChannelSession(ctx, instance, "bot", id); err != nil || released {
+			t.Fatal("lost evicted topic", instance, released, err)
+		}
+	}
+	if _, err := store.Session(ctx, id); err != nil {
+		t.Fatal("lost original session", err)
+	}
+}
+
 func TestChannelSessionStatusUsesLatestRunAndCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	m, i := fixture(t, nil)

@@ -65,7 +65,11 @@ impl Replay {
                 }
             };
         }
-        if !chunk && let Some(meta) = value["update"].get_mut("_meta") {
+        // The bridge can seed an empty snapshot with null metadata. In that
+        // case the first real chunk carries the message's replay timestamps.
+        if (!chunk || stored["update"]["_meta"].is_null())
+            && let Some(meta) = value["update"].get_mut("_meta")
+        {
             stored["update"]["_meta"] = meta.take();
         }
         Ok(())

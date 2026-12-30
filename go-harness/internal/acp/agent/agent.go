@@ -120,8 +120,20 @@ func (a *Agent) admit(ctx context.Context, method string, raw json.RawMessage) (
 	if err := decode(raw, &req); err != nil {
 		return nil, nil, err
 	}
-	ctx, release, err := a.service.Admit(ctx, a.owner, req.SessionID)
-	return ctx, release, a.mapAgentError(err)
+	admittedCtx, release, err := a.service.Admit(ctx, a.owner, req.SessionID)
+	if errors.Is(err, harness.ErrNotAttached) && req.SessionID != "" {
+		if isBot, botErr := a.service.Store.IsPersonalHomeMain(ctx, req.SessionID); botErr == nil && isBot {
+			if x, sessErr := a.service.Store.Session(ctx, req.SessionID); sessErr == nil && x.CWD != "" {
+				if _, loadErr := a.service.Load(ctx, a.owner, req.SessionID, x.CWD, false, nil); loadErr == nil {
+					a.startSessionUpdates(req.SessionID)
+					admittedCtx, release, err = a.service.Admit(ctx, a.owner, req.SessionID)
+				} else if errors.Is(loadErr, harness.ErrAttachedElsewhere) || errors.Is(loadErr, harness.ErrBusy) {
+					err = harness.ErrBusy
+				}
+			}
+		}
+	}
+	return admittedCtx, release, a.mapAgentError(err)
 }
 
 func rpcError(code int, message string) error { return &protocol.Error{Code: code, Message: message} }
@@ -378,6 +390,8 @@ func (a *Agent) handle(ctx context.Context, method string, raw json.RawMessage) 
 		return a.learningRequest(ctx, method, raw)
 	case taskTreeListMethod, taskTreeGetMethod, taskTreeCancelMethod:
 		return a.taskTreeRequest(ctx, method, raw)
+	case taskSteerMethod:
+		return a.steerBackgroundTaskRequest(ctx, raw)
 	case taskArtifactReadMethod:
 		return a.taskArtifactRequest(ctx, raw)
 	case taskArtifactListMethod:
@@ -734,7 +748,15 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 			if err != nil {
 				return err
 			}
-			if err := a.updateAsync(ctx, e.SessionID, map[string]any{"sessionUpdate": "user_message_chunk", "messageId": messageID, "content": wire}); err != nil {
+			chunk := map[string]any{"sessionUpdate": "user_message_chunk", "messageId": messageID, "content": wire}
+			if replay, _ := ctx.Value(replayUpdateKey{}).(bool); replay && e.ReplayStartedAt != "" {
+				times := map[string]string{"turnStartedAt": e.ReplayStartedAt}
+				if e.ReplayCompletedAt != "" {
+					times["turnCompletedAt"] = e.ReplayCompletedAt
+				}
+				chunk["_meta"] = map[string]any{"deerflow": times}
+			}
+			if err := a.updateAsync(ctx, e.SessionID, chunk); err != nil {
 				return err
 			}
 		}
@@ -798,6 +820,16 @@ func (a *Agent) emit(ctx context.Context, e harness.RunEvent) error {
 		update = map[string]any{"sessionUpdate": "plan", "entries": entries}
 	case "budget_exhausted", "output_limit", "no_progress":
 		update = map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": a.streamMessageID(e, "assistant"), "content": harness.Content{Type: "text", Text: e.Text}, "_meta": map[string]any{"deerflow": map[string]any{"event": e.Kind}}}
+	case "schedule_result":
+		msgID := e.RunID
+		if msgID == "" {
+			msgID = a.streamMessageID(e, "assistant")
+		}
+		meta := map[string]any{"event": "schedule_result"}
+		if e.Schedule != nil {
+			meta["schedule"] = e.Schedule
+		}
+		update = map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": msgID, "content": harness.Content{Type: "text", Text: e.Text}, "_meta": map[string]any{"deerflow": meta}}
 	case "tool_start":
 		update = map[string]any{"sessionUpdate": "tool_call", "toolCallId": e.ToolCallID, "title": e.ToolName, "kind": "other", "status": e.Status, "rawInput": e.Arguments}
 	case "tool_execute", "tool_update", "tool_end", "tool_reconciled":
@@ -992,7 +1024,7 @@ func (a *Agent) requestToolPermission(ctx context.Context, p harness.PermissionR
 					return harness.RejectOnce, nil
 				}
 				meta["normalizedTarget"], meta["expectedFileVersion"] = target, version
-				for _, doc := range p.DocumentAccesses() {
+				for _, doc := range p.DocumentAccessesIn(x.CWD) {
 					if !doc.Outside(x.CWD) {
 						continue
 					}

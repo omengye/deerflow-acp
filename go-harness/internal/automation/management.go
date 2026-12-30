@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	ErrConflict = errors.New("schedule changed; refresh before retrying")
-	ErrBusy     = errors.New("schedule occurrence is running; pause future fires or wait for completion")
-	ErrNotFound = errors.New("schedule no longer exists")
-	ErrInvalid  = errors.New("invalid schedule change")
+	ErrConflict  = errors.New("schedule changed; refresh before retrying")
+	ErrBusy      = errors.New("schedule occurrence is running; pause future fires or wait for completion")
+	ErrNotFound  = errors.New("schedule no longer exists")
+	ErrInvalid   = errors.New("invalid schedule change")
+	ErrCancelled = errors.New("schedule run cancelled by user")
 	// ErrCorrupt marks a stored task whose definition cannot be decoded. It is
 	// listed with minimal fields and can only be deleted.
 	ErrCorrupt = fmt.Errorf("%w: stored schedule definition is unreadable; delete it", ErrInvalid)
@@ -113,8 +114,16 @@ CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrenc
 	for _, column := range []struct{ table, name, ddl, backfill string }{
 		{"harness_schedules", "failures", `ALTER TABLE harness_schedules ADD COLUMN failures INTEGER NOT NULL DEFAULT 0`, ""},
 		{"harness_schedules", "run_requested", `ALTER TABLE harness_schedules ADD COLUMN run_requested INTEGER NOT NULL DEFAULT 0`, ""},
+		{"harness_schedule_occurrences", "history_deleted", `ALTER TABLE harness_schedule_occurrences ADD COLUMN history_deleted INTEGER NOT NULL DEFAULT 0`, ""},
 		{"harness_schedule_occurrences", "trigger", `ALTER TABLE harness_schedule_occurrences ADD COLUMN trigger TEXT NOT NULL DEFAULT ''`, ""},
 		{"harness_schedule_occurrences", "notify_state", `ALTER TABLE harness_schedule_occurrences ADD COLUMN notify_state TEXT NOT NULL DEFAULT ''`, ""},
+		{"harness_schedule_occurrences", "started_ms", `ALTER TABLE harness_schedule_occurrences ADD COLUMN started_ms INTEGER NOT NULL DEFAULT 0`, ""},
+		{"harness_schedule_occurrences", "finished_ms", `ALTER TABLE harness_schedule_occurrences ADD COLUMN finished_ms INTEGER NOT NULL DEFAULT 0`, ""},
+		{"harness_schedule_occurrences", "tool_calls", `ALTER TABLE harness_schedule_occurrences ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0`, ""},
+		{"harness_schedule_occurrences", "attention_reason", `ALTER TABLE harness_schedule_occurrences ADD COLUMN attention_reason TEXT NOT NULL DEFAULT ''`, ""},
+		// A session can span many triggers, including ones that never started a
+		// run. Old receipts carry no proof of run identity. Never guess by time.
+		{"harness_schedule_occurrences", "run_id", `ALTER TABLE harness_schedule_occurrences ADD COLUMN run_id TEXT NOT NULL DEFAULT ''`, ""},
 		// Existing tombstones start their retention window at upgrade time.
 		{"harness_schedule_requests", "created_ms", `ALTER TABLE harness_schedule_requests ADD COLUMN created_ms INTEGER NOT NULL DEFAULT 0`, `UPDATE harness_schedule_requests SET created_ms=? WHERE created_ms=0`},
 		// Tombstones age from deletion. Tasks already deleted before this
@@ -137,12 +146,31 @@ CREATE INDEX IF NOT EXISTS harness_schedule_active ON harness_schedule_occurrenc
 			}
 		}
 	}
+	if _, err = tx.ExecContext(ctx, `CREATE UNIQUE INDEX IF NOT EXISTS harness_schedule_occurrence_run
+ON harness_schedule_occurrences(run_id) WHERE run_id<>''`); err != nil {
+		return err
+	}
+	var hasTriage bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('harness_schedule_occurrences') WHERE name='triage_state')`).Scan(&hasTriage); err != nil {
+		return err
+	}
+	if !hasTriage {
+		if _, err = tx.ExecContext(ctx, `ALTER TABLE harness_schedule_occurrences ADD COLUMN triage_state TEXT NOT NULL DEFAULT '';
+UPDATE harness_schedule_occurrences SET triage_state=CASE
+WHEN status='running' THEN ''
+WHEN status IN ('needs_attention','unknown') THEN 'needs_attention'
+WHEN status='skipped' OR notify_state='suppressed' THEN 'auto_archived'
+WHEN is_read=1 THEN 'archived'
+ELSE 'unread' END WHERE triage_state='';`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 const scheduleSelect = `SELECT s.id,s.spec,s.paused,s.next_ms,s.revision,s.pause_reason,EXISTS(SELECT 1 FROM harness_schedule_occurrences WHERE schedule_id=s.id AND status='running'),s.failures,s.run_requested<>0,
-COALESCE(o.id,''),COALESCE(o.due_ms,0),COALESCE(o.status,''),COALESCE(o.session_id,''),COALESCE(substr(o.text,1,512),''),COALESCE(o.is_read,0),COALESCE(o.trigger,''),COALESCE(o.notify_state,'')
-FROM harness_schedules s LEFT JOIN harness_schedule_occurrences o ON o.rowid=(SELECT rowid FROM harness_schedule_occurrences WHERE schedule_id=s.id ORDER BY due_ms DESC,rowid DESC LIMIT 1)`
+COALESCE(o.id,''),COALESCE(o.due_ms,0),COALESCE(o.status,''),COALESCE(o.session_id,''),COALESCE(o.run_id,''),COALESCE(substr(o.text,1,512),''),COALESCE(o.is_read,0),COALESCE(o.trigger,''),COALESCE(o.notify_state,''),COALESCE(o.started_ms,0),COALESCE(o.finished_ms,0),COALESCE(o.tool_calls,0),COALESCE(o.attention_reason,''),COALESCE(o.triage_state,'')
+FROM harness_schedules s LEFT JOIN harness_schedule_occurrences o ON o.rowid=(SELECT rowid FROM harness_schedule_occurrences WHERE schedule_id=s.id AND history_deleted=0 ORDER BY due_ms DESC,rowid DESC LIMIT 1)`
 
 func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var v Schedule
@@ -150,7 +178,7 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var raw []byte
 	var ms, due int64
 	var last Occurrence
-	err := row.Scan(&id, &raw, &v.Paused, &ms, &v.Revision, &v.PauseReason, &v.Active, &v.Failures, &v.RunRequested, &last.ID, &due, &last.Outcome.Status, &last.Outcome.SessionID, &last.Outcome.Text, &last.Read, &last.Trigger, &last.Notification)
+	err := row.Scan(&id, &raw, &v.Paused, &ms, &v.Revision, &v.PauseReason, &v.Active, &v.Failures, &v.RunRequested, &last.ID, &due, &last.Outcome.Status, &last.Outcome.SessionID, &last.Outcome.RunID, &last.Outcome.Text, &last.Read, &last.Trigger, &last.Notification, &last.StartedMS, &last.FinishedMS, &last.Outcome.ToolCalls, &last.Outcome.AttentionReason, &last.TriageState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return v, ErrNotFound
 	}
@@ -173,7 +201,7 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	}
 	v.NextLocal = localTime(v.Next, v.Spec.Timezone)
 	if last.ID != "" {
-		last.ScheduleID, last.Due = v.Spec.ID, time.UnixMilli(due).UTC()
+		last.ScheduleID, last.ScheduleName, last.Due = v.Spec.ID, v.Spec.Name, time.UnixMilli(due).UTC()
 		v.Last = &last
 	}
 	return v, nil
@@ -230,5 +258,10 @@ func (s *Scheduler) Reschedule(ctx context.Context, id string, revision int64, t
 	if err != nil {
 		return Schedule{}, err
 	}
-	return v, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return Schedule{}, err
+	}
+	s.signalWake()
+	s.emitEvent(ScheduleEvent{Kind: "schedule_changed", ScheduleID: id})
+	return v, nil
 }

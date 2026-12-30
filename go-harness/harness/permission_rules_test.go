@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestPresentationPathRestrictionsDoNotExpandAllow(t *testing.T) {
+	dir := t.TempDir()
+	p := PermissionRequest{ToolName: "present_files", TrustedBuiltin: true, Arguments: json.RawMessage(`{"paths":["report.txt","/mnt/user-data/outputs/two.txt"]}`)}
+	for _, action := range []PermissionAction{PermissionActionDeny, PermissionActionAsk} {
+		rules := PermissionRuleSet{{Tool: p.ToolName, Action: action, PathPattern: ".deerflow/outputs/two.txt"}}
+		if got, _, ok := rules.Evaluate(p, dir); !ok || got != action {
+			t.Fatalf("missing %s on second file: %s", action, got)
+		}
+	}
+	allow := PermissionRuleSet{{Tool: p.ToolName, Action: PermissionActionAllow, PathPattern: "**"}}
+	if _, _, ok := allow.Evaluate(p, dir); ok {
+		t.Fatal("created an implicit grant from a path glob")
+	}
+	allow[0].PathPattern = ""
+	if got, _, ok := allow.Evaluate(p, dir); !ok || got != PermissionActionAllow {
+		t.Fatal("lost explicit tool rule")
+	}
+}
+
 func TestPermissionRulePrecedenceDenyOverAskOverAllow(t *testing.T) {
 	rules := PermissionRuleSet{
 		{Action: PermissionActionAllow, Tool: "bash", CommandPrefix: "git"},

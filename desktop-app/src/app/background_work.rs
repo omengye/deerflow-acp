@@ -611,7 +611,6 @@ impl Waku {
     }
 
     pub(super) fn maybe_refresh_background_work(&mut self, cx: &mut Context<Self>) {
-        self.maybe_refresh_deerflow_tasks(cx);
         let mut output_changed = false;
         for registry in self.background_work.values_mut() {
             output_changed |= registry.refresh_output_cache();
@@ -630,7 +629,11 @@ impl Waku {
                 && runtime.last_background_refresh_at.elapsed() >= BACKGROUND_WORK_REFRESH_INTERVAL
             {
                 runtime.last_background_refresh_at = Instant::now();
-                runtime.driver.refresh_background_work();
+                if !self.state.sessions.iter().any(|s| {
+                    s.id == *session_id && s.provider == ProviderKind::DeerFlow
+                }) {
+                    runtime.driver.refresh_background_work();
+                }
             }
         }
 

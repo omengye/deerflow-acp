@@ -20,11 +20,50 @@ type permissionKey struct {
 	refresh                   bool
 }
 
+// canonicalRememberedRequest strips ephemeral timeout overrides on native shell
+// commands so adjusting timeout_seconds/timeout does not invalidate an exact
+// remembered grant for the identical command. Leave arguments untouched when no
+// timeout field is present to preserve existing stored digests.
+func canonicalRememberedRequest(p harness.PermissionRequest) harness.PermissionRequest {
+	if !p.TrustedBuiltin || p.MCPServer != "" || p.ExternalACPParentID != "" || p.CanRefreshSecrets {
+		return p
+	}
+	var timeoutField string
+	switch p.ToolName {
+	case "execute":
+		timeoutField = "timeout_seconds"
+	case "bash":
+		timeoutField = "timeout"
+	default:
+		return p
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(p.Arguments, &fields) != nil || fields == nil {
+		return p
+	}
+	rawTimeout, ok := fields[timeoutField]
+	if !ok {
+		return p
+	}
+	var secs int64
+	if json.Unmarshal(rawTimeout, &secs) != nil {
+		return p
+	}
+	delete(fields, timeoutField)
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return p
+	}
+	p.Arguments = normalized
+	return p
+}
+
 func approvalKey(owner string, x harness.Session, p harness.PermissionRequest) (permissionKey, error) {
 	// Call identifiers change across runs. Retain all authority-bearing fields,
 	// including the tool origin, constructor identity and credential scope.
+	p = canonicalRememberedRequest(p)
 	p.ID, p.RunID, p.ToolCallID, p.SessionID = "", "", "", ""
-	raw, err := json.Marshal([]any{x.ApprovalMode, x.AutomationScope, p})
+	raw, err := json.Marshal([]any{x.ApprovalMode, x.PermissionScope(), p})
 	if err != nil {
 		return permissionKey{}, err
 	}
@@ -183,13 +222,16 @@ func (s *Service) choosePermission(ctx context.Context, owner string, x harness.
 	if x.TeamControlled() {
 		// Forward risk even in Full Access. The coordinator can tighten the
 		// ceiling mid-run and must decide against its current, verified scope.
-		p.Risk = harness.TeamToolRisk(p, x.CWD, action)
-		if x.Team != nil && x.Team.PermissionCeiling == harness.ApprovalAuto && p.Risk == harness.RiskHigh && action != harness.PermissionActionAsk && action != harness.PermissionActionDeny {
+		p.Risk = x.ToolRisk(p, action)
+		if x.EffectiveApproval(s.PermissionMode) == harness.ApprovalAuto && p.Risk == harness.RiskHigh && action != harness.PermissionActionAsk && action != harness.PermissionActionDeny {
 			verdict, err := s.Reviews.previous(ctx, x, p)
 			if err != nil {
 				return harness.RejectOnce, nil, err
 			}
 			p.ReviewDecision = verdict
+			if verdict == "" && s.teamOutputSafe(x, p, action) {
+				p.Risk = harness.RiskLow
+			}
 		}
 		p.TeamCanRemember = p.TrustedBuiltin && p.ExternalACPParentID == "" && canRememberCall(x, p, action)
 	}

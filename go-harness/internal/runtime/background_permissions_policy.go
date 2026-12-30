@@ -31,7 +31,7 @@ func (a *BackgroundInteractionAttempt) ResolvePolicyPermission(ctx context.Conte
 		action := permissionAction(a.store.PermissionRules, pinned.Session, p)
 		if pr.Eligible(pinned.Session, a.store.PermissionMode, p, action) && !pinned.Session.TeamControlled() {
 			p.ID = intent.ID
-			verdict, e := a.store.Reviews.review(ctx, pinned, p, "background", intent.RoleID)
+			verdict, e := a.store.Reviews.review(ctx, pinned, p, "background", intent.RoleID, a.store.PermissionRules)
 			if e != nil {
 				return "", false, e
 			}

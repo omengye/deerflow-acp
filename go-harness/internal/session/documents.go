@@ -22,7 +22,7 @@ func AllowsDocument(ctx context.Context, x harness.Session, write bool) bool {
 	if x.TeamControlled() {
 		return x.TeamDocumentAllowed(write)
 	}
-	return ctx.Value(localDocumentsKey{}) == true && x.UsesSessionApproval() && x.AutomationScope == "" && x.Mode != "plan" && !x.IsReadOnly()
+	return ctx.Value(localDocumentsKey{}) == true && x.UsesSessionApproval() && x.PermissionScope() == "" && x.Mode != "plan" && !x.IsReadOnly()
 }
 
 // ValidDocumentPath rejects device names, ambiguous components and traversal
@@ -109,7 +109,7 @@ func CheckShellDocuments(ctx context.Context, x harness.Session, p harness.Permi
 	if !x.TeamControlled() && !AllowsDocument(ctx, x, false) {
 		return nil
 	}
-	for _, a := range p.DocumentAccesses() {
+	for _, a := range p.DocumentAccessesIn(x.CWD) {
 		if !a.Outside(x.CWD) {
 			continue
 		}

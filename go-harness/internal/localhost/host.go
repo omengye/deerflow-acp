@@ -29,9 +29,11 @@ type Config struct {
 	// MaxConnections limits accepted ACP streams, not concurrent model runs.
 	// Control commands never consume these slots, even when every ACP is idle.
 	MaxConnections    int
+	MaxWatchers       int
 	HandshakeTimeout  time.Duration
 	ManagementTimeout time.Duration
 	ServeACP          func(context.Context, io.ReadCloser, io.WriteCloser) error
+	ServeWatch        func(context.Context, io.Writer) error
 	Manage            func(context.Context, ManagementRequest) (any, error)
 	// Cleanup runs after every connection callback has returned, while this
 	// process still owns endpoint.json and daemon.lock. Typically Client.Close.
@@ -64,6 +66,7 @@ type Host struct {
 	endpoint    Endpoint
 	connections map[net.Conn]struct{}
 	active      int
+	watchers    int
 	wg          sync.WaitGroup
 	done        chan struct{}
 	err         error
@@ -73,11 +76,14 @@ func New(cfg Config) (*Host, error) {
 	if cfg.ServeACP == nil {
 		return nil, fmt.Errorf("ServeACP is required")
 	}
-	if cfg.MaxConnections < 0 || cfg.HandshakeTimeout < 0 || cfg.ManagementTimeout < 0 {
+	if cfg.MaxConnections < 0 || cfg.MaxWatchers < 0 || cfg.HandshakeTimeout < 0 || cfg.ManagementTimeout < 0 {
 		return nil, fmt.Errorf("limits and timeouts must not be negative")
 	}
 	if cfg.MaxConnections == 0 {
 		cfg.MaxConnections = 32
+	}
+	if cfg.MaxWatchers == 0 {
+		cfg.MaxWatchers = 8
 	}
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = 3 * time.Second
@@ -293,6 +299,30 @@ func (h *Host) handle(conn net.Conn) {
 		}
 		_ = conn.SetDeadline(time.Now().Add(h.cfg.ManagementTimeout))
 		h.manage(reader, conn)
+	case "WATCH":
+		if h.cfg.ServeWatch == nil {
+			_, _ = io.WriteString(conn, "ERROR unsupported-command\n")
+			return
+		}
+		h.mu.Lock()
+		if h.ctx.Err() != nil {
+			h.mu.Unlock()
+			_, _ = io.WriteString(conn, "STOPPING\n")
+			return
+		}
+		if h.watchers >= h.cfg.MaxWatchers {
+			h.mu.Unlock()
+			_, _ = io.WriteString(conn, "BUSY\n")
+			return
+		}
+		h.watchers++
+		h.mu.Unlock()
+		defer func() { h.mu.Lock(); h.watchers--; h.mu.Unlock() }()
+		if _, err = io.WriteString(conn, "OK\n"); err != nil {
+			return
+		}
+		_ = conn.SetDeadline(time.Time{})
+		_ = h.cfg.ServeWatch(h.ctx, conn)
 	case "ACP":
 		h.mu.Lock()
 		if h.ctx.Err() != nil {
@@ -382,7 +412,7 @@ func (h *Host) manage(reader *bufio.Reader, out io.Writer) {
 			return
 		}
 		delete(request, "expected_instance_id")
-	} else if strings.HasPrefix(operation, "personal.topic.") || operation == "personal.home.restore" || operation == "personal.today" {
+	} else if strings.HasPrefix(operation, "personal.topic.") || operation == "personal.home.restore" || operation == "personal.today" || operation == "schedule.history.delete" {
 		_ = json.NewEncoder(out).Encode(map[string]any{"ok": false, "code": "invalid_request", "error": "expected_instance_id is required", "runtime": runtime})
 		return
 	}

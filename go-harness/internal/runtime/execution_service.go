@@ -190,6 +190,9 @@ func (a *executionAttempt) publish(emit harness.EventHandler) harness.EventHandl
 }
 
 func (s *Service) runDurableNew(ctx context.Context, owner string, req harness.RunRequest, prepared *assets.Prepared, emit harness.EventHandler, approve harness.PermissionHandler, submission *PromptSubmission) (harness.RunResult, error) {
+	// Record positive local provenance before admission. A later desktop
+	// resume of a channel or unverified request cannot add this capability.
+	req.Session.DesktopAuto = ctx.Value(workspaceApprovalsKey{}) == true && desktopAutoEligible(req.Session)
 	lease := ExecutionLease{Scope: foregroundBudgetScope(req), OwnerID: owner, InputID: req.InputID}
 	s.CatalogMu.RLock()
 	admissionErr := s.validateSessionRole(req.Session)
@@ -209,6 +212,12 @@ func (s *Service) runDurableNew(ctx context.Context, owner string, req harness.R
 	}
 	if err != nil {
 		return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
+	}
+	// Bind local Auto privileges to the original authenticated prompt. A Bot
+	// channel shares the session and a later desktop resume may carry workspace
+	// grants, but neither starts a local turn here with that authority.
+	if req.Session.DesktopAuto {
+		ctx = context.WithValue(ctx, desktopAutoRunKey{}, req.RunID)
 	}
 	return s.driveExecution(ctx, req, lease, nil, emit, approve)
 }
@@ -659,7 +668,11 @@ func (s *Service) Execution(ctx context.Context, owner, sessionID, runID string)
 	}
 	state, err := s.Store.Execution(ctx, sessionID, runID)
 	if err == nil && executionInFlight(state.Status) {
-		exclusive, release, reserveErr := s.Coordinator.BeginMaintenance(ctx, sessionID, owner)
+		// The admission fence may be released after the last durable write.
+		// Only a read that observed the fence needs an additional notification.
+		exclusive, release, reserveErr := s.Coordinator.BeginMaintenanceOrNotify(ctx, sessionID, owner, func() {
+			s.Status.ExecutionChanged(sessionID)
+		})
 		if errors.Is(reserveErr, harness.ErrBusy) {
 			return state, nil
 		}

@@ -72,6 +72,7 @@ pub(super) struct ResultHistory {
     confirmed: HashSet<Uuid>,
     stamp: Option<TranscriptStamp>,
     messages: HashMap<Uuid, Vec<Key>>,
+    summaries: HashMap<Key, SubtreeSummary>,
 }
 
 #[cfg(test)]
@@ -352,7 +353,7 @@ mod tests {
         load(&mut b, vec![parent.clone(), child, grand.clone()]);
         let pk = key(&parent);
         let gk = key(&grand);
-        let summary = subtree_summary(&pk, &b.chat_nodes[&pk], &b.chat_nodes);
+        let summary = &b.result_history.summaries[&pk];
         assert_eq!(summary.active_descendants, 2);
         assert_eq!(summary.approval_count, 1);
         assert_eq!(summary.approval_target, Some(gk));
@@ -533,59 +534,46 @@ pub(super) struct SubtreeSummary {
     pub(super) artifact_count: usize,
 }
 
-pub(super) fn subtree_summary(
-    root_key: &Key,
-    root_cached: &CachedNode,
-    nodes: &BTreeMap<Key, Rc<CachedNode>>,
-) -> SubtreeSummary {
-    let mut summary = SubtreeSummary {
-        artifact_count: root_cached.node.artifacts.len(),
-        ..Default::default()
-    };
-    if approvals::needs_approval(&root_cached.node) {
-        summary.approval_count += 1;
-        summary.approval_target = Some(root_key.clone());
+impl ResultHistory {
+    // Fold a node into its direct dispatch once per snapshot. Rendering a
+    // transcript row then costs one lookup even in a long ordinary chat.
+    pub(super) fn update_summaries(&mut self, nodes: &BTreeMap<Key, Rc<CachedNode>>) {
+        let mut summaries = HashMap::<Key, SubtreeSummary>::new();
+        for (key, cached) in nodes {
+            let n = &cached.node;
+            let mut root = key.clone();
+            let mut cursor = n;
+            while cursor.depth > 1 {
+                root.1.clone_from(&cursor.parent_id);
+                let Some(parent) = nodes.get(&root).filter(|p| p.node.depth + 1 == cursor.depth) else {
+                    break;
+                };
+                cursor = &parent.node;
+            }
+            if cursor.depth != 1 {
+                continue;
+            }
+            let summary = summaries.entry(root).or_default();
+            summary.artifact_count += n.artifacts.len();
+            if n.depth > 1 {
+                summary.active_descendants += usize::from(!is_terminal(&n.status));
+                summary.blocked_descendant |= !n.blocked_reason.is_empty();
+            }
+            if approvals::needs_approval(n) {
+                summary.approval_count += 1;
+                if n.depth == 1 || summary.approval_target.is_none() {
+                    summary.approval_target = Some(key.clone());
+                }
+            }
+        }
+        for (key, summary) in &summaries {
+            if self.summaries.get(key) != Some(summary) {
+                self.changed.insert(key.clone());
+                self.dirty = true;
+            }
+        }
+        self.summaries = summaries;
     }
-    for (candidate_key, cached) in nodes {
-        let n = &cached.node;
-        if candidate_key.0 != root_key.0 || n.depth <= root_cached.node.depth {
-            continue;
-        }
-        // Walk up to root_cached.node.id within the same root (bounded depth <= 3).
-        let mut cursor = n;
-        let mut belongs = false;
-        for _ in 0..4 {
-            if cursor.parent_id == root_key.1 {
-                belongs = true;
-                break;
-            }
-            if cursor.parent_id.is_empty() {
-                break;
-            }
-            let parent_key = (root_key.0.clone(), cursor.parent_id.clone());
-            let Some(parent) = nodes.get(&parent_key) else {
-                break;
-            };
-            cursor = &parent.node;
-        }
-        if !belongs {
-            continue;
-        }
-        summary.artifact_count += n.artifacts.len();
-        if !is_terminal(&n.status) {
-            summary.active_descendants += 1;
-        }
-        if !n.blocked_reason.is_empty() {
-            summary.blocked_descendant = true;
-        }
-        if approvals::needs_approval(n) {
-            summary.approval_count += 1;
-            if summary.approval_target.is_none() {
-                summary.approval_target = Some(candidate_key.clone());
-            }
-        }
-    }
-    summary
 }
 
 impl TaskBrowser {
@@ -612,7 +600,7 @@ impl TaskBrowser {
         if matches.next().is_some() || !is_terminal(&cached.node.status) {
             return None;
         }
-        let summary = subtree_summary(key, cached, &self.chat_nodes);
+        let summary = self.result_history.summaries.get(key)?;
         if summary.active_descendants > 0 || summary.approval_count > 0 {
             return None;
         }
@@ -741,6 +729,34 @@ impl Waku {
         )
     }
 
+    fn card_steer_button(&self, session: Uuid, n: &Node, cx: &mut Context<Self>) -> Stateful<Div> {
+        let task = n.task_id.clone();
+        let title: String = n
+            .description
+            .lines()
+            .next()
+            .unwrap_or(&n.role)
+            .trim()
+            .chars()
+            .take(48)
+            .collect();
+        task_button(
+            SharedString::from(format!("bot-steer-{session}-{task}")),
+            tr!("bot.steer_task"),
+            false,
+            cx,
+            move |this, window, cx| {
+                let display = if title.is_empty() {
+                    task.clone()
+                } else {
+                    title.clone()
+                };
+                let draft = tr!("bot.steer_task_draft", title = display, task = task);
+                this.add_bot_instruction(session, &draft, window, cx);
+            },
+        )
+    }
+
     fn card_stop_button(
         &self,
         session: Uuid,
@@ -749,6 +765,7 @@ impl Waku {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let target = key.clone();
+        let task = n.task_id.clone();
         let action = Action::Cancel {
             root_id: n.root_id.clone(),
             node_id: n.id.clone(),
@@ -761,9 +778,21 @@ impl Waku {
             false,
             cx,
             move |this, _, cx| {
-                this.open_external_task_detail(session, &target, cx);
-                if let Some(browser) = this.deerflow_tasks.get_mut(&session) {
-                    browser.confirmation = Some(("deerflow.tasks.stop_confirm", action.clone()));
+                if this.state.selected_session == Some(session)
+                    && let Some(browser) = this.deerflow_tasks.get_mut(&session)
+                    && !browser.stale && !browser.controls_busy()
+                    && browser.nodes.get(&target).is_some_and(|cached| cached.node.task_id == task)
+                {
+                    // Opening the inspector here would enqueue a Get whose reply
+                    // clears the confirmation before the user can act.
+                    if browser.selected.as_ref() != Some(&target) {
+                        browser.clear_detail();
+                        browser.artifact_page = None;
+                        browser.selected = Some(target.clone());
+                    }
+                    if browser.selected().and_then(|n| browser.stop_selected_agent(&n.node)).as_ref() == Some(&action) {
+                        browser.confirmation = Some(("deerflow.tasks.stop_confirm", action.clone()));
+                    }
                 }
                 cx.notify();
             },
@@ -797,9 +826,9 @@ impl Waku {
             b.activity_syncing() || b.chat_scan.dirty || b.chat_scan.cursor.is_some()
         });
         let unread = browser.is_some_and(|b| b.result_unread(key));
-        let summary = browser
-            .map(|b| subtree_summary(key, cached, &b.chat_nodes))
-            .unwrap_or_default();
+        let Some(summary) = browser.and_then(|b| b.result_history.summaries.get(key)) else {
+            return div();
+        };
         let needs_approval = summary.approval_count > 0;
         let subtree_terminal =
             is_terminal(&n.status) && summary.active_descendants == 0 && !needs_approval;
@@ -811,13 +840,23 @@ impl Waku {
             card.status.clone()
         };
         let detail_target = summary.approval_target.as_ref().unwrap_or(key);
+        let bot = self
+            .selected_session()
+            .is_some_and(|s| self.bot.hidden(s) && self.bot.topics());
+        let can_steer = bot && !subtree_terminal
+            && !sync
+            && !needs_approval
+            && n.external.is_none()
+            && !n.task_id.is_empty()
+            && matches!(n.status.as_str(), "running" | "pending");
         let can_stop = !subtree_terminal
             && !sync
             && n.status != "cancelling"
             && n.version > 0
-            && browser.is_some_and(|b| b.capabilities.cancel)
+            && browser.is_some_and(|b| b.capabilities.cancel && !b.stale && !b.controls_busy()
+                && b.nodes.get(key).is_some_and(|node| node.node.task_id == n.task_id && node.node.version == n.version))
             && n.allowed_actions.iter().any(|a| a == "cancel_subtree");
-        let can_continue = subtree_terminal
+        let can_continue = bot && subtree_terminal
             && !sync
             && n.status == "completed"
             && n.blocked_reason.is_empty()
@@ -869,11 +908,6 @@ impl Waku {
             .when(!n.blocked_reason.is_empty(), |el| {
                 el.child(task_text(n.blocked_reason.clone(), theme).truncate())
             });
-        let label = if needs_approval {
-            crate::i18n::label("bot.review")
-        } else {
-            crate::i18n::label("deerflow.external_tasks.details")
-        };
         div()
             .w_full()
             .max_w(px(540.))
@@ -894,17 +928,19 @@ impl Waku {
                     .flex_col()
                     .items_start()
                     .gap(px(4.))
+                    .when(needs_approval, |row| {
+                        row.child(self.locate_approval_button(session, detail_target, "card", cx))
+                    })
                     .child(self.external_task_details_button(
-                        session,
-                        &detail_target.0,
-                        &detail_target.1,
-                        label,
-                        cx,
+                        session, &key.0, &key.1, crate::i18n::label("deerflow.external_tasks.details"), cx,
                     ))
+                    .when(can_steer, |row| {
+                        row.child(self.card_steer_button(session, n, cx))
+                    })
                     .when(can_stop, |row| {
                         row.child(self.card_stop_button(session, key, n, cx))
                     })
-                    .when(subtree_terminal && !sync, |row| {
+                    .when(bot && subtree_terminal && !sync, |row| {
                         row.child(self.followup_button(session, n, cx))
                     })
                     .when(can_continue, |row| {
@@ -1000,16 +1036,6 @@ impl Waku {
         let browser = self.deerflow_tasks.get(&session)?;
         let keys = browser.result_history.messages.get(&id)?;
         let bot = self.bot.hidden(chat) && self.bot.topics();
-        if !bot
-            && !keys.iter().any(|key| {
-                browser
-                    .chat_nodes
-                    .get(key)
-                    .is_some_and(|cached| cached.node.external.is_some())
-            })
-        {
-            return None;
-        }
         let theme = Theme::current(cx);
         let mut group = div().w_full().flex().flex_col().items_start().gap(px(6.0));
         for key in keys {
@@ -1017,9 +1043,7 @@ impl Waku {
                 continue;
             };
             let Some(report) = cached.node.external.as_ref() else {
-                if bot {
-                    group = group.child(self.native_task_card(session, key, cached, cx));
-                }
+                group = group.child(self.native_task_card(session, key, cached, cx));
                 continue;
             };
             let (symbol, color) = match cached.node.status.as_str() {

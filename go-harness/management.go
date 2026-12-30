@@ -157,9 +157,25 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 	if request.Operation == "personal.today" {
 		var revision *int64
 		var zone string
-		raw, supplied := request.Fields["timezone"]
-		if supplied && (json.Unmarshal(raw, &zone) != nil || zone == "") ||
-			len(request.Fields) != 2 && !(supplied && len(request.Fields) == 3) ||
+		var days int
+		allowedCount := 2 // operation + expected_revision
+		rawZone, hasZone := request.Fields["timezone"]
+		if hasZone {
+			allowedCount++
+			if json.Unmarshal(rawZone, &zone) != nil || zone == "" {
+				return nil, managementInvalid("expected_revision and an optional IANA timezone are required")
+			}
+		}
+		rawDays, hasDays := request.Fields["days"]
+		if hasDays {
+			allowedCount++
+			var d int
+			if json.Unmarshal(rawDays, &d) != nil || d < 1 || d > 7 {
+				return nil, managementInvalid("days must be an integer between 1 and 7")
+			}
+			days = d
+		}
+		if len(request.Fields) != allowedCount ||
 			json.Unmarshal(request.Fields["expected_revision"], &revision) != nil || revision == nil || *revision < 0 {
 			return nil, managementInvalid("expected_revision and an optional IANA timezone are required")
 		}
@@ -167,12 +183,12 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		if c.background != nil {
 			extPerms = c.background.PendingExternalPermissions()
 		}
-		view, err := c.service.Store.PersonalTodayWithLive(ctx, *revision, zone, time.Now(), extPerms)
+		view, err := c.service.Store.PersonalTodayRangeWithLive(ctx, *revision, zone, days, time.Now(), extPerms)
 		if errors.Is(err, runtime.ErrHomeChanged) {
 			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "The Bot session changed. Refresh before choosing again."}
 		}
 		if errors.Is(err, harness.ErrInvalidInput) {
-			return nil, managementInvalid("invalid timezone")
+			return nil, managementInvalid("invalid timezone or days")
 		}
 		var occurrences []string
 		for _, item := range view.Items {
@@ -206,7 +222,7 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 		return c.managementScheduleSources(ctx, request)
 	case "schedule.desktop.poll", "schedule.desktop.ack":
 		return c.managementDesktopScheduleDelivery(ctx, request)
-	case "schedule.create", "schedule.list", "schedule.snapshot", "schedule.preview", "schedule.reschedule", "schedule.update", "schedule.run", "schedule.status", "schedule.pause", "schedule.history", "schedule.ack", "schedule.delete", "wechat.status", "wechat.history", "wechat.login.start", "wechat.login.poll", "wechat.logout", "wechat.review":
+	case "schedule.create", "schedule.list", "schedule.snapshot", "schedule.inbox", "schedule.triage", "schedule.occurrence.approve", "schedule.preview", "schedule.reschedule", "schedule.update", "schedule.run", "schedule.cancel", "schedule.occurrence.events", "schedule.status", "schedule.pause", "schedule.history", "schedule.history.page", "schedule.history.delete", "schedule.ack", "schedule.delete", "wechat.status", "wechat.history", "wechat.login.start", "wechat.login.poll", "wechat.logout", "wechat.review":
 		return c.managementAutomation(ctx, request)
 	case "skill.learning.status", "skill.learning.diagnostics", "skill.learning.extraction.retry", "skill.learning.control.get", "skill.learning.control.set", "skill.learning.episode.start", "skill.learning.lineage.link", "skill.learning.experiences", "skill.learning.patterns", "skill.learning.matches", "skill.learning.workspace.patterns", "skill.learning.workspace.matches", "skill.learning.jobs", "skill.learning.cancel", "skill.learning.pattern.ignore", "skill.learning.pattern.adjudicate", "skill.learning.creation_retry.prepare", "skill.learning.creation_retry.enqueue", "skill.learning.source.get":
 		value, err := c.managementLearning(ctx, request)
@@ -345,6 +361,104 @@ func (c *Client) ManageLocal(ctx context.Context, request localhost.ManagementRe
 			return nil, managementInvalid("Only an archived Bot topic can be restored.")
 		}
 		return home, err
+	case "personal.channel.list":
+		if len(request.Fields) != 1 {
+			return nil, managementInvalid("personal.channel.list accepts only operation")
+		}
+		return c.service.Store.ListBotChannelBindings(ctx)
+	case "personal.channel.bind":
+		var in struct {
+			Instance         string `json:"instance"`
+			PushApprovals    *bool  `json:"push_approvals"`
+			PushFailures     *bool  `json:"push_failures"`
+			AllowNewTopic    *bool  `json:"allow_new_topic"`
+			ExpectedRevision *int64 `json:"expected_revision"`
+		}
+		if err := decodeManagement(request, &in, "instance", "push_approvals", "push_failures", "allow_new_topic", "expected_revision"); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Instance) == "" {
+			return nil, managementInvalid("instance is required")
+		}
+		expectedRev := int64(-1)
+		if in.ExpectedRevision != nil {
+			if *in.ExpectedRevision < 0 {
+				return nil, managementInvalid("invalid expected_revision")
+			}
+			expectedRev = *in.ExpectedRevision
+		}
+		pushApprovals := in.PushApprovals == nil || *in.PushApprovals
+		pushFailures := in.PushFailures == nil || *in.PushFailures
+		allowNewTopic := in.AllowNewTopic == nil || *in.AllowNewTopic
+		binding, err := c.bindBotChannel(ctx, in.Instance, pushApprovals, pushFailures, allowNewTopic, expectedRev)
+		if errors.Is(err, runtime.ErrHomeChanged) {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "The Bot session changed. Refresh before choosing again."}
+		}
+		return binding, err
+	case "personal.channel.unbind":
+		var in struct {
+			Instance         string `json:"instance"`
+			ExpectedRevision *int64 `json:"expected_revision"`
+		}
+		if err := decodeManagement(request, &in, "instance", "expected_revision"); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Instance) == "" {
+			return nil, managementInvalid("instance is required")
+		}
+		expectedRev := int64(-1)
+		if in.ExpectedRevision != nil {
+			if *in.ExpectedRevision < 0 {
+				return nil, managementInvalid("invalid expected_revision")
+			}
+			expectedRev = *in.ExpectedRevision
+		}
+		account, owner := "", ""
+		if c.channels != nil {
+			account, owner, _, _ = c.channels.PairedIdentity(in.Instance)
+		}
+		if err := c.service.Store.DeleteBotChannelBinding(ctx, in.Instance, account, owner, expectedRev); err != nil {
+			if errors.Is(err, runtime.ErrHomeChanged) {
+				return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "The Bot session changed. Refresh before choosing again."}
+			}
+			return nil, err
+		}
+		return map[string]any{"unbound": in.Instance}, nil
+	case "personal.prefs.get":
+		if len(request.Fields) != 1 {
+			return nil, managementInvalid("personal.prefs.get accepts only operation")
+		}
+		return c.service.Store.PersonalPrefs(ctx)
+	case "personal.prefs.set":
+		var in struct {
+			CompletionReport *string `json:"completion_report"`
+			BusySideReply    *bool   `json:"busy_side_reply"`
+			ExpectedRevision *int64  `json:"expected_revision"`
+		}
+		if err := decodeManagement(request, &in, "completion_report", "busy_side_reply", "expected_revision"); err != nil {
+			return nil, err
+		}
+		if in.CompletionReport == nil && in.BusySideReply == nil {
+			return nil, managementInvalid("completion_report or busy_side_reply is required")
+		}
+		expectedRev := int64(-1)
+		if in.ExpectedRevision != nil {
+			if *in.ExpectedRevision < 0 {
+				return nil, managementInvalid("invalid expected_revision")
+			}
+			expectedRev = *in.ExpectedRevision
+		}
+		prefs, err := c.service.Store.UpdatePersonalPrefs(ctx, runtime.PersonalPrefsPatch{
+			CompletionReport: in.CompletionReport,
+			BusySideReply:    in.BusySideReply,
+		}, expectedRev)
+		if errors.Is(err, runtime.ErrHomeChanged) {
+			return nil, &localhost.ManagementError{Code: "revision_conflict", Message: "Bot preferences changed. Refresh and try again."}
+		}
+		if errors.Is(err, harness.ErrInvalidInput) {
+			return nil, managementInvalid("invalid Bot preferences")
+		}
+		return prefs, err
 	case "session.list":
 		if len(request.Fields) != 1 {
 			return nil, managementInvalid("session list accepts only operation")

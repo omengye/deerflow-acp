@@ -261,7 +261,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 	requiresContext := i.manifest.Descriptor.RequiresReplyContext
 	i.mu.Unlock()
 	controlSQL := `(attachments='' AND (trim(m.text) IN ('/status','/stop','/help','/permission') OR trim(m.text) LIKE '/permission %'))`
-	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind,offered_confirmation,attachments FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind<>'schedule'))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
+	query := `SELECT id,conversation,sender,context,text,status,reply,session_id,client_id,workspace,kind,offered_confirmation,attachments FROM harness_channel_messages m WHERE instance=? AND account=? AND m.delivery_mode='' AND status IN ('queued','ready') AND ((` + controlSQL + `) OR (NOT EXISTS(SELECT 1 FROM harness_channel_messages u WHERE u.instance=m.instance AND u.account=m.account AND u.conversation=m.conversation AND u.sender=m.sender AND u.workspace=m.workspace AND u.status IN ('unknown','running','sending') AND u.kind NOT IN ('schedule','bot_alert')))) AND m.retry_at_ms<=` + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	if busy {
 		query += ` AND (status='ready' OR (` + controlSQL + `))`
 	}
@@ -308,12 +308,29 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 		if n, e := claim.RowsAffected(); e != nil || n != 1 {
 			return true, e
 		}
-		err = m.db.QueryRowContext(ctx, `SELECT session_id FROM harness_channel_threads WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=?`, i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace).Scan(&session)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return true, err
+		var botTarget BotTarget
+		if m.ResolveBotTarget != nil && auth.Owner != "" && auth.Owner == msg.Sender {
+			botTarget, err = m.ResolveBotTarget(ctx, i.id, auth.Account, msg.Sender)
+			if err != nil {
+				return true, err
+			}
+		}
+		if botTarget.Bound {
+			session = botTarget.SessionID
+			if _, e := m.db.ExecContext(ctx, `UPDATE harness_channel_messages SET bot_bridged=1 WHERE instance=? AND account=? AND id=?`, i.id, auth.Account, msg.ID); e != nil {
+				return true, e
+			}
+		} else {
+			err = m.db.QueryRowContext(ctx, `SELECT session_id FROM harness_channel_threads WHERE instance=? AND account=? AND conversation=? AND sender=? AND workspace=?`, i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace).Scan(&session)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return true, err
+			}
 		}
 		dispatch := Dispatch{i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, msg.ID, revision}
 		ctx = WithDispatch(ctx, dispatch)
+		if botTarget.Bound {
+			ctx = WithBotBridge(ctx, botTarget)
+		}
 		if len(msg.Attachments) == 0 && controlCommand(msg.Text) {
 			if err = m.control(ctx, i, auth, cfg, msg, session); err != nil {
 				return true, err
@@ -373,7 +390,7 @@ func (m *Manager) process(ctx context.Context, i *instance, p transport, auth ch
 			}
 		}
 	}
-	scheduled := kind == MessageKindSchedule
+	scheduled := kind == MessageKindSchedule || kind == MessageKindBotAlert
 	err = m.sendReply(ctx, i, p, auth, cfg, msg, session, key, reply, scheduled)
 	terminal := "sent"
 	if err != nil {
@@ -603,6 +620,16 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 		return e
 	}
 	approval := harness.LimitApproval(admitted, effectiveApproval(cfg, auth))
+	botTarget, botBridged := BotBridgeFromContext(ctx)
+	runWorkspace := cfg.Workspace
+	if botBridged {
+		if botTarget.Workspace != "" {
+			runWorkspace = botTarget.Workspace
+		}
+		if botTarget.Approval != "" {
+			approval = harness.LimitApproval(approval, botTarget.Approval)
+		}
+	}
 	if !harness.ValidApproval(approval) {
 		// Unrecognized or missing admission records must not acquire a new mode.
 		_, err := m.db.ExecContext(parent, `UPDATE harness_channel_messages SET status='ready',reply=? WHERE instance=? AND account=? AND id=? AND status='running'`,
@@ -626,14 +653,16 @@ func (m *Manager) execute(parent, ctx context.Context, i *instance, auth channel
 	}
 	ctx, feedback := m.withFeedback(ctx, i, auth, cfg, msg)
 	defer feedback.close()
-	out, runErr := m.run(ctx, session, cfg.Workspace, msg.Text, approval, func(id string) error {
+	out, runErr := m.run(ctx, session, runWorkspace, msg.Text, approval, func(id string) error {
 		tx, e := m.db.BeginTx(ctx, nil)
 		if e != nil {
 			return e
 		}
 		defer tx.Rollback()
-		if _, e = tx.ExecContext(ctx, `INSERT INTO harness_channel_threads VALUES(?,?,?,?,?,?) ON CONFLICT(instance,account,conversation,sender,workspace) DO UPDATE SET session_id=excluded.session_id`, i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, id); e != nil {
-			return e
+		if !botBridged {
+			if _, e = tx.ExecContext(ctx, `INSERT INTO harness_channel_threads VALUES(?,?,?,?,?,?) ON CONFLICT(instance,account,conversation,sender,workspace) DO UPDATE SET session_id=excluded.session_id`, i.id, auth.Account, msg.Conversation, msg.Sender, cfg.Workspace, id); e != nil {
+				return e
+			}
 		}
 		if _, e = tx.ExecContext(ctx, `UPDATE harness_channel_messages SET session_id=? WHERE instance=? AND account=? AND id=?`, id, i.id, auth.Account, msg.ID); e != nil {
 			return e

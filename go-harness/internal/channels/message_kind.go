@@ -10,6 +10,9 @@ import (
 // like: an id such as "schedule-chat-42" is ordinary user input.
 const MessageKindSchedule = "schedule"
 
+// MessageKindBotAlert marks a host-authored Bot approval or failure alert.
+const MessageKindBotAlert = "bot_alert"
+
 // migrateMessageKind adds the explicit message kind and the occurrence and
 // schedule identity of scheduled notifications.
 func migrateMessageKind(ctx context.Context, tx *sql.Tx) error {
