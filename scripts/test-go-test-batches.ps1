@@ -13,6 +13,11 @@ function Assert-BatchFailure([scriptblock]$Operation, [string]$Expected) {
     try { & $Operation | Out-Null } catch { $message = $_.Exception.Message }
     Assert-Batch ($message -like "*$Expected*") "Expected '$Expected', got '$message'"
 }
+$sdkNames = @('TestA', 'TestMemory', 'TestNew', 'TestZ', 'Test_1', 'ExampleClient', 'FuzzInput')
+$first = @($sdkNames -match (Get-SdkRacePattern sdk-a-m))
+$rest = @($sdkNames -match (Get-SdkRacePattern sdk-rest))
+Assert-Batch (($first -join ',') -ceq 'TestA,TestMemory') 'Incorrect SDK Race boundary'
+Assert-Batch ((($first + $rest) -join ',') -ceq ($sdkNames -join ',')) 'SDK Race suites overlap or omit tests'
 foreach ($size in @(0, 1, 32, 33, 266)) {
     $names = @(for ($i = 0; $i -lt $size; $i++) { "TestCase$i" })
     $batches = @(Get-GoTestBatches -Names $names)
@@ -141,6 +146,10 @@ try {
     & $entry -TestNamePattern 'One'
     Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestOne)$') 'Focused selection changed'
     Assert-BatchFailure { & $entry -TestNamePattern 'Absent' } 'No tests matched'
+    Assert-BatchFailure { & $entry -Race -TestNamePattern (Get-SdkRacePattern sdk-a-m) } 'No tests matched'
+    $batchFixtureState.invocations.Clear()
+    & $entry -Race -TestNamePattern (Get-SdkRacePattern sdk-rest)
+    Assert-Batch (($batchFixtureState.invocations -join ',') -ceq '^(TestOne|TestTwo)$') 'SDK filter leaked into Go -run'
 
     # A test declared in a relevant file need not have the area in its name.
     $null = New-Item -ItemType Directory -Path "$scripts/ci", "$fixture/go-harness/internal/runtime" -Force

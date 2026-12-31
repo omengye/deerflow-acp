@@ -20,10 +20,13 @@ import (
 
 // Skip the model entirely when an input could carry credentials. Check decoded
 // strings too, so JSON escaping cannot hide a marker or a field name.
-var sensitive = regexp.MustCompile(`(?i)(?:\{\{(?:secret|credential):|-----BEGIN [A-Z ]*PRIVATE KEY|(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{12,}|github_pat_|AKIA[A-Z0-9]{16}|eyJ[a-z0-9_-]{10,}\.)|(?:bearer|basic)\s+\S+|(?:password|passwd|api[_-]?key|access[_-]?key|authorization|client[_-]?secret|[a-z_-]*token|cookie|secret|credential)["'\\\s]*[:=]\s*\S+|--(?:password|token|api-key|secret)\s+\S+|https?://[^/\s"]+:[^/\s"]+@|(?:^|[\\/\s"'])\.(?:env|ssh|aws|kube|netrc|npmrc|gnupg)(?:\b|[\\/]))`)
+var sensitive = regexp.MustCompile(`(?i)(?:\{\{(?:secret|credential):|-----BEGIN [A-Z ]*PRIVATE KEY|(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{12,}|github_pat_|AKIA[A-Z0-9]{16}|eyJ[a-z0-9_-]{10,}\.)|(?:bearer|basic)\s+\S+|--(?:password|token|api-key|secret)\s+\S+|https?://[^/\s"]+:[^/\s"]+@|(?:^|[\\/\s"'])\.(?:env|ssh|aws|kube|netrc|npmrc|gnupg)(?:\b|[\\/]))`)
+
+var sensitiveAssign = regexp.MustCompile(`(?i)\b(?:password|passwd|api[_-]?key|access[_-]?key|authorization|client[_-]?secret|[a-z_-]*token|cookie|secret|credential)["'\\\s]*([:=]+)[ \t]*([^\s,;)}\]]+)`)
+var codeCallOrIndex = regexp.MustCompile(`^[a-zA-Z_$][a-zA-Z0-9_$.]*[\(\[]`)
 
 var secretField = regexp.MustCompile(`(?i)^(?:password|passwd|api[_-]?key|access[_-]?key|authorization|client[_-]?secret|access[_-]?token|refresh[_-]?token|cookie|secrets?|credentials?|private[_-]?key)$`)
-var secretAccess = regexp.MustCompile(`(?i)(?:\$env:|\$\{?|process\.env\.|os\.environ\[)[a-z0-9_]*(?:secret|passw|token|api_key|access_key|private_key)|(?:^|[\\/\s"'])(?:\.git[\\/]config|id_rsa|id_ed25519|credentials\.json|shadow|passwd)(?:$|[\s"'])|(?:^|[^$a-z0-9_])[a-z0-9_*-]*\.key\b|\.(?:p12|pem|pfx)\b`)
+var secretAccess = regexp.MustCompile(`(?i)(?:\$env:|\$\{?|process\.env\.|os\.environ(?:\[|\.get\()['"]?)[a-z0-9_]*(?:secret|passw|token|api_key|access_key|private_key)|(?:^|[\\/\s"'])(?:\.git[\\/]config|id_rsa|id_ed25519|credentials\.json|shadow|passwd)(?:$|[\s"'])|(?:^|[^$a-z0-9_])[a-z0-9_*-]*\.key\b|\.(?:p12|pem|pfx)\b`)
 
 // known_hosts stores public host-key fingerprints for MITM verification, not
 // private keys or credentials. Exempt only read-like references; mutating
@@ -34,7 +37,37 @@ var (
 	sshKnownHostsWrite   = regexp.MustCompile(`(?i)(?:>|>>|\b(?:tee|set-content|add-content|out-file|copy-item|move-item|remove-item|rm|del|cp|mv|truncate)\b[^\r\n;|&]*\.ssh(?:/|\\{1,2})known_hosts\b|\.ssh(?:/|\\{1,2})known_hosts\b[^\r\n;|&]*(?:\.write_(?:text|bytes)|writeFile|appendFile|truncate|unlink|remove|['"][wa+])|open\s*\([^\r\n;]*\.ssh(?:/|\\{1,2})known_hosts\b[^\r\n;]*['"][wa+])`)
 )
 
+func isBenignAssignRHS(val string) bool {
+	trimmed := strings.TrimRight(val, ",;)}]")
+	switch strings.ToLower(trimmed) {
+	case "", `""`, `''`, `\"\"`, "none", "null", "undefined", "true", "false", "0", "{}", "[]",
+		"str", "int", "bool", "string", "number", "boolean", "any":
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "optional[") {
+		return true
+	}
+	return codeCallOrIndex.MatchString(trimmed) && !secretAccess.MatchString(trimmed)
+}
+
+func hasSensitiveAssignment(s string) bool {
+	for _, m := range sensitiveAssign.FindAllStringSubmatch(s, -1) {
+		op, val := m[1], m[2]
+		if op == "==" || op == "===" {
+			continue
+		}
+		if isBenignAssignRHS(val) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func hasSensitiveContent(s string) bool {
+	if hasSensitiveAssignment(s) {
+		return true
+	}
 	if !sensitive.MatchString(s) {
 		return false
 	}
@@ -46,6 +79,9 @@ func hasSensitiveContent(s string) bool {
 }
 
 func hasSensitiveJSONBytes(raw []byte) bool {
+	if hasSensitiveAssignment(string(raw)) {
+		return true
+	}
 	if !sensitive.Match(raw) {
 		return false
 	}
@@ -80,6 +116,11 @@ func Sensitive(raw []byte) bool {
 	if !utf8.Valid(raw) || hasSensitiveJSONBytes(raw) {
 		return true
 	}
+	type jsonContainer struct {
+		isObject  bool
+		expectKey bool
+	}
+	var stack []jsonContainer
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	for {
@@ -90,8 +131,36 @@ func Sensitive(raw []byte) bool {
 		if err != nil {
 			return true
 		}
-		if s, ok := t.(string); ok && (hasSensitiveContent(s) || secretField.MatchString(s) || secretAccess.MatchString(s) || strings.ContainsRune(s, 0)) {
-			return true
+		isKey := len(stack) > 0 && stack[len(stack)-1].isObject && stack[len(stack)-1].expectKey
+		switch v := t.(type) {
+		case json.Delim:
+			switch v {
+			case '{':
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, jsonContainer{isObject: true, expectKey: true})
+			case '[':
+				if len(stack) > 0 && stack[len(stack)-1].isObject {
+					stack[len(stack)-1].expectKey = true
+				}
+				stack = append(stack, jsonContainer{isObject: false})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			if hasSensitiveContent(v) || (isKey && secretField.MatchString(v)) || secretAccess.MatchString(v) || strings.ContainsRune(v, 0) {
+				return true
+			}
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				stack[len(stack)-1].expectKey = !stack[len(stack)-1].expectKey
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].isObject {
+				stack[len(stack)-1].expectKey = true
+			}
 		}
 	}
 }
@@ -256,32 +325,46 @@ func Relative(root, name string) (string, bool) {
 // os.OpenRoot, rejecting symlinks, non-regular files, sensitive paths, NUL
 // bytes and files larger than 24 KiB.
 func ReadWorkspaceScript(cwd, rel string) (string, bool) {
+	data, detail := readWorkspaceScriptReason(cwd, rel)
+	return data, detail == ""
+}
+
+func readWorkspaceScriptReason(cwd, rel string) (string, string) {
 	if !filepath.IsAbs(cwd) || !filepath.IsLocal(rel) || sensitive.MatchString(rel) || secretAccess.MatchString(rel) {
-		return "", false
+		return "", "script_path_invalid"
 	}
 	root, err := os.OpenRoot(cwd)
 	if err != nil {
-		return "", false
+		return "", "script_unreadable"
 	}
 	defer root.Close()
 	info, err := root.Lstat(rel)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 24<<10 {
-		return "", false
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "script_unreadable"
+	}
+	if info.Size() > 24<<10 {
+		return "", "script_too_large"
 	}
 	f, err := root.Open(rel)
 	if err != nil {
-		return "", false
+		return "", "script_unreadable"
 	}
 	defer f.Close()
 	current, err := f.Stat()
 	if err != nil || !os.SameFile(info, current) {
-		return "", false
+		return "", "script_unreadable"
 	}
 	data, err := io.ReadAll(io.LimitReader(f, (24<<10)+1))
-	if err != nil || len(data) > 24<<10 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return "", false
+	if err != nil {
+		return "", "script_unreadable"
 	}
-	return string(data), true
+	if len(data) > 24<<10 {
+		return "", "script_too_large"
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return "", "script_unreadable"
+	}
+	return string(data), ""
 }
 
 func ReadScript(cwd, rel, want string) (string, bool) {
@@ -293,6 +376,20 @@ func ReadScript(cwd, rel, want string) (string, bool) {
 		return "", false
 	}
 	return data, true
+}
+
+func readScriptReason(cwd, rel, want string) (string, string) {
+	if want == "" {
+		return "", "script_unseen"
+	}
+	data, detail := readWorkspaceScriptReason(cwd, rel)
+	if detail != "" {
+		return "", detail
+	}
+	if Digest(data) != want {
+		return "", "script_unreadable"
+	}
+	return data, ""
 }
 
 // OperationOptions controls optional host-authorized evidence sources.
@@ -309,22 +406,64 @@ func OperationFor(x harness.Session, p harness.PermissionRequest, writes map[str
 }
 
 func OperationForWithOptions(x harness.Session, p harness.PermissionRequest, writes map[string]string, opts OperationOptions) (Operation, bool) {
+	op, detail := OperationWithReason(x, p, writes, opts)
+	return op, detail == ""
+}
+
+func isPythonInlineOnlyDel(cmd string) bool {
+	if destructivePython.MatchString(cmd) {
+		return false
+	}
+	prog := harness.ParseShell(cmd)
+	if prog.Uncertain {
+		return false
+	}
+	buf := []byte(cmd)
+	masked := false
+	for _, pipe := range prog.Pipelines {
+		if pipe.AfterUncertainBoundary {
+			return false
+		}
+		for _, st := range pipe.Stages {
+			if st.Uncertain || st.NameToken == nil || !pythonExeName.MatchString(st.Name) {
+				continue
+			}
+			for i := 0; i < len(st.Args); i++ {
+				a := st.Args[i]
+				if a.Kind == harness.ShellTokWord && a.Quote == 0 && (a.Raw == "-c" || (strings.HasPrefix(a.Raw, "-") && !strings.HasPrefix(a.Raw, "--") && strings.ContainsRune(a.Raw[1:], 'c'))) {
+					if i+1 < len(st.Args) && st.Args[i+1].Kind == harness.ShellTokWord && (st.Args[i+1].Quote == '\'' || (st.Args[i+1].Quote == '"' && !strings.ContainsAny(st.Args[i+1].Value, "$\x60"))) {
+						codeTok := st.Args[i+1]
+						if codeTok.Start >= 0 && codeTok.End <= len(buf) && codeTok.End-codeTok.Start >= 2 {
+							for pos := codeTok.Start + 1; pos < codeTok.End-1; pos++ {
+								buf[pos] = ' '
+							}
+							masked = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return masked && !destructive.Match(buf)
+}
+
+func OperationWithReason(x harness.Session, p harness.PermissionRequest, writes map[string]string, opts OperationOptions) (Operation, string) {
 	op := Operation{Tool: p.ToolName, Builtin: p.TrustedBuiltin, Server: p.MCPServer, RemoteTool: p.MCPTool, External: p.ExternalACPParentID != "", Arguments: p.Arguments}
 	if !op.Builtin && !op.External && op.Server != "" && op.RemoteTool != "" {
 		op.MCPInfo = p.MCPReviewInfo
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(p.Arguments, &fields) != nil || fields == nil {
-		return op, false
+		return op, "invalid_arguments"
 	}
 	if op.External && len(fields) == 0 {
-		return op, false
+		return op, "invalid_arguments"
 	}
 	if p.ToolName == "move_path" && string(fields["overwrite"]) == "true" {
-		return op, false
+		return op, "overwrite_move"
 	}
 	if p.ToolName == "delete_path" && !validDesktopWorkspaceDelete(x.CWD, p.Arguments) {
-		return op, false
+		return op, "delete_restricted"
 	}
 	var values []string
 	for _, field := range []string{"command", "cmd", "script", "executable", "code", "args", "arguments"} {
@@ -347,39 +486,42 @@ func OperationForWithOptions(x harness.Session, p harness.PermissionRequest, wri
 	// MCP data or external ACP requests as trusted PowerShell commands.
 	shell := len(values) == 1 && op.Builtin && !op.External && op.Server == "" &&
 		(p.ToolName == "execute" && fields["script"] != nil || p.ToolName == "bash" && fields["command"] != nil)
-	if shell && p.ToolName == "execute" {
+	if shell {
 		cmd = harness.ShellReviewText(cmd)
 		var ok bool
 		cmd, ok = projectSelfContainedPythonHerePipes(cmd)
 		if !ok {
-			return op, false
+			return op, "here_pipe_unsupported"
 		}
 	}
-	if destructive.MatchString(cmd) || shell && dynamicExec.MatchString(cmd) {
-		return op, false
+	if destructive.MatchString(cmd) && !(shell && isPythonInlineOnlyDel(cmd)) {
+		return op, "destructive_command"
 	}
-	if shell && p.ToolName == "execute" {
+	if shell && dynamicExec.MatchString(cmd) {
+		return op, "dynamic_exec"
+	}
+	if shell {
 		cmd = editOperands(cmd)
 	}
 	if len(invokeVariable.FindAllStringIndex(cmd, 1)) != 0 || indirectCall.MatchString(cmd) {
 		if !shell || fields["cwd"] != nil || fields["working_directory"] != nil || (readsContent.MatchString(cmd) && changeDir.MatchString(cmd)) {
-			return op, false
+			return op, "indirect_program_unrecognized"
 		}
 		var ok bool
 		op.Program, ok = programFor(x.CWD, cmd, opts)
 		if !ok {
-			return op, false
+			return op, "indirect_program_unrecognized"
 		}
 	}
 	if !hasExecutableScriptExt(cmd) && !dynamic.MatchString(cmd) && !(opts.AllowWorkspaceScripts && shell && hasRustcSourceRef(cmd)) {
-		return op, true
+		return op, ""
 	}
 	if op.External || !op.Builtin || op.Server != "" || fields["cwd"] != nil || fields["working_directory"] != nil {
-		return op, false
+		return op, "non_builtin_script"
 	}
-	var ok bool
-	op.Scripts, ok = scriptEvidence(x.CWD, cmd, shell, writes, opts)
-	return op, ok
+	var detail string
+	op.Scripts, detail = scriptEvidenceWithReason(x.CWD, cmd, shell, writes, opts)
+	return op, detail
 }
 
 var (

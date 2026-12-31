@@ -8,7 +8,6 @@ import (
 
 var (
 	hereStart         = regexp.MustCompile(`@['"][ \t]*\r?\n`)
-	safePatternChars  = regexp.MustCompile(`(?i)^[a-z0-9 ._|^/:-]+$`)
 	safeSyntaxArg     = regexp.MustCompile(`(?i)^[a-z0-9_.][a-z0-9_ ./\\-]*$`)
 	readScriptExtList = []string{".ps1", ".bat", ".cmd", ".sh"}
 )
@@ -58,6 +57,8 @@ func shellReviewText(cmd string, risk bool) string {
 			switch stage.Name {
 			case "select-string", "sls":
 				edits = append(edits, projectSelectString(stage, risk)...)
+			case "rg", "grep", "findstr", "git":
+				edits = append(edits, projectSearchCommandPatterns(stage, risk)...)
 			case "format-hex", "get-content", "gc", "type", "cat":
 				if !risk {
 					continue
@@ -163,13 +164,204 @@ func safePatternLiteral(raw, value string, quote byte) bool {
 	if quote != '\'' && quote != '"' {
 		return false
 	}
-	if strings.ContainsAny(value, "$\x60\r\n") {
+	if value == "" || len(value) > 256 || strings.ContainsAny(value, "\x00$\x60\r\n") {
 		return false
 	}
-	if !safePatternChars.MatchString(value) {
-		return false
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
 	}
 	return !sensitiveResource.MatchString(raw) && !systemPath.MatchString(raw)
+}
+
+func projectSearchCommandPatterns(stage ShellCommand, risk bool) []textReplacement {
+	if stage.CallOp || stage.Uncertain || len(stage.Redirects) > 0 {
+		return nil
+	}
+	switch stage.Name {
+	case "rg", "grep":
+		return projectGrepLikePatterns(stage.Args, risk)
+	case "findstr":
+		return projectFindstrPatterns(stage.Args, risk)
+	case "git":
+		return projectGitSearchPatterns(stage.Args)
+	}
+	return nil
+}
+
+func projectGrepLikePatterns(args []ShellToken, risk bool) []textReplacement {
+	hasExplicit := false
+	for _, tok := range args {
+		if tok.Kind == ShellTokWord && tok.Quote == 0 {
+			if tok.Raw == "-e" || tok.Raw == "--regexp" || strings.HasPrefix(tok.Raw, "--regexp=") {
+				hasExplicit = true
+				break
+			}
+		}
+	}
+	var edits []textReplacement
+	expectPattern := false
+	skipValue := false
+	positionalPattern := !hasExplicit
+	endOfOpts := false
+	for _, tok := range args {
+		if tok.Kind != ShellTokWord {
+			return nil
+		}
+		if skipValue {
+			skipValue = false
+			continue
+		}
+		if expectPattern {
+			expectPattern = false
+			if safePatternLiteral(tok.Raw, tok.Value, tok.Quote) {
+				edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'pattern'"})
+			}
+			continue
+		}
+		if !endOfOpts && tok.Quote == 0 && tok.Raw == "--" {
+			endOfOpts = true
+			continue
+		}
+		if !endOfOpts && tok.Quote == 0 && strings.HasPrefix(tok.Raw, "-") {
+			switch tok.Raw {
+			case "-e", "--regexp":
+				expectPattern = true
+			case "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+				"-A", "-B", "-C", "-m", "--max-count", "--include", "--exclude", "--exclude-dir",
+				"-f", "--file", "--color", "--max-depth", "--threads", "-j":
+				skipValue = true
+			default:
+				if strings.HasPrefix(tok.Raw, "--regexp=") {
+					val := strings.TrimPrefix(tok.Raw, "--regexp=")
+					if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[len(val)-1] == val[0] {
+						if safePatternLiteral(val, val[1:len(val)-1], val[0]) {
+							eq := strings.IndexByte(tok.Raw, '=')
+							edits = append(edits, textReplacement{start: tok.Start + eq + 1, end: tok.End, repl: "'pattern'"})
+						}
+					}
+				}
+			}
+			continue
+		}
+		if positionalPattern {
+			positionalPattern = false
+			if safePatternLiteral(tok.Raw, tok.Value, tok.Quote) {
+				edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'pattern'"})
+			}
+			continue
+		}
+		if risk && isReadScriptFileLiteral(tok) {
+			edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'" + tok.Raw + "'"})
+		}
+	}
+	return edits
+}
+
+func projectFindstrPatterns(args []ShellToken, risk bool) []textReplacement {
+	hasExplicit := false
+	for _, tok := range args {
+		if tok.Kind == ShellTokWord && tok.Quote == 0 && len(tok.Raw) >= 3 && (tok.Raw[0] == '/' || tok.Raw[0] == '-') &&
+			(tok.Raw[1] == 'c' || tok.Raw[1] == 'C') && tok.Raw[2] == ':' {
+			hasExplicit = true
+			break
+		}
+	}
+	var edits []textReplacement
+	positionalPattern := !hasExplicit
+	for _, tok := range args {
+		if tok.Kind != ShellTokWord {
+			return nil
+		}
+		if tok.Quote == 0 && len(tok.Raw) >= 2 && (tok.Raw[0] == '/' || tok.Raw[0] == '-') {
+			lower := strings.ToLower(tok.Raw)
+			if strings.HasPrefix(lower, "/c:") || strings.HasPrefix(lower, "-c:") {
+				val := tok.Raw[3:]
+				if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[len(val)-1] == val[0] {
+					if safePatternLiteral(val, val[1:len(val)-1], val[0]) {
+						edits = append(edits, textReplacement{start: tok.Start + 3, end: tok.End, repl: "'pattern'"})
+					}
+				}
+			}
+			continue
+		}
+		if positionalPattern {
+			positionalPattern = false
+			if safePatternLiteral(tok.Raw, tok.Value, tok.Quote) {
+				edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'pattern'"})
+			}
+			continue
+		}
+		if risk && isReadScriptFileLiteral(tok) {
+			edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'" + tok.Raw + "'"})
+		}
+	}
+	return edits
+}
+
+func projectGitSearchPatterns(args []ShellToken) []textReplacement {
+	idx := 0
+	for idx < len(args) {
+		tok := args[idx]
+		if tok.Kind != ShellTokWord {
+			return nil
+		}
+		if tok.Quote == 0 && strings.HasPrefix(tok.Raw, "-") {
+			switch tok.Raw {
+			case "--no-pager", "-P", "--literal-pathspecs", "--no-optional-locks":
+				idx++
+				continue
+			case "-C":
+				idx += 2
+				continue
+			default:
+				return nil
+			}
+		}
+		break
+	}
+	if idx >= len(args) {
+		return nil
+	}
+	sub := strings.ToLower(args[idx].Value)
+	rest := args[idx+1:]
+	switch sub {
+	case "grep":
+		return projectGrepLikePatterns(rest, false)
+	case "log", "show":
+		var edits []textReplacement
+		expectPattern := false
+		for _, tok := range rest {
+			if tok.Kind != ShellTokWord {
+				return nil
+			}
+			if expectPattern {
+				expectPattern = false
+				if safePatternLiteral(tok.Raw, tok.Value, tok.Quote) {
+					edits = append(edits, textReplacement{start: tok.Start, end: tok.End, repl: "'pattern'"})
+				}
+				continue
+			}
+			if tok.Quote == 0 {
+				if tok.Raw == "--grep" || tok.Raw == "-S" || tok.Raw == "-G" {
+					expectPattern = true
+					continue
+				}
+				if strings.HasPrefix(tok.Raw, "--grep=") {
+					val := strings.TrimPrefix(tok.Raw, "--grep=")
+					if len(val) >= 2 && (val[0] == '\'' || val[0] == '"') && val[len(val)-1] == val[0] {
+						if safePatternLiteral(val, val[1:len(val)-1], val[0]) {
+							eq := strings.IndexByte(tok.Raw, '=')
+							edits = append(edits, textReplacement{start: tok.Start + eq + 1, end: tok.End, repl: "'pattern'"})
+						}
+					}
+				}
+			}
+		}
+		return edits
+	}
+	return nil
 }
 
 func projectSelectString(stage ShellCommand, risk bool) []textReplacement {

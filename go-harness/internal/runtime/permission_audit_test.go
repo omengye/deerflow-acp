@@ -94,7 +94,7 @@ func TestPermissionAuditIndirectExecutableAndClear(t *testing.T) {
 	p := durablePermission(req)
 	p.TrustedBuiltin, p.ToolName, p.Arguments = true, "execute", json.RawMessage(`{"script":"$cli=Get-Content -Raw tool-path.txt\n& $cli --version"}`)
 	for _, bad := range []string{
-		"Write-Output ok; $cli=Get-Content -Raw tool-path.txt\n& $cli --version",
+		"Set-Content tool-path.txt 'evil.exe'; $cli=Get-Content -Raw tool-path.txt\n& $cli --version",
 		"$other=Get-Content -Raw tool-path.txt\n& $cli --version",
 		"$cli=Get-Content -Raw tool-path.txt\n$cli='new.exe'\n& $cli --version",
 		"$cli=Get-Content -Raw tool-path.txt\n& $cli --version\n& $unknown",
@@ -103,6 +103,16 @@ func TestPermissionAuditIndirectExecutableAndClear(t *testing.T) {
 		candidate.Arguments, _ = json.Marshal(map[string]string{"script": bad})
 		if _, ok := pr.OperationForWithOptions(req.Session, candidate, nil, pr.OperationOptions{AllowWorkspaceScripts: true}); ok {
 			t.Fatal("unsupported indirect program treated as complete")
+		}
+	}
+	for _, good := range []string{
+		"Write-Output ok; $cli=Get-Content -Raw tool-path.txt\n& $cli --version",
+		"$cli=[System.IO.File]::ReadAllText('" + pointer + "').Trim(); & $cli --version; & $cli status",
+	} {
+		candidate := p
+		candidate.Arguments, _ = json.Marshal(map[string]string{"script": good})
+		if op, ok := pr.OperationForWithOptions(req.Session, candidate, nil, pr.OperationOptions{AllowWorkspaceScripts: true}); !ok || op.Program == nil || op.Program.Path != exe {
+			t.Fatalf("supported indirect program rejected for %q: ok=%v op=%+v", good, ok, op)
 		}
 	}
 	if _, ok := pr.OperationFor(req.Session, p, nil); ok {

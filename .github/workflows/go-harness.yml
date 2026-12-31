@@ -104,14 +104,15 @@ jobs:
 
   race:
     # PRs exercise concurrency on both platforms. Default-branch pushes run
-    # the normal regression shards. Full dispatches and releases keep all six.
+    # the normal regression shards. Split full SDK Race across two runners
+    # per OS to keep each job within its 120-minute budget.
     if: inputs.scope != 'none' && inputs.scope != 'regression' && (github.event_name != 'push' || inputs.scope == 'full')
     name: Race (${{ matrix.os }}, ${{ matrix.suite }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        suite: ${{ fromJSON((!inputs.scope || inputs.scope == 'full') && '["runtime","sdk","internal"]' || '["focused"]') }}
+        suite: ${{ fromJSON((!inputs.scope || inputs.scope == 'full') && '["runtime","sdk-a-m","sdk-rest","internal"]' || '["focused"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -135,9 +136,14 @@ jobs:
             ../scripts/ci/test-focused.ps1 -Scope $env:SCOPE -Race
             return
           }
+          $pattern = ''
           switch ($env:RACE_SUITE) {
             runtime { $packages = @('./internal/runtime') }
-            sdk { $packages = @('./') }
+            { $_ -in 'sdk-a-m', 'sdk-rest' } {
+              . ../scripts/go-test-batches.ps1
+              $packages = @('./')
+              $pattern = Get-SdkRacePattern -Suite $env:RACE_SUITE
+            }
             internal {
               $packages = @(go list -mod=readonly ./internal/... | Where-Object { $_ -notmatch '/internal/runtime$' })
               if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw 'Race package discovery failed' }
@@ -147,7 +153,7 @@ jobs:
           # Separate the long skill-learning scenarios so their combined
           # runtime does not exhaust the 40-minute go test process timeout.
           $batchSize = if ($env:RACE_SUITE -eq 'runtime') { 12 } else { 32 }
-          ../scripts/test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -BatchSize $batchSize -Packages $packages
+          ../scripts/test-go-harness.ps1 -Race -TestTimeoutMinutes 40 -BatchSize $batchSize -Packages $packages -TestNamePattern $pattern
       - name: Upload Go race diagnostics
         if: always()
         uses: actions/upload-artifact@v4

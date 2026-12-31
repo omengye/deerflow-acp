@@ -181,12 +181,27 @@ func parseShellAt(cmd string, baseOffset int, initialUncertainBoundary bool) She
 			i++
 			continue
 		}
-		// Comments (unquoted #) mark an uncertain boundary and skip to newline.
+		// Comments (unquoted #). A standalone full-line comment (first
+		// non-whitespace character on its line, not a PowerShell #requires
+		// directive) is inert in both PowerShell and POSIX shells; inline
+		// comments after tokens remain an uncertain boundary.
 		if c == '#' {
-			prog.Uncertain = true
-			curPipe.uncertain = true
-			afterUnc = true
-			curPipe.afterUnc = true
+			standalone := len(curStage.tokens) == 0 && !curStage.callOp && len(curPipe.stages) == 0 &&
+				!strings.HasPrefix(strings.ToLower(cmd[i:]), "#requires")
+			if standalone {
+				for k := i - 1; k >= 0 && cmd[k] != '\n'; k-- {
+					if cmd[k] != ' ' && cmd[k] != '\t' && cmd[k] != '\r' {
+						standalone = false
+						break
+					}
+				}
+			}
+			if !standalone {
+				prog.Uncertain = true
+				curPipe.uncertain = true
+				afterUnc = true
+				curPipe.afterUnc = true
+			}
 			for i < n && cmd[i] != '\n' {
 				i++
 			}

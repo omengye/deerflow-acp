@@ -103,6 +103,25 @@ func TestAutoShellReviewKeepsRestrictions(t *testing.T) {
 			t.Errorf("lost executable text in %q", cmd)
 		}
 	}
+	for _, cmd := range []string{
+		`Select-String -Path app.cjs -Pattern '删除|delete'`,
+		`rg 'shutdown|delete' app.cjs`,
+		`grep -E 'unlink|chmod' scripts/build.ps1`,
+		`findstr /i 'rm' scripts/build.ps1`,
+		`git grep 'delete' -- scripts/build.ps1`,
+		`git -C 'D:\Tools\deerflow-api' log --grep='shutdown' -n 5`,
+	} {
+		proj := ShellReviewText(cmd)
+		if strings.Contains(proj, "shutdown") || strings.Contains(proj, "delete") || strings.Contains(proj, "unlink") || strings.Contains(proj, "chmod") || strings.Contains(proj, "'rm'") {
+			t.Errorf("search pattern was not projected in %q -> %q", cmd, proj)
+		}
+	}
+	if sensitivePath("/mnt/acp-workspace", cwd) || sensitivePath("/mnt/acp-workspace/src/app.go", cwd) {
+		t.Fatal("/mnt/acp-workspace should be treated as local workspace")
+	}
+	if !sensitivePath("/mnt/acp-workspace/.env", cwd) {
+		t.Fatal("/mnt/acp-workspace/.env must remain sensitive")
+	}
 }
 
 func TestAutoShellHereStringWritesOnlyItsTarget(t *testing.T) {

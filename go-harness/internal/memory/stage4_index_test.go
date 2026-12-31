@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"testing"
 	"time"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
 type stage4Embedder struct {
@@ -39,31 +40,42 @@ func stage4Seed(t *testing.T, s *Store, scope Scope, n int) {
 func TestMemoryStage4IndexIsolatesPoisonAndCapsRetries(t *testing.T) {
 	s, scope := personalStore(t)
 	stage4Seed(t, s, scope, 17)
+	page, err := s.List(t.Context(), scope, "", 100)
+	if err != nil || len(page.Facts) != 17 {
+		t.Fatalf("fixture facts: %d %v", len(page.Facts), err)
+	}
 	var bad string
 	if err := s.db.QueryRow("SELECT r.content FROM memory_facts f JOIN memory_fact_revisions r ON r.fact_id=f.id AND r.revision=f.head_revision ORDER BY f.id LIMIT 1").Scan(&bad); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	s.indexNow = func() time.Time { return now }
+	rejected := errors.Join(ErrEmbeddingInput, errors.New("fixture rejected one input"))
 	e := &stage4Embedder{model: "test", embed: func(ctx context.Context, texts []string) ([][]float64, error) {
 		for _, text := range texts {
 			if text == bad {
-				return nil, ErrEmbeddingInput
+				return nil, rejected
 			}
 		}
 		return stage4Vectors(ctx, texts)
 	}}
 	s.SetEmbedder(e)
+	indexPending := func() {
+		t.Helper()
+		if err := s.IndexPending(t.Context()); err != nil && !errors.Is(err, rejected) {
+			t.Fatalf("unexpected indexing error: %v", err)
+		}
+	}
 	for range 3 {
-		_ = s.IndexPending(t.Context())
+		indexPending()
 	}
 	var n int
-	if err := s.db.QueryRow("SELECT count(*) FROM memory_vectors").Scan(&n); err != nil || n != 16 {
+	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM memory_vectors WHERE model=?", e.model).Scan(&n); err != nil || n != 16 {
 		t.Fatalf("healthy=%d %v", n, err)
 	}
 	for range 3 {
 		now = now.Add(24 * time.Hour)
-		_ = s.IndexPending(t.Context())
+		indexPending()
 	}
 	failures, err := s.IndexFailures(t.Context(), 100)
 	if err != nil || len(failures) != 1 || !failures[0].Terminal || failures[0].Attempts != 3 {
@@ -72,14 +84,14 @@ func TestMemoryStage4IndexIsolatesPoisonAndCapsRetries(t *testing.T) {
 	calls := e.calls
 	for range 5 {
 		now = now.Add(24 * time.Hour)
-		_ = s.IndexPending(t.Context())
+		indexPending()
 	}
 	if e.calls != calls {
 		t.Fatal("terminal poison retried")
 	}
 	e.model = "new-model"
 	s.SetEmbedder(e)
-	_ = s.IndexPending(t.Context())
+	indexPending()
 	if e.calls == calls {
 		t.Fatal("model change did not reset opportunity")
 	}

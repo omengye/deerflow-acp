@@ -140,6 +140,52 @@ fn reason(key: &str) -> &'static str {
         _ => "deerflow.perm_rules.review_uncertain",
     })
 }
+fn review_detail(key: &str) -> Option<&'static str> {
+    Some(label(match key {
+        "indirect_program_unrecognized" => "deerflow.perm_rules.review_detail_indirect",
+        "script_too_large" => "deerflow.perm_rules.review_detail_script_large",
+        "script_sensitive" => "deerflow.perm_rules.review_detail_script_sensitive",
+        "script_destructive" => "deerflow.perm_rules.review_detail_script_destructive",
+        "script_dynamic_import" => "deerflow.perm_rules.review_detail_script_dynamic",
+        "script_unseen" | "script_unreadable" => {
+            "deerflow.perm_rules.review_detail_script_unreadable"
+        }
+        "script_read_denied" => "deerflow.perm_rules.review_detail_script_denied",
+        "script_limit_exceeded" => "deerflow.perm_rules.review_detail_script_limit",
+        "script_after_write" => "deerflow.perm_rules.review_detail_script_after_write",
+        "script_path_invalid" | "script_rustc_invalid" | "non_builtin_script" => {
+            "deerflow.perm_rules.review_detail_script_path"
+        }
+        "shell_uncertain" | "dir_change_unsupported" | "here_pipe_unsupported" => {
+            "deerflow.perm_rules.review_detail_shell_uncertain"
+        }
+        "destructive_command" | "dynamic_exec" | "dynamic_import" => {
+            "deerflow.perm_rules.review_detail_command_restricted"
+        }
+        "payload_too_large" => "deerflow.perm_rules.review_detail_payload_large",
+        "payload_sensitive" => "deerflow.perm_rules.review_detail_payload_sensitive",
+        "finish_reason_length" => "deerflow.perm_rules.review_detail_truncated",
+        "incomplete_response" | "provider_error" | "reviewer_unconfigured" => {
+            "deerflow.perm_rules.review_detail_provider"
+        }
+        "invalid_json" => "deerflow.perm_rules.review_detail_invalid_json",
+        _ => return None,
+    }))
+}
+fn reason_with_detail(review: &Value) -> String {
+    let base = reason(field(review, "reason"));
+    let sub = field(review, "detail");
+    if sub.is_empty() || matches!(sub, "review_timeout" | "missing_user_goal") {
+        return base.to_owned();
+    }
+    if let Some(text) = review_detail(sub) {
+        return format!("{base} · {text}");
+    }
+    if sub.len() <= 48 && sub.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+        return format!("{base} · {sub}");
+    }
+    base.to_owned()
+}
 fn outcome(row: &Value) -> &'static str {
     label(match (field(row, "outcome"), field(row, "failure")) {
         (_, "file_version_conflict") => "deerflow.audit.conflict",
@@ -233,12 +279,18 @@ fn detail(
     }
     if !review.is_null() {
         let why = field(review, "reason");
+        let sub = field(review, "detail");
+        let code = if sub.is_empty() {
+            why.to_owned()
+        } else {
+            format!("{why}/{sub}")
+        };
         box_ = box_.child(line(
             format!(
-                "{} · {} · {} ({why})",
+                "{} · {} · {} ({code})",
                 label("deerflow.audit.ai"),
                 verdict(field(review, "decision")),
-                reason(why)
+                reason_with_detail(review)
             ),
             theme,
         ));
@@ -660,7 +712,7 @@ impl Waku {
                         parts = parts.child(line(
                             format!(
                                 "{}  ·  {} ms",
-                                reason(field(review, "reason")),
+                                reason_with_detail(review),
                                 num(review, "elapsed_ms")
                             ),
                             theme,
@@ -851,5 +903,21 @@ mod tests {
             json!({"outcome":"not_executed","failure":"file_version_conflict","decision":"ALLOW"});
         assert_eq!(outcome(&row), label("deerflow.audit.conflict"));
         assert_ne!(outcome(&row), verdict(field(&row, "decision")));
+    }
+    #[test]
+    fn reason_with_detail_formats_known_and_unknown_subreasons() {
+        let indirect = json!({"reason":"local_missing_evidence","detail":"indirect_program_unrecognized"});
+        let text = reason_with_detail(&indirect);
+        assert!(text.contains(reason("local_missing_evidence")));
+        assert!(text.contains(label("deerflow.perm_rules.review_detail_indirect")));
+
+        let timeout = json!({"reason":"timeout","detail":"review_timeout"});
+        assert_eq!(reason_with_detail(&timeout), reason("timeout"));
+
+        let future = json!({"reason":"local_missing_evidence","detail":"future_subcode_2"});
+        assert!(reason_with_detail(&future).ends_with("future_subcode_2"));
+
+        let unsafe_detail = json!({"reason":"local_missing_evidence","detail":"bad/path with spaces"});
+        assert_eq!(reason_with_detail(&unsafe_detail), reason("local_missing_evidence"));
     }
 }

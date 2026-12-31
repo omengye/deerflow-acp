@@ -29,6 +29,83 @@ func TestStrictReview(t *testing.T) {
 	if err != nil || got[0].Decision != Allow || got[1].Decision != Deny {
 		t.Fatal(got, err)
 	}
+	for _, fenced := range []string{
+		"```json\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n```",
+		"```\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n```",
+		"  ```JSON\r\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\r\n```  ",
+	} {
+		got, err := parse(fenced, 1)
+		if err != nil || got[0].Decision != Allow || got[0].Reason != "in_scope" {
+			t.Fatalf("rejected valid fenced JSON %q: %v %+v", fenced, err, got)
+		}
+	}
+	for _, badFence := range []string{
+		"```json\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n``` trailing",
+		"```json extra prose\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n```",
+		"```json\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]```",
+		"Here is the answer:\n```json\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n```",
+	} {
+		if _, err := parse(badFence, 1); err == nil {
+			t.Errorf("accepted invalid fenced response %q", badFence)
+		}
+	}
+}
+
+func TestReviewerDetailCodesAndBenignSensitiveValues(t *testing.T) {
+	if MaxBytes != 128<<10 {
+		t.Fatalf("MaxBytes = %d, want %d", MaxBytes, 128<<10)
+	}
+	for _, okJSON := range []string{
+		`{"pattern":"token"}`,
+		`{"query":"cookie"}`,
+		`{"pattern":"secret"}`,
+		`{"script":"if token == None:\n  pass"}`,
+		`{"script":"token: str = \"\""}`,
+		`{"script":"token = item.get('token')\nauth = headers['authorization']"}`,
+	} {
+		if Sensitive([]byte(okJSON)) {
+			t.Errorf("benign input falsely flagged sensitive: %s", okJSON)
+		}
+	}
+	for _, badJSON := range []string{
+		`{"password":"private"}`,
+		`{"my_token":"private"}`,
+		`{"script":"$password='fixture-only'"}`,
+		`{"script":"token = \"real-secret-value\""}`,
+		`{"script":"os.environ['API_KEY']"}`,
+	} {
+		if !Sensitive([]byte(badJSON)) {
+			t.Errorf("sensitive input missed: %s", badJSON)
+		}
+	}
+	ev := Evidence{Goal: "Check cache", Operations: []Operation{{Tool: "execute", Arguments: json.RawMessage(`{"script":"echo ok"}`)}}}
+	if v, _, called := (*Reviewer)(nil).Review(t.Context(), ev); called || v[0].Reason != "unavailable" || v[0].Detail != "reviewer_unconfigured" {
+		t.Fatalf("nil reviewer: %+v", v)
+	}
+	r := Reviewer{Generate: func(context.Context, []byte) (string, harness.Usage, error) {
+		return "", harness.Usage{}, ErrReviewTruncated
+	}}
+	if v, _, called := r.Review(t.Context(), ev); !called || v[0].Reason != "unavailable" || v[0].Detail != "finish_reason_length" {
+		t.Fatalf("truncated review: %+v", v)
+	}
+	r.Generate = func(context.Context, []byte) (string, harness.Usage, error) {
+		return "", harness.Usage{}, ErrReviewIncomplete
+	}
+	if v, _, called := r.Review(t.Context(), ev); !called || v[0].Reason != "unavailable" || v[0].Detail != "incomplete_response" {
+		t.Fatalf("incomplete review: %+v", v)
+	}
+	r.Generate = func(context.Context, []byte) (string, harness.Usage, error) {
+		return "not json", harness.Usage{}, nil
+	}
+	if v, _, called := r.Review(t.Context(), ev); !called || v[0].Reason != "invalid_response" || v[0].Detail != "invalid_json" {
+		t.Fatalf("invalid json: %+v", v)
+	}
+	if v, _, called := r.Review(t.Context(), Evidence{Goal: strings.Repeat("a", MaxBytes), Operations: ev.Operations}); called || v[0].Reason != "incomplete_or_sensitive" || v[0].Detail != "payload_too_large" {
+		t.Fatalf("oversized payload: %+v", v)
+	}
+	if v, _, called := r.Review(t.Context(), Evidence{Goal: "my token=private", Operations: ev.Operations}); called || v[0].Reason != "incomplete_or_sensitive" || v[0].Detail != "payload_sensitive" {
+		t.Fatalf("sensitive payload: %+v", v)
+	}
 }
 
 func TestReadVersionRequiresAllOriginalBytes(t *testing.T) {

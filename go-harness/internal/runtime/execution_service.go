@@ -794,6 +794,9 @@ func (s *Service) ResumeExecution(ctx context.Context, owner, sessionID string, 
 		defer s.publishSteeringStates(sessionID, request.RunID, emit)
 		return s.finishExecutionAttempt(ctx, lease, harness.RunResult{}, err, nil)
 	}
+	if req.Session.DesktopAuto && ctx.Value(workspaceApprovalsKey{}) == true && desktopAutoEligible(req.Session) {
+		ctx = context.WithValue(ctx, desktopAutoRunKey{}, req.RunID)
+	}
 	return s.driveExecution(ctx, req, lease, bindings, emit, approve)
 }
 

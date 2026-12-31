@@ -107,8 +107,20 @@ func TestAgentRecoveryAllowsGoalEvaluationAfterVerifiedRepair(t *testing.T) {
 		} else {
 			e.Content = []harness.Content{{Type: "text", Text: "independent read verified the requested output"}}
 		}
-		if _, err = s.Store.Append(ctx, e); err != nil {
+		saved, err := s.Store.Append(ctx, e)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if call == "uncertain" {
+			// Recovery requires a strictly later receipt. Two consecutive writes
+			// can share one wall-clock tick on Windows.
+			deadline := time.Now().Add(time.Second)
+			for !time.Now().After(saved.Receipt.UpdatedAt) {
+				if time.Now().After(deadline) {
+					t.Fatal("clock did not advance past the uncertain receipt")
+				}
+				time.Sleep(time.Millisecond)
+			}
 		}
 	}
 	verdict := harness.GoalEvaluation{Status: "achieved", Reason: "later inspection verified the result", Evidence: []string{"verify"}}

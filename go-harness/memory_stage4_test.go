@@ -17,8 +17,13 @@ import (
 func stage4QueuedClient(t *testing.T) (*Client, harness.Session) {
 	t.Helper()
 	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, MemoryExtraction: true}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
-	if _, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil); err != nil {
-		t.Fatal(err)
+	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
+	if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted {
+		t.Fatalf("fixture run failed: %+v %v", result, err)
+	}
+	var jobs int
+	if err := c.store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM memory_jobs WHERE run_id=? AND status='queued'", result.Execution.RunID).Scan(&jobs); err != nil || jobs != 1 {
+		t.Fatalf("fixture requires one pending job: jobs=%d err=%v", jobs, err)
 	}
 	return c, session
 }

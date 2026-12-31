@@ -226,24 +226,33 @@ func TestMemoryStage2V2CheckpointKeepsSchemaButRejectsNewEffects(t *testing.T) {
 }
 
 func TestMemoryStage2LocalUnknownAndFailedToolsKeepProvenance(t *testing.T) {
+	c, session := memoryStage0Client(t, Config{MemorySingleUser: true}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
+	if err != nil || result.Execution == nil {
+		t.Fatalf("fixture run failed: %+v %v", result, err)
+	}
+	runID := result.Execution.RunID
 	for _, name := range []string{"read_file", "bash", "grep", "history_read", "search_memory", "task_note", "glob", "unknown_tool"} {
 		t.Run(name, func(t *testing.T) {
-			c, session := memoryStage0Client(t, Config{MemorySingleUser: true}, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
-			result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
 			for _, state := range []harness.ReceiptState{harness.ReceiptCompleted, harness.ReceiptFailed, harness.ReceiptUncertain} {
+				// Each receipt must be the only source of external content.
+				if external, err := c.service.Memory.SessionConsumedExternalContent(t.Context(), session.ID); err != nil || external {
+					t.Fatalf("unexpected provenance before %s: external=%v err=%v", state, external, err)
+				}
 				id := fmt.Sprint(state)
-				raw, _ := json.Marshal(harness.ToolReceipt{ToolName: name, State: state})
-				if _, err = c.store.DB().Exec("INSERT INTO harness_tool_receipts(run_id,tool_call_id,session_id,state,version,receipt) VALUES(?,?,?,?,1,?)", result.Execution.RunID, id, session.ID, state, raw); err != nil {
+				raw, err := json.Marshal(harness.ToolReceipt{ToolName: name, State: state})
+				if err != nil {
 					t.Fatal(err)
 				}
-				if external, err := c.service.Memory.SessionConsumedExternalContent(t.Context(), session.ID); err != nil || !external {
-					t.Fatalf("%s/%s lost provenance: %v", name, state, err)
-				}
-				if _, err = c.store.DB().Exec("DELETE FROM harness_tool_receipts WHERE tool_call_id=?", id); err != nil {
+				if _, err := c.store.DB().Exec("INSERT INTO harness_tool_receipts(run_id,tool_call_id,session_id,state,version,receipt) VALUES(?,?,?,?,1,?)", runID, id, session.ID, state, raw); err != nil {
 					t.Fatal(err)
+				}
+				external, readErr := c.service.Memory.SessionConsumedExternalContent(t.Context(), session.ID)
+				if _, err := c.store.DB().Exec("DELETE FROM harness_tool_receipts WHERE run_id=? AND tool_call_id=?", runID, id); err != nil {
+					t.Fatal(err)
+				}
+				if readErr != nil || !external {
+					t.Fatalf("%s/%s lost provenance: %v", name, state, readErr)
 				}
 			}
 		})

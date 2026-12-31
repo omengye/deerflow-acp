@@ -2476,6 +2476,40 @@ deerflow.perm_rules.review_model_uncertain:
   en: "The reviewer could not confirm the scope"
 deerflow.perm_rules.review_timeout:
   en: "AI review timed out"
+deerflow.perm_rules.review_detail_indirect:
+  en: "Unrecognized indirect executable"
+deerflow.perm_rules.review_detail_script_large:
+  en: "Script exceeds 24 KiB"
+deerflow.perm_rules.review_detail_script_sensitive:
+  en: "Script contains sensitive content"
+deerflow.perm_rules.review_detail_script_destructive:
+  en: "Script contains destructive command"
+deerflow.perm_rules.review_detail_script_dynamic:
+  en: "Script contains dynamic or restricted import"
+deerflow.perm_rules.review_detail_script_unreadable:
+  en: "Script unreadable or unverified"
+deerflow.perm_rules.review_detail_script_denied:
+  en: "Script blocked by read rule"
+deerflow.perm_rules.review_detail_script_limit:
+  en: "More than 4 scripts referenced"
+deerflow.perm_rules.review_detail_script_after_write:
+  en: "Script modified and run in one command"
+deerflow.perm_rules.review_detail_script_path:
+  en: "Script path invalid or outside workspace"
+deerflow.perm_rules.review_detail_shell_uncertain:
+  en: "Ambiguous shell syntax or directory change"
+deerflow.perm_rules.review_detail_command_restricted:
+  en: "Command contains dynamic execution or destructive keyword"
+deerflow.perm_rules.review_detail_payload_large:
+  en: "Review payload exceeds size limit"
+deerflow.perm_rules.review_detail_payload_sensitive:
+  en: "Payload contains sensitive content"
+deerflow.perm_rules.review_detail_truncated:
+  en: "Review output truncated by token limit"
+deerflow.perm_rules.review_detail_provider:
+  en: "Reviewer returned incomplete or failed response"
+deerflow.perm_rules.review_detail_invalid_json:
+  en: "Reviewer JSON format invalid"
 deerflow.review.title:
   en: "Permission review"
 deerflow.review.approved_command:

@@ -246,6 +246,22 @@ func TestChannelPresentFilesImageIncludingPermissionResume(t *testing.T) {
 			if _, err = c.channels.SetPermissions(t.Context(), "native-test", binding["revision"].(int64), string(cfg.PermissionMode)); err != nil {
 				t.Fatal(err)
 			}
+			// A poll started at login may still carry the original Auto policy.
+			// Let it finish with an empty inbox before offering the first message.
+			changed := time.Now()
+			for {
+				state, err := c.channels.Status(t.Context(), "native-test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state.(map[string]any)["last_success"].(time.Time).After(changed) {
+					break
+				}
+				if time.Since(changed) >= feedbackWaitTimeout {
+					t.Fatal("channel did not finish polling after permission change")
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
 			putFeedbackMessage(t, dir, 1, "present the drawing")
 			n := 1
 			if resume {

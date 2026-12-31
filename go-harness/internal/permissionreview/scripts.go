@@ -644,7 +644,7 @@ func isReadOnlyDataCommand(st harness.ShellCommand) bool {
 	switch st.Name {
 	case "get-content", "gc", "type", "cat", "head", "tail", "more", "less", "wc",
 		"format-hex", "get-filehash", "import-csv", "import-clixml",
-		"select-string", "sls",
+		"select-string", "sls", "rg", "grep", "findstr",
 		"get-item", "gi", "get-childitem", "gci", "dir", "ls",
 		"test-path", "resolve-path", "get-itemproperty":
 		return true
@@ -654,10 +654,122 @@ func isReadOnlyDataCommand(st harness.ShellCommand) bool {
 
 func isGlobReadCommand(st harness.ShellCommand) bool {
 	switch st.Name {
-	case "select-string", "sls", "get-childitem", "gci", "dir", "ls":
+	case "select-string", "sls", "rg", "grep", "findstr", "get-childitem", "gci", "dir", "ls":
 		return true
 	}
 	return false
+}
+
+var gitSystemDir = regexp.MustCompile(`(?i)(?:^|[\\/])(?:windows|program files(?: \(x86\))?|programdata)(?:$|[\\/])|^/(?:etc|usr|boot|root|var|dev|sys)(?:$|/)`)
+
+func isReadOnlyGitCommand(st harness.ShellCommand) (ok bool, hasCrossDir bool) {
+	if st.CallOp || st.Uncertain || len(st.Redirects) > 0 || st.Name != "git" || len(st.Args) == 0 {
+		return false, false
+	}
+	idx := 0
+	for idx < len(st.Args) {
+		tok := st.Args[idx]
+		if tok.Kind != harness.ShellTokWord {
+			return false, false
+		}
+		if tok.Quote != '\'' && strings.ContainsAny(tok.Value, "$\x60") {
+			return false, false
+		}
+		if tok.Quote == 0 && strings.HasPrefix(tok.Raw, "-") {
+			switch tok.Raw {
+			case "--no-pager", "-P", "--literal-pathspecs", "--no-optional-locks":
+				idx++
+				continue
+			case "-C":
+				if idx+1 >= len(st.Args) || st.Args[idx+1].Kind != harness.ShellTokWord {
+					return false, false
+				}
+				dirTok := st.Args[idx+1]
+				if dirTok.Quote != '\'' && strings.ContainsAny(dirTok.Value, "$\x60") {
+					return false, false
+				}
+				dirVal := dirTok.Value
+				if dirVal == "" || strings.HasPrefix(dirVal, "-") || strings.ContainsAny(dirVal, "$%?*[]\x60|&<>") ||
+					sensitive.MatchString(dirVal) || secretAccess.MatchString(dirVal) || gitSystemDir.MatchString(strings.ReplaceAll(dirVal, `\`, "/")) {
+					return false, false
+				}
+				hasCrossDir = true
+				idx += 2
+				continue
+			case "--version", "-v":
+				return idx == len(st.Args)-1, hasCrossDir
+			default:
+				return false, false
+			}
+		}
+		break
+	}
+	if idx >= len(st.Args) {
+		return false, false
+	}
+	sub := strings.ToLower(st.Args[idx].Value)
+	rest := st.Args[idx+1:]
+	for _, a := range rest {
+		if a.Kind != harness.ShellTokWord {
+			return false, false
+		}
+		if a.Quote != '\'' && strings.ContainsAny(a.Value, "$\x60") {
+			return false, false
+		}
+		if a.Quote == 0 && strings.HasPrefix(a.Raw, "-") {
+			lower := strings.ToLower(a.Raw)
+			flag, _, _ := strings.Cut(lower, "=")
+			switch flag {
+			case "--ext-diff", "--textconv", "--output", "-o", "--exec", "--open-files-in-pager",
+				"--upload-pack", "--config", "-c", "--no-index", "--delete", "-d", "-D", "-f", "--force":
+				return false, false
+			}
+		}
+	}
+	switch sub {
+	case "status", "diff", "log", "show", "grep", "rev-parse", "ls-files", "ls-tree",
+		"cat-file", "describe", "shortlog", "blame", "version":
+		return true, hasCrossDir
+	case "branch":
+		hasList := false
+		for _, a := range rest {
+			if a.Quote == 0 && strings.HasPrefix(a.Raw, "-") {
+				lower := strings.ToLower(a.Raw)
+				flag, _, _ := strings.Cut(lower, "=")
+				switch flag {
+				case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current",
+					"--merged", "--no-merged", "--contains", "--points-at", "--sort", "--format",
+					"--color", "--no-color", "--abbrev", "--no-abbrev", "-q", "--quiet":
+				case "-l", "--list":
+					hasList = true
+				default:
+					return false, false
+				}
+			} else if !hasList {
+				return false, false
+			}
+		}
+		return true, hasCrossDir
+	case "tag":
+		hasList := false
+		for _, a := range rest {
+			if a.Quote == 0 && strings.HasPrefix(a.Raw, "-") {
+				lower := strings.ToLower(a.Raw)
+				flag, _, _ := strings.Cut(lower, "=")
+				switch flag {
+				case "-l", "--list":
+					hasList = true
+				case "-n", "--sort", "--format", "--merged", "--no-merged", "--contains", "--points-at", "--color", "--no-color":
+				default:
+					return false, false
+				}
+			} else if !hasList {
+				return false, false
+			}
+		}
+		return len(rest) == 0 || hasList, hasCrossDir
+	}
+	return false, false
 }
 
 func isFileWriteCommand(st harness.ShellCommand) bool {
@@ -815,8 +927,9 @@ func isDataPipeline(pipe harness.ShellPipeline) (ok bool, unsafeBlock bool) {
 	if strings.Contains(s0.Raw, "\x60") || strings.Contains(s0.Raw, "$(") {
 		return false, false
 	}
+	isGit, _ := isReadOnlyGitCommand(s0)
 	if len(pipe.Stages) == 1 {
-		if isReadOnlyDataCommand(s0) || isFileWriteCommand(s0) || isNodeSyntaxCheck(s0) || nodeRead.MatchString(s0.Raw) {
+		if isReadOnlyDataCommand(s0) || isGit || isFileWriteCommand(s0) || isNodeSyntaxCheck(s0) || nodeRead.MatchString(s0.Raw) {
 			return true, false
 		}
 		return false, false
@@ -829,12 +942,12 @@ func isDataPipeline(pipe harness.ShellPipeline) (ok bool, unsafeBlock bool) {
 		}
 		return false, false
 	}
-	if !isReadOnlyDataCommand(s0) {
+	if !isReadOnlyDataCommand(s0) && !isGit {
 		return false, false
 	}
 	for i := 1; i < len(pipe.Stages); i++ {
 		st := pipe.Stages[i]
-		if i == len(pipe.Stages)-1 && isFileWriteCommand(st) {
+		if !isGit && i == len(pipe.Stages)-1 && isFileWriteCommand(st) {
 			return true, false
 		}
 		safe, badBlk := isSafeReadOnlyFilterStage(st)
@@ -888,10 +1001,39 @@ type dirFrame struct {
 	errorStop bool
 }
 
+func stripFullLineComments(ext, script string) string {
+	var prefix string
+	switch strings.ToLower(ext) {
+	case ".py", ".ps1", ".sh":
+		prefix = "#"
+	case ".js", ".cjs", ".mjs", ".ts", ".mts", ".cts":
+		prefix = "//"
+	default:
+		return script
+	}
+	lines := strings.Split(script, "\n")
+	changed := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			lines[i] = ""
+			changed = true
+		}
+	}
+	if !changed {
+		return script
+	}
+	return strings.Join(lines, "\n")
+}
+
 func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts OperationOptions) (map[string]string, bool) {
+	scripts, detail := scriptEvidenceWithReason(root, cmd, shell, writes, opts)
+	return scripts, detail == ""
+}
+
+func scriptEvidenceWithReason(root, cmd string, shell bool, writes map[string]string, opts OperationOptions) (map[string]string, string) {
 	scripts := make(map[string]string)
 	if !shell {
-		return collectNonShellScripts(root, cmd, writes, opts)
+		return collectNonShellScriptsWithReason(root, cmd, writes, opts)
 	}
 
 	prog := harness.ParseShell(cmd)
@@ -917,15 +1059,15 @@ func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts
 		}
 		if hasDir || pipelineHasRiskyDirChange(pipe) {
 			if pipe.AfterUncertainBoundary || pipe.Separator == "&&" || pipe.Separator == "||" || len(pipe.Stages) != 1 {
-				return nil, false
+				return nil, "dir_change_unsupported"
 			}
 			kind, target, cmdErrStop, ok := harness.ParseDirCommand(pipe.Stages[0])
 			if !ok {
-				return nil, false
+				return nil, "dir_change_unsupported"
 			}
 			if kind == "pop" {
 				if len(dirStack) == 0 {
-					return nil, false
+					return nil, "dir_change_unsupported"
 				}
 				top := dirStack[len(dirStack)-1]
 				dirStack = dirStack[:len(dirStack)-1]
@@ -934,7 +1076,7 @@ func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts
 			}
 			nextDir, ok := scriptPath(root, dir, target, dirErrorStop)
 			if !ok || !literalTarget(root, nextDir, true) {
-				return nil, false
+				return nil, "dir_change_unsupported"
 			}
 			nextIsAndAnd := pi+1 < len(prog.Pipelines) && prog.Pipelines[pi+1].Separator == "&&"
 			if kind == "push" {
@@ -952,20 +1094,20 @@ func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts
 				loads = nodeBuiltin.ReplaceAllString(loads, "")
 			}
 			if dynamic.MatchString(loads) {
-				return nil, false
+				return nil, "dynamic_import"
 			}
 		}
 
 		if opts.AllowWorkspaceScripts {
 			if !attachRustcSources(root, dir, pipe, scripts, opts) {
-				return nil, false
+				return nil, "script_rustc_invalid"
 			}
 		}
 
 		extMatches := findScriptExtMatches(scanRaw)
 		refs := findScriptRefs(scanRaw)
 		if len(refs) != len(extMatches) {
-			return nil, false
+			return nil, "shell_uncertain"
 		}
 		if pipelineWritesFile(pipe) {
 			written = true
@@ -974,43 +1116,59 @@ func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts
 			continue
 		}
 		if pipe.AfterUncertainBoundary {
-			return nil, false
+			return nil, "shell_uncertain"
 		}
 
 		dataPipe, unsafeBlk := isDataPipeline(pipe)
 		if unsafeBlk {
-			return nil, false
+			return nil, "shell_uncertain"
+		}
+		isGit, gitCrossDir := false, false
+		if dataPipe && len(pipe.Stages) > 0 {
+			isGit, gitCrossDir = isReadOnlyGitCommand(pipe.Stages[0])
 		}
 
 		for _, ref := range refs {
 			// Inspect the terminator without consuming it. Consecutive operands
 			// can refer to the same file and need only one evidence entry.
 			if ref[1] < len(scanRaw) && !strings.ContainsRune(" \t\r\n);,}", rune(scanRaw[ref[1]])) && !nodeRead.MatchString(pipe.Raw) {
-				return nil, false
+				return nil, "shell_uncertain"
 			}
 			if isKnownWindowsCmdShim(root, dir, pipe, ref) {
 				continue
 			}
 			name := cleanScriptRefName(scanRaw[ref[0]:ref[1]])
 			if dataPipe {
+				if isGit {
+					if strings.HasPrefix(strings.ToLower(name), "file:") || strings.Contains(name, "..") ||
+						sensitive.MatchString(name) || secretAccess.MatchString(name) {
+						return nil, "script_path_invalid"
+					}
+					if !gitCrossDir && filepath.IsAbs(name) {
+						if _, ok := Relative(root, name); !ok {
+							return nil, "script_path_invalid"
+						}
+					}
+					continue
+				}
 				if strings.ContainsAny(name, "*?") {
 					if !isGlobReadCommand(pipe.Stages[0]) || !validGlobDataTarget(root, dir, name) {
-						return nil, false
+						return nil, "script_path_invalid"
 					}
 					continue
 				}
 				if strings.HasPrefix(strings.ToLower(name), "file:") {
-					return nil, false
+					return nil, "script_path_invalid"
 				}
 				rel, ok := scriptPath(root, dir, name, true)
 				if !ok || !literalTarget(root, rel, false) {
-					return nil, false
+					return nil, "script_path_invalid"
 				}
 				continue
 			}
 			if skip, valid := isNonExecutingScriptRef(pipe, ref, root, dir); skip {
 				if !valid {
-					return nil, false
+					return nil, "script_path_invalid"
 				}
 				continue
 			}
@@ -1018,21 +1176,21 @@ func scriptEvidence(root, cmd string, shell bool, writes map[string]string, opts
 			// A digest obtained before this command cannot attest a script
 			// rewritten by the command itself.
 			if written {
-				return nil, false
+				return nil, "script_after_write"
 			}
 			rel, ok := scriptPath(root, dir, name, dirErrorStop)
 			if !ok {
-				return nil, false
+				return nil, "script_path_invalid"
 			}
-			if !loadPinnedScript(root, rel, writes, opts, scripts, true) {
-				return nil, false
+			if detail := loadPinnedScriptWithReason(root, rel, writes, opts, scripts, true); detail != "" {
+				return nil, detail
 			}
 		}
 	}
-	return scripts, true
+	return scripts, ""
 }
 
-func collectNonShellScripts(root, cmd string, writes map[string]string, opts OperationOptions) (map[string]string, bool) {
+func collectNonShellScriptsWithReason(root, cmd string, writes map[string]string, opts OperationOptions) (map[string]string, string) {
 	scripts := make(map[string]string)
 	if dynamic.MatchString(cmd) {
 		loads := fileImport.ReplaceAllString(cmd, "")
@@ -1040,67 +1198,82 @@ func collectNonShellScripts(root, cmd string, writes map[string]string, opts Ope
 			loads = nodeBuiltin.ReplaceAllString(loads, "")
 		}
 		if dynamic.MatchString(loads) {
-			return nil, false
+			return nil, "dynamic_import"
 		}
 	}
 	extMatches := findScriptExtMatches(cmd)
 	refs := findScriptRefs(cmd)
 	if len(refs) != len(extMatches) {
-		return nil, false
+		return nil, "shell_uncertain"
 	}
 	for _, ref := range refs {
 		if ref[1] < len(cmd) && !strings.ContainsRune(" \t\r\n);,", rune(cmd[ref[1]])) {
-			return nil, false
+			return nil, "shell_uncertain"
 		}
 		name := cleanScriptRefName(cmd[ref[0]:ref[1]])
 		rel, ok := scriptPath(root, "", name, false)
 		if !ok {
-			return nil, false
+			return nil, "script_path_invalid"
 		}
-		if !loadPinnedScript(root, rel, writes, opts, scripts, false) {
-			return nil, false
+		if detail := loadPinnedScriptWithReason(root, rel, writes, opts, scripts, false); detail != "" {
+			return nil, detail
 		}
 	}
-	return scripts, true
+	return scripts, ""
 }
 
 func loadPinnedScript(root, rel string, writes map[string]string, opts OperationOptions, scripts map[string]string, recurse bool) bool {
+	return loadPinnedScriptWithReason(root, rel, writes, opts, scripts, recurse) == ""
+}
+
+func loadPinnedScriptWithReason(root, rel string, writes map[string]string, opts OperationOptions, scripts map[string]string, recurse bool) string {
 	if _, seen := scripts[rel]; seen {
-		return true
+		return ""
 	}
-	if len(scripts) >= 4 || opts.AllowRead != nil && !opts.AllowRead(rel) {
-		return false
+	if len(scripts) >= 4 {
+		return "script_limit_exceeded"
+	}
+	if opts.AllowRead != nil && !opts.AllowRead(rel) {
+		return "script_read_denied"
 	}
 	var script string
-	var ok bool
+	var detail string
 	if want := writes[rel]; want != "" {
-		script, ok = ReadScript(root, rel, want)
+		script, detail = readScriptReason(root, rel, want)
 	} else if opts.AllowWorkspaceScripts {
-		script, ok = ReadWorkspaceScript(root, rel)
+		script, detail = readWorkspaceScriptReason(root, rel)
+	} else {
+		detail = "script_unseen"
+	}
+	if detail != "" {
+		return detail
 	}
 	ext := strings.ToLower(filepath.Ext(rel))
-	if !ok || hasDestructiveScript(ext, script) || hasSensitiveContent(script) || secretAccess.MatchString(script) {
-		return false
+	if hasSensitiveContent(script) || secretAccess.MatchString(script) {
+		return "script_sensitive"
+	}
+	if hasDestructiveScript(ext, stripFullLineComments(ext, script)) {
+		return "script_destructive"
 	}
 	switch ext {
 	case ".js", ".cjs", ".mjs", ".ts", ".mts", ".cts":
 		if dynamic.MatchString(stripSafeNodeRequires(root, rel, script, opts.AllowWorkspaceScripts)) {
-			return false
+			return "script_dynamic_import"
 		}
 	case ".py":
 		if hasPythonDynamicImport(script) {
-			return false
+			return "script_dynamic_import"
 		}
 	default:
 		if dynamic.MatchString(script) {
-			return false
+			return "script_dynamic_import"
 		}
 	}
 	scripts[rel] = script
 	if recurse {
 		if !attachNestedPowerShellEvidence(root, rel, script, writes, opts, scripts) {
-			return false
+			return "script_unreadable"
 		}
 	}
-	return true
+	return ""
 }

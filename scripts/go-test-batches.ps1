@@ -13,6 +13,15 @@ function Get-GoTestInventory {
     }
 }
 
+function Get-SdkRacePattern {
+    param([Parameter(Mandatory)][ValidateSet('sdk-a-m', 'sdk-rest')][string]$Suite)
+    # Filter the inventory in PowerShell, before generating Go's -run pattern.
+    # The complement also includes examples, fuzz seeds and new naming schemes.
+    $prefix = 'Test[A-M]'
+    if ($Suite -eq 'sdk-a-m') { return "^$prefix" }
+    return "^(?!$prefix)"
+}
+
 function Get-GoTestBatches {
     param([string[]]$Names, [ValidateRange(1, 256)][int]$BatchSize = 32)
     for ($start = 0; $start -lt $Names.Count; $start += $BatchSize) {

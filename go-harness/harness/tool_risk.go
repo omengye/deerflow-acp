@@ -134,6 +134,11 @@ func sensitivePath(path, cwd string) bool {
 	if sensitiveResource.MatchString(normalized) {
 		return true
 	}
+	if normalized == "/mnt/acp-workspace" {
+		normalized = "."
+	} else if strings.HasPrefix(normalized, "/mnt/acp-workspace/") {
+		normalized = strings.TrimPrefix(normalized, "/mnt/acp-workspace/")
+	}
 	clean := filepath.Clean(normalized)
 	if filepath.IsAbs(clean) {
 		if cwd == "" {

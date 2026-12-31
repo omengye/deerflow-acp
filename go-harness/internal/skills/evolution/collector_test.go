@@ -320,12 +320,23 @@ func TestCollectorRejectsCorruptEvidenceAndKeepsOtherWorkMoving(t *testing.T) {
 	if _, err := f.service.CollectEvidence(ctx, 128); !errors.Is(err, errCollectionEvidence) {
 		t.Fatal("corrupt evidence accepted", err)
 	}
-	f.run(t, "", 0, "cancelled", false)
-	if _, err := f.service.CollectEvidence(ctx, 128); err != nil {
-		t.Fatal("backoff blocked later job", err)
+	// Creating another run under -race can outlast the first retry delay.
+	// Exercise the last instant before the recorded retry becomes eligible.
+	pending, err := f.service.CollectorStatus(ctx)
+	if err != nil || len(pending.Jobs) != 1 || pending.Jobs[0].RetryAfterNS <= 0 {
+		t.Fatalf("missing retry: status=%+v err=%v", pending, err)
+	}
+	duringBackoff := time.Unix(0, pending.Jobs[0].RetryAfterNS-1)
+	later := f.run(t, "", 0, "cancelled", false)
+	claim, ok, err := f.service.claimCollection(ctx, duringBackoff)
+	if err != nil || !ok || claim.run != later.RunID {
+		t.Fatalf("backoff blocked later job: claim=%+v ok=%v err=%v", claim, ok, err)
+	}
+	if err := f.service.collectPage(ctx, claim, 128, duringBackoff); err != nil {
+		t.Fatal(err)
 	}
 	status, err := f.service.CollectorStatus(ctx)
-	if err != nil || status.Completed != 1 || status.Pending != 1 || status.Jobs[0].ErrorCode != "invalid_evidence" {
+	if err != nil || status.Completed != 1 || status.Pending != 1 || len(status.Jobs) != 1 || status.Jobs[0].ErrorCode != "invalid_evidence" {
 		t.Fatalf("status=%+v %v", status, err)
 	}
 	var count int

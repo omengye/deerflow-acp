@@ -88,6 +88,14 @@ func TestParseShellHereStringAndUncertainGuards(t *testing.T) {
 	if len(commented.Pipelines) != 2 || !commented.Pipelines[1].AfterUncertainBoundary {
 		t.Fatalf("comment must propagate AfterUncertainBoundary: %+v", commented.Pipelines)
 	}
+
+	standalone := ParseShell("# inspect workspace status\n  # second comment line\ngit status --short")
+	if standalone.Uncertain || len(standalone.Pipelines) != 1 || standalone.Pipelines[0].AfterUncertainBoundary {
+		t.Fatalf("standalone comment lines must not mark uncertain: %+v", standalone)
+	}
+	if req := ParseShell("#requires -Version 7.0\nWrite-Output ok"); !req.Uncertain {
+		t.Fatalf("#requires directive must remain uncertain: %+v", req)
+	}
 }
 
 func TestParseDirCommandFlagsAndRealDirUnder(t *testing.T) {

@@ -55,7 +55,9 @@ func TestSkillLearningConsolidationSDKLifecycleManagementAndSharedDispatcher(t *
 				}
 				cfg.SkillGeneration = &harness.SkillGenerationOptions{Model: harness.SkillGenerationModelConfig{Route: route}, Policy: budget, Sources: []string{"project"}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			// Store startup, extraction and consolidation share the scenario
+			// budget. Under -race startup alone can take several seconds.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Duration(budget.MaxJobSeconds)*time.Second)
 			defer cancel()
 			c, err := Open(ctx, cfg)
 			if err != nil {
@@ -70,16 +72,21 @@ func TestSkillLearningConsolidationSDKLifecycleManagementAndSharedDispatcher(t *
 				t.Fatal(err)
 			}
 			var page harness.SkillExperiencePatternPage
-			deadline := time.Now().Add(7 * time.Second)
-			for time.Now().Before(deadline) {
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for {
 				page, err = c.SkillExperiencePatterns(ctx, x.ID, "", 10)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatal("querying consolidated patterns", err)
 				}
 				if len(page.Patterns) != 0 {
 					break
 				}
-				time.Sleep(20 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					t.Fatalf("waiting for patterns: extracted=%d consolidated=%d: %v", extractor.calls.Load(), consolidator.calls.Load(), ctx.Err())
+				case <-tick.C:
+				}
 			}
 			if len(page.Patterns) != 1 || consolidator.calls.Load() != 1 || extractor.calls.Load() != 1 || page.Patterns[0].EvidenceState != "unresolved" {
 				t.Fatal("consolidation worker did not persist shadow result", page)

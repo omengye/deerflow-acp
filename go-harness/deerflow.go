@@ -853,7 +853,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.PermissionMode = cfg.PermissionMode
 	service.PermissionRules = slices.Clone(cfg.PermissionRules)
 	if cfg.Engine == nil {
-		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(cfg))
+		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(cfg), permissionReviewThinking(cfg))
 		if err != nil {
 			return nil, err
 		}
@@ -1053,7 +1053,7 @@ func (c *Client) TeamCatalogRevision() string {
 	return hr.RoleCatalogRevision(c.TeamRoleRevisions())
 }
 
-func permissionReviewRoute(cfg Config) harness.ModelRoute {
+func permissionReviewChoiceName(cfg Config) string {
 	name := cfg.PermissionReviewChoice
 	if name == "" {
 		name = cfg.PermissionReviewModel
@@ -1061,6 +1061,15 @@ func permissionReviewRoute(cfg Config) harness.ModelRoute {
 	if name == "" {
 		name = cfg.Model
 	}
+	return name
+}
+
+func permissionReviewThinking(cfg Config) harness.ThinkingConfig {
+	return cfg.ModelThinking[permissionReviewChoiceName(cfg)]
+}
+
+func permissionReviewRoute(cfg Config) harness.ModelRoute {
+	name := permissionReviewChoiceName(cfg)
 	if route, ok := cfg.ModelRoutes[name]; ok {
 		return route
 	}
@@ -1166,7 +1175,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		}
 	}
 	if c.engine != nil {
-		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(next))
+		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(next), permissionReviewThinking(next))
 		if err != nil {
 			return err
 		}

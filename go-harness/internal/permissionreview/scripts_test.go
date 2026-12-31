@@ -587,3 +587,144 @@ assert.ok(Array.isArray(j) && Array.isArray(old));
 		}
 	}
 }
+
+func bashRequest(cmd string) harness.PermissionRequest {
+	raw, _ := json.Marshal(map[string]string{"command": cmd})
+	return harness.PermissionRequest{ToolName: "bash", TrustedBuiltin: true, Arguments: raw}
+}
+
+func TestLiveAuditLogPatternsAndDetailReasons(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{".deerflow", "scripts"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exeName := "ego-browser.exe"
+	exePath := filepath.Join(dir, exeName)
+	pointerPath := filepath.Join(dir, "ego-cli-path.txt")
+	invokePath := filepath.Join(dir, "invoke-ego.ps1")
+	apiCachePath := filepath.Join(dir, ".deerflow", "detail_api_cache.py")
+	oversizedPath := filepath.Join(dir, ".deerflow", "huge.py")
+	if err := os.WriteFile(exePath, []byte("fake-exe-binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Trailing CRLF as written by PowerShell Set-Content / Out-File.
+	if err := os.WriteFile(pointerPath, []byte(exePath+"\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invokePath, []byte("function Invoke-Ego { param($x) Write-Output $x }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const apiCacheScript = `# Inspect local API cache; do not rm or unlink files
+import json
+data = {"token": "", "cookie": None}
+token = data.get("token")
+auth = data["cookie"]
+if token == None:
+    print("empty")
+`
+	if err := os.WriteFile(apiCachePath, []byte(apiCacheScript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oversizedPath, []byte(strings.Repeat("#", (24<<10)+10)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "app.cjs"), []byte("console.log('ok')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	x := harness.Session{CWD: dir, ApprovalMode: "auto", DesktopAuto: true}
+	allowOpts := OperationOptions{AllowWorkspaceScripts: true}
+
+	// 1. [System.IO.File]::ReadAllText('<abs-in-cwd>').Trim() + multi-call + preceding dot-source via both execute and bash.
+	indirectCmds := []string{
+		`$cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli --version`,
+		`$cli = [IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli status; & $cli list`,
+		`. '` + invokePath + `'; $cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli status`,
+		`$cli = (Get-Content -Raw -LiteralPath '` + pointerPath + `').Trim(); & $cli status`,
+	}
+	for _, cmd := range indirectCmds {
+		for _, req := range []harness.PermissionRequest{shellRequest(cmd), bashRequest(cmd)} {
+			op, detail := OperationWithReason(x, req, nil, allowOpts)
+			if detail != "" || op.Program == nil || op.Program.Path != exePath {
+				t.Fatalf("%s failed for %q: detail=%q op=%+v", req.ToolName, cmd, detail, op)
+			}
+		}
+	}
+
+	// Negative indirect security checks.
+	outsidePointer := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsidePointer, []byte(exePath), 0600); err != nil {
+		t.Fatal(err)
+	}
+	multiLinePointer := filepath.Join(dir, "multi-line.txt")
+	if err := os.WriteFile(multiLinePointer, []byte(exePath+"\r\n"+exePath), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		`$cli = [System.IO.File]::ReadAllText('` + outsidePointer + `').Trim(); & $cli status`,
+		`Set-Content '` + pointerPath + `' 'evil.exe'; $cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli status`,
+		`[System.IO.File]::WriteAllText('` + pointerPath + `', 'evil.exe'); $cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli status`,
+		`$cli = [System.IO.File]::ReadAllText('` + multiLinePointer + `').Trim(); & $cli status`,
+		`$cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); & $cli 1; & $cli 2; & $cli 3; & $cli 4; & $cli 5; & $cli 6; & $cli 7`,
+		`$cli = [System.IO.File]::ReadAllText('` + pointerPath + `').Trim(); $cli = 'other.exe'; & $cli status`,
+	} {
+		if _, detail := OperationWithReason(x, shellRequest(bad), nil, allowOpts); detail != "indirect_program_unrecognized" {
+			t.Errorf("unsafe indirect command %q returned detail=%q, want indirect_program_unrecognized", bad, detail)
+		}
+	}
+
+	// 2. Read-only git (including -C cross-dir) + rg/grep/findstr/Select-String + bash parity + standalone # comments.
+	for _, cmd := range []string{
+		`git -C 'D:\Tools\deerflow-api' status --short`,
+		`git -C 'D:\Tools\deerflow-api' diff --stat -- scripts/build.ps1`,
+		`git -C 'D:\Tools\deerflow-api' grep 'delete' -- scripts/app.cjs`,
+		`rg 'delete|shutdown' scripts/app.cjs`,
+		`grep 'shutdown' .deerflow/*.py`,
+		`findstr /i 'rm' scripts/app.cjs`,
+		`Select-String -Path scripts/app.cjs -Pattern '删除|delete'`,
+		"# inspect api cache\n& 'C:\\Python\\python.exe' '.deerflow/detail_api_cache.py'",
+		`& 'C:\Python\python.exe' -c "d={'a':1}; del d['a']; print(d)"`,
+	} {
+		for _, req := range []harness.PermissionRequest{shellRequest(cmd), bashRequest(cmd)} {
+			if _, detail := OperationWithReason(x, req, nil, allowOpts); detail != "" {
+				t.Errorf("%s rejected benign command %q: detail=%q", req.ToolName, cmd, detail)
+			}
+		}
+	}
+
+	// Negative git / comment checks.
+	for _, bad := range []string{
+		`git -c core.pager=evil status -- scripts/app.cjs`,
+		`git branch new-feature scripts/app.cjs`,
+		`git diff --ext-diff scripts/app.cjs`,
+		"Write-Output ok # inline comment; cd scripts\nnode app.cjs",
+	} {
+		if _, detail := OperationWithReason(x, shellRequest(bad), nil, OperationOptions{}); detail == "" {
+			t.Errorf("unsafe command unexpectedly accepted: %q", bad)
+		}
+	}
+
+	// 3. Specific detail codes for local_missing_evidence.
+	if _, detail := OperationWithReason(x, shellRequest(`python .deerflow/huge.py`), nil, allowOpts); detail != "script_too_large" {
+		t.Fatalf("huge.py detail = %q, want script_too_large", detail)
+	}
+	if _, detail := OperationWithReason(x, shellRequest(`python .deerflow/detail_api_cache.py`), nil, OperationOptions{}); detail != "script_unseen" {
+		t.Fatalf("unseen script detail = %q, want script_unseen", detail)
+	}
+	secretScript := filepath.Join(dir, ".deerflow", "has_secret.py")
+	if err := os.WriteFile(secretScript, []byte("token = \"hardcoded-secret-val\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, detail := OperationWithReason(x, shellRequest(`python .deerflow/has_secret.py`), nil, allowOpts); detail != "script_sensitive" {
+		t.Fatalf("secret script detail = %q, want script_sensitive", detail)
+	}
+	destructiveScript := filepath.Join(dir, ".deerflow", "has_unlink.py")
+	if err := os.WriteFile(destructiveScript, []byte("import os\nos.unlink('x')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, detail := OperationWithReason(x, shellRequest(`python .deerflow/has_unlink.py`), nil, allowOpts); detail != "script_destructive" {
+		t.Fatalf("destructive script detail = %q, want script_destructive", detail)
+	}
+}

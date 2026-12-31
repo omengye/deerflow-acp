@@ -16,34 +16,19 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
 
-func TestMemoryStage3ClaimHasDedicatedBudgetAttempt(t *testing.T) {
-	c, session := memoryStage0Client(t, Config{MemorySingleUser: true, MemoryExtraction: true}, func(w http.ResponseWriter, r *http.Request) {
-		memoryStage0Completion(t, w, "done", "", nil)
-	})
-	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, err := c.service.Memory.ClaimJob(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	err = c.store.DB().QueryRow("SELECT count(*) FROM budget_attempts a JOIN budget_members m ON m.id=a.member_id WHERE m.kind='memory_job' AND m.root_id=? AND m.session_id=? AND a.state='active' AND a.id<>?", result.Execution.RunID, session.ID, j.AttemptID).Scan(&count)
-	if err != nil || count != 1 {
-		t.Fatalf("memory job must have its own live, source-root budget attempt; count=%d err=%v", count, err)
-	}
-}
-
 func stage3Client(t *testing.T, handler http.HandlerFunc) (*Client, Config, memory.Job) {
 	t.Helper()
 	c, session, cfg := memoryStage0ConfiguredClient(t, Config{MemorySingleUser: true, MemoryExtraction: true}, handler)
-	if _, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil); err != nil {
-		t.Fatal(err)
+	result, err := c.Run(t.Context(), session.ID, []harness.Content{{Type: "text", Text: "我在北京"}}, nil, nil)
+	if err != nil || result.Execution == nil {
+		t.Fatalf("fixture run failed: %+v %v", result, err)
 	}
 	j, err := c.service.Memory.ClaimJob(t.Context())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if j.RunID != result.Execution.RunID || j.SessionID != session.ID {
+		t.Fatal("claimed job does not belong to the foreground run")
 	}
 	return c, cfg, j
 }
@@ -100,6 +85,12 @@ func TestMemoryStage3WorkerChargesUsageAndCapsOutput(t *testing.T) {
 		}
 		memoryStage0Completion(t, w, stage3Raw(t), "", nil)
 	})
+	// The claimed worker needs its own active attempt until settlement.
+	var count int
+	err := c.store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM budget_attempts a JOIN budget_members m ON m.id=a.member_id WHERE m.kind='memory_job' AND m.root_id=? AND m.session_id=? AND a.state='active' AND a.id<>?", j.RunID, j.SessionID, j.AttemptID).Scan(&count)
+	if err != nil || count != 1 {
+		t.Fatalf("memory job must have its own live, source-root budget attempt; count=%d err=%v", count, err)
+	}
 	if err := c.processMemoryJob(t.Context(), stage3Extractor(t, cfg), j); err != nil {
 		t.Fatal(err)
 	}
@@ -195,9 +186,11 @@ func TestMemoryStage3RecoveryWindows(t *testing.T) {
 }
 
 func TestMemoryStage3ScopeAndDispatchFences(t *testing.T) {
-	for _, alter := range []string{"root", "member", "session", "attempt", "lease", "cancelled", "explicit", "delete", "quota"} {
+	// These forgeries affect only copies. A valid reservation immediately
+	// afterwards verifies that none of the rejected calls consumed the job.
+	c, _, j := stage3Client(t, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+	for _, alter := range []string{"root", "member", "session", "attempt"} {
 		t.Run(alter, func(t *testing.T) {
-			c, _, j := stage3Client(t, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
 			forged := j
 			switch alter {
 			case "root":
@@ -208,10 +201,35 @@ func TestMemoryStage3ScopeAndDispatchFences(t *testing.T) {
 				forged.SessionID = "another"
 			case "attempt":
 				forged.WorkerAttemptID = j.AttemptID
+			}
+			if _, err := c.service.Memory.ReserveJobCall(t.Context(), forged, "fixture", 10, 100); !errors.Is(err, budget.ErrScope) {
+				t.Fatalf("forged scope: %v", err)
+			}
+		})
+	}
+	t.Run("change_after_reserve", func(t *testing.T) {
+		g := stage3Grant(t, c, j)
+		if _, err := c.store.DB().Exec("UPDATE memory_jobs SET status='discarded' WHERE id=?", j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if first, err := c.service.Memory.DispatchJobCall(t.Context(), j, g); err == nil || first {
+			t.Fatalf("cancelled dispatch: %v %v", first, err)
+		}
+	})
+
+	// Each remaining case mutates persistent state and needs a fresh store.
+	for _, alter := range []string{"lease", "cancelled", "explicit", "delete", "quota"} {
+		t.Run(alter, func(t *testing.T) {
+			c, _, j := stage3Client(t, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
+			switch alter {
 			case "lease":
-				_, _ = c.store.DB().Exec("UPDATE memory_job_leases SET lease_ns=0 WHERE job_id=?", j.ID)
+				if _, err := c.store.DB().Exec("UPDATE memory_job_leases SET lease_ns=0 WHERE job_id=?", j.ID); err != nil {
+					t.Fatal(err)
+				}
 			case "cancelled":
-				_, _ = c.store.DB().Exec("UPDATE memory_jobs SET status='discarded' WHERE id=?", j.ID)
+				if _, err := c.store.DB().Exec("UPDATE memory_jobs SET status='discarded' WHERE id=?", j.ID); err != nil {
+					t.Fatal(err)
+				}
 			case "explicit":
 				scope, err := memory.NewScope(memory.GlobalScope, "", "", j.ProfileID, "")
 				if err != nil {
@@ -238,19 +256,11 @@ func TestMemoryStage3ScopeAndDispatchFences(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := c.service.Memory.ReserveJobCall(t.Context(), forged, "fixture", 10, 100); err == nil {
-				t.Fatal("forged/stale admission accepted")
+			if _, err := c.service.Memory.ReserveJobCall(t.Context(), j, "fixture", 10, 100); err == nil {
+				t.Fatal("stale admission accepted")
 			}
 		})
 	}
-	t.Run("change_after_reserve", func(t *testing.T) {
-		c, _, j := stage3Client(t, func(w http.ResponseWriter, r *http.Request) { memoryStage0Completion(t, w, "done", "", nil) })
-		g := stage3Grant(t, c, j)
-		_, _ = c.store.DB().Exec("UPDATE memory_jobs SET status='discarded' WHERE id=?", j.ID)
-		if first, err := c.service.Memory.DispatchJobCall(t.Context(), j, g); err == nil || first {
-			t.Fatalf("cancelled dispatch: %v %v", first, err)
-		}
-	})
 }
 
 func TestMemoryStage3ResponseSettlementAndApplyFaults(t *testing.T) {

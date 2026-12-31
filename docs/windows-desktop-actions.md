@@ -138,7 +138,7 @@ if ($LASTEXITCODE -ne 0 -or !$packages.Count) { throw 'Failed to list internal p
 
 脚本逐批校验清单中的测试是否都有结束结果。退出码非零、遗漏、重复或失败均中止；环境相关 skip 单独记录，不算通过。`.build-cache/go-tests/<run>/manifest.json` 保存清单、批次及结果，每批 JSONL 保留实时输出和超时堆栈。Go harness 与 Windows 打包工作流均上传这些诊断，无须等待最终 ZIP 生成。普通回归与 race 在独立 runner 作业执行，不争用同一磁盘，也不共同消耗一个作业的时限。分批执行不是重试，也不改变 SQLite 持久化级别。
 
-完整 Race 进一步划分为 runtime、SDK 根包、其余 internal 包三个独立作业。其余 internal 包从 `go list` 动态获取，仅排除已单独运行的 runtime，整体范围仍为 `./internal/... ./`。普通全量回归的 Eino 包已覆盖 `TestBehaviorEval`。嵌套模块中的 checkpoint 补丁仍单独测试。
+完整 Race 在每个平台运行四个独立作业。runtime 和其余 internal 包各占一个作业，SDK 根包分为两个作业以控制单个作业的耗时。`sdk-a-m` 运行清单中名称匹配 `^Test[A-M]` 的用例，`sdk-rest` 运行清单中其余全部用例，包括示例和模糊测试种子。任一 SDK 分组为空都会报错。其余 internal 包从 `go list` 动态获取，仅排除已单独运行的 runtime，整体范围仍为 `./internal/... ./`。普通全量回归的 Eino 包已覆盖 `TestBehaviorEval`。嵌套模块中的 checkpoint 补丁仍单独测试。
 
 ### 正式发布与手动打包
 

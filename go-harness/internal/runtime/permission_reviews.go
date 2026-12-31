@@ -39,6 +39,7 @@ type ReviewSummary struct {
 	Source   string        `json:"source"`
 	Decision string        `json:"decision"`
 	Reason   string        `json:"reason"`
+	Detail   string        `json:"detail,omitempty"`
 	Model    string        `json:"model"`
 	Elapsed  int64         `json:"elapsed_ms"`
 	Batch    string        `json:"batch"`
@@ -591,7 +592,7 @@ func (v *PermissionReviews) review(ctx context.Context, req harness.RunRequest, 
 		action := permissionAction(rules, x, read)
 		return action != harness.PermissionActionAsk && action != harness.PermissionActionDeny
 	}}
-	op, complete := pr.OperationForWithOptions(x, p, writes, opts)
+	op, localDetail := pr.OperationWithReason(x, p, writes, opts)
 	scripts := map[string]string{}
 	for rel, content := range op.Scripts {
 		scripts[rel] = pr.Digest(content)
@@ -612,15 +613,15 @@ func (v *PermissionReviews) review(ctx context.Context, req harness.RunRequest, 
 	switch {
 	case denied:
 		item.verdict = pr.Verdict{Decision: pr.Deny, Reason: "repeated_denial"}
-	case !complete:
-		item.verdict = pr.Verdict{Decision: pr.Ask, Reason: "local_missing_evidence"}
+	case localDetail != "":
+		item.verdict = pr.Verdict{Decision: pr.Ask, Reason: "local_missing_evidence", Detail: localDetail}
 	default:
 		key, _ := json.Marshal([]any{req.RunID, source, role, model.Model, e})
 		if err = v.batch(ctx, executionDigest(key), model, e, item); err != nil {
 			return "", err
 		}
 	}
-	item.summary.At, item.summary.Decision, item.summary.Reason = timestamp(), item.verdict.Decision, item.verdict.Reason
+	item.summary.At, item.summary.Decision, item.summary.Reason, item.summary.Detail = timestamp(), item.verdict.Decision, item.verdict.Reason, item.verdict.Detail
 	data, err := json.Marshal(item.summary)
 	if err != nil {
 		return "", err

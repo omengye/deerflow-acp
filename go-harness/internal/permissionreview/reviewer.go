@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -19,8 +20,16 @@ const (
 	Deny     = "DENY"
 	Ask      = "ASK"
 	MaxBatch = 6
-	MaxBytes = 48 << 10
+	MaxBytes = 128 << 10
 	Version  = "permission-review-v1"
+)
+
+var (
+	reviewTimeout = 30 * time.Second
+
+	ErrReviewTruncated   = errors.New("permission review truncated")
+	ErrReviewIncomplete  = errors.New("incomplete permission review")
+	ErrReviewUnavailable = errors.New("permission review unavailable")
 )
 
 const Instruction = `You are the independent permission reviewer for a single Auto-mode task.
@@ -62,6 +71,7 @@ type Evidence struct {
 type Verdict struct {
 	Decision string
 	Reason   string
+	Detail   string
 }
 
 // A per-invocation return channel for safe, enumerated feedback. Never relay
@@ -90,41 +100,79 @@ func (r *Reviewer) Review(ctx context.Context, e Evidence) ([]Verdict, harness.U
 	n := len(e.Operations)
 	var usage harness.Usage
 	called := false
-	fallback := func(reason string) ([]Verdict, harness.Usage, bool) {
+	fallback := func(reason, detail string) ([]Verdict, harness.Usage, bool) {
 		out := make([]Verdict, n)
 		for i := range out {
-			out[i] = Verdict{Ask, reason}
+			out[i] = Verdict{Decision: Ask, Reason: reason, Detail: detail}
 		}
 		return out, usage, called
 	}
 	if r == nil || r.Generate == nil {
-		return fallback("unavailable")
+		return fallback("unavailable", "reviewer_unconfigured")
 	}
 	if n == 0 || n > MaxBatch || e.Goal == "" {
-		return fallback("local_missing_evidence")
+		return fallback("local_missing_evidence", "missing_user_goal")
 	}
 	for i := range e.Operations {
 		e.Operations[i].ID = strconv.Itoa(i + 1)
 	}
 	raw, err := json.Marshal(e)
-	if err != nil || len(raw) > MaxBytes || Sensitive(raw) {
-		return fallback("incomplete_or_sensitive")
+	if err != nil || len(raw) > MaxBytes {
+		return fallback("incomplete_or_sensitive", "payload_too_large")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	if Sensitive(raw) {
+		return fallback("incomplete_or_sensitive", "payload_sensitive")
+	}
+	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	called = true
 	answer, usage, err := r.Generate(ctx, raw)
 	if ctx.Err() != nil {
-		return fallback("timeout")
+		return fallback("timeout", "review_timeout")
 	}
 	if err != nil {
-		return fallback("unavailable")
+		switch {
+		case errors.Is(err, ErrReviewTruncated):
+			return fallback("unavailable", "finish_reason_length")
+		case errors.Is(err, ErrReviewIncomplete):
+			return fallback("unavailable", "incomplete_response")
+		default:
+			return fallback("unavailable", "provider_error")
+		}
 	}
 	out, err := parse(answer, n)
 	if err != nil {
-		return fallback("invalid_response")
+		return fallback("invalid_response", "invalid_json")
 	}
 	return out, usage, called
+}
+
+func stripReviewFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	nl := strings.IndexByte(trimmed, '\n')
+	if nl < 0 {
+		return trimmed
+	}
+	header := strings.TrimSpace(strings.TrimRight(trimmed[3:nl], "\r"))
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return trimmed
+		}
+	}
+	rest := trimmed[nl+1:]
+	if !strings.HasSuffix(rest, "```") {
+		return trimmed
+	}
+	body := rest[:len(rest)-3]
+	withoutTrailSpaces := strings.TrimRight(body, " \t")
+	if len(withoutTrailSpaces) > 0 && withoutTrailSpaces[len(withoutTrailSpaces)-1] != '\n' {
+		return trimmed
+	}
+	return strings.TrimSpace(body)
 }
 
 // Decode tokens rather than a struct. encoding/json otherwise accepts repeated
@@ -134,6 +182,7 @@ func parse(s string, n int) ([]Verdict, error) {
 	if len(s) > 8192 {
 		return nil, invalid
 	}
+	s = stripReviewFence(s)
 	d := json.NewDecoder(bytes.NewBufferString(s))
 	token := func(want json.Delim) bool { t, err := d.Token(); return err == nil && t == want }
 	if !token('[') {
@@ -158,7 +207,7 @@ func parse(s string, n int) ([]Verdict, error) {
 			fields[key] = value
 		}
 		id, err := strconv.Atoi(fields["id"])
-		v := Verdict{fields["decision"], fields["reason"]}
+		v := Verdict{Decision: fields["decision"], Reason: fields["reason"]}
 		if !token('}') || err != nil || id < 1 || id > n || strconv.Itoa(id) != fields["id"] || out[id-1].Decision != "" || !v.valid() {
 			return nil, invalid
 		}

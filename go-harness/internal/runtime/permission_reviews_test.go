@@ -750,3 +750,114 @@ func TestDesktopAutoWorkspaceDeletePathUsesAIReview(t *testing.T) {
 		t.Fatalf("desktop workspace delete_path review failed: d=%q calls=%d err=%v", d, calls.Load(), err)
 	}
 }
+
+func TestPermissionAuditPersistsLocalDetailSubreason(t *testing.T) {
+	ctx := t.Context()
+	s, req := newReviewRun(t, "Run local script")
+	req.Session.DesktopAuto = true
+	desktopCtx := context.WithValue(WithWorkspaceApprovals(ctx), desktopAutoRunKey{}, req.RunID)
+	s.Reviews = NewPermissionReviews(s.Store, &pr.Reviewer{Model: "judge", Generate: func(context.Context, []byte) (string, harness.Usage, error) {
+		t.Fatal("local fallback should not call model")
+		return "", harness.Usage{}, nil
+	}})
+	p := durablePermission(req)
+	p.TrustedBuiltin, p.ToolName = true, "execute"
+	p.Arguments = json.RawMessage(`{"script":"& $unknown --help"}`)
+	if d, err := s.Reviews.review(desktopCtx, req, p, "desktop", "", s.PermissionRules); err != nil || d != pr.Ask {
+		t.Fatalf("expected Ask, got %q %v", d, err)
+	}
+	page, err := s.Store.PermissionAuditPage(ctx, AuditFilter{AIOnly: true}, harness.PermissionAuditPolicy{}.Defaults())
+	if err != nil || len(page.Tasks) != 1 || len(page.Tasks[0].Entries) != 1 {
+		t.Fatalf("audit page %+v %v", page, err)
+	}
+	rev := page.Tasks[0].Entries[0].Review
+	if rev == nil || rev.Reason != "local_missing_evidence" || rev.Detail != "indirect_program_unrecognized" {
+		t.Fatalf("expected local detail subreason, got %+v", rev)
+	}
+}
+
+type resumeDesktopAutoEngine struct {
+	t              *testing.T
+	sawDesktopAuto atomic.Bool
+}
+
+func (*resumeDesktopAutoEngine) DurableExecutions() bool { return true }
+
+func (e *resumeDesktopAutoEngine) Run(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+	hooks := interaction.FromContext(ctx)
+	if hooks == nil || hooks.Broker == nil {
+		e.t.Fatal("trusted execution hooks missing")
+	}
+	p := durablePermission(req)
+	p.TrustedBuiltin, p.ToolName, p.Arguments = true, "execute", json.RawMessage(`{"script":"node app.cjs"}`)
+	if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: "pending", Arguments: p.Arguments}); err != nil {
+		return harness.RunResult{}, err
+	}
+	intent, err := hooks.Broker.PreparePermission(ctx, p)
+	if err != nil {
+		return harness.RunResult{}, err
+	}
+	err = hooks.StageCheckpoint(ctx, interaction.StagedExecutionCheckpoint{
+		ID: "harness/turn/v1/" + req.RunID, Data: []byte("cp"),
+		Interrupts: []interaction.ExecutionInterruptBinding{{IntentID: intent.ID, IntentVersion: intent.Version, NativeInterruptID: "native/call"}},
+	})
+	return harness.RunResult{StopReason: "waiting_input"}, err
+}
+
+func (e *resumeDesktopAutoEngine) Resume(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+	e.sawDesktopAuto.Store(desktopAutoRun(ctx, req.RunID))
+	hooks := interaction.FromContext(ctx)
+	target := hooks.Targets["native/call"]
+	p := durablePermission(req)
+	p.TrustedBuiltin, p.ToolName, p.Arguments = true, "execute", json.RawMessage(`{"script":"node app.cjs"}`)
+	if _, err := hooks.Broker.ResolvePermission(ctx, p, interaction.PermissionIntent{ID: target.IntentID, Version: target.IntentVersion}, target.GrantID); err != nil {
+		return harness.RunResult{}, err
+	}
+	if err := emit(ctx, harness.RunEvent{Kind: "tool_execute", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: "in_progress"}); err != nil {
+		return harness.RunResult{}, err
+	}
+	if err := emit(ctx, harness.RunEvent{Kind: "tool_end", ToolCallID: p.ToolCallID, ToolName: p.ToolName, Status: "completed"}); err != nil {
+		return harness.RunResult{}, err
+	}
+	return harness.RunResult{StopReason: "end_turn"}, hooks.StageCheckpoint(ctx, interaction.StagedExecutionCheckpoint{ID: key, Remove: true})
+}
+
+func TestResumeExecutionRestoresDesktopAutoRunKeyOnlyForDesktopAutoRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		desktopAuto bool
+		wantKey     bool
+	}{
+		{"desktop_auto_restored", true, true},
+		{"non_desktop_not_elevated", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := &resumeDesktopAutoEngine{t: t}
+			s, _, _, x := budgetService(t, harness.DefaultBudgetLimits(), budget.Config{})
+			s.Engine = eng
+			x.ApprovalMode = harness.ApprovalAuto
+			if err := s.Store.SaveConfig(t.Context(), x); err != nil {
+				t.Fatal(err)
+			}
+			startCtx := t.Context()
+			if tc.desktopAuto {
+				startCtx = WithWorkspaceApprovals(startCtx)
+			}
+			first, err := s.Run(startCtx, "owner", x.ID, []harness.Content{{Type: "text", Text: "Resume test"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+				return harness.PermissionCancelled, nil
+			})
+			if err != nil || first.Execution == nil || first.Execution.Status != harness.ExecutionWaitingInput {
+				t.Fatalf("initial suspend failed: %+v %v", first, err)
+			}
+			res, err := s.ResumeExecution(WithWorkspaceApprovals(t.Context()), "owner", x.ID, harness.ResumeExecutionRequest{RunID: first.Execution.RunID, ExpectedVersion: first.Execution.Version}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+				return harness.AllowOnce, nil
+			})
+			if err != nil || res.StopReason != "end_turn" {
+				t.Fatalf("ResumeExecution failed: %+v %v", res, err)
+			}
+			if eng.sawDesktopAuto.Load() != tc.wantKey {
+				t.Fatalf("desktopAutoRun = %v, want %v", eng.sawDesktopAuto.Load(), tc.wantKey)
+			}
+		})
+	}
+}
