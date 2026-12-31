@@ -41,6 +41,15 @@ jobs:
       SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
+      # Windows' default TEMP can contain RUNNER~1. Workspace grants compare
+      # against the full path returned by the OS, as in build-windows.yml.
+      - &windows-test-temp
+        name: Use the runner's full temporary path for Windows tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.8"
@@ -115,6 +124,7 @@ jobs:
       SCOPE: ${{ inputs.scope }}
     steps:
       - uses: actions/checkout@v4
+      - *windows-test-temp
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.8"
@@ -165,6 +175,7 @@ jobs:
       PORTABLE: ${{ inputs.portable || !inputs.scope }}
     steps:
       - uses: actions/checkout@v4
+      - *windows-test-temp
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.8"
