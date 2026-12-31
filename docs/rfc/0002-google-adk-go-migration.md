@@ -1,0 +1,204 @@
+# RFC 0002 · 将 DeerFlow 后端从 Eino 迁移到 Google ADK Go
+
+**状态**　P0 已完成，原生验收未通过，P1–P5 未启动。现有运行时继续使用 Eino。基线为 2026-12-31 的 `main@c035a925`，开发分支为 `codex/migrate-eino-to-google-adk-go`。下文的路径相对 `go-harness/`，新增包名和表名均为建议。
+
+[P0 测试清单与复跑方法](../../go-harness/tests/adkp0/README.md)　Windows 与 Linux 的 8 组原生测试中有 6 组出现偏差，复现相同的 18 个失败场景。宿主回调与协议适配的对照实验通过。详见第 9 节。
+
+## 1. 建议决策
+
+**候选目标是直接采用 Google ADK Go 的 `runner.Runner + llmagent` 作为主引擎。** 一次请求交给 Runner，ADK 负责形成模型输入、调用模型、选择与并行执行工具、处理确认和继续推理、委派子 Agent、管理会话历史及压缩。DeerFlow 通过 ADK 公开的配置、插件、回调和服务接口接入现有产品能力。
+
+**实施规则**依次为直接使用官方实现、配置官方扩展点、对已验证的缺口做最小适配。新增适配要给出未通过的兼容用例、已试过的原生能力、影响范围和移除条件。禁止预先建设另一套 Agent 循环、模型网关、工具批次执行器、审批等待节点、会话事件库或通用任务调度器。迁移期间一个任务只能交给一个引擎，最终移除 Eino 和本地补丁。
+
+保留 Go SDK、ACP、Waku、桌面与移动端协议，兼容现有模型、密钥、代理、历史、技能、记忆、定时任务及 Bot 配置。继续接受 [`eino-harness-v1`](../../go-harness/internal/configschema/subagent_controls.go) 配置标识。引入 ADK 不要求改用 Gemini、Google Cloud 或新增本地服务。
+
+**第一项验证已完成**。A、C 已完成且 B 等审批时，重开 SQLite 和 Runner 后，原来源批准可以只执行 B。替换 MCP 来源后，原生路径仍会执行 B。需要宿主在提交批准前复核资源身份。
+
+## 2. 当前架构与实际改动范围
+
+基线中，排除 `third_party/`，直接导入 `github.com/cloudwego/eino` 或 `eino-ext` 的 Go 文件共 **308** 个，其中 **160** 个生产文件、148 个测试文件。生产文件分布为引擎 68、运行时 23、工具 18、后台 13、存储 11、MCP 5、其余 22。另有 37 个生产文件直接引用会话、检查点、后台任务等六类 `eino_*` 表，与上述文件有重叠。
+
+| 当前入口 | 必须处理的依赖 | 迁移后的职责 |
+| --- | --- | --- |
+| [deerflow.go](../../go-harness/deerflow.go) 与 [harness.Engine](../../go-harness/harness/types.go) | 公开接口只有 `Run`。默认构造、模型热更新、权限评审、记忆提取、后台角色仍依赖具体引擎或 `cfg.Engine == nil` | 保留公开接口，重构内置引擎装配和内部能力检查。保留第三方注入语义 |
+| [运行服务](../../go-harness/internal/runtime/execution_service.go) 与 [执行钩子](../../go-harness/internal/interaction/execution.go) | 持久执行还要求 `DurableExecutions`、`Resume` 和预算账本 | 继续由宿主接收输入、排队、拿租约、校验授权、存回执和提交终态 |
+| [prepared.go](../../go-harness/internal/engine/eino/prepared.go) 与 [turn_loop.go](../../go-harness/internal/engine/eino/turn_loop.go) | `deep.New`、Eino 的 `adk.NewTurnLoop`、中间件、角色工具、原生 gob 恢复数据 | 使用 `llmagent`、`InstructionProvider`、`SubAgents` 和 ADK 回调。仅保留产品特有的提示规则和任务清单工具 |
+| [本地 Eino 补丁](../../go-harness/third_party/eino/PATCH.md) 与 [MCP 发现](../../go-harness/internal/engine/eino/mcp_discovery.go) | `BatchTools` 按模型实际见到的工具锁定来源，恢复时只解析未完成调用，还支持只有动态工具的场景 | 使用 `Toolsets`、`mcptoolset`、原生并发与确认。回调校验实际暴露的工具来源和回执 |
+| [后台服务](../../go-harness/internal/background/service.go) 与 [SQLite](../../go-harness/internal/storage/sqlite/store.go) | Eino `backgroundtask.Manager`、子代理执行器、任务类型、序列化和通知 | 每个后台 Agent 使用 Runner 和持久会话。复用现有工作进程、租约、预算与通知事务 |
+
+因此，只给 `cfg.Engine` 传入一个新的 `Run` 实现会遗漏内置能力。过渡期只在内置引擎装配处区分旧、新实现，按原有 SDK 契约做回归，避免为两个框架抽象一套通用 API。
+
+## 3. 目标架构与原生能力选型
+
+```text
+桌面 / Android / Bot / 渠道 / 定时任务 / ACP / Go SDK
+                       │ 现有输入与事件协议
+        DeerFlow Runtime（身份、租约、预算、审计）
+                       │ Runner.Run / session.Event
+                   ADK Runner
+            ┌──────────┼──────────────┐
+        llmagent   session/database   plugin
+        ├─ 模型       会话与恢复       权限、回执、用量
+        ├─ Tools / Toolsets           现有 SQLite 业务账本
+        └─ SubAgents
+```
+
+### 3.1 默认直接使用的 ADK 组件
+
+下表基于 [Google ADK Go v2.11.0](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0) 的公开 API。列出的是实施选型，是否覆盖当前产品行为由 P0 到 P3 的测试确认。
+
+| 需求 | 首选官方能力 | DeerFlow 需要连接的内容 |
+| --- | --- | --- |
+| 主对话和工具循环 | [`runner.Runner`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/runner) + [`llmagent.New`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/llmagent) | 组装角色、`InstructionProvider`、调用选项，把事件转成 SDK 和 ACP 格式 |
+| 模型 | [`openaimodel.NewModel`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/model/openaimodel) | 映射已有模型配置、HTTP 客户端、凭据与端点，按路由做兼容测试 |
+| 原生工具与流式工具 | [`functiontool.New`、`NewStreaming`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/tool/functiontool) | 注册已有 Go 工具函数、参数规范、受控执行环境与进度事件 |
+| MCP | [`mcptoolset.New`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/tool/mcptoolset)、[`tool.FilterToolset`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/tool#FilterToolset) | 连接权限、按需发现、来源绑定、公开名称和角色可见性 |
+| 审批与长期调用 | 工具确认配置、[`Context.RequestConfirmation`、`ToolConfirmation`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent#Context)、`IsLongRunning` | 将确认请求送到现有审批界面。校验操作者、授权范围和回执，区分批准操作与返回异步结果 |
+| 统一策略 | [`plugin.Config`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/plugin#Config) 提供模型、工具、Agent、运行和事件回调 | 在 Runner 注册共用策略。角色专属规则才放 Agent 回调，每条规则只运行一次 |
+| 子 Agent | `SubAgents`、`ModeSingleTurn`、`ModeTask`、`ModeChat` | 角色配置、私有上下文、委派范围与根预算 |
+| 固定业务流程 | [Sequential](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/workflowagents/sequentialagent)、[Parallel](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/workflowagents/parallelagent)、[Loop](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/workflowagents/loopagent)，复杂分支用 [workflowagent](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/workflowagent) | 仅有明确顺序、分支或汇合要求的流程使用。主对话交给 `llmagent` |
+| 会话、恢复与压缩 | [`session/database`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/session/database)、[`session/compaction`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/session/compaction) | 绑定现有 SQLite、会话归属、分支与旧数据导入 |
+| 技能 | [`skilltoolset.New`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/tool/skilltoolset) 和 `skill.Source` | 只提供当前角色获准使用的版本快照，沿用已有技能审查、发布与沙箱策略 |
+| 记忆与产物 | [`memory.Service`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/memory)、[`artifact.Service`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/artifact) 与官方加载工具 | 优先使用官方服务实现，有现存数据与治理要求时按第 4.3 节连接既有存储 |
+
+### 3.2 一次请求的路径
+
+1. `RunSubmitted` 复用原有队列、会话单写者和执行租约。固定模型路由、权限、工作区、角色、工具版本和 ADK 配置版本。
+2. 在 `internal/engine/googleadk` 装配 Runner、根 Agent、工具、子 Agent、服务和插件。使用 ADK 类型配置这些组件，保留 `harness.Engine` 对外边界。应用不再定义一套对应的模型、工具、消息和节点接口。
+3. 向 `Runner.Run` 提交一次输入，消费返回的事件流。ADK 自行重复调用模型、执行工具、合并结果并决定下一步。工具并行使用[官方执行路径](https://github.com/google/adk-go/blob/v2.11.0/internal/llminternal/base_flow.go#L802-L847)，已有并发限制需要接入时使用 [`platform.WithTaskRunner`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/platform#WithTaskRunner)，只控制并发度。
+4. 需要审批时将 ADK 确认请求转为现有客户端审批事件，已验证的答复作为 `FunctionResponse` 交回 Runner。由 ADK 根据会话事件继续执行。宿主负责业务账本与客户端状态，不合成第二份模型历史。
+
+## 4. 需要保持的行为
+
+### 4.1 模型、上下文和事件流
+
+- **直接使用官方模型**。按[现有 API 选择规则](../../go-harness/harness/model_api.go)将 `auto` 和 Chat 显式映射为 `APIChatCompletions`，Responses 映射为 `APIResponses`。ADK 默认值为 Responses，不能省略映射。用 `ClientConfig.HTTPClient` 和 `Options` 设置代理、超时、请求参数与重试策略。禁止自定义端点意外继承其他路由的环境密钥。
+- **按失败用例处理差异**。官方 [OpenAI 模型](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/model/openaimodel) 标为实验性，历史推理字段不能原样回送。验证第三方思考字段、Responses 不透明项目、音频、图片、调用 ID、原始 JSON 和用量尾帧。优先在 HTTP 选项、传输层或 ADK 回调补足已证实的差异。只有特定路由仍无法兼容时才为它实现 [`model.LLM`](https://github.com/google/adk-go/blob/v2.11.0/model/llm.go#L23-L30)，标准路由继续走官方客户端。私有字段限原会话、路由及历史前缀，禁止送入辅助模型、日志和客户端。
+- **预算与压缩**。用 `RunConfig.MaxLLMCalls` 限制每次运行的模型调用次数，根任务跨角色、重启、摘要和后台调用的费用归现有账本。优先配置 `runner.Config.Compaction`，按模型窗口设置 `TokenThreshold` 与 `EventRetentionSize`，用官方摘要器。摘要模型应用现有计费与输入脱敏规则，特别测试[轮内压缩会绕过事件插件](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/session/compaction#Config)的路径。只启用一套压缩逻辑。
+- **流式输出**。开启 ADK 流式运行，确保同步消费者也能收全用量，禁止开流后重放。增量用于显示，完整响应只记一次。按宿主序号发布 `harness.RunEvent`，保留进度、附件、取消和背压。[`IsFinalResponse()`](https://github.com/google/adk-go/blob/v2.11.0/session/session.go#L270-L300) 在长任务等待和子角色结束时也可能为真。需区分确认、长期调用和错误，消费完事件流再提交业务终态。
+
+### 4.2 工具、MCP 与审批
+
+1. **登记与发现**。将已有 Go 函数直接注册到 `functiontool`，明确需要固定的 `InputSchema`。标准 MCP 连接由 `mcptoolset` 管理，使用 `ToolNamePrefix`、`ToolFilter` 和原生确认选项。按需发现用 ADK `Toolset` 接入已授权目录，保留模型当时看到的工具来源和定义摘要。同一授权范围内避免重复建立连接。
+2. **调用前检查**。`AfterModelCallback` 只在完整响应上检查整组调用 ID、工具可见性和参数合法性，失败时阻止整组分发。若解码会丢失重复键等原始 JSON 证据，在进入 map 前补充传输校验。保持流式 `Partial`、用量与完成标志，避免分片提前触发工具。工具执行和结果合并均由 ADK 完成。
+3. **确认与授权**。静态规则使用 `RequireConfirmation`，只看输入的条件规则使用 `RequireConfirmationProvider`，需要当前用户或工作区信息时使用 ADK 上下文确认 API。每次调用只走一条确认路径。通过工具回调执行角色、沙箱、脚本版本及授权校验。初次请求确认时不消费授权。获批后，真实调用前必须在同一事务内消费授权并写入 `tool_execute` 回执，且必须等宿主事件处理成功。拒绝路径写最终拒绝回执，待审批期间不发 `tool_end`。
+4. **防止重复执行**。在执行前校验来源、角色、权限、预算和已有回执。已完成项若再次进入回调，直接返回原结果。遇到 `started` 且无法确认结果，或 `uncertain`，按[回执契约](../../go-harness/internal/acp/receipts.md)保留证据、禁止自动重放。持久化或授权失败必须阻止真实调用，验证 ADK 把错误作为工具结果返回时也能停止后续副作用。
+
+**验收示例**取自 [TestMCPParallelBatchReopen](../../go-harness/internal/engine/eino/mcp_resume_test.go)。现有测试重建引擎并重开数据库，仍复用进程内 MCP Manager 和模拟审批服务。迁移时让同一份脚本分别运行在隔离的旧、新引擎测试库中，禁止把真实写操作同时发给两个引擎。
+
+| 场景 | A、B、C 实际执行次数 | 必须验证 |
+| --- | --- | --- |
+| 同批请求，B 等审批 | 1、0、1 | 一项待审批，状态为 `waiting_input` |
+| 重建引擎和 SQLite，原来源批准 B | 1、1、1 | 模型收到 A、B、C 顺序的结果。合计模型 2 次，工具 3 次，未结算预留为 0 |
+| 从同一暂停点换掉 MCP 来源再批准 | 1、0、1 | 返回 `ErrResourcesWaiting`，不调模型、不删除检查点 |
+| 新增故障注入，重复提交或在执行后丢失回执 | 已完成调用无新增执行 | 拒绝过期决定或转入核对，不能通过切换引擎重试 |
+
+P0 还要用两个独立进程测试。第一个进程提交等待后退出，第二个进程从持久化意图恢复，重新请求授权。先用原生工具验证成功路径，再覆盖 MCP 的两种资源策略。客户端临时连接重新建立后代际已变化，即便同名同地址也不能继承旧授权。只有符合[宿主资源重建策略](../../go-harness/internal/mcp/README.md#explicit-host-recipes-and-restart-reconstruction)的配置才允许自动恢复资源，且仍要验证工作区、配置、工具定义和最新授权。
+
+### 4.3 子 Agent、长期任务与扩展服务
+
+- **角色委派**。优先在 [`llmagent.Config.SubAgents`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/agent/llmagent#Config) 声明角色。无需用户交互的委派选 `ModeSingleTurn`，多轮协作选 `ModeTask`，需要转交对话才选 `ModeChat`。用原生转交限制配合现有角色授权检查，验证私有历史、工具和技能的隔离。[`agenttool` 使用临时会话](https://github.com/google/adk-go/blob/v2.11.0/tool/agenttool/agent_tool.go#L213-L252)，仅用于能在一次调用内结束的子任务。需要独立生命周期或强隔离的角色分配独立 ADK 会话和 Runner。
+- **长期任务**。需要后续返回结果的工具优先使用 `functiontool.Config.IsLongRunning`，完成后以原调用的名称和 ID 回传 `FunctionResponse`。后台角色的推理与工具执行也使用原生 Runner。长期调用协议负责关联结果，跨进程任务认领、租约、心跳、预算与通知由[现有后台服务](../../go-harness/internal/background/README.md)负责。移除 Eino Manager 时只补齐这些业务事务缺口。[`mcptoolset` 的原生 MCP 工具](https://github.com/google/adk-go/blob/v2.11.0/tool/mcptoolset/tool.go#L81-L115)支持确认，`IsLongRunning()` 固定为 false，不能假定任意 MCP 调用都会转成后台任务。
+- **技能**。用 [`skill.Source`](https://github.com/google/adk-go/blob/v2.11.0/tool/skilltoolset/skill/source.go) 连接 [`Snapshot.Subset`](../../go-harness/internal/skills/snapshot.go)，让原生 `skilltoolset` 负责列目录、加载说明和资源。旧工具名只做权限与历史映射，避免向模型注册两组同义工具。脚本执行、编辑、学习和发布继续遵守现有审查及版本策略。
+- **记忆**。在已授权的检索场景优先验证 [`sqlitememory.New`](https://pkg.go.dev/google.golang.org/adk/v2/memory/sqlitememory) 与 `loadmemorytool`。官方 SQLite 服务提供事件检索，不能将全文检索等同于用户授权的语义记忆。需要已有的提炼、向量召回、遗忘和用户隔离时，通过 ADK `memory.Service` 访问现有数据。一个作用域只用一份记忆源，默认不新增全会话采集。
+- **产物**。在 `runner.Config` 注入 [`artifact.Service`](https://github.com/google/adk-go/blob/v2.11.0/artifact/service.go)，使用官方加载工具。按需对接[原有资产存储](../../go-harness/internal/assets/artifacts.go)，保证附件归属、版本、删除和提交时机正确。禁止在两个目录重复保存同一产物。
+
+## 5. 原生会话与恢复
+
+### 5.1 保存一份模型历史
+
+**ADK Session 是新引擎唯一的模型历史来源。** Runner 负责记录输入和非增量事件、重建上下文及恢复未完成调用。DeerFlow 的 `harness_*` 表继续保存客户端展示、授权、费用和任务等业务记录，通过 `SessionID / RunID / InputID` 关联 ADK 会话、invocation 与事件 ID。不再另存一套模型消息或工作流事件。
+
+1. P0 直接使用 [`database.NewSessionService`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/session/database) 与 SQLite，在临时库运行 `database.AutoMigrate`。正式环境优先在已绑定库内使用官方服务，验证 GORM 的 SQLite 驱动、表名、迁移过程、并发锁和关闭 CGO 构建。`NewSessionServiceFromDB` 接收 `*gorm.DB`，现有 `*sql.DB` 不能直接传给它。
+2. 由宿主校验身份和归属后显式创建会话。固定应用、用户、会话和 Agent 名称，避免因改名无法恢复。业务接受记录与 Runner 生成的用户事件绑定，原始输入只提交一次。测试删除、分支、回退、归档、备份对两类记录的影响。
+3. 同库不保证同事务。先验证 ADK 已追加事件而宿主尚未提交时的崩溃恢复。若默认实现无法满足一致性，优先利用公开接口约束读取范围或事务接入。只有用例证明仍有缺口时才实现最小 [`session.Service`](https://github.com/google/adk-go/blob/v2.11.0/session/service.go#L40-L77) 存储适配，继续使用 ADK 事件和恢复逻辑。运行 [`sessiontestsuite.RunServiceTests`](https://pkg.go.dev/google.golang.org/adk/v2@v2.11.0/session/sessiontestsuite)，覆盖事件 ID、临时状态清理、无正文摘要以及重开后的事件顺序。
+
+### 5.2 原生确认与业务授权
+
+| 时点 | ADK 负责 | DeerFlow 负责 |
+| --- | --- | --- |
+| 请求确认 | 发送 `adk_request_confirmation`，生成独立的确认调用 ID | 用 [`toolconfirmation.OriginalCallFrom`](https://github.com/google/adk-go/blob/v2.11.0/examples/toolconfirmation/main.go#L215-L239) 找到原调用，关联审批意图、角色、版本、请求摘要与预算操作 |
+| 暂停 | 保存调用、已完成的同批结果和确认事件 | 消费完整事件流，等 I/O 清理后提交业务等待状态。不能收到第一个工具结果就停止消费 |
+| 授权或拒绝 | 接收与**确认调用 ID** 匹配的[官方 FunctionResponse](https://github.com/google/adk-go/blob/v2.11.0/examples/toolconfirmation/main.go#L330-L344) | 校验所有者、授权和资源。只有宿主可生成确认答复，客户端不能直接提交 ADK 控制消息 |
+| 继续执行 | 对同一会话调用 `Runner.Run`，由 [Runner 选择恢复路径](https://github.com/google/adk-go/blob/v2.11.0/runner/run_node.go#L155-L215) | 拒绝过期、未知、重复及跨 invocation 的响应。执行前复核回执，禁止把失败的恢复当作新问题再次发送 |
+| 长期任务结束 | 按**原工具调用 ID** 接收结果 | 验证任务归属与依赖是否就绪，禁止将任务结果当作审批决定 |
+
+补测同一轮包含普通成功、多个待审批操作及未完成长期任务的情况。ADK 的[并行结果合并](https://github.com/google/adk-go/blob/v2.11.0/internal/llminternal/base_flow.go#L1292-L1324)不保证这种组合会让整轮停止。保留现有约束，所有待审批项收齐答复后才允许执行，混合等待可先处理审批，纯任务等待需全部依赖就绪。断线与显式取消分开处理，[重连](../../go-harness/internal/acp/executions.md)本身不触发执行。前台问题表单仍仅限当前连接。
+
+### 5.3 仅保留宿主事务所需的恢复信息
+
+- **前台及自动续跑**。复用 [ExecutionManifest](../../go-harness/internal/runtime/executions_checkpoint.go) 和现有检查点键，记录引擎、配置摘要、ADK 会话与调用引用、事件边界、审批绑定、依赖和回执摘要。`StageCheckpoint` 只暂存这份绑定，`SuspendExecutionTx` 与 `EndAttemptTx` 一并提交业务等待状态及预算。ADK 状态留在原生会话内，无需再次序列化 Runner。
+- **后台**。保留[独立的任务事务](../../go-harness/internal/background/README.md#transaction-boundaries)，将会话引用、任务状态、费用、通知和子会话租约释放一并提交。失效租约不得写入新结果。原生长期调用只关联结果，不授予后台操作权限。
+- **异常处理**。若 ADK 事件与宿主提交边界不一致，阻止再次产生副作用并保留证据。旧 Eino 前台 [DFCP](../../go-harness/internal/checkpoint/codec.go) 和后台 `<taskID>/checkpoint` 字节只供旧引擎解码。未知版本拒绝执行。不得通过跨引擎重试、重放输入或伪造审批进行恢复。
+
+## 6. 旧数据、切换与回滚
+
+过渡版本中两个引擎由同一个宿主按持久化归属分派。**新会话按开关分配，存量会话在安全边界显式迁移，在途任务始终绑定原引擎。** 引擎标识写到会话及执行记录，根任务的子树、续跑和通知继承原归属。恢复时以记录为准，禁止依据当前默认值猜测。
+
+| 数据状态 | 处理方式 |
+| --- | --- |
+| 旧的已完成会话 | 使用[原生事件编解码器](../../go-harness/internal/storage/sqlite/session_codec.go)回放消息、编辑、替换、删除、回退和摘要。复用资源引用，保留角色隔离和历史工具配对。将有效历史导入 ADK Session，保存旧事件到 ADK 事件 ID 的映射，校验[分支与回退](../../go-harness/internal/runtime/session_branch.go)依赖的模型历史和显示事件双游标 |
+| 运行、待审批、待子任务、待恢复或存在未决副作用 | 由原引擎继续处理，暂停迁移该任务树。保留 Eino gob 原件，禁止翻译成 ADK 中断、自动取消或重新提交输入 |
+| 旧后台任务与通知 | 先迁完成记录、事件顺序、版本、父子关系和投递凭证。活动任务、待投递通知和自动续跑由旧归属处理到稳定边界，再迁相应会话 |
+| 无法解码或校验不一致 | 保留原数据及原路由，输出不含正文的差异清单。其他会话可继续迁移。保留跨版本升级用户可使用的旧版导出工具 |
+
+在同一个 SQLite 库内建立独立的迁移版本、归属表与新记录。旧存储会拒绝大于 1 的 `eino_schema_migrations`，过渡期不直接改这个版本。先在副本上演练，逐会话生成候选记录并校验。切换事务再次确认租约、历史头、回执和子树没有变化，再发布游标及归属。重跑应幂等，迁移过程中不调用模型、工具或通知渠道。存量库不做整库清空、直接重命名或批量失效。
+
+**回滚顺序**。先关闭新会话分流，停止新版本继续认领任务。没有 ADK 新写入的会话可撤销切换。已经写入新状态的会话由上一版兼容双引擎的程序继续服务，必要时暂停受影响的执行。部署入口必须阻止旧版单引擎进程接管混合库。只有在确认快照后的新增记录与外部操作均已妥善处理后，才可采用离线恢复。旧库快照不能撤销外部写操作。
+
+## 7. 实施顺序与放行条件
+
+选定 [Google ADK Go v2.11.0](https://github.com/google/adk-go/releases/tag/v2.11.0) 作为原型基线，模块路径为 `google.golang.org/adk/v2`。下表对比依赖声明。P0 独立模块实测解析到表中 ADK 一列的版本，另选用了与主模块相同的 `modernc.org/sqlite v1.60.0`。
+
+| 依赖 | [DeerFlow 当前声明](../../go-harness/go.mod) | [ADK v2.11.0 声明](https://github.com/google/adk-go/blob/v2.11.0/go.mod#L1-L34) |
+| --- | --- | --- |
+| Go | 模块 1.26.0，工具链和 CI 1.26.8 | 最低 1.26.12 |
+| MCP Go SDK | v1.6.1 | v1.9.1 |
+| OpenAI Go v3 | v3.30.0 | v3.111.0 |
+| jsonschema-go | v0.4.3 | v0.4.4 |
+
+| 阶段 | 交付 | 通过后才进入下一步 |
+| --- | --- | --- |
+| P0　隔离原型 | 用官方 `Runner + llmagent + openaimodel + functiontool + mcptoolset + session/database`、本地模型模拟端点与临时 SQLite 验证原生路径。留存脱敏轨迹与差异用例 | A/B/C 两条恢复分支、混合等待、跨进程重建、重复授权、审批后崩溃和部分流中断均通过，重启后无重复输入、调用和扣费 |
+| P1　工具链与解耦 | 单独更新 Go、[Go CI](../../.github/workflows/go-harness.yml)、[通用 CI](../../.github/workflows/ci.yml) 和构建环境，检查模块版本选择。仅拆开内置引擎装配与现有业务服务的直接依赖，保留原 SDK 接口 | Windows、Linux 编译，现有 Eino 回归和嵌套模块专项仍通过，SDK 自定义引擎不受影响 |
+| P2　ADK 主链 | 接入正式模型、工具、MCP、会话、事件、审批和预算。迁移共享行为用例，增加故障注入 | 新旧分别通过同一批用例，对比事件、模型入参、工具顺序、费用和终态。只开内部测试入口 |
+| P3　完整业务 | 前后台角色、取消与唤醒、外部 ACP、技能和记忆后台工作、权限评审、Bot、定时任务和渠道 | 进程重启、断线、租约抢占、并发取消、删除清理、分支回退及跨端审批均通过 |
+| P4　小范围切换 | 先用隔离数据跑桌面与服务端，再启用少量新会话，最后迁移符合条件的存量会话 | 演练升级与回滚。对比首字延迟、每轮模型调用和费用、恢复耗时、事件及检查点体积。授权绕过、重复副作用、历史丢失任一出现立即停止扩大范围 |
+| P5　移除 Eino | 确认无待处理旧执行、任务、通知及未迁移数据，保留独立旧库升级路径。清除引擎、`eino-ext`、`replace`、`third_party/eino` 和旧 CI 专项 | `go list -deps -test ./...` 及模块依赖检查无 Eino。替代性测试持续运行。Windows/Linux 全量、Race、关闭 CGO 的发行构建、Rust Bridge 和客户端验收通过 |
+
+**代码审查标准**。每项自定义逻辑都要能对应一项产品约束或一条未被原生能力覆盖的测试。若 P0 的关键用例失败，先检查配置、公开扩展点与上游修复，在受影响的场景继续使用旧引擎。禁止通过重写工具循环、确认流程或会话系统绕过验收。
+
+## 8. 已验证的基线与缺口
+
+2026-12-31 在 Windows amd64、Go 1.26.8、`GOPROXY=off` 下，现有 Eino 通过 [29 个脚本行为场景](../../go-harness/internal/engine/eino/testdata/behavior-evals/README.md) 和以下 **23 项独立专项测试**。初次沙箱内运行有工具用例失败且本机 MCP 握手失败，允许本机测试端点后复跑通过。以下命令在 `go-harness/` 下执行，使用临时数据库和测试服务。
+
+```powershell
+$env:GOTOOLCHAIN = 'go1.26.8'
+$env:GOPROXY = 'off'
+go test -mod=readonly -count=1 -run '^TestBehaviorEval$' ./internal/engine/eino
+go test -mod=readonly -count=1 -run '^Test(EinoNestedCheckpointSizeDoesNotMultiply|BatchOnlyAgentDispatchesAndMatchesStreamEvents|MCPModelDefinitionsAndOriginalNameDispatch|MCPParallelBatchReopen|NativeResumeRejectsReplacedHistoryBeforeToolDispatch|ResumeRunningWriteFailurePreservesPendingApprovals)$' ./internal/engine/eino
+go test -mod=readonly -count=1 -run '^Test(ResponsesAdapterOpaqueHistorySurvivesSQLite|StreamProviderPartialResponsesNeverReplayed|ToolArgumentRecoveryRejectsWholeGroupBeforeDispatch|RoleTaskTreeRunningSubtreeStopsAfterIOJoinsAndParentContinues|NativeCompactionPersistsReplacementAndUsesSharedBudget|SteeringAppliesAtNextModelInputAndSurvivesReload|CheckpointFormatsResumeParallelToolsWithoutReplay)$' ./internal/engine/eino
+go test -mod=readonly -count=1 -run '^Test(ExecutionWaitingResumePreservesIdentityAndDispatchesOnce|ExecutionResumeRejectsCheckpointInputNativeAndReceiptDrift|ExecutionFailedResumeKeepsCheckpointAndSpentBudget|ExecutionTaskWaitMixedPermissionCanResumeBeforeChild|ConversationForkAndRewindUseNativeHistory|PermissionReviewRejectsChangedScriptAtDispatch)$' ./internal/runtime
+go test -mod=readonly -count=1 -run '^Test(NativeSubagentCheckpointAndApprovalResumeAfterReconstruction|CheckpointCommitIsAtomicAndRequiresCleanup|ChildLeaseClaimRollsBackAndFencesExpiredAttempt)$' ./internal/background
+go test -mod=readonly -count=1 -run '^TestSDKMCPDisconnectPreservesUncertainExternalEffect$' .
+```
+
+**P0 完成后复测现有后端**。同一 Windows 环境执行 `go test -mod=readonly -p=4 -parallel=2 -timeout=75m -count=1 -json ./...`。52 个有测试的包通过，14 个包无测试。按顶层测试统计，初次运行 2,641 项通过、43 项跳过、零失败。用已有 Rust Bridge 和新编译的 Go 守护进程及 stdio 程序补跑 13 项，再构建 WSL helper 补跑 1 项，全部通过。合并去重后为 **2,655 项通过、29 项跳过、零失败**。另有 5 个子测试因 Windows 符号链接权限跳过。剩余跳过项涉及平台与权限、真实模型及外部服务、可选本地工具、旧版本探针和离线数据样本。嵌套 Eino 模块的 [4 项 CI 专项](../../.github/workflows/go-harness.yml#L60-L81) 另行运行，全部通过。
+
+这些结果仅说明当前 Eino 实现的行为。P0 在单独的 Go 模块运行。主模块的工具链、依赖和生产代码均未变更。
+
+## 9. P0 实测与决定
+
+**暂不进入 P1。** [隔离原型](../../go-harness/tests/adkp0/README.md) 直接运行官方 Runner、LLM Agent、工具和 SQLite 会话。模型由测试脚本或本机 HTTP 端点提供。MCP 使用独立进程重建客户端，父进程记录真实调用次数。Windows amd64 与 Ubuntu 26.04 WSL2 均完成无 CGO 运行。
+
+| 证据 | 对迁移的影响 |
+| --- | --- |
+| [跨进程 MCP](../../go-harness/tests/adkp0/mcp_reopen_test.go) 与 [账本](../../go-harness/tests/adkp0/mcp_budget_test.go) | 正常批准只补 B，拒绝不执行 B。公开插件能接上现有账本，两种结果均为模型 2 次、工具额度 3 次、已用 24 token、预留 0。原生路径无法单独识别端点、连接代次或定义变更 |
+| [强退和重复确认](../../go-harness/tests/adkp0/crash_test.go) 与 [事件写入失败](../../go-harness/tests/adkp0/append_test.go) | 请求或批准写入失败会阻止执行。工具生效后缺少结果时，重交同一批准会重复产生外部效果。已有结果时重复批准仍会额外调模。宿主必须在调用前与现有授权、回执和租约一起核对 |
+| [混合等待](../../go-harness/tests/adkp0/mixed_test.go) | 两个审批只到一个就可导致写入。将长期结果与审批放在同一条消息中时，模型未看到最终任务结果。公开回调可在指定样例中分阶段提交，尚未证明通用恢复 |
+| [Chat 与 Responses 流式工具](../../go-harness/tests/adkp0/provider_test.go) | 断连与参数截断可安全停止。参数完整但缺少完成信号时会执行工具。转义重复键在解码后无法识别，甚至可能整批执行。需要在分发前检查完成原因，并取回原始参数交给现有校验器 |
+| [Responses 无状态历史](../../go-harness/tests/adkp0/provider_history_test.go) | SQLite 重开后，同源下一轮请求缺少加密推理项和函数项 ID。手工提取并回填一对数据可行，仍需证明多工具、前缀变更和路由隔离 |
+
+**判断依据**　预算与权限接入原本就在宿主职责内。制约替换的是原生路径仍可能重做外部操作、提前执行或丢失供应商历史。对照实验额外使用了固定调用的临时回执、按已知批次校验输入，以及对原始 SSE 和下一轮请求的处理。它验证了扩展点能介入，尚不能保证现有生产行为。没有新增 Agent 循环、审批引擎、任务调度器或会话系统。
+
+**再次放行**　用 [verify.ps1](../../go-harness/tests/adkp0/verify.ps1) 复测上游更新，保留原生结果与扩展结果。需要适配的部分应复用现有账本、回执和参数校验，验证故障时不会产生新效果或多扣费，且合法历史能完整恢复。仅在这些行为满足第 7 节要求后推进后续阶段。当前未接真实付费模型或渠道，未接入生产存储、迁移历史、切换流量或部署。
