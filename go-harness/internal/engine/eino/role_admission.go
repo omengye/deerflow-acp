@@ -10,7 +10,9 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 )
 
 // ForegroundRoles freezes the same host catalog as Admit. Only a configured
@@ -60,6 +62,15 @@ func (a Admission) ForegroundRoleContract() ([]byte, error) {
 	return digest[:], nil
 }
 
+// ExplicitRoleTool checks the catalog before parent policy intersection.
+// An omitted allowlist can inherit reads, but cannot grant mutations.
+func (a Admission) ExplicitRoleTool(role, name string) bool {
+	if a.catalog.Roles == nil {
+		return false
+	}
+	return a.catalog.Roles.ExplicitTool(role, name)
+}
+
 // ForegroundChildren resolves only direct edges of a selected recipe.
 // Resolve intersects tools, skills, timeouts and turn counts at each edge.
 func (a Admission) ForegroundChildren(parent agents.Invocation) (map[string]agents.Spec, error) {
@@ -100,10 +111,16 @@ func (a Admission) ChildModel(spec agents.Spec) (Admission, error) {
 	return Admission{Route: r, Instruction: a.Instruction + "\n\n" + spec.Instruction, Media: a.Media, Thinking: a.catalog.ModelThinking[m], Efforts: a.catalog.ModelReasoningEfforts[m], OutputLimit: limit, Policy: spec.Tools}, nil
 }
 
+type ForegroundRoleOptions struct {
+	CallID    string
+	Resume    bool
+	Suspended func() bool
+}
+
 // WithForegroundRole reuses the task tree, concurrency slot and cancellation
 // lease shared with the background workers. The supplied callback owns the
 // isolated ADK invocation, including all its model and tool I/O.
-func (e *Engine) WithForegroundRole(ctx context.Context, a Admission, invocation agents.Invocation, run func(context.Context, *provider.Metrics) (string, error)) (answer string, err error) {
+func (e *Engine) WithForegroundRole(ctx context.Context, a Admission, invocation agents.Invocation, run func(context.Context, *provider.Metrics) (string, error), options ...ForegroundRoleOptions) (answer string, err error) {
 	parent, nested, err := CurrentRole(ctx)
 	if err != nil {
 		return "", err
@@ -125,7 +142,20 @@ func (e *Engine) WithForegroundRole(ctx context.Context, a Admission, invocation
 		done := beginRoleActivity(ctx, "descendant_wait")
 		defer done()
 	}
-	return e.withADKRole(ctx, a, invocation, nil, run)
+	var task *agents.ForegroundTask
+	var suspended func() bool
+	if len(options) != 0 {
+		scope, valid := budget.ScopeFromContext(ctx)
+		p, ok := interaction.PermissionProvenanceFromContext(ctx)
+		if len(options) != 1 || options[0].Suspended == nil || !valid || !ok || scope.RootBudgetID != invocation.RootID || p.RootID != invocation.RootID || p.RoleID != invocation.ParentID {
+			return "", harness.ErrPermissionDenied
+		}
+		work, _ := ctx.Value(roleWorkKey{}).(roleWork)
+		task = &agents.ForegroundTask{RunID: scope.MemberID, CallID: options[0].CallID, OperationID: p.OperationID, Parent: work.attempt, Resume: options[0].Resume}
+		suspended = options[0].Suspended
+		ctx = interaction.WithPermissionProvenance(ctx, interaction.PermissionProvenance{RootID: invocation.RootID, RoleID: invocation.ID})
+	}
+	return e.withADKRole(ctx, a, invocation, task, suspended, run)
 }
 
 // BeginForegroundRoleIO borrows the same host slots as background workers.
@@ -149,10 +179,10 @@ func (e *Engine) WithWorkerRole(ctx context.Context, a Admission, invocation age
 		return "", harness.ErrPermissionDenied
 	}
 	ctx = context.WithValue(ctx, roleCatalogKey{}, pinnedRoleCatalog{catalog})
-	return e.withADKRole(ctx, a, invocation, suspended, run)
+	return e.withADKRole(ctx, a, invocation, nil, suspended, run)
 }
 
-func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents.Invocation, suspended func() bool, run func(context.Context, *provider.Metrics) (string, error)) (answer string, err error) {
+func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents.Invocation, task *agents.ForegroundTask, suspended func() bool, run func(context.Context, *provider.Metrics) (string, error)) (answer string, err error) {
 	controller := e.config.Delegations
 	if controller == nil {
 		return "", harness.ErrPermissionDenied
@@ -166,30 +196,38 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 			tasks = *cfg.MaxTasksPerRoot
 		}
 	}
-	if err = controller.Register(ctx, invocation, concurrency, tasks); err != nil {
-		return "", err
+	if task == nil {
+		if err = controller.Register(ctx, invocation, concurrency, tasks); err != nil {
+			return "", err
+		}
 	}
 	// Background workers own the slot for their attempt. Foreground ADK
 	// runners acquire it per model/tool callback, as a parent can wait for
 	// a synchronous child on the same single-slot root.
-	if suspended != nil {
+	limit := time.Duration(invocation.Spec.TimeoutSeconds * float64(time.Second))
+	if task == nil && suspended != nil {
 		unlock, err := controller.Acquire(ctx, invocation.RootID, invocation.ID)
 		if err != nil {
 			return "", err
 		}
 		defer unlock()
-	}
-	limit := time.Duration(invocation.Spec.TimeoutSeconds * float64(time.Second))
-	if suspended != nil {
 		limit = 0
 	}
-	attempt, err := controller.BeginAttempt(ctx, invocation.ID, limit)
+	var attempt *agents.Attempt
+	if task != nil {
+		attempt, err = controller.BeginForegroundAttempt(ctx, invocation, *task, concurrency, tasks, limit)
+	} else {
+		attempt, err = controller.BeginAttempt(ctx, invocation.ID, limit)
+	}
 	if err != nil {
 		return "", err
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistenceCleanupTimeout)
 		defer cancel()
+		if task != nil && err == nil {
+			err = attempt.Check(cleanup)
+		}
 		err = errors.Join(err, attempt.Finish(cleanup), attempt.CheckStop(cleanup))
 		state, value := "completed", &answer
 		if err != nil {
@@ -206,6 +244,9 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 		return "", err
 	}
 	work := context.WithValue(ctx, roleWorkKey{}, roleWork{controller: controller, rootID: invocation.RootID, id: invocation.ID, attempt: attempt, invocation: invocation})
+	if task != nil {
+		work = agents.WithForegroundAttempt(work, attempt)
+	}
 	if limit > 0 {
 		var cancel context.CancelFunc
 		work, cancel = context.WithTimeout(work, attempt.Remaining())

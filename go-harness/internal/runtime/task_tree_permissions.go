@@ -25,6 +25,9 @@ func recordIntentRole(ctx context.Context, tx *sql.Tx, root, intent string) erro
 	if err := agents.CheckStopped(ctx, tx, root, p.RoleID); err != nil {
 		return err
 	}
+	if err := checkForegroundPermission(ctx, tx, root, intent, p); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO harness_execution_intent_roles(intent_id,root_id,invocation_id,operation_id) VALUES(?,?,?,?) ON CONFLICT(intent_id) DO NOTHING`, intent, root, p.RoleID, p.OperationID); err != nil {
 		return err
 	}
@@ -36,6 +39,26 @@ func recordIntentRole(ctx context.Context, tx *sql.Tx, root, intent string) erro
 		return harness.ErrExecutionConflict
 	}
 	return nil
+}
+
+// A host grant belongs to a specific role, never just a matching public
+// tool-call ID. The original operation stays bound across later attempts.
+func checkForegroundPermission(ctx context.Context, tx *sql.Tx, root, intent string, p interaction.PermissionProvenance) error {
+	if p.RoleID == "" {
+		return nil
+	}
+	var runID string
+	if err := tx.QueryRowContext(ctx, `SELECT run_id FROM harness_execution_intents WHERE id=?`, intent).Scan(&runID); err != nil {
+		return err
+	}
+	b, err := RunEngineTx(ctx, tx, runID)
+	if err != nil || b.Engine != EngineADK {
+		return err
+	}
+	if p.RootID != root || p.OperationID == "" {
+		return harness.ErrExecutionConflict
+	}
+	return agents.CheckForegroundAttemptTx(ctx, tx, root, p.RoleID)
 }
 
 func readIntentRole(ctx context.Context, tx *sql.Tx, root, intent string) (interaction.PermissionProvenance, error) {
@@ -101,6 +124,9 @@ func (a *executionAttempt) CancelStoppedRole(ctx context.Context, id string) (er
 		}
 		if active {
 			return harness.ErrExecutionConflict
+		}
+		if err = a.cancelDescendantDelegations(ctx, tx, row, id); err != nil {
+			return err
 		}
 		rows, err := tx.QueryContext(ctx, treeDescendants+`SELECT r.intent_id,r.operation_id,i.tool_call_id FROM harness_execution_intent_roles r JOIN harness_execution_intents i ON i.id=r.intent_id WHERE r.root_id=? AND r.invocation_id IN (SELECT id FROM roles) AND i.run_id=? AND i.state='pending'`, row.RootBudgetID, id, id, row.RootBudgetID, row.RootBudgetID, row.State.RunID)
 		if err != nil {

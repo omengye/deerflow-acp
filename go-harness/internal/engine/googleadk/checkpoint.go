@@ -27,6 +27,8 @@ type checkpointData struct {
 	Invocation, Head, Contract          string
 	ResumeModel                         string `json:"resumeModel,omitempty"`
 	Approvals                           []approval
+	RoleCalls                           int                           `json:"roleCalls,omitempty"`
+	Delegations                         []roleCheckpoint              `json:"delegations,omitempty"`
 	Progress                            *progress.State               `json:"progress,omitempty"`
 	TaskWaits                           []interaction.TaskWaitBinding `json:"taskWaits,omitempty"`
 	TaskWaitsEnabled                    bool                          `json:"taskWaitsEnabled"`
@@ -118,7 +120,7 @@ func (e *Engine) suspend(ctx context.Context, saved checkpointData, hooks *inter
 		return err
 	}
 	stage := interaction.StagedExecutionCheckpoint{ID: e.checkpointKey(saved.RunID), Data: data, TaskWaits: saved.TaskWaits}
-	for _, a := range saved.Approvals {
+	for _, a := range saved.allApprovals() {
 		stage.Interrupts = append(stage.Interrupts, interaction.ExecutionInterruptBinding{IntentID: a.Intent.ID, IntentVersion: a.Intent.Version, NativeInterruptID: a.Address, RoleID: a.Intent.RoleID})
 	}
 	return hooks.StageCheckpoint(ctx, stage)

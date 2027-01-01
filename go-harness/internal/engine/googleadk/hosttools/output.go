@@ -1,6 +1,7 @@
 package hosttools
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,7 +99,7 @@ func (s *Set) textResult(ctx agent.Context, p harness.PermissionRequest, text st
 	return map[string]any{"result": preview}, nil
 }
 
-func (s *Set) preview(ctx agent.Context, p harness.PermissionRequest, text string) (string, error) {
+func (s *Set) preview(ctx context.Context, p harness.PermissionRequest, text string) (string, error) {
 	if p.ToolName == "read_tool_output" || len(text) <= 8<<10 && s.guard.ReserveInline(len(text)) {
 		return text, nil
 	}

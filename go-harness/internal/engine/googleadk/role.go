@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"strings"
 	"sync"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/continuation"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
@@ -27,7 +29,7 @@ import (
 // RunRole isolates the foreground role's state and plugins. AgentTool inherits
 // the parent's plugins, which are bound to a different native session, model
 // budget and approval scope. Only the host ledger is shared across siblings.
-func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest, in agents.Invocation, prompt string, a Attempt, emit harness.EventHandler, acquire func(context.Context, string) (func(), error)) (answer string, err error) {
+func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest, in agents.Invocation, prompt string, a Attempt, emit harness.EventHandler, acquire func(context.Context, string) (func(), error), delivery *RoleDelivery) (answer string, err error) {
 	scope, ok := budget.ScopeFromContext(ctx)
 	if !ok || scope.RootBudgetID != in.RootID || req.RootBudgetID != in.RootID || a.Tools == nil || in.ID == "" || in.Depth < 1 || in.Depth > 3 || (in.Depth == 1) != (in.ParentID == "") || acquire == nil {
 		return "", budget.ErrScope
@@ -49,12 +51,40 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	if feed, ok := interaction.TaskSteering(ctx); ok {
 		ctx = interaction.WithTaskSteering(ctx, interaction.SteeringFeed{Pending: feed.Pending})
 	}
-	svc := session.InMemoryService()
-	created, err := svc.Create(ctx, &session.CreateRequest{AppName: b.AppName, UserID: b.UserID})
-	if err != nil {
-		return "", err
+	var svc session.Service
+	var id string
+	var state, prior checkpointData
+	if delivery != nil {
+		if !delivery.permitsValid() || e.Sessions == nil || e.Ledger == nil {
+			return "", harness.ErrExecutionConflict
+		}
+		private := roleBinding(b, in.ID)
+		id, svc = private.NativeSessionID, e.Sessions
+		state = checkpointFor(private, req)
+		state.Contract, err = contract([]any{in.Spec.Version, a.Route.Provider, a.Route.BaseURL, a.Route.Model, a.Route.API, a.Route.OutputTokenParameter, a.Instruction, a.Thinking, a.Efforts, a.Media, a.OutputLimit, a.MaxCalls})
+		if err != nil {
+			return "", err
+		}
+		if delivery.Resume() {
+			saved := delivery.prior
+			prior = saved.State
+			if saved.ID != in.ID || saved.Name != in.Spec.Name || saved.Version != in.Spec.Version || prior.Contract != state.Contract || prior.Native != private || prompt != "" {
+				return "", harness.ErrExecutionUnresumable
+			}
+			state.Invocation = prior.Invocation
+		} else {
+			if _, err = svc.Create(ctx, &session.CreateRequest{AppName: b.AppName, UserID: b.UserID, SessionID: id}); err != nil {
+				return "", err
+			}
+		}
+	} else {
+		svc = session.InMemoryService()
+		created, err := svc.Create(ctx, &session.CreateRequest{AppName: b.AppName, UserID: b.UserID})
+		if err != nil {
+			return "", err
+		}
+		id = created.Session.ID()
 	}
-	id := created.Session.ID()
 	cfg := llmagent.Config{Name: "worker", Tools: a.Tools.Tools, Toolsets: a.Tools.Toolsets, InstructionProvider: func(agent.ReadonlyContext) (string, error) { return a.Instruction, nil }, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: int32(a.OutputLimit)}}
 	if v := in.Spec.ModelSettings.Temperature; v != nil {
 		t := float32(*v)
@@ -75,12 +105,12 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	authorize := func(c context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 		// An extension whose name resembles a read tool does not inherit
 		// builtin provenance from an ancestor or a full-access session.
-		if in.Depth > 1 && (!p.TrustedBuiltin || !secrets.Disallowed(c)) {
+		if (delivery != nil || in.Depth > 1) && (!p.TrustedBuiltin || !secrets.Disallowed(c)) {
 			return harness.RejectOnce, nil
 		}
 		return a.Tools.Authorize(c, p)
 	}
-	g, err := guard.New(guard.Config{AppName: b.AppName, UserID: b.UserID, NativeSessionID: id, SessionID: req.Session.ID, RunID: req.RunID, RoleID: in.ID, ConfigVersion: req.Session.ConfigVersion,
+	g, err := guard.New(guard.Config{ForegroundRole: delivery != nil, Progress: prior.Progress, AppName: b.AppName, UserID: b.UserID, NativeSessionID: id, SessionID: req.Session.ID, RunID: req.RunID, RoleID: in.ID, ConfigVersion: req.Session.ConfigVersion,
 		Sessions: svc, Receipts: e.Receipts, Emit: report, Authorize: authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source, Ledger: e.Ledger, Scope: scope, Metrics: a.Metrics,
 		Estimate: func(r *model.LLMRequest) (int64, int, error) { return estimate(r, a.OutputLimit) }})
 	if err != nil {
@@ -88,30 +118,60 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	}
 	a.Tools.Bind(g)
 	rc := runner.Config{AppName: b.AppName, Agent: worker, SessionService: svc}
-	slots, release, err := roleSlots(acquire, stop)
+	calls := in.Spec.MaxTurns
+	if calls <= 0 {
+		calls = a.MaxCalls
+	}
+	state.RoleCalls = prior.RoleCalls
+	slots, release, err := roleSlots(acquire, stop, calls, &state.RoleCalls)
 	if err != nil {
 		return "", err
 	}
 	defer release()
 	rc.PluginConfig.Plugins = []*plugin.Plugin{slots, g.Plugin()}
-	r, err := runner.New(rc)
+	r, err := continuation.New(rc)
 	if err != nil {
 		return "", err
 	}
-	calls := in.Spec.MaxTurns
-	if calls <= 0 {
-		calls = a.MaxCalls
-	}
 	var text strings.Builder
-	for event, err := range r.Run(ctx, b.UserID, id, genai.NewContentFromText(prompt, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: calls}) {
+	runCfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: calls}
+	var events iter.Seq2[*session.Event, error]
+	if delivery != nil && delivery.Resume() {
+		input, err := delivery.permits.localResponse(prior.Approvals)
+		if err != nil {
+			return "", err
+		}
+		if err = a.Foreground.resume(ctx, req, prior, a, g, input); err != nil {
+			return "", err
+		}
+		if len(input.Parts) > 0 {
+			events = r.Resume(ctx, b.UserID, id, prior.Invocation, input, runCfg)
+		} else {
+			events = func(func(*session.Event, error) bool) {}
+		}
+	} else {
+		events = r.Run(ctx, b.UserID, id, genai.NewContentFromText(prompt, genai.RoleUser), runCfg)
+	}
+	for event, err := range events {
 		if err != nil || g.Err() != nil {
 			return "", errors.Join(err, g.Err())
 		}
 		if event == nil || event.Partial {
 			continue
 		}
-		if event.ErrorCode != "" || len(event.LongRunningToolIDs) != 0 || event.Interrupted {
+		if event.ErrorCode != "" || delivery == nil && (len(event.LongRunningToolIDs) != 0 || event.Interrupted) {
 			return "", harness.ErrExecutionUnresumable
+		}
+		if delivery != nil {
+			if event.InvocationID != "" {
+				if state.Invocation != "" && state.Invocation != event.InvocationID {
+					return "", harness.ErrExecutionConflict
+				}
+				state.Invocation = event.InvocationID
+			}
+			if err = delivery.permits.requests(event, &state); err != nil {
+				return "", err
+			}
 		}
 		if event.UsageMetadata != nil {
 			var out provider.Output
@@ -139,6 +199,25 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	if err = errors.Join(ctx.Err(), g.Err()); err != nil {
 		return "", err
 	}
+	if delivery != nil {
+		if state.Invocation == "" || len(g.TaskWaits()) != 0 {
+			return "", harness.ErrExecutionUnresumable
+		}
+		state.Delegations, err = a.Foreground.collect(g)
+		if err != nil {
+			return "", err
+		}
+		state.Progress = g.Progress()
+		state.Head, err = e.history(ctx, state.Native)
+		if err != nil {
+			return "", err
+		}
+		delivery.suspended = len(state.Approvals)+len(state.Delegations) > 0
+		delivery.next = roleCheckpoint{ID: in.ID, Name: in.Spec.Name, Version: in.Spec.Version, State: state, Complete: !delivery.suspended}
+		if delivery.suspended {
+			return "", nil
+		}
+	}
 	if text.Len() == 0 {
 		return "", fmt.Errorf("%w: empty role answer", harness.ErrModelResponseInvalid)
 	}
@@ -148,7 +227,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 // Native ADK dispatches tools while consuming the terminal model event.
 // Release the model slot on that callback, before a task starts. Other
 // parallel tools retain their own references until their callbacks finish.
-func roleSlots(acquire func(context.Context, string) (func(), error), stop context.CancelCauseFunc) (*plugin.Plugin, func(), error) {
+func roleSlots(acquire func(context.Context, string) (func(), error), stop context.CancelCauseFunc, limit int, consumed *int) (*plugin.Plugin, func(), error) {
 	var active sync.Map
 	acquireSlot := func(ctx context.Context, key any, kind string) error {
 		done, err := acquire(ctx, kind)
@@ -171,6 +250,12 @@ func roleSlots(acquire func(context.Context, string) (func(), error), stop conte
 	slots, err := plugin.New(plugin.Config{
 		Name: "deerflow_role_io",
 		BeforeModelCallback: func(c agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+			// A confirmation starts another Runner.Run. Keep the role's
+			// original ceiling across those native per-Run counters.
+			if limit > 0 && *consumed >= limit {
+				return nil, agent.ErrLLMCallsLimitExceeded
+			}
+			*consumed++
 			return nil, acquireSlot(c, modelKey, "model")
 		},
 		AfterModelCallback: func(_ agent.Context, r *model.LLMResponse, err error) (*model.LLMResponse, error) {

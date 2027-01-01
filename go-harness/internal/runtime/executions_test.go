@@ -41,9 +41,16 @@ func mustExecutionTx(t *testing.T, f *executionFixture, fn func(*sql.Tx) error) 
 	}
 }
 func newExecutionFixture(t *testing.T) *executionFixture {
+	return newExecutionFixtureWithEngine(t, EngineEino)
+}
+
+func newExecutionFixtureWithEngine(t *testing.T, engine string) *executionFixture {
 	t.Helper()
 	ctx := context.Background()
 	service := newSessionTestService(t)
+	if engine == EngineADK {
+		enableADK(t, service.Store)
+	}
 	x, err := service.NewSession(ctx, "owner", t.TempDir())
 	if err != nil {
 		t.Fatal(err)

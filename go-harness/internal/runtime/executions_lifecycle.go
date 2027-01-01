@@ -95,7 +95,7 @@ func (s *Store) endExecutionAttemptTx(ctx context.Context, tx *sql.Tx, lease Exe
 		}
 	}
 	if status == harness.ExecutionCompleted || status == harness.ExecutionCancelled || status == harness.ExecutionFailed {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+row.State.RunID); err != nil {
+		if err = discardExecutionCheckpointTx(ctx, tx, row.State.RunID); err != nil {
 			return row.State, err
 		}
 	}
@@ -151,6 +151,9 @@ func (s *Store) CancelExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, ow
 	if row.State.Status != harness.ExecutionWaitingInput && row.State.Status != harness.ExecutionNeedsReconciliation {
 		return row.State, harness.ErrExecutionConflict
 	}
+	if err = s.cancelWaitingDelegations(ctx, tx, row); err != nil {
+		return row.State, err
+	}
 	if err = stopAutomaticRootTx(ctx, tx, row); err != nil {
 		return row.State, err
 	}
@@ -167,7 +170,7 @@ func (s *Store) CancelExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, ow
 	if err = revokeExecutionGrants(ctx, tx, row.State.AttemptID); err != nil {
 		return row.State, err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+row.State.RunID); err != nil {
+	if err = discardExecutionCheckpointTx(ctx, tx, row.State.RunID); err != nil {
 		return row.State, err
 	}
 	if err = executionCAS(ctx, tx, `UPDATE harness_executions SET status='cancelled',version=version+1,blocked_reason='',updated_at=? WHERE run_id=? AND version=? AND status IN ('waiting_input','needs_reconciliation')`, now, row.State.RunID, req.ExpectedVersion); err != nil {
@@ -200,7 +203,7 @@ func (s *Store) blockRecoveredExecutionTx(ctx context.Context, tx *sql.Tx, scope
 	if _, err := tx.ExecContext(ctx, `UPDATE harness_execution_intents SET state='cancelled',version=version+1,updated_at=? WHERE run_id=? AND state='pending'`, timestamp(), scope.MemberID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+scope.MemberID); err != nil {
+	if err := discardExecutionCheckpointTx(ctx, tx, scope.MemberID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE harness_executions SET status='failed',version=version+1,blocked_reason=?,updated_at=? WHERE run_id=?`, reason, timestamp(), scope.MemberID); err != nil {
@@ -287,7 +290,7 @@ func (s *Store) recoverExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, r
 		if _, err = tx.ExecContext(ctx, `UPDATE harness_execution_intents SET state='cancelled',version=version+1,updated_at=? WHERE run_id=? AND state='pending'`, timestamp(), runID); err != nil {
 			return ExecutionRecovery{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+runID); err != nil {
+		if err = discardExecutionCheckpointTx(ctx, tx, runID); err != nil {
 			return ExecutionRecovery{}, err
 		}
 	}

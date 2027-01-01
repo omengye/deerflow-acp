@@ -263,6 +263,13 @@ func (s *Store) ValidatePermissionGrantTx(ctx context.Context, tx *sql.Tx, lease
 	} else if role != "" {
 		return "", harness.ErrTaskTreeStopped
 	}
+	provenance, err := readIntentRole(ctx, tx, row.RootBudgetID, grant.IntentID)
+	if err != nil {
+		return "", err
+	}
+	if err = checkForegroundPermission(ctx, tx, row.RootBudgetID, grant.IntentID, provenance); err != nil {
+		return "", err
+	}
 	saved, version, state, err := readExecutionIntent(ctx, tx, row.State.RunID, grant.IntentID)
 	if err != nil {
 		return "", err
@@ -367,6 +374,10 @@ func (s *Store) ExecutionResumeBindingsTx(ctx context.Context, tx *sql.Tx, lease
 		} else if role != "" {
 			if role != binding.RoleID {
 				return nil, harness.ErrExecutionConflict
+			}
+			role, err = stoppedDelegationRoot(ctx, tx, row, role)
+			if err != nil {
+				return nil, err
 			}
 			result = append(result, ExecutionResumeBinding{Interrupt: binding, CancelledRoleID: role})
 			continue

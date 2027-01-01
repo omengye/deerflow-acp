@@ -575,14 +575,34 @@ func treeExecutionReference(ctx context.Context, tx *sql.Tx, n *harness.TaskTree
 			return err
 		}
 		matched := n.Mode == "root"
+		stoppedBranch := false
 		if !matched && row.Manifest != nil {
 			for _, binding := range row.Manifest.Interrupts {
-				if binding.RoleID == n.InvocationID && binding.RoleID != "" {
+				if binding.RoleID != "" && (binding.RoleID == n.InvocationID || n.Status == "cancelling") {
 					p, err := readIntentRole(ctx, tx, n.RootID, binding.IntentID)
 					if err != nil {
 						return err
 					}
-					matched = p.RoleID == binding.RoleID
+					if p.RoleID != binding.RoleID {
+						continue
+					}
+					matched = binding.RoleID == n.InvocationID
+					// The stopped ancestor can select the enclosing continuation,
+					// but does not inherit the leaf's permission request.
+					if !matched && row.State.Status == harness.ExecutionWaitingInput {
+						role, err := stoppedIntentRole(ctx, tx, n.RootID, binding.IntentID)
+						if err != nil {
+							return err
+						}
+						if role != "" {
+							root, err := stoppedDelegationRoot(ctx, tx, row, role)
+							if err != nil {
+								return err
+							}
+							stoppedBranch = root == n.InvocationID
+							matched = stoppedBranch
+						}
+					}
 					if matched {
 						break
 					}
@@ -604,6 +624,9 @@ func treeExecutionReference(ctx context.Context, tx *sql.Tx, n *harness.TaskTree
 		n.Execution = ref
 		if row.State.Status == harness.ExecutionWaitingInput && row.Manifest != nil {
 			w := &harness.TaskTreeWaiting{Kind: "permission", Resumable: ref.Resumable}
+			if stoppedBranch {
+				w.Kind = "cancelled_roles"
+			}
 			for _, b := range row.Manifest.Interrupts {
 				if n.Mode == "root" || b.RoleID == n.InvocationID {
 					w.IntentCount++

@@ -262,9 +262,76 @@ func deleteNativeSessionsTx(ctx context.Context, tx *sql.Tx, id string) error {
 		return err
 	}
 	for _, b := range bindings {
+		if err = deletePrivateRoleSessionsTx(ctx, tx, svc, b, ""); err != nil {
+			return err
+		}
 		if err = svc.Delete(ctx, &session.DeleteRequest{AppName: b.AppName, UserID: b.UserID, SessionID: b.NativeSessionID}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// The role namespace is private to a single generation of one ADK history.
+// Do not use LIKE here: '_' and '%' in a native ID are literal characters.
+// During ordinary termination restrict deletion further to this run's roles.
+func deletePrivateRoleSessionsTx(ctx context.Context, tx *sql.Tx, svc session.Service, b EngineBinding, runID string) error {
+	prefix := "df-role:" + b.NativeSessionID + ":"
+	query := `SELECT id FROM sessions
+WHERE app_name=? AND user_id=? AND length(id)=length(?)+64 AND substr(id,1,length(?))=?
+  AND substr(id,-64) NOT GLOB '*[^0-9a-f]*'`
+	args := []any{b.AppName, b.UserID, prefix, prefix, prefix}
+	if runID != "" {
+		query += ` AND 'role/'||substr(id,-64) IN (SELECT invocation_id FROM harness_foreground_delegations WHERE run_id=?)`
+		args = append(args, runID)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err = svc.Delete(ctx, &session.DeleteRequest{AppName: b.AppName, UserID: b.UserID, SessionID: id}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func discardExecutionCheckpointTx(ctx context.Context, tx *sql.Tx, runID string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+runID); err != nil {
+		return err
+	}
+	var enabled bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_foreground_delegations')
+AND EXISTS(SELECT 1 FROM harness_run_engines r JOIN harness_session_engines b ON b.session_id=r.session_id AND b.generation=r.generation
+           WHERE r.run_id=? AND b.engine='adk')`, runID).Scan(&enabled)
+	if err != nil || !enabled {
+		return err
+	}
+	var delegated bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_foreground_delegations WHERE run_id=?)`, runID).Scan(&delegated); err != nil || !delegated {
+		return err
+	}
+	b, err := RunEngineTx(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	svc, err := sessiondb.InTx(tx)
+	if err != nil {
+		return err
+	}
+	return deletePrivateRoleSessionsTx(ctx, tx, svc, b, runID)
 }

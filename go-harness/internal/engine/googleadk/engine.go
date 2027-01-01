@@ -38,6 +38,7 @@ type Binding struct {
 // Attempt contains only resources pinned by the execution host. Cleanup
 // always runs after the Runner's event iterator (including cancellation).
 type Attempt struct {
+	Foreground            *Foreground
 	Roles                 map[string]agents.Spec
 	Metrics               *provider.Metrics
 	Compaction            *compaction.Config
@@ -128,10 +129,12 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 				return result, harness.ErrExecutionUnresumable
 			}
 		} else {
-			if len(prior.Approvals)+len(prior.TaskWaits) == 0 {
+			if len(prior.Approvals)+len(prior.TaskWaits)+len(prior.Delegations) == 0 {
 				return result, harness.ErrExecutionUnresumable
 			}
-			input, err = permits.response(prior.Approvals)
+			if err = e.validateRoles(ctx, b, req, prior, hooks); err == nil {
+				input, err = permits.localResponse(prior.Approvals)
+			}
 		}
 		pinned = prior.Extension
 	} else {
@@ -216,7 +219,32 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		if err != nil {
 			return result, err
 		}
-		input.Parts = append(input.Parts, parts...)
+		if err = a.Foreground.resume(ctx, req, prior, a, g, input); err != nil {
+			return result, err
+		}
+		// ADK accepts decisions alone but expects all outstanding long
+		// running results in one delivery. Keep even a ready task_wait
+		// while a sibling delegation has paused again.
+		if len(parts) != 0 && a.Foreground.waiting() {
+			for _, b := range prior.TaskWaits {
+				if err := g.KeepTaskWait(b.Wait); err != nil {
+					return result, err
+				}
+			}
+		} else {
+			input.Parts = append(input.Parts, parts...)
+		}
+		if len(input.Parts) == 0 {
+			next.Invocation, next.Progress, next.TaskWaits = prior.Invocation, prior.Progress, g.TaskWaits()
+			next.Delegations, err = a.Foreground.collect(g)
+			if err != nil || len(next.Delegations) == 0 {
+				return result, errors.Join(harness.ErrExecutionConflict, err)
+			}
+			if err := e.suspend(ctx, next, hooks); err != nil {
+				return result, err
+			}
+			return harness.RunResult{StopReason: "waiting_input"}, nil
+		}
 	}
 	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: e.Sessions, Compaction: a.Compaction}
 	rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
@@ -309,7 +337,11 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		return result, err
 	}
 	next.TaskWaits = g.TaskWaits()
-	if len(next.Approvals)+len(next.TaskWaits) > 0 {
+	next.Delegations, err = a.Foreground.collect(g)
+	if err != nil {
+		return result, err
+	}
+	if len(next.Approvals)+len(next.TaskWaits)+len(next.Delegations) > 0 {
 		next.Progress = g.Progress()
 		if err = e.suspend(ctx, next, hooks); err != nil {
 			return result, err

@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS harness_task_tree_stops (
 CREATE TABLE IF NOT EXISTS harness_execution_intent_roles (
  intent_id TEXT PRIMARY KEY REFERENCES harness_execution_intents(id) ON DELETE CASCADE,
  root_id TEXT NOT NULL,invocation_id TEXT NOT NULL,operation_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS harness_foreground_delegations (
+ invocation_id TEXT PRIMARY KEY REFERENCES harness_agent_invocations(id) ON DELETE CASCADE,
+ run_id TEXT NOT NULL,tool_call_id TEXT NOT NULL,operation_id TEXT UNIQUE NOT NULL,
+ UNIQUE(run_id,tool_call_id)
 );`)
 	return err
 }

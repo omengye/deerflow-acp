@@ -41,7 +41,10 @@ type Config struct {
 	// Delegated attempts must get fresh background capabilities from the role
 	// factory. Never pass the parent's task-management closures to a child.
 	Delegated bool
-	RoleTools []legacy.BaseTool
+	// ForegroundRole never inherits a remembered grant or a credential
+	// from the root session. Each requested effect requires a new decision.
+	ForegroundRole bool
+	RoleTools      []legacy.BaseTool
 }
 
 type Set struct {
@@ -170,6 +173,9 @@ func New(ctx context.Context, c Config) (*Set, error) {
 // direct invocation carrying a forged ADK ToolConfirmation, has no claim.
 func (s *Set) Bind(g *guard.Guard) {
 	g.BindDocumentSession(s.cfg.Request.Session)
+	if e := s.local["task"]; e != nil && e.trusted && e.base == nil && e.item.IsLongRunning() {
+		g.BindDelegation(e.item)
+	}
 	if s.remote != nil {
 		g.BindDesktopRevocation(func(server string) bool {
 			return s.cfg.MCP.DesktopGrantRemoved(s.cfg.MCPOrigin, server)

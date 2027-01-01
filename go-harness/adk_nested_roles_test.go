@@ -21,7 +21,9 @@ import (
 
 // Each level issues an independent real provider request with a distinct
 // model and private instruction. A single root slot must suffice even while
-// two parents are synchronously waiting for a grandchild.
+// two parents are synchronously waiting for a grandchild. Full Access never
+// widens a nested role's read-only scope. Ask must obtain a fresh decision
+// for the next edge even after the first delegation was approved.
 func TestSDKADKNestedReadOnlyRoles(t *testing.T) {
 	for _, mode := range []string{"chain", "forged_role", "write", "depth", "task_quota", "ask", "parent_denied", "model_quota"} {
 		t.Run(mode, func(t *testing.T) {
@@ -86,6 +88,10 @@ func TestSDKADKNestedReadOnlyRoles(t *testing.T) {
 				}
 				if q.Model != "leadmodel" {
 					for name := range offered {
+						if mode == "ask" && (name == "write_file" || name == "execute") {
+							// Explicitly declared below and still subject to approval.
+							continue
+						}
 						if name != "task" && name != "read_file" && !(q.Model == "scout" && name == "task_cancel") {
 							t.Errorf("%s received tool %q", q.Model, name)
 						}
@@ -189,10 +195,16 @@ func TestSDKADKNestedReadOnlyRoles(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "lead-private-input"}}, nil, func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
-				approvals.Add(1)
-				if mode == "ask" && p.ToolCallID == "delegate-leadmodel" && p.ToolName == "task" {
-					return harness.AllowOnce, nil
+				step := approvals.Add(1)
+				if mode == "ask" && p.ToolName == "task" {
+					if step == 1 && p.ToolCallID == "delegate-leadmodel" {
+						return harness.AllowOnce, nil
+					}
+					if step == 2 && p.ToolCallID == "delegate-scout" {
+						return harness.RejectOnce, nil
+					}
 				}
+				t.Errorf("unexpected approval %d for %s/%s", step, p.ToolName, p.ToolCallID)
 				return "", harness.ErrPermissionDenied
 			})
 			mu.Lock()
@@ -204,8 +216,8 @@ func TestSDKADKNestedReadOnlyRoles(t *testing.T) {
 				t.Errorf("unauthorized write: %v", stat)
 			}
 			if mode == "ask" {
-				if approvals.Load() != 1 || calls["reviewer"] != 0 {
-					t.Errorf("escalated permission: approvals=%d calls=%v", approvals.Load(), calls)
+				if err != nil || approvals.Load() != 2 || calls["reviewer"] != 0 || calls["scout"] != 2 || calls["leadmodel"] != 2 {
+					t.Errorf("explicit delegation denial: approvals=%d calls=%v err=%v", approvals.Load(), calls, err)
 				}
 			} else if approvals.Load() != 0 {
 				t.Error("child requested approval")

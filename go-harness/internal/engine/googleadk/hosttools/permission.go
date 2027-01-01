@@ -58,6 +58,9 @@ func (s *Set) Prepare(ctx context.Context, p harness.PermissionRequest) (harness
 	}
 	p.ID = p.RunID + "/" + p.ToolCallID
 	p.TrustedBuiltin = e.trusted
+	if s.cfg.ForegroundRole {
+		p.OnceOnly, p.RequiresHuman = true, true
+	}
 	if allowed, err := s.roleSkillAllowed(p); err != nil || !allowed {
 		if err != nil || !x.TeamControlled() {
 			return p, harness.ErrPermissionDenied
@@ -149,7 +152,7 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 			}
 		}
 	}
-	if !ask && !explicit {
+	if !ask && !explicit && !p.RequiresHuman {
 		return harness.AllowOnce, nil
 	}
 	if c.Permission == nil {

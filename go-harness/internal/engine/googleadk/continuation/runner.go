@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/plugin"
@@ -37,11 +38,34 @@ func New(cfg runner.Config) (*Runner, error) {
 		return nil, err
 	}
 	cfg.PluginConfig.Plugins = append([]*plugin.Plugin{gate}, cfg.PluginConfig.Plugins...)
+	if cfg.SessionService != nil {
+		cfg.SessionService = orderedService{cfg.SessionService}
+	}
 	r, err := runner.New(cfg)
 	if err != nil {
 		return nil, err
 	}
 	return &Runner{r}, nil
+}
+
+// ADK's database service truncates timestamps to microseconds, then reads
+// equal timestamps in ID order. IDs are random. Keep a rapid tool response
+// after its call and an approval after its placeholder on session reload.
+// User replies bypass OnEvent, so enforce this at the shared storage seam.
+// The caller already serializes invocations on a given native session.
+type orderedService struct{ session.Service }
+
+func (s orderedService) AppendEvent(ctx context.Context, current session.Session, ev *session.Event) error {
+	if current != nil && ev != nil && !ev.Partial && !ev.Timestamp.IsZero() {
+		events := current.Events()
+		if n := events.Len(); n > 0 {
+			last := events.At(n - 1)
+			if ev.Timestamp.UnixMicro() <= last.Timestamp.UnixMicro() {
+				ev.Timestamp = last.Timestamp.Truncate(time.Microsecond).Add(time.Microsecond)
+			}
+		}
+	}
+	return s.Service.AppendEvent(ctx, current, ev)
 }
 
 type deliveryKey struct{}
@@ -140,6 +164,17 @@ func checkInput(ctx agent.InvocationContext, msg *genai.Content) (*genai.Content
 			continue
 		}
 		for fr := range ev.FunctionResponses() {
+			if fr.Name == "task" && hostWait[fr.ID] {
+				// A delegation may end synchronously or require approval
+				// before its child starts. Only a subsequent suspension
+				// reopens that native call for the child's final answer.
+				if fr.Response["status"] == "pending" && ev.Actions.SkipSummarization {
+					pending[fr.ID] = fr.Name
+				} else {
+					delete(pending, fr.ID)
+				}
+				continue
+			}
 			if fr.Name != "task_wait" || !hostWait[fr.ID] {
 				continue
 			}
@@ -172,6 +207,10 @@ func checkInput(ctx agent.InvocationContext, msg *genai.Content) (*genai.Content
 			if names[id] == "task_wait" {
 				hostWait[id] = true
 				continue
+			}
+			if names[id] == "task" {
+				// A native LRO may produce no response at all.
+				hostWait[id] = true
 			}
 			pending[id] = names[id]
 		}

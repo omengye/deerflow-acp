@@ -45,6 +45,9 @@ type Source struct {
 type Config struct {
 	AppName, UserID, SessionID, RunID, RoleID string
 	ConfigVersion                             int64
+	// ForegroundRole binds new permission intents to a durable child and
+	// to the operation whose admission must survive its interruption.
+	ForegroundRole bool
 	// NativeSessionID can identify a rebuilt ADK session generation. Durable
 	// receipts and budgets always use the logical host SessionID.
 	NativeSessionID string
@@ -74,6 +77,9 @@ type Guard struct {
 	cfg                 Config
 	documents           harness.Session
 	desktopGrantRemoved func(string) bool
+	delegation          tool.Tool
+	suspended           []Delegation
+	deliveries          map[string]delegationResult
 	plugin              *plugin.Plugin
 	mu                  sync.Mutex
 	err                 error
@@ -166,6 +172,8 @@ type call struct {
 type activeCall struct {
 	call
 	claimed bool
+	handoff bool
+	paused  bool
 }
 
 // Claim returns the approved, normalized arguments exactly once, only to the
@@ -233,11 +241,20 @@ func (g *Guard) call(ctx agent.ReadonlyContext, id, name string, args map[string
 			}
 		}
 	}
-	bound, err := json.Marshal([]any{c.AppName, c.UserID, c.NativeSessionID, c.RoleID, ctx.AgentName(), ctx.InvocationID(), req})
+	identity, err := g.callIdentity(ctx.AgentName(), ctx.InvocationID(), req)
 	if err != nil {
 		return call{}, err
 	}
-	return call{request: req, source: src, identity: digest(bound)}, nil
+	return call{request: req, source: src, identity: identity}, nil
+}
+
+func (g *Guard) callIdentity(author, invocation string, req harness.PermissionRequest) (string, error) {
+	c := g.cfg
+	bound, err := json.Marshal([]any{c.AppName, c.UserID, c.NativeSessionID, c.RoleID, author, invocation, req})
+	if err != nil {
+		return "", err
+	}
+	return digest(bound), nil
 }
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
@@ -291,18 +308,37 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		}
 		paused = saved.Operation
 	}
-	decision, authErr := g.cfg.Authorize(ctx, c.request)
+	permissionCtx := context.Context(ctx)
+	early := g.cfg.ForegroundRole && confirmation == nil
+	if early {
+		if g.cfg.RoleID == "" || g.cfg.Ledger == nil {
+			return nil, g.fail(budget.ErrScope)
+		}
+		if err := g.reserveTool(ctx, &c, ""); err != nil {
+			return nil, g.fail(err)
+		}
+		permissionCtx = g.operationContext(ctx, c)
+	}
+	authFailure := func(err error) error {
+		if early {
+			err = errors.Join(err, g.settleTool(context.WithoutCancel(ctx), c))
+		}
+		return g.fail(err)
+	}
+	decision, authErr := g.cfg.Authorize(permissionCtx, c.request)
 	ask := errors.Is(authErr, tool.ErrConfirmationRequired) && confirmation == nil
 	if !ask && authErr != nil {
-		return nil, g.fail(authErr)
+		return nil, authFailure(authErr)
 	}
 	allow := decision == harness.AllowOnce || decision == harness.AllowAlways
 	deny := decision == harness.RejectOnce || decision == harness.RejectAlways
 	if !ask && ((!allow && !deny) || (confirmation != nil && confirmation.Confirmed != allow)) {
-		return nil, g.fail(harness.ErrPermissionDenied)
+		return nil, authFailure(harness.ErrPermissionDenied)
 	}
-	if err := g.reserveTool(ctx, &c, paused); err != nil {
-		return nil, g.fail(err)
+	if !early {
+		if err := g.reserveTool(ctx, &c, paused); err != nil {
+			return nil, g.fail(err)
+		}
 	}
 	if ask {
 		return nil, g.pause(ctx, c, definition)
@@ -331,8 +367,13 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		}
 		return nil, tool.ErrConfirmationRejected
 	}
-	if err := g.dispatch(ctx, c.grant); err != nil {
-		return nil, g.fail(errors.Join(err, g.settleTool(context.WithoutCancel(ctx), c)))
+	// A durable handoff does no external I/O. Its children own all actual
+	// dispatches. Keep the counted parent reservation eligible for PauseTool.
+	handoff := g.delegation != nil && item == g.delegation && c.request.TrustedBuiltin && c.source == (Source{})
+	if !handoff {
+		if err := g.dispatch(ctx, c.grant); err != nil {
+			return nil, g.fail(errors.Join(err, g.settleTool(context.WithoutCancel(ctx), c)))
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, g.fail(errors.Join(err, g.settleTool(context.WithoutCancel(ctx), c)))
@@ -347,7 +388,7 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 	if err != nil {
 		return nil, g.fail(errors.Join(err, g.settleTool(context.WithoutCancel(ctx), c)))
 	}
-	g.active.Store(ctx, &activeCall{call: c})
+	g.active.Store(ctx, &activeCall{call: c, handoff: handoff})
 	return nil, nil
 }
 
@@ -358,7 +399,11 @@ func (g *Guard) afterTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, c
 	}
 	g.mu.Lock()
 	c := raw.(*activeCall).call
+	paused := raw.(*activeCall).paused
 	g.mu.Unlock()
+	if paused {
+		return nil, g.fail(callErr)
+	}
 	cleanup := context.WithoutCancel(ctx)
 	settleErr := g.settleTool(cleanup, c)
 	var controlErr error

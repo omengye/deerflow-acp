@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 )
 
 // EngineMigrationReport is an inventory, never permission to change owners.
@@ -255,17 +257,14 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 		}
 		return nil
 	}
-	for _, q := range []string{
-		`SELECT COUNT(*) FROM harness_session_engines b LEFT JOIN sessions s
+	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_session_engines b LEFT JOIN sessions s
          ON s.app_name=b.app_name AND s.user_id=b.user_id AND s.id=b.native_session_id
-         WHERE b.engine='adk' AND s.id IS NULL`,
-		`SELECT COUNT(*) FROM sessions s WHERE s.app_name='deerflow' AND NOT EXISTS
-         (SELECT 1 FROM harness_session_engines b WHERE b.engine='adk' AND s.app_name=b.app_name AND s.user_id=b.user_id AND s.id=b.native_session_id)`,
-	} {
-		if err = tx.QueryRowContext(ctx, q).Scan(&invalid); err != nil {
-			return err
-		}
-		r.InvalidBindings += invalid
+         WHERE b.engine='adk' AND s.id IS NULL`).Scan(&invalid); err != nil {
+		return err
+	}
+	r.InvalidBindings += invalid
+	if err = inspectPrivateRoleOwners(ctx, tx, tables, r); err != nil {
+		return err
 	}
 	if r.BindingVersion != 2 || r.InvalidBindings != 0 || !tables["eino_session_events"] || !tables["harness_approvals"] {
 		return nil
@@ -282,4 +281,42 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
         AND m.source_head=COALESCE((SELECT event_id FROM eino_session_events h WHERE h.session_id=m.session_id ORDER BY seq DESC LIMIT 1),'')
         AND m.native_count=(SELECT COUNT(*) FROM events e WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id)
         AND m.native_head=COALESCE((SELECT id FROM events e WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id ORDER BY timestamp DESC,id DESC LIMIT 1),'')`).Scan(&r.RollbackCandidates)
+}
+
+// Private role sessions are never independent session owners. Require the
+// exact call identity, run generation and active execution, not just a prefix.
+func inspectPrivateRoleOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool, r *EngineMigrationReport) error {
+	const orphan = `FROM sessions s WHERE s.app_name='deerflow' AND NOT EXISTS
+	(SELECT 1 FROM harness_session_engines b WHERE b.engine='adk' AND s.app_name=b.app_name AND s.user_id=b.user_id AND s.id=b.native_session_id)`
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) `+orphan).Scan(&count); err != nil {
+		return err
+	}
+	r.InvalidBindings += count
+	if count == 0 || !tables["harness_foreground_delegations"] || !tables["harness_agent_invocations"] || !tables["harness_executions"] {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT d.invocation_id,d.run_id,i.parent_id,d.tool_call_id
+FROM harness_foreground_delegations d
+JOIN harness_agent_invocations i ON i.id=d.invocation_id
+JOIN harness_executions e ON e.run_id=d.run_id AND e.root_budget_id=i.root_id
+JOIN harness_run_engines r ON r.run_id=e.run_id AND r.session_id=e.session_id
+JOIN harness_session_engines b ON b.session_id=r.session_id AND b.generation=r.generation
+JOIN (SELECT s.app_name,s.user_id,s.id `+orphan+`) n ON n.app_name=b.app_name AND n.user_id=b.user_id
+AND n.id='df-role:'||b.native_session_id||':'||substr(d.invocation_id,6)
+WHERE b.engine='adk' AND b.active=1 AND e.status IN ('running','resuming','suspending','waiting_input')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, run, parent, call string
+		if err = rows.Scan(&id, &run, &parent, &call); err != nil {
+			return err
+		}
+		if call != "" && id == agents.ForegroundRoleID(run, parent, call) {
+			r.InvalidBindings--
+		}
+	}
+	return rows.Err()
 }

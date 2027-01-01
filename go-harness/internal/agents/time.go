@@ -69,7 +69,11 @@ type Timing struct {
 	Activities  map[string]time.Duration `json:"activities_ns"`
 }
 
-func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit time.Duration) (_ *Attempt, err error) {
+func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit time.Duration) (*Attempt, error) {
+	return c.beginAttempt(ctx, invocation, limit, nil)
+}
+
+func (c *Controller) beginAttempt(ctx context.Context, invocation string, limit time.Duration, admit func(*sql.Tx) error) (_ *Attempt, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -122,6 +126,11 @@ func (c *Controller) BeginAttempt(ctx context.Context, invocation string, limit 
 		return nil, err
 	}
 	defer tx.Rollback()
+	if admit != nil {
+		if err = admit(tx); err != nil {
+			return nil, err
+		}
+	}
 	if err = tx.QueryRowContext(ctx, `SELECT root_id FROM harness_agent_invocations WHERE id=?`, invocation).Scan(&a.root); err != nil {
 		return nil, err
 	}

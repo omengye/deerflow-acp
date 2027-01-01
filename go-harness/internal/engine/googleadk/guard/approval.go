@@ -216,5 +216,5 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 			return nil, g.fail(harness.ErrReceiptConflict)
 		}
 	}
-	return nil, nil
+	return nil, g.fail(g.deliverDelegations(ctx, msg))
 }

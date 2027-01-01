@@ -83,8 +83,12 @@ func executionEventCursor(ctx context.Context, tx *sql.Tx, sessionID string) (in
 	return n, err
 }
 func executionReceiptFrontier(ctx context.Context, tx *sql.Tx, sessionID, runID string) (string, error) {
+	return receiptFrontier(ctx, tx, sessionID, runID, nil)
+}
+
+func receiptFrontier(ctx context.Context, tx *sql.Tx, sessionID, runID string, delegations map[string]bool) (string, error) {
 	var unsafe bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_tool_receipts r WHERE r.session_id=? AND ((`+unmanagedUncertainReceiptSQL("r")+` AND (r.run_id=? OR NOT `+receiptRunEnded+`)) OR (r.run_id=? AND r.state='started')))`, sessionID, runID, runID).Scan(&unsafe); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_tool_receipts r WHERE r.session_id=? AND `+unmanagedUncertainReceiptSQL("r")+` AND (r.run_id=? OR NOT `+receiptRunEnded+`))`, sessionID, runID).Scan(&unsafe); err != nil {
 		return "", err
 	}
 	if unsafe {
@@ -105,6 +109,9 @@ func executionReceiptFrontier(ctx context.Context, tx *sql.Tx, sessionID, runID 
 		var p part
 		if err = rows.Scan(&p.CallID, &p.State, &p.Version, &p.Receipt); err != nil {
 			return "", err
+		}
+		if p.State == string(harness.ReceiptStarted) && !delegations[p.CallID] {
+			return "", harness.ErrReconciliationRequired
 		}
 		parts = append(parts, p)
 	}
@@ -223,7 +230,7 @@ func (s *Store) SuspendExecutionTx(ctx context.Context, tx *sql.Tx, lease Execut
 	if err != nil {
 		return row.State, err
 	}
-	m.ReceiptFrontier, err = executionReceiptFrontier(ctx, tx, row.State.SessionID, row.State.RunID)
+	m.ReceiptFrontier, err = checkpointReceiptFrontier(ctx, tx, row, m.Interrupts)
 	if err != nil {
 		return row.State, err
 	}
@@ -321,7 +328,7 @@ func validateExecutionManifest(ctx context.Context, tx *sql.Tx, row executionRow
 	if cursor != m.EventCursor {
 		return fmt.Errorf("%w: execution events advanced", harness.ErrExecutionUnresumable)
 	}
-	frontier, err := executionReceiptFrontier(ctx, tx, row.State.SessionID, row.State.RunID)
+	frontier, err := checkpointReceiptFrontier(ctx, tx, row, m.Interrupts)
 	if err != nil {
 		return err
 	}

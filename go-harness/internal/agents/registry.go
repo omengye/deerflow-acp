@@ -107,6 +107,13 @@ func (r *Registry) spec(name string, c harness.AgentConfig) Spec {
 }
 
 func (r *Registry) Names() []string { return r.NamesFor("subagent") }
+
+// ExplicitTool inspects the immutable, unmerged role declaration.
+func (r *Registry) ExplicitTool(role, name string) bool {
+	base, ok := r.roles[role]
+	return ok && slices.Contains(base.Tools.Allowlist, name) && base.Tools.Allows(name)
+}
+
 func (r *Registry) NamesFor(purpose string) []string {
 	names := make([]string, 0, len(r.roles))
 	for name, spec := range r.roles {

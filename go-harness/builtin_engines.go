@@ -2,7 +2,6 @@ package deerflow
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -217,7 +216,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			out.Instruction = admission.Instruction + ext.InstructionAppend + ext.ForegroundInstructionAppend + out.Goal
 			out.Policy = []any{cfg.Instruction, cfg.PermissionMode, cfg.PermissionRules, admission.Policy, req.Session.ApprovalMode}
 			if hooks := interaction.FromContext(ctx); hooks == nil || hooks.InputSource == nil {
-				if err = router.bindRoles(req, b, cfg, admission, ext, &out, emit); err != nil {
+				if err = router.bindRoles(ctx, req, b, cfg, admission, ext, &out, emit); err != nil {
 					return out, err
 				}
 			}
@@ -271,7 +270,7 @@ func (r *builtinRouter) Resume(ctx context.Context, req harness.RunRequest, key 
 	}
 }
 
-func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler) error {
+func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler) error {
 	roles, err := admission.ForegroundRoles(req, ext.SkillNames, cfg.MaxIterations)
 	if err != nil {
 		return err
@@ -289,21 +288,22 @@ func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Bindi
 	}
 	// Build one direct edge set for the selected parent. ADK owns each
 	// invocation and tool dispatch; unselected descendants allocate nothing.
-	var bind func(*hosttools.Set, agents.Invocation, map[string]agents.Spec) error
-	bind = func(tools *hosttools.Set, parent agents.Invocation, roles map[string]agents.Spec) error {
+	hooks := interaction.FromContext(ctx)
+	durable := hooks != nil && hooks.Broker != nil && hooks.StageCheckpoint != nil && req.Session.EffectiveApproval(cfg.PermissionMode) == harness.ApprovalAsk && !req.Session.TeamControlled()
+	var bind func(*googleadk.Attempt, agents.Invocation, map[string]agents.Spec) error
+	bind = func(frame *googleadk.Attempt, parent agents.Invocation, roles map[string]agents.Spec) error {
+		tools := frame.Tools
 		names := slices.Collect(maps.Keys(roles))
-		run := func(ctx context.Context, callID, role, prompt string) (string, error) {
+		driver := func(ctx context.Context, callID, role, prompt string, delivery *googleadk.RoleDelivery) (string, error) {
 			spec, ok := roles[role]
 			if !ok || callID == "" {
 				return "", harness.ErrPermissionDenied
 			}
-			identity := []byte(req.RunID + "\x00" + callID)
-			if parent.ID != "" {
-				// Preserve first-level checkpoint IDs and bind descendants to
-				// their parent even when providers reuse a call ID.
-				identity, _ = json.Marshal([]string{req.RunID, parent.ID, callID})
+			id := agents.ForegroundRoleID(req.RunID, parent.ID, callID)
+			var opts []legacy.ForegroundRoleOptions
+			if delivery != nil {
+				opts = append(opts, legacy.ForegroundRoleOptions{CallID: callID, Resume: delivery.Resume(), Suspended: delivery.Suspended})
 			}
-			id := fmt.Sprintf("role/%x", sha256.Sum256(identity))
 			in := agents.Invocation{RootID: req.RootBudgetID, ID: id, ParentID: parent.ID, Depth: parent.Depth + 1, Spec: spec}
 			return router.Engine.WithForegroundRole(ctx, admission, in, func(ctx context.Context, m *provider.Metrics) (string, error) {
 				child := req
@@ -319,8 +319,8 @@ func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Bindi
 				if err != nil {
 					return "", err
 				}
-				// Synchronous roles cannot acquire new approvals. Only the role's
-				// own descendant-scoped task handles may accompany read tools.
+				// Protected tools require a durable approval route and a bounded
+				// role policy. Never pass parent task-management or secret closures.
 				read := harness.ToolPolicy{Allowlist: []string{}}
 				for _, n := range []string{"read_file", "list_directory", "ls", "grep", "glob", "search_files", "read_tool_output", "task_status", "task_wait", "task_cancel", "skill", "read_skill_file", "view_image"} {
 					if n == "task_cancel" && in.Depth > 1 {
@@ -330,6 +330,13 @@ func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Bindi
 						read.Allowlist = append(read.Allowlist, n)
 					}
 				}
+				if delivery != nil && !child.Session.IsReadOnly() && child.Session.Mode != "plan" {
+					for _, n := range []string{"write_file", "edit_file", "str_replace", "execute"} {
+						if admission.Policy.Allows(n) && admission.ExplicitRoleTool(role, n) && spec.Tools.Allows(n) {
+							read.Allowlist = append(read.Allowlist, n)
+						}
+					}
+				}
 				if len(descendants) > 0 {
 					read.Allowlist = append(read.Allowlist, "task")
 				}
@@ -337,9 +344,14 @@ func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Bindi
 					Permission: func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 						return harness.RejectOnce, nil
 					}}
+				if delivery != nil {
+					tc.Permission = delivery.Authorize
+					tc.PermissionMode = harness.PermissionModeAsk
+					tc.ForegroundRole = true
+				}
 				if ext.RoleToolFactory != nil {
-					// An inline role cannot suspend its parent's invocation. Reuse
-					// the bounded host task_wait contract for this tool set only.
+					// Foreground roles use bounded task_wait. Durable delegation
+					// checkpoints carry approvals, never background wait handles.
 					roleCtx := ctx
 					if h := interaction.FromContext(ctx); h != nil {
 						hooks := *h
@@ -355,21 +367,28 @@ func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Bindi
 				if err != nil {
 					return "", err
 				}
+				a := googleadk.Attempt{Route: model.Route, Instruction: model.Instruction, OutputLimit: model.OutputLimit, MaxCalls: out.MaxCalls, Tools: set, Media: model.Media, Thinking: model.Thinking, Efforts: model.Efforts, Metrics: m}
 				if len(descendants) > 0 {
-					if err = bind(set, in, descendants); err != nil {
+					if err = bind(&a, in, descendants); err != nil {
 						return "", err
 					}
 				}
-				a := googleadk.Attempt{Route: model.Route, Instruction: model.Instruction, OutputLimit: model.OutputLimit, MaxCalls: out.MaxCalls, Tools: set, Media: model.Media, Thinking: model.Thinking, Efforts: model.Efforts, Metrics: m}
-				return router.adk.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO)
-			})
+				return router.adk.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO, delivery)
+			}, opts...)
+		}
+		if durable {
+			frame.Foreground = router.adk.NewForeground(driver)
+			return tools.AddDurableTask(parent, names, frame.Foreground.Start)
+		}
+		run := func(c context.Context, id, role, prompt string) (string, error) {
+			return driver(c, id, role, prompt, nil)
 		}
 		if parent.ID == "" {
 			return tools.AddTask(names, run)
 		}
 		return tools.AddReadOnlySubtask(parent, names, run)
 	}
-	return bind(out.Tools, agents.Invocation{}, roles)
+	return bind(out, agents.Invocation{}, roles)
 }
 
 // Resolve model tools against the child's model and use the role-specific
