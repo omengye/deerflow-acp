@@ -69,6 +69,99 @@ func TestCompleteTxPublishesResultAndCompletionAtomically(t *testing.T) {
 	}
 }
 
+func TestCompleteTxDuringQueuedWorkerHeartbeat(t *testing.T) {
+	f := newFixture(t, policy())
+	f.store.now = time.Now
+	job := enqueue(t, f.store, "heartbeat-while-publishing")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	db := f.db.DB()
+	before := db.Stats().WaitCount
+	ran, err := f.store.RunOne(ctx, func(work context.Context, j Job) (string, bool) {
+		tx, err := db.BeginTx(work, nil)
+		if err != nil {
+			t.Error(err)
+			return "storage_error", false
+		}
+		defer tx.Rollback()
+		if err = CompleteTx(work, tx, j.ID); err != nil {
+			t.Error(err)
+			return "storage_error", false
+		}
+		// The worker's renewal is the only other user of this single
+		// connection. Commit only once it is waiting behind publication.
+		for db.Stats().WaitCount == before && work.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		if err = tx.Commit(); err != nil {
+			t.Error(err)
+			return "storage_error", false
+		}
+		// Acquire the same connection again before returning, so renewal
+		// observes the completed row before RunOne cancels the worker.
+		if _, err = f.store.Get(ctx, j.ID); err != nil {
+			t.Error(err)
+		}
+		return "", false
+	})
+	if !ran || err != nil {
+		t.Fatalf("completion incorrectly reported a lost lease: worked=%v err=%v", ran, err)
+	}
+	got, err := f.store.Get(ctx, job.ID)
+	if err != nil || got.State != "completed" || got.Attempts != 1 || got.ErrorCode != "" {
+		t.Fatalf("completion changed: %+v err=%v", got, err)
+	}
+}
+
+func TestHeartbeatDistinguishesCommittedOwnerFromStaleClaims(t *testing.T) {
+	for _, mode := range []string{"same", "expired", "replacement", "cancelled", "database"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			f := newFixture(t, policy())
+			job := enqueue(t, f.store, mode)
+			c := claim(t, f.store)
+			want := ErrConflict
+			switch mode {
+			case "same":
+				if err := f.store.Finish(ctx, c, "", false); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.Heartbeat(ctx, c); err != ErrConflict {
+					t.Fatalf("completed claim renewed: %v", err)
+				}
+				want = errClaimCompleted
+			case "expired", "replacement":
+				f.now.Add(int64(leaseDuration + time.Second))
+				if mode == "replacement" {
+					next := claim(t, f.store)
+					if next.Job.ID != job.ID || next.Job.Attempts == c.Job.Attempts {
+						t.Fatal("did not recover the expired claim")
+					}
+					if err := f.store.Finish(ctx, next, "", false); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "cancelled":
+				if err := f.store.Cancel(ctx, job.ID, c.Job.StateVersion); err != nil {
+					t.Fatal(err)
+				}
+			case "database":
+				if err := f.db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := f.store.heartbeat(ctx, c)
+			if mode == "database" {
+				if err == nil || errors.Is(err, ErrConflict) || errors.Is(err, errClaimCompleted) {
+					t.Fatalf("database fault was misclassified: %v", err)
+				}
+			} else if err != want {
+				t.Fatalf("renewal=%v want=%v", err, want)
+			}
+		})
+	}
+}
+
 func TestCompleteTxRolledBackWithPublicationLeavesWorkerFinish(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t, policy())

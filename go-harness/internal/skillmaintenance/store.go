@@ -425,8 +425,14 @@ func (s *Store) check(ctx context.Context, tx *sql.Tx, c Claim, now time.Time) (
 
 func (s *Store) Heartbeat(ctx context.Context, c Claim) error {
 	_, err := s.heartbeat(ctx, c)
+	if err == errClaimCompleted {
+		// A completed claim no longer permits an explicit lease renewal.
+		return ErrConflict
+	}
 	return err
 }
+
+var errClaimCompleted = errors.New("skill maintenance: claim already completed")
 
 func (s *Store) heartbeat(ctx context.Context, c Claim) (time.Time, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -439,6 +445,17 @@ func (s *Store) heartbeat(ctx context.Context, c Claim) (time.Time, error) {
 		return time.Time{}, err
 	}
 	j, err := s.check(ctx, tx, c, now)
+	if err == ErrConflict && j.State == "completed" && c.token != "" {
+		// A renewal may have queued behind the handler's CompleteTx. Verify
+		// the exact committing claim in the same transaction as the conflict.
+		done, readErr := completedByClaim(ctx, tx, c)
+		if readErr != nil {
+			return time.Time{}, readErr
+		}
+		if done {
+			return time.Time{}, errClaimCompleted
+		}
+	}
 	if err != nil {
 		return time.Time{}, err
 	}

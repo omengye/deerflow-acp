@@ -291,7 +291,8 @@ func finishTransientBehaviorRetries(t *testing.T, s *Service, e *evolution.Servi
 	}
 	got, err := e.Get(ctx, p.ID)
 	if err != nil || got.Status != "failed" || got.Evaluation.BehaviorReport == nil || got.Evaluation.BehaviorReport.MeasurementErrors != 1 {
-		t.Fatal("exhausted measurement became success", got.Status, err)
+		job, readErr := e.GetGeneration(ctx, d.GenerationID)
+		t.Fatalf("expected one measurement error after retry exhaustion: status=%s err=%v report=%+v generation=%s phase=%s code=%s read=%v", got.Status, err, got.Evaluation.BehaviorReport, job.State, job.Phase, job.ErrorCode, readErr)
 	}
 	if worked, err := e.RunGeneration(ctx); err != nil || worked {
 		t.Fatal("measurement exceeded three attempts", worked, err)

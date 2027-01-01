@@ -66,6 +66,10 @@ func (s *Store) RunKinds(ctx context.Context, kinds []JobKind, handler Handler) 
 				renewedUntil, err := s.heartbeat(check, claim)
 				checkErr := check.Err()
 				stop()
+				if err == errClaimCompleted {
+					done <- nil
+					return
+				}
 				if err != nil {
 					// RunKinds cancels work after the handler joins. An in-flight
 					// renewal interrupted by that shutdown is not a storage fault.
