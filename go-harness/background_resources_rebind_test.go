@@ -158,7 +158,7 @@ func newTwoStepWriteProvider(t *testing.T, observedMCP *[]bool, mu *sync.Mutex) 
 // during the resumed run (and across subsequent suspensions back to the
 // channel), and then make Desktop's MCP servers available on the next turn.
 func TestMCPFreeCheckpointResumesWhenClientMCPAttachedAndNextTurnUsesMCP(t *testing.T) {
-	runMCPFreeCheckpoint(t, EngineEino)
+	runMCPFreeCheckpoint(t, "")
 }
 func TestBuiltinEngineMCPFreeCheckpoint(t *testing.T) {
 	runMCPFreeCheckpoint(t, EngineADK)
@@ -269,7 +269,7 @@ func runMCPFreeCheckpoint(t *testing.T, engine string) {
 // Resumable=false and ResumeExecution rejects BEFORE prompting for permission
 // or burning a new execution attempt.
 func TestMCPBoundCheckpointPrecheckBlocksBeforeApprovalAndAttempt(t *testing.T) {
-	runMCPBoundCheckpoint(t, EngineEino)
+	runMCPBoundCheckpoint(t, "")
 }
 func TestBuiltinEngineMCPBoundCheckpoint(t *testing.T) {
 	runMCPBoundCheckpoint(t, EngineADK)

@@ -9,7 +9,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
@@ -64,7 +64,7 @@ func (t *installedSkillTool) ref(ctx context.Context, name string) (harness.Skil
 	return harness.SkillRef{}, t.registry.VisibilityError(ctx, t.selection, name)
 }
 func (t *installedSkillTool) owner(ctx context.Context) (string, error) {
-	if _, active, err := einoengine.CurrentRole(ctx); active || err != nil {
+	if _, active, err := hostengine.CurrentRole(ctx); active || err != nil {
 		return "", harness.ErrPermissionDenied
 	}
 	if t.run.RootBudgetID != "" && t.run.RootBudgetID != t.run.RunID {

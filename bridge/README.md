@@ -1,6 +1,6 @@
 # DeerFlow native ACP bridge
 
-The Rust Bridge keeps the Eino Go `deerflow-acpd` process running between ACP
+The Rust Bridge keeps the ADK Go `deerflow-acpd` process running between ACP
 connections. Its default stdio command selects ACP v2 Preview for clients
 requesting v2 or newer and serves stable v1 for v1 clients. Use `--protocol v1`
 or `--protocol v2` to pin the wire version. Use a matching Go daemon for v2.
@@ -96,7 +96,7 @@ the former HTTP API, and no longer kill processes by port or PID files.
 
 The existing `--gateway` (authenticated ACP HTTP + SSE to the local Go daemon)
 and `--remote URL` (stdio to an ACP HTTP + SSE endpoint) transport adapters
-remain available. The Eino harness migration adds no HTTP application API.
+remain available. The ADK harness migration adds no HTTP application API.
 
 ### Start the local gateway
 

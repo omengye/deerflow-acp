@@ -44,7 +44,7 @@ type BackgroundTaskResumer interface {
 	ResumeBackgroundTask(context.Context, TaskActor, string, int64) (BackgroundTask, error)
 }
 
-// BackgroundTask is a transport-independent projection of Eino's task record.
+// BackgroundTask is a transport-independent projection of the host's task record.
 type BackgroundTask struct {
 	ID                 string                 `json:"id"`
 	SessionID          string                 `json:"sessionId"`

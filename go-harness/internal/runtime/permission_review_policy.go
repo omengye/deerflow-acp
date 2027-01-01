@@ -45,7 +45,7 @@ func reviewDecision(verdict string) harness.PermissionDecision {
 }
 
 // Resolve while the current attempt and budget are live. An uncertain result
-// falls through to the ordinary Eino checkpoint. Resume never calls the model.
+// falls through to the ordinary ADK checkpoint. Resume never calls the model.
 func (a *executionAttempt) ResolvePolicyPermission(ctx context.Context, p harness.PermissionRequest, intent interaction.PermissionIntent) (harness.PermissionDecision, bool, error) {
 	s, x := a.service, a.req.Session
 	if x.Mode == "plan" || x.IsReadOnly() {

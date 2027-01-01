@@ -17,7 +17,7 @@ const maxToolOutputSnapshot = 4 << 20
 const maxToolOutputRead = 4096
 
 // StoreToolOutput commits a private snapshot before its reference can enter
-// Eino's native session history. The complete output remains available after a
+// ADK's native session history. The complete output remains available after a
 // process restart and is removed with its owning session.
 func (s *Store) StoreToolOutput(ctx context.Context, x harness.Session, output string) (ref harness.AssetRef, returnErr error) {
 	if !utf8.ValidString(output) || len(output) > maxToolOutputSnapshot {

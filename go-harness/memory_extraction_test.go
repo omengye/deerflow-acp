@@ -16,8 +16,12 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 )
 
-func TestEinoMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
+func TestBuiltinADKMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
 	checkCompletedTurnExtraction(t, "", fixtureModelOutputLimits(2048, "fixture"))
+}
+
+func TestBuiltinADKMemoryExtractionWithUsageAndNoOutputCap(t *testing.T) {
+	checkCompletedTurnExtraction(t, EngineADK, nil)
 }
 
 func checkCompletedTurnExtraction(t *testing.T, engine string, caps map[string]harness.ModelOutputLimits) {
@@ -64,6 +68,10 @@ func checkCompletedTurnExtraction(t *testing.T, engine string, caps map[string]h
 			if !injected {
 				t.Error("persisted extraction was not retrieved on the next turn")
 			}
+		}
+		if caps == nil {
+			_ = modelstreamtest.WriteCompletion(w, map[string]any{"id": "main", "choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": "done"}, "finish_reason": "stop"}}, "usage": map[string]int{"prompt_tokens": 80, "completion_tokens": 1, "total_tokens": 81}})
+			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"id\":\"main\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -192,7 +200,7 @@ func checkSessionExtraction(t *testing.T, engine string, caps map[string]harness
 	}
 }
 
-func TestEinoOptionalMemoryExtractionSkipsWhenModelQuotaUsed(t *testing.T) {
+func TestBuiltinADKOptionalMemoryExtractionSkipsWhenModelQuotaUsed(t *testing.T) {
 	var calls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -224,7 +232,7 @@ func TestEinoOptionalMemoryExtractionSkipsWhenModelQuotaUsed(t *testing.T) {
 	}
 }
 
-func TestEinoMemoryStagingDoesNotPublishWhenTerminalCommitFails(t *testing.T) {
+func TestBuiltinADKMemoryStagingDoesNotPublishWhenTerminalCommitFails(t *testing.T) {
 	provider := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Messages []struct{ Role, Content string }
@@ -271,7 +279,7 @@ func TestEinoMemoryStagingDoesNotPublishWhenTerminalCommitFails(t *testing.T) {
 	}
 }
 
-func TestEinoMemoryExtractionDoesNotOverrideConcurrentScopeChange(t *testing.T) {
+func TestBuiltinADKMemoryExtractionDoesNotOverrideConcurrentScopeChange(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	provider := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
@@ -335,7 +343,7 @@ func TestEinoMemoryExtractionDoesNotOverrideConcurrentScopeChange(t *testing.T) 
 	}
 }
 
-func TestEinoMemoryExtractionDoesNotPublishFailedOrCancelledStream(t *testing.T) {
+func TestBuiltinADKMemoryExtractionDoesNotPublishFailedOrCancelledStream(t *testing.T) {
 	for _, mode := range []string{"partial-error", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

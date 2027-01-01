@@ -117,7 +117,7 @@ func TestApprovedSearchWithChangedSnapshotEndsRun(t *testing.T) {
 	}
 }
 
-// Exercise one live SDK/Eino runtime and one session across all three searches.
+// Exercise one live SDK/ADK runtime and one session across all three searches.
 // Only configuration changes between turns; the model adapter, runtime and
 // storage stay alive. HTTP fixtures verify the provider that really executed.
 func TestSearchPluginsSwitchInLiveRuntimeWithoutRestart(t *testing.T) {

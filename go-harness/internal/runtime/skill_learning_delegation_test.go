@@ -44,8 +44,10 @@ func learningDelegationCreate(t *testing.T, s *Service, native *sqlite.Store, pa
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := BackgroundExecutionSpec{Version: 1, Parent: parent.Session, AgentVersion: "learning-child-v1", HostPolicy: "learning-host-v1", Input: []harness.Content{{Type: "text", Text: "PRIVATE_DELEGATED_INSTRUCTION token=PRIVATE_CHILD_SECRET"}}, Extension: []byte(`{}`), OriginArguments: `{"instruction":"PRIVATE_DELEGATED_INSTRUCTION token=PRIVATE_CHILD_SECRET"}`}
+	spec := BackgroundExecutionSpec{Parent: parent.Session, AgentVersion: "learning-child-v1", HostPolicy: "learning-host-v1", Input: []harness.Content{{Type: "text", Text: "PRIVATE_DELEGATED_INSTRUCTION token=PRIVATE_CHILD_SECRET"}}, Extension: []byte(`{}`), OriginArguments: `{"instruction":"PRIVATE_DELEGATED_INSTRUCTION token=PRIVATE_CHILD_SECRET"}`}
+	bindBackgroundTestRole(t, &spec)
 	binding := background.Binding{TaskID: "learning-child-" + suffix, ChildSessionID: "learning-child-" + suffix + "/session", ParentSessionID: parent.Session.ID, OriginRunID: parent.RunID, OriginToolCallID: call, Workspace: parent.Session.CWD, RootBudgetID: parent.RootBudgetID, AgentVersion: spec.AgentVersion, ConfigVersion: parent.Session.ConfigVersion}
+	binding.Depth = spec.Depth
 	for _, apply := range configure {
 		apply(&spec, &binding)
 	}
@@ -69,7 +71,9 @@ func learningDelegationCreate(t *testing.T, s *Service, native *sqlite.Store, pa
 		if parentRole == "" && spec.ParentTaskID != "" {
 			parentRole = "background/" + spec.ParentTaskID
 		}
-		if err = controller.Register(ctx, agents.Invocation{RootID: binding.RootBudgetID, ID: binding.RoleID(), ParentID: parentRole, Depth: binding.TaskDepth(), Spec: *spec.Role}, 1, 8); err != nil {
+		// The bounds test deliberately creates a ninth child to exercise
+		// the learning evidence limit after all role bindings have joined.
+		if err = controller.Register(ctx, agents.Invocation{RootID: binding.RootBudgetID, ID: binding.RoleID(), ParentID: parentRole, Depth: binding.TaskDepth(), Spec: *spec.Role}, 1, 9); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -127,6 +131,14 @@ func learningDelegationComplete(t *testing.T, f *backgroundHostFixture, tool str
 
 func learningDelegationSession(t *testing.T, s *Service, x harness.Session) harness.Session {
 	t.Helper()
+	if engineOwner(t, s.Store, x.ID).Engine != EngineADK {
+		enableADK(t, s.Store)
+		var err error
+		x, err = s.NewSession(t.Context(), "owner", x.CWD)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	x.Subagents, x.ConfigVersion = true, x.ConfigVersion+1
 	if err := s.Store.SaveConfig(context.Background(), x); err != nil {
 		t.Fatal(err)
@@ -737,11 +749,7 @@ func TestSkillLearningDelegatedExecutionNestedAndNotificationContinuations(t *te
 			learningTestFinish(t, s, parent, "end_turn")
 			if mode == "background-notification" || mode == "changed-notification" {
 				role := agents.Invocation{RootID: parent.RootBudgetID, ID: owner.binding.RoleID(), Depth: 1, Spec: parentSpec}
-				if err = executionTx(ctx, s.Store, func(tx *sql.Tx) error {
-					return stageRoleContextTx(ctx, tx, background.BudgetScope(owner.scope), interaction.RoleContext{SessionID: owner.binding.ChildSessionID, RunID: owner.binding.TaskID, Invocation: role, Messages: []byte(`[{"role":"user","content":"PRIVATE_ROLE_INPUT"},{"role":"assistant","content":"PRIVATE_ROLE_RESULT"}]`)})
-				}); err != nil {
-					t.Fatal(err)
-				}
+				stageBackgroundTargetFixture(t, owner, role, "PRIVATE_ROLE_INPUT", "PRIVATE_ROLE_RESULT")
 			}
 			learningDelegationComplete(t, owner, "read_file")
 			var note bt.Notification

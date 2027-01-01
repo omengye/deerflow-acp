@@ -7285,7 +7285,7 @@ deerflow.skill_center.skill_changed:
 deerflow.skill_center.source_changed:
   en: "Skill source authorization changed. Refresh the catalog."
 deerflow.skill_center.unsupported:
-  en: "This skill action requires a compatible Eino Go service."
+  en: "This skill action requires a compatible ADK Go service."
 deerflow.skill_center.gone:
   en: "The skill or change is no longer available. Refresh the list."
 deerflow.skill_center.directory_conflict:

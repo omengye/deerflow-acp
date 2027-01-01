@@ -29,7 +29,7 @@ func scheduleManageTest(t *testing.T, c *Client, request map[string]any) (any, e
 	return c.ManageLocal(context.Background(), localhost.ManagementRequest{Operation: request["operation"].(string), Fields: fields})
 }
 
-// A real Eino HTTP model request must advertise the scheduling capability and
+// A real ADK HTTP model request must advertise the scheduling capability and
 // persist an actual tool receipt. Direct schedule.create smoke is insufficient.
 func TestScheduleNaturalLanguageNativeTools(t *testing.T) {
 	for _, policy := range []string{harness.ApprovalFullAccess, harness.ApprovalReadOnly} {

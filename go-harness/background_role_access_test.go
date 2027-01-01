@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,7 +14,7 @@ import (
 )
 
 func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
-	runTaskSiblingIsolation(t, EngineEino)
+	runTaskSiblingIsolation(t, "")
 }
 
 func TestBuiltinEngineTaskSiblingIsolation(t *testing.T) {
@@ -66,12 +65,9 @@ func runTaskSiblingIsolation(t *testing.T, engine string) {
 							args = fmt.Sprintf(`{"taskId":%q,"afterVersion":%d}`, sibling.ID, sibling.Version)
 						}
 					} else {
-						sawDenial = strings.Contains(results[0], "Tool failed:") && !strings.Contains(results[0], "PRIVATE-SIBLING-RESULT")
-						if engine == EngineADK {
-							// Only the native error object may reach the scoped role.
-							// It must not reveal even the existence of a sibling.
-							sawDenial = len(results) == 1 && results[0] == `{"error":"not found"}`
-						}
+						// Default and explicitly selected ADK sessions must both
+						// hide even the existence of the sibling.
+						sawDenial = len(results) == 1 && results[0] == `{"error":"not found"}`
 						if !sawDenial {
 							t.Errorf("sibling access was not safely denied: %q", results[0])
 						}

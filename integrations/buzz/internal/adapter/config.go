@@ -360,7 +360,7 @@ func (c *Config) Validate(secret, auth string) error {
 	}
 	if c.Deerflow.DesktopRoot != "" {
 		if _, e := os.Stat(filepath.Join(c.Deerflow.DesktopRoot, executableName("deerflow-acpd"))); e != nil {
-			return errors.New("desktop_root must contain the Eino Go deerflow-acpd executable")
+			return errors.New("desktop_root must contain the ADK Go deerflow-acpd executable")
 		}
 	}
 	if info, e := os.Stat(c.Deerflow.Workspace); e != nil || !info.IsDir() {
@@ -417,8 +417,8 @@ func (c Config) CheckDeployment(ctx context.Context) error {
 		args                   []string
 	}{
 		{c.Buzz.Command, "messages", "Buzz CLI", append(append([]string{}, c.Buzz.Args...), "--help")},
-		{c.Deerflow.Command, "Eino Go", "native Go ACP Bridge", []string{"--help"}},
-		{daemon, "Eino Go state directory", "Go ACP daemon", []string{"--help"}},
+		{c.Deerflow.Command, "--daemon PATH", "native Go ACP Bridge", []string{"--help"}},
+		{daemon, "built-in session engine (adk)", "Go ACP daemon", []string{"--help"}},
 	}
 	if c.Buzz.Acknowledgement.Enabled {
 		checks = append(checks, struct {
@@ -436,7 +436,7 @@ func (c Config) CheckDeployment(ctx context.Context) error {
 		err := cmd.Run()
 		cancel()
 		if err != nil || !strings.Contains(output.String(), check.marker) {
-			return fmt.Errorf("%s validation failed; use the current Eino Go release and supported official Buzz CLI", check.label)
+			return fmt.Errorf("%s validation failed; use the current ADK Go release and supported official Buzz CLI", check.label)
 		}
 	}
 	return nil

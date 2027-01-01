@@ -6,9 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"google.golang.org/adk/v2/agent"
@@ -47,15 +44,10 @@ func currentPersonalMemory(ctx context.Context, store *memory.Store, cfg Config,
 // memory block at the model boundary too, without rewriting native history or
 // touching user/tool messages. New facts remain available through memory tools.
 type personalMemoryProjection struct {
-	adk.BaseChatModelAgentMiddleware
 	store            *memory.Store
 	config           Config
 	request          harness.RunRequest
 	pinned, injected []memorySnapshot
-}
-
-func (p *personalMemoryProjection) WrapModel(_ context.Context, inner model.BaseModel[*schema.Message], _ *adk.ModelContext) (model.BaseModel[*schema.Message], error) {
-	return &personalMemoryModel{inner: inner, projection: p}, nil
 }
 
 // ADKBeforeModel rechecks revisions on every model call, including the next
@@ -98,11 +90,6 @@ func (p *personalMemoryProjection) ADKBeforeModel() llmagent.BeforeModelCallback
 	}
 }
 
-type personalMemoryModel struct {
-	inner      model.BaseModel[*schema.Message]
-	projection *personalMemoryProjection
-}
-
 func (p *personalMemoryProjection) rewrite(ctx context.Context) (func(string) string, error) {
 	current, err := currentPersonalMemory(ctx, p.store, p.config, p.request, p.pinned)
 	if err != nil {
@@ -118,46 +105,4 @@ func (p *personalMemoryProjection) rewrite(ctx context.Context) (func(string) st
 		}
 		return content
 	}, nil
-}
-
-func (m *personalMemoryModel) input(ctx context.Context, input []*schema.Message) ([]*schema.Message, error) {
-	rewrite, err := m.projection.rewrite(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var projected []*schema.Message
-	for i, message := range input {
-		if message == nil || message.Role != schema.System {
-			continue
-		}
-		content := rewrite(message.Content)
-		if content != message.Content {
-			if projected == nil {
-				projected = slices.Clone(input)
-			}
-			copy := *message
-			copy.Content = content
-			projected[i] = &copy
-		}
-	}
-	if projected != nil {
-		return projected, nil
-	}
-	return input, nil
-}
-
-func (m *personalMemoryModel) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	input, err := m.input(ctx, input)
-	if err != nil {
-		return nil, err
-	}
-	return m.inner.Generate(ctx, input, opts...)
-}
-
-func (m *personalMemoryModel) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	input, err := m.input(ctx, input)
-	if err != nil {
-		return nil, err
-	}
-	return m.inner.Stream(ctx, input, opts...)
 }

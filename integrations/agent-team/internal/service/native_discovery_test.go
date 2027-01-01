@@ -137,7 +137,7 @@ func TestNativeTeamDiscoveryRestart(t *testing.T) {
 			if _, e := st.Decide(ctx, j.ID, "allow_once", pending.ApprovalVersion); e == nil {
 				t.Fatal("accepted stale approval")
 			}
-			// A saved decision request can be presented again before Eino
+			// A saved decision request can be presented again before ADK
 			// reconstructs the adapter. Answer the current versions and check
 			// the actual dispatch boundary, not just the waiting state.
 			for i := 0; i < 2 && finished.Status == team.StatusWaitingInput; i++ {

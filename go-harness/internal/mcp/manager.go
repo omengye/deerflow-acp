@@ -1,4 +1,4 @@
-// Package mcp owns connection-scoped MCP resources and Eino tool adapters.
+// Package mcp owns connection-scoped MCP resources and ADK tool adapters.
 package mcp
 
 import (
@@ -264,8 +264,8 @@ func (m *Manager) Tools(ctx context.Context, id string) ([]hosttool.Tool, error)
 	return result, nil
 }
 
-// EnhancedTools projects MCP image blocks into Eino's native tool media path.
-// The run's tool middleware imports them before returning a result to Eino.
+// EnhancedTools projects MCP image blocks into ADK's native tool media path.
+// The run's tool middleware imports them before returning a result to ADK.
 func (m *Manager) EnhancedTools(ctx context.Context, id string) ([]hosttool.Tool, error) {
 	base, err := m.Tools(ctx, id)
 	if err != nil {

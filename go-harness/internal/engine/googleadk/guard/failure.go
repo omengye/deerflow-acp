@@ -70,6 +70,18 @@ func certifiedOutcome(err error) harness.ReceiptState {
 	}
 }
 
+// A definitive reservation refusal after tool_start leaves no grant to settle.
+// Close this call before the host finalizes the turn. Storage errors and
+// temporary capacity waits still require the ordinary recovery path.
+func (g *Guard) failBeforeDispatch(ctx context.Context, c call, err error) error {
+	if limit, ok := err.(*budget.LimitError); ok && !limit.Temporary {
+		c.receipt = &harness.ToolReceipt{State: harness.ReceiptNotExecuted, FailureCode: "quota", Error: "Tool budget exhausted before dispatch."}
+		c.content = []harness.Content{{Type: "text", Text: c.receipt.Error}}
+		err = errors.Join(err, g.emit(context.WithoutCancel(ctx), c, "tool_end", "failed"))
+	}
+	return g.fail(err)
+}
+
 func failedReceipt(ctx context.Context, err, settleErr error) (*harness.ToolReceipt, error) {
 	r := &harness.ToolReceipt{Error: secrets.MaskOutput(err.Error()), FailureCode: failureCode(err)}
 	var persistence interface{ PersistenceFailure() bool }

@@ -256,7 +256,9 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 }
 
 func sessionTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
+	// Match SQLite's ASCII case-insensitive identifier lookup even when
+	// an older database preserved a different spelling in sqlite_master.
+	rows, err := tx.QueryContext(ctx, `SELECT lower(name) FROM sqlite_master WHERE type='table'`)
 	if err != nil {
 		return nil, err
 	}

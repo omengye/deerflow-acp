@@ -16,7 +16,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
@@ -171,7 +171,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 		return nil, nil
 	}
 	scope, worker := background.ScopeFromContext(ctx)
-	invocation, active, err := einoengine.CurrentRole(ctx)
+	invocation, active, err := hostengine.CurrentRole(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -234,7 +234,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 
 func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.RawMessage, policy string, service backgroundToolService, authorize func(context.Context, harness.TaskActor) error, steering harness.BackgroundSteeringController, resolve ...func(string) (agents.Spec, error)) ([]hosttool.Tool, error) {
 	base := backgroundTool{run: req, state: bytes.Clone(state), policy: policy, service: service, authorize: authorize, steering: steering}
-	invocation, active, err := einoengine.CurrentRole(ctx)
+	invocation, active, err := hostengine.CurrentRole(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +318,7 @@ func (t *backgroundTool) actor(ctx context.Context) (harness.TaskActor, error) {
 	if err := ctx.Err(); err != nil {
 		return harness.TaskActor{}, err
 	}
-	role, active, roleErr := einoengine.CurrentRole(ctx)
+	role, active, roleErr := hostengine.CurrentRole(ctx)
 	if roleErr != nil {
 		return harness.TaskActor{}, roleErr
 	}

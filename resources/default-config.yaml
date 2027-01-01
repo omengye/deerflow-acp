@@ -5,7 +5,7 @@ network:
     url: ''
     no_proxy: [localhost, 127.0.0.1, '::1']
 
-# Eino Go harness configuration. Model keys are resolved from the environment.
+# ADK Go harness configuration. Model keys are resolved from the environment.
 # Commands, OpenCLI, subagents and paid skill generation require explicit opt-in.
 config_version: eino-harness-v1
 

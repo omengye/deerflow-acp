@@ -83,7 +83,7 @@ func TestTaskSendControllerAndTargetAuthorization(t *testing.T) {
 // Both turns use the SDK and model tool factory. Keep the worker's first
 // request in flight until the parent's follow-up is durably accepted.
 func TestSDKTaskSendReachesRunningNativeChild(t *testing.T) {
-	runTaskSend(t, EngineEino)
+	runTaskSend(t, "")
 }
 
 func TestBuiltinEngineTaskSend(t *testing.T) {

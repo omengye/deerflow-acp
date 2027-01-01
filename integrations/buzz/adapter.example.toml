@@ -23,7 +23,7 @@ timeout_seconds = 3
 
 [buzz.profile]
 name = "DeerFlow"
-about = "DeerFlow Eino Go agent"
+about = "DeerFlow ADK Go agent"
 avatar = ""
 nip05 = ""
 
@@ -37,7 +37,7 @@ status_error = "DeerFlow 运行异常"
 status_emoji = ""
 
 [deerflow]
-# Extract and configure a CURRENT Eino Go desktop release first.
+# Extract and configure a CURRENT ADK Go desktop release first.
 # This derives the Bridge, config.yaml, runtime/acp-go and data/go-harness paths.
 desktop_root = "D:/Apps/DeerFlow-Desktop-Go"
 protocol = "v2"

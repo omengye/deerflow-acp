@@ -19,8 +19,11 @@ func checkWorkerChild(ctx context.Context, tx *sql.Tx, b background.Binding, p i
 		return nil
 	}
 	engine, err := RunEngineTx(ctx, tx, b.TaskID)
-	if err != nil || engine.Engine != EngineADK {
+	if err != nil {
 		return err
+	}
+	if engine.Engine != EngineADK {
+		return ErrADKUpgradeRequired
 	}
 	if p.RootID != b.RootBudgetID || p.OperationID == "" {
 		return harness.ErrExecutionConflict

@@ -18,7 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
@@ -43,7 +43,7 @@ type backgroundHost struct {
 	externalPermissions externalPermissionQueue
 	store               *sqlite.Store
 	runtime             *hr.Service
-	engine              *einoengine.Engine
+	engine              *hostengine.Engine
 	router              *builtinRouter
 	assets              *assets.Store
 	mcp                 *mcp.Manager
@@ -195,7 +195,7 @@ func backgroundHostPolicyVersion(cfg Config, version int) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
-func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, runtime *hr.Service, engine *einoengine.Engine, ledger *budget.Ledger, assets *assets.Store, manager *mcp.Manager, workers int) (*backgroundHost, error) {
+func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, runtime *hr.Service, engine *hostengine.Engine, ledger *budget.Ledger, assets *assets.Store, manager *mcp.Manager, workers int) (*backgroundHost, error) {
 	if store == nil || runtime == nil || engine == nil || ledger == nil {
 		return nil, harness.ErrBackgroundUnavailable
 	}
@@ -244,7 +244,7 @@ func newBackgroundHost(ctx context.Context, cfg Config, store *sqlite.Store, run
 		Store: store, Authorizer: h, Budgets: h, Approvals: h.interactions, Waits: h.interactions, Attempts: h,
 		AgentNames: []string{backgroundAgentVersion, backgroundRoleVersion, backgroundCatalogVersion, backgroundTreeVersion, backgroundMixedVersion, hr.BackgroundContinuationAgentVersion}, MaxWorkers: workers,
 		RolePlacement: func(ctx context.Context, tx *sql.Tx) (*background.RolePlacement, error) {
-			role, active, err := einoengine.CurrentRoleTx(ctx, tx)
+			role, active, err := hostengine.CurrentRoleTx(ctx, tx)
 			if err != nil || !active {
 				return nil, err
 			}
@@ -373,7 +373,7 @@ func (h *backgroundHost) BindTaskTx(ctx context.Context, tx *sql.Tx, binding bac
 				return err
 			}
 		}
-		placement := einoengine.RolePlacement{Depth: 1}
+		placement := hostengine.RolePlacement{Depth: 1}
 		if spec.Version >= 4 {
 			placement.Depth = spec.Depth
 			if spec.ParentTaskID != "" || spec.ParentInvocationID != "" {
@@ -527,86 +527,12 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 		finishResources()
 		return nil, err
 	}
-	if binding.Engine == EngineADK {
-		return h.adkWorker(ctx, cancel, finishResources, resourceAttempt, scope, req, spec, broker)
-	}
-	var prepared *einoengine.PreparedAttempt
-	if spec.Role != nil {
-		engine := h.engine
-		if spec.Roles != nil {
-			engine, err = engine.WithRoleCatalog(spec.Roles)
-			if err != nil {
-				cancel()
-				finishResources()
-				return nil, err
-			}
-		}
-		if spec.Version >= 4 {
-			placement := einoengine.RolePlacement{Depth: spec.Depth}
-			if spec.Version >= 5 {
-				placement.ParentID = spec.ParentInvocationID
-			}
-			if spec.ParentTaskID != "" {
-				if spec.Version == 4 {
-					placement.ParentID = "background/" + spec.ParentTaskID
-				}
-			}
-			if spec.Continuation != nil {
-				var roleID string
-				roleID, err = h.specs.BackgroundContinuationRole(ctx, scope.Binding, spec)
-				if err == nil {
-					prepared, err = engine.PrepareRestoredRoleAttempt(ctx, req, scope.Binding.AgentVersion, spec.Extension, *spec.Role, placement, roleID, broker.Publish, nil, cancel)
-				}
-			} else {
-				prepared, err = engine.PreparePlacedRoleAttempt(ctx, req, scope.Binding.AgentVersion, spec.Extension, *spec.Role, placement, broker.Publish, nil, cancel)
-			}
-		} else {
-			prepared, err = engine.PrepareRoleAttempt(ctx, req, scope.Binding.AgentVersion, spec.Extension, *spec.Role, broker.Publish, nil, cancel)
-		}
-	} else {
-		prepared, err = h.engine.PrepareLegacyAttempt(ctx, req, scope.Binding.AgentVersion, spec.Extension, broker.Publish, nil, cancel)
-	}
-	if prepared == nil {
+	if binding.Engine != EngineADK {
 		cancel()
 		finishResources()
-		return nil, err
+		return nil, harness.ErrExecutionUnresumable
 	}
-	var executionErr error
-	var packet struct {
-		Handoff *harness.Delegation `json:"handoff"`
-	}
-	// The approved origin was validated against the durable child input by Load.
-	structured := json.Unmarshal([]byte(spec.OriginArguments), &packet) == nil && packet.Handoff != nil
-	attempt := &background.Attempt{StructuredReport: structured, JoinAndClose: func(cleanup context.Context) error {
-		defer cancel()
-		defer finishResources()
-		var joinErr error
-		executionErr, joinErr = prepared.JoinAndCloseDetailed(cleanup)
-		if h.assets != nil {
-			joinErr = errors.Join(joinErr, h.assets.AbortRun(req.RunID))
-		}
-		return joinErr
-	}, ExecutionFailure: func() error { return executionErr }}
-	if resourceAttempt != nil {
-		attempt.HostControls = resourceAttempt.controls
-	}
-	if err != nil {
-		return attempt, err
-	}
-	if err = h.specs.PinEngineContract(ctx, scope, prepared.Contract, func(ctx context.Context, tx *sql.Tx, scope background.TaskScope) error {
-		return h.checkAttemptTx(ctx, tx, scope, false)
-	}); err != nil {
-		return attempt, err
-	}
-	var nativeCancel atomic.Bool
-	attempt.ObserveControl = func(control bt.ControlRequest) {
-		switch control.Kind {
-		case bt.ControlDrain, bt.ControlStop, bt.ControlTimeout:
-			nativeCancel.Store(true)
-		}
-	}
-	attempt.Agent = prepared.ObserveAgentWithTaskWaits(einoengine.BindExecutionAttempt(ctx, prepared.Agent, hooks, background.BudgetScope(scope)), broker.StageInterrupts, broker.StageTaskWaits, nativeCancel.Load)
-	return attempt, nil
+	return h.adkWorker(ctx, cancel, finishResources, resourceAttempt, scope, req, spec, broker)
 }
 
 var _ background.AttemptFactory = (*backgroundHost)(nil)

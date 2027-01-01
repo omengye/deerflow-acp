@@ -54,9 +54,6 @@ func (s *Service) validateAgent(spec bt.Spec, b Binding) error {
 	if spec.Kind != "subagent" || json.Unmarshal(spec.Payload, &p) != nil || p.Child == "" || len(p.Child) > 1024 || p.Child != b.ChildSessionID || p.Name != b.AgentVersion || !slices.Contains(s.config.AgentNames, p.Name) {
 		return harness.ErrInvalidInput
 	}
-	if p.Version == 4 {
-		return validateLegacyPayload(spec)
-	}
 	var messages []map[string]json.RawMessage
 	if p.Version != 5 || json.Unmarshal(p.Input.Messages, &messages) != nil || len(messages) == 0 {
 		return harness.ErrInvalidInput

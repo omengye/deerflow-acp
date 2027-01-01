@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 )
 
 // NewSkillModelValidator constructs the explicit content-review dependency
@@ -12,14 +12,14 @@ import (
 // quality review when an evaluation route is supplied. It does not run behavioral
 // tests, authorize scripts or enable discovery/automatic publication.
 func NewSkillModelValidator(ctx context.Context, config harness.SkillModelReviewConfig) (harness.SkillValidator, error) {
-	return einoengine.NewSkillModelValidator(ctx, config)
+	return hostengine.NewSkillModelValidator(ctx, config)
 }
 
-// NewSkillBehaviorEvaluator constructs the bounded Eino fixture runner. It
+// NewSkillBehaviorEvaluator constructs the bounded ADK fixture runner. It
 // exposes only local text files and host-defined simulated tools; every model
 // call requires the maintenance budget supplied by the evolution worker.
 func NewSkillBehaviorEvaluator(ctx context.Context, config harness.SkillBehaviorModelConfig) (harness.SkillBehaviorEvaluator, error) {
-	return einoengine.NewSkillBehaviorEvaluator(ctx, config)
+	return hostengine.NewSkillBehaviorEvaluator(ctx, config)
 }
 
 // These are operator APIs over explicitly configured sources. They are not

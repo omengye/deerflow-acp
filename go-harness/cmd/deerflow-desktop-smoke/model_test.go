@@ -15,12 +15,10 @@ func TestSmokeADKToolResultEnvelope(t *testing.T) {
 	text := `{"written":true}`
 	wrapped := string(jsonBytes(obj{"result": text}))
 	m := obj{"role": "tool", "tool_call_id": "call", "content": wrapped}
-	s := &smoke{}
-	if s.toolResultText(m) != wrapped {
-		t.Fatal("default smoke changed the model receipt")
+	if messageText(m) != wrapped {
+		t.Fatal("model wire content changed")
 	}
-	s.newSessionEngine = "adk"
-	if s.toolResultText(m) != text {
+	if adkToolText(m, "result") != text {
 		t.Fatal("ADK receipt did not preserve the exact tool result")
 	}
 	failure := obj{"role": "tool", "tool_call_id": "failure", "content": `{"error":"missing fixture"}`}
@@ -35,8 +33,82 @@ func TestSmokeADKToolResultEnvelope(t *testing.T) {
 		{"role": "tool", "tool_call_id": "call", "content": `{"result":true}`},
 		{"role": "tool", "tool_call_id": "call", "content": `{"result":"ok","error":"failed"}`},
 	} {
-		if safe(func() { s.toolResultText(invalid) }) == nil {
+		if safe(func() { adkToolText(invalid, "result") }) == nil {
 			t.Errorf("invalid model tool receipt accepted: %v", invalid)
+		}
+	}
+}
+
+func TestSmokeMissingFileRequiresBoundReadError(t *testing.T) {
+	const id, name = "missing-call", "missing-fixture.txt"
+	_, err := os.OpenInRoot(t.TempDir(), name)
+	if !os.IsNotExist(err) {
+		t.Fatalf("unexpected test read error: %v", err)
+	}
+	fixture := func() []obj {
+		call := obj{"type": "function", "id": id, "function": obj{"name": "read_file", "arguments": string(jsonBytes(obj{"path": name}))}}
+		request := obj{"role": "assistant", "tool_calls": []any{call}}
+		response := obj{"role": "tool", "tool_call_id": id, "content": string(jsonBytes(obj{"error": err.Error()}))}
+		return []obj{{"messages": []any{request, response}}}
+	}
+	requireMissingRead(fixture(), id, name)
+	for _, mode := range []string{"tool", "call", "response", "argument", "path", "category", "envelope", "batch", "duplicate"} {
+		t.Run(mode, func(t *testing.T) {
+			requests := fixture()
+			messages := array(requests[0]["messages"])
+			call := object(array(object(messages[0])["tool_calls"])[0])
+			function := object(call["function"])
+			response := object(messages[1])
+			switch mode {
+			case "tool":
+				function["name"] = "other"
+			case "call":
+				call["id"] = "other"
+			case "response":
+				response["tool_call_id"] = "other"
+			case "argument":
+				function["arguments"] = `{"path":"other"}`
+			case "path":
+				response["content"] = string(jsonBytes(obj{"error": strings.ReplaceAll(err.Error(), name, "other")}))
+			case "category":
+				response["content"] = string(jsonBytes(obj{"error": "read_file " + name + ": permission denied"}))
+			case "envelope":
+				response["content"] = string(jsonBytes(obj{"result": err.Error()}))
+			case "batch":
+				requests = []obj{{"messages": messages[:1]}, {"messages": messages[1:]}}
+			case "duplicate":
+				requests = append(requests, fixture()...)
+			}
+			if safe(func() { requireMissingRead(requests, id, name) }) == nil {
+				t.Fatalf("invalid %s receipt accepted", mode)
+			}
+		})
+	}
+}
+
+func TestSmokeStructuredHostToolReceipts(t *testing.T) {
+	for name, body := range map[string]string{
+		"read_file":       `{"content":"fixture","version":"v1"}`,
+		"write_file":      `{"written":true}`,
+		"execute":         `{"state":"completed","stdout":{"text":"fixture"}}`,
+		"skill_run":       `{"execution_checked":false}`,
+		"schedule_manage": `{"spec":{"id":"fixture"}}`,
+	} {
+		m := obj{"role": "tool", "tool_call_id": "fixture", "content": body}
+		if got := hostToolResult(m, name); got != body {
+			t.Errorf("changed %s result %q", name, got)
+		}
+	}
+	for _, bad := range []obj{
+		{"role": "user", "tool_call_id": "call", "content": `{"written":true}`},
+		{"role": "tool", "content": `{"written":true}`},
+		{"role": "tool", "tool_call_id": "call", "content": `{"written":false}`},
+		{"role": "tool", "tool_call_id": "call", "content": `{"written":true,"error":"failed"}`},
+		{"role": "tool", "tool_call_id": "call", "content": `{"written":true,"result":"ok"}`},
+		{"role": "tool", "tool_call_id": "call", "content": `{"content":"fixture"}`},
+	} {
+		if safe(func() { hostToolResult(bad, "write_file") }) == nil {
+			t.Fatalf("invalid write receipt accepted: %v", bad)
 		}
 	}
 }

@@ -204,7 +204,7 @@ func TestSDKMediaHydratesForProviderButPersistsOnlyReferences(t *testing.T) {
 
 func assertNoStoredBase64(t *testing.T, c *Client, data string) {
 	t.Helper()
-	for _, query := range []string{"SELECT content FROM harness_inputs", "SELECT event FROM harness_events", "SELECT payload FROM eino_session_events", "SELECT payload FROM eino_checkpoints"} {
+	for _, query := range []string{"SELECT content FROM harness_inputs", "SELECT event FROM harness_events", "SELECT content FROM events", "SELECT payload FROM eino_session_events", "SELECT payload FROM eino_checkpoints"} {
 		rows, err := c.store.DB().Query(query)
 		if err != nil {
 			t.Fatal(err)
@@ -504,7 +504,7 @@ func TestSDKTextParentCanDelegateImageInspectionToVisionRole(t *testing.T) {
 		if len(want) != 0 {
 			t.Fatalf("missing delegated receipts: %+v", want)
 		}
-	} else if owner.Engine != EngineEino || len(receipts) != 1 || receipts[0].State != harness.ReceiptCompleted {
+	} else {
 		t.Fatalf("engine=%s receipts=%+v", owner.Engine, receipts)
 	}
 	assertNoStoredBase64(t, c, data)

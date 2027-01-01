@@ -1,10 +1,10 @@
 # Buzz → DeerFlow Go 适配器
 
-原生 Go sidecar，通过 Buzz WebSocket 订阅频道和私信，通过官方 CLI 补读历史、添加表情和发送回复，通过 Rust `deerflow-acp --protocol v2` 驱动 Eino Go daemon。无需 Python 或 `.venv`。适配器独立于桌面发布包，可单独更新。
+原生 Go sidecar，通过 Buzz WebSocket 订阅频道和私信，通过官方 CLI 补读历史、添加表情和发送回复，通过 Rust `deerflow-acp --protocol v2` 驱动 ADK Go daemon。无需 Python 或 `.venv`。适配器独立于桌面发布包，可单独更新。
 
 ## Windows 使用
 
-1. 解压当前 Eino Go 桌面发布包，打开桌面设置并配置模型，确认工作区目录存在。
+1. 解压当前 ADK Go 桌面发布包，打开桌面设置并配置模型，确认工作区目录存在。
 2. 解压 Buzz 适配器 ZIP，安装支持 `messages get/send/edit`、`reactions add`、`media get` 的官方 Buzz CLI。
 3. 复制 `adapter.example.toml` 为 `adapter.toml`，设置 `buzz.command`、relay、agent 公钥、`deerflow.desktop_root` 和工作区。
 4. 复制 `.env.example` 为 `.env`，填入已有 `BUZZ_PRIVATE_KEY` 和可选 `BUZZ_AUTH_TAG`。私钥必须与 agent 公钥匹配。

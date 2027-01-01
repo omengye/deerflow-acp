@@ -11,7 +11,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
 
@@ -26,8 +26,8 @@ func memorySleepMode() string {
 	}
 }
 
-func memoryExtractorFor(ctx context.Context, cfg Config) (*einoengine.MemoryExtractor, error) {
-	return einoengine.NewMemoryExtractor(ctx, einoengine.Config{
+func memoryExtractorFor(ctx context.Context, cfg Config) (*hostengine.MemoryExtractor, error) {
+	return hostengine.NewMemoryExtractor(ctx, hostengine.Config{
 		AuxiliaryModel: cfg.AuxiliaryModel, Models: cfg.Models, ModelRoutes: cfg.ModelRoutes,
 		ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network,
 		Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model,
@@ -111,7 +111,7 @@ func (c *Client) startMemoryWorker(ctx context.Context, cfg Config) error {
 
 // One invocation owns exactly one claim and at most one HTTP dispatch. Retries
 // are persisted queue transitions and always receive a new budget reservation.
-func (c *Client) processMemoryJob(ctx context.Context, extract *einoengine.MemoryExtractor, j memory.Job) (err error) {
+func (c *Client) processMemoryJob(ctx context.Context, extract *hostengine.MemoryExtractor, j memory.Job) (err error) {
 	callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	done := make(chan struct{})

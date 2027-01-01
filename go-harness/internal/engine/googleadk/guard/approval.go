@@ -131,6 +131,9 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 	// the actual runner session at the trusted invocation boundary instead.
 	g.modelMu.Lock()
 	g.native = s
+	if msg != nil {
+		g.promptInvocation = ctx.InvocationID()
+	}
 	g.modelMu.Unlock()
 	if msg == nil {
 		return nil, nil

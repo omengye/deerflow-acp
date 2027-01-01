@@ -194,7 +194,9 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 
 	cfg := llmagent.Config{Name: "lead", Tools: a.Tools.Tools, Toolsets: a.Tools.Toolsets, InstructionProvider: func(agent.ReadonlyContext) (string, error) { return a.Instruction, nil }, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: int32(a.OutputLimit)}}
 	private := hooks != nil && hooks.InputSource != nil && hooks.InputSource.RoleContext != nil
-	if private {
+	// A foreground role can resume in a background task. Keep its original
+	// author so ADK still pairs its tool calls with their saved responses.
+	if private || e.TaskID != "" && strings.HasPrefix(e.WorkerRole.ID, "role/") {
 		cfg.Name = "worker"
 	}
 	if e.PinContract != nil {
@@ -204,6 +206,10 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	cfg.GenerateContentConfig.Temperature = a.Temperature
 	cfg.BeforeModelCallbacks = a.BeforeModel
+	if !private && e.TaskID == "" && interaction.HasStoppedToolRecovery(ctx) {
+		a.Instruction += "\n\n" + stoppedToolInstruction
+		cfg.BeforeModelCallbacks = append(cfg.BeforeModelCallbacks, closeStoppedCalls)
+	}
 	provider.Media(&cfg, req.Session, e.Assets, a.Media)
 	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
 		return result, err
@@ -297,6 +303,9 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		// A released model drain starts a new invocation over the same
 		// authenticated ADK history. Nil adds no prompt or function response.
 		events = r.Run(ctx, b.UserID, b.NativeSessionID, input, runCfg)
+		if key == "" && !private && e.TaskID == "" && input != nil && a.ACP == nil && a.Compaction != nil && a.Compaction.TokenThreshold > 1 {
+			events = compactRejectedPrompt(ctx, events, rc, b, runCfg, g)
+		}
 	}
 	var interrupted bool
 	if drain != nil {

@@ -19,7 +19,7 @@ import (
 )
 
 func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
-	runChildApprovalAcrossRestart(t, EngineEino)
+	runChildApprovalAcrossRestart(t, "")
 }
 
 func TestBuiltinEngineBackgroundApproval(t *testing.T) {

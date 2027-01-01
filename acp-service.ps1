@@ -18,7 +18,7 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 
 if ($PSBoundParameters.ContainsKey('PythonPath')) {
-    throw "PythonPath has been removed. Use -DaemonPath with the Eino Go deerflow-acpd executable."
+    throw "PythonPath has been removed. Use -DaemonPath with the ADK Go deerflow-acpd executable."
 }
 
 function Resolve-ProjectPath {

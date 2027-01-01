@@ -159,7 +159,7 @@ func resourceTaskSettled(t *testing.T, ctx context.Context, c *Client, session s
 }
 
 func TestSDKMCPResourceDisconnectDrainAndExplicitAuthorization(t *testing.T) {
-	runMCPResourceDisconnectDrain(t, EngineEino)
+	runMCPResourceDisconnectDrain(t, "")
 }
 
 func TestBuiltinEngineMCPResourceDisconnectDrain(t *testing.T) {
@@ -451,7 +451,7 @@ func TestSDKMCPSchemaChangeBeforeDispatchDoesNotSpendAttempt(t *testing.T) {
 }
 
 func TestSDKMCPDisconnectPreservesUncertainExternalEffect(t *testing.T) {
-	runMCPUncertainDisconnect(t, EngineEino)
+	runMCPUncertainDisconnect(t, "")
 }
 
 func TestBuiltinEngineMCPDrainPreservesUncertainEffect(t *testing.T) {

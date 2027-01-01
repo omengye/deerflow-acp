@@ -36,12 +36,54 @@ func CheckADKUpgrade(ctx context.Context, path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var exists bool
-	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master)").Scan(&exists); err != nil || !exists {
+	empty, err := uninitializedSessionStore(ctx, tx)
+	if err != nil || empty {
 		return err
 	}
 	_, err = checkADKUpgradeTx(ctx, tx)
 	return err
+}
+
+// Settings and skill registration can initialize SQLite before the first
+// session. Only the read-only preflight accepts that state. Once the host
+// creates its schema, ActivateADKOnly still requires a complete inventory.
+func uninitializedSessionStore(ctx context.Context, tx *sql.Tx) (bool, error) {
+	tables, err := sessionTables(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	for _, table := range []string{"harness_session_engines", "harness_run_engines", "harness_adk_imports", "sessions", "events", "app_states", "user_states"} {
+		if tables[table] {
+			return false, nil
+		}
+	}
+	if tables["harness_node_meta"] {
+		var initialized bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM harness_node_meta WHERE key IN ('session_engines_version','adk_only_version'))").Scan(&initialized); err != nil || initialized {
+			return false, err
+		}
+	}
+	if tables["eino_schema_migrations"] {
+		var version int
+		if err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version),0) FROM eino_schema_migrations").Scan(&version); err != nil || version != 1 {
+			return false, err
+		}
+	}
+	for _, table := range []string{
+		"harness_sessions", "harness_runs", "harness_events", "harness_inputs", "harness_executions",
+		"harness_tool_receipts", "harness_approvals", "harness_conversation_turns", "harness_background_bindings",
+		"harness_background_specs", "harness_background_child_leases", "harness_background_inbox",
+		"eino_background_tasks", "eino_task_events", "eino_task_notifications", "eino_notification_replays",
+		"eino_session_events", "eino_checkpoints",
+	} {
+		if tables[table] {
+			var exists bool
+			if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+")").Scan(&exists); err != nil || exists {
+				return false, err
+			}
+		}
+	}
+	return true, nil
 }
 
 // ActivateADKOnly repeats the complete preflight in the same transaction

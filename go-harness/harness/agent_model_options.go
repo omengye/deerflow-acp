@@ -45,7 +45,7 @@ func (c SubagentsConfig) ValidateModelOptions(providers map[string]string) error
 }
 
 // ValidateModelOptions describes the public options supported by the pinned
-// Eino adapters. Individual remote models can still reject an otherwise valid
+// ADK adapters. Individual remote models can still reject an otherwise valid
 // provider option; this function does not infer capabilities from model names.
 func (c AgentConfig) ValidateModelOptions(provider string) error {
 	provider = strings.ToLower(provider)

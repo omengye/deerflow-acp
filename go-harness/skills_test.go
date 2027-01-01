@@ -15,8 +15,8 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
@@ -344,7 +344,7 @@ func TestExtensionFactoryRestoresPinnedSkillAndRejectsChangedResources(t *testin
 		t.Fatal(err)
 	}
 	defer first.Cleanup()
-	skillLoaders := func(ext einoengine.RunExtensions, policy harness.ToolPolicy) int {
+	skillLoaders := func(ext hostengine.RunExtensions, policy harness.ToolPolicy) int {
 		t.Helper()
 		set, err := hosttools.New(context.Background(), hosttools.Config{Request: req, Tools: ext.Tools, Policy: policy})
 		if err != nil {
@@ -398,7 +398,7 @@ func TestExtensionFactoryRestoresPinnedSkillAndRejectsChangedResources(t *testin
 	if string(first.State) != string(restored.State) {
 		t.Fatal("checkpoint skills changed")
 	}
-	read := func(ext einoengine.RunExtensions) string {
+	read := func(ext hostengine.RunExtensions) string {
 		for _, x := range ext.Tools {
 			info, _ := x.Info(context.Background())
 			if info.Name == "read_skill_file" {

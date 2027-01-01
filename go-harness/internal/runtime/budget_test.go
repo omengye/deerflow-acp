@@ -16,8 +16,16 @@ import (
 
 func budgetService(t *testing.T, limits harness.BudgetLimits, config budget.Config) (*Service, *sqlite.Store, *budget.Ledger, harness.Session) {
 	t.Helper()
+	return budgetServiceWithEngine(t, limits, config, EngineEino)
+}
+
+func budgetServiceWithEngine(t *testing.T, limits harness.BudgetLimits, config budget.Config, engine string) (*Service, *sqlite.Store, *budget.Ledger, harness.Session) {
+	t.Helper()
 	ctx := context.Background()
 	store, native := newSessionTestStore(t)
+	if engine == EngineADK {
+		enableADK(t, store)
+	}
 	ledger, err := budget.New(native.DB(), config)
 	if err != nil {
 		t.Fatal(err)

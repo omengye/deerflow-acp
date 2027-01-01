@@ -11,7 +11,7 @@ import (
 )
 
 // A lost insertion reply can close the transport between the durable input
-// commit and the first Eino interrupt. Give only this original Team attempt a
+// commit and the first approval pause. Give only this original Team attempt a
 // bounded opportunity to persist that interrupt. Never launch another prompt.
 // Permission, tool execution and all subsequent attempts keep the live owner.
 const teamCheckpointGrace = 2 * time.Second

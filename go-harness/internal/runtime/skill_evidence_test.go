@@ -181,6 +181,7 @@ func TestSkillReadEvidenceAndOutcomeForLegacyBackground(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.finishModel(t)
 	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}

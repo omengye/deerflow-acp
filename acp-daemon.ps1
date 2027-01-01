@@ -4,7 +4,7 @@ Starts and manages the detached DeerFlow ACP daemon.
 
 .DESCRIPTION
 This is a convenience entry point over acp-service.ps1. The default action is
-`start`. The native Bridge launches the Eino Go daemon without a window, with
+`start`. The native Bridge launches the ADK Go daemon without a window, with
 null stdio and in a separate process group, so this script returns after the
 daemon is ready and the daemon keeps running after PowerShell closes.
 
@@ -34,7 +34,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 if ($PSBoundParameters.ContainsKey('PythonPath')) {
-    throw "PythonPath has been removed. Use -DaemonPath with the Eino Go deerflow-acpd executable."
+    throw "PythonPath has been removed. Use -DaemonPath with the ADK Go deerflow-acpd executable."
 }
 
 $parameters = @{

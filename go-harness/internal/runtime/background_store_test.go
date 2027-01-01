@@ -8,15 +8,34 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
+func bindBackgroundTestRole(t *testing.T, spec *BackgroundExecutionSpec) {
+	t.Helper()
+	config := harness.SubagentsConfig{}
+	registry, err := agents.New(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role, err := registry.Resolve("general-purpose", agents.Parent{Model: spec.Parent.Model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := agents.Snapshot(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Version, spec.Depth, spec.Role, spec.Roles = 5, 1, &role, catalog
+}
+
 func TestBackgroundHostSpecSharesNativeCreationTransaction(t *testing.T) {
 	ctx := context.Background()
-	s, native, ledger, parent := budgetService(t, harness.DefaultBudgetLimits(), budget.Config{})
+	s, native, ledger, parent := budgetServiceWithEngine(t, harness.DefaultBudgetLimits(), budget.Config{}, EngineADK)
 	parent.Subagents = true
 	parent.ConfigVersion++
 	if err := s.Store.SaveConfig(ctx, parent); err != nil {
@@ -40,6 +59,7 @@ func TestBackgroundHostSpecSharesNativeCreationTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := BackgroundExecutionSpec{Version: 1, Parent: parent, AgentVersion: "deerflow-child-v1", HostPolicy: "host-policy", Input: []harness.Content{{Type: "text", Text: "child goal"}}, Extension: []byte(`{"version":1,"skills":[],"sandboxPolicy":"disabled"}`), OriginArguments: `{"instruction":"child goal"}`}
+	bindBackgroundTestRole(t, &spec)
 	contract, err := spec.Contract()
 	if err != nil {
 		t.Fatal(err)
@@ -200,19 +220,26 @@ func newBackgroundHostFixture(t *testing.T) *backgroundHostFixture {
 }
 
 func newBackgroundHostWithScope(t *testing.T, scope string) *backgroundHostFixture {
-	return newBackgroundHostWithEngine(t, scope, EngineEino)
+	return newBackgroundRoleHost(t, scope, EngineADK)
+}
+
+func newBackgroundRoleHost(t *testing.T, scope, engine string) *backgroundHostFixture {
+	t.Helper()
+	f := newBackgroundHostWithEngine(t, scope, engine)
+	bindBackgroundTestRole(t, &f.spec)
+	contract, err := f.spec.Contract()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.binding.Depth, f.binding.ExecutionContract = f.spec.Depth, contract
+	f.scope.Binding = f.binding
+	return f
 }
 
 func newBackgroundHostWithEngine(t *testing.T, scope, engine string) *backgroundHostFixture {
 	t.Helper()
 	ctx := context.Background()
-	s, native, ledger, parent := budgetService(t, harness.DefaultBudgetLimits(), budget.Config{})
-	if engine == EngineADK {
-		enableADK(t, s.Store)
-		if _, err := s.MigrateConversationToADK(ctx, "owner", parent.ID, ""); err != nil {
-			t.Fatal(err)
-		}
-	}
+	s, native, ledger, parent := budgetServiceWithEngine(t, harness.DefaultBudgetLimits(), budget.Config{}, engine)
 	parent.Subagents = true
 	parent.AutomationScope = scope
 	parent.ConfigVersion++
@@ -350,6 +377,17 @@ func (f *backgroundHostFixture) assertState(t *testing.T, wantRun, wantLedger st
 	var outcome string
 	if err := f.native.DB().QueryRow(`SELECT outcome FROM budget_attempts WHERE id=?`, background.BudgetScope(f.scope).AttemptID).Scan(&outcome); err != nil || outcome != wantLedger {
 		t.Fatalf("ledger outcome=%s want=%s err=%v", outcome, wantLedger, err)
+	}
+}
+
+func TestBackgroundHostRejectsLegacyOwner(t *testing.T) {
+	f := newBackgroundRoleHost(t, "", EngineEino)
+	if err := f.create(); !errors.Is(err, ErrADKUpgradeRequired) {
+		t.Fatalf("unexpected creation result: %v", err)
+	}
+	var count int
+	if err := f.native.DB().QueryRow("SELECT count(*) FROM harness_sessions WHERE id=?", f.binding.ChildSessionID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("child sessions after rejected admission=%d err=%v", count, err)
 	}
 }
 
@@ -493,6 +531,9 @@ func TestBackgroundHostRejectsUnsafeWaitingAndCompletion(t *testing.T) {
 		t.Run(receiptState, func(t *testing.T) {
 			f := newBackgroundHostFixture(t)
 			ctx := context.Background()
+			if _, err := NewBackgroundInteractionStore(ctx, f.store, &backgroundPermissionAuthority{owner: "owner", session: f.binding.ParentSessionID}); err != nil {
+				t.Fatal(err)
+			}
 			if err := f.create(); err != nil {
 				t.Fatal(err)
 			}

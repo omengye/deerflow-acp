@@ -9,20 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
-
-// Native Manager treats ErrDrainCheckpointUnavailable as an instruction to
-// leave the attempt running. After all I/O has joined, that would leak the
-// budget attempt instead of durably recording a failure. Suppress only that
-// sentinel match; Is/As retain every underlying persistence/provider error.
-type joinedDrainFailure struct{ cause error }
-
-func (e *joinedDrainFailure) Error() string { return e.cause.Error() }
-func (e *joinedDrainFailure) Is(target error) bool {
-	return target != bt.ErrDrainCheckpointUnavailable && errors.Is(e.cause, target)
-}
-func (e *joinedDrainFailure) As(target any) bool { return errors.As(e.cause, target) }
 
 // Ordinary cancellation is an outcome, not an execution failure. Persistence
 // wrappers are atomic: a cancelled database operation must remain diagnostic.
@@ -33,7 +20,7 @@ func backgroundExecutionDiagnostic(err error) error {
 	if marker, ok := err.(interface{ PersistenceFailure() bool }); ok && marker.PersistenceFailure() {
 		return err
 	}
-	if err == context.Canceled || legacyCancellation(err) {
+	if err == context.Canceled {
 		return nil
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {

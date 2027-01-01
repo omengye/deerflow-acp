@@ -45,6 +45,81 @@ func TestCheckADKUpgradeDoesNotCreateOrMigrate(t *testing.T) {
 	}
 }
 
+func TestCheckADKUpgradeAllowsUnusedSkillRegistryOnly(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "settings.db")
+	native, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	db := native.DB()
+	if _, err = db.ExecContext(ctx, "CREATE TABLE configured_skills(name TEXT); INSERT INTO configured_skills VALUES('fixture')"); err != nil {
+		t.Fatal(err)
+	}
+	if err = CheckADKUpgrade(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('harness_node_meta','harness_sessions','harness_session_engines')").Scan(&count); err != nil || count != 0 {
+		t.Fatal("preflight modified settings database", count, err)
+	}
+	if err = ActivateADKOnly(ctx, db); !errors.Is(err, ErrADKUpgradeRequired) {
+		t.Fatal("incomplete schema activated", err)
+	}
+	if _, err = NewStore(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err = ActivateADKOnly(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM configured_skills").Scan(&count); err != nil || count != 1 {
+		t.Fatal("skill settings lost", count, err)
+	}
+}
+
+func TestCheckADKUpgradeRejectsOrphanState(t *testing.T) {
+	for name, stmt := range map[string]string{
+		"history":    "INSERT INTO eino_session_events(session_id,event_id,kind,payload) VALUES('old','one','message','{}')",
+		"checkpoint": "INSERT INTO eino_checkpoints VALUES('cp','opaque','now')",
+		"task":       "INSERT INTO eino_background_tasks(id,executor_key,status,version,payload) VALUES('id','old','waiting_input',1,'{}')",
+		"run":        "CREATE TABLE harness_runs(id TEXT); INSERT INTO harness_runs VALUES('old')",
+		"mixed case": "CREATE TABLE Harness_Sessions(id TEXT); INSERT INTO harness_sessions VALUES('old')",
+		"binding":    "CREATE TABLE harness_run_engines(run_id TEXT)",
+		"future":     "INSERT INTO eino_schema_migrations(version) VALUES(99)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "state.db")
+			native, err := sqlite.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer native.Close()
+			if _, err = native.DB().ExecContext(ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+			if err = CheckADKUpgrade(ctx, path); !errors.Is(err, ErrADKUpgradeRequired) {
+				t.Fatal("admitted partial legacy state", err)
+			}
+		})
+	}
+}
+
+func TestActivateADKOnlyRejectsUnboundHistoryAfterPreflight(t *testing.T) {
+	ctx := t.Context()
+	s, path := upgradeFixture(t)
+	if err := CheckADKUpgrade(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO eino_session_events(session_id,event_id,kind,payload) VALUES('unbound','one','message','{}')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ActivateADKOnly(ctx, s.db); !errors.Is(err, ErrADKUpgradeRequired) {
+		t.Fatal("unowned history ignored after preflight", err)
+	}
+}
+
 func upgradeFixture(t *testing.T) (*Store, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.db")

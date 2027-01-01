@@ -12,7 +12,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
 
@@ -32,9 +32,9 @@ func stage3Client(t *testing.T, handler http.HandlerFunc) (*Client, Config, memo
 	}
 	return c, cfg, j
 }
-func stage3Extractor(t *testing.T, cfg Config) *einoengine.MemoryExtractor {
+func stage3Extractor(t *testing.T, cfg Config) *hostengine.MemoryExtractor {
 	t.Helper()
-	e, err := einoengine.NewMemoryExtractor(t.Context(), einoengine.Config{API: cfg.API, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model})
+	e, err := hostengine.NewMemoryExtractor(t.Context(), hostengine.Config{API: cfg.API, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model})
 	if err != nil {
 		t.Fatal(err)
 	}

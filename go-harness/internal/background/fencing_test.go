@@ -5,8 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
@@ -33,10 +31,6 @@ func claimFixture(t *testing.T, s *Service, id string) (*bt.Task, context.Contex
 	return task, context.WithValue(ctx, attemptContextKey{}, &attemptContext{state: state}), state
 }
 
-func fixtureEvent(id string) []*adk.SessionEvent[*schema.Message] {
-	return []*adk.SessionEvent[*schema.Message]{{EventID: id, Kind: adk.SessionEventMessage, Message: schema.UserMessage("hello")}}
-}
-
 func TestChildLeaseClaimRollsBackAndFencesExpiredAttempt(t *testing.T) {
 	s, _ := newFixture(t, nil)
 	first := submitFixture(t, s, submission("parent", "one"))
@@ -54,11 +48,8 @@ func TestChildLeaseClaimRollsBackAndFencesExpiredAttempt(t *testing.T) {
 	if unchanged.Attempt != 0 || unchanged.Version != second.Version || unchanged.Status != bt.StatusPending {
 		t.Fatalf("rejected claim mutated task: %+v", unchanged)
 	}
-	oldStore, err := s.SessionStoreForAttempt(oldContext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = oldStore.AppendEvents(oldContext, first.ChildSessionID, fixtureEvent("before-expiry")); err != nil {
+	appendEvent, events := fixtureAttemptEvents(t, s, oldContext)
+	if err := appendEvent(oldContext); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.CheckpointsForAttempt().Set(oldContext, first.ID+"/checkpoint", []byte("uncommitted")); err != nil {
@@ -83,7 +74,7 @@ func TestChildLeaseClaimRollsBackAndFencesExpiredAttempt(t *testing.T) {
 	if current.Attempt != task.Attempt+1 {
 		t.Fatal("replacement did not acquire a new fence")
 	}
-	if err = oldStore.AppendEvents(oldContext, first.ChildSessionID, fixtureEvent("stale")); !errors.Is(err, bt.ErrLeaseLost) {
+	if err = appendEvent(oldContext); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("stale append: %v", err)
 	}
 	if err = s.CheckpointsForAttempt().Set(oldContext, first.ID+"/checkpoint", []byte("stale")); !errors.Is(err, bt.ErrLeaseLost) {
@@ -92,7 +83,7 @@ func TestChildLeaseClaimRollsBackAndFencesExpiredAttempt(t *testing.T) {
 	if err = s.CheckEffect(oldContext); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("stale effect: %v", err)
 	}
-	if countRows(t, s.store, "eino_session_events") != 1 {
+	if events() != 1 {
 		t.Fatal("stale attempt wrote a session event")
 	}
 	if _, ok, err := s.store.Get(context.Background(), first.ID+"/checkpoint"); err != nil || ok {
@@ -183,16 +174,14 @@ func TestLateWritesAndFailedAttemptPreserveSafeCheckpoint(t *testing.T) {
 	if err := (checkpointDispatcher{service: s}).Delete(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	child, err := s.SessionStoreForAttempt(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	appendEvent, events := fixtureAttemptEvents(t, s, ctx)
+	var err error
 	state.mu.Lock()
 	state.joined = true
 	state.ready = true
 	state.failed = true
 	state.mu.Unlock()
-	if err = child.AppendEvents(ctx, submitted.ChildSessionID, fixtureEvent("late")); !errors.Is(err, bt.ErrLeaseLost) {
+	if err = appendEvent(ctx); !errors.Is(err, bt.ErrLeaseLost) || events() != 0 {
 		t.Fatalf("append after join: %v", err)
 	}
 	if err = s.CheckEffect(ctx); !errors.Is(err, bt.ErrLeaseLost) {

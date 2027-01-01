@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
@@ -95,6 +97,31 @@ func newBackgroundPermissionFixture(t *testing.T, configure ...func(*backgroundH
 func (f *backgroundPermissionFixture) actor() harness.TaskActor {
 	return harness.TaskActor{OwnerID: f.authority.owner, SessionID: f.binding.ParentSessionID}
 }
+
+// A completed worker must have both an admitted role and a final ADK
+// response. Let the real completion transaction stage the role context.
+func (f *backgroundPermissionFixture) finishModel(t *testing.T) {
+	t.Helper()
+	controller, err := agents.NewController(f.store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := agents.Invocation{ID: f.binding.RoleID(), RootID: f.binding.RootBudgetID, Depth: f.spec.Depth, Spec: *f.spec.Role}
+	if err = controller.Register(t.Context(), role, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := sessiondb.New(f.store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := nativeHistory(t, svc, engineOwner(t, f.store, f.binding.ChildSessionID))
+	for _, part := range []struct{ author, role, text string }{{"user", "user", f.spec.Input[0].Text}, {"lead", "model", "worker finished"}} {
+		if err = svc.AppendEvent(t.Context(), history, nativeText(t.Context(), f.binding.TaskID, part.author, part.role, part.text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func (f *backgroundPermissionFixture) fence(ctx context.Context, tx *sql.Tx, scope background.TaskScope, allowStopping bool) error {
 	if scope.Binding != f.binding {
 		return harness.ErrTaskOriginConflict
@@ -268,6 +295,9 @@ func TestBackgroundPermissionParallelNativeTargetsAndOneUseGrants(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		if target.Decision != decision {
+			t.Fatalf("ADK confirmation %q does not match the admitted grant %q", target.Decision, decision)
+		}
 		if _, err = old.ResolvePermission(ctx, p, f.intents[i], target.GrantID); !errors.Is(err, bt.ErrLeaseLost) {
 			t.Fatal("old attempt authorized", err)
 		}
@@ -293,6 +323,7 @@ func TestBackgroundPermissionParallelNativeTargetsAndOneUseGrants(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.finishModel(t)
 	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}

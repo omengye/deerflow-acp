@@ -7,6 +7,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Write-Warning 'Deprecated entry point: use scripts/build-go-acp-portable.ps1. This wrapper builds only the Eino Go ACP package.'
+Write-Warning 'Deprecated entry point: use scripts/build-go-acp-portable.ps1. This wrapper builds only the ADK Go ACP package.'
 & (Join-Path $PSScriptRoot 'build-go-acp-portable.ps1') `
     -Configuration $Configuration -OutputDirectory $OutputDirectory -CreateZip:(-not $SkipZip)

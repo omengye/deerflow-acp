@@ -52,7 +52,7 @@ error. SQLite uses the runtime's immediate transaction configuration.
    user is deciding.
 5. **Build native targets.** `ExecutionResumeBindingsTx` validates the manifest
    again and requires a fresh ready answer for every pending target. The
-   trusted engine adapter builds Eino resume parameters from these bindings.
+   trusted engine adapter builds ADK confirmation responses from these bindings.
 6. **Dispatch or deny.** `ValidatePermissionGrantTx` is a read-only decision
    lookup for the engine broker. The `tool_execute` transaction must call
    `ConsumePermissionGrantTx`, start the receipt, and persist its event before
@@ -74,14 +74,10 @@ the coordinator's active attempt, then uses the end-attempt path.
 
 The manifest stores the checkpoint digest, exact accepted-input digest, pinned
 session configuration digest, native session head, receipt frontier, business
-event cursor, and every outstanding native interrupt binding. The native head
-is the `eino_session_events.seq`, event ID, and payload digest of the last
-event other than `x.resume.request_started`. That marker only records intent.
-If the next write fails before `session.status_running`, no resumed agent has
-run and the original checkpoint can still be retried. The native head is
-separate from `harness_events.sequence`. Broker bookkeeping goes to private
-execution audit rows so collecting a permission answer does not invalidate the
-business cursor.
+event cursor, and every outstanding native interrupt binding. The ADK checkpoint
+binds the native session generation, invocation and event history. This
+identity is independent of the business cursor in `harness_events`. Broker
+audit records do not alter the model-facing conversation.
 
 Native session writes can precede checkpoint promotion in separate transactions.
 This implementation makes final promotion atomic; it does not claim all native
@@ -235,13 +231,10 @@ continuations retain their run association. This preserves the private parent
 identity even when an ancestor queries the same task result.
 
 New-run dispatch also restores v5 private parents owned by the root foreground
-session. Public Eino `AfterAgent` middleware stages role-local messages through
-the trusted broker; completion/checkpoint transactions publish revisions in
-`harness_role_contexts`. Failure discards staging. Startup recovery discards
-uncommitted foreground stages while retaining committed revisions. A private
-continuation pins the original role identity, conversation, catalog and root
-budget. It runs without a root native SessionStore; resume uses its own native
-checkpoint. New tool calls still need fresh approval.
+session. Each role runs with a private ADK session. A continuation pins
+the role, conversation, catalog, native history and root budget. The host
+validates the stored reference before accepting a result. A child cannot
+replace the parent's native session or reuse a prior approval.
 
 Continuation source v1 remains supported; v2 identifies a direct private parent
 and v3 identifies a derived `role_result`. Private completion atomically commits

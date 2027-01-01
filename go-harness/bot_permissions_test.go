@@ -42,7 +42,7 @@ func bindTestBotChannel(t *testing.T, c *Client, workspace, mode string, revisio
 // The engineFunc fixture omits the durable admission and resume checks. Use
 // the production engine with only the model replaced by a loopback fixture.
 func TestBotChannelDurableApprovalMatrix(t *testing.T) {
-	runBotChannelMatrix(t, EngineEino)
+	runBotChannelMatrix(t, "")
 }
 
 func TestBuiltinEngineBotChannelMatrix(t *testing.T) {

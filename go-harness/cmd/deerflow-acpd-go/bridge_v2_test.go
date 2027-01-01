@@ -355,7 +355,7 @@ func (c *bridgeV2Client) assertUpdateSession(t *testing.T, start int, sessionID 
 }
 
 // This is an optional cross-language test. Set DEERFLOW_TEST_BRIDGE to a built
-// native Rust binary; the test still launches the real Go daemon and Eino model
+// native Rust binary; the test still launches the real Go daemon and ADK model
 // adapter, using only a local model fixture.
 func TestExistingRustBridgeV2RuntimeStatus(t *testing.T) {
 	bridge := os.Getenv("DEERFLOW_TEST_BRIDGE")

@@ -52,7 +52,7 @@ func openEngineTest(t *testing.T, cfg Config) *Client {
 }
 
 func TestBuiltinEngineReopen(t *testing.T) {
-	for _, engine := range []string{EngineADK, EngineEino} {
+	for _, engine := range []string{EngineADK} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			cfg, calls := engineTestConfig(t, func(n int, body string) (string, string) {
@@ -81,10 +81,7 @@ func TestBuiltinEngineReopen(t *testing.T) {
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}
-			cfg.NewSessionEngine = EngineEino
-			if engine == EngineEino {
-				cfg.NewSessionEngine = EngineADK
-			}
+			cfg.NewSessionEngine = ""
 			c = openEngineTest(t, cfg)
 			if _, err = c.LoadSession(ctx, sess.ID, cwd, false, nil); err != nil {
 				t.Fatal(err)
@@ -167,7 +164,7 @@ func TestBuiltinEngineResumeRejectsDrift(t *testing.T) {
 }
 
 func TestBuiltinEngineApprovalReopen(t *testing.T) {
-	for _, engine := range []string{EngineADK, EngineEino} {
+	for _, engine := range []string{EngineADK} {
 		for _, choice := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce} {
 			t.Run(engine+"/"+string(choice), func(t *testing.T) {
 				ctx := t.Context()
@@ -201,7 +198,7 @@ func TestBuiltinEngineApprovalReopen(t *testing.T) {
 				if err = c.Close(); err != nil {
 					t.Fatal(err)
 				}
-				cfg.NewSessionEngine = EngineEino
+				cfg.NewSessionEngine = ""
 				c = openEngineTest(t, cfg)
 				if _, err = c.LoadSession(ctx, sess.ID, cwd, false, nil); err != nil {
 					t.Fatal(err)
@@ -259,72 +256,23 @@ func TestBuiltinEngineApprovalReopen(t *testing.T) {
 	}
 }
 
-func TestBuiltinEngineImport(t *testing.T) {
-	ctx := t.Context()
-	cfg, calls := engineTestConfig(t, func(n int, body string) (string, string) {
-		if n == 2 && (strings.Count(body, "OLD_TURN") != 1 || strings.Count(body, "OLD_ANSWER") != 1 || strings.Count(body, "ADK_TURN") != 1) {
-			t.Error("legacy history omitted or duplicated")
-		}
-		return `{"role":"assistant","content":"OLD_ANSWER"}`, "stop"
-	})
-	cfg.NewSessionEngine = EngineEino
+func TestBuiltinEngineRejectsRetiredOwner(t *testing.T) {
+	cfg, calls := engineTestConfig(t, func(int, string) (string, string) { t.Error("unexpected provider call"); return "", "" })
+	cfg.NewSessionEngine = "eino"
+	if c, err := Open(t.Context(), cfg); c != nil || !errors.Is(err, harness.ErrInvalidInput) || calls.Load() != 0 {
+		t.Fatalf("retired engine accepted: %v", err)
+	}
+	cfg.NewSessionEngine = ""
 	c := openEngineTest(t, cfg)
-	defer func() { c.Close() }()
-	cwd := t.TempDir()
-	s, err := c.NewSession(ctx, cwd)
+	x, err := c.NewSession(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(prompt string) {
-		t.Helper()
-		res, err := c.Run(ctx, s.ID, []harness.Content{{Type: "text", Text: prompt}}, nil, nil)
-		if err != nil || res.StopReason != "end_turn" {
-			t.Fatalf("run=%+v err=%v", res, err)
-		}
+	owner, err := c.service.Store.SessionEngine(t.Context(), x.ID)
+	if err != nil || owner.Engine != EngineADK {
+		t.Fatalf("default owner=%v err=%v", owner, err)
 	}
-	run("OLD_TURN")
-	before, err := c.InspectEngineMigration(ctx)
-	if err != nil || before.EinoSessions != 1 || before.ADKSessions != 0 || before.CanRetireEino || !before.CanUseEinoOnly {
-		t.Fatalf("before=%+v err=%v", before, err)
-	}
-	head, err := c.ConversationHead(ctx, s.ID)
-	if err != nil || head == "" {
-		t.Fatalf("head=%q err=%v", head, err)
-	}
-	if err = c.MigrateConversationToADK(ctx, s.ID, head); !errors.Is(err, harness.ErrPermissionDenied) {
-		t.Fatalf("closed gate %v", err)
-	}
-	reopen := func(engine string) {
-		t.Helper()
-		if err := c.Close(); err != nil {
-			t.Fatal(err)
-		}
-		cfg.NewSessionEngine = engine
-		c = openEngineTest(t, cfg)
-		if _, err := c.LoadSession(ctx, s.ID, cwd, false, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reopen(EngineADK)
-	if err = c.MigrateConversationToADK(ctx, s.ID, "stale"); !errors.Is(err, harness.ErrExecutionConflict) {
-		t.Fatalf("stale head %v", err)
-	}
-	for range 2 {
-		if err = c.MigrateConversationToADK(ctx, s.ID, head); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reopen(EngineEino)
-	after, err := c.InspectEngineMigration(ctx)
-	if err != nil || after.EinoSessions != 0 || after.ADKSessions != 1 || after.ImportedSessions != 1 || after.CanUseEinoOnly || after.RollbackCandidates != 1 {
-		t.Fatalf("import=%+v err=%v", after, err)
-	}
-	run("ADK_TURN")
-	after, err = c.InspectEngineMigration(ctx)
-	if err != nil || after.InvalidBindings != 0 || after.RollbackCandidates != 0 || after.CanUseEinoOnly {
-		t.Fatalf("advanced=%+v err=%v", after, err)
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("unexpected replay count %d", calls.Load())
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

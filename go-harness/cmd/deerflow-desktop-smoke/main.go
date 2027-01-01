@@ -304,7 +304,7 @@ func main() {
 	var packagePath, cache, python, newSessionEngine string
 	var fixture, legacy, rateLimitOnly, userInputOnly, mcpOnly, approvalOnly bool
 	flag.StringVar(&packagePath, "package", "", "fresh extracted Windows Go desktop package")
-	flag.StringVar(&newSessionEngine, "new-session-engine", "", "engine for new isolated sessions (eino or adk, default uses daemon settings)")
+	flag.StringVar(&newSessionEngine, "new-session-engine", "", "engine for new isolated sessions (adk, default uses daemon settings)")
 	// The fixture intentionally has no Git on PATH. Keep its ordinary chat
 	// workspace outside the source checkout so it cannot inherit repository refs.
 	flag.StringVar(&cache, "cache", filepath.Join(os.TempDir(), "deerflow-desktop-smoke"), "isolated output root; must not be inside the supplied package")
@@ -316,8 +316,8 @@ func main() {
 	flag.BoolVar(&approvalOnly, "approval-only", false, "verify Ask, Auto and Full Access using an isolated workspace and vault")
 	flag.StringVar(&python, "python", "", "optional operator-selected python.exe for pinned skill execution smoke; never installed or bundled")
 	flag.Parse()
-	if newSessionEngine != "" && newSessionEngine != "adk" && newSessionEngine != "eino" {
-		fmt.Fprintln(os.Stderr, "--new-session-engine must be eino or adk")
+	if newSessionEngine != "" && newSessionEngine != "adk" {
+		fmt.Fprintln(os.Stderr, "--new-session-engine must be adk")
 		os.Exit(2)
 	}
 	focused := 0

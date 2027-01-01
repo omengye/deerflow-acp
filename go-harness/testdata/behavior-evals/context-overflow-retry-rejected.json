@@ -1,0 +1,67 @@
+{
+  "name": "context-overflow-retry-rejected",
+  "category": "context",
+  "description": "An overflow after compaction must end the turn without another summary or retry.",
+  "compaction": {
+    "enabled": true,
+    "contextMessages": 1000,
+    "contextTokens": 1000000,
+    "keepRecentMessages": 1
+  },
+  "tools": [],
+  "model": [
+    {
+      "text": "first answer"
+    },
+    {
+      "text": "second answer"
+    },
+    {
+      "error": {
+        "status": 400,
+        "code": "context_length_exceeded",
+        "message": "This model's maximum context length is 128000 tokens"
+      }
+    },
+    {
+      "error": {
+        "status": 400,
+        "code": "context_length_exceeded",
+        "message": "This model's maximum context length is 128000 tokens"
+      },
+      "expectInput": {
+        "contains": [
+          "<conversation_summary>",
+          "third request"
+        ],
+        "absent": [
+          "first request"
+        ]
+      }
+    }
+  ],
+  "turns": [
+    {
+      "prompt": "first request",
+      "expect": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "prompt": "second request",
+      "expect": {
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "prompt": "third request",
+      "expect": {
+        "error": "model context limit"
+      }
+    }
+  ],
+  "expect": {
+    "modelCalls": 4,
+    "summaries": 1
+  }
+}

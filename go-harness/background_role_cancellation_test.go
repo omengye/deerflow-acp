@@ -14,7 +14,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-// Real Eino checkpoints must let a stopped inner role unwind without approving
+// Real ADK checkpoints must let a stopped inner role unwind without approving
 // its pending write, while preserving the enclosing native background attempt.
 func TestSDKTaskTreeNativePausedRoleCancellationAcrossRestart(t *testing.T) {
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

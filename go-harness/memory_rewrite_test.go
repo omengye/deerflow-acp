@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"google.golang.org/genai"
 )
 
 type rewriteStub struct {
@@ -17,17 +17,17 @@ type rewriteStub struct {
 	stopped chan bool
 }
 
-func (m *rewriteStub) Generate(ctx context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+func (m *rewriteStub) Generate(ctx context.Context, req provider.TextRequest) (provider.TextResult, error) {
+	if req.MaxOutputTokens != 64 || req.System == "" || req.User == "" || req.JSONSchema != nil {
+		panic("unexpected memory rewrite request")
+	}
 	m.calls.Add(1)
 	if m.wait {
 		<-ctx.Done()
 		m.stopped <- true
-		return nil, ctx.Err()
+		return provider.TextResult{}, ctx.Err()
 	}
-	return schema.AssistantMessage("deployment tooling", nil), nil
-}
-func (m *rewriteStub) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	panic("not called")
+	return provider.TextResult{Text: "deployment tooling", Finish: genai.FinishReasonStop}, nil
 }
 func TestRewriteSlowSuccessPausesAndRecovers(t *testing.T) {
 	key := t.Name()

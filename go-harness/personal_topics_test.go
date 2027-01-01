@@ -38,7 +38,7 @@ func TestPersonalHomeTopicModelIsolation(t *testing.T) {
 		wire := string(body)
 		first := string(req.Messages[0].Content)
 		switch {
-		case strings.Contains(first, "tasked with summarizing conversations") || strings.Contains(first, "负责总结对话"):
+		case req.Messages[0].Role == "system" && strings.Contains(first, "Write a compact factual handoff for continuing this conversation"):
 			summaries.Add(1)
 			skillToolResponse(w, req.Stream, "", "", "summary-marker-7291")
 		case strings.Contains(wire, "fresh-topic-4812"):

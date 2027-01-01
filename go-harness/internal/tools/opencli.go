@@ -16,7 +16,7 @@ import (
 )
 
 type opencliInput struct {
-	Description string   `json:"description" jsonschema:"description=Brief reason for invoking OpenCLI"`
+	Description string   `json:"description,omitempty" jsonschema:"description=Brief reason for invoking OpenCLI"`
 	Site        string   `json:"site,omitempty" jsonschema:"description=Host-allowlisted adapter/site. Omit for top-level list, help, doctor or version"`
 	Command     string   `json:"command" jsonschema:"description=Adapter action, help or --help. Without site only list/help/doctor/version and their help/version flags are supported"`
 	Arguments   []string `json:"arguments,omitempty" jsonschema:"description=Literal CLI arguments; never provide a shell command string"`

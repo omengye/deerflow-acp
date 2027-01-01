@@ -367,15 +367,14 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 	if err = checkRunEngineTx(ctx, tx, binding.ParentSessionID, binding.OriginRunID); err != nil {
 		return err
 	}
-	// Descendants inherit the parent's engine, including after a restart
-	// with a different default. Pre-catalog jobs keep their original executor.
+	// Descendants inherit the persisted parent binding. A pre-catalog
+	// request cannot reconstruct an ADK role and must not create a child.
 	parent, err := RunEngineTx(ctx, tx, binding.OriginRunID)
 	if err != nil {
 		return err
 	}
-	workerEngine := parent.Engine
-	if spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
-		workerEngine = EngineEino
+	if parent.Engine != EngineADK || spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
+		return ErrADKUpgradeRequired
 	}
 	child := spec.Parent
 	child.ReasoningEffort = "" // Role recipes, not the root selector, own child tuning.
@@ -394,7 +393,7 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		if e != nil {
 			return e
 		}
-		if childEngine.Engine != workerEngine {
+		if childEngine.Engine != parent.Engine {
 			return harness.ErrTaskOriginConflict
 		}
 		if childCWD != child.CWD || childModel != child.Model || childMode != child.Mode || childApproval != child.ApprovalMode || childSubagents != child.Subagents || childVersion != child.ConfigVersion {
@@ -411,7 +410,7 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, child.ID, child.CWD, child.Title, child.Mode, child.Model, child.CreatedAt.Format(time.RFC3339Nano), child.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
-		if _, err = s.store.createEngineTx(ctx, tx, child.ID, workerEngine, 0); err != nil {
+		if _, err = s.store.createEngineTx(ctx, tx, child.ID, parent.Engine, 0); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_session_configs(session_id,approval_mode,subagents,version,max_run_tokens,max_run_model_calls,max_run_tool_calls) VALUES(?,?,?,?,?,?,?)`, child.ID, child.ApprovalMode, child.Subagents, child.ConfigVersion, child.MaxRunTokens, child.MaxRunModelCalls, child.MaxRunToolCalls); err != nil {
@@ -616,11 +615,12 @@ func (s *BackgroundExecutionStore) Load(ctx context.Context, binding background.
 		if err != nil {
 			return harness.RunRequest{}, spec, err
 		}
-		if owner.Engine == EngineADK {
-			input, err = adkNotificationInput(input)
-			if err != nil {
-				return harness.RunRequest{}, spec, err
-			}
+		if owner.Engine != EngineADK {
+			return harness.RunRequest{}, spec, ErrADKUpgradeRequired
+		}
+		input, err = adkNotificationInput(input)
+		if err != nil {
+			return harness.RunRequest{}, spec, err
 		}
 	}
 	return harness.RunRequest{Session: child, RunID: binding.TaskID, InputID: backgroundInputID(binding), RootBudgetID: binding.RootBudgetID, Input: input}, spec, nil
@@ -691,8 +691,8 @@ func (s *BackgroundExecutionStore) BeforeAttemptTx(ctx context.Context, tx *sql.
 	if err != nil {
 		return err
 	}
-	if child.Engine != EngineEino && child.Engine != EngineADK {
-		return harness.ErrTaskOriginConflict
+	if child.Engine != EngineADK {
+		return ErrADKUpgradeRequired
 	}
 	if err = backgroundReceiptFrontier(ctx, tx, scope, false); err != nil {
 		return err

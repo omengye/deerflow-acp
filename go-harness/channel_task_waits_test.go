@@ -15,7 +15,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 )
 
-// The real channel worker and Eino runtime share a temporary database. The
+// The real channel worker and ADK runtime share a temporary database. The
 // provider, channel transport and write target are local test fixtures.
 func TestWeChatTaskWaitFinishesOnceWithEitherOwner(t *testing.T) {
 	testChannelTaskWaitFinishesOnce(t, "wechat", []string{"wechat", "desktop", "restart", "permission_changed"})

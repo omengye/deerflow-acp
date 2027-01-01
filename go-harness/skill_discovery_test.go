@@ -23,7 +23,7 @@ type discoveryProvider struct {
 	generated        chan []harness.SkillGenerationEvidence
 }
 
-// Real foreground Eino loops use the skill tool. Independent tool-free model
+// Real foreground ADK loops use the skill tool. Independent tool-free model
 // routes exercise the production generation, moderation and evaluation budget.
 func skillDiscoveryFixture(t *testing.T) (string, Config, *discoveryProvider) {
 	t.Helper()

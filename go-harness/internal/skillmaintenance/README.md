@@ -55,7 +55,7 @@ conversation budget. Source authorization is checked before exposing job data.
 
 ## Model adapters and generation host
 
-`internal/engine/eino/skill_generation.go` generates a complete, text-only
+`internal/engine/host/skill_generation.go` generates a complete, text-only
 candidate from pinned input and bounded evidence. It requires the maintenance
 broker and rejects changed target/base, malformed/duplicate JSON fields,
 incomplete output and tool calls. It has no publication or filesystem API.
@@ -68,7 +68,7 @@ content and variant results survive retries. Missing trusted evidence waits as
 Successful validation enters automatic adoption, observation and withdrawal.
 The legacy storage state `pending_review` does not request human approval. See [behavior contract](../skills/evolution/behavior.md).
 
-The existing Eino security/quality reviewer recognizes the same broker. All
+The host security/quality reviewer recognizes the same broker. All
 content stages and behavior calls commit reservations and settle receipts at the provider boundary.
 Skill model constructors disable provider SDK retries; retry decisions belong
 to the durable job. OpenAI-compatible HTTP failure fixtures verify this.

@@ -54,7 +54,7 @@ type Callbacks struct {
 	// session/prompt. A failure prevents remote dispatch.
 	PromptReady func(context.Context, string) error
 	// RegisterCompletion receives an acknowledgement callback after the remote
-	// prompt succeeds. The Eino host calls it only after its terminal receipt
+	// prompt succeeds. The ADK host calls it only after its terminal receipt
 	// has committed; a direct caller may call it after recording its own result.
 	RegisterCompletion func(func(context.Context) error)
 	// Update receives the complete ACP update. The caller must validate resource

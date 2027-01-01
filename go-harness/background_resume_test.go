@@ -18,7 +18,7 @@ import (
 )
 
 func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) {
-	runBackgroundDrainReopen(t, EngineEino, false)
+	runBackgroundDrainReopen(t, "", false)
 }
 
 func TestBuiltinEngineBackgroundDrainReopen(t *testing.T) {
@@ -204,23 +204,21 @@ func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
 		t.Fatal(err)
 	}
 	task, err = client.BackgroundTask(ctx, session.ID, task.ID)
-	if engine == EngineADK {
-		if err != nil {
-			t.Fatal(err)
-		}
-		var held int64
-		var data []byte
-		if err := client.store.DB().QueryRowContext(ctx, `SELECT held_tokens,usage_json FROM budget_reservations WHERE member_id=? AND kind='model' AND state='settled' ORDER BY rowid DESC LIMIT 1`, task.ID).Scan(&held, &data); err != nil {
-			t.Fatal(err)
-		}
-		var usage harness.Usage
-		if json.Unmarshal(data, &usage) != nil || !usage.Estimated || held <= 0 || usage.TotalTokens < held {
-			t.Fatalf("interrupted model was not conservatively settled: held=%d usage=%+v", held, usage)
-		}
-		before, err := client.budgets.Snapshot(ctx, result.Execution.RunID)
-		if err != nil || before.HeldTokens != 0 || before.ModelCalls != 4 || before.ToolCalls != 2 {
-			t.Fatalf("drain budget=%+v err=%v", before, err)
-		}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held int64
+	var data []byte
+	if err := client.store.DB().QueryRowContext(ctx, `SELECT held_tokens,usage_json FROM budget_reservations WHERE member_id=? AND kind='model' AND state='settled' ORDER BY rowid DESC LIMIT 1`, task.ID).Scan(&held, &data); err != nil {
+		t.Fatal(err)
+	}
+	var usage harness.Usage
+	if json.Unmarshal(data, &usage) != nil || !usage.Estimated || held <= 0 || usage.TotalTokens < held {
+		t.Fatalf("interrupted model was not conservatively settled: held=%d usage=%+v", held, usage)
+	}
+	before, err := client.budgets.Snapshot(ctx, result.Execution.RunID)
+	if err != nil || before.HeldTokens != 0 || before.ModelCalls != 4 || before.ToolCalls != 2 {
+		t.Fatalf("drain budget=%+v err=%v", before, err)
 	}
 	if partial {
 		if task.Status != "failed" || task.Attempt != 2 {
@@ -281,7 +279,7 @@ func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
 	if err != nil || snapshot.ToolCalls != 2 || snapshot.HeldTokens != 0 || snapshot.BlockedReason != "" || parentCalls.Load() != 2 || childCalls.Load() != 3 {
 		t.Fatalf("budget=%+v parentCalls=%d childCalls=%d err=%v", snapshot, parentCalls.Load(), childCalls.Load(), err)
 	}
-	if engine == EngineADK && snapshot.ModelCalls != 5 {
+	if snapshot.ModelCalls != 5 {
 		t.Fatalf("explicit recovery must pay for its new model call: %+v", snapshot)
 	}
 	if _, err := client.ResumeBackgroundTask(ctx, session.ID, task.ID, version); !errors.Is(err, harness.ErrExecutionConflict) {

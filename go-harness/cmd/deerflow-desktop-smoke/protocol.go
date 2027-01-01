@@ -388,16 +388,9 @@ func messageText(m obj) string {
 	return b.String()
 }
 
-// Read a model tool response from the OpenAI wire request. ADK serializes
-// the FunctionResponse map with either a result string or an error string.
-// ACP and Waku messages keep their independent native assertions.
-func (s *smoke) toolResultText(m obj) string {
-	if s.newSessionEngine != "adk" {
-		return messageText(m)
-	}
-	return adkToolText(m, "result")
-}
-
+// Read the OpenAI wire request made after a tool call. Ordinary ADK tools
+// use a single result or error string. Trusted host tools can return their
+// native JSON object directly. ACP and Waku checks remain independent.
 func adkToolText(m obj, field string) string {
 	need(m["role"] == "tool" && str(m["tool_call_id"]) != "", "missing model tool identity")
 	var response obj
@@ -405,4 +398,31 @@ func adkToolText(m obj, field string) string {
 	result, ok := response[field].(string)
 	need(ok && len(response) == 1, "expected ADK text %s for %v", field, m["tool_call_id"])
 	return result
+}
+
+func hostToolResult(m obj, name string) string {
+	need(m["role"] == "tool" && str(m["tool_call_id"]) != "", "missing model tool identity")
+	text := messageText(m)
+	var result obj
+	must(json.Unmarshal([]byte(text), &result))
+	_, failed := result["error"]
+	_, wrapped := result["result"]
+	need(!failed && !wrapped, "unexpected %s response envelope", name)
+	var valid bool
+	switch name {
+	case "read_file":
+		_, valid = result["content"].(string)
+	case "write_file":
+		valid = result["written"] == true
+	case "execute":
+		stdout, ok := result["stdout"].(obj)
+		_, valid = stdout["text"].(string)
+		valid = valid && ok && result["state"] == "completed"
+	case "schedule_manage":
+		_, valid = result["spec"].(obj)
+	case "skill_run":
+		_, valid = result["execution_checked"].(bool)
+	}
+	need(valid, "expected structured %s response for %v", name, m["tool_call_id"])
+	return text
 }

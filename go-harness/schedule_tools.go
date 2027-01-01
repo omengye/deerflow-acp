@@ -10,7 +10,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/automation"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
@@ -79,10 +79,10 @@ func (c *Client) scheduleTools(ctx context.Context, req harness.RunRequest) ([]h
 
 func (t *scheduleTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 func (t *scheduleTool) authorize(ctx context.Context, full bool) error {
-	if einoengine.IsDelegatedToolContext(ctx) {
+	if hostengine.IsDelegatedToolContext(ctx) {
 		return harness.ErrPermissionDenied
 	}
-	if _, active, err := einoengine.CurrentRole(ctx); err != nil || active {
+	if _, active, err := hostengine.CurrentRole(ctx); err != nil || active {
 		return harness.ErrPermissionDenied
 	}
 	actor, ok := hr.TaskActorFromContext(ctx)

@@ -5,31 +5,40 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/genai"
 )
 
-type branchAgent struct{ input []*schema.Message }
+type branchModel struct{ input []string }
 
-func (*branchAgent) Name(context.Context) string        { return "branch-fixture" }
-func (*branchAgent) Description(context.Context) string { return "branch fixture" }
-func (a *branchAgent) Run(_ context.Context, input *adk.AgentInput, _ ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	a.input = append([]*schema.Message(nil), input.Messages...)
-	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
-	go func() {
-		defer gen.Close()
-		gen.Send(&adk.AgentEvent{AgentName: "branch-fixture", Output: &adk.AgentOutput{MessageOutput: &adk.MessageVariant{Message: schema.AssistantMessage("answer", nil), Role: schema.Assistant}}})
-	}()
-	return iter
+func (*branchModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (*branchModel) Name() string                     { return "fixture" }
+func (m *branchModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if p.Text != "" {
+					m.input = append(m.input, p.Text)
+				}
+			}
+		}
+		yield(&model.LLMResponse{Content: genai.NewContentFromText("answer", genai.RoleModel), TurnComplete: true, FinishReason: genai.FinishReasonStop}, nil)
+	}
 }
+
 func branchFixture(t *testing.T) (context.Context, *sqlite.Store, *Service, harness.Session) {
 	t.Helper()
 	ctx := context.Background()
@@ -42,6 +51,7 @@ func branchFixture(t *testing.T) (context.Context, *sqlite.Store, *Service, harn
 	if err != nil {
 		t.Fatal(err)
 	}
+	enableADK(t, store)
 	service := NewService(store, nil, "fixture")
 	x, err := service.NewSession(ctx, "owner", t.TempDir())
 	if err != nil {
@@ -49,21 +59,30 @@ func branchFixture(t *testing.T) (context.Context, *sqlite.Store, *Service, harn
 	}
 	return ctx, native, service, x
 }
-func branchTurn(t *testing.T, ctx context.Context, native *sqlite.Store, s *Service, x harness.Session, text string) *branchAgent {
+func branchTurn(t *testing.T, ctx context.Context, native *sqlite.Store, s *Service, x harness.Session, text string) *branchModel {
 	t.Helper()
 	req := harness.RunRequest{Session: x, RunID: NewID(), InputID: NewID(), Input: []harness.Content{{Type: "text", Text: text}}}
 	if err := s.Store.BeginRun(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	agent := &branchAgent{}
-	iter := adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent, SessionID: x.ID, SessionStore: native}).Query(ctx, text)
-	for {
-		event, ok := iter.Next()
-		if !ok {
-			break
-		}
-		if event.Err != nil {
-			t.Fatal(event.Err)
+
+	probe := &branchModel{}
+	lead, err := llmagent.New(llmagent.Config{Name: "lead", Model: probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := sessiondb.New(native.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := engineOwner(t, s.Store, x.ID)
+	r, err := runner.New(runner.Config{AppName: binding.AppName, SessionService: sessions, Agent: lead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range r.Run(ctx, binding.UserID, binding.NativeSessionID, genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 	if _, err := s.Store.Append(ctx, harness.RunEvent{SessionID: x.ID, RunID: req.RunID, Kind: "text_delta", Text: "answer"}); err != nil {
@@ -72,7 +91,7 @@ func branchTurn(t *testing.T, ctx context.Context, native *sqlite.Store, s *Serv
 	if err := s.Store.Finish(ctx, req.RunID, "end_turn", nil); err != nil {
 		t.Fatal(err)
 	}
-	return agent
+	return probe
 }
 func TestConversationForkAndRewindUseNativeHistory(t *testing.T) {
 	ctx, native, s, x := branchFixture(t)
@@ -97,7 +116,7 @@ func TestConversationForkAndRewindUseNativeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := branchTurn(t, ctx, native, s, forkSession, "fork-next")
-	if len(next.input) != 3 || next.input[0].Content != "first" || next.input[2].Content != "fork-next" {
+	if len(next.input) != 3 || next.input[0] != "first" || next.input[2] != "fork-next" {
 		t.Fatalf("fork native context: %+v", next.input)
 	}
 	sourceNext := branchTurn(t, ctx, native, s, x, "source-next")
@@ -114,7 +133,7 @@ func TestConversationForkAndRewindUseNativeHistory(t *testing.T) {
 		t.Fatalf("rewind: %+v %v", rewound, err)
 	}
 	next = branchTurn(t, ctx, native, s, x, "replacement")
-	if len(next.input) != 3 || next.input[0].Content != "first" || next.input[2].Content != "replacement" {
+	if len(next.input) != 3 || next.input[0] != "first" || next.input[2] != "replacement" {
 		t.Fatalf("rewind native context: %+v", next.input)
 	}
 	page, err := s.Store.HistoryPage(ctx, x.ID, "", 100)
@@ -168,34 +187,8 @@ func TestConversationForkAndRewindUseNativeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	next = branchTurn(t, ctx, native, s, x, "fresh")
-	if len(next.input) != 1 || next.input[0].Content != "fresh" {
+	if len(next.input) != 1 || next.input[0] != "fresh" {
 		t.Fatalf("empty rewind kept context: %+v", next.input)
-	}
-}
-
-func TestConversationCaptureBackfillsLegacyTurnsBeforeNewTurn(t *testing.T) {
-	ctx, native, s, source := branchFixture(t)
-	branchTurn(t, ctx, native, s, source, "legacy-first")
-	branchTurn(t, ctx, native, s, source, "legacy-second")
-	if _, err := native.DB().Exec(`DELETE FROM harness_conversation_turns WHERE session_id=?`, source.ID); err != nil {
-		t.Fatal(err)
-	}
-	branchTurn(t, ctx, native, s, source, "first-after-upgrade")
-	state, err := s.ConversationTurns(ctx, "owner", source.ID)
-	if err != nil || len(state.Turns) != 3 {
-		t.Fatalf("legacy turns lost after new completion: %+v %v", state, err)
-	}
-	fork, err := s.BranchConversation(ctx, "owner", ConversationBranchRequest{SessionID: source.ID, ExpectedHeadEventID: state.HeadEventID, TargetEventID: state.Turns[0].EventID, OperationID: "legacy-fork"}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := s.Load(ctx, "fork-owner", fork.SessionID, source.CWD, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next := branchTurn(t, ctx, native, s, loaded, "continue")
-	if len(next.input) != 3 || next.input[0].Content != "legacy-first" {
-		t.Fatalf("legacy turn boundary changed context: %+v", next.input)
 	}
 }
 
@@ -287,11 +280,11 @@ func TestConversationForkCopiesAssetsWithoutExecutableState(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := branchTurn(t, ctx, native, s, loaded, "continue")
-	if strings.Contains(next.input[0].Content, harness.AssetURI(ref)) || !strings.Contains(next.input[0].Content, harness.AssetURI(copied)) {
-		t.Fatalf("native reference not remapped: %s", next.input[0].Content)
+	if strings.Contains(next.input[0], harness.AssetURI(ref)) || !strings.Contains(next.input[0], harness.AssetURI(copied)) {
+		t.Fatalf("native reference not remapped: %s", next.input[0])
 	}
-	if strings.Contains(next.input[0].Content, ref.ID) || !strings.Contains(next.input[0].Content, "id="+fmt.Sprintf("%q", copied.ID)) {
-		t.Fatalf("tool output reader identity not remapped: %s", next.input[0].Content)
+	if strings.Contains(next.input[0], ref.ID) || !strings.Contains(next.input[0], "id="+fmt.Sprintf("%q", copied.ID)) {
+		t.Fatalf("tool output reader identity not remapped: %s", next.input[0])
 	}
 	chunk, err := store.ReadToolOutput(ctx, loaded, copied.ID, 0, 4096)
 	if err != nil || chunk.Text != "immutable historical tool output" {

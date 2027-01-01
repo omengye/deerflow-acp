@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ($PSBoundParameters.ContainsKey('Port')) {
-    throw "Port-based shutdown has been removed. Use -RuntimeDir to select the Eino Go daemon."
+    throw "Port-based shutdown has been removed. Use -RuntimeDir to select the ADK Go daemon."
 }
 $parameters = @{
     Action = "stop"

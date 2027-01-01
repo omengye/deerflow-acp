@@ -121,8 +121,10 @@ func connect(t *testing.T, service *hr.Service) *client {
 		}
 	}()
 	t.Cleanup(func() {
-		_ = c.agent.Close()
+		// Signal EOF before closing the reader. A synchronous Windows pipe
+		// read can block Close while the client still holds its writer.
 		_ = c.in.Close()
+		_ = c.agent.Close()
 		_ = c.out.Close()
 		select {
 		case <-c.finished:
@@ -355,7 +357,7 @@ func checkActivePromptPermission(t *testing.T, toolName string, args json.RawMes
 		if err := emit(ctx, harness.RunEvent{Kind: "tool_start", ToolCallID: "write-1", ToolName: toolName, Status: "pending", Arguments: args}); err != nil {
 			return harness.RunResult{}, err
 		}
-		// Eino may publish the pending card before the model's preceding text.
+		// ADK may publish the pending card before the model's preceding text.
 		if err := emit(ctx, harness.RunEvent{Kind: "text_delta", Text: "Preparing."}); err != nil {
 			return harness.RunResult{}, err
 		}

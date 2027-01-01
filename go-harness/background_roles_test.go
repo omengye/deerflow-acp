@@ -15,7 +15,7 @@ import (
 )
 
 func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
-	runSharedRoleLimits(t, EngineEino)
+	runSharedRoleLimits(t, "")
 }
 func TestBuiltinEngineSharedRoleLimits(t *testing.T) {
 	runSharedRoleLimits(t, EngineADK)
@@ -43,7 +43,7 @@ func runSharedRoleLimits(t *testing.T, engine string) {
 				message := map[string]any{"role": "assistant", "content": "done"}
 				finish := "stop"
 				if request.Model == "child" {
-					if engine == EngineADK && len(request.Tools) != 0 {
+					if len(request.Tools) != 0 {
 						t.Error("explicitly tool-free role inherited sibling or parent tools")
 					}
 					childCalls.Add(1)
@@ -58,15 +58,13 @@ func runSharedRoleLimits(t *testing.T, engine string) {
 						return
 					}
 				} else {
-					if engine == EngineADK {
-						var task, background bool
-						for _, t := range request.Tools {
-							task = task || t.Function.Name == "task"
-							background = background || t.Function.Name == "background_agent"
-						}
-						if !task || !background {
-							t.Errorf("missing task=%t background=%t", !task, !background)
-						}
+					var task, background bool
+					for _, t := range request.Tools {
+						task = task || t.Function.Name == "task"
+						background = background || t.Function.Name == "background_agent"
+					}
+					if !task || !background {
+						t.Errorf("missing task=%t background=%t", !task, !background)
 					}
 					hasTool := false
 					for _, m := range request.Messages {

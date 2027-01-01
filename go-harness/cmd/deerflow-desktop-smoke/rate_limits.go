@@ -145,7 +145,7 @@ func (s *smoke) runRateLimits() {
 	need(len(requests) == 5, "tool plus retried model boundary made %d total requests, expected 5", len(requests))
 	for _, request := range requests[1:] {
 		result := toolResult([]obj{request}, callID)
-		need(result != nil && !strings.Contains(s.toolResultText(result), "Tool failed:"), "retry lost completed tool result")
+		need(result != nil && !strings.Contains(hostToolResult(result, "write_file"), "Tool failed:"), "retry lost completed tool result")
 	}
 	need(read(filepath.Join(s.workspace, name)) == content, "completed write was lost")
 	evidence := s.rateLimitToolEvidence(str(object(cursor)["sessionId"]), callID)

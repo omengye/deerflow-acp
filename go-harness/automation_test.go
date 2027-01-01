@@ -244,7 +244,7 @@ func TestScheduleUpdateRunNowAndSessionReuseThroughClient(t *testing.T) {
 }
 
 func TestScheduleAutoHighRiskWaitsAndRemembersOnlyItsOwnApproval(t *testing.T) {
-	runScheduleApproval(t, EngineEino)
+	runScheduleApproval(t, "")
 }
 
 func TestBuiltinEngineScheduleApproval(t *testing.T) {

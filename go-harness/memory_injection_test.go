@@ -21,7 +21,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
-func TestEinoMemoryInjectionUsesAttachedScopeAndCurrentHead(t *testing.T) {
+func TestBuiltinADKMemoryInjectionUsesAttachedScopeAndCurrentHead(t *testing.T) {
 	var mu sync.Mutex
 	var instructions []string
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

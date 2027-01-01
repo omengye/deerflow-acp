@@ -9,8 +9,8 @@
 > migration rules. Historical descriptions of managed SQL overlays and advisory
 > import-only refresh below describe the old design and are superseded.
 
-This package provides an explicit local-source registry and an Eino
-`adk/middlewares/skill.Backend`. It uses independent `df_skill_*` tables in the
+This package provides an explicit local-source registry and a read-only
+projection for ADK's native skill toolset. It uses independent `df_skill_*` tables in the
 caller's SQLite database. It owns its source-directory handles, never the DB.
 
 ## Integration
@@ -250,7 +250,7 @@ selection and behavioral evaluation remain separate work.
 
 ## Progressive, read-only projection
 
-Eino `List` returns only name/description metadata with no body query. `Get` loads
+The registry's `List` returns only name/description metadata with no body query. `Get` loads
 and verifies only the pinned `SKILL.md`; `ReadFile` verifies the requested pinned
 support file. Source edits, reinstallation and process restarts cannot change an
 existing snapshot. The metadata/file manifests also contain no real source paths.

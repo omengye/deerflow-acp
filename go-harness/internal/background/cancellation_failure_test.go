@@ -142,10 +142,10 @@ func TestCancellationFailureDiagnosticAndLedgerRollbackTogether(t *testing.T) {
 func TestJoinedDrainCheckpointFailureSettlesRealLedger(t *testing.T) {
 	late := &budget.PersistenceError{Operation: "drain checkpoint", Err: errors.New("checkpoint storage failed")}
 	joined := errors.Join(bt.ErrDrainCheckpointUnavailable, late)
-	wrapped := &joinedDrainFailure{cause: joined}
 	var actual *budget.PersistenceError
-	if errors.Is(wrapped, bt.ErrDrainCheckpointUnavailable) || !errors.Is(wrapped, late) || !errors.As(wrapped, &actual) || actual != late {
-		t.Fatal("drain normalization lost actual persistence cause")
+	diagnostic := backgroundExecutionDiagnostic(joined)
+	if !errors.Is(diagnostic, bt.ErrDrainCheckpointUnavailable) || !errors.Is(diagnostic, late) || !errors.As(diagnostic, &actual) || actual != late {
+		t.Fatal("drain failure lost actual persistence cause")
 	}
 	s, _, _ := realLedgerFixture(t, harness.BudgetLimits{}, nil, &fixtureExecutor{run: func(context.Context, *bt.Task, *workerIO) (*outcome, error) {
 		return nil, joined
@@ -158,7 +158,7 @@ func TestJoinedDrainCheckpointFailureSettlesRealLedger(t *testing.T) {
 		t.Fatal("joined failure should commit native failed state", err)
 	}
 	got, err := s.Get(context.Background(), actor("parent"), task.ID)
-	if err != nil || got.Status != "failed" || got.BlockedReason != "" || !strings.Contains(got.Error, late.Error()) {
+	if err != nil || got.Status != "failed" || got.BlockedReason != "" || !strings.Contains(got.Error, late.Error()) || !strings.Contains(got.Error, bt.ErrDrainCheckpointUnavailable.Error()) {
 		t.Fatal("drain failure was lost or quarantined", got, err)
 	}
 	var state, outcome string

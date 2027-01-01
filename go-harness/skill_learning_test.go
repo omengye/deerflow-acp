@@ -40,11 +40,22 @@ func (e *sdkExperienceExtractor) Extract(ctx context.Context, input harness.Skil
 }
 
 func TestSkillLearningSDKNativeExecutionCapturesActualSkillAndTool(t *testing.T) {
+	testSkillLearningSDKNativeExecution(t, true)
+}
+
+func TestSkillLearningSDKNativeExecutionWithoutCountersOrOutputCap(t *testing.T) {
+	testSkillLearningSDKNativeExecution(t, false)
+}
+
+func testSkillLearningSDKNativeExecution(t *testing.T, bounded bool) {
+	t.Helper()
 	workspace, cfg := skillFixture(t)
 	if err := os.WriteFile(filepath.Join(workspace, "config.json"), []byte(`{"verified":true,"token":"PRIVATE_CONFIG_SECRET"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	var modelCalls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelCalls.Add(1)
 		var request struct {
 			Stream   bool
 			Messages []struct{ Role string }
@@ -83,6 +94,11 @@ func TestSkillLearningSDKNativeExecutionCapturesActualSkillAndTool(t *testing.T)
 	cfg.SkillLearning = &harness.SkillLearningOptions{Idle: time.Second, Policy: harness.SkillMaintenancePolicy{MaxJobSeconds: 30, Workers: 1}}
 	cfg.SkillExperienceExtractor = e
 	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 6, MaxToolCalls: 4, MaxTokens: 100000}
+	// The fixture omits usage counters. A known output cap lets the host
+	// reserve a bounded cost for each step rather than the whole budget.
+	if bounded {
+		cfg.ModelOutputLimits = fixtureModelOutputLimits(4096, "fixture")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	c, err := Open(ctx, cfg)
@@ -101,11 +117,26 @@ func TestSkillLearningSDKNativeExecutionCapturesActualSkillAndTool(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "Use research and inspect config.json"}}, nil, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+	var usage []harness.Usage
+	result, err := c.Run(ctx, x.ID, []harness.Content{{Type: "text", Text: "Use research and inspect config.json"}}, func(_ context.Context, event harness.RunEvent) error {
+		if event.Kind == "usage" && event.Usage != nil {
+			usage = append(usage, *event.Usage)
+		}
+		return nil
+	}, func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 		return harness.AllowOnce, nil
 	})
 	if err != nil || result.Execution == nil || result.Execution.Status != harness.ExecutionCompleted {
 		t.Fatal(result, err)
+	}
+	if !bounded {
+		var blocked string
+		err := c.store.DB().QueryRowContext(ctx, "SELECT blocked_reason FROM budget_roots WHERE session_id=?", x.ID).Scan(&blocked)
+		if err != nil || blocked != "tokens" || modelCalls.Load() != 1 || len(usage) != 1 ||
+			!usage[0].Estimated || usage[0].TotalTokens != cfg.Budget.MaxTokens || e.calls.Load() != 0 {
+			t.Fatalf("unbounded model request: calls=%d usage=%+v blocked=%q extractions=%d err=%v", modelCalls.Load(), usage, blocked, e.calls.Load(), err)
+		}
+		return
 	}
 	deadline := time.Now().Add(6 * time.Second)
 	var page harness.SkillExperiencePage

@@ -53,6 +53,7 @@ func TestBackgroundTaskDeliveryAtomicCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.finishModel(t)
 	complete := func() error {
 		_, err := f.tasks.Complete(ctx, &bt.Completion{TaskID: parent.Spec.ID, ExpectedVersion: parent.Version})
 		return err

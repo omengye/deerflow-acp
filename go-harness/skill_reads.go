@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 )
@@ -19,7 +19,7 @@ func skillReadObserver(req harness.RunRequest) skills.ReadObserver {
 		if !ok {
 			return nil
 		}
-		role, active, err := einoengine.CurrentRole(ctx)
+		role, active, err := hostengine.CurrentRole(ctx)
 		if err != nil {
 			return err
 		}

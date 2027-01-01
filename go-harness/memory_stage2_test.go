@@ -11,10 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
@@ -129,11 +128,8 @@ func TestMemoryStage2QuotaSkipCannotEnqueueOnLaterPostRun(t *testing.T) {
 
 type memoryStage2ErrorModel struct{ err error }
 
-func (m memoryStage2ErrorModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
-	return nil, m.err
-}
-func (m memoryStage2ErrorModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	return nil, m.err
+func (m memoryStage2ErrorModel) Generate(context.Context, provider.TextRequest) (provider.TextResult, error) {
+	return provider.TextResult{}, m.err
 }
 
 func TestMemoryStage2PostRunPreservesCoreFailures(t *testing.T) {

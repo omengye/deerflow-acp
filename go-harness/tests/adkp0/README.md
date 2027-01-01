@@ -61,13 +61,11 @@ ADK Go v2.11.0 的一级委派通过。二级委派在中层重复请求，达�
 [长期工具组合测试](longrunning_delegation_test.go) 让每一层运行独立的 `ModeChat` Runner，父级使用 `IsLongRunning` 工具，叶子使用原生工具确认。每次投递之间关闭 SQLite 连接并重建 Runner。批准时叶工具执行一次，拒绝时零次，每一层的调用 ID 保持不变。各层只取下级完成后的文本结果。另一路加入生产 [continuation](../../internal/engine/googleadk/continuation/runner.go) 回调，逐项拒绝 8 个错配或重复的回复，并核对事件、模型请求、委派及工具计数均未增加。
 
 ```sh
-go test -mod=readonly -count=1 -v -run '^TestLongRunningDelegationSQLite
-
-[SDK 双引擎回归](../../builtin_engines_test.go) 另测实际会话归属、重启后历史、批准与拒绝、旧版本重放、账本以及导入。[迁移 RFC](../../../docs/rfc/0002-google-adk-go-migration.md) 记录业务覆盖范围和移除旧引擎的条件。P0 只证明上述场景，不能单独证明所有业务均可切换。 ./tests/adkp0
+go test -mod=readonly -count=1 -v -run '^TestLongRunningDelegationSQLite$' ./tests/adkp0
 ```
 
-这项原型独立于原始 18 项。可信结果由测试按顺序交付，未接入真实父子任务归属、权限路由、预算和事务。不能用这个结果放开线上同步委派写操作。
+原型独立于原始 18 项。[SDK 生产路径](../../adk_nested_approval_test.go)进一步绑定真实父子关系、授权路由、预算和事务，覆盖取消、拒绝、重开及多个待批叶节点。
 
-### 业务与迁移
+## 业务与迁移
 
-[SDK 双引擎回归](../../builtin_engines_test.go) 另测实际会话归属、重启后历史、批准与拒绝、旧版本重放、账本以及导入。[迁移 RFC](../../../docs/rfc/0002-google-adk-go-migration.md) 记录业务覆盖范围和移除旧引擎的条件。P0 只证明上述场景，不能单独证明所有业务均可切换。
+见[完整用例、跨版本离线转换与 P4 对照](rollout.md)和[迁移 RFC](../../../docs/rfc/0002-google-adk-go-migration.md)。

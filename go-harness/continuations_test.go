@@ -18,7 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 )
 
-// This fixture uses the public SDK and real Eino TurnLoop, with a local model
+// This fixture uses the public SDK and real ADK Runner, with a local model
 // endpoint. Continuation requests are distinguished by their accepted source,
 // never by a caller-provided prompt or by a second delegation result.
 type continuationFixture struct {

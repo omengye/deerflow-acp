@@ -345,12 +345,6 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime *w
 			returnErr = errors.Join(returnErr, executionErr)
 			result = nil
 		}
-		if cleanupErr == nil && errors.Is(returnErr, bt.ErrDrainCheckpointUnavailable) {
-			// Native Manager otherwise skips its final transaction for this
-			// sentinel. Joined execution is safe to fail and settle durably.
-			returnErr = &joinedDrainFailure{cause: returnErr}
-			result = nil
-		}
 		state.mu.Lock()
 		state.joined = cleanupErr == nil
 		state.ready = true
@@ -381,12 +375,8 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime *w
 		if v.attempt == nil || v.attempt.JoinAndClose == nil {
 			return nil, errors.New("background: attempt factory must provide cleanup ownership")
 		}
-		if v.attempt.RunADK != nil {
-			if b.ExecutorKey != subagentKey || task.Spec.ExecutorKey != subagentKey || v.attempt.Agent != nil {
-				return nil, harness.ErrInvalidInput
-			}
-		} else if b.ExecutorKey == subagentKey && (v.attempt.Agent == nil || v.attempt.Agent.Name(ctx) != b.AgentVersion) {
-			return nil, errors.New("background: rebuilt agent name does not match durable registration")
+		if (b.ExecutorKey == subagentKey) != (v.attempt.RunADK != nil) || b.ExecutorKey != task.Spec.ExecutorKey {
+			return nil, harness.ErrInvalidInput
 		}
 	}
 	if err = ctx.Err(); err != nil {
@@ -400,11 +390,10 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime *w
 		if release, ok := ctx.Value(resourceAdmissionKey{}).(func()); ok {
 			release()
 		}
-		if task.Spec.ExecutorKey == subagentKey {
-			result, returnErr = s.executeLegacy(ctx, task, runtime, v.attempt)
-		} else {
-			result, returnErr = e.inner.Execute(ctx, task, runtime)
+		if e.inner == nil {
+			return nil, harness.ErrBackgroundUnavailable
 		}
+		result, returnErr = e.inner.Execute(ctx, task, runtime)
 	}
 	if returnErr == nil && v.attempt != nil && v.attempt.StructuredReport && result != nil && result.Status == bt.StatusCompleted && result.Error == "" {
 		result.Data = []byte(harness.FormatDelegationReport(string(result.Data)))

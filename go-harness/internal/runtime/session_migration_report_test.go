@@ -42,13 +42,19 @@ PRAGMA query_only=ON;`); err != nil {
 }
 
 func TestInspectEngineMigrationGate(t *testing.T) {
-	ctx, db, s, x := branchFixture(t)
-	branchTurn(t, ctx, db, s, x, "original")
-	before, err := s.ConversationTurns(ctx, "owner", x.ID)
+
+	ctx := t.Context()
+	store, _ := newSessionTestStore(t)
+	s := NewService(store, nil, "test")
+	x, err := s.NewSession(ctx, "owner", t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	enableADK(t, s.Store)
+	original := engineRun(t, store, x)
+	if err = store.Finish(ctx, original, "end_turn", nil); err != nil {
+		t.Fatal(err)
+	}
+	enableADK(t, store)
 	inspect := func() EngineMigrationReport {
 		t.Helper()
 		r, err := s.Store.InspectEngineMigration(ctx)
@@ -60,7 +66,22 @@ func TestInspectEngineMigrationGate(t *testing.T) {
 	if r := inspect(); !r.CanUseEinoOnly || r.CanRetireEino || r.OpenLegacyRuns != 0 || r.LegacyRuns != 1 {
 		t.Fatal(r)
 	}
-	if _, err = s.MigrateConversationToADK(ctx, "owner", x.ID, before.HeadEventID); err != nil {
+
+	// Simulate the offline upgrade of a session without native messages.
+	// The new binary must inspect its bindings without loading legacy codecs.
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	next, err := store.createEngineTx(ctx, tx, x.ID, EngineADK, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO harness_adk_imports(session_id,generation,source_head,native_count,native_head,snapshot_digest) VALUES(?,?,'',0,'',?)", x.ID, next.Generation, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	if r := inspect(); r.CanUseEinoOnly || !r.CanRetireEino || r.RollbackCandidates != 1 || r.ImportedSessions != 1 || r.ADKGenerations != 1 || r.ADKSessions != 1 || r.EinoSessions != 0 {

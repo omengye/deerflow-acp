@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
 )
 
 func testStore(t testing.TB) *Store {
@@ -387,5 +390,39 @@ func TestOutboxFailureRollsBackStateAndReplay(t *testing.T) {
 	}
 	if _, err = s.Tasks().Complete(ctx, &bt.Completion{TaskID: "job", ExpectedVersion: started.Version, Data: []byte("done")}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func writeCrashSession(t *testing.T, ctx context.Context, s *Store) {
+	t.Helper()
+	service, err := sessiondb.New(s.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := service.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := session.NewEvent(ctx, "run")
+	input.Author = "user"
+	input.Content = genai.NewContentFromText("survives crash", genai.RoleUser)
+	if err = service.AppendEvent(ctx, created.Session, input); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkCrashSession(t *testing.T, ctx context.Context, s *Store) {
+	t.Helper()
+	service, err := sessiondb.New(s.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := service.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := loaded.Session.Events()
+	if events.Len() != 1 || events.At(0).InvocationID != "run" || events.At(0).Content == nil || len(events.At(0).Content.Parts) != 1 || events.At(0).Content.Parts[0].Text != "survives crash" {
+		t.Fatal("ADK session event lost on restart")
 	}
 }

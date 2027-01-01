@@ -164,7 +164,7 @@ func TestAutoChannelGeneratedScriptSequence(t *testing.T) {
 	}
 }
 
-// Actual Eino tools, separate HTTP routes, ledger, receipts and admission.
+// Actual ADK tools, separate HTTP routes, ledger, receipts and admission.
 // The mock reviewer never sees the execution prompt, history or tool schemas.
 func TestIndependentPermissionReview(t *testing.T) {
 	for _, scenario := range []string{"desktop", "channel", "feishu", "wechat", "schedule", "denied", "malformed", "ask", "full_access", "rule_ask", "rule_deny"} {

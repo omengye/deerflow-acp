@@ -349,7 +349,7 @@ func revokeExecutionGrants(ctx context.Context, tx *sql.Tx, attemptID string) er
 
 // ExecutionResumeBindingsTx provides broker-owned data to the trusted engine
 // adapter after all current targets have answers. It never accepts native IDs
-// from the client. The adapter constructs Eino ResumeParams itself.
+// from the client. The adapter constructs ADK confirmation responses itself.
 type ExecutionResumeBinding struct {
 	Interrupt       ExecutionInterruptBinding
 	Grant           PermissionGrant

@@ -206,9 +206,12 @@ func TestADKConversationBranchesPreserveOwnership(t *testing.T) {
 	}
 	first := engineOwner(t, store, x.ID)
 	native := nativeHistory(t, svc, first)
-	if err = store.SetDefaultEngine(EngineEino); err != nil {
-		t.Fatal(err)
+	if err = store.SetDefaultEngine(EngineEino); !errors.Is(err, harness.ErrInvalidInput) {
+		t.Fatalf("retired engine selection must be rejected: %v", err)
 	}
+	// Simulate a freshly opened store before SDK initialization. A fork
+	// inherits the parent identity even without a creation policy.
+	store.adkDefault.Store(false)
 	var originalRun string
 	for _, text := range []string{"one", "two"} {
 		run := engineRun(t, store, x)
@@ -293,72 +296,5 @@ func TestADKConversationBranchesPreserveOwnership(t *testing.T) {
 	check(forkOwner)
 	if engineRowCount(t, store, "SELECT count(*) FROM sessions") != 1 || engineRowCount(t, store, "SELECT count(*) FROM events") != 2 {
 		t.Fatal("orphan ADK generation")
-	}
-}
-
-func TestMigrateConversationToADK(t *testing.T) {
-	ctx, native, s, x := branchFixture(t)
-	branchTurn(t, ctx, native, s, x, "first")
-	branchTurn(t, ctx, native, s, x, "second")
-	state, err := s.ConversationTurns(ctx, "owner", x.ID)
-	if err != nil || len(state.Turns) != 2 {
-		t.Fatal(state, err)
-	}
-	svc := enableADK(t, s.Store)
-	if _, err = s.MigrateConversationToADK(ctx, "owner", x.ID, "stale"); !errors.Is(err, harness.ErrExecutionConflict) {
-		t.Fatalf("stale migration: %v", err)
-	}
-	if engineOwner(t, s.Store, x.ID).Engine != EngineEino {
-		t.Fatal("stale migration changed owner")
-	}
-	before := engineRowCount(t, s.Store, "SELECT COUNT(*) FROM eino_session_events WHERE session_id=?", x.ID)
-	migrated, err := s.MigrateConversationToADK(ctx, "owner", x.ID, state.HeadEventID)
-	if err != nil || len(migrated.Turns) != 2 || migrated.HeadEventID == state.HeadEventID {
-		t.Fatal(migrated, err)
-	}
-	b := engineOwner(t, s.Store, x.ID)
-	if b.Engine != EngineADK || b.Generation != 2 {
-		t.Fatal(b)
-	}
-	history := nativeHistory(t, svc, b)
-	if history.Events().Len() != 4 || history.Events().At(0).Content.Parts[0].Text != "first" || history.Events().At(2).Content.Parts[0].Text != "second" {
-		t.Fatalf("invalid history: %+v", history.Events())
-	}
-	for i, turn := range state.Turns {
-		r, err := s.Store.RunEngine(ctx, turn.runID)
-		if err != nil || r.Engine != EngineEino || turn.EventID != migrated.Turns[i].EventID {
-			t.Fatal(r, err)
-		}
-	}
-	if _, err = s.MigrateConversationToADK(ctx, "owner", x.ID, state.HeadEventID); err != nil || engineOwner(t, s.Store, x.ID) != b {
-		t.Fatal("migration retry", err)
-	}
-	if engineRowCount(t, s.Store, "SELECT COUNT(*) FROM eino_session_events WHERE session_id=?", x.ID) != before {
-		t.Fatal("legacy bytes modified")
-	}
-	req := ConversationBranchRequest{SessionID: x.ID, ExpectedHeadEventID: migrated.HeadEventID, TargetEventID: migrated.Turns[0].EventID, OperationID: "migrated-fork"}
-	fork, err := s.BranchConversation(ctx, "owner", req, false)
-	if err != nil || len(fork.Turns) != 1 {
-		t.Fatal(fork, err)
-	}
-	if nativeHistory(t, svc, engineOwner(t, s.Store, fork.SessionID)).Events().Len() != 2 {
-		t.Fatal("unexpected fork of imported history")
-	}
-}
-
-func TestMigrateConversationToADKRejectsUnsettled(t *testing.T) {
-	ctx, _, s, x := branchFixture(t)
-	run := engineRun(t, s.Store, x)
-	enableADK(t, s.Store)
-	for _, status := range []string{"running", "pending", "waiting_input", "needs_reconciliation", "unknown"} {
-		if _, err := s.Store.db.Exec("UPDATE harness_runs SET status=? WHERE id=?", status, run); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.MigrateConversationToADK(ctx, "owner", x.ID, ""); !errors.Is(err, harness.ErrBusy) {
-			t.Fatalf("%s: %v", status, err)
-		}
-		if engineOwner(t, s.Store, x.ID).Engine != EngineEino || engineRowCount(t, s.Store, "SELECT count(*) FROM sessions") != 0 {
-			t.Fatal("in-flight migration left state")
-		}
 	}
 }

@@ -68,6 +68,25 @@ func (g *Guard) settleTool(ctx context.Context, c call) error {
 
 type offer struct{ definition, source string }
 
+// BindCompactionRetry attaches a nil-input invocation to the persisted prompt.
+// ADK can decline to compact. Require a new summary before issuing another request.
+func (g *Guard) BindCompactionRetry(ctx agent.InvocationContext) (*genai.Content, error) {
+	if _, err := g.ingress(ctx, nil); err != nil {
+		return nil, err
+	}
+	g.modelMu.Lock()
+	// ADK gives summaries independent invocation IDs. Only a new summary
+	// persisted since this runner started authorizes the retry.
+	g.previousSummaries = make(map[string]bool)
+	for ev := range g.native.Events().All() {
+		if ev != nil && ev.Actions.Compaction != nil {
+			g.previousSummaries[ev.ID] = true
+		}
+	}
+	g.modelMu.Unlock()
+	return nil, nil
+}
+
 func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 	if err := g.Err(); err != nil {
 		return nil, err
@@ -76,6 +95,19 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	defer g.modelMu.Unlock()
 	if g.model != nil {
 		return nil, g.fail(budget.ErrConflict)
+	}
+	if g.previousSummaries != nil {
+		tail := g.promptTail()
+		for ev := range g.native.Events().All() {
+			if ev != nil && ev.ID != "" && !g.previousSummaries[ev.ID] && ev.Actions.Compaction != nil && ev.Actions.Compaction.CompactedContent != nil &&
+				tail.count > 0 && ev.Actions.Compaction.EndTimestamp.Before(tail.start) {
+				g.previousSummaries = nil
+				break
+			}
+		}
+		if g.previousSummaries != nil {
+			return nil, g.fail(harness.ErrContextLimit)
+		}
 	}
 	g.definitions.Clear()
 	g.arguments.Clear()

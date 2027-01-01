@@ -15,16 +15,8 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
 )
 
-// EventSerializer is the codec for legacy event rows only. Native ADK
-// sessions and opaque host checkpoints never pass through it.
-type EventSerializer interface {
-	Marshal(any) ([]byte, error)
-	Unmarshal([]byte, any) error
-}
-
-// Config controls persistence serialization and task lease limits.
+// Config controls task lease and payload limits.
 type Config struct {
-	EventSerializer      EventSerializer
 	ActiveAttemptTimeout time.Duration
 	MaxTaskValueBytes    int64
 }
@@ -32,10 +24,10 @@ type Config struct {
 // Store owns one SQLite connection pool. The existing eino_ table names
 // are part of the durable storage format and retained across upgrades.
 type Store struct {
-	db         *sql.DB
-	Status     *statusfeed.Feed
-	serializer EventSerializer
-	tasks      *TaskStore
+	db     *sql.DB
+	Status *statusfeed.Feed
+
+	tasks *TaskStore
 }
 
 func Open(path string) (*Store, error) { return OpenWithConfig(path, Config{}) }
@@ -74,7 +66,7 @@ func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	// deferred read-to-write upgrade races between distinct Store instances.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Store{db: db, Status: status, serializer: cfg.EventSerializer}
+	s := &Store{db: db, Status: status}
 	if _, err = db.Exec("PRAGMA journal_mode=WAL"); err == nil {
 		err = s.migrate(context.Background())
 	}
@@ -96,8 +88,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// Tasks exposes the backgroundtask provider separately because its Get method
-// has a different signature from CheckPointStore.Get.
+// Tasks exposes the background task store sharing this transaction pool.
 func (s *Store) Tasks() *TaskStore { return s.tasks }
 
 func (s *Store) migrate(ctx context.Context) error {

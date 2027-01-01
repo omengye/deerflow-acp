@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Write-Warning 'Deprecated entry point: use scripts/build-deerflow-desktop-go.ps1. This wrapper builds only the Eino Go desktop.'
+Write-Warning 'Deprecated entry point: use scripts/build-deerflow-desktop-go.ps1. This wrapper builds only the ADK Go desktop.'
 $arguments = @{
     Configuration = $Configuration
     OutputDirectory = $OutputDirectory

@@ -1114,7 +1114,7 @@ func applyConfiguredSummarization(source runtimeDocument, cfg *deerflow.Config, 
 	if len(values) == 0 && !defaultThresholds || len(values) > 8 {
 		return fmt.Errorf("summarization.trigger must contain 1..8 supported thresholds")
 	}
-	// Go's Eino middleware accepts both message and token thresholds. Use its
+	// The host accepts both message and token thresholds. Use its
 	// supported maxima for an omitted dimension so a single Python trigger does
 	// not acquire an earlier, unrelated threshold.
 	messages, tokens := 10_000, 2_000_000

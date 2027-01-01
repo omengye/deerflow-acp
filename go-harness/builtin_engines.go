@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 
@@ -12,28 +11,20 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	legacy "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
 
-const (
-	EngineADK  = hr.EngineADK
-	EngineEino = hr.EngineEino
-)
+const EngineADK = hr.EngineADK
 
 type EngineMigrationReport = hr.EngineMigrationReport
-
-// The candidate build overrides this with the Go linker's -X option to
-// exercise the same SDK and command tests with new ADK sessions. Explicit
-// SDK choices, custom engines and persisted session owners take priority.
-var defaultNewSessionEngine = EngineEino
 
 // InspectEngineMigration reads a consistent inventory, without claiming work
 // or opening the contents of prompts, tasks or checkpoints.
@@ -57,39 +48,8 @@ func (c *Client) ConversationHead(ctx context.Context, id string) (string, error
 	return state.HeadEventID, err
 }
 
-// MigrateConversationToADK imports an idle conversation in one transaction.
-// Never silently change engines in response to a model or tool failure.
-func (c *Client) MigrateConversationToADK(ctx context.Context, id, expectedHeadEventID string) error {
-	done, err := c.operation()
-	if err != nil {
-		return err
-	}
-	defer done()
-	if c.baseCfg.NewSessionEngine != EngineADK || c.engine == nil {
-		return harness.ErrPermissionDenied
-	}
-	_, err = c.service.MigrateConversationToADK(ctx, c.owner, id, expectedHeadEventID)
-	return err
-}
-
-// RollbackConversationImport restores the previous owner only while both
-// histories are unchanged and no new run has been admitted.
-func (c *Client) RollbackConversationImport(ctx context.Context, id, expectedHeadEventID string) error {
-	done, err := c.operation()
-	if err != nil {
-		return err
-	}
-	defer done()
-	if c.engine == nil {
-		return harness.ErrPermissionDenied
-	}
-	return c.service.RollbackConversationImport(ctx, c.owner, id, expectedHeadEventID)
-}
-
-// Keep the existing session resolver and model catalog during migration.
-// Choosing a different default never changes the owner of an existing run.
 type builtinRouter struct {
-	*legacy.Engine
+	*hostengine.Engine
 	adk         *googleadk.Engine
 	store       *hr.Store
 	extensions  extensionsForRun
@@ -97,19 +57,15 @@ type builtinRouter struct {
 	workerTurns int
 }
 
-type extensionsForRun func(context.Context, harness.RunRequest, json.RawMessage) (legacy.RunExtensions, error)
+func (r *builtinRouter) DurableExecutions() bool { return r.adk.DurableExecutions() }
+func (r *builtinRouter) SteeringSupported() bool { return r.adk.SteeringSupported() }
 
-func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Store, db *sqlite.Store, ledger *budget.Ledger, assets *assets.Store, extensions extensionsForRun) (harness.Engine, error) {
+type extensionsForRun func(context.Context, harness.RunRequest, json.RawMessage) (hostengine.RunExtensions, error)
+
+func builtins(ctx context.Context, cfg Config, resources *hostengine.Engine, store *hr.Store, db *sqlite.Store, ledger *budget.Ledger, assets *assets.Store, extensions extensionsForRun) (harness.Engine, error) {
 	selected := cfg.NewSessionEngine
-	if selected != EngineEino && selected != EngineADK {
-		return nil, fmt.Errorf("%w: unknown session engine", harness.ErrInvalidInput)
-	}
-	active, err := store.HasADKSessions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !active && selected == EngineEino {
-		return old, nil
+	if selected != EngineADK {
+		return nil, harness.ErrInvalidInput
 	}
 	sessions, err := sessiondb.New(db.DB())
 	if err != nil {
@@ -118,7 +74,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 	if err = store.SetDefaultEngine(selected); err != nil {
 		return nil, err
 	}
-	router := &builtinRouter{Engine: old, store: store, extensions: extensions, workerTurns: cfg.MaxIterations,
+	router := &builtinRouter{Engine: resources, store: store, extensions: extensions, workerTurns: cfg.MaxIterations,
 		workerTools: hosttools.Config{Delegated: true, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, ToolImageImporter: assets, ToolOutputStore: assets, Secrets: cfg.secretVault}}
 	router.adk = &googleadk.Engine{Sessions: sessions, Checkpoints: db, Receipts: store, Assets: assets, Ledger: ledger, Secrets: cfg.secretVault,
 		Binding: func(ctx context.Context, req harness.RunRequest) (googleadk.Binding, error) {
@@ -133,7 +89,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 		},
 		Open: func(ctx context.Context, b googleadk.Binding, req harness.RunRequest, pinned json.RawMessage, permission harness.PermissionHandler, emit harness.EventHandler) (googleadk.Attempt, error) {
 			var out googleadk.Attempt
-			engine := old
+			engine := resources
 			hooks := interaction.FromContext(ctx)
 			if hooks != nil && hooks.InputSource != nil {
 				source := hooks.InputSource
@@ -141,13 +97,13 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 					return out, harness.ErrTaskOriginConflict
 				}
 				var err error
-				ctx, engine, err = old.RestoreRoles(ctx, source.RoleCatalog)
+				ctx, engine, err = resources.RestoreRoles(ctx, source.RoleCatalog)
 				if err != nil {
 					return out, err
 				}
 			} else if raw := googleadk.SavedRoleCatalog(ctx); len(raw) != 0 {
 				var err error
-				ctx, engine, err = old.RestoreRoles(ctx, raw)
+				ctx, engine, err = resources.RestoreRoles(ctx, raw)
 				if err != nil {
 					return out, err
 				}
@@ -156,7 +112,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			if err != nil {
 				return out, err
 			}
-			var ext legacy.RunExtensions
+			var ext hostengine.RunExtensions
 			if !req.Session.Coordinates() {
 				ext, err = engine.ADKExtensions(ctx, req, admission, pinned, emit, extensions)
 				out.Cleanup = ext.Cleanup
@@ -283,8 +239,6 @@ func (r *builtinRouter) Run(ctx context.Context, req harness.RunRequest, emit ha
 			return r.continuePrivate(ctx, req, "", source, emit, p)
 		}
 		return r.adk.Run(ctx, req, emit, p)
-	case EngineEino:
-		return r.Engine.Run(ctx, req, emit, p)
 	default:
 		return harness.RunResult{}, harness.ErrExecutionConflict
 	}
@@ -301,14 +255,12 @@ func (r *builtinRouter) Resume(ctx context.Context, req harness.RunRequest, key 
 			return r.continuePrivate(ctx, req, key, source, emit, p)
 		}
 		return r.adk.Resume(ctx, req, key, emit, p)
-	case EngineEino:
-		return r.Engine.Resume(ctx, req, key, emit, p)
 	default:
 		return harness.RunResult{}, harness.ErrExecutionConflict
 	}
 }
 
-func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler) error {
+func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission hostengine.Admission, ext hostengine.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler) error {
 	roles, err := admission.ForegroundRoles(req, ext.SkillNames, cfg.MaxIterations)
 	if err != nil {
 		return err
@@ -329,7 +281,7 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 
 // The parent is supplied by the admitted worker lease or by the root
 // session. A model can only select a direct edge of that parent's recipe.
-func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler, root agents.Invocation, roles map[string]agents.Spec, worker ...*googleadk.Engine) error {
+func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission hostengine.Admission, ext hostengine.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler, root agents.Invocation, roles map[string]agents.Spec, worker ...*googleadk.Engine) error {
 	// Build one direct edge set for the selected parent. ADK owns each
 	// invocation and tool dispatch; unselected descendants allocate nothing.
 	hooks := interaction.FromContext(ctx)
@@ -363,9 +315,9 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 				return "", harness.ErrPermissionDenied
 			}
 			id := agents.ForegroundRoleID(req.RunID, parent.ID, callID)
-			var opts []legacy.ForegroundRoleOptions
+			var opts []hostengine.ForegroundRoleOptions
 			if delivery != nil {
-				opts = append(opts, legacy.ForegroundRoleOptions{CallID: callID, Resume: delivery.Resume(), Suspended: delivery.Suspended})
+				opts = append(opts, hostengine.ForegroundRoleOptions{CallID: callID, Resume: delivery.Resume(), Suspended: delivery.Suspended})
 			}
 			in := agents.Invocation{RootID: req.RootBudgetID, ID: id, ParentID: parent.ID, Depth: parent.Depth + 1, Spec: spec}
 			return router.Engine.WithForegroundRole(ctx, admission, in, func(ctx context.Context, m *provider.Metrics) (string, error) {
@@ -392,6 +344,14 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 					if admission.Policy.Allows(n) && spec.Tools.Allows(n) {
 						read.Allowlist = append(read.Allowlist, n)
 					}
+				}
+				// Candidate submission is an explicit role capability. The host
+				// tool rechecks the invocation, pinned skills and proposal owner.
+				if root.ID == "" && !child.Session.IsReadOnly() && child.Session.Mode != "plan" &&
+					!child.Session.TeamControlled() && (approval == harness.ApprovalFullAccess || delivery != nil) &&
+					admission.Policy.Allows("skill_manage") && spec.Tools.Allows("skill_manage") &&
+					admission.ExplicitRoleTool(role, "skill_manage") {
+					read.Allowlist = append(read.Allowlist, "skill_manage")
 				}
 				// An explicitly selected skill runner uses the pinned host skill,
 				// never a raw shell tool or the parent's credential scope. The
@@ -449,7 +409,7 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 						return "", err
 					}
 				}
-				return engine.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO, delivery)
+				return engine.RunRole(ctx, b, child, in, prompt, a, emit, hostengine.BeginForegroundRoleIO, delivery)
 			}, opts...)
 		}
 		if durable {
@@ -469,7 +429,7 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 
 // Resolve model tools against the child's model and use the role-specific
 // snapshot even when an identically named tool is visible to the parent.
-func roleToolset(ctx context.Context, role agents.Spec, ext legacy.RunExtensions, cfg hosttools.Config) (*hosttools.Set, error) {
+func roleToolset(ctx context.Context, role agents.Spec, ext hostengine.RunExtensions, cfg hosttools.Config) (*hosttools.Set, error) {
 	if cfg.Policy.Allows("view_image") && role.Tools.Allows("view_image") && ext.ModelToolFactory != nil {
 		tools, err := ext.ModelToolFactory(ctx, role.Model)
 		if err != nil {

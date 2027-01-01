@@ -47,8 +47,11 @@ func (s *BackgroundInteractionStore) OpenAttempt(ctx context.Context, scope back
 		if err != nil {
 			return err
 		}
+		if owner.Engine != EngineADK {
+			return ErrADKUpgradeRequired
+		}
 		if waiting, err := s.validateReleasedWait(ctx, tx, scope.Binding, task, scope.Attempt, false); waiting || err != nil {
-			if err == nil && owner.Engine == EngineADK {
+			if err == nil {
 				m, _, readErr := s.readTaskWait(ctx, tx, scope.Binding.TaskID)
 				if readErr != nil {
 					return readErr
@@ -87,11 +90,6 @@ func (s *BackgroundInteractionStore) OpenAttempt(ctx context.Context, scope back
 			return err
 		}
 		a.targets, a.cancellations = targets.Permissions, targets.Cancellations
-		if owner.Engine != EngineADK {
-			// Eino validates complete structural equality against its saved
-			// resume data. Only ADK needs a separate confirmation response.
-			return nil
-		}
 		// Decisions are deliberately absent from serialized resume data.
 		// Retrieve them only for the validated grant and active attempt.
 		for id, target := range a.targets {

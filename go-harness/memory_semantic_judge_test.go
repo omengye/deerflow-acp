@@ -7,24 +7,33 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
+	"google.golang.org/genai"
 )
 
 type memoryIntentFixture struct {
-	model.BaseChatModel
-	output *schema.Message
+	output provider.TextResult
 	err    error
-	seen   [][]*schema.Message
+	seen   []provider.TextRequest
 }
 
-func (m *memoryIntentFixture) Generate(_ context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+func (m *memoryIntentFixture) Generate(_ context.Context, in provider.TextRequest) (provider.TextResult, error) {
 	m.seen = append(m.seen, in)
-	if common := model.GetCommonOptions(nil, opts...); len(common.Tools) != 0 {
-		panic("judge must not receive tools")
+	if in.MaxOutputTokens != 2048 || in.JSONSchema != nil {
+		panic("judge must receive a private text-only request")
 	}
 	return m.output, m.err
+}
+
+func TestMemorySemanticJudgeRequiresCompleteADKResponse(t *testing.T) {
+	for _, finish := range []genai.FinishReason{"", genai.FinishReasonSafety, genai.FinishReasonMaxTokens} {
+		fake := &memoryIntentFixture{output: provider.TextResult{Text: "{\"action\":\"noop\"}", Finish: finish}}
+		_, err := judgeMemoryIntent(t.Context(), fake, memorySemanticInput{CurrentUser: "Keep this"})
+		if !errors.Is(err, errMemoryIntent) || len(fake.seen) != 1 {
+			t.Fatalf("accepted incomplete response %q: %v", finish, err)
+		}
+	}
 }
 
 func TestMemorySemanticJudgeIsolatedInputAndHostCopy(t *testing.T) {
@@ -32,26 +41,25 @@ func TestMemorySemanticJudgeIsolatedInputAndHostCopy(t *testing.T) {
 		Sources: []memorySemanticSource{{ID: "input-1", Kind: "previous_assistant", Text: "  发布检查\n\n- 路径 /srv/application/config.yml\n- 邮件 Test+QA@example.org\n"}},
 		Facts:   []memorySemanticFact{{ID: "f1", Scope: "workspace", Category: "project", Content: "existing"}},
 	}
-	provider := &memoryIntentFixture{output: schema.AssistantMessage(`{"action":"remember","scope":"workspace","category":"project","source_kind":"previous_assistant","source_id":"input-1","mode":"verbatim"}`, nil)}
-	var extension einoengine.RunExtensions
+	fixture := &memoryIntentFixture{output: provider.TextResult{Text: `{"action":"remember","scope":"workspace","category":"project","source_kind":"previous_assistant","source_id":"input-1","mode":"verbatim"}`, Finish: genai.FinishReasonStop}}
+	var extension hostengine.RunExtensions
 	judge := bindMemorySemanticJudge(&extension)
-	extension.BindToolModel(provider)
-	if len(provider.seen) != 0 {
+	extension.BindToolModel(fixture)
+	if len(fixture.seen) != 0 {
 		t.Fatal("binding the model invoked the provider")
 	}
 	result, err := judge(t.Context(), in)
-	if err != nil || result.Content != in.Sources[0].Text || len(provider.seen) != 1 {
-		t.Fatalf("decision=%+v calls=%d err=%v", result, len(provider.seen), err)
+	if err != nil || result.Content != in.Sources[0].Text || len(fixture.seen) != 1 {
+		t.Fatalf("decision=%+v calls=%d err=%v", result, len(fixture.seen), err)
 	}
-	wire := provider.seen[0]
+	wire := fixture.seen[0]
 	raw, _ := json.Marshal(in)
-	if len(wire) != 2 || wire[0].Role != schema.System || wire[0].Content != memorySemanticInstruction ||
-		wire[1].Role != schema.User || wire[1].Content != string(raw) || strings.Contains(wire[0].Content, in.Sources[0].Text) {
+	if wire.System != memorySemanticInstruction || wire.User != string(raw) || strings.Contains(wire.System, in.Sources[0].Text) {
 		t.Fatalf("unexpected judge message roles or contents")
 	}
-	provider.err = context.DeadlineExceeded
-	if _, err := judge(t.Context(), in); !errors.Is(err, context.DeadlineExceeded) || len(provider.seen) != 2 {
-		t.Fatalf("provider failure must propagate without another decision: calls=%d err=%v", len(provider.seen), err)
+	fixture.err = context.DeadlineExceeded
+	if _, err := judge(t.Context(), in); !errors.Is(err, context.DeadlineExceeded) || len(fixture.seen) != 2 {
+		t.Fatalf("provider failure must propagate without another decision: calls=%d err=%v", len(fixture.seen), err)
 	}
 }
 
@@ -73,7 +81,7 @@ func TestMemorySemanticJudgeRejectsUnboundOrMalformedDecisions(t *testing.T) {
 		`{"action":"clarify","question":"继续吗？","options":[{"action":"confirm","candidate_id":"c1"}]}`,
 		`{"action":"clarify","question":"x","choices":["a","b","c","d","e"]}`,
 	} {
-		fake := &memoryIntentFixture{output: schema.AssistantMessage(raw, nil)}
+		fake := &memoryIntentFixture{output: provider.TextResult{Text: raw, Finish: genai.FinishReasonStop}}
 		if _, err := judgeMemoryIntent(t.Context(), fake, in); err == nil {
 			t.Errorf("accepted invalid response %s", raw)
 		}
@@ -83,7 +91,7 @@ func TestMemorySemanticJudgeRejectsUnboundOrMalformedDecisions(t *testing.T) {
 		`{"action":"update","fact_id":"f1","source_kind":"current_user","mode":"paraphrase","content":"新邮箱是 test+ops@example.org"}`,
 		`{"action":"remember","scope":"global","category":"profile","source_kind":"current_user","mode":"paraphrase","content":"地址是 example@example.org"}`,
 	} {
-		fake := &memoryIntentFixture{output: schema.AssistantMessage(raw, nil)}
+		fake := &memoryIntentFixture{output: provider.TextResult{Text: raw, Finish: genai.FinishReasonStop}}
 		reply, err := judgeMemoryIntent(t.Context(), fake, in)
 		if err != nil || reply.Action != "clarify" || reply.Question == "" || len(reply.Options) != 0 || reply.Content != "" {
 			t.Errorf("unsafe exact value must request clarification: %+v %v", reply, err)
@@ -97,7 +105,7 @@ func TestMemorySemanticJudgeRejectsUnboundOrMalformedDecisions(t *testing.T) {
 		`{"action":"remember","scope":"workspace","category":"project","source_kind":"external","source_id":"page-1","mode":"verbatim"}`,
 		`{"action":"clarify","question":"指的是这个联系方式吗？","choices":["更正联系方式"],"options":[{"action":"update","fact_id":"f1","source_kind":"current_user","mode":"paraphrase","content":"联系邮箱是 Test+ops@example.org"}]}`,
 	} {
-		fake := &memoryIntentFixture{output: schema.AssistantMessage(raw, nil)}
+		fake := &memoryIntentFixture{output: provider.TextResult{Text: raw, Finish: genai.FinishReasonStop}}
 		if _, err := judgeMemoryIntent(t.Context(), fake, in); err != nil {
 			t.Errorf("valid response %s: %v", raw, err)
 		}

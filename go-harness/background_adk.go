@@ -11,11 +11,11 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
-	legacy "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -48,7 +48,7 @@ func (s workerSessions) checkWrite(ctx context.Context, tx *sql.Tx, app, user, i
 	if !creating && owner.NativeSessionID == id {
 		return nil
 	}
-	role, active, err := legacy.CurrentRoleTx(ctx, tx)
+	role, active, err := hostengine.CurrentRoleTx(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 					out.Temperature = &temp
 				}
 				out.Policy = []any{inv, model.Instruction, scope.Binding.ExecutionContract, tc.PermissionMode, tc.PermissionRules, tc.Policy}
-				out.AcquireRoleIO = legacy.BeginForegroundRoleIO
+				out.AcquireRoleIO = hostengine.BeginForegroundRoleIO
 				children, err := admission.ForegroundChildren(inv)
 				if err != nil {
 					return out, err

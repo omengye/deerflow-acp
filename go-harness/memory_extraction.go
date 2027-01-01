@@ -10,12 +10,13 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
+	"google.golang.org/genai"
 )
 
 func boundedText(value string, limit int) string {
@@ -28,7 +29,7 @@ func boundedText(value string, limit int) string {
 	return value[:limit]
 }
 
-func memoryPostRunFactory(store *memory.Store, req harness.RunRequest, userID string, selectedScope harness.MemoryScope, snapshots []memorySnapshot) func(context.Context, model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
+func memoryPostRunFactory(store *memory.Store, req harness.RunRequest, userID string, selectedScope harness.MemoryScope, snapshots []memorySnapshot) func(context.Context, hostengine.TextModel) (func(context.Context, string, bool) error, error) {
 	allowed := []memory.ScopeKind{memory.WorkspaceScope}
 	switch selectedScope {
 	case harness.MemorySession:
@@ -39,7 +40,7 @@ func memoryPostRunFactory(store *memory.Store, req harness.RunRequest, userID st
 			allowed = append(allowed, memory.UserScope)
 		}
 	}
-	return func(_ context.Context, tracked model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
+	return func(_ context.Context, tracked hostengine.TextModel) (func(context.Context, string, bool) error, error) {
 		return func(ctx context.Context, finalAnswer string, modelAllowed bool) error {
 			if source := interaction.FromContext(ctx); source != nil && source.InputSource != nil {
 				return nil
@@ -113,7 +114,10 @@ func memoryPostRunFactory(store *memory.Store, req harness.RunRequest, userID st
 				// Both bounded format attempts use the tracked model. Rejected
 				// candidates and empty results never cause another model request.
 				for attempt := 0; attempt < 2; attempt++ {
-					response, callErr := tracked.Generate(ctx, []*schema.Message{schema.SystemMessage(memory.ExtractionPrompt(allowed, false) + " The assistant answer is context only, never a source of user facts."), schema.UserMessage(string(payload))}, model.WithMaxTokens(768))
+					response, callErr := tracked.Generate(ctx, provider.TextRequest{
+						System: memory.ExtractionPrompt(allowed, false) + " The assistant answer is context only, never a source of user facts.",
+						User:   string(payload), MaxOutputTokens: 768,
+					})
 					if callErr != nil {
 						if critical := memoryCriticalError(ctx, callErr); critical != nil {
 							return critical
@@ -124,10 +128,10 @@ func memoryPostRunFactory(store *memory.Store, req harness.RunRequest, userID st
 						}
 						return audit("model_error", "", nil)
 					}
-					if response == nil {
+					if response.Finish != genai.FinishReasonStop {
 						err = &memory.EnvelopeError{}
 					} else {
-						raw = response.Content
+						raw = response.Text
 						facts, rejected, err = memory.ParseExtraction([]byte(raw), source.Text, allowed, false)
 					}
 					if err == nil {

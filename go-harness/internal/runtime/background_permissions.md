@@ -1,6 +1,6 @@
 # Native background permission broker
 
-`BackgroundInteractionStore` supplies durable human approval for native Eino
+`BackgroundInteractionStore` supplies durable human approval for Google ADK
 background tasks. It shares the host's SQLite database and native task version
 CAS, while keeping its permission tables separate from foreground executions.
 The native task manager owns scheduling, attempt numbers, and checkpoints.
@@ -125,15 +125,13 @@ replace their frontier atomically. Terminal or subsequent waiting transitions
 close the obsolete drain frontier. Started/uncertain effects and changed
 frontiers cannot be resumed by releasing a suspension.
 
-## Eino JSON resume boundary
+## ADK confirmation boundary
 
-Eino's native background executor decodes pending resume JSON into
-maps containing `json.Number`. The engine adapter accepts this representation
-only with exactly the permission resume fields and a positive integral version,
-and only when it matches a trusted target from the attempt's hooks. The broker
-then independently checks the intent, grant, receipt, and active attempt. Native
-background continuation thus uses Eino's checkpoint implementation while
-permission authority remains in the durable runtime broker.
+The broker looks up the authorized decision only for the active attempt and
+the exact intent, version, task and grant. The ADK runner receives a matching
+function response. Clients cannot supply native state or a replacement target.
+An approval still requires a valid host receipt and an unconsumed grant before
+dispatch. A pre-migration wait has to be resolved by the transition release.
 
 ## Verification
 
@@ -143,4 +141,4 @@ stale owners and attempts, public metadata privacy, malformed approval evidence,
 checkpoint/native/input/receipt/policy drift, and idle cancellation. Injected SQL
 failures verify rollback of waiting publication, approval/native resume,
 grant/receipt dispatch, and terminal cancellation. SDK host tests separately
-exercise real Eino child interruptions and process close/open continuation.
+exercise real ADK child approvals and process close/open continuation.

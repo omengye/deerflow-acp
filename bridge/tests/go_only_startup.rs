@@ -90,7 +90,7 @@ fn missing_go_daemon_never_uses_legacy_layout_environment_or_path() {
         assert!(output.stdout.is_empty());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
-            error.contains("Eino Go daemon executable is missing"),
+            error.contains("ADK Go daemon executable is missing"),
             "{error}"
         );
         assert!(

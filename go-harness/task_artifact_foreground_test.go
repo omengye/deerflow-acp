@@ -17,7 +17,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-// Runs the real SDK extension, Eino role, tool receipts and runtime inventory.
+// Runs the real SDK extension, ADK role, tool receipts and runtime inventory.
 // Publication before a checkpoint and after resume stays with one logical role.
 func TestSDKForegroundArtifactAttributionCheckpointAndPaging(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)

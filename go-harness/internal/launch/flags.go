@@ -56,7 +56,7 @@ func RuntimeFlags(flags *flag.FlagSet, cfg *deerflow.Config) *string {
 	flags.IntVar(&cfg.BackgroundWorkers, "background-workers", 4, "maximum concurrent background attempts (1..64)")
 	flags.BoolVar(&cfg.MemoryExtraction, "memory-extraction", false, "extract durable descriptive facts after successful foreground turns")
 	flags.StringVar(&cfg.MemoryUserID, "memory-user-id", "", "explicit host user identity for workspace-bound user memory")
-	flags.BoolVar(&cfg.Compaction.Enabled, "context-compaction", true, "automatically summarize long Eino conversations; false disables")
+	flags.BoolVar(&cfg.Compaction.Enabled, "context-compaction", true, "automatically summarize long ADK conversations; false disables")
 	flags.IntVar(&cfg.Compaction.ContextMessages, "compact-after-messages", 0, "additional native message-count trigger; 0 disables")
 	flags.IntVar(&cfg.Compaction.ContextTokens, "compact-after-tokens", 0, "estimated input token trigger; 0 tracks the selected model window (32000 fallback)")
 	flags.IntVar(&cfg.Compaction.KeepRecentMessages, "compact-keep-messages", 0, "minimum recent messages to retain with the active user turn; 0 uses the default")

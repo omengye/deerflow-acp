@@ -172,13 +172,9 @@ func (s *Service) PrepareBackgroundContinuation(ctx context.Context, owner, root
 		// transaction. Only the new notification belongs in its input.
 		prompt := backgroundNotificationPrompt + input[0].Text
 		agentInput := background.TextInput(prompt)
-		if owner.Engine == EngineEino {
-			agentInput, err = legacyContinuationInput(target.Role.Context.Messages, prompt)
-			if err != nil {
-				return err
-			}
-		} else if owner.Engine != EngineADK {
-			return harness.ErrExecutionConflict
+
+		if owner.Engine != EngineADK {
+			return ErrADKUpgradeRequired
 		}
 		candidate = &BackgroundContinuation{Binding: binding, Spec: next, Input: agentInput, source: source, service: s}
 		return nil

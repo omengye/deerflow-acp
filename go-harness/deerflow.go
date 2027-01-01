@@ -29,8 +29,8 @@ import (
 	budgetledger "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/learning"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
@@ -97,7 +97,7 @@ type Config struct {
 	// Subagents defines host-owned builtin overrides and custom roles. Runtime
 	// model references are resolved by the configuration loader before Open.
 	Subagents *harness.SubagentsConfig
-	// ToolPolicy bounds the tool surface for every run, including native Eino
+	// ToolPolicy bounds the tool surface for every run, including native ADK
 	// task and write_todos. Session configuration cannot enlarge this boundary.
 	ToolPolicy harness.ToolPolicy
 	// BuiltinTools maps the portable tools list to native Go implementations.
@@ -119,7 +119,7 @@ type Config struct {
 	PermissionReviewModel  string
 	PermissionReviewChoice string
 	// BackgroundWorkers bounds concurrent native background attempts. Zero uses
-	// four workers. Native Eino sessions expose delegation when subagents are on.
+	// four workers. Native ADK sessions expose delegation when subagents are on.
 	BackgroundWorkers int
 	// Nil uses DefaultBudgetLimits. A non-nil zero value disables all quotas.
 	// Token accounting is estimated until the provider reports actual usage.
@@ -213,13 +213,13 @@ type Config struct {
 	MemoryEmbeddingURL   string
 	MemoryEmbeddingModel string
 	MemoryIndex          harness.MemoryIndexConfig
-	// Compaction enables budgeted native Eino session summarization.
+	// Compaction enables budgeted native ADK session summarization.
 	Compaction harness.CompactionConfig
 	// Retention controls optional automatic cleanup of detached sessions.
 	Retention harness.RetentionPolicy
 	// Observability configures optional OTLP/HTTP JSON trace export (default off).
 	Observability telemetry.Config
-	// Engine allows embedding a custom execution backend without importing Eino.
+	// Engine allows embedding a custom execution backend without importing ADK.
 	// When nil, the built-in engine owns admission and durable execution.
 	Engine harness.Engine
 	// NewSessionEngine selects the built-in engine for future root sessions.
@@ -237,7 +237,7 @@ type Client struct {
 	scheduleEvents    *scheduleEventBroker
 	channels          *channels.Manager
 	service           *hr.Service
-	engine            *einoengine.Engine
+	engine            *hostengine.Engine
 	baseCfg           Config
 	store             *sqlite.Store
 	mcp               *mcp.Manager
@@ -265,7 +265,7 @@ type Client struct {
 	memoryCancel      context.CancelFunc
 	memoryDone        chan struct{}
 	memoryWorkerMu    sync.Mutex
-	memoryExtractor   atomic.Pointer[einoengine.MemoryExtractor]
+	memoryExtractor   atomic.Pointer[hostengine.MemoryExtractor]
 	memoryIndexCancel context.CancelFunc
 	memoryIndexDone   chan struct{}
 }
@@ -463,6 +463,14 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			return nil, err
 		}
 	}
+	if cfg.Engine == nil {
+		if cfg.NewSessionEngine != "" && cfg.NewSessionEngine != EngineADK {
+			return nil, fmt.Errorf("%w: only adk is supported for built-in sessions", harness.ErrInvalidInput)
+		}
+		if err = hr.CheckADKUpgrade(ctx, runtimepaths.Database(cfg.DataDir)); err != nil {
+			return nil, err
+		}
+	}
 	store, err := sqlite.Open(runtimepaths.Database(cfg.DataDir))
 	if err != nil {
 		return nil, err
@@ -478,6 +486,11 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	business, err := hr.NewStore(ctx, store.DB())
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Engine == nil {
+		if err = hr.ActivateADKOnly(ctx, store.DB()); err != nil {
+			return nil, err
+		}
 	}
 	business.CheckAutomationTx = checkAutomationTx
 	vault, err := secrets.Open(ctx, store.DB(), runtimepaths.SecretVault(cfg.DataDir))
@@ -542,8 +555,8 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		return nil, err
 	}
 	var background *backgroundHost
-	ledger, err := budgetledger.New(store.DB(), budgetledger.Config{UsageOwnerTx: einoengine.BudgetUsageOwnerTx, CheckEffectTx: func(ctx context.Context, tx *sql.Tx, scope budgetledger.Scope) error {
-		if err := einoengine.CheckTaskTreeEffectTx(ctx, tx, scope.RootBudgetID); err != nil {
+	ledger, err := budgetledger.New(store.DB(), budgetledger.Config{UsageOwnerTx: hostengine.BudgetUsageOwnerTx, CheckEffectTx: func(ctx context.Context, tx *sql.Tx, scope budgetledger.Scope) error {
+		if err := hostengine.CheckTaskTreeEffectTx(ctx, tx, scope.RootBudgetID); err != nil {
 			return err
 		}
 		var kind string
@@ -645,7 +658,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if cfg.SkillGeneration != nil {
 		generator := manualGenerator
 		if generator == nil {
-			generator, err = einoengine.NewSkillCandidateGenerator(ctx, cfg.SkillGeneration.Model)
+			generator, err = hostengine.NewSkillCandidateGenerator(ctx, cfg.SkillGeneration.Model)
 			if err != nil {
 				return nil, err
 			}
@@ -657,7 +670,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	if cfg.SkillLearning != nil {
 		extractor := cfg.SkillExperienceExtractor
 		if extractor == nil {
-			extractor, err = einoengine.NewSkillExperienceExtractor(ctx, cfg.SkillLearning.Model)
+			extractor, err = hostengine.NewSkillExperienceExtractor(ctx, cfg.SkillLearning.Model)
 			if err != nil {
 				return nil, err
 			}
@@ -669,7 +682,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if cfg.SkillLearning.Consolidation != nil {
 			consolidator := cfg.SkillExperienceConsolidator
 			if consolidator == nil {
-				consolidator, err = einoengine.NewSkillExperienceConsolidator(ctx, *cfg.SkillLearning.Consolidation)
+				consolidator, err = hostengine.NewSkillExperienceConsolidator(ctx, *cfg.SkillLearning.Consolidation)
 				if err != nil {
 					return nil, err
 				}
@@ -689,7 +702,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			}
 			matcher := cfg.SkillExperienceMatcher
 			if matcher == nil {
-				matcher, err = einoengine.NewSkillExperienceMatcher(ctx, *cfg.SkillLearning.Matching)
+				matcher, err = hostengine.NewSkillExperienceMatcher(ctx, *cfg.SkillLearning.Matching)
 				if err != nil {
 					return nil, err
 				}
@@ -781,13 +794,13 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	}
 	var liveService *hr.Service
 	engine := cfg.Engine
-	var nativeEngine *einoengine.Engine
+	var nativeEngine *hostengine.Engine
 	if engine != nil && cfg.NewSessionEngine != "" {
 		return nil, fmt.Errorf("%w: a custom Engine cannot select a built-in session engine", harness.ErrInvalidInput)
 	}
 	if engine == nil {
 		if cfg.NewSessionEngine == "" {
-			cfg.NewSessionEngine = defaultNewSessionEngine
+			cfg.NewSessionEngine = EngineADK
 		}
 		modelMemory := memoryStore
 		if cfg.MemoryEnabled != nil && !*cfg.MemoryEnabled {
@@ -802,7 +815,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			return cfg.Media
 		}
 		baseExtensions := extensionFactory(extCfg, manager, registry, assetStore, modelMemory)
-		extensions := func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (einoengine.RunExtensions, error) {
+		extensions := func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (hostengine.RunExtensions, error) {
 			out, err := baseExtensions(ctx, req, pinned)
 			if err != nil {
 				return out, err
@@ -848,11 +861,10 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
-		engine, err = einoengine.New(ctx, einoengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, AuxiliaryModel: cfg.AuxiliaryModel, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, CheckpointStore: store, SessionStore: store, ExtensionFactory: extensions, Media: cfg.Media, AssetResolver: assetStore, ToolImageImporter: assetStore, ModelImageImporter: assetStore, ToolOutputStore: assetStore, Secrets: vault, TaskContextStore: business, WindowStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
+		nativeEngine, err = hostengine.New(ctx, hostengine.Config{ProviderOwnsKey: cfg.ProviderOwnsKey, API: cfg.API, Network: cfg.Network, Delegations: delegations, Provider: cfg.Provider, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, Model: cfg.Model, OutputTokenParameter: cfg.OutputTokenParameter, ModelRoutes: cfg.ModelRoutes, AuxiliaryModel: cfg.AuxiliaryModel, ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, ModelOutputLimits: cfg.ModelOutputLimits, Models: cfg.Models, Instruction: cfg.Instruction, MaxIterations: cfg.MaxIterations, Budget: limits, BudgetLedger: ledger, DisableSubAgent: cfg.DisableSubagents, Subagents: cfg.Subagents, ToolPolicy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, Media: cfg.Media, WindowStore: business, GoalStore: business, GoalAutoContinue: cfg.GoalAutoContinue, Compaction: cfg.Compaction, ContextWindows: contextWindows})
 		if err != nil {
 			return nil, err
 		}
-		nativeEngine = engine.(*einoengine.Engine)
 		engine, err = builtins(ctx, cfg, nativeEngine, business, store, ledger, assetStore, extensions)
 		if err != nil {
 			return nil, err
@@ -1181,7 +1193,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 	}
 
 	next.Network = c.baseCfg.Network
-	var nextExtract *einoengine.MemoryExtractor
+	var nextExtract *hostengine.MemoryExtractor
 	if c.memoryExtractor.Load() != nil {
 		// Validate the new worker before changing any active model references.
 		nextExtract, err = memoryExtractorFor(ctx, next)
@@ -1194,7 +1206,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		if err != nil {
 			return err
 		}
-		einoCfg := einoengine.Config{
+		hostCfg := hostengine.Config{
 			ProviderOwnsKey:       next.ProviderOwnsKey,
 			API:                   next.API,
 			Network:               c.baseCfg.Network,
@@ -1216,7 +1228,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		}
 		c.service.CatalogMu.Lock()
 		defer c.service.CatalogMu.Unlock()
-		if err := c.engine.ReloadModels(ctx, einoCfg); err != nil {
+		if err := c.engine.ReloadModels(ctx, hostCfg); err != nil {
 			return err
 		}
 		c.service.Reviews.Reload(reviewer)

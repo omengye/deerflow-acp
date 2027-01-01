@@ -7,7 +7,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -54,7 +54,7 @@ func (t *skillRunTool) authorized(ctx context.Context, name string) (string, err
 	if !ok || scope.RootBudgetID != root || scope.MemberID != t.req.RunID || scope.SessionID != t.req.Session.ID || scope.AttemptID == "" {
 		return "", harness.ErrPermissionDenied
 	}
-	role, active, err := einoengine.CurrentRole(ctx)
+	role, active, err := hostengine.CurrentRole(ctx)
 	if err != nil || active && (role.RootID != root || !role.Spec.Tools.Allows("skill_run") || !role.Spec.Tools.Allows("execute") || !slices.Contains(role.Spec.Skills, name)) {
 		return "", harness.ErrPermissionDenied
 	}
@@ -79,7 +79,7 @@ func (t *skillRunTool) PrepareToolArguments(ctx context.Context, args string) (s
 	if err != nil {
 		return "", err
 	}
-	if (len(plan.Read) > 0 || len(plan.Write) > 0) && (einoengine.IsDelegatedToolContext(ctx) || secrets.Disallowed(ctx)) {
+	if (len(plan.Read) > 0 || len(plan.Write) > 0) && (hostengine.IsDelegatedToolContext(ctx) || secrets.Disallowed(ctx)) {
 		return "", harness.ErrPermissionDenied
 	}
 	data, err := json.Marshal(preparedSkillRun{in, v, plan})

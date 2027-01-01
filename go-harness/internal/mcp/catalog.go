@@ -20,7 +20,7 @@ import (
 const maxCatalogBytes = 8 << 20
 
 // A pin is produced from the schema offered in a particular model step. It
-// travels with the assistant tool-call batch through native Eino checkpoints.
+// travels with the assistant tool-call batch through host checkpoints.
 type ToolPin struct {
 	Server     string `json:"server"`
 	Name       string `json:"name"`

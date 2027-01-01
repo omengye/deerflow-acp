@@ -36,7 +36,7 @@ func (s *smoke) pythonSkill(session, runtime string) {
 	}))
 	result := toolResult(s.fake.since(start), id)
 	need(finish["success"] == true && approvals == 1 && result != nil, "skill check did not use native approval: %v", finish)
-	text := s.toolResultText(result)
+	text := hostToolResult(result, "skill_run")
 	if s.python == "" {
 		need(strings.Contains(text, `"code":"python_unavailable_or_not_authorized"`) && strings.Contains(text, `"execution_checked":false`), "missing Python was not reported as runtime-unready: %v", result)
 		s.log("Python absent: skill check is runtime-unready, Go host remains usable", obj{})
@@ -64,7 +64,7 @@ func (s *smoke) pythonSkill(session, runtime string) {
 			continue
 		}
 		result = toolResult(s.fake.since(start), id)
-		need(result != nil && strings.Contains(s.toolResultText(result), `"execution_checked":true`) && strings.Contains(s.toolResultText(result), "pinned-source-v1"), "pinned script receipt missing: %v", result)
+		need(result != nil && strings.Contains(hostToolResult(result, "skill_run"), `"execution_checked":true`) && strings.Contains(hostToolResult(result, "skill_run"), "pinned-source-v1"), "pinned script receipt missing: %v", result)
 		var actual []string
 		must(json.Unmarshal([]byte(read(output)), &actual))
 		need(string(jsonBytes(actual)) == string(jsonBytes(args)), "PowerShell corrupted skill argv: %v", actual)

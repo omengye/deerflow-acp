@@ -27,7 +27,7 @@ if ($Shard -ne 'all' -and ($Scope -ne 'skills' -or $Shard -notin 'runtime', 'res
 $consumers = @('./', './internal/runtime')
 switch ($Scope) {
     skills {
-        $packages = @('./internal/learning', './internal/skillmaintenance', './internal/skilllearningtest', './internal/skills/evolution')
+        $packages = @('./internal/learning', './internal/skillmaintenance', './internal/skilllearningtest', './internal/skills/evolution', './internal/skills', './internal/skillbehavior', './internal/engine/host')
         $files = '^skill_'
         $pattern = 'Skill|Learn|Experience|Consolidat|Reassess'
     }

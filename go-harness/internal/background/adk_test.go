@@ -204,14 +204,14 @@ func TestADKCheckpointRejectsUnboundResume(t *testing.T) {
 }
 
 func TestADKRejectsInvalidAttemptOrRevokedLeaseBeforeWork(t *testing.T) {
-	for _, mode := range []string{"revoked", "ambiguous", "not_subagent"} {
+	for _, mode := range []string{"revoked", "missing_runner", "not_subagent"} {
 		t.Run(mode, func(t *testing.T) {
 			var called, joined atomic.Bool
 			factory := &fixtureFactory{open: func(context.Context, TaskScope) (*Attempt, error) {
 				a := &Attempt{RunADK: func(context.Context) (string, error) { called.Store(true); return "unexpected", nil }, JoinAndClose: func(context.Context) error { joined.Store(true); return nil }}
 				switch mode {
-				case "ambiguous":
-					a.Agent = &fixtureNativeAgent{name: "fixture-v1"}
+				case "missing_runner":
+					a.RunADK = nil
 				case "revoked":
 					host := make(chan bt.ControlRequest, 1)
 					host <- bt.ControlRequest{Kind: bt.ControlDrain, Reason: "revoked"}

@@ -186,7 +186,7 @@ func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool,
 	if siblings {
 		count++
 	}
-	selected := EngineEino
+	selected := ""
 	if len(engine) > 0 {
 		selected = engine[0]
 	}
@@ -511,7 +511,7 @@ func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool,
 		}
 	}
 	var leaks int
-	if err = c.store.DB().QueryRow(`SELECT count(*) FROM eino_session_events WHERE session_id=? AND CAST(payload AS TEXT) LIKE '%LEAF_PRIVATE_RESULT%'`, sess.ID).Scan(&leaks); err != nil || leaks != 0 {
+	if err = c.store.DB().QueryRow(`SELECT count(*) FROM events e JOIN harness_session_engines b ON b.native_session_id=e.session_id AND b.app_name=e.app_name AND b.user_id=e.user_id WHERE b.session_id=? AND instr(e.content,'LEAF_PRIVATE_RESULT')>0`, sess.ID).Scan(&leaks); err != nil || leaks != 0 {
 		t.Fatalf("private native history leaked %d %v", leaks, err)
 	}
 	if err = c.CloseSession(ctx, sess.ID); err != nil {

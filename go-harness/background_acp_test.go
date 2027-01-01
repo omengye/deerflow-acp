@@ -67,7 +67,7 @@ func connectBackgroundACPWithStatus(t *testing.T, ctx context.Context, client *C
 }
 
 func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
-	runACPBackgroundOwnership(t, EngineEino)
+	runACPBackgroundOwnership(t, "")
 }
 
 func TestBuiltinEngineACPBackgroundOwnership(t *testing.T) {

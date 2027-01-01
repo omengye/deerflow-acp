@@ -6,31 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
-
-func TestMigrateConversationToADKNumberRoundTrip(t *testing.T) {
-	for _, raw := range []string{`{"order_id":9007199254740993}`, `{"a":[{"id":9.007199254740993e15}]}`, `{"nested":[1e-1000000000]}`, `{"x":{"id":1,"\u0069d":2}}`} {
-		ctx, native, s, x := branchFixture(t)
-		branchTurn(t, ctx, native, s, x, "inspect")
-		call := schema.AssistantMessage("", []schema.ToolCall{{ID: "id", Type: "function", Function: schema.FunctionCall{Name: "mcp_lookup", Arguments: raw}}})
-		projection := importProjection([]*schema.Message{schema.UserMessage("inspect"), call, schema.ToolMessage("result", "id"), schema.AssistantMessage("answer", nil)})
-		if err := native.AppendEvents(ctx, x.ID, []*adk.SessionEvent[*schema.Message]{projection}); err != nil {
-			t.Fatal(err)
-		}
-		enableADK(t, s.Store)
-		if _, err := s.MigrateConversationToADK(ctx, "owner", x.ID, projection.EventID); !errors.Is(err, harness.ErrExecutionConflict) {
-			t.Fatal("migration accepted ambiguous tool arguments", raw, err)
-		}
-		if engineOwner(t, s.Store, x.ID).Engine != EngineEino || engineRowCount(t, s.Store, "SELECT COUNT(*) FROM sessions") != 0 {
-			t.Fatal("rejected import changed ownership")
-		}
-	}
-}
 
 func TestADKHistoryNumberRoundTrip(t *testing.T) {
 	ctx := t.Context()

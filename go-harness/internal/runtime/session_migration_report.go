@@ -26,8 +26,8 @@ type EngineMigrationReport struct {
 	OpenLegacyExecutions int `json:"openLegacyExecutions"`
 	LegacyTasks          int `json:"legacyTasks"`
 	OpenLegacyTasks      int `json:"openLegacyTasks"`
-	// The Eino task manager still serves both engines. Its task leases and
-	// the host's child-session leases must both be released before retirement.
+	// Both the persisted task lease and the host's child-session lease
+	// must be released before a dual-engine database can be retired.
 	OpenManagerTasks      int `json:"openManagerTasks"`
 	BackgroundChildLeases int `json:"backgroundChildLeases"`
 	PendingNotifications  int `json:"pendingNotifications"`
@@ -232,6 +232,24 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER(WHERE reverted=0),COUNT(*) FILTER(WHERE reverted=1) FROM harness_adk_imports`).Scan(&r.ImportedSessions, &r.RevertedImports); err != nil {
 			return err
 		}
+		// A missing owner must never make unconverted history look empty.
+		if tables["eino_session_events"] {
+			var unowned int
+			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT DISTINCT session_id FROM eino_session_events) e
+				LEFT JOIN harness_session_engines b ON b.session_id=e.session_id AND b.generation=1 AND b.engine='eino'
+				WHERE b.session_id IS NULL`).Scan(&unowned); err != nil {
+				return err
+			}
+			r.InvalidBindings += unowned
+			// The old owner remains even for an empty imported session.
+			// After rollback, a later import must have its own generation.
+			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_session_engines b
+				WHERE b.engine='eino' AND b.active=0 AND 1<>(SELECT COUNT(*) FROM harness_adk_imports m
+				WHERE m.session_id=b.session_id AND m.reverted=0)`).Scan(&unowned); err != nil {
+				return err
+			}
+			r.InvalidBindings += unowned
+		}
 	} else if tables["harness_adk_imports"] {
 		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_adk_imports`).Scan(&r.ImportedSessions); err != nil {
 			return err
@@ -273,8 +291,11 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 	if err = inspectPrivateRoleOwners(ctx, tx, tables, r); err != nil {
 		return err
 	}
-	if r.BindingVersion != 2 || r.InvalidBindings != 0 || !tables["eino_session_events"] || !tables["harness_approvals"] {
+	if r.BindingVersion != 2 || r.InvalidBindings != 0 || !tables["eino_session_events"] {
 		return nil
+	}
+	if err = inspectImportPrefixes(ctx, tx, r); err != nil || r.InvalidBindings > 0 || !tables["harness_approvals"] {
+		return err
 	}
 	// A new admission alone rules out automated rollback, even when the
 	// runner has not appended a user event. A rewind changes the generation.
@@ -288,6 +309,30 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
         AND m.source_head=COALESCE((SELECT event_id FROM eino_session_events h WHERE h.session_id=m.session_id ORDER BY seq DESC LIMIT 1),'')
         AND m.native_count=(SELECT COUNT(*) FROM events e WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id)
         AND m.native_head=COALESCE((SELECT id FROM events e WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id ORDER BY timestamp DESC,id DESC LIMIT 1),'')`).Scan(&r.RollbackCandidates)
+}
+
+// Check the original and imported cursors without reading any message body.
+// Later turns and compactions append after the imported prefix. A rewind
+// keeps that generation and publishes a new one. Only rollback requires a
+// digest of the entire, unchanged snapshot and is handled offline.
+func inspectImportPrefixes(ctx context.Context, tx *sql.Tx, r *EngineMigrationReport) error {
+	var invalid int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_adk_imports m
+		LEFT JOIN harness_session_engines old ON old.session_id=m.session_id AND old.generation=1 AND old.engine='eino'
+		LEFT JOIN harness_session_engines b ON b.session_id=m.session_id AND b.generation=m.generation AND b.engine='adk'
+		LEFT JOIN events h ON h.app_name=b.app_name AND h.user_id=b.user_id AND h.session_id=b.native_session_id AND h.id=m.native_head
+		WHERE m.reverted=0 AND (
+			old.active IS NOT 0 OR b.session_id IS NULL OR m.native_count<0 OR
+			m.source_head<>COALESCE((SELECT event_id FROM eino_session_events e WHERE e.session_id=m.session_id ORDER BY seq DESC LIMIT 1),'') OR
+			(m.native_count=0 AND m.native_head<>'') OR
+			(m.native_count>0 AND (m.native_head='' OR h.id IS NULL OR m.native_count<>(
+				SELECT COUNT(*) FROM events e WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id
+				AND (e.timestamp,e.id)<=(h.timestamp,h.id)))))`).Scan(&invalid)
+	if err != nil {
+		return err
+	}
+	r.InvalidBindings += invalid
+	return nil
 }
 
 // Private role sessions are never independent session owners. Require the

@@ -75,7 +75,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS harness_agent_attempts_active ON harness_agent
 }
 
 // Register is idempotent for the host-derived ancestor/call identity preserved
-// in an Eino checkpoint. A resume cannot consume another task or change its recipe.
+// in an ADK checkpoint. A resume cannot consume another task or change its recipe.
 func (c *Controller) Register(ctx context.Context, invocation Invocation, maxConcurrent, maxTasks int) error {
 	if invocation.RootID == "" || invocation.ID == "" || invocation.Depth < 1 || invocation.Depth > 3 || maxConcurrent < 1 || maxTasks < 1 {
 		return ErrInvocationConflict

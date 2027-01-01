@@ -88,7 +88,7 @@ reports listener, final cleanup, endpoint and lock errors.
 `go test ./internal/localhost ./cmd/deerflow-acpd-go` covers real TCP
 authentication, bounded handshakes, pipelined frames, capacity/control
 independence, permissions, endpoint ownership and shutdown ordering. A child
-process fixture runs the actual daemon entry point with a real Eino OpenAI SSE
+process fixture runs the actual daemon entry point with a real ADK OpenAI SSE
 provider, checks cancellation/cleanup and persistence after restart, and
 rejects a second process using the same data directory.
 
@@ -100,5 +100,5 @@ The same variable enables `TestExistingRustBridgeV2Lifecycle` in
 `cmd/deerflow-acpd-go`. It launches the real Go daemon and the Rust Bridge with
 `--protocol v2`, using a local SSE model fixture to check prompt state order,
 permission forwarding, cancellation, session isolation, resume, replay and
-image input reaching the Eino model adapter.
+image input reaching the ADK model adapter.
 Build the Bridge with `cargo build --locked` in `bridge/` before running it.

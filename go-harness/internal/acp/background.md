@@ -1,6 +1,6 @@
 # Background tasks over ACP
 
-The native Eino backend advertises `_meta.deerflow.background` at initialize.
+The ADK backend advertises `_meta.deerflow.background` at initialize.
 These are DeerFlow extensions to ACP version 1. They do not add an HTTP service.
 Custom SDK engines do not automatically advertise or acquire background support.
 

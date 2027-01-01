@@ -18,7 +18,7 @@ import (
 // Use real host tools, receipts, model serialization and the run commit. The
 // file appears between two model-directed reads. The host never replays one.
 func TestSDKGoalRecoveryAndChecklist(t *testing.T) {
-	runGoalRecoveryAndChecklist(t, EngineEino)
+	runGoalRecoveryAndChecklist(t, "")
 }
 
 func TestBuiltinEngineGoalRecoveryAndChecklist(t *testing.T) {
@@ -106,7 +106,7 @@ func runGoalRecoveryAndChecklist(t *testing.T, engine string) {
 // iteration. Reopening the client must not replay the initial answer,
 // charge the evaluator twice or use the evaluation as a tool grant.
 func TestBuiltinEngineGoalContinuationApproval(t *testing.T) {
-	for _, engine := range []string{EngineEino, EngineADK} {
+	for _, engine := range []string{EngineADK} {
 		t.Run(engine, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 			defer cancel()
@@ -180,7 +180,7 @@ func TestBuiltinEngineGoalContinuationApproval(t *testing.T) {
 			if err = c.Close(); err != nil {
 				t.Fatal(err)
 			}
-			cfg.NewSessionEngine = EngineEino
+			cfg.NewSessionEngine = ""
 			c = openEngineTest(t, cfg)
 			if _, err = c.LoadSession(ctx, x.ID, workspace, false, nil); err != nil {
 				t.Fatal(err)

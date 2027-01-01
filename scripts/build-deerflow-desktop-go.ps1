@@ -147,11 +147,11 @@ Copy-Item -LiteralPath (Join-Path $repoRoot "integrations\agent-team\desktop-def
 Copy-Item -LiteralPath (Join-Path $repoRoot "integrations\agent-team\README.md") -Destination (Join-Path $packageResources "agent-team.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\go-native-tools.md") -Destination (Join-Path $packageResources "go-native-tools.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\search-plugins.md") -Destination (Join-Path $packageResources "search-plugins.md")
-Copy-Item -LiteralPath (Join-Path $repoRoot "docs\eino-external-acp.md") -Destination (Join-Path $packageResources "eino-external-acp.md")
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\eino-external-acp.md") -Destination (Join-Path $packageResources "external-acp.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\model-output-limits.md") -Destination (Join-Path $packageResources "model-output-limits.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\skill-python-support-20261018.md") -Destination (Join-Path $packageResources "skill-python-support-20261018.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\harness-reliability-20261012.md") -Destination (Join-Path $packageResources "harness-reliability-20261012.md")
-Copy-Item -LiteralPath (Join-Path $repoRoot "docs\eino-three-iterations-20261004.md") -Destination (Join-Path $packageResources "eino-three-iterations.md")
+Copy-Item -LiteralPath (Join-Path $repoRoot "go-harness\tests\adkp0\rollout.md") -Destination (Join-Path $packageResources "adk-upgrade.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\skill-business-suites.md") -Destination (Join-Path $packageResources "skill-business-suites.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\deerflow-capabilities.md") -Destination (Join-Path $packageResources "deerflow-capabilities.md")
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\channel-plugins.md") -Destination (Join-Path $packageResources "channel-plugins.md")
@@ -186,7 +186,7 @@ daemon and the Rust ACP Bridge. It does not include or require a Python runtime.
 Desktop history and preferences: user-data/desktop
 DeerFlow config: user-data/config/config.yaml
 Desktop MCP servers: user-data/config/client-mcp-servers.json
-External ACP agents: user-data/config/acp-agents.json. See resources/eino-external-acp.md
+External ACP agents: user-data/config/acp-agents.json. See resources/external-acp.md
 for the agy preset, session working directory, proxy settings and task controls.
 Go harness state: selected by user-data/config/runtime-data.json when present;
 fresh profiles use user-data/config/go-harness-state and persist their binding. Preserve the binding and

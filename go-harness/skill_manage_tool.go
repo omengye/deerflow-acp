@@ -13,7 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
@@ -128,6 +128,21 @@ func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Regist
 
 func (t *skillManageTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
+// Reject retired actions before ADK validates the enum during dispatch. The
+// guard can then certify non-execution without guessing from an SDK error.
+func (*skillManageTool) PrepareToolArguments(_ context.Context, args string) (string, error) {
+	var in skillManageInput
+	if err := decodeBackgroundArguments(args, &in); err != nil {
+		return "", harness.ErrInvalidInput
+	}
+	switch in.Action {
+	case "create", "edit", "patch", "write_file", "remove_file", "get", "publish":
+		return args, nil
+	default:
+		return "", harness.ErrInvalidInput
+	}
+}
+
 func (t *skillManageTool) actor(ctx context.Context) (string, *agents.Invocation, error) {
 	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || interaction.ToolCallID(ctx, nil) == "" {
 		return "", nil, harness.ErrPermissionDenied
@@ -140,7 +155,7 @@ func (t *skillManageTool) actor(ctx context.Context) (string, *agents.Invocation
 	if !ok || scope.RootBudgetID != root || scope.MemberID != t.run.RunID || scope.SessionID != t.run.Session.ID || scope.AttemptID == "" {
 		return "", nil, harness.ErrPermissionDenied
 	}
-	role, active, err := einoengine.CurrentRole(ctx)
+	role, active, err := hostengine.CurrentRole(ctx)
 	if err != nil {
 		return "", nil, err
 	}
@@ -298,6 +313,13 @@ type skillToolRejection struct{ message, result string }
 
 func (e *skillToolRejection) Error() string      { return e.message }
 func (e *skillToolRejection) ToolResult() string { return e.result }
+func (e *skillToolRejection) SkillRejectionCode() string {
+	var failure struct{ Code string }
+	if json.Unmarshal([]byte(e.result), &failure) != nil {
+		return ""
+	}
+	return failure.Code
+}
 
 func (t *skillManageTool) mutationTarget(ctx context.Context, input skillManageInput, role *agents.Invocation) (harness.SkillTarget, string) {
 	if input.Action == "create" {

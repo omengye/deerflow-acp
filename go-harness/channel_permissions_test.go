@@ -17,7 +17,7 @@ import (
 )
 
 func TestChannelModesNativeToolsAndDesktopResume(t *testing.T) {
-	runChannelModes(t, EngineEino)
+	runChannelModes(t, "")
 }
 
 func TestBuiltinEngineChannelModes(t *testing.T) {

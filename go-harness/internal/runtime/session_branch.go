@@ -65,7 +65,9 @@ func captureConversationTurnTx(ctx context.Context, tx *sql.Tx, runID string) er
 	if owner.Engine == EngineADK {
 		return captureADKTurnTx(ctx, tx, owner, sessionID, runID)
 	}
-	return captureLegacyTurnTx(ctx, tx, sessionID, runID)
+	// An injected engine owns its own history. Built-in sessions have
+	// passed the ADK-only gate and cannot reach this path.
+	return nil
 }
 
 func recordConversationTurnTx(ctx context.Context, tx *sql.Tx, sessionID, runID, eventID, turnID string, seq int64) error {
@@ -100,11 +102,10 @@ func conversationStateTx(ctx context.Context, tx *sql.Tx, id string) (Conversati
 	if err != nil {
 		return state, err
 	}
-	if b.Engine == EngineADK {
-		state.HeadEventID, err = adkHeadTx(ctx, tx, b)
-	} else {
-		err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_id FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1),'')`, id).Scan(&state.HeadEventID)
+	if b.Engine != EngineADK {
+		return state, ErrADKUpgradeRequired
 	}
+	state.HeadEventID, err = adkHeadTx(ctx, tx, b)
 	if err != nil {
 		return state, err
 	}
@@ -129,14 +130,6 @@ func conversationStateTx(ctx context.Context, tx *sql.Tx, id string) (Conversati
 	return state, nil
 }
 
-func backfillConversationTx(ctx context.Context, tx *sql.Tx, id string) error {
-	b, err := SessionEngineTx(ctx, tx, id)
-	if err != nil || b.Engine == EngineADK {
-		return err
-	}
-	return backfillLegacyConversationTx(ctx, tx, id)
-}
-
 func (s *Service) ConversationTurns(ctx context.Context, owner, id string) (ConversationState, error) {
 	ctx, release, err := s.Coordinator.Begin(ctx, id, owner)
 	if err != nil {
@@ -154,9 +147,6 @@ func (s *Service) ConversationTurns(ctx context.Context, owner, id string) (Conv
 	if err = conversationSafeTx(ctx, tx, id); err != nil {
 		return ConversationState{}, err
 	}
-	if err = backfillConversationTx(ctx, tx, id); err != nil {
-		return ConversationState{}, err
-	}
 	result, err := conversationStateTx(ctx, tx, id)
 	if err != nil {
 		return result, err
@@ -171,13 +161,11 @@ type conversationPayload struct {
 }
 
 func readConversationPayloads(ctx context.Context, tx *sql.Tx, id string, owner EngineBinding, nativeThrough, eventThrough int64) ([]conversationPayload, []conversationPayload, error) {
-	var native, business []conversationPayload
-	var err error
-	if owner.Engine == EngineADK {
-		native, err = readADKHistoryTx(ctx, tx, id, owner, nativeThrough)
-	} else {
-		native, err = readEinoHistoryTx(ctx, tx, id, nativeThrough)
+	if owner.Engine != EngineADK {
+		return nil, nil, ErrADKUpgradeRequired
 	}
+	var business []conversationPayload
+	native, err := readADKHistoryTx(ctx, tx, id, owner, nativeThrough)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -348,9 +336,6 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 	if err != nil {
 		return ConversationState{}, err
 	}
-	if err = backfillConversationTx(ctx, tx, source.ID); err != nil {
-		return ConversationState{}, err
-	}
 	state, err := conversationStateTx(ctx, tx, source.ID)
 	if err != nil {
 		return state, err
@@ -461,33 +446,19 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 			return state, err
 		}
 	}
-	nativePositions := map[string]int64{}
-	eventPositions := map[int64]int64{}
-	if targetBinding.Engine == EngineADK {
-		nativePositions, err = writeADKHistoryTx(ctx, tx, targetBinding, native, source.ID, target.ID, mapping)
-		if err != nil {
-			return state, err
-		}
-		for _, turn := range state.Turns[:retained] {
-			pos := nativePositions[turn.EventID]
-			if pos == 0 || native[pos-1].sequence != turn.nativeSequence {
-				return state, harness.ErrExecutionConflict
-			}
-		}
-		native = nil
+
+	if targetBinding.Engine != EngineADK {
+		return state, ErrADKUpgradeRequired
 	}
-	for _, p := range native {
-		data, e := remapConversationAssets(p.data, source.ID, target.ID, mapping)
-		if e != nil {
-			return state, e
-		}
-		res, e := tx.ExecContext(ctx, `INSERT INTO eino_session_events(session_id,event_id,kind,payload) VALUES(?,?,?,?)`, target.ID, p.eventID, p.kind, data)
-		if e != nil {
-			return state, e
-		}
-		nativePositions[p.eventID], err = res.LastInsertId()
-		if err != nil {
-			return state, err
+	eventPositions := map[int64]int64{}
+	nativePositions, err := writeADKHistoryTx(ctx, tx, targetBinding, native, source.ID, target.ID, mapping)
+	if err != nil {
+		return state, err
+	}
+	for _, turn := range state.Turns[:retained] {
+		pos := nativePositions[turn.EventID]
+		if pos == 0 || native[pos-1].sequence != turn.nativeSequence {
+			return state, harness.ErrExecutionConflict
 		}
 	}
 	for _, p := range business {
@@ -588,11 +559,10 @@ func saveConversationOperation(ctx context.Context, tx *sql.Tx, req Conversation
 }
 
 func (s *Service) rewindConversationTx(ctx context.Context, tx *sql.Tx, req ConversationBranchRequest, encoded []byte, state ConversationState, retained int, eventThrough int64, owner EngineBinding) (ConversationState, error) {
-	if owner.Engine == EngineADK {
-		if err := s.Store.rewindADKTx(ctx, tx, owner, req.SessionID, state.Turns[:retained]); err != nil {
-			return state, err
-		}
-	} else if err := rewindEinoTx(ctx, tx, req, state, retained); err != nil {
+	if owner.Engine != EngineADK {
+		return state, ErrADKUpgradeRequired
+	}
+	if err := s.Store.rewindADKTx(ctx, tx, owner, req.SessionID, state.Turns[:retained]); err != nil {
 		return state, err
 	}
 	var head int64

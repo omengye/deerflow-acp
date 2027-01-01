@@ -16,7 +16,7 @@ import (
 )
 
 func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
-	runTaskInspection(t, EngineEino)
+	runTaskInspection(t, "")
 }
 
 func TestBuiltinEngineTaskInspection(t *testing.T) {
@@ -219,7 +219,7 @@ func runTaskInspection(t *testing.T, engine string) {
 }
 
 func TestPersonalHomeChildReuse(t *testing.T) {
-	runHomeChildReuse(t, EngineEino)
+	runHomeChildReuse(t, "")
 }
 
 func TestBuiltinEngineHomeChildReuse(t *testing.T) {

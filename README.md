@@ -6,7 +6,7 @@ DeerFlow 是一个能在项目目录里工作的 AI 助手。你可以在 Window
 
 ## Harness 能力亮点
 
-桌面端、ACP 和 Go SDK 共用 Go 运行时。默认使用 [CloudWeGo Eino](https://github.com/cloudwego/eino)。可在独立数据目录通过 `--new-session-engine=adk` 试用 [Google ADK Go](https://github.com/google/adk-go)。开关只影响新会话，已有执行继续使用记录中的引擎。两条路径共用 SQLite 中的权限、工具回执和预算。切换前请阅读[双引擎验收与回退说明](go-harness/tests/adkp0/rollout.md)。
+桌面端、ACP 和 Go SDK 共用 [Google ADK Go](https://github.com/google/adk-go) 运行时。新安装使用默认设置即可。旧数据目录请先按[离线升级与回退说明](go-harness/tests/adkp0/rollout.md)在副本中转换并检查，服务不会自动接管旧库。
 
 ### 多 Agent 编排
 
@@ -202,7 +202,7 @@ Waku 桌面发行构建使用 `-Configuration Release -CreateZip`，要求干净
 
 ## 开发验证
 
-当前使用 Eino 0.10 的固定提交 [`221b8559`](go-harness/third_party/eino/PATCH.md) 和 Go `1.26.12`，版本配置见 [go.mod](go-harness/go.mod)。子代理、技能管理与原生 Go 交付的范围见[实施方案](docs/eino-subagents-skill-evolution-plan.md)和[实施记录](docs/eino-subagents-skill-evolution-status.md)。桌面发行包需要单独验收。
+后端使用 Google ADK Go v2.11.0 和 Go 1.26.12，依赖见 [go.mod](go-harness/go.mod)。[迁移设计](docs/rfc/0002-google-adk-go-migration.md) 说明了原生会话、工具、审批和后台任务的分工。
 
 可以先运行 [Harness 行为测试](go-harness/internal/engine/eino/testdata/behavior-evals/README.md)。它用模拟模型和工具驱动实际的 SQLite 会话、检查点和预算逻辑，覆盖审批等待中重启、工具执行中断、上下文超限和重复调用等场景，无需模型密钥。MCP 资源重建在本地模拟服务中有测试覆盖，外部 MCP 服务和桌面真实交互仍需单独验收。
 
@@ -222,7 +222,7 @@ Buzz 的配置迁移、权限策略、故障恢复与独立构建见[适配器�
 ## 致谢
 
 - 感谢字节跳动开源 [DeerFlow](https://github.com/bytedance/deer-flow)。本项目的多 Agent 协作、工具调用和技能设计参考了它的实现。
-- 感谢字节跳动和 CloudWeGo 社区开源 [Eino](https://github.com/cloudwego/eino)。本项目基于 Eino 构建 Go 运行时，用于接入模型、调用工具和编排 Agent。
+- 感谢 Google 和 [ADK Go 社区](https://github.com/google/adk-go)提供 Agent 运行时。感谢 CloudWeGo 社区对项目早期版本的支持。
 - 感谢 [Waku](https://github.com/egoist/waku) 的作者和贡献者。DeerFlow 桌面版基于 Waku 开发，沿用了它的 GPUI 会话工作台、原生组件和主题系统。
 
 ## 许可证

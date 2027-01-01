@@ -20,7 +20,7 @@ import (
 )
 
 // The child executable acts as a tiny CLI fixture. Production launcher,
-// sandbox, Eino middleware and durable permission/receipt handling remain real.
+// sandbox, ADK callbacks and durable permission/receipt handling remain real.
 func TestMain(m *testing.M) {
 	if code, handled := openCLIFailureFixture(); handled {
 		os.Exit(code)

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,10 +12,11 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
-	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	driver "modernc.org/sqlite"
@@ -33,6 +35,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	src := flags.String("db", "", "existing trusted SQLite snapshot (read-only)")
 	dir := flags.String("out", "", "new directory for the converted database, named harness.db")
 	undo := flags.Bool("rollback", false, "reverse an unchanged import in the new copy")
+	converter := flags.String("converter", "", "absolute local path to the trusted offline converter (defaults to the executable directory)")
 	var ids []string
 	seen := map[string]bool{}
 	flags.Func("session", "foreground session ID to convert (repeatable)", func(id string) error {
@@ -49,6 +52,10 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if flags.NArg() != 0 || strings.TrimSpace(*src) == "" || strings.TrimSpace(*dir) == "" || len(ids) == 0 {
 		return errors.New("provide -db, -out and at least one -session")
 	}
+	exe, err := converterPath(*converter)
+	if err != nil {
+		return err
+	}
 	dest, err := filepath.Abs(*dir)
 	if err != nil {
 		return err
@@ -58,8 +65,10 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 		return err
 	}
 	work := filepath.Join(dest, "snapshot.partial")
+	stage := filepath.Join(dest, "converted.partial")
 	published := false
 	defer func() {
+		_ = os.RemoveAll(stage)
 		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 			_ = os.Remove(work + suffix)
 		}
@@ -70,14 +79,14 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	if err = backup(ctx, *src, work); err != nil {
 		return err
 	}
-	report, err := convert(ctx, work, ids, *undo)
+	report, err := convert(ctx, exe, work, stage, ids, *undo, diagnostics)
 	if err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = os.Rename(work, filepath.Join(dest, "harness.db")); err != nil {
+	if err = os.Rename(filepath.Join(stage, "harness.db"), filepath.Join(dest, "harness.db")); err != nil {
 		return err
 	}
 	published = true
@@ -123,76 +132,139 @@ func backup(ctx context.Context, src, work string) error {
 	})
 }
 
-func convert(ctx context.Context, work string, ids []string, undo bool) (report hr.EngineMigrationReport, err error) {
-	// Refuse unknown versions and split ownership before running migrations.
-	db, err := sqlite.OpenReadOnly(work)
+func converterPath(configured string) (string, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	self, err = filepath.EvalSymlinks(self)
+	if err != nil {
+		return "", err
+	}
+	if configured == "" {
+		name := "deerflow-engine-converter"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		configured = filepath.Join(filepath.Dir(self), name)
+	}
+	if !filepath.IsAbs(configured) || strings.HasPrefix(filepath.ToSlash(configured), "//") {
+		return "", errors.New("-converter requires an absolute local path")
+	}
+	// Never resolve the converter via PATH, a database directory or an alias
+	// back to this frontend. A converter runs with the operator's authority.
+	info, err := os.Lstat(configured)
+	if err != nil {
+		return "", fmt.Errorf("locate trusted offline converter (use -converter): %w", err)
+	}
+	own, err := os.Stat(self)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || os.SameFile(info, own) {
+		return "", errors.New("invalid offline converter")
+	}
+	return configured, nil
+}
+
+func inspect(ctx context.Context, path string) (report hr.EngineMigrationReport, err error) {
+	db, err := sqlite.OpenReadOnly(path)
 	if err != nil {
 		return report, err
 	}
-	initial, err := hr.InspectEngineMigration(ctx, db)
-	if err = errors.Join(err, db.Close()); err != nil {
-		return report, err
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return hr.InspectEngineMigration(ctx, db)
+}
+
+// The transition binary is the only component that decodes legacy messages.
+// It receives a consistent private SQLite copy, never the operator's source.
+func convert(ctx context.Context, exe, work, stage string, ids []string, undo bool, diagnostics io.Writer) (hr.EngineMigrationReport, error) {
+	initial, err := inspect(ctx, work)
+	if err != nil {
+		return initial, err
 	}
 	if initial.InvalidBindings != 0 {
-		return report, errors.New("invalid source engine bindings")
+		return initial, errors.New("invalid source engine bindings")
 	}
-	native, err := sqlite.Open(work)
+	args := []string{"-db", work, "-out", stage}
+	for _, id := range ids {
+		args = append(args, "-session", id)
+	}
+	if undo {
+		args = append(args, "-rollback")
+	}
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = diagnostics
+	if err = cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return initial, ctx.Err()
+		}
+		return initial, fmt.Errorf("offline converter failed: %w", err)
+	}
+	var claimed hr.EngineMigrationReport
+	if json.Unmarshal(stdout.Bytes(), &claimed) != nil {
+		return initial, errors.New("invalid converter report")
+	}
+	return verify(ctx, stage, initial, claimed, ids, undo)
+}
+
+func verify(ctx context.Context, stage string, initial, claimed hr.EngineMigrationReport, ids []string, undo bool) (report hr.EngineMigrationReport, err error) {
+	path := filepath.Join(stage, "harness.db")
+	info, err := os.Lstat(stage)
+	if err != nil || !info.IsDir() {
+		return report, errors.New("missing converter output directory")
+	}
+	info, err = os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return report, errors.New("missing converted database")
+	}
+	// Only the main database is published. Never strand committed WAL pages.
+	for _, suffix := range []string{"-wal", "-journal"} {
+		st, e := os.Lstat(path + suffix)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil || !st.Mode().IsRegular() || st.Size() != 0 {
+			return report, errors.New("incomplete destination checkpoint")
+		}
+	}
+	db, err := sqlite.OpenReadOnly(path)
 	if err != nil {
 		return report, err
 	}
-	defer func() { err = errors.Join(err, native.Close()) }()
-	store, err := hr.NewStore(ctx, native.DB())
+	defer func() { err = errors.Join(err, db.Close()) }()
+	report, err = hr.InspectEngineMigration(ctx, db)
 	if err != nil {
 		return report, err
 	}
-	if _, err = sessiondb.New(native.DB()); err != nil {
-		return report, err
+	delta, want := len(ids), "adk"
+	if undo {
+		delta, want = -delta, "eino"
 	}
-	service := hr.NewService(store, nil, "")
-	const owner = "offline"
-	for index, id := range ids {
-		if _, err = service.Coordinator.Attach(id, owner); err != nil {
-			return report, err
-		}
-		state, e := service.ConversationTurns(ctx, owner, id)
-		if e == nil {
-			if undo {
-				e = service.RollbackConversationImport(ctx, owner, id, state.HeadEventID)
-			} else {
-				_, e = service.MigrateConversationToADK(ctx, owner, id, state.HeadEventID)
-			}
-		}
-		if e != nil {
-			return report, fmt.Errorf("session #%d: %w", index+1, e)
-		}
-	}
-	report, err = store.InspectEngineMigration(ctx)
-	if err != nil {
-		return report, err
-	}
-	if report.InvalidBindings != 0 || report.ADKSessions+report.EinoSessions != initial.ADKSessions+initial.EinoSessions {
+	if report != claimed || report.InvalidBindings != 0 || report.ADKSessions != initial.ADKSessions+delta || report.EinoSessions != initial.EinoSessions-delta {
 		return report, errors.New("invalid destination engine bindings")
 	}
+	for i, id := range ids {
+		var owner string
+		if err = db.QueryRowContext(ctx, "SELECT engine FROM harness_session_engines WHERE session_id=? AND active=1", id).Scan(&owner); err != nil || owner != want {
+			return report, fmt.Errorf("session #%d: invalid destination engine", i+1)
+		}
+	}
 	var check string
-	if err = native.DB().QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil {
+	if err = db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&check); err != nil {
 		return report, err
 	}
 	if check != "ok" {
 		return report, errors.New("destination failed SQLite integrity check")
 	}
 	var invalid bool
-	if err = native.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalid); err != nil {
+	if err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)").Scan(&invalid); err != nil {
 		return report, err
 	}
 	if invalid {
 		return report, errors.New("destination failed foreign key check")
-	}
-	var busy, logged, flushed int
-	if err = native.DB().QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logged, &flushed); err != nil {
-		return report, err
-	}
-	if busy != 0 || logged != flushed {
-		return report, errors.New("incomplete destination checkpoint")
 	}
 	return report, nil
 }

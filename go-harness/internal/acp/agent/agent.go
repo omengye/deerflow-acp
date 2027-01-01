@@ -902,7 +902,7 @@ func contentMessageID(e harness.RunEvent, role string) string {
 	return fmt.Sprintf("%s/%d/%s", e.SessionID, e.Sequence, role)
 }
 
-// A terminal tool event separates assistant messages within a run. Eino can
+// A terminal tool event separates assistant messages within a run. ADK can
 // publish the pending tool card before the model's preceding text delta, so
 // resetting at tool_start would give both that text and the next model reply
 // the same ID. The first persisted event sequence after the terminal boundary

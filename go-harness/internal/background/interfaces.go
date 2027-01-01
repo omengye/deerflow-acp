@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
@@ -68,8 +67,7 @@ type Authorizer interface {
 }
 
 type Attempt struct {
-	Agent adk.ResumableAgent
-	// RunADK is the alternative runner for a host-bound subagent attempt.
+	// RunADK executes one host-bound subagent attempt.
 	// It must honor the supplied context and return only after its work joins.
 	// The host continues to own authorization, checkpoints and cleanup.
 	RunADK func(context.Context) (string, error)

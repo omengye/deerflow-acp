@@ -40,7 +40,7 @@ func skillToolResponse(w http.ResponseWriter, stream bool, name, args, text stri
 }
 
 func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
-	for _, mode := range []string{"root", "role", "background-role", "managed-create", "builtin-overlay", "builtin-create", "hidden-role-skill", "budget-exhausted", "read-only", "tool-denied"} {
+	for _, mode := range []string{"root", "role", "background-role", "managed-create", "builtin-overlay", "builtin-create", "hidden-role-skill", "budget-exhausted", "read-only", "tool-denied", "role-inherits", "role-denied", "host-denied-role"} {
 		t.Run(mode, func(t *testing.T) {
 			workspace, cfg := skillFixture(t)
 			cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}
@@ -69,7 +69,8 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 			var mu sync.Mutex
 			calls := map[string]int{}
 			var toolResult string
-			roleMode := mode == "role" || mode == "background-role" || mode == "hidden-role-skill"
+			deniedRole := mode == "role-inherits" || mode == "role-denied" || mode == "host-denied-role"
+			roleMode := mode == "role" || mode == "background-role" || mode == "hidden-role-skill" || deniedRole
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var request struct {
 					Model    string                                       `json:"model"`
@@ -103,11 +104,12 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 					for _, entry := range request.Tools {
 						visible = visible || entry.Function.Name == "skill_manage"
 					}
-					want := mode != "read-only" && mode != "tool-denied"
+					want := mode != "read-only" && mode != "tool-denied" && mode != "host-denied-role" && !(deniedRole && request.Model == "child")
 					if visible != want {
 						t.Errorf("skill_manage visible=%t, want=%t for %s", visible, want, request.Model)
 					}
-					if !want {
+					// Also try an unsolicited child call to a forbidden capability.
+					if !want && !deniedRole {
 						skillToolResponse(w, request.Stream, "", "", "No candidate tool available")
 						return
 					}
@@ -151,9 +153,15 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 				if mode == "hidden-role-skill" {
 					selected = []string{}
 				}
-				cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"editor": {Description: "Propose improvements", SystemPrompt: "Propose a skill change without publishing it", Model: "child", Tools: []string{"skill_manage"}, Skills: selected}}}
+				tools := []string{"skill_manage"}
+				if mode == "role-inherits" {
+					tools = nil
+				} else if mode == "role-denied" {
+					tools = []string{"read_file"}
+				}
+				cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"editor": {Description: "Propose improvements", SystemPrompt: "Propose a skill change without publishing it", Model: "child", Tools: tools, Skills: selected}}}
 			}
-			if mode == "tool-denied" {
+			if mode == "tool-denied" || mode == "host-denied-role" {
 				cfg.ToolPolicy = harness.ToolPolicy{Denylist: []string{"skill_manage"}}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -209,9 +217,13 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 			mu.Lock()
 			reviewCalls := calls["moderator"] + calls["evaluator"]
 			totalCalls := reviewCalls + calls["parent"] + calls["child"]
+			childCalls := calls["child"]
 			resultText := toolResult
 			mu.Unlock()
-			wantProposal := mode != "hidden-role-skill" && mode != "builtin-create" && mode != "builtin-overlay" && mode != "read-only" && mode != "tool-denied"
+			if deniedRole && childCalls != 2 {
+				t.Fatalf("expected an attempted call and a terminal rejection, child calls=%d", childCalls)
+			}
+			wantProposal := !deniedRole && mode != "hidden-role-skill" && mode != "builtin-create" && mode != "builtin-overlay" && mode != "read-only" && mode != "tool-denied"
 			if wantProposal {
 				if len(page.Proposals) != 1 {
 					t.Fatalf("candidate count=%d result=%s", len(page.Proposals), resultText)
@@ -245,14 +257,24 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			denials := 0
 			for _, receipt := range receipts {
 				want := harness.ReceiptCompleted
-				if mode == "builtin-create" || mode == "builtin-overlay" || mode == "hidden-role-skill" {
+				if deniedRole || mode == "builtin-create" || mode == "builtin-overlay" || mode == "hidden-role-skill" {
 					want = harness.ReceiptNotExecuted
 				}
 				if receipt.ToolName == "skill_manage" && receipt.State != want {
 					t.Fatalf("candidate receipt=%s want=%s: %+v", receipt.State, want, receipt)
 				}
+				if deniedRole && receipt.ToolName == "skill_manage" {
+					denials++
+					if receipt.ArgumentsSummary != "{}" {
+						t.Fatal("unavailable role tool retained private arguments")
+					}
+				}
+			}
+			if deniedRole && denials != 1 {
+				t.Fatalf("denied role receipts=%d", denials)
 			}
 		})
 	}

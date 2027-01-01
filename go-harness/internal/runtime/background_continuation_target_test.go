@@ -13,8 +13,10 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
+	"google.golang.org/adk/v2/session"
 )
 
 type backgroundTargetFixture struct {
@@ -32,7 +34,7 @@ type continuationScanController struct{ harness.BackgroundController }
 func newBackgroundTargetFixture(t *testing.T, foreground bool) *backgroundTargetFixture {
 	t.Helper()
 	ctx := context.Background()
-	owner := newBackgroundHostFixture(t)
+	owner := newBackgroundHostWithEngine(t, "", EngineADK)
 	depth, enabled := 3, true
 	config := harness.SubagentsConfig{MaxDepth: &depth, AutoContinue: &enabled,
 		Agents: map[string]harness.AgentConfig{"general-purpose": {DelegateTo: []string{"middle", "leaf"}}},
@@ -146,14 +148,50 @@ func newBackgroundTargetFixture(t *testing.T, foreground bool) *backgroundTarget
 		t.Fatal(err)
 	}
 	service.Background = continuationScanController{}
-	f := &backgroundTargetFixture{owner: owner, child: child, service: service, note: note,
-		recipient: interaction.RoleContext{Invocation: invocation, SessionID: request.Session.ID, RunID: request.RunID, Messages: json.RawMessage(`[{"role":"user","content":"private goal"},{"role":"assistant","content":"delegated work"}]`)}}
+	return &backgroundTargetFixture{owner: owner, child: child, service: service, note: note,
+		recipient: stageBackgroundTargetFixture(t, owner, invocation, "private goal", "delegated work")}
+}
+
+func stageBackgroundTargetFixture(t *testing.T, owner *backgroundHostFixture, invocation agents.Invocation, input, output string) interaction.RoleContext {
+	t.Helper()
+	ctx := t.Context()
+	// Pin the same verified ADK prefix that will be read again in the
+	// continuation admission transaction, including nested private roles.
+	svc, err := sessiondb.New(owner.store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipient := interaction.RoleContext{Invocation: invocation, SessionID: owner.binding.ChildSessionID, RunID: owner.binding.TaskID}
+	binding := engineOwner(t, owner.store, recipient.SessionID)
+	if invocation.ID != owner.binding.RoleID() {
+		binding.NativeSessionID = agents.PrivateSessionID(binding.NativeSessionID, invocation.ID)
+		if _, err = svc.Create(ctx, &session.CreateRequest{AppName: binding.AppName, UserID: binding.UserID, SessionID: binding.NativeSessionID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history := nativeHistory(t, svc, binding)
+	for i, ev := range []*session.Event{nativeText(ctx, recipient.RunID, "user", "user", input), nativeText(ctx, recipient.RunID, "lead", "model", output)} {
+		ev.Timestamp = time.Unix(1700000000+int64(i), 0)
+		if err = svc.AppendEvent(ctx, history, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err = executionTx(ctx, owner.store, func(tx *sql.Tx) error {
-		return stageRoleContextTx(ctx, tx, background.BudgetScope(owner.scope), f.recipient)
+		prefix, messages, err := rolePrefixTx(ctx, tx, binding)
+		if err != nil {
+			return err
+		}
+		// The role summary commits to the prefix without copying the prompt.
+		if len(prefix) != 2 || !strings.Contains(string(prefix[0].data), input) ||
+			strings.Contains(string(messages), input) || !strings.Contains(string(messages), output) {
+			return harness.ErrExecutionConflict
+		}
+		recipient.Messages = messages
+		return stageRoleContextTx(ctx, tx, background.BudgetScope(owner.scope), recipient)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return f
+	return recipient
 }
 
 func (f *backgroundTargetFixture) completeParent(t *testing.T) {

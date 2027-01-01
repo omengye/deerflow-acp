@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manage the Eino Go ACP daemon; no dependency installation or HTTP service.
+# Manage the ADK Go ACP daemon; no dependency installation or HTTP service.
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$script_dir"
@@ -35,7 +35,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --python|--python=*)
-            printf '%s\n' '--python has been removed; use --daemon PATH with the Eino Go executable.' >&2
+            printf '%s\n' '--python has been removed; use --daemon PATH with the ADK Go executable.' >&2
             exit 2
             ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;

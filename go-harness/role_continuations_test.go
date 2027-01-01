@@ -295,18 +295,13 @@ func runPrivateParentContinuation(t *testing.T, automatic, ancestor, fail bool) 
 	if err = c.store.DB().QueryRow(`SELECT count(*) FROM harness_agent_invocations`).Scan(&roles); err != nil || roles != depth {
 		t.Fatalf("continuation spent another task %d %v", roles, err)
 	}
-	if err = c.store.DB().QueryRow(`SELECT count(*) FROM eino_session_events WHERE session_id=? AND CAST(payload AS TEXT) LIKE '%LEAF_FINISHED_RESULT%'`, sess.ID).Scan(&nativeLeaks); err != nil || nativeLeaks != 0 {
-		t.Fatalf("private continuation polluted root history %d %v", nativeLeaks, err)
-	}
 	// Inspect the actual root binding, including its generated native id.
 	// A query against the public id alone would miss every ADK event.
 	var rootEvents int
-	if defaultNewSessionEngine == EngineADK {
-		if err = c.store.DB().QueryRow(`SELECT count(*),coalesce(sum(instr(e.content,'LEAF_FINISHED_RESULT')>0),0)
+	if err = c.store.DB().QueryRow(`SELECT count(*),coalesce(sum(instr(e.content,'LEAF_FINISHED_RESULT')>0),0)
 FROM events e JOIN harness_session_engines b ON b.native_session_id=e.session_id AND b.user_id=e.user_id AND b.app_name=e.app_name
-WHERE b.session_id=? AND b.engine='adk'`, sess.ID).Scan(&rootEvents, &nativeLeaks); err != nil || nativeLeaks != 0 || defaultNewSessionEngine == EngineADK && rootEvents == 0 {
-			t.Fatalf("ADK root history has %d events and %d private leaks: %v", rootEvents, nativeLeaks, err)
-		}
+WHERE b.session_id=? AND b.engine='adk'`, sess.ID).Scan(&rootEvents, &nativeLeaks); err != nil || nativeLeaks != 0 || rootEvents == 0 {
+		t.Fatalf("ADK root history has %d events and %d private leaks: %v", rootEvents, nativeLeaks, err)
 	}
 	before := continuations.Load()
 	duplicate, err := c.ProcessBackgroundNotification(ctx, sess.ID, note.ID, nil, nil)
@@ -354,8 +349,10 @@ WHERE b.session_id=? AND b.engine='adk'`, sess.ID).Scan(&rootEvents, &nativeLeak
 	if rootCalls.Load() != rootCount+1 {
 		t.Fatalf("root did not receive one summary: %d want %d", rootCalls.Load(), rootCount+1)
 	}
-	if err = c.store.DB().QueryRow(`SELECT count(*) FROM eino_session_events WHERE session_id=? AND CAST(payload AS TEXT) LIKE '%LEAF_FINISHED_RESULT%'`, sess.ID).Scan(&nativeLeaks); err != nil || nativeLeaks != 0 {
-		t.Fatalf("raw leaf result entered root history %d %v", nativeLeaks, err)
+	if err = c.store.DB().QueryRow(`SELECT count(*),coalesce(sum(instr(e.content,'LEAF_FINISHED_RESULT')>0),0)
+FROM events e JOIN harness_session_engines b ON b.native_session_id=e.session_id AND b.user_id=e.user_id AND b.app_name=e.app_name
+WHERE b.session_id=? AND b.engine='adk'`, sess.ID).Scan(&rootEvents, &nativeLeaks); err != nil || nativeLeaks != 0 || rootEvents == 0 {
+		t.Fatalf("ADK root history has %d events and %d private leaks: %v", rootEvents, nativeLeaks, err)
 	}
 	if _, err = c.store.DB().Exec(`INSERT INTO harness_role_context_stages(run_id,attempt_id,role_id,payload) SELECT run_id,'orphan',role_id,payload FROM harness_role_contexts WHERE revision=1`); err != nil {
 		t.Fatal(err)

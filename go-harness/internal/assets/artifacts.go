@@ -257,7 +257,7 @@ func (p *Prepared) AttachArtifacts(ctx context.Context, tx *sql.Tx, runID, callI
 func (p *Prepared) ToolImages() bool { return p.toolImages }
 
 // ValidateToolContent prevents a staged snapshot from being committed under a
-// terminal event that omits or changes the reference returned to Eino.
+// terminal event that omits or changes the reference returned to ADK.
 func (p *Prepared) ValidateToolContent(content []harness.Content) error {
 	if !p.toolImages {
 		return nil

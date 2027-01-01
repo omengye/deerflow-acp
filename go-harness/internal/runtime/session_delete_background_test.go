@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
@@ -169,13 +170,31 @@ func TestGraphPersistenceFailureBlocksDeletion(t *testing.T) {
 	}
 }
 
-// Assemble a persisted three-level graph through the runtime/ledger seams.
-// Enabling delegation in these fixture sessions represents the future role
-// factory; it does not assert that model-visible nested tools are wired yet.
+// Assemble a persisted three-level graph with the same immutable role
+// catalog on every parent and child.
 func nestedGraphFixture(t *testing.T) (*backgroundHostFixture, []background.Binding) {
 	t.Helper()
 	f := newBackgroundHostFixture(t)
 	ctx := context.Background()
+	maxDepth := 3
+	config := harness.SubagentsConfig{MaxDepth: &maxDepth,
+		Agents: map[string]harness.AgentConfig{"general-purpose": {DelegateTo: []string{"middle"}}},
+		CustomAgents: map[string]harness.AgentConfig{
+			"middle": {Description: "middle", SystemPrompt: "delegate to leaf", DelegateTo: []string{"leaf"}},
+			"leaf":   {Description: "leaf", SystemPrompt: "finish the task"},
+		}}
+	registry, err := agents.New(config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.spec.Roles, err = agents.Snapshot(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller, err := agents.NewController(f.store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	type saved struct {
 		binding background.Binding
 		spec    BackgroundExecutionSpec
@@ -183,7 +202,24 @@ func nestedGraphFixture(t *testing.T) (*backgroundHostFixture, []background.Bind
 	}
 	var stack []saved
 	root := f.binding.ParentSessionID
-	for depth := 1; depth <= 3; depth++ {
+	names := []string{"general-purpose", "middle", "leaf"}
+	roleParent := agents.Parent{Model: f.spec.Parent.Model}
+	for depth := 1; depth <= maxDepth; depth++ {
+		role, err := registry.Resolve(names[depth-1], roleParent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.spec.Role, f.spec.Depth = &role, depth
+		f.spec.ParentTaskID, f.spec.ParentInvocationID = f.binding.ParentTaskID, f.binding.ParentInvocationID
+		f.binding.ExecutionContract, err = f.spec.Contract()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.scope.Binding = f.binding
+		invocation := agents.Invocation{ID: f.binding.RoleID(), ParentID: f.binding.ParentInvocationID, RootID: f.binding.RootBudgetID, Depth: depth, Spec: role}
+		if err = controller.Register(ctx, invocation, 1, maxDepth); err != nil {
+			t.Fatal(err)
+		}
 		if err := f.create(); err != nil {
 			t.Fatal(err)
 		}
@@ -192,20 +228,17 @@ func nestedGraphFixture(t *testing.T) (*backgroundHostFixture, []background.Bind
 			t.Fatal(err)
 		}
 		stack = append(stack, saved{f.binding, f.spec, f.scope})
-		if depth == 3 {
+		if depth == maxDepth {
 			break
 		}
 		parent, _, err := f.host.Load(ctx, f.binding)
 		if err != nil {
 			t.Fatal(err)
 		}
-		parent.Session.Subagents = true
-		parent.Session.ConfigVersion++
-		if err = f.store.SaveConfig(ctx, parent.Session); err != nil {
-			t.Fatal(err)
-		}
+		roleParent = agents.Parent{Model: role.Model, Tools: role.Tools, Skills: role.Skills, MaxTurns: role.MaxTurns, TimeoutSeconds: role.TimeoutSeconds}
+		f.spec.OriginArguments = fmt.Sprintf(`{"instruction":"child goal","role":%q}`, names[depth])
 		for _, event := range []harness.RunEvent{
-			{Kind: "tool_start", Status: "pending", Arguments: []byte(`{"instruction":"child goal"}`)},
+			{Kind: "tool_start", Status: "pending", Arguments: []byte(f.spec.OriginArguments)},
 			{Kind: "tool_execute", Status: "in_progress"},
 		} {
 			event.SessionID, event.RunID, event.ToolCallID, event.ToolName = parent.Session.ID, parent.RunID, "delegate", "background_agent"
@@ -214,13 +247,9 @@ func nestedGraphFixture(t *testing.T) (*backgroundHostFixture, []background.Bind
 			}
 		}
 		f.spec.Parent = parent.Session
-		contract, err := f.spec.Contract()
-		if err != nil {
-			t.Fatal(err)
-		}
 		nextID := fmt.Sprintf("nested-%d", depth+1)
 		previous := f.binding
-		f.binding = background.Binding{TaskID: nextID, ChildSessionID: nextID + "/session", ParentSessionID: parent.Session.ID, RootSessionID: root, ParentTaskID: previous.TaskID, Depth: depth + 1, OriginRunID: parent.RunID, OriginToolCallID: "delegate", Workspace: parent.Session.CWD, ExecutionContract: contract, RootBudgetID: previous.RootBudgetID, AgentVersion: f.spec.AgentVersion, ConfigVersion: parent.Session.ConfigVersion}
+		f.binding = background.Binding{TaskID: nextID, ChildSessionID: nextID + "/session", ParentSessionID: parent.Session.ID, RootSessionID: root, ParentTaskID: previous.TaskID, ParentInvocationID: previous.RoleID(), Depth: depth + 1, OriginRunID: parent.RunID, OriginToolCallID: "delegate", Workspace: parent.Session.CWD, RootBudgetID: previous.RootBudgetID, AgentVersion: f.spec.AgentVersion, ConfigVersion: parent.Session.ConfigVersion}
 		f.scope = background.TaskScope{Binding: f.binding, Attempt: 1}
 	}
 	bindings := make([]background.Binding, len(stack))

@@ -22,7 +22,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
@@ -293,7 +293,7 @@ func memoryBlock(snapshots []memorySnapshot) string {
 	return "<relevant_memory>\n" + string(encoded) + "\n</relevant_memory>"
 }
 
-func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registry, assetStore *assets.Store, memoryStores ...*memory.Store) func(context.Context, harness.RunRequest, json.RawMessage) (einoengine.RunExtensions, error) {
+func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registry, assetStore *assets.Store, memoryStores ...*memory.Store) func(context.Context, harness.RunRequest, json.RawMessage) (hostengine.RunExtensions, error) {
 	var hostMemory *memory.Store
 	if len(memoryStores) > 0 {
 		hostMemory = memoryStores[0]
@@ -340,7 +340,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		identity := sha256.Sum256(append([]byte("memory/v3\x00"), policy...))
 		memoryPolicy = fmt.Sprintf("%x", identity)
 	}
-	return func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (out einoengine.RunExtensions, err error) {
+	return func(ctx context.Context, req harness.RunRequest, pinned json.RawMessage) (out hostengine.RunExtensions, err error) {
 		cfg := cfg
 		if req.RoleTools != nil {
 			cfg.ToolPolicy = *req.RoleTools
@@ -583,7 +583,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 				return out, err
 			}
 			if injectMemory(cfg) && memoryBlock(state.Memory) != "" {
-				out.Handlers = append(out.Handlers, &personalMemoryProjection{store: memoryStore, config: cfg, request: req, pinned: state.Memory, injected: memoryForInjection})
+				out.BeforeModel = append(out.BeforeModel, (&personalMemoryProjection{store: memoryStore, config: cfg, request: req, pinned: state.Memory, injected: memoryForInjection}).ADKBeforeModel())
 			}
 			if state.MemoryWriteProtocol == personalMemoryWriteProtocol {
 				out.InstructionAppend += personalMemoryInstructionV7
@@ -809,7 +809,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		if assetStore != nil {
 			present, err := tools.PresentFilesTool(func(ctx context.Context, callID string, paths []string) ([]harness.Content, error) {
 				if _, durable := budget.ScopeFromContext(ctx); durable {
-					root, invocation, attempt, err := einoengine.CurrentArtifactInvocation(ctx)
+					root, invocation, attempt, err := hostengine.CurrentArtifactInvocation(ctx)
 					if err != nil {
 						return nil, err
 					}

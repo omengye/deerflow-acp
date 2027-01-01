@@ -26,13 +26,14 @@ type EngineBinding struct {
 	AppName, UserID, NativeSessionID string
 }
 
-// SetDefaultEngine affects only future root sessions. The host initializes
-// sessiondb.New before enabling ADK. A closed gate still permits old owners.
+// SetDefaultEngine opts the built-in host into native sessions after the
+// ADK service has initialized. The legacy owner is a storage discriminator
+// for imported history and custom engines, never an executable selection.
 func (s *Store) SetDefaultEngine(engine string) error {
-	if engine != EngineADK && engine != EngineEino {
+	if engine != EngineADK {
 		return fmt.Errorf("%w: unsupported session engine %q", harness.ErrInvalidInput, engine)
 	}
-	s.adkDefault.Store(engine == EngineADK)
+	s.adkDefault.Store(true)
 	return nil
 }
 

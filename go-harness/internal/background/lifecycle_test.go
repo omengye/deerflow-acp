@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
@@ -228,32 +226,6 @@ func TestCancelLeaseExpiryDoesNotPublishBeforeLocalCleanup(t *testing.T) {
 	}
 }
 
-type fixtureNativeAgent struct {
-	name    string
-	target  *atomic.Value
-	resumed *atomic.Int64
-}
-
-func (a *fixtureNativeAgent) Name(context.Context) string      { return a.name }
-func (*fixtureNativeAgent) Description(context.Context) string { return "fixture interrupt" }
-func (a *fixtureNativeAgent) Run(ctx context.Context, _ *adk.AgentInput, _ ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
-	event := adk.Interrupt(ctx, "approve")
-	if event.Action != nil && event.Action.Interrupted != nil && len(event.Action.Interrupted.InterruptContexts) > 0 {
-		a.target.Store(event.Action.Interrupted.InterruptContexts[0].ID)
-	}
-	gen.Send(event)
-	gen.Close()
-	return iter
-}
-func (a *fixtureNativeAgent) Resume(ctx context.Context, _ *adk.ResumeInfo, _ ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	a.resumed.Add(1)
-	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
-	gen.Send(adk.EventFromMessage(schema.AssistantMessage("approved", nil), nil, schema.Assistant, a.name))
-	gen.Close()
-	return iter
-}
-
 type fixtureBroker struct{ target *atomic.Value }
 
 func (b *fixtureBroker) PrepareResume(_ context.Context, _ harness.TaskActor, _ Binding, request harness.TaskApproval) (ResumeGrant, error) {
@@ -272,9 +244,12 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	var target atomic.Value
 	var opened, joined, resumed atomic.Int64
 	var published atomic.Int64
+	var store *Service
 	factory := &fixtureFactory{open: func(_ context.Context, scope TaskScope) (*Attempt, error) {
 		opened.Add(1)
-		return &Attempt{Agent: &fixtureNativeAgent{name: scope.Binding.AgentVersion, target: &target, resumed: &resumed}, JoinAndClose: func(context.Context) error { joined.Add(1); return nil }}, nil
+		return &Attempt{RunADK: func(work context.Context) (string, error) {
+			return fixtureApprovalRun(work, store, scope, &target, &resumed)
+		}, JoinAndClose: func(context.Context) error { joined.Add(1); return nil }}, nil
 	}}
 	s, _ := newFixture(t, func(c *Config) {
 		c.AdditionalExecutors = nil
@@ -313,6 +288,7 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
+	store = s
 	replay, err := s.SubmitNativeSubagent(ctx, actor("parent"), binding, input, "native fixture")
 	if err != nil || replay.ID != task.ID {
 		t.Fatalf("native replay: %+v %v", replay, err)
@@ -359,6 +335,7 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	if _, err = reopened.ResolveApproval(ctx, actor("parent"), task.ID, approval); !errors.Is(err, bt.ErrVersionConflict) {
 		t.Fatalf("stale approval replay: %v", err)
 	}
+	store = reopened
 	if err = reopened.executeTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}

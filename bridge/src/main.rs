@@ -114,7 +114,7 @@ deerflow-acp --gateway --workspace PATH [--listen ADDR] [--config PATH]\n  \
 deerflow-acp --remote URL [--token-env NAME]\n\n\
 Options:\n  --config PATH       DeerFlow config.yaml used when starting the daemon\n  \
 --protocol VERSION  ACP stdio version: auto (default, prefers v2), v1, or v2\n  \
---daemon PATH       Eino Go deerflow-acpd executable (default: sibling file)\n  --runtime-dir PATH  Override daemon endpoint directory\n  \
+--daemon PATH       ADK Go deerflow-acpd executable (default: sibling file)\n  --runtime-dir PATH  Override daemon endpoint directory\n  \
 --data-dir PATH     Requested database directory (must match a portable binding)\n  \
 --mcp-allow-command PATH  Host-authorized absolute MCP executable for Go daemon (repeatable)\n  \
 --mcp-allow-url-prefix URL  Host-authorized HTTP(S) URL prefix for client MCP servers (repeatable)\n  \
@@ -209,7 +209,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Cli> {
                 ));
             }
             value if value == "--python" || value.starts_with("--python=") => {
-                return Err("--python has been removed; use the Eino Go daemon with --daemon PATH or install deerflow-acpd beside the Bridge".into());
+                return Err("--python has been removed; use the ADK Go daemon with --daemon PATH or install deerflow-acpd beside the Bridge".into());
             }
             "--daemon" => {
                 daemon = Some(PathBuf::from(
@@ -672,7 +672,7 @@ fn resolve_daemon(
     };
     if !path.is_file() {
         return Err(format!(
-            "Eino Go daemon executable is missing: {}; install deerflow-acpd beside the Bridge or supply --daemon PATH (DEER_FLOW_ACP_DAEMON also accepts a file path)",
+            "ADK Go daemon executable is missing: {}; install deerflow-acpd beside the Bridge or supply --daemon PATH (DEER_FLOW_ACP_DAEMON also accepts a file path)",
             path.display()
         )
         .into());
@@ -737,7 +737,7 @@ fn spawn_daemon(cli: &Cli, runtime_dir: &Path) -> Result<DaemonProcess> {
     args.push(runtime_dir.as_os_str().to_owned());
     let process = spawn_detached(&daemon, &args, cwd).map_err(|error| {
         format!(
-            "failed to start Eino Go daemon {}: {error}",
+            "failed to start ADK Go daemon {}: {error}",
             daemon.display()
         )
     })?;
@@ -1430,7 +1430,7 @@ mod process_tests {
         assert_eq!(portable_root_for(&bridge), None);
         fs::remove_file(&sibling).unwrap();
         let error = resolve_daemon(None, None, &bridge).unwrap_err().to_string();
-        assert!(error.contains("Eino Go daemon executable is missing"));
+        assert!(error.contains("ADK Go daemon executable is missing"));
         assert!(error.contains(&sibling.display().to_string()));
     }
 

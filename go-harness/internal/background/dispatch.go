@@ -59,11 +59,7 @@ func (s *Service) submitTask(ctx context.Context, spec bt.Spec) (*bt.Task, error
 	} else {
 		return nil, harness.ErrBackgroundUnavailable
 	}
-	task, err := s.tasks.Create(ctx, &bt.Create{Spec: spec, LeaseExpiryPolicy: policy})
-	if err != nil {
-		return nil, err
-	}
-	return task, s.sendCreated(ctx, task)
+	return s.tasks.Create(ctx, &bt.Create{Spec: spec, LeaseExpiryPolicy: policy})
 }
 
 func (s *Service) requestCancel(ctx context.Context, id, reason string) error {

@@ -14,7 +14,7 @@ import (
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/delivery"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
@@ -103,8 +103,7 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 		}
 		return decision, err
 	}}
-	ctx = context.WithValue(ctx, acpJobKey{}, callbacks)
-	return einoengine.WithExternalRole(ctx, (*einoengine.ExternalRole)(callbacks))
+	return context.WithValue(ctx, acpJobKey{}, callbacks)
 }
 
 // A reverse permission is valid only while its exact external process is

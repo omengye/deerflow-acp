@@ -32,7 +32,7 @@ type SendInput struct {
 	TimeoutMinutes int `json:"timeout_minutes,omitempty" jsonschema:"optional: minutes to wait for the answer (1-1440); after that you receive a timeout receipt with any partial answer and the request is cancelled"`
 }
 
-// Eino stores tool outputs over 8 KiB as previews. The envelope must stay
+// The host stores tool outputs over 8 KiB as previews. The envelope must stay
 // inline so the model can consume valid JSON and fetch the exact next byte.
 const inlineBudget = 8<<10 - 128
 

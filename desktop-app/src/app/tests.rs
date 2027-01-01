@@ -2151,7 +2151,7 @@ fn settings_search_filters_pages_for_arrow_cycling() {
 
 #[test]
 fn computer_use_navigation_is_debug_only() {
-    // This branch uses only the Eino harness; retired provider screens remain
+    // This branch uses only the ADK harness; retired provider screens remain
     // hidden in both debug and release builds.
     assert!(!super::SettingsPage::ComputerUse.is_visible_in_navigation());
 }

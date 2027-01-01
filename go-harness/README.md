@@ -1,16 +1,10 @@
 # DeerFlow Go harness
 
-The built-in runtime supports a staged migration from Eino to Google ADK Go.
-Use `--new-session-engine=adk` or `DEERFLOW_NEW_SESSION_ENGINE=adk` with an
-isolated data directory to exercise the ADK path. Existing sessions retain
-their recorded engine. The default for new sessions remains Eino while
-durable workers and role workflows are being migrated. Read the
-[rollout and verification guide](tests/adkp0/rollout.md) before switching data.
-It is under active development. The complete V1 scope and acceptance gates are
-tracked in [the implementation plan](../docs/eino-subagents-skill-evolution-plan.md)
-and [implementation status](../docs/eino-subagents-skill-evolution-status.md).
-The latest bounded reliability, diagnostics and delivery work is recorded in
-[the three-iteration acceptance record](../docs/eino-three-iterations-20261004.md).
+The built-in runtime uses Google ADK Go v2.11.0. Leave the session engine unset or
+specify `adk`. For an existing installation, follow the
+[offline upgrade and verification guide](tests/adkp0/rollout.md) before opening
+the database. The host rejects old or partially converted databases. A custom
+SDK engine remains separate from the built-in runtime.
 
 The portable configuration now supports 13 migrated native Go tools and uses
 `models[].provider`, `sandbox.provider` and tool names without Python `use`
@@ -98,7 +92,7 @@ with 2s-60s backoff. The lead agent has session-local `task_note`,
 model requests. See [contracts and limits](../docs/harness-reliability-20261012.md),
 including the compatibility boundary for older paused executions.
 
-`ACP → session coordinator → durable accepted input → Eino TurnLoop/DeepAgent →
+`ACP → session coordinator → durable accepted input → ADK Runner and llmagent →
 permission-protected tools → session/checkpoint stores → ACP updates`.
 
 The executable supports initialize, new, list, load, resume, close, delete, prompt,
@@ -299,8 +293,8 @@ they use the same configured provider and credentials. Model, subagent and
 approval settings persist across restarts. `--disable-subagents` disables the
 delegation capability globally.
 
-The SDK supports explicitly installed, scoped Skills through Eino's native skill
-middleware. Configure `Config.Skills.Sources`, call `InstallSkill`, inspect its
+The SDK supports explicitly installed, scoped Skills through the ADK
+toolset. Configure `Config.Skills.Sources`, call `InstallSkill`, inspect its
 findings, then call `SetSkillEnabled`. New installations are disabled. Workspace
 selection follows the session, global sources require
 `Config.SkillSelection.IncludeGlobal`, and no HOME paths are scanned.
@@ -314,31 +308,30 @@ disabled until enabled; a startup profile can explicitly enable a reviewed packa
 Internal execution checkpoints pin Skills versions, resource policy and durable
 budget identity. The SQL ledger records reservations and actual/estimated usage
 independently of checkpoint success. Failed retries cannot reset spent quota;
-unknown interrupted work retains its holds. Production checkpoint envelopes use
-version 2, containing native Eino state and the ledger identity; older local
-counter checkpoints cannot authorize production resume. ACP `session/resume` reattaches a
+unknown interrupted work retains its holds. The host binds approval checkpoints to ADK invocation and call IDs,
+session generation and pinned resources. ADK stores the model-facing history. ACP `session/resume` reattaches a
 conversation; it does not resume suspended tool execution.
 
-Protected tools use native Eino interrupt/resume with persisted permission intent.
+Protected tools use ADK tool confirmation with persisted permission intent.
 The prompt asks for approval after a waiting checkpoint commits and the active
 budget attempt ends. Online answers continue that same run. A cancelled permission
 response or disconnected approval channel preserves the wait. The SDK provides
 `Execution`, `ResumeExecution`, and `CancelExecution`; ACP advertises
 `_deerflow/executions/get`, `/resume`, and `/cancel`. Reconnection requires fresh
 permission and exact run/version matching. See [execution recovery](internal/acp/executions.md).
-Eino's built-in `task` orchestration emits subagent lifecycle events; the child
+The long-running `task` tool emits subagent lifecycle events; the child
 model and external tools share the original budget and individual tool receipts.
-Eino's built-in `write_todos` provides structured lead-agent plans; successful
+The `write_todos` tool provides structured lead-agent plans; successful
 updates become ACP `plan` updates and replay from durable history. Child-agent
 todo lists do not replace the lead agent's plan.
 `Config.ToolPolicy` is a host-owned exact-name allow/deny boundary. A nil
 allowlist leaves tools available unless denied; an empty non-nil allowlist
-disables all tools. It also controls Eino's native `task` and `write_todos` and
+disables all tools. It also controls `task` and `write_todos` and
 the Skills `skill` tool. Session config cannot restore a host-denied tool, and
 execution checkpoints pin the effective policy. Bridge `--config` maps
 `local_acp.tool_allowlist`, `tool_denylist` and the native permission modes
 `off`, `dangerous` and `all` through the same Go configuration contract.
-The default Eino backend also exposes durable `background_agent`, `task_status`,
+The built-in backend also exposes durable `background_agent`, `task_status`,
 `task_wait` and `task_cancel` tools. Isolated child agents inherit the workspace,
 policy and existing budget; only explicit text instructions are copied. Both
 launchers accept `--background-workers` (default 4, maximum 64). Saved child
@@ -371,7 +364,6 @@ the host also sends these snapshots as reply attachments, up to 16 per reply
 and 30 MiB per ordinary file. Native images have separate size limits.
 `Client.ListArtifacts` and `ResolveAsset` provide SDK
 access; ACP exposes `_deerflow/artifacts/list`. See
-[media projection and limits](internal/engine/eino/media.md) and
 [ACP media behavior](internal/acp/media.md).
 
 Each output artifact defaults to at most 500 MiB. Set
@@ -396,7 +388,7 @@ The root package exposes `Open`, `Client.NewSession`, `Run`, `Cancel`,
 `ServeACP`, receipt/Skills/asset management methods, and `Close`.
 New/LoadSession accept optional `harness.MCPServer`
 arguments. Public event and permission
-types live in `harness/` and do not expose Eino or ACP SDK types. An embedder can
+types live in `harness/` and do not expose ADK or ACP SDK types. An embedder can
 provide `Config.Engine` to supply its own execution backend. Call `Close` after
 all work; it cancels attached runs, waits for cleanup and releases the database
 ownership lock.
@@ -420,9 +412,8 @@ The executable integration test uses a local OpenAI-compatible fixture server;
 it needs no provider key or internet access once dependencies are downloaded.
 Use `-count=1` to rerun it after executable changes, since it builds a subprocess.
 It builds and launches the real executable, approves an actual file write, then
-restarts the process and checks both ACP history replay and native Eino history.
+restarts the process and checks both ACP history replay and native ADK history.
 `go test -short ./...` skips this subprocess test.
 
-Do not upgrade all Eino modules with `@latest`. The alpha core and stable model
-extensions have divergent APIs. Dependency changes require the native engine,
-checkpoint, store conformance and executable integration tests.
+Dependency changes require the runner, checkpoint, store conformance, executable
+integration and [migration contract tests](tests/adkp0/README.md).

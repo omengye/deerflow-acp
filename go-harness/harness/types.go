@@ -1,5 +1,5 @@
 // Package harness defines the transport-independent public contract of DeerFlow.
-// Eino and ACP types are deliberately confined to their internal adapters.
+// ADK and ACP types are deliberately confined to their internal adapters.
 package harness
 
 import (

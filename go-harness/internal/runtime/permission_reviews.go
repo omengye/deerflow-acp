@@ -82,7 +82,7 @@ func (v *PermissionReviews) batch(ctx context.Context, key string, model *pr.Rev
 	v.groups[key] = append(pending, item)
 	v.mu.Unlock()
 	if leader {
-		// Let concurrent Eino tool calls arrive. Do not spawn work that might
+		// Let concurrent ADK tool calls arrive. Do not spawn work that might
 		// outlive the attempt or detach it from the owning budget.
 		select {
 		case <-ctx.Done():

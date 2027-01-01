@@ -1,5 +1,5 @@
 // Package memory stores scoped, revisioned descriptive facts. Model extraction
-// and Eino injection are built on this store; neither model text nor a caller-
+// and ADK injection are built on this store; neither model text nor a caller-
 // supplied fact ID can choose the authority scope.
 package memory
 

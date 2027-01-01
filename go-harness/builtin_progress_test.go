@@ -13,7 +13,7 @@ import (
 )
 
 func TestBuiltinEngineNoProgress(t *testing.T) {
-	for _, engine := range []string{EngineADK, EngineEino} {
+	for _, engine := range []string{EngineADK} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			cwd := t.TempDir()

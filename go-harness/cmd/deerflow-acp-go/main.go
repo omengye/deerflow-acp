@@ -38,7 +38,7 @@ func run() error {
 	var wire string
 	flag.StringVar(&wire, "protocol", "auto", "ACP stdio version: auto (prefers v2), v1, or v2")
 	flag.StringVar(&configPath, "config", "", "DeerFlow configuration YAML")
-	flag.StringVar(&cfg.NewSessionEngine, "new-session-engine", os.Getenv("DEERFLOW_NEW_SESSION_ENGINE"), "engine for new sessions (eino or adk)")
+	flag.StringVar(&cfg.NewSessionEngine, "new-session-engine", os.Getenv("DEERFLOW_NEW_SESSION_ENGINE"), "built-in session engine (adk)")
 	flag.StringVar(&cfg.DataDir, "data-dir", os.Getenv("DEERFLOW_GO_DATA_DIR"), "Go runtime state directory (separate from Python)")
 	flag.StringVar(&cfg.Provider, "provider", env("DEERFLOW_MODEL_PROVIDER", "openai"), "model provider: openai (OpenAI-compatible)")
 	flag.StringVar(&cfg.Model, "model", os.Getenv("DEERFLOW_MODEL"), "model identifier")

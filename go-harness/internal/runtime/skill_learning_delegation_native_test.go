@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillmaintenance"
 )
@@ -87,7 +87,7 @@ func TestSkillLearningDelegatedExecutionNativeExtractorAdmissionAndView(t *testi
 				_ = modelstreamtest.WriteCompletion(w, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": string(answer)}, "finish_reason": "stop"}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
 			}))
 			defer server.Close()
-			native, err := einoengine.NewSkillExperienceExtractor(ctx, harness.SkillGenerationModelConfig{Route: harness.ModelRoute{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture-only"}, MaxOutputTokens: 512})
+			native, err := hostengine.NewSkillExperienceExtractor(ctx, harness.SkillGenerationModelConfig{Route: harness.ModelRoute{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "fixture-only"}, MaxOutputTokens: 512})
 			if err != nil {
 				t.Fatal(err)
 			}

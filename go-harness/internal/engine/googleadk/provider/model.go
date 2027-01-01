@@ -145,6 +145,19 @@ func (e *httpFailure) Error() string       { return fmt.Sprintf("model provider 
 func (e *httpFailure) Unwrap() error       { return e.cause }
 func (e *httpFailure) HTTPStatusCode() int { return e.status }
 
+// ContextRejected accepts only an explicit HTTP rejection. A local estimate,
+// partial stream, joined cleanup error or a tool returning the same sentinel
+// is insufficient evidence to start another invocation.
+func ContextRejected(err error) bool {
+	for err != nil {
+		if rejected, ok := err.(*httpFailure); ok {
+			return rejected.cause == harness.ErrContextLimit
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 // OnlyModelFailure excludes joined host failures, including persistence or
 // cleanup errors, from the private role's ordinary-failure result path.
 func OnlyModelFailure(err error) bool {

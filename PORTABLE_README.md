@@ -1,4 +1,4 @@
-# DeerFlow Eino Go 便携版
+# DeerFlow ADK Go 便携版
 
 ## Waku 桌面包
 
@@ -12,7 +12,7 @@
 | ACP runtime / endpoint | `user-data/runtime/acp-go` |
 | 客户端 MCP 定义 | `user-data/config/client-mcp-servers.json` |
 
-包内运行链路为 Rust Waku → Rust ACP Bridge → Eino Go daemon，不含 Python 运行时。Go daemon 缺失时直接报告错误。`host_opencli` 可调用用户安装的 OpenCLI/Node.js；需要浏览器功能时配置其浏览器桥接。
+包内运行链路为 Rust Waku → Rust ACP Bridge → ADK Go daemon，不含 Python 运行时。Go daemon 缺失时直接报告错误。`host_opencli` 可调用用户安装的 OpenCLI/Node.js；需要浏览器功能时配置其浏览器桥接。
 
 ## 独立 ACP 包
 

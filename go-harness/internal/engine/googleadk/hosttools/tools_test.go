@@ -150,6 +150,11 @@ func TestWorkspaceBoundToHostApproval(t *testing.T) {
 				t.Fatalf("unguarded call: %v", err)
 			}
 			events, result := runWithGuard(t, s, "write_file", args)
+			if decision == harness.RejectOnce {
+				if msg, ok := result["error"].(string); !ok || !strings.Contains(msg, "denied") {
+					t.Fatalf("permission denial not reported to model: %v", result)
+				}
+			}
 			if !checked {
 				t.Fatal("approval was skipped")
 			}

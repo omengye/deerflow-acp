@@ -8,11 +8,11 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
+	"google.golang.org/genai"
 )
 
 type memorySemanticJudge func(context.Context, memorySemanticInput) (memorySemanticResult, error)
@@ -60,9 +60,9 @@ For clarify use {"action":"clarify","question":"…","choices":["…"],"options"
 
 // The engine binds this before running the tools. Nothing is dispatched until
 // the foreground write-tool callback explicitly invokes the returned function.
-func bindMemorySemanticJudge(out *einoengine.RunExtensions) memorySemanticJudge {
-	var tracked model.BaseChatModel
-	out.BindToolModel = func(m model.BaseChatModel) { tracked = m }
+func bindMemorySemanticJudge(out *hostengine.RunExtensions) memorySemanticJudge {
+	var tracked hostengine.TextModel
+	out.BindToolModel = func(m hostengine.TextModel) { tracked = m }
 	return func(ctx context.Context, input memorySemanticInput) (memorySemanticResult, error) {
 		if tracked == nil {
 			return memorySemanticResult{}, errors.New("memory intent model is unavailable")
@@ -74,7 +74,7 @@ func bindMemorySemanticJudge(out *einoengine.RunExtensions) memorySemanticJudge 
 var errMemoryIntent = errors.New("memory intent did not match the supplied context")
 var errMemoryExactText = errors.New("the requested exact text could not be verified")
 
-func judgeMemoryIntent(ctx context.Context, tracked model.BaseChatModel, input memorySemanticInput) (memorySemanticResult, error) {
+func judgeMemoryIntent(ctx context.Context, tracked hostengine.TextModel, input memorySemanticInput) (memorySemanticResult, error) {
 	if strings.TrimSpace(input.CurrentUser) == "" {
 		return memorySemanticResult{}, harness.ErrInvalidInput
 	}
@@ -82,17 +82,14 @@ func judgeMemoryIntent(ctx context.Context, tracked model.BaseChatModel, input m
 	if err != nil {
 		return memorySemanticResult{}, err
 	}
-	answer, err := tracked.Generate(ctx, []*schema.Message{
-		schema.SystemMessage(memorySemanticInstruction), schema.UserMessage(string(raw)),
-	}, model.WithMaxTokens(2048))
+	answer, err := tracked.Generate(ctx, provider.TextRequest{System: memorySemanticInstruction, User: string(raw), MaxOutputTokens: 2048})
 	if err != nil {
 		return memorySemanticResult{}, err
 	}
-	if answer == nil || len(answer.ToolCalls) != 0 ||
-		answer.ResponseMeta != nil && answer.ResponseMeta.FinishReason != "" && answer.ResponseMeta.FinishReason != "stop" && answer.ResponseMeta.FinishReason != "end_turn" {
+	if answer.Finish != genai.FinishReasonStop {
 		return memorySemanticResult{}, errMemoryIntent
 	}
-	decision, err := memory.DecodeSemanticJudgment([]byte(answer.Content))
+	decision, err := memory.DecodeSemanticJudgment([]byte(answer.Text))
 	if err != nil {
 		return memorySemanticResult{}, err
 	}

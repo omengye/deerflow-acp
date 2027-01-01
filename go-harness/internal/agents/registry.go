@@ -1,4 +1,4 @@
-// Package agents resolves host-owned roles without importing Eino or ACP types.
+// Package agents resolves host-owned roles without importing ADK or ACP types.
 package agents
 
 import (

@@ -1,10 +1,10 @@
 # Durable background infrastructure
 
-`Service` is a client-lifetime assembly of Eino `backgroundtask.Manager`, its
-SQLite providers, the native durable subagent executor, and bounded workers.
-The manager owns native lifecycle/CAS/heartbeat semantics. The harness owns
-business authority, budget identity, resource ownership, and durable parent
-delivery. This package installs no model-visible tools.
+`Service` owns a bounded worker pool for the lifetime of the client.
+The SQLite task store handles claims, versioned transitions and heartbeat
+renewals. The host owns authorization, budget identity, resource ownership and
+durable parent delivery. A Google ADK Runner executes each agent attempt.
+This package installs no model-visible tools.
 
 ## Host assembly
 
@@ -13,13 +13,11 @@ Construct one `Service` with the shared `sqlite.Store`, a current-session
 `AgentNames`. Call `StartWorkers` once. The worker pool discovers persisted
 pending tasks after restart and never automatically releases suspended tasks.
 
-The registry registers a stable proxy for each agent name exactly once. Every
-attempt calls `AttemptFactory.Open` to rebuild its agent, sandbox, providers and
-tool middleware from the immutable `Binding`. For a registered subagent, choose
-one execution path. An Eino `Attempt.Agent` must match `AgentVersion`. A Google
-ADK `Attempt.RunADK` receives a cancellable attempt context and returns the
-worker's final text. Both paths use the same task manager, child lease, budget
-and transaction hooks. No foreground run closures are captured by the registry.
+Each claim validates the registered agent version and immutable `Binding`.
+`AttemptFactory.Open` rebuilds the agent, sandbox, providers and tool policies.
+`Attempt.RunADK` receives a cancellable context and returns the worker's final
+text. The worker holds a task lease and a child session lease through cleanup.
+Each attempt obtains its own authority from durable state.
 
 The ADK worker calls `StageADKCheckpoint(ctx, data, targets)` to pause for
 approval or a descendant result. The dispatcher derives the storage key from
@@ -33,7 +31,8 @@ still holds both leases. Returning from the runner seals the staged writes.
 
 A drain preserves a staged approval or result wait as `waiting_input`. Only
 a worker with a resumable non-interactive checkpoint can return `suspended`.
-The current Google ADK engine resumes only approvals and result waits. In the
+An interrupted model wait is resumable only when the provider confirms that it
+received no response and the saved history supports continuation. In the
 absence of a safe checkpoint the joined worker fails with
 `ErrDrainCheckpointUnavailable`, preventing replay of an in-flight request.
 
@@ -45,14 +44,12 @@ joined. These produce a failed task without retaining shared resources as
 uncertain cleanup. Such diagnostics persist with final task transitions, even
 when native explicit cancellation determines the terminal `canceled` status.
 
-`ObserveControl` sees actual manager-owned controls before forwarding them to
-the native executor. The host uses this attempt-local signal to let native
-drain/cancel graph interrupts reach Eino's outer Runner; unknown business
-interrupts without a control remain rejected. This observer provides no tool
-permission. The forwarding goroutine is stopped and joined before cleanup.
+`ObserveControl` receives host stop, drain and timeout requests. They cancel
+the Runner context and fence new work. This signal grants no tool permission.
+The forwarding goroutine stops and joins before cleanup.
 
-`SubmitNativeSubagent` uses Eino's public submission helper, leaving native
-payload and checkpoint bytes opaque. `Submit` supports explicitly configured
+`SubmitNativeSubagent` validates the versioned child input and creates its
+SQLite task and outbox record atomically. `Submit` supports explicitly configured
 executors. Origin identity is `(parent session, origin run, origin tool call)`;
 replaying the same intent returns the existing task, while changed input or
 policy is rejected. The host must derive origin, workspace, contract, version
@@ -147,12 +144,10 @@ an inner executor that incorrectly reports success after cancellation.
 Runner checkpoint Set/Delete calls are staged in the attempt. The previous raw
 checkpoint is retained until cleanup has joined and the native task transition
 commits. Failed/canceled attempts preserve previous bytes. A native safe pause
-requires actual runner checkpoint bytes as well as Eino's task metadata.
+requires both checkpoint bytes and the matching task metadata.
 
-The native SessionStore factory returns a fresh fenced wrapper per call.
-Eino's process-local admission lock alone is insufficient because its identity
-includes the wrapper pointer. The durable child-session lease is therefore
-mandatory. Both stale attempts and writes after cleanup are rejected.
+ADK session writes run inside the same SQLite transaction as the host lease
+check. Both stale attempts and writes after cleanup are rejected.
 
 ## Delivery, cancellation and shutdown
 
@@ -176,13 +171,10 @@ deadline error, keep storage/resources alive and call it again to wait. A
 cleanup error returns `ErrBackgroundUncertain` and persists a quarantine that
 also prevents another task from reusing that child after restart.
 
-The pinned Eino executor stops native heartbeats after explicit user cancellation. Cleanup
-must therefore join within the remaining native and budget leases to publish a
-normal canceled result. Expiry follows the native recovery policy; retry tasks
-remain pending with their cancel intent, and live local cleanup prevents child
-reentry. A lost budget lease or uncertain cleanup cannot publish a safe normal
-outcome. Quota cancellation uses a private context, so it does not stop the
-native heartbeat while cleanup joins.
+The dispatcher keeps heartbeats active during cancellation and cleanup.
+After joining the heartbeat it rechecks the attempt, cancel intent and version
+before publishing the final state. A lost lease or uncertain cleanup blocks a
+normal outcome. A replacement worker must still honor durable stop intent.
 
 ## Host integration and remaining scope
 
@@ -192,13 +184,12 @@ notification input admission and opt-in automatic root continuation scheduling
 are available, including private parents in foreground and native background
 hosts. New delegated submissions use the v5 host role factory, which supports
 foreground/background combinations using their current invocation identity,
-archived role catalog, configured depth and inherited policy. V1–v4 execution
-paths remain registered. Model-visible capabilities are recreated for each
-role and check durable role ancestry before querying or cancelling a task;
-neither a root attachment nor an enclosing worker grants access to a sibling.
-Native raw
-`task_output`/`task_stop` tools must not be exposed because they lack business
-owner checks. The host exposes `background_agent` with these gates, plus bounded
+archived role catalog, configured depth and inherited policy. The factory
+requires an ADK execution binding and matching versioned input. Legacy task
+identities remain readable for historical queries. Model-visible capabilities
+are recreated for each role and check durable role ancestry before querying or
+cancelling a task. Only a role's own descendants are accessible from that role.
+The host exposes `background_agent` with these gates, plus bounded
 status/wait/cancel tools. See [public task management](../acp/background.md).
 `ReleaseSuspensionVersion` checks the owner's observed version inside the native
 transition transaction; process startup leaves saved suspensions untouched.
@@ -272,4 +263,5 @@ covers native store conformance, atomic creation and origin replay, owner and
 child authority, stale attempt fences, checkpoint fault rollback, outbox
 commit-before-Ack replay, bounded workers, restart discovery, actual cleanup
 join and quarantine, and native subagent interrupt/resume after reconstruction.
-The native smoke test uses a fixture resumable agent, not a live model service.
+The approval test rebuilds an ADK Runner with a scripted model and SQLite
+session on each attempt. It requires no live model service.

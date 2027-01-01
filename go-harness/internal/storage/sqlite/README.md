@@ -1,29 +1,26 @@
-# SQLite Eino providers
+# SQLite storage
 
-`Open(path)` owns the database connection. `Store` implements Eino's
-`CheckPointStore`, `CheckPointDeleter`, and
-`SessionEventStore[*schema.Message]`. `Store.Tasks()` implements
-`backgroundtask.TaskStore`, `TaskEventStore`, `NotificationWriter`, and
-`NotificationOutbox`. `DB()` is available to the harness's business repositories.
+`Open(path)` owns the database connection. `Store` saves opaque host
+checkpoints, and `Store.Tasks()` persists task state, task events and the
+notification outbox. The host repositories and [ADK session service](../../engine/googleadk/sessiondb)
+share the pool returned by `DB()`.
 
-The SQL tables have an `eino_` prefix. WAL, `synchronous=FULL`, foreign keys,
-a five-second busy timeout, and immediate transactions are enabled. The pool
-uses a single connection; transactions also fence writes across separately opened
+Existing tables retain their `eino_` prefix for database compatibility.
+WAL, `synchronous=FULL`, foreign keys, a five-second busy timeout, and immediate
+transactions are enabled. The pool uses a single connection.
+Transactions also fence writes across separately opened
 connections. The application still owns daemon process locking and connection
 ownership policy.
 
 ## Persistence contracts
 
-- A checkpoint Set acknowledgement follows the SQLite commit. Deletion supports
-  Eino's rollback cleanup.
-- Session event batches commit atomically and use database append positions.
-  Byte-identical retries do not duplicate events; conflicting IDs are rejected.
-  Session history retains rollback markers rather than erasing physical history.
-- Session events use Eino's `HumanReadableSerializer` with canonical JSON key
-  ordering, preserving registered extension types and large integers. A custom
-  serializer must produce deterministic bytes for retry detection and remain compatible
-  across restarts. The event store does not provide a cross-process session run
-  lock; the harness session coordinator must enforce one writer per session.
+- A checkpoint Set acknowledgement follows the SQLite commit.
+- Google ADK owns session events and state. The harness session coordinator
+  enforces one writer per session. Branch and rewind operations use the same
+  transaction for ADK history and the host's session bindings.
+- Older `eino_session_events` rows remain available for offline migration
+  with the dual-engine release. The built-in ADK runtime checks ownership and
+  pending work before opening an existing database for writes.
 - Task transitions use version CAS, persistent leases and attempt fencing.
   Expiration follows each task's retry/fail policy; pending resume input and
   cancellation intent survive recoverable attempt loss.
@@ -36,10 +33,8 @@ ownership policy.
 - `WaitForTaskVersion` polls committed state every 25 ms; this observes changes
   from other connections and lease expiry without relying on process-local wakeups.
 
-Task lifecycle semantics follow the [pinned Eino source](../../../third_party/eino/PATCH.md).
-Eino now keeps its conformance helpers in private test files. The SQLite tests
-adapt those six contracts for sessions, serialization, tasks, task events,
-notification delivery and notification writes. The notification tests advance
+The SQLite tests cover task state, task events, notification delivery and
+notification writes. The notification tests advance
 a local clock to expire a lease. Additional cases cover atomicity, rollback,
 cross-connection CAS, reopening the database and abrupt child-process exit.
 

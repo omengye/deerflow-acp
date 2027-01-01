@@ -5,10 +5,9 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
@@ -267,8 +266,8 @@ func personalMemoryTools(store *memory.Store, req harness.RunRequest, cfg Config
 	}, state)
 }
 
-func personalMemoryPostRun(store *memory.Store, req harness.RunRequest, cfg Config) func(context.Context, model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
-	return func(ctx context.Context, _ model.BaseModel[*schema.Message]) (func(context.Context, string, bool) error, error) {
+func personalMemoryPostRun(store *memory.Store, req harness.RunRequest, cfg Config) func(context.Context, hostengine.TextModel) (func(context.Context, string, bool) error, error) {
+	return func(ctx context.Context, _ hostengine.TextModel) (func(context.Context, string, bool) error, error) {
 		return func(ctx context.Context, _ string, modelAllowed bool) error {
 			if source := interaction.FromContext(ctx); source != nil && source.InputSource != nil {
 				return nil

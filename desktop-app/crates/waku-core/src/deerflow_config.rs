@@ -49,25 +49,34 @@ struct DataDirectoryBinding {
 }
 
 fn runtime_data_directory(user_data: &Path) -> Result<PathBuf> {
+    runtime_data_directory_with_timeout(user_data, Duration::from_secs(3))
+}
+
+fn runtime_data_directory_with_timeout(user_data: &Path, wait: Duration) -> Result<PathBuf> {
     let binding_path = user_data.join("config/runtime-data.json");
     let mut binding = std::fs::File::open(&binding_path);
     let missing = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
     if binding.as_ref().is_err_and(missing) {
         let canonical = user_data.join("config/go-harness-state");
-        let legacy = user_data.join("data/go-harness/harness.db").is_file();
-        if !legacy && !canonical.join("harness.db").is_file() {
+        let database = canonical.join("harness.db");
+        let legacy = user_data.join("data/go-harness/harness.db");
+        if legacy.try_exists()? {
+            bail!(Diagnostic::BindingMissing);
+        }
+        if !database.try_exists()? {
             return Ok(canonical);
         }
-        // First launch creates the canonical DB before publishing its binding
-        // atomically. A concurrent status poll can see the DB in that gap.
-        // Once a DB exists, only a fully validated binding may select it.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while !legacy && binding.as_ref().is_err_and(missing) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        // First launch initializes SQLite before atomically publishing the
+        // binding. A status request can observe that gap under load. Once a
+        // database is visible, never return to the fresh-install path.
+        let deadline = Instant::now() + wait;
+        while binding.as_ref().is_err_and(missing) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            if Instant::now() >= deadline || legacy.try_exists()? || !database.is_file() {
+                bail!(Diagnostic::BindingMissing);
+            }
             binding = std::fs::File::open(&binding_path);
-        }
-        if binding.as_ref().is_err_and(missing) {
-            bail!(Diagnostic::BindingMissing);
         }
     }
     let file = binding.context(Diagnostic::BindingRead)?;
@@ -2011,6 +2020,77 @@ mod tests {
         assert!(!binding.exists());
         assert_eq!(std::fs::read(store.join("harness.db")).unwrap(), b"history");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_launch_waits_for_delayed_valid_binding() {
+        let root = std::env::temp_dir().join(format!("deerflow-bind-{}", uuid::Uuid::new_v4()));
+        let store = root.join("config/go-harness-state");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("harness.db"), b"history").unwrap();
+        let binding = root.join("config/runtime-data.json");
+        let staged = root.join("config/pending");
+        std::fs::write(&staged, br#"{"data_dir":"config/go-harness-state"}"#).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The first SQLite migration can take longer than 500 ms.
+                std::thread::sleep(Duration::from_millis(900));
+                std::fs::rename(&staged, &binding).unwrap();
+            });
+            assert_eq!(runtime_data_directory(&root).unwrap(), store);
+            assert!(binding.is_file());
+        });
+        assert_eq!(std::fs::read(store.join("harness.db")).unwrap(), b"history");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_launch_times_out_without_selecting_unbound_data() {
+        let root = std::env::temp_dir().join(format!("deerflow-bind-{}", uuid::Uuid::new_v4()));
+        let store = root.join("config/go-harness-state");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("harness.db"), b"history").unwrap();
+        let started = Instant::now();
+        let timeout = Duration::from_millis(70);
+        let err = runtime_data_directory_with_timeout(&root, timeout).unwrap_err();
+        assert!(started.elapsed() >= timeout);
+        assert!(err.to_string().contains("runtime-data.json"));
+        assert!(!root.join("config/runtime-data.json").exists());
+        assert_eq!(std::fs::read(store.join("harness.db")).unwrap(), b"history");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_launch_rejects_delayed_conflicts_and_invalid_bindings() {
+        for conflict in [false, true] {
+            let root = std::env::temp_dir().join(format!("deerflow-bind-{}", uuid::Uuid::new_v4()));
+            let store = root.join("config/go-harness-state");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("harness.db"), b"history").unwrap();
+            let staged = root.join("config/pending");
+            let binding = root.join("config/runtime-data.json");
+            let contents = if conflict {
+                r#"{"data_dir":"config/go-harness-state"}"#
+            } else {
+                r#"{"data_dir":"../outside"}"#
+            };
+            std::fs::write(&staged, contents).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(40));
+                    if conflict {
+                        let legacy = root.join("data/go-harness");
+                        std::fs::create_dir_all(&legacy).unwrap();
+                        std::fs::write(legacy.join("harness.db"), b"other history").unwrap();
+                    }
+                    std::fs::rename(&staged, &binding).unwrap();
+                });
+                assert!(runtime_data_directory(&root).is_err());
+            });
+            assert_eq!(std::fs::read_to_string(binding).unwrap(), contents);
+            assert_eq!(std::fs::read(store.join("harness.db")).unwrap(), b"history");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
-// Both SDK and ACP use the real Eino runner: the child waits for an explicit
+// Both SDK and ACP use the real ADK runner: the child waits for an explicit
 // approval; the parent waits durably, then asks for a different write approval.
 func newAutomaticUpdatesFixture(t *testing.T) *continuationFixture {
 	return newAutomaticUpdatesFixtureWithPolicy(t, false)

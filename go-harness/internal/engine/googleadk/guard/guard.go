@@ -76,6 +76,8 @@ type Config struct {
 }
 
 type Guard struct {
+	previousSummaries   map[string]bool
+	promptInvocation    string
 	cfg                 Config
 	documents           harness.Session
 	trace               func(context.Context, harness.PermissionRequest) *harness.PermissionTrace
@@ -323,6 +325,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 	}
 	c, err := g.call(ctx, ctx.FunctionCallID(), item.Name(), args)
 	if err != nil {
+		if g.unavailable(ctx, item, c, err) {
+			return g.rejectUnavailable(ctx, c)
+		}
 		return nil, g.fail(err)
 	}
 	definition, err := Definition(item)
@@ -351,6 +356,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 			if err := g.emit(ctx, c, "tool_end", "failed"); err != nil {
 				return nil, g.fail(err)
 			}
+			if response := skillRejection(c, nil); response != nil {
+				return response, nil
+			}
 			return map[string]any{"error": c.receipt.Error}, nil
 		}
 	} else {
@@ -371,7 +379,7 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 			return nil, g.fail(budget.ErrScope)
 		}
 		if err := g.reserveTool(ctx, &c, ""); err != nil {
-			return nil, g.fail(err)
+			return nil, g.failBeforeDispatch(ctx, c, err)
 		}
 		permissionCtx = g.operationContext(ctx, c)
 	}
@@ -404,6 +412,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 	}
 	if !early {
 		if err := g.reserveTool(ctx, &c, paused); err != nil {
+			if confirmation == nil {
+				return nil, g.failBeforeDispatch(ctx, c, err)
+			}
 			return nil, g.fail(err)
 		}
 	}
@@ -437,7 +448,7 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 			// No tool_execute event can consume the pending grant.
 			return map[string]any{"error": c.receipt.Error}, nil
 		}
-		return nil, tool.ErrConfirmationRejected
+		return map[string]any{"error": "Tool permission denied; the request was rejected. Do not retry without new authorization."}, nil
 	}
 	// A durable handoff does no external I/O. Its children own all actual
 	// dispatches. Keep the counted parent reservation eligible for PauseTool.
@@ -472,6 +483,7 @@ func (g *Guard) afterTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, c
 	g.mu.Lock()
 	c := raw.(*activeCall).call
 	paused := raw.(*activeCall).paused
+	claimed := raw.(*activeCall).claimed
 	g.mu.Unlock()
 	if paused {
 		return nil, g.fail(callErr)
@@ -503,6 +515,15 @@ func (g *Guard) afterTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, c
 	err := errors.Join(settleErr, controlErr, g.emit(cleanup, c, "tool_end", status))
 	if err == nil && callErr == nil && c.commit != nil {
 		err = c.commit(cleanup)
+	}
+	if err == nil && callErr != nil && claimed {
+		if response := skillRejection(c, callErr); response != nil {
+			return response, nil
+		}
+		if response := g.openCLIFailure(c); response != nil {
+			return response, nil
+		}
+		return g.localFailure(c), nil
 	}
 	return nil, g.fail(err)
 }

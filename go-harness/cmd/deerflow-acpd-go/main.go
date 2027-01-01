@@ -39,7 +39,7 @@ func run(args []string) (err error) {
 	var imported launch.ConfigSource
 	flags := flag.NewFlagSet("deerflow-acpd-go", flag.ContinueOnError)
 	flags.StringVar(&cfg.DataDir, "data-dir", os.Getenv("DEERFLOW_GO_DATA_DIR"), "Go runtime state directory")
-	flags.StringVar(&cfg.NewSessionEngine, "new-session-engine", os.Getenv("DEERFLOW_NEW_SESSION_ENGINE"), "engine for new sessions (eino or adk)")
+	flags.StringVar(&cfg.NewSessionEngine, "new-session-engine", os.Getenv("DEERFLOW_NEW_SESSION_ENGINE"), "built-in session engine (adk)")
 	flags.StringVar(&hostCfg.RuntimeDir, "runtime-dir", os.Getenv("DEERFLOW_GO_RUNTIME_DIR"), "private Go daemon endpoint directory")
 	flags.StringVar(&cfg.Provider, "provider", env("DEERFLOW_MODEL_PROVIDER", "openai"), "model provider: openai (OpenAI-compatible)")
 	flags.StringVar(&cfg.Model, "model", os.Getenv("DEERFLOW_MODEL"), "model identifier")

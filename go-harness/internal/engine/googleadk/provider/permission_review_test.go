@@ -64,11 +64,17 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var gotBody map[string]any
+			bodies := make(chan map[string]any, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var gotBody map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 					t.Error(err)
 					return
+				}
+				select {
+				case bodies <- gotBody:
+				default:
+					t.Error("duplicate review request")
 				}
 				writeSSEChatCompletion(w, "```json\n[{\"id\":\"1\",\"decision\":\"ALLOW\",\"reason\":\"in_scope\"}]\n```", "end_turn")
 			}))
@@ -85,6 +91,7 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 			if !called || len(verdicts) != 1 || verdicts[0].Decision != permissionreview.Allow {
 				t.Fatalf("unexpected review result: called=%v verdicts=%+v", called, verdicts)
 			}
+			gotBody := <-bodies
 			tc.checkBody(t, gotBody)
 			if maxTok, _ := gotBody["max_tokens"].(float64); maxTok != 4096 {
 				if maxComp, _ := gotBody["max_completion_tokens"].(float64); maxComp != 4096 {
@@ -95,8 +102,12 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 	}
 
 	t.Run("accepts_uppercase_STOP_and_detects_length_truncation", func(t *testing.T) {
-		finish := "STOP"
+		var truncate atomic.Bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			finish := "STOP"
+			if truncate.Load() {
+				finish = "length"
+			}
 			writeSSEChatCompletion(w, `[{"id":"1","decision":"ALLOW","reason":"in_scope"}]`, finish)
 		}))
 		defer srv.Close()
@@ -110,7 +121,7 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 		if !called || v[0].Decision != permissionreview.Allow {
 			t.Fatalf("STOP finish reason rejected: %+v", v)
 		}
-		finish = "length"
+		truncate.Store(true)
 		v, _, called = rev.Review(t.Context(), ev)
 		if !called || v[0].Decision != permissionreview.Ask || v[0].Reason != "unavailable" || v[0].Detail != "finish_reason_length" {
 			t.Fatalf("length truncation detail wrong: %+v", v)
@@ -119,15 +130,15 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 
 	t.Run("retries_once_on_transient_503_and_does_not_retry_malformed_json", func(t *testing.T) {
 		var attempts atomic.Int32
-		mode := "transient"
+		var malformed atomic.Bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := attempts.Add(1)
-			if mode == "transient" && n == 1 {
+			if !malformed.Load() && n == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(`{"error":{"message":"temporarily unavailable"}}`))
 				return
 			}
-			if mode == "malformed" {
+			if malformed.Load() {
 				writeSSEChatCompletion(w, `not-json`, "stop")
 				return
 			}
@@ -145,7 +156,7 @@ func TestNewPermissionReviewerThinkingTuningTokensFinishAndRetry(t *testing.T) {
 			t.Fatalf("transient retry failed: attempts=%d v=%+v", attempts.Load(), v)
 		}
 		attempts.Store(0)
-		mode = "malformed"
+		malformed.Store(true)
 		v, _, called = rev.Review(context.Background(), ev)
 		if !called || v[0].Decision != permissionreview.Ask || v[0].Reason != "invalid_response" || attempts.Load() != 1 {
 			t.Fatalf("malformed json should not retry: attempts=%d v=%+v", attempts.Load(), v)

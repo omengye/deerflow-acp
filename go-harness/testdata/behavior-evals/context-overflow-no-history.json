@@ -1,0 +1,33 @@
+{
+  "name": "context-overflow-no-history",
+  "category": "context",
+  "description": "ADK cannot compact the only user prompt. No second model request is allowed.",
+  "compaction": {
+    "enabled": true,
+    "contextMessages": 1000,
+    "contextTokens": 1000000,
+    "keepRecentMessages": 1
+  },
+  "tools": [],
+  "model": [
+    {
+      "error": {
+        "status": 400,
+        "code": "context_length_exceeded",
+        "message": "This model's maximum context length is 128000 tokens"
+      }
+    }
+  ],
+  "turns": [
+    {
+      "prompt": "Only prompt",
+      "expect": {
+        "error": "model context limit"
+      }
+    }
+  ],
+  "expect": {
+    "modelCalls": 1,
+    "summaries": 0
+  }
+}

@@ -1,6 +1,6 @@
 # Durable execution over ACP
 
-The native Eino engine advertises `_meta.deerflow.executions` during initialize.
+The ADK runtime advertises `_meta.deerflow.executions` during initialize.
 Custom engines without durable continuation do not advertise this extension.
 All operations require attachment to the parent session on the current connection.
 
@@ -16,8 +16,8 @@ on the transport reader before dispatch, just like `session/prompt`.
 
 ## Approval and reconnection
 
-During a prompt, a protected tool first persists its intent and a real Eino
-checkpoint. After all execution resources join, the run becomes `waiting_input`
+During a prompt, a protected tool first persists its intent and a host checkpoint
+bound to the ADK invocation. After all execution resources join, the run becomes `waiting_input`
 and its budget attempt ends. The agent then sends `session/request_permission`.
 Approval or denial resumes that same run in a new attempt. All parallel pending
 interactions must receive an answer before any of them can execute.
@@ -88,37 +88,13 @@ errors use the transport's generic error response; raw provider or database
 errors are not serialized. Ordinary ownership, busy, and receipt error codes
 remain applicable.
 
-New harness turn checkpoints use a versioned `DFCP` binary frame. Small JSON
-metadata and opaque Eino native bytes are stored separately, without base64.
-Native state of at least 64 KiB uses Gzip at the fastest level when it reduces
-size; smaller or incompressible state stays raw. Both the stored frame and its
-uncompressed header/metadata/native total are limited to 500 MiB. Compression
-cannot bypass the decoded-state budget. The frame binds its version, codec,
-declared lengths, metadata and stored payload with SHA-256. Decoding rejects
-invalid lengths, unknown codecs, checksum mismatches, truncated streams, extra
-streams/trailing bytes and output beyond the declared decoded length.
-
-Legacy v1/v2 JSON envelopes remain readable with their original local/durable
-budget semantics. New writes keep those envelope metadata versions inside the
-frame. A previous executable cannot read new binary frames; finish or cancel
-waiting executions before rolling back the application. This codec covers
-`harness/turn/v1/` foreground and automatic-continuation checkpoints; native
-background executor checkpoints keep their existing format.
-
-The host checks frame metadata without inflating native state while holding a
-SQLite transaction. The manifest hashes the exact stored frame and still binds
-native history, permissions, task waits, resources and receipt frontiers. The
-`waiting_input` execution audit includes raw/stored/native/metadata byte counts
-and codec. Size failures retain the byte count and limit in local diagnostics
-and safe error metadata. Public errors contain a short explanation; desktop
-transcripts do not display the attached execution JSON or private diagnostics.
-
-The [pinned Eino source](../../third_party/eino/PATCH.md) includes upstream
-#1232's single canonical nested checkpoint payload and reference reconstruction.
-Resume checks the saved idle event against the current session before tool
-dispatch. An advanced session makes the old checkpoint stale. Checkpoint writes,
-manifest publication and budget settlement retain their existing transaction
-boundary. A codec failure does not publish a partial checkpoint or replay tools.
+The host stores a [checkpoint](../engine/googleadk/checkpoint.go) with the
+session generation, ADK invocation, permission addresses, pinned resources
+and history digest. The official ADK session service owns the messages and
+tool events. The client never supplies the checkpoint. A mismatched
+generation, changed history, stale grant or unknown receipt prevents replay.
+See the [migration guide](../../tests/adkp0/rollout.md) before upgrading a
+database containing older executions.
 
 Malformed JSON from the model response is reported as `-32026` with
 `kind: model_response_invalid` and a safe explanation. The original cause
@@ -144,6 +120,6 @@ native history, business event cursor, tool receipts, and budget identity. A
 nonempty client MCP connection has a process-local generation; reconnecting it
 invalidates execution resource matching. Task-owned MCP rebinding is future work.
 
-Verification uses real Eino tools, a local model fixture, SQLite close/reopen,
+Verification uses real ADK tools, a local model fixture, SQLite close/reopen,
 and bidirectional ACP pipes. These tests do not substitute for real editor or
 ACP TCK interoperability tests.

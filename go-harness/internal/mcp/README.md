@@ -2,7 +2,7 @@
 
 `Manager` binds MCP connections to a runtime owner and session. The runtime must
 hold its idle session lifecycle lease while binding or changing configuration.
-It supplies tools through Eino's official `officialmcp.GetTools` adapter, with
+It supplies tools through the official MCP Go SDK and ADK toolsets, with
 collision-resistant provider-compatible exposed names and fresh metadata copies.
 
 ## Lifecycle
@@ -39,7 +39,7 @@ arguments, workspace paths, URLs, environment values or headers. An identical
 explicit reconnect retains the descriptor and receives a new generation.
 
 Tool metadata is normalized recursively by JSON object key before hashing or
-storing execution contracts. Eino's ordered schema maps may be populated from
+storing execution contracts. Schema maps may be populated from
 unordered MCP objects, so raw adapter JSON is not a stable identity. Array order
 and exact JSON numbers are preserved; actual schema changes remain incompatible.
 
@@ -50,7 +50,7 @@ or schemas are incompatible; an old generation cannot authorize a replacement.
 The manager never persists raw connection recipes or grants durable task
 authority itself. The SDK owns independent versioned task resource grants.
 
-Leases expose enhanced Eino tools (including structured image results), `Check`,
+Leases expose MCP tools (including structured image results), `Check`,
 and a `Done` channel. Closing a lease cancels only that borrower; releasing or
 replacing the binding, or loss of its transport, invalidates its borrowers.
 Refusal before dispatch is marked as having no effect. After dispatch, transport

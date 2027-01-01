@@ -6,9 +6,9 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
-	legacy "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	hostengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/host"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
@@ -109,7 +109,7 @@ func (r *builtinRouter) continuePrivate(ctx context.Context, req harness.RunRequ
 				out.Temperature = &temp
 			}
 			out.Policy = []any{inv, source.SHA, model.Instruction, tc.PermissionMode, tc.PermissionRules, tc.Policy}
-			out.AcquireRoleIO = legacy.BeginForegroundRoleIO
+			out.AcquireRoleIO = hostengine.BeginForegroundRoleIO
 			out.PostRun = func(c context.Context, text string) error {
 				answer = secrets.MaskOutput(text)
 				return broker.StageRoleContext(c, interaction.RoleContext{Invocation: inv, SessionID: q.Session.ID, RunID: q.RunID})

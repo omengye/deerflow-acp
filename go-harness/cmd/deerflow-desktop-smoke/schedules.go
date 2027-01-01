@@ -38,7 +38,7 @@ func (s *smoke) schedules() {
 	receipt := toolResult(s.fake.since(modelStart), createCall)
 	need(receipt != nil, "native schedule creation did not return a model tool receipt")
 	var item obj
-	must(json.Unmarshal([]byte(s.toolResultText(receipt)), &item))
+	must(json.Unmarshal([]byte(hostToolResult(receipt, "schedule_manage")), &item))
 	need(object(object(item["spec"])["source"])["kind"] == "desktop", "creation lost host identity")
 	w.rpc(obj{"type": "closeSession"}, session, runtime)
 	id := object(item["spec"])["id"]

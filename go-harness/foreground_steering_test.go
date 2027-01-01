@@ -15,7 +15,7 @@ import (
 )
 
 func TestACPForegroundSteeringAfterToolApproval(t *testing.T) {
-	runForegroundSteeringAfterApproval(t, EngineEino)
+	runForegroundSteeringAfterApproval(t, "")
 }
 func TestBuiltinEngineSteeringAfterApproval(t *testing.T) {
 	runForegroundSteeringAfterApproval(t, EngineADK)

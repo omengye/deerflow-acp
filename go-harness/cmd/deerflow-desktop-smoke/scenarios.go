@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -385,6 +386,34 @@ func (s *smoke) cancelThenChat(session, runtime string) {
 	}
 }
 
+// ADK keeps the function name on the assistant call and the filesystem error
+// on its tool response. This fixture makes a single read, so require the exact
+// adjacent pair in one model request, including the OS-specific error category.
+func requireMissingRead(requests []obj, id, path string) {
+	wantArgs := string(jsonBytes(obj{"path": path}))
+	wantError := (&os.PathError{Op: "openat", Path: path, Err: syscall.ENOENT}).Error()
+	found := false
+	for _, request := range requests {
+		messages := array(request["messages"])
+		for i, raw := range messages {
+			m := object(raw)
+			if m["role"] != "tool" || m["tool_call_id"] != id {
+				continue
+			}
+			need(!found && id != "" && i > 0, "missing or duplicated file error call %s", id)
+			previous := object(messages[i-1])
+			calls := array(previous["tool_calls"])
+			need(previous["role"] == "assistant" && len(calls) == 1, "missing read_file call for %s", id)
+			call := object(calls[0])
+			function := object(call["function"])
+			need(call["id"] == id && call["type"] == "function" && function["name"] == "read_file" && function["arguments"] == wantArgs, "read_file identity or path changed for %s", id)
+			need(adkToolText(m, "error") == wantError, "expected a missing file error for %s", path)
+			found = true
+		}
+	}
+	need(found, "model did not receive the failed read_file response")
+}
+
 func (s *smoke) toolFailureQuestion(session, runtime string) {
 	missing := "missing-" + uuid() + ".txt"
 	marker, failedCall := s.fake.plan("read_file", obj{"path": missing})
@@ -399,14 +428,7 @@ func (s *smoke) toolFailureQuestion(session, runtime string) {
 		}
 	}
 	need(finished["success"] == true && strings.Contains(question, "Which file should I read?"), "tool error did not reach an ordinary chat question: %v", finished)
-	failed := toolResult(s.fake.since(start), failedCall)
-	need(failed != nil, "model did not receive the failed call's response")
-	if s.newSessionEngine == "adk" {
-		detail := adkToolText(failed, "error")
-		need(strings.Contains(detail, "read_file") && strings.Contains(detail, missing), "model did not receive the missing file error")
-	} else {
-		need(strings.Contains(messageText(failed), "Tool failed:"), "model did not receive the tool error")
-	}
+	requireMissingRead(s.fake.since(start), failedCall, missing)
 	marker, nextCall := s.fake.plan("read_file", obj{"path": "full-access.txt"})
 	start = s.fake.count()
 	s.prompt(session, runtime, marker+": Use full-access.txt.")

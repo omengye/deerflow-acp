@@ -5,78 +5,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
-
-type fencedSessionStore struct {
-	service *Service
-	scope   TaskScope
-	write   bool
-}
-
-func (s *Service) childStore(ctx context.Context, task *bt.Task) (adk.SessionEventStore[*schema.Message], error) {
-	b, _, err := loadBinding(ctx, s.store.DB(), task.Spec.ID)
-	if err != nil {
-		return nil, err
-	}
-	scope, write := ScopeFromContext(ctx)
-	if write && (scope.Binding.TaskID != task.Spec.ID || scope.Attempt != task.Attempt) {
-		return nil, bt.ErrLeaseLost
-	}
-	return &fencedSessionStore{service: s, scope: TaskScope{Binding: b, Attempt: task.Attempt}, write: write}, nil
-}
-
-func (f *fencedSessionStore) AppendEvents(ctx context.Context, id string, events []*adk.SessionEvent[*schema.Message]) error {
-	if !f.write || id != f.scope.Binding.ChildSessionID {
-		return harness.ErrPermissionDenied
-	}
-	tx, err := f.service.store.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = f.service.checkChildTx(ctx, tx, f.scope, true); err != nil {
-		return err
-	}
-	f.service.mu.Lock()
-	state := f.service.attempts[attemptKey(f.scope)]
-	f.service.mu.Unlock()
-	if state == nil {
-		return bt.ErrLeaseLost
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.ready || state.adkClosed {
-		return bt.ErrLeaseLost
-	}
-	if err = f.service.store.AppendEventsTx(ctx, tx, id, events); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-func (f *fencedSessionStore) LoadEvents(ctx context.Context, id string, req *adk.LoadSessionEventsRequest) (*adk.LoadSessionEventsResult[*schema.Message], error) {
-	if id != f.scope.Binding.ChildSessionID {
-		return nil, harness.ErrPermissionDenied
-	}
-	return f.service.store.LoadEvents(ctx, id, req)
-}
-
-// SessionStoreForAttempt lets explicit executors use the same fenced provider.
-// Read-only progress access is internal; public callers use authorized APIs.
-func (s *Service) SessionStoreForAttempt(ctx context.Context) (adk.SessionEventStore[*schema.Message], error) {
-	scope, ok := ScopeFromContext(ctx)
-	if !ok {
-		return nil, harness.ErrPermissionDenied
-	}
-	return &fencedSessionStore{service: s, scope: scope, write: true}, nil
-}
 
 // CheckpointsForAttempt returns the native runner store. Writes are staged;
 // lifecycle hooks persist them only after cleanup in the final task transaction.
-func (s *Service) CheckpointsForAttempt() adk.CheckPointStore {
+func (s *Service) CheckpointsForAttempt() checkpointDispatcher {
 	return checkpointDispatcher{service: s}
 }
 

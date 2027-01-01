@@ -29,7 +29,7 @@ const (
 	ExecutionNeedsReconciliation ExecutionStatus = "needs_reconciliation"
 )
 
-// ExecutionInteraction is descriptive. It carries neither a native Eino
+// ExecutionInteraction is descriptive. It carries neither a native ADK
 // resume address nor a transferable authorization to execute a tool.
 type ExecutionInteraction struct {
 	ID               string `json:"id"`

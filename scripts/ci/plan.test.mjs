@@ -54,7 +54,9 @@ test('mixing areas expands coverage and OS-specific files are included', () => {
 
 test('core, new packages and CI changes cannot be treated as narrow changes', () => {
   for (const path of ['go-harness/go.mod', 'go-harness/internal/runtime/config.go',
-    'go-harness/internal/new/x.go', 'go-harness/third_party/eino/adk/checkpoint.go',
+    'go-harness/internal/new/x.go', 'go-harness/internal/engine/googleadk/engine.go',
+    'go-harness/internal/engine/host/admission.go', 'go-harness/tests/adkp0/verify.ps1',
+    'go-harness/testdata/behavior-evals/direct-answer.json', 'scripts/ci/check-adk-cutover.ps1',
     'scripts/test-go-harness.ps1', 'scripts/ci/plan.mjs', '.github/actions/buzz/action.yml',
     '.github/workflows/checks.yml']) {
     assert.deepEqual(pr(path), daily, path);

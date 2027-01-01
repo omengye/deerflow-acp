@@ -3672,7 +3672,7 @@ deerflow.skill_center.task_unavailable: "当前会话或任务不可访问，请
 deerflow.skill_center.task_gone: "会话或任务已不存在，请刷新任务列表。"
 deerflow.skill_center.skill_changed: "技能或导出状态已变化，请刷新后重新检查；本次操作未覆盖新状态。"
 deerflow.skill_center.source_changed: "技能源授权已变化，请刷新目录。"
-deerflow.skill_center.unsupported: "当前服务不支持此技能管理操作，请使用配套的 Eino Go 服务。"
+deerflow.skill_center.unsupported: "当前服务不支持此技能管理操作，请使用配套的 ADK Go 服务。"
 deerflow.skill_center.gone: "技能或变更记录已不存在，请刷新列表。"
 deerflow.skill_center.directory_conflict: "目录内容已发生变化，请检查技能来源。"
 deerflow.skill_center.source_unsafe: "源目录无法安全读取或结构无效；未覆盖任何文件。"
