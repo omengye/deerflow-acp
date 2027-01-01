@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	ds "github.com/cloudwego/eino/adk/backgroundtask/subagent"
@@ -14,9 +15,17 @@ import (
 
 type adkStageKey struct{}
 
+// DrainingADK distinguishes a manager or resource drain from stop, timeout,
+// lease loss and ordinary caller cancellation. It confers no dispatch rights.
+func DrainingADK(ctx context.Context) bool {
+	writer, _ := ctx.Value(adkStageKey{}).(adkWriter)
+	return writer.draining != nil && writer.draining.Load() && ctx.Err() == context.Canceled
+}
+
 type adkWriter struct {
-	service *Service
-	state   *attemptState
+	service  *Service
+	state    *attemptState
+	draining *atomic.Bool
 }
 
 // StageADKCheckpoint stages a host checkpoint for the running task's joined
@@ -83,7 +92,8 @@ func nextADKSequence(task *bt.Task) (int64, error) {
 
 func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime bt.ExecutionRuntime, v *attemptContext) (*bt.ExecutionResult, error) {
 	attempt := *v.attempt
-	work, cancel := context.WithCancel(context.WithValue(ctx, adkStageKey{}, adkWriter{e.service, v.state}))
+	var draining atomic.Bool
+	work, cancel := context.WithCancel(context.WithValue(ctx, adkStageKey{}, adkWriter{e.service, v.state, &draining}))
 	defer cancel()
 	v.state.mu.Lock()
 	v.state.adkWorkDone = work.Done()
@@ -94,6 +104,9 @@ func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime
 	var control bt.ControlRequest
 	attempt.ObserveControl = func(c bt.ControlRequest) {
 		control = c
+		// Keep the standard cancellation cause. ADK can return context.Cause
+		// directly, and internal control metadata is not an execution error.
+		draining.Store(c.Kind == bt.ControlDrain)
 		cancel()
 		if v.attempt.ObserveControl != nil {
 			v.attempt.ObserveControl(c)

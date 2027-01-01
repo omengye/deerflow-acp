@@ -64,6 +64,7 @@ type Engine struct {
 	Checkpoints Checkpoints
 	// A worker uses its task-scoped key and pins the contract before dispatch.
 	TaskID      string
+	Draining    func() bool
 	PinContract func(context.Context, string) error
 	Assets      harness.AssetResolver
 	Receipts    guard.ReceiptReader
@@ -119,10 +120,19 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		if err != nil {
 			return result, err
 		}
-		if len(prior.Approvals)+len(prior.TaskWaits) == 0 || hooks == nil || prior.TaskWaitsEnabled != hooks.TaskWaitsEnabled {
+		if hooks == nil || prior.TaskWaitsEnabled != hooks.TaskWaitsEnabled {
 			return result, harness.ErrExecutionUnresumable
 		}
-		input, err = permits.response(prior.Approvals)
+		if prior.ResumeModel != "" {
+			if !e.validModelResume(prior, hooks) {
+				return result, harness.ErrExecutionUnresumable
+			}
+		} else {
+			if len(prior.Approvals)+len(prior.TaskWaits) == 0 {
+				return result, harness.ErrExecutionUnresumable
+			}
+			input, err = permits.response(prior.Approvals)
+		}
 		pinned = prior.Extension
 	} else {
 		if hooks != nil && hooks.InputSource != nil {
@@ -168,6 +178,13 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
 		return result, err
 	}
+	var drain *modelDrain
+	if e.TaskID != "" && e.Draining != nil && a.Metrics != nil && e.Ledger != nil {
+		drain = &modelDrain{wanted: prior.ResumeModel, draining: e.Draining}
+		a.Metrics.CanceledBeforeResponse = drain.canceled
+	} else if prior.ResumeModel != "" {
+		return result, harness.ErrExecutionUnresumable
+	}
 	root, err := goalflow.New(cfg, a.GoalPlan)
 	if err != nil {
 		return result, err
@@ -182,6 +199,11 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		AppName:  b.AppName, UserID: b.UserID, NativeSessionID: b.NativeSessionID, SessionID: req.Session.ID, RunID: req.RunID, RoleID: a.RoleID, ConfigVersion: req.Session.ConfigVersion,
 		Secrets: e.Secrets, Receipts: e.Receipts, Emit: emit, Authorize: a.Tools.Authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source,
 		Ledger: e.Ledger, Scope: scope, Estimate: func(r *model.LLMRequest) (int64, int, error) {
+			if drain != nil {
+				if err := drain.before(r); err != nil {
+					return 0, 0, err
+				}
+			}
 			return estimate(r, a.OutputLimit)
 		},
 	})
@@ -189,7 +211,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		return result, err
 	}
 	a.Tools.Bind(g)
-	if key != "" {
+	if key != "" && prior.ResumeModel == "" {
 		parts, err := a.Tools.ResumeWaits(ctx, prior.TaskWaits, hooks)
 		if err != nil {
 			return result, err
@@ -198,6 +220,13 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: e.Sessions, Compaction: a.Compaction}
 	rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
+	if prior.ResumeModel != "" {
+		bind, err := plugin.New(plugin.Config{Name: "deerflow_resume_model", BeforeRunCallback: g.ResumeModel})
+		if err != nil {
+			return result, err
+		}
+		rc.PluginConfig.Plugins = append(rc.PluginConfig.Plugins, bind)
+	}
 	r, err := continuation.New(rc)
 	if err != nil {
 		return result, err
@@ -207,16 +236,34 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	var final, limited bool
 	var answer strings.Builder
 	var events iter.Seq2[*session.Event, error]
-	if key != "" {
+	if key != "" && prior.ResumeModel == "" {
 		events = r.Resume(ctx, b.UserID, b.NativeSessionID, prior.Invocation, input, runCfg)
 	} else {
+		// A released model drain starts a new invocation over the same
+		// authenticated ADK history. Nil adds no prompt or function response.
 		events = r.Run(ctx, b.UserID, b.NativeSessionID, input, runCfg)
+	}
+	var interrupted bool
+	if drain != nil {
+		defer func() {
+			if interrupted && g.Err() == nil && !final && !limited {
+				if ok, err := e.stageModelDrain(ctx, drain, next, g, hooks); err != nil {
+					retErr = errors.Join(retErr, err)
+				} else if ok {
+					result, retErr = harness.RunResult{StopReason: "suspended"}, nil
+				}
+			}
+		}()
 	}
 	for event, runErr := range events {
 		// The provider can surface the closed SSE body as a missing terminal
 		// marker on cancellation. Preserve the host's cancellation identity
 		// and any independent accounting or persistence failure.
 		if ctx.Err() != nil && (runErr == nil || errors.Is(runErr, context.Canceled) || errors.Is(runErr, harness.ErrModelResponseInvalid) || errors.Is(runErr, provider.ErrMissingTerminal)) {
+			interrupted = onlyModelCancellation(runErr)
+			if drain != nil && !interrupted && errors.Is(runErr, context.Canceled) {
+				return result, errors.Join(runErr, g.Err())
+			}
 			return result, errors.Join(ctx.Err(), g.Err())
 		}
 		if runErr != nil {
@@ -258,6 +305,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		}
 	}
 	if err = errors.Join(ctx.Err(), g.Err()); err != nil {
+		interrupted = ctx.Err() == context.Canceled
 		return result, err
 	}
 	next.TaskWaits = g.TaskWaits()

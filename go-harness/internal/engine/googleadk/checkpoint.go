@@ -25,6 +25,7 @@ type checkpointData struct {
 	SessionID, RunID, InputID, BudgetID string
 	Native                              Binding
 	Invocation, Head, Contract          string
+	ResumeModel                         string `json:"resumeModel,omitempty"`
 	Approvals                           []approval
 	Progress                            *progress.State               `json:"progress,omitempty"`
 	TaskWaits                           []interaction.TaskWaitBinding `json:"taskWaits,omitempty"`

@@ -18,6 +18,18 @@ import (
 )
 
 func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) {
+	runBackgroundDrainReopen(t, EngineEino, false)
+}
+
+func TestBuiltinEngineBackgroundDrainReopen(t *testing.T) {
+	runBackgroundDrainReopen(t, EngineADK, false)
+}
+
+func TestBuiltinEngineBackgroundDrainRejectsPartial(t *testing.T) {
+	runBackgroundDrainReopen(t, EngineADK, true)
+}
+
+func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
 	var parentCalls, childCalls atomic.Int32
 	secondChildStarted, secondChildStopped := make(chan struct{}), make(chan struct{})
 	thirdChildStarted, releaseBlocked := make(chan struct{}), make(chan struct{})
@@ -45,6 +57,11 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 				if !hasTool {
 					t.Error("second child model lacks committed tool result")
 				}
+				if partial {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"PARTIAL_DRAIN\"}}]}\n\n")
+					w.(http.Flusher).Flush()
+				}
 				close(secondChildStarted)
 				select {
 				case <-r.Context().Done():
@@ -54,6 +71,9 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 				return
 			}
 			if call == 3 {
+				if !hasTool {
+					t.Error("resumed model lost the tool result")
+				}
 				close(thirdChildStarted)
 			}
 		} else {
@@ -89,7 +109,7 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 2, MaxTokens: 100000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
-		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
+		NewSessionEngine: engine, ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 	client, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +159,23 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	if partial {
+		// Wait for actual host publication, not merely a flushed socket.
+		for {
+			var seen bool
+			if err := client.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_events WHERE run_id=? AND instr(CAST(event AS TEXT),'PARTIAL_DRAIN')>0)`, task.ID).Scan(&seen); err != nil {
+				t.Fatal(err)
+			}
+			if seen {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 	childFile := filepath.Join(workspace, "child.txt")
 	if data, err := os.ReadFile(childFile); err != nil || string(data) != "original child write" {
 		t.Fatalf("child effect not committed before drain: %q %v", data, err)
@@ -167,6 +204,33 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 		t.Fatal(err)
 	}
 	task, err = client.BackgroundTask(ctx, session.ID, task.ID)
+	if engine == EngineADK {
+		if err != nil {
+			t.Fatal(err)
+		}
+		var held int64
+		var data []byte
+		if err := client.store.DB().QueryRowContext(ctx, `SELECT held_tokens,usage_json FROM budget_reservations WHERE member_id=? AND kind='model' AND state='settled' ORDER BY rowid DESC LIMIT 1`, task.ID).Scan(&held, &data); err != nil {
+			t.Fatal(err)
+		}
+		var usage harness.Usage
+		if json.Unmarshal(data, &usage) != nil || !usage.Estimated || held <= 0 || usage.TotalTokens < held {
+			t.Fatalf("interrupted model was not conservatively settled: held=%d usage=%+v", held, usage)
+		}
+		before, err := client.budgets.Snapshot(ctx, result.Execution.RunID)
+		if err != nil || before.HeldTokens != 0 || before.ModelCalls != 4 || before.ToolCalls != 2 {
+			t.Fatalf("drain budget=%+v err=%v", before, err)
+		}
+	}
+	if partial {
+		if task.Status != "failed" || task.Attempt != 2 {
+			t.Fatalf("stream with output was marked resumable: %+v", task)
+		}
+		if _, err = client.ResumeBackgroundTask(ctx, session.ID, task.ID, task.Version); err == nil || childCalls.Load() != 2 {
+			t.Fatalf("partial model replayed: calls=%d err=%v", childCalls.Load(), err)
+		}
+		return
+	}
 	if err != nil || task.Status != "suspended" || task.BlockedReason != "" || task.Attempt != 2 {
 		t.Fatalf("reopened drain task=%+v err=%v", task, err)
 	}
@@ -216,6 +280,9 @@ func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) 
 	snapshot, err := client.budgets.Snapshot(ctx, result.Execution.RunID)
 	if err != nil || snapshot.ToolCalls != 2 || snapshot.HeldTokens != 0 || snapshot.BlockedReason != "" || parentCalls.Load() != 2 || childCalls.Load() != 3 {
 		t.Fatalf("budget=%+v parentCalls=%d childCalls=%d err=%v", snapshot, parentCalls.Load(), childCalls.Load(), err)
+	}
+	if engine == EngineADK && snapshot.ModelCalls != 5 {
+		t.Fatalf("explicit recovery must pay for its new model call: %+v", snapshot)
 	}
 	if _, err := client.ResumeBackgroundTask(ctx, session.ID, task.ID, version); !errors.Is(err, harness.ErrExecutionConflict) {
 		t.Fatalf("completed task reused drained version: %v", err)

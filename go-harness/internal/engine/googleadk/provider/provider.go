@@ -95,13 +95,14 @@ type guard struct {
 }
 
 type attempt struct {
-	invocation string
-	stop       func() bool
-	raw        bytes.Buffer
-	stream     bool
-	audio      bool
-	watch      *watchdog
-	history    history
+	invocation             string
+	canceledBeforeResponse func(string)
+	stop                   func() bool
+	raw                    bytes.Buffer
+	stream                 bool
+	audio                  bool
+	watch                  *watchdog
+	history                history
 }
 
 // Bound the transient observation, which is never logged or sent to clients.
@@ -126,6 +127,9 @@ func (g *guard) before(ctx agent.Context, req *model.LLMRequest) (*model.LLMResp
 		return nil, errContext
 	}
 	a := &attempt{invocation: ctx.InvocationID(), stream: ic.RunConfig() != nil && ic.RunConfig().StreamingMode == agent.StreamingModeSSE}
+	if g.metrics != nil {
+		a.canceledBeforeResponse = g.metrics.CanceledBeforeResponse
+	}
 	for _, c := range req.Contents {
 		if c == nil {
 			continue
@@ -178,6 +182,11 @@ func (a *attempt) dispatch(r *http.Request, next option.MiddlewareNext, policy t
 	a.watch, r = policy.start(r)
 	resp, err := next(r)
 	if err != nil {
+		// Check before watchdog.close cancels its context. Once a response
+		// was handed back, even a header-only stream is not resumable.
+		if resp == nil && a.stream && a.canceledBeforeResponse != nil && errors.Is(err, context.Canceled) && context.Cause(r.Context()) == context.Canceled {
+			a.canceledBeforeResponse(a.invocation)
+		}
 		return nil, a.watch.close(err)
 	}
 	resp.Body = &watchedBody{ReadCloser: resp.Body, watch: a.watch}

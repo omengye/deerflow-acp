@@ -24,7 +24,10 @@ type Metrics struct {
 	CircuitKey, Model string
 	Retry             func(context.Context, int, int, int, time.Duration) (int, error)
 	Failure           func(error)
-	ObserveWindow     func(context.Context, int64, bool)
+	// CanceledBeforeResponse is evidence for a draining background worker.
+	// Never infer it from a missing model event or an incomplete SSE stream.
+	CanceledBeforeResponse func(invocation string)
+	ObserveWindow          func(context.Context, int64, bool)
 }
 
 func (m *Metrics) RecordWindow(ctx context.Context, r budget.Reservation, u harness.Usage, err error) {

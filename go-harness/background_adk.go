@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
@@ -150,6 +151,11 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	}
 	a.RunADK = func(run context.Context) (string, error) {
 		hooks.StageCheckpoint = func(_ context.Context, c interaction.StagedExecutionCheckpoint) error {
+			if background.DrainingADK(run) && !c.Remove && len(c.Interrupts)+len(c.TaskWaits) == 0 {
+				cleanup, done := context.WithTimeout(context.WithoutCancel(run), 10*time.Second)
+				defer done()
+				return stage(cleanup, c)
+			}
 			return stage(run, c)
 		}
 		ctx := interaction.WithExecutionHooks(ctx, hooks)
@@ -162,6 +168,16 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 		}
 		waiting := false
 		return pinned.WithWorkerRole(ctx, admission, inv, spec.Roles, func() bool { return waiting }, func(work context.Context, metrics *provider.Metrics) (string, error) {
+			// Once the role is acquired, control interrupts its Runner, leaving
+			// the role lifecycle alive to commit a verified drain suspension.
+			if !stop() {
+				return "", run.Err()
+			}
+			modelCtx, cancelModel := context.WithCancel(work)
+			defer cancelModel()
+			detach := context.AfterFunc(run, cancelModel)
+			defer detach()
+			e.Draining = func() bool { return background.DrainingADK(run) && work.Err() == nil }
 			var answer string
 			e.Open = func(ctx context.Context, b googleadk.Binding, req harness.RunRequest, state json.RawMessage, permission harness.PermissionHandler, emit harness.EventHandler) (out googleadk.Attempt, err error) {
 				if len(state) == 0 {
@@ -226,14 +242,14 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 			var result harness.RunResult
 			var err error
 			if scope.Attempt == 1 {
-				result, err = e.Run(work, req, broker.Publish, nil)
+				result, err = e.Run(modelCtx, req, broker.Publish, nil)
 			} else {
-				result, err = e.Resume(work, req, key, broker.Publish, nil)
+				result, err = e.Resume(modelCtx, req, key, broker.Publish, nil)
 			}
 			if err != nil {
 				return "", err
 			}
-			waiting = result.StopReason == "waiting_input"
+			waiting = result.StopReason == "waiting_input" || result.StopReason == "suspended"
 			if !waiting && (result.StopReason != "end_turn" || strings.TrimSpace(answer) == "") {
 				return "", harness.ErrModelResponseInvalid
 			}
