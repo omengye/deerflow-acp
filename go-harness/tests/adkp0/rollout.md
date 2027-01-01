@@ -8,6 +8,8 @@
 
 ## 离线迁移和回退
 
+先在目标系统的隔离目录演练。SDK 首次打开会绑定技能快照目录。已在 Windows 初始化过的副本直接换到 Linux，可能因原快照路径不匹配而拒绝打开。保留原目录和历史对象，按现有技能存储流程显式迁移它们。跨平台测试应从同一份尚未绑定的新副本分别初始化，不能据此认定带有既有快照的安装可以直接搬迁。
+
 1. 备份数据库、工作目录、资产、凭据库和节点身份。先用隔离副本演练。停止源服务接收新请求，在兼容版本处理完活动任务、批准、通知、收件箱、租约和未结回执，再取一致性快照。不要只复制处于 WAL 模式的数据库主文件。
 2. 用[盘点工具](../../cmd/deerflow-engine-inspect/main.go)检查。尚无引擎归属表的老版本可先在过渡版的独立副本上建立归属。仅转换已确认的会话 ID。不要把两个服务同时连到同一工作区、渠道或定时任务。
 3. 新版[迁移命令](../../cmd/deerflow-engine-migrate/main.go)调用独立的受信任转换程序。可从**本地已有**的过渡提交 `84717323cccc1767f16c9c4f64b8fddc56788b5d` 通过 [构建脚本](../../../scripts/build-adk-converter.go)生成。浅克隆需要先取得该提交，首次编译也需要相应的 Go 模块缓存。只有这一步编译旧格式解码代码。生产服务和新版迁移命令均不链接旧引擎。也可直接用已验证的转换程序。指定绝对路径或将它放在迁移命令同目录，程序不从 PATH 查找。
@@ -31,16 +33,21 @@ pwsh -NoProfile -File ../scripts/ci/check-adk-cutover.ps1 -Database (Resolve-Pat
 
 ```powershell
 go run ./cmd/deerflow-engine-migrate -converter $converter -db ./adk-copy/harness.db -out ./undo-copy -session $id1 -session $id2 -rollback
-go run ./cmd/deerflow-engine-inspect -db ./undo-copy/harness.db -require eino-only
+go run ./cmd/deerflow-engine-inspect -db ./undo-copy/harness.db
 ```
 
+核对撤销后的 `revertedImports` 增量与所选会话数相符，活跃归属恢复到导入前，`invalidBindings` 为 0。撤销后 ADK 代次仍保留用于审计，因此本例的 `canUseEinoOnly` 仍为 `false`。`-require eino-only` 仅适用于从未建立 ADK 代次且无无效归属的库，不能用于判断撤销是否成功。
+
 ## 核心测试矩阵
+
+本轮用例计数、复测情况、环境限制和接管条件见[分支验收记录](acceptance.md)。
 
 | 范围 | 入口 | 必须保持的行为 |
 | --- | --- | --- |
 | P0 与原生对照 | [18 项及 8 组](README.md)、[原型](longrunning_delegation_test.go) | 调用地址、重复确认、混合等待、断流、私有历史隔离 |
 | SDK 和计费 | [主链](../../builtin_engines_test.go)、[32 项场景](../../testdata/behavior-evals) | 默认和显式 ADK、跨进程审批、拒绝、配额、未执行回执、取消、崩溃、无重复副作用 |
 | 同步多层角色 | [审批](../../adk_nested_approval_test.go)、[角色隔离](../../adk_nested_roles_test.go) | 祖先取消、并发兄弟再次请求、拒绝、重启、深度限制、父子计费归属 |
+| 收尾与并发 | [预算检查](../../internal/background/ledger_test.go)、[技能维护](../../internal/skillmaintenance/complete_tx_test.go) | 在途预算核算与晚到的工具调用分离，同一领取者事务提交后的排队心跳正常结束，过期、换主和存储错误仍阻断 |
 | 前后台衔接 | [私有角色](../../private_adk.go)、[委派](../../internal/engine/googleadk/delegation.go)、[排空](../../internal/background/adk_drain_test.go) | 父任务保存引用和摘要，叶审批与角色租约绑定，单槽串接无死锁，流开始后不重放 |
 | 工具、MCP、外部 ACP | [宿主工具](../../internal/engine/googleadk/hosttools)、[插件](../../internal/engine/googleadk/guard) | 工具定义、连接、授权、调用 ID 全部匹配。外部固定任务不额外请求主模型 |
 | 上下文与记忆 | [原生摘要](../../internal/engine/host/admission_compaction_test.go)、[记忆](../../memory_extraction_test.go) | 超限时只有首请求明确拒绝且产生新摘要才允许一次重试。失败、取消或缺少预算的运行不发布可选记忆 |
