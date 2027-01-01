@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"crypto/md5"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -180,6 +182,7 @@ func projectLegacyHistory(ctx context.Context, tx *sql.Tx, state ConversationSta
 	snapshot := &legacySnapshot{}
 	type source struct{ turn, event string }
 	sources := map[string]source{}
+	catalogs := map[*schema.Message]bool{}
 	// Eino may leave generated replies unnumbered. Its immutable replay
 	// preserves their pointers, so they need not share a blank map key.
 	unnumbered := map[*schema.Message]source{}
@@ -203,6 +206,9 @@ func projectLegacyHistory(ctx context.Context, tx *sql.Tx, state ConversationSta
 		msg := e.Message
 		if e.MessageInserted != nil {
 			msg = e.MessageInserted.Message
+			if e.Kind == adk.SessionEventMessageInserted && e.Message == nil && legacyInjectedCatalog(msg) {
+				catalogs[msg] = true
+			}
 		}
 		if msg != nil {
 			if id := adk.GetMessageID(msg); id != "" {
@@ -248,6 +254,11 @@ func projectLegacyHistory(ctx context.Context, tx *sql.Tx, state ConversationSta
 	turn := 0
 	stamp := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Duration(len(snapshot.messages)) * time.Microsecond)
 	for i, m := range snapshot.messages {
+		// Only the original injected system message is transient. A user
+		// message, an edit or a replacement with its ID must not disappear.
+		if catalogs[m] && legacyInjectedCatalog(m) {
+			continue
+		}
 		if m == nil || turn >= len(state.Turns) {
 			return nil, harness.ErrExecutionConflict
 		}
@@ -311,6 +322,72 @@ func projectLegacyHistory(ctx context.Context, tx *sql.Tx, state ConversationSta
 		out = append(out, conversationPayload{eventID: e.ID, data: data})
 	}
 	return out, nil
+}
+
+// Eino inserts role and skill catalogs before a model call. ADK's tool
+// declarations and skilltoolset supply the currently permitted catalogs.
+// Never replay stale descriptions as instructions or user input. Preserve
+// the original event in the source generation for audit and rollback.
+func legacyInjectedCatalog(m *schema.Message) bool {
+	if m == nil || m.Role != schema.System || adk.GetMessageID(m) == "" ||
+		m.Extra["_eino_adk_system_reminder"] != true || m.Name != "" ||
+		m.ToolName != "" || m.ToolCallID != "" || m.ReasoningContent != "" || m.ResponseMeta != nil ||
+		len(m.MultiContent)+len(m.UserInputMultiContent)+len(m.AssistantGenMultiContent)+len(m.ToolCalls) != 0 {
+		return false
+	}
+	lines := strings.Split(m.Content, "\n- ")
+	if len(lines) < 2 {
+		return false
+	}
+	if len(m.Extra) == 3 && m.Extra["__eino_subagent_available_agent_types__"] == true {
+		if lines[0] != "Available agent types for the Agent tool:" && lines[0] != "Agent 工具可用的智能体类型：" {
+			return false
+		}
+		seen := make(map[string]bool)
+		for _, line := range lines[1:] {
+			name, desc, ok := strings.Cut(line, ": ")
+			if !ok || !harness.ValidAgentName(name) || seen[name] || strings.TrimSpace(desc) == "" || strings.ContainsAny(desc, "\r\n") {
+				return false
+			}
+			seen[name] = true
+		}
+		return true
+	}
+	if len(m.Extra) != 4 || m.Extra["__eino_skill_available_skills__"] != true {
+		return false
+	}
+	digests, ok := m.Extra["__eino_skill_digests__"].([]string)
+	if !ok || len(digests) == 0 {
+		return false
+	}
+	if lines[0] != "The following skills are available for use with the Skill tool:" && lines[0] != "以下 Skill 可通过 Skill 工具调用：" {
+		return false
+	}
+	// The reminder lists a delta, while the stored digests cover the full
+	// catalog. MD5 here matches Eino's legacy change detector only.
+	known := make(map[string]bool, len(digests))
+	for _, d := range digests {
+		if _, err := hex.DecodeString(d); err != nil || len(d) != 2*md5.Size {
+			return false
+		}
+		known[d] = true
+	}
+	for _, line := range lines[1:] {
+		name, desc, ok := strings.Cut(line, ": ")
+		if !ok || name == "" {
+			return false
+		}
+		h := md5.New()
+		if _, err := h.Write([]byte(name + "\x00" + desc)); err != nil {
+			return false
+		}
+		d := hex.EncodeToString(h.Sum(nil))
+		if !known[d] {
+			return false
+		}
+		delete(known, d)
+	}
+	return true
 }
 
 // A handoff confined to one turn contains the exact prompt-visible evidence.
@@ -378,7 +455,7 @@ func legacyMessage(ctx context.Context, tx *sql.Tx, id string, m *schema.Message
 	if m.ReasoningContent != "" || m.Name != "" || len(m.MultiContent) > 0 ||
 		(len(m.AssistantGenMultiContent) > 0 || len(m.ToolCalls) > 0) && m.Role != schema.Assistant ||
 		(len(pending) != 0 || m.ToolCallID != "" || m.ToolName != "") && m.Role != schema.Tool ||
-		len(m.UserInputMultiContent) > 0 && m.Role != schema.User {
+		len(m.UserInputMultiContent) > 0 && m.Role != schema.User && m.Role != schema.Tool {
 		return nil, harness.ErrExecutionConflict
 	}
 	e := session.NewEvent(ctx, "")
@@ -389,8 +466,11 @@ func legacyMessage(ctx context.Context, tx *sql.Tx, id string, m *schema.Message
 	case schema.User:
 		e.Author = "user"
 		for _, part := range m.UserInputMultiContent {
+			if part.ToolSearchResult != nil || part.Video != nil || part.File != nil {
+				return nil, harness.ErrPermissionDenied
+			}
 			if part.Type == schema.ChatMessagePartTypeText {
-				if part.Image != nil || part.Audio != nil || part.Video != nil || part.File != nil || len(part.Extra) > 0 {
+				if part.Image != nil || part.Audio != nil || len(part.Extra) > 0 {
 					return nil, harness.ErrPermissionDenied
 				}
 				c.Parts = append(c.Parts, &genai.Part{Text: part.Text})
@@ -444,8 +524,21 @@ func legacyMessage(ctx context.Context, tx *sql.Tx, id string, m *schema.Message
 		if name == "" || m.ToolName != "" && m.ToolName != name {
 			return nil, harness.ErrExecutionConflict
 		}
+		// Eino can persist an MCP text envelope as a typed input part.
+		// Keep the envelope verbatim, without flattening media, choosing
+		// between conflicting representations or combining distinct parts.
+		text := m.Content
+		if parts := m.UserInputMultiContent; len(parts) != 0 {
+			p := parts[0]
+			if len(parts) != 1 || p.Type != schema.ChatMessagePartTypeText || p.Text == "" ||
+				p.Image != nil || p.Audio != nil || p.Video != nil || p.File != nil || p.ToolSearchResult != nil || len(p.Extra) != 0 ||
+				text != "" && text != p.Text {
+				return nil, harness.ErrExecutionConflict
+			}
+			text = p.Text
+		}
 		delete(pending, m.ToolCallID)
-		c.Parts = []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: name, ID: m.ToolCallID, Response: map[string]any{"result": m.Content}}}}
+		c.Parts = []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: name, ID: m.ToolCallID, Response: map[string]any{"result": text}}}}
 		return e, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported Eino message role", harness.ErrExecutionConflict)

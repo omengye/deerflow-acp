@@ -383,6 +383,122 @@ func TestMigrateConversationToADKReplaysEditsWithoutRequestMetadata(t *testing.T
 	}
 }
 
+func TestMigrateConversationToADKInjectedCatalogs(t *testing.T) {
+	const preamble = "The following skills are available for use with the Skill tool:"
+	const body = "\n- demo: Example"
+	for _, variant := range []string{"original", "delta", "roles", "duplicate role", "multiline role", "modified", "private", "user", "wrong flag", "other metadata", "changed type"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx, native, s, x := branchFixture(t)
+			// A real user message containing the same words is part of the conversation.
+			branchTurn(t, ctx, native, s, x, preamble+body)
+			m := schema.SystemMessage(preamble + body)
+			adk.EnsureMessageID(m)
+			m.Extra["_eino_adk_system_reminder"] = true
+			m.Extra["__eino_skill_available_skills__"] = true
+			digests := []string{"d6d13f9fc605b7814dc83c6a73470c97"}
+			switch variant {
+			case "delta":
+				m.Content = "以下 Skill 可通过 Skill 工具调用：" + body
+				digests = append(digests, strings.Repeat("0", 32))
+			case "modified":
+				m.Content += " with extra text"
+			case "private":
+				m.Extra["deerflow_responses_output"] = "private"
+			case "user":
+				m.Role = schema.User
+			case "wrong flag":
+				m.Extra["_eino_adk_system_reminder"] = false
+			case "other metadata":
+				m.ReasoningContent = "private"
+			}
+			m.Extra["__eino_skill_digests__"] = digests
+			if variant == "changed type" {
+				m.Extra["__eino_skill_digests__"] = digests[0]
+			}
+			if variant == "roles" || variant == "duplicate role" || variant == "multiline role" {
+				delete(m.Extra, "__eino_skill_available_skills__")
+				delete(m.Extra, "__eino_skill_digests__")
+				m.Extra["__eino_subagent_available_agent_types__"] = true
+				m.Content = "Available agent types for the Agent tool:\n- helper: Read files."
+				if variant == "duplicate role" {
+					m.Content += "\n- helper: Something else."
+				}
+				if variant == "multiline role" {
+					m.Content += "\nUnrelated text"
+				}
+			}
+			insert := &adk.SessionEvent[*schema.Message]{EventID: NewID(), Kind: adk.SessionEventMessageInserted, MessageInserted: &adk.MessageInsertedEvent[*schema.Message]{Message: m}}
+			if err := native.AppendEvents(ctx, x.ID, []*adk.SessionEvent[*schema.Message]{insert}); err != nil {
+				t.Fatal(err)
+			}
+			svc := enableADK(t, s.Store)
+			state, err := s.MigrateConversationToADK(ctx, "owner", x.ID, insert.EventID)
+			if variant != "original" && variant != "delta" && variant != "roles" {
+				if !errors.Is(err, harness.ErrExecutionConflict) || engineOwner(t, s.Store, x.ID).Engine != EngineEino {
+					t.Fatal("unrecognized catalog was dropped", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := nativeHistory(t, svc, engineOwner(t, s.Store, x.ID)).Events()
+			if history.Len() != 2 || history.At(0).Content.Parts[0].Text != preamble+body || history.At(0).Author != "user" {
+				t.Fatal("skill catalog obscured user history")
+			}
+			if err := s.RollbackConversationImport(ctx, "owner", x.ID, state.HeadEventID); err != nil {
+				t.Fatal(err)
+			}
+			if engineRowCount(t, s.Store, "SELECT COUNT(*) FROM eino_session_events WHERE event_id=?", insert.EventID) != 1 {
+				t.Fatal("missing original system reminder after rollback")
+			}
+		})
+	}
+}
+
+func TestMigrateConversationToADKTypedToolResponse(t *testing.T) {
+	const envelope = `{"content":[{"type":"text","text":"recorded successfully"}]}`
+	for _, variant := range []string{"typed", "matching", "different", "multipart", "search", "media", "private", "orphan"} {
+		t.Run(variant, func(t *testing.T) {
+			m := schema.ToolMessage("", "call")
+			m.ToolName = "mcp_record"
+			p := schema.MessageInputPart{Type: schema.ChatMessagePartTypeText, Text: envelope}
+			m.UserInputMultiContent = []schema.MessageInputPart{p}
+			pending := map[string]string{"call": m.ToolName}
+			switch variant {
+			case "matching":
+				m.Content = envelope
+			case "different":
+				m.Content = "other result"
+			case "multipart":
+				m.UserInputMultiContent = append(m.UserInputMultiContent, p)
+			case "search":
+				m.UserInputMultiContent[0].ToolSearchResult = &schema.ToolSearchResult{}
+			case "media":
+				m.UserInputMultiContent[0].Image = &schema.MessageInputImage{}
+			case "private":
+				m.UserInputMultiContent[0].Extra = map[string]any{"opaque": "vendor"}
+			case "orphan":
+				m.ToolCallID = "other"
+			}
+			got, err := legacyMessage(t.Context(), nil, "session", m, pending)
+			if variant != "typed" && variant != "matching" {
+				if !errors.Is(err, harness.ErrExecutionConflict) || len(pending) != 1 {
+					t.Fatalf("invalid response consumed its call: %v", err)
+				}
+				return
+			}
+			if err != nil || len(pending) != 0 || got == nil || len(got.Content.Parts) != 1 {
+				t.Fatalf("missing response: %v", err)
+			}
+			fr := got.Content.Parts[0].FunctionResponse
+			if fr == nil || fr.Name != m.ToolName || fr.ID != "call" || fr.Response["result"] != envelope {
+				t.Fatal("MCP text envelope changed")
+			}
+		})
+	}
+}
+
 func TestADKConversationRejectsCrossSessionMedia(t *testing.T) {
 	ctx := t.Context()
 	store, _ := newSessionTestStore(t)
