@@ -16,6 +16,21 @@ runs:
         go mod verify
         go test -count=1 -timeout=3m ./...
         go vet ./...
+    - name: Verify Buzz with ADK sessions
+      working-directory: integrations/buzz
+      env:
+        DEERFLOW_TEST_BRIDGE: ${{ github.workspace }}/bridge/target/debug/deerflow-acp${{ runner.os == 'Windows' && '.exe' || '' }}
+        DEERFLOW_TEST_GO_DAEMON: ${{ github.workspace }}/bridge/target/debug/deerflow-acpd${{ runner.os == 'Windows' && '.exe' || '' }}
+        DEERFLOW_NEW_SESSION_ENGINE: adk
+      shell: bash
+      run: |
+        test -f "$DEERFLOW_TEST_BRIDGE" && test -f "$DEERFLOW_TEST_GO_DAEMON" || exit 1
+        set -o pipefail
+        log="$(mktemp)"
+        trap 'rm -f "$log"' EXIT
+        go test -run '^TestNativeReleaseBuzzIntegration$' -count=1 -timeout=3m -v ./internal/adapter | tee "$log"
+        grep -q '^--- PASS: TestNativeReleaseBuzzIntegration ' "$log" || exit 1
+        if grep -Eq '^[[:space:]]*--- SKIP:' "$log"; then exit 1; fi
     - working-directory: integrations/buzz
       shell: bash
       # This step has no Bridge fixture. The native case runs above on Linux

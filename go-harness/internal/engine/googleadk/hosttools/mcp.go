@@ -2,7 +2,9 @@ package hosttools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,7 +16,10 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/toolutils"
 )
 
 type originProvider interface{ MCPOrigin() (string, string) }
@@ -22,13 +27,34 @@ type originProvider interface{ MCPOrigin() (string, string) }
 // directory exposes the authorized host catalog without creating a second MCP
 // client. Discovery uses the host's transport, command and credential policies.
 type directory struct {
-	set      *Set
-	mu       sync.Mutex
-	selected map[string]bool
-	entries  map[string]*entry
+	set     *Set
+	mu      sync.Mutex
+	entries map[string]*entry
+	changed bool
 }
 
 func (*directory) Name() string { return "deerflow_mcp" }
+
+type mcpFunction interface {
+	tool.Tool
+	toolutils.Tool
+	Run(agent.Context, any) (map[string]any, error)
+}
+
+// ADK enumerates the toolset once, then processes confirmations before
+// building the model request. Preserve the native declaration and dispatch
+// for this reply only. A new model call still needs a new discovery.
+type confirmationOnly struct{ mcpFunction }
+
+func (confirmationOnly) ProcessRequest(agent.Context, *model.LLMRequest) error { return nil }
+
+// Remember visibility, never grants. A later approval rebuilds this toolset
+// from a fresh lease. Only an identical authorized card in the same invocation
+// may reappear without another search. Do not put connection IDs in history.
+func selection(ctx agent.ReadonlyContext, card mcp.CatalogTool) (string, string) {
+	data, _ := json.Marshal([]any{ctx.AppName(), ctx.UserID(), ctx.SessionID(), ctx.InvocationID(), ctx.Branch(), ctx.AgentName(), card.ToolPin, card.Original})
+	return fmt.Sprintf("deerflow_mcp_selected_%x", sha256.Sum256([]byte(card.Name))), fmt.Sprintf("%x", sha256.Sum256(data))
+}
 
 func (d *directory) catalog() ([]mcp.CatalogServer, error) {
 	lease := d.set.cfg.MCP
@@ -79,8 +105,33 @@ func (d *directory) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 	search := d.set.cfg.MCPExposure != "full" && (count > 10 || cold) && d.set.allows("tool_search", true, "", "")
 	for _, server := range servers {
 		for _, card := range server.Tools {
-			if !card.HasDefinition() || (search && !d.selected[card.Name]) {
+			if !card.HasDefinition() {
 				continue
+			}
+			if search {
+				if ctx == nil {
+					continue
+				}
+				key, want := selection(ctx, card)
+				got, err := ctx.ReadonlyState().Get(key)
+				if err != nil && !errors.Is(err, session.ErrStateKeyNotExist) {
+					return nil, err
+				}
+				if got != want {
+					// The old selection must not follow a new lease. Offer
+					// only the exact adapter already pinned and validated by
+					// the guard for an outstanding confirmation in this run.
+					e := d.entries[card.Name]
+					if e == nil || !d.set.guard.Confirming(ctx, card.Name, e.currentSource()) {
+						continue
+					}
+					fn, ok := e.item.(mcpFunction)
+					if !ok || !e.matches(card) {
+						return nil, harness.ErrResourcesIncompatible
+					}
+					items = append(items, confirmationOnly{fn})
+					continue
+				}
 			}
 			e, err := d.register(card)
 			if err != nil {
@@ -108,6 +159,48 @@ func (d *directory) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 		items = append(items, e.item)
 	}
 	return items, nil
+}
+
+// ProcessRequest runs after ADK has executed approved tools, but before the
+// guard snapshots declarations and budgets the model request. ADK enumerates
+// Tools before confirmation, so an approved search can reveal more functions
+// in the same step. Pack the live adapters into both the model and dispatch
+// tables without trusting a model-provided name or duplicating a declaration.
+func (d *directory) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	d.mu.Lock()
+	changed := d.changed
+	d.changed = false
+	d.mu.Unlock()
+	if !changed {
+		return nil
+	}
+	items, err := d.Tools(ctx)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		if _, temporary := item.(confirmationOnly); temporary {
+			continue
+		}
+		name := item.Name()
+		if name == "tool_search" || name == "mcp_discover" {
+			continue
+		}
+		if prior, ok := req.Tools[name]; ok {
+			if prior != item {
+				return harness.ErrResourcesIncompatible
+			}
+			continue
+		}
+		fn, ok := item.(toolutils.Tool)
+		if !ok {
+			return harness.ErrResourcesIncompatible
+		}
+		if err := toolutils.PackTool(req, fn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // register runs under d.mu. A different connection, program or schema cannot
@@ -174,7 +267,6 @@ func (d *directory) lookup(name string) (*entry, error) {
 	for _, server := range servers {
 		for _, card := range server.Tools {
 			if card.Name == name && card.HasDefinition() {
-				d.selected[name] = true
 				return d.register(card)
 			}
 		}
@@ -249,7 +341,7 @@ func (d *directory) pin(ctx context.Context, e *entry) error {
 	return nil
 }
 
-func (d *directory) search(ctx context.Context, p harness.PermissionRequest) (map[string]any, error) {
+func (d *directory) search(ctx context.Context, p harness.PermissionRequest, native agent.Context) (map[string]any, error) {
 	var in struct{ Server, Query string }
 	if json.Unmarshal(p.Arguments, &in) != nil || len(in.Query) > 2048 {
 		return nil, harness.ErrInvalidInput
@@ -286,7 +378,17 @@ func (d *directory) search(ctx context.Context, p harness.PermissionRequest) (ma
 			text := strings.ToLower(fmt.Sprint(card.Name, " ", card.Original, " ", card.Description))
 			if len(matches) < 5 && (query == "" || slices.ContainsFunc(strings.Fields(query), func(word string) bool { return strings.Contains(text, word) })) {
 				matches = append(matches, card.Name)
-				d.selected[card.Name] = true
+				if !card.HasDefinition() {
+					continue
+				}
+				if _, err := d.register(card); err != nil {
+					return nil, err
+				}
+				key, value := selection(native, card)
+				if err := native.State().Set(key, value); err != nil {
+					return nil, err
+				}
+				d.changed = true
 			}
 		}
 	}

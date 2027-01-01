@@ -17,6 +17,30 @@ type pending struct {
 	Definition, Source, Operation string
 	Binding, Restore              string `json:",omitempty"`
 	Approved                      bool   `json:"-"`
+	// Only an ingress-validated confirmation can restore tool visibility.
+	// Never recover this capability from serialized session state.
+	visible string
+}
+
+func confirmationScope(ctx agent.ReadonlyContext, name string, src Source) string {
+	data, _ := json.Marshal([]any{ctx.AppName(), ctx.UserID(), ctx.SessionID(), ctx.InvocationID(), ctx.Branch(), ctx.AgentName(), name, src})
+	return digest(data)
+}
+
+// Confirming allows ADK to find a pending function after a previously idle
+// MCP connection was pinned or a host recipe was restored. The binding is
+// valid only until beforeTool claims that specific confirmation.
+func (g *Guard) Confirming(ctx agent.ReadonlyContext, name string, src Source) bool {
+	if g == nil || src.Connection == "" || g.Err() != nil {
+		return false
+	}
+	want := confirmationScope(ctx, name, src)
+	found := false
+	g.grants.Range(func(_, v any) bool {
+		found = v.(pending).visible == want
+		return !found
+	})
+	return found
 }
 
 func sourceKey(src Source) string {
@@ -169,6 +193,9 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 			return nil, g.fail(harness.ErrPermissionDenied)
 		}
 		saved.Approved = approved
+		if c.source.Connection != "" {
+			saved.visible = confirmationScope(agent.Promote(ctx), c.request.ToolName, c.source)
+		}
 		if _, duplicate := g.grants.LoadOrStore(c.identity, saved); duplicate {
 			return nil, g.fail(harness.ErrReceiptConflict)
 		}

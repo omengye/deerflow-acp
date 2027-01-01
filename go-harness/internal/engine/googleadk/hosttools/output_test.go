@@ -22,6 +22,75 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
 
+type mcpTerminalError struct {
+	error
+	text string
+}
+
+func (e mcpTerminalError) Unwrap() error { return e.error }
+func (e mcpTerminalError) EnhancedToolResult() *schema.ToolResult {
+	return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: e.text}}}
+}
+
+func TestTeamResultFailureProjection(t *testing.T) {
+	const unavailable = "the requested team record is unavailable"
+	const envelope = `{"isError":true,"content":[{"type":"text","text":"the requested team record is unavailable"}]}`
+	binding := &harness.TeamBinding{BindingID: "bound", ResourceIdentity: "scope", ExecutionKind: "work"}
+	req := harness.PermissionRequest{ToolName: "scoped", MCPServer: "agent-team", MCPTool: "read_team_result"}
+	terminal := harness.MarkToolExecutionFailed(errors.New("application failure"))
+	for _, tc := range []struct {
+		name       string
+		binding    *harness.TeamBinding
+		server     string
+		cause      error
+		body, want string
+	}{
+		{"unavailable", binding, "agent-team", terminal, envelope, unavailable},
+		{"private", binding, "agent-team", terminal, strings.Replace(envelope, unavailable, unavailable+" PRIVATE-DATA", 1), terminal.Error()},
+		{"unbound", nil, "agent-team", terminal, envelope, terminal.Error()},
+		{"wrong_origin", binding, "third-party", terminal, envelope, terminal.Error()},
+		{"unconfirmed", binding, "agent-team", context.Canceled, envelope, context.Canceled.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Set{}
+			s.cfg.Request.Session.Team = tc.binding
+			p := req
+			p.MCPServer = tc.server
+			err := s.enhancedError(p, mcpTerminalError{tc.cause, tc.body})
+			if err.Error() != tc.want || !errors.Is(err, tc.cause) {
+				t.Fatalf("unsafe projection or lost receipt classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestTeamVerdictAndPageEnvelope(t *testing.T) {
+	s := &Set{}
+	s.cfg.Request.Session.Team = &harness.TeamBinding{BindingID: "bound", ResourceIdentity: "resource", ExecutionKind: "work", StepPurpose: "review", ArtifactRevision: "artifact"}
+	p := harness.PermissionRequest{ToolName: "alias", MCPServer: "agent-team", MCPTool: "submit_verdict"}
+	const receipt = `{"content":[{"type":"text","text":"{\"receipt\":\"r1\"}"}],"deerflow_tool_images":["forged"]}`
+	const conflict = `{"isError":true,"content":[{"type":"text","text":"verdict conflict"}]}`
+	terminal := harness.MarkToolExecutionFailed(errors.New("application failure"))
+	for _, name := range []string{"submit_verdict", "read_team_result"} {
+		p.MCPTool = name
+		raw, err := json.Marshal(s.teamEnvelope(p, receipt))
+		if err != nil || string(raw) != `{"content":[{"text":"{\"receipt\":\"r1\"}","type":"text"}]}` {
+			t.Fatalf("unexpected projection %s %v", raw, err)
+		}
+		if s.teamEnvelope(p, conflict) != nil || s.teamEnvelope(p, "[Tool output: truncated]") != nil {
+			t.Fatal("failure or preview masqueraded as receipt")
+		}
+		err = s.enhancedError(p, mcpTerminalError{terminal, conflict})
+		if !errors.Is(err, terminal) || (err.Error() == "verdict conflict") != (name == "submit_verdict") {
+			t.Fatal("lost failure classification", err)
+		}
+	}
+	p.MCPServer = "foreign"
+	if s.teamEnvelope(p, receipt) != nil {
+		t.Fatal("accepted foreign envelope")
+	}
+}
+
 func storedSession(t *testing.T) (*hr.Store, *assets.Store, *secrets.Vault, harness.RunRequest) {
 	t.Helper()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "host.sqlite"))

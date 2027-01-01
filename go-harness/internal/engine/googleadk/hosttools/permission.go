@@ -59,11 +59,13 @@ func (s *Set) Prepare(ctx context.Context, p harness.PermissionRequest) (harness
 	}
 	p.ID = p.RunID + "/" + p.ToolCallID
 	p.TrustedBuiltin = e.trusted
-	if e.trusted && (p.ToolName == "skill" || p.ToolName == "read_skill_file") && s.cfg.Request.RoleSkills != nil {
-		var in struct{ Skill string }
-		if json.Unmarshal(p.Arguments, &in) != nil || !slices.Contains(s.cfg.Request.RoleSkills, in.Skill) {
+	if allowed, err := s.roleSkillAllowed(p); err != nil || !allowed {
+		if err != nil || !x.TeamControlled() {
 			return p, harness.ErrPermissionDenied
 		}
+		// The team member needs feedback for this call. Keep its identity
+		// for a denied receipt, without preparing or touching the resource.
+		return p, nil
 	}
 	if prepare, ok := e.base.(harness.ToolArgumentPreparer); ok {
 		if p.ToolName == "execute" && e.trusted {
@@ -105,6 +107,11 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 	x := c.Request.Session
 	if p.ID != c.Request.RunID+"/"+p.ToolCallID || p.SessionID != x.ID || p.RunID != c.Request.RunID || p.ConfigVersion != x.ConfigVersion || p.TrustedBuiltin != e.trusted || p.MCPServer != e.source.Server || p.MCPTool != e.source.Original || !s.allows(p.ToolName, e.trusted, p.MCPServer, p.MCPTool) {
 		return "", harness.ErrPermissionDenied
+	}
+	if allowed, err := s.roleSkillAllowed(p); err != nil {
+		return "", err
+	} else if !allowed {
+		return harness.RejectOnce, nil
 	}
 	if err := session.CheckShellDocuments(ctx, x, p); err != nil {
 		return "", err

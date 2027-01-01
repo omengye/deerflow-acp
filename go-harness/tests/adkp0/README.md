@@ -46,4 +46,16 @@ pwsh -NoProfile -File ./tests/adkp0/verify.ps1 -Race
 
 ## 后续验收
 
+### 独立的多级委派诊断
+
+[原生委派测试](native_delegation_test.go) 单独验证 `ModeChat → ModeTask` 和 `ModeChat → ModeTask → ModeTask`。两个分支都要求叶工具暂停，重建 Runner 后按同一调用确认，只执行一次，并仅向父级返回结构化结果。测试使用内存会话，无宿主插件。以下命令在 `go-harness` 目录执行。
+
+```sh
+go test -tags adk_native_probe -mod=readonly -count=1 -v -run '^TestNativeTaskDelegation$' ./tests/adkp0
+```
+
+ADK Go v2.11.0 的一级委派通过。二级委派在中层重复请求，达到 8 次调用上限，未进入叶角色，没有审批或副作用。命令保留非零退出码。此项属于 P3 的新诊断，采用单独的构建标签，与 P0 原始 18 项分开统计。
+
+### 业务与迁移
+
 [SDK 双引擎回归](../../builtin_engines_test.go) 另测实际会话归属、重启后历史、批准与拒绝、旧版本重放、账本以及导入。[迁移 RFC](../../../docs/rfc/0002-google-adk-go-migration.md) 记录业务覆盖范围和移除旧引擎的条件。P0 只证明上述场景，不能单独证明所有业务均可切换。

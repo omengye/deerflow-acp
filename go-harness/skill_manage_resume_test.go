@@ -60,7 +60,9 @@ func TestSkillManageAutomaticSubmissionSurvivesRestartWithoutApproval(t *testing
 				cfg.ModelRoutes = map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", BaseURL: server.URL + "/v1", APIKey: "fixture"}}
 				cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"editor": {Description: "Improve skills", SystemPrompt: "Propose changes", Model: "child", Tools: []string{"skill_manage"}, Skills: []string{"research"}}}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			// The deadline covers both SQLite opens, delegated work, and
+			// publication after restart. Allow for Windows race instrumentation.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			c := openSkillManageQueue(t, ctx, cfg)
 			defer func() {
@@ -84,7 +86,7 @@ func TestSkillManageAutomaticSubmissionSurvivesRestartWithoutApproval(t *testing
 				return harness.AllowOnce, nil
 			})
 			if err != nil || result.StopReason != "end_turn" {
-				t.Fatal(result, err)
+				t.Fatalf("run result=%+v err=%v context=%v", result, err, ctx.Err())
 			}
 			if placement == "background" {
 				tasks, e := c.BackgroundTasks(ctx, s.ID, "", 10)

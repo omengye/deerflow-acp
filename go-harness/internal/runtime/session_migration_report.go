@@ -24,11 +24,16 @@ type EngineMigrationReport struct {
 	OpenLegacyExecutions int `json:"openLegacyExecutions"`
 	LegacyTasks          int `json:"legacyTasks"`
 	OpenLegacyTasks      int `json:"openLegacyTasks"`
-	PendingNotifications int `json:"pendingNotifications"`
-	UnhandledInbox       int `json:"unhandledInbox"`
-	PendingApprovals     int `json:"pendingApprovals"`
-	UnsettledReceipts    int `json:"unsettledReceipts"`
-	InvalidBindings      int `json:"invalidBindings"`
+	// The Eino task manager still serves both engines. Its task leases and
+	// the host's child-session leases must both be released before retirement.
+	OpenManagerTasks      int `json:"openManagerTasks"`
+	BackgroundChildLeases int `json:"backgroundChildLeases"`
+	PendingNotifications  int `json:"pendingNotifications"`
+	UnhandledInbox        int `json:"unhandledInbox"`
+	PendingContinuations  int `json:"pendingContinuations"`
+	PendingApprovals      int `json:"pendingApprovals"`
+	UnsettledReceipts     int `json:"unsettledReceipts"`
+	InvalidBindings       int `json:"invalidBindings"`
 	// A candidate still requires an exclusive preflight before any reversal.
 	RollbackCandidates int  `json:"rollbackCandidates"`
 	CanRetireEino      bool `json:"canRetireEino"`
@@ -96,12 +101,17 @@ func InspectEngineMigration(ctx context.Context, db *sql.DB) (EngineMigrationRep
 		}
 	}
 
+	// Only an explicitly terminal task with a cleared lease is closed.
+	const openTask = "h.status IS NULL OR h.status NOT IN ('completed','failed','canceled') OR h.lease_expires_at IS NOT 0"
+
 	// Optional subsystems were added in different versions. Only query a
 	// table when it exists; reject column or version mismatches explicitly.
 	for _, item := range []struct {
 		table, query string
 		count        *int
 	}{
+		{"eino_background_tasks", "SELECT COUNT(*) FROM eino_background_tasks h WHERE " + openTask, &report.OpenManagerTasks},
+		{"harness_background_child_leases", "SELECT COUNT(*) FROM harness_background_child_leases", &report.BackgroundChildLeases},
 		{"eino_task_notifications", "SELECT COUNT(*) FROM eino_task_notifications", &report.PendingNotifications},
 		{"harness_background_inbox", "SELECT COUNT(*) FROM harness_background_inbox WHERE handled=0", &report.UnhandledInbox},
 		{"harness_approvals", "SELECT COUNT(*) FROM harness_approvals WHERE decision='pending'", &report.PendingApprovals},
@@ -111,6 +121,11 @@ func InspectEngineMigration(ctx context.Context, db *sql.DB) (EngineMigrationRep
 			if err = tx.QueryRowContext(ctx, item.query).Scan(item.count); err != nil {
 				return report, err
 			}
+		}
+	}
+	if tables["harness_background_inbox"] {
+		if err = inspectPendingContinuations(ctx, tx, tables, &report); err != nil {
+			return report, err
 		}
 	}
 	if report.BindingVersion == 0 {
@@ -133,7 +148,7 @@ func InspectEngineMigration(ctx context.Context, db *sql.DB) (EngineMigrationRep
 	}{
 		{"harness_runs", "h.id", "h.status NOT IN ('completed','failed','cancelled')", &report.LegacyRuns, &report.OpenLegacyRuns},
 		{"harness_executions", "h.run_id", "h.status NOT IN ('completed','failed','cancelled')", &report.LegacyExecutions, &report.OpenLegacyExecutions},
-		{"eino_background_tasks", "h.id", "h.status NOT IN ('completed','failed','canceled') OR h.lease_expires_at<>0", &report.LegacyTasks, &report.OpenLegacyTasks},
+		{"eino_background_tasks", "h.id", openTask, &report.LegacyTasks, &report.OpenLegacyTasks},
 	} {
 		if !tables[item.table] {
 			continue
@@ -157,9 +172,44 @@ func InspectEngineMigration(ctx context.Context, db *sql.DB) (EngineMigrationRep
 	}
 	report.CanUseEinoOnly = report.InvalidBindings == 0 && report.ADKGenerations == 0
 	report.CanRetireEino = report.BindingVersion == 2 && report.InvalidBindings == 0 && report.EinoSessions == 0 &&
-		report.OpenLegacyRuns+report.OpenLegacyExecutions+report.OpenLegacyTasks == 0 &&
+		report.OpenLegacyRuns+report.OpenLegacyExecutions == 0 &&
+		report.OpenManagerTasks == 0 && report.BackgroundChildLeases == 0 && report.PendingContinuations == 0 &&
 		report.PendingNotifications+report.UnhandledInbox+report.PendingApprovals+report.UnsettledReceipts == 0
 	return report, nil
+}
+
+// nextAutomaticNotification scans the inbox independently of UI acknowledgement.
+// Count all sessions and future retries too. Old snapshots may lack individual
+// source or work tables, so exclude only notifications known to be settled.
+func inspectPendingContinuations(ctx context.Context, tx *sql.Tx, tables map[string]bool, r *EngineMigrationReport) error {
+	query := `SELECT COUNT(*) FROM harness_background_inbox i WHERE 1`
+	if tables["harness_continuation_sources"] {
+		query += ` AND NOT EXISTS (
+			SELECT 1 FROM harness_continuation_sources c WHERE c.notification_id=i.notification_id
+			AND c.parent_session_id=i.parent_session_id AND c.task_id=i.task_id AND c.run_id<>'')`
+	}
+	if tables["harness_background_continuation_sources"] {
+		// Here task_id is the new continuation, not the task that notified us.
+		query += ` AND NOT EXISTS (
+			SELECT 1 FROM harness_background_continuation_sources b
+			WHERE b.notification_id=i.notification_id AND b.task_id<>'')`
+	}
+	if tables["harness_notification_work"] {
+		// An admitted marker without a committed source, blocked work and
+		// unknown states require inspection. No task payload is needed.
+		query += ` AND NOT EXISTS (
+			SELECT 1 FROM harness_notification_work w WHERE w.notification_id=i.notification_id
+			AND w.session_id=i.parent_session_id AND w.task_id=i.task_id
+			AND (w.state IN ('consumed','ignored','disabled','stopped','limit_reached','budget_capped')`
+		if tables["harness_background_tree"] {
+			// Only a background parent can retry waiting_parent automatically.
+			query += ` OR (w.state='waiting_parent' AND EXISTS (
+				SELECT 1 FROM harness_background_tree t WHERE t.task_id=i.task_id
+				AND t.parent_task_id='' AND t.root_session_id=i.parent_session_id))`
+		}
+		query += `))`
+	}
+	return tx.QueryRowContext(ctx, query).Scan(&r.PendingContinuations)
 }
 
 func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool, r *EngineMigrationReport) error {

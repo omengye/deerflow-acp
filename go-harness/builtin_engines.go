@@ -200,7 +200,10 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			if origin == "" {
 				origin = state.MCPGeneration
 			}
-			out.Tools, err = hosttools.New(ctx, hosttools.Config{Request: req, ToolImageImporter: assets, ToolOutputStore: assets, Tools: ext.Tools, MCP: ext.MCP, MCPExposure: ext.MCPExposure, MCPOrigin: origin, MCPHostRestore: ext.MCPHostRestore, Policy: admission.Policy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, Permission: permission, Secrets: cfg.secretVault})
+			// Admit already set req.RoleTools. Keep the host ceiling separate
+			// for authenticated Team resources whose positive grant comes from
+			// the review assignment, not from a role's general tool inventory.
+			out.Tools, err = hosttools.New(ctx, hosttools.Config{Request: req, ToolImageImporter: assets, ToolOutputStore: assets, Tools: ext.Tools, MCP: ext.MCP, MCPExposure: ext.MCPExposure, MCPOrigin: origin, MCPHostRestore: ext.MCPHostRestore, Policy: cfg.ToolPolicy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, Permission: permission, Secrets: cfg.secretVault})
 			if err != nil {
 				return out, err
 			}

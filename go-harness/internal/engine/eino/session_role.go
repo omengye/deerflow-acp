@@ -161,6 +161,7 @@ func (e *Engine) withSessionRole(snap ModelCatalog, req *harness.RunRequest) (*E
 		spec.Skills = []string{}
 	}
 	clone.config.ToolPolicy = intersectTools(host, spec.Tools)
+	deny := func(names ...string) { denyTools(&clone.config.ToolPolicy, names...) }
 	if x.Team != nil {
 		// Bind only the selected recipe. An unrelated role publication must
 		// not change the execution contract of a team checkpoint.
@@ -171,14 +172,14 @@ func (e *Engine) withSessionRole(snap ModelCatalog, req *harness.RunRequest) (*E
 		filter := func(names ...string) {
 			for _, name := range names {
 				if !allowSessionTool(x, host, spec.Tools, name, true, "", "") {
-					policy.Denylist = append(policy.Denylist, name)
+					deny(name)
 				}
 			}
 		}
 		filter("task_note", "write_todos", "generate_image", "set_search_provider")
 		skillTools := []string{"skill", "read_skill_file", "skill_run", "skill_manage", "skill_inspect", "skill_edit"}
 		if !policy.Allows("skill") || spec.Skills != nil && len(spec.Skills) == 0 {
-			policy.Denylist = append(policy.Denylist, skillTools...)
+			deny(skillTools...)
 		} else {
 			filter(skillTools...)
 		}
@@ -187,7 +188,7 @@ func (e *Engine) withSessionRole(snap ModelCatalog, req *harness.RunRequest) (*E
 		clone.config.Instruction += "\n" + spec.Instruction + "\n"
 	}
 	if len(spec.DelegateTo) == 0 || x.TeamControlled() {
-		clone.config.ToolPolicy.Denylist = append(clone.config.ToolPolicy.Denylist, "task", "background_agent")
+		deny("task", "background_agent")
 	}
 	if !clone.config.ToolPolicy.Allows("skill") {
 		spec.Skills = []string{}
@@ -197,8 +198,19 @@ func (e *Engine) withSessionRole(snap ModelCatalog, req *harness.RunRequest) (*E
 	return &clone, spec, nil
 }
 
+// Independently valid host, role and team restrictions can overlap. Merge
+// them in declaration order, preserving the first occurrence of every denial.
+func denyTools(p *harness.ToolPolicy, names ...string) {
+	for _, name := range names {
+		if !slices.Contains(p.Denylist, name) {
+			p.Denylist = append(p.Denylist, name)
+		}
+	}
+}
+
 func intersectTools(a, b harness.ToolPolicy) harness.ToolPolicy {
-	p := harness.ToolPolicy{Allowlist: slices.Clone(a.Allowlist), Denylist: append(slices.Clone(a.Denylist), b.Denylist...)}
+	p := harness.ToolPolicy{Allowlist: slices.Clone(a.Allowlist), Denylist: slices.Clone(a.Denylist)}
+	denyTools(&p, b.Denylist...)
 	if b.Allowlist != nil {
 		p.Allowlist = []string{}
 		for _, name := range b.Allowlist {

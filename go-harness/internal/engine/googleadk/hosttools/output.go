@@ -2,6 +2,7 @@ package hosttools
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -13,6 +14,71 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/agent"
 )
+
+// Only the local adapter's typed terminal failure may select a fixed message.
+// Never echo arbitrary remote text. Keep the original chain for receipts.
+type teamFailure struct {
+	cause   error
+	message string
+}
+
+func (e teamFailure) Error() string { return e.message }
+func (e teamFailure) Unwrap() error { return e.cause }
+
+func (s *Set) teamResult(p harness.PermissionRequest) bool {
+	return p.MCPServer == "agent-team" && !p.TrustedBuiltin && s.cfg.Request.Session.Team != nil &&
+		s.allows(p.ToolName, false, p.MCPServer, p.MCPTool)
+}
+
+func (s *Set) enhancedError(p harness.PermissionRequest, err error) error {
+	if !s.teamResult(p) {
+		return maskedError(err)
+	}
+	carrier, ok := err.(interface{ EnhancedToolResult() *schema.ToolResult })
+	var terminal *harness.ToolExecutionFailedError
+	if !ok || !errors.As(err, &terminal) {
+		return maskedError(err)
+	}
+	out := carrier.EnhancedToolResult()
+	if out == nil || len(out.Parts) != 1 || out.Parts[0].Type != schema.ToolPartTypeText || len(out.Parts[0].Text) > 512 {
+		return maskedError(err)
+	}
+	var envelope struct {
+		IsError bool                          `json:"isError"`
+		Content []struct{ Type, Text string } `json:"content"`
+	}
+	var expected string
+	switch p.MCPTool {
+	case "read_team_result":
+		expected = "the requested team record is unavailable"
+	case "submit_verdict":
+		expected = "verdict conflict"
+	default:
+		return maskedError(err)
+	}
+	if json.Unmarshal([]byte(out.Parts[0].Text), &envelope) == nil && envelope.IsError &&
+		len(envelope.Content) == 1 && envelope.Content[0].Type == "text" && envelope.Content[0].Text == expected {
+		return teamFailure{err, expected}
+	}
+	return maskedError(err)
+}
+
+// The Team client reads an MCP text envelope, including the receipt and
+// pagination cursor in its text field. Project only that field after masking
+// and preview limits. Never treat embedded JSON as ADK control metadata.
+func (s *Set) teamEnvelope(p harness.PermissionRequest, preview string) map[string]any {
+	if !s.teamResult(p) {
+		return nil
+	}
+	var envelope struct {
+		IsError bool                          `json:"isError"`
+		Content []struct{ Type, Text string } `json:"content"`
+	}
+	if json.Unmarshal([]byte(preview), &envelope) != nil || envelope.IsError || len(envelope.Content) != 1 || envelope.Content[0].Type != "text" || envelope.Content[0].Text == "" {
+		return nil
+	}
+	return map[string]any{"content": []any{map[string]any{"type": "text", "text": envelope.Content[0].Text}}}
+}
 
 func (s *Set) textResult(ctx agent.Context, p harness.PermissionRequest, text string) (map[string]any, error) {
 	text = secrets.MaskOutput(strings.ToValidUTF8(text, "\ufffd"))
@@ -170,6 +236,11 @@ func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, res
 	preview, err := s.preview(ctx, p, strings.Join(texts, "\n\n"))
 	if err != nil {
 		return nil, err
+	}
+	if len(content) == 1 && content[0].Type == "text" {
+		if envelope := s.teamEnvelope(p, preview); envelope != nil {
+			return envelope, nil
+		}
 	}
 	reply := map[string]any{"result": preview}
 	if len(images) > 0 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
@@ -82,6 +83,23 @@ func (t *skillTools) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
 type skillArgs struct {
 	Skill string `json:"skill"`
 	Args  string `json:"args,omitempty"`
+}
+
+// A restricted member may ask for a skill that is outside its selection.
+// Classify that as an ordinary denial without inspecting the skill registry
+// or revealing whether the requested name exists.
+func (s *Set) roleSkillAllowed(p harness.PermissionRequest) (bool, error) {
+	allowed := s.cfg.Request.RoleSkills
+	if !p.TrustedBuiltin || (p.ToolName != "skill" && p.ToolName != "read_skill_file") || allowed == nil {
+		return true, nil
+	}
+	var in struct {
+		Skill string `json:"skill"`
+	}
+	if json.Unmarshal(p.Arguments, &in) != nil || strings.TrimSpace(in.Skill) == "" {
+		return false, harness.ErrPermissionDenied
+	}
+	return slices.Contains(allowed, in.Skill), nil
 }
 
 func (s *Set) addSkills(ctx context.Context, snapshot *skills.Snapshot) error {

@@ -147,6 +147,38 @@ func TestMCPApprovalRequiresStableConnectionOrAuthorizedRebind(t *testing.T) {
 	}
 }
 
+type confirmationContext struct {
+	toolContext
+	branch, invocation string
+}
+
+func (c *confirmationContext) Branch() string       { return c.branch }
+func (c *confirmationContext) InvocationID() string { return c.invocation }
+
+func TestConfirmationVisibilityIsEphemeral(t *testing.T) {
+	ctx := &confirmationContext{branch: "parent", invocation: "first"}
+	src := Source{Server: "local", Original: "write", Binding: "b1", Connection: "c1", Definition: "def"}
+	g, err := New(testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.grants.Store("caller", pending{visible: confirmationScope(ctx, "write", src)})
+	if !g.Confirming(ctx, "write", src) {
+		t.Fatal("validated tool missing")
+	}
+	other := src
+	other.Connection = "c2"
+	if g.Confirming(ctx, "write", other) || g.Confirming(ctx, "alias", src) ||
+		g.Confirming(&confirmationContext{branch: "sibling", invocation: "first"}, "write", src) ||
+		g.Confirming(&confirmationContext{branch: "parent", invocation: "next"}, "write", src) {
+		t.Fatal("confirmation escaped its validated source or scope")
+	}
+	g.grants.Delete("caller")
+	if g.Confirming(ctx, "write", src) {
+		t.Fatal("consumed confirmation still visible")
+	}
+}
+
 func TestApprovalCannotOverrideHostOrMigrateAcrossRoles(t *testing.T) {
 	ctx := &toolContext{approval: &toolconfirmation.ToolConfirmation{Confirmed: true}}
 	fn := testTool(t)

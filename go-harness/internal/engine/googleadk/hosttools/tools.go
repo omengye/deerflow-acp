@@ -160,7 +160,7 @@ func New(ctx context.Context, c Config) (*Set, error) {
 		if err := c.MCP.Check(); err != nil {
 			return nil, err
 		}
-		s.remote = &directory{set: s, selected: map[string]bool{}, entries: map[string]*entry{}}
+		s.remote = &directory{set: s, entries: map[string]*entry{}}
 		s.Toolsets = append(s.Toolsets, s.remote)
 	}
 	return s, nil
@@ -219,7 +219,7 @@ func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 				}
 			}
 			if name == "tool_search" || name == "mcp_discover" {
-				return s.remote.search(hostCtx, req)
+				return s.remote.search(hostCtx, req, ctx)
 			}
 			args, err := s.dispatchArguments(hostCtx, req)
 			if err != nil {
@@ -249,7 +249,7 @@ func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 			case legacy.EnhancedInvokableTool:
 				result, err := t.InvokableRun(hostCtx, &schema.ToolArgument{Text: args})
 				if err != nil {
-					return nil, maskedError(err)
+					return nil, s.enhancedError(req, err)
 				}
 				return s.enhancedResult(ctx, req, result)
 			}
@@ -283,11 +283,15 @@ func (s *Set) Source(_ agent.ReadonlyContext, name string) (guard.Source, error)
 	if err != nil {
 		return guard.Source{}, err
 	}
+	return e.currentSource(), nil
+}
+
+func (e *entry) currentSource() guard.Source {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	src := e.source
 	if e.pinnedConnection != "" {
 		src.Connection = e.pinnedConnection
 	}
-	return src, nil
+	return src
 }
