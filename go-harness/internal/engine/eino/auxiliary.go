@@ -11,6 +11,8 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"google.golang.org/genai"
 )
 
 func auxiliaryReference(configured, purpose string) string {
@@ -151,28 +153,54 @@ func (e *Engine) AuxiliaryTextGenerate(ctx context.Context, sessionModel, purpos
 	if ref == sessionModel || providerCircuitKey(snap, ref) == providerCircuitKey(snap, sessionModel) {
 		return "", harness.Usage{}, false, nil
 	}
-	route, err := roleModelWith(ctx, e.config, snap, ref, sessionModel, nil)
-	if err != nil || route == nil {
+	route, err := textRoute(snap, ref)
+	if err != nil {
+		return "", harness.Usage{}, false, err
+	}
+	text, err := provider.NewText(ctx, route)
+	if err != nil {
 		return "", harness.Usage{}, false, err
 	}
 	if maxTokens <= 0 || maxTokens > 1024 {
 		maxTokens = 256
 	}
-	msg, err := route.Generate(ctx, []*schema.Message{
-		schema.SystemMessage(systemPrompt),
-		schema.UserMessage(userPrompt),
-	}, model.WithMaxTokens(maxTokens))
-	if err != nil || msg == nil {
-		return "", harness.Usage{}, true, err
+	if cap := snap.ModelOutputLimits[ref].Effective(); cap > 0 {
+		maxTokens = min(maxTokens, cap)
 	}
+	msg, err := text.Generate(ctx, provider.TextRequest{System: systemPrompt, User: userPrompt, MaxOutputTokens: maxTokens})
 	var usage harness.Usage
-	if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
-		u := msg.ResponseMeta.Usage
-		usage = harness.Usage{
-			InputTokens:  int64(u.PromptTokens),
-			OutputTokens: int64(u.CompletionTokens),
-			TotalTokens:  int64(u.TotalTokens),
-		}
+	if msg.Usage != nil {
+		usage = *msg.Usage
 	}
-	return strings.TrimSpace(msg.Content), usage, true, nil
+	if err != nil {
+		return "", usage, true, err
+	}
+	if msg.Finish != genai.FinishReasonStop {
+		return "", usage, true, harness.ErrModelResponseInvalid
+	}
+	return strings.TrimSpace(msg.Text), usage, true, nil
+}
+
+func textRoute(snap ModelCatalog, ref string) (harness.ModelRoute, error) {
+	route, ok := snap.ModelRoutes[ref]
+	if !ok {
+		allowed := ref == snap.Model
+		if snap.ModelRoutes == nil {
+			for _, choice := range snap.Models {
+				if choice.Value == ref {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !allowed {
+			return harness.ModelRoute{}, fmt.Errorf("%w: role model %q is not configured", harness.ErrInvalidInput, ref)
+		}
+		route = harness.ModelRoute{Provider: snap.Provider, API: snap.API, APIKey: snap.APIKey, BaseURL: snap.BaseURL, Model: ref, OutputTokenParameter: snap.OutputTokenParameter}
+	}
+	route.Network = snap.Network
+	if route.Model == "" {
+		route.Model = ref
+	}
+	return route, nil
 }

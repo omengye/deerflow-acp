@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/telemetry"
 )
@@ -65,21 +66,6 @@ func (o toolOrigin) reviewInfo(ctx context.Context) json.RawMessage {
 	return raw
 }
 
-func permissionReviewTuning(route harness.ModelRoute, thinking harness.ThinkingConfig) *roleModelTuning {
-	tuning := &roleModelTuning{api: route.API, provider: strings.ToLower(route.Provider)}
-	switch thinking.Parameter {
-	case "enable_thinking":
-		tuning.extraFields = map[string]any{"enable_thinking": false}
-	case "thinking_type":
-		tuning.extraFields = map[string]any{"thinking": map[string]any{"type": "disabled"}}
-	case "reasoning_effort":
-		tuning.effort = "none"
-	default:
-		return nil
-	}
-	return tuning
-}
-
 func validReviewFinishReason(reason string) bool {
 	return strings.EqualFold(reason, "stop") || strings.EqualFold(reason, "end_turn")
 }
@@ -106,14 +92,15 @@ func hasRetryHeadroom(ctx context.Context, minRemaining time.Duration) bool {
 // Use a fresh unbound model, never an agent, its prompts or its conversation.
 // Only accounting and cancellation are shared with the parent tool.
 func NewPermissionReviewer(ctx context.Context, route harness.ModelRoute, thinking ...harness.ThinkingConfig) (*permissionreview.Reviewer, error) {
-	chat, err := newModel(ctx, Config{ProviderOwnsKey: route.ProviderOwnsKey, API: route.API, Provider: route.Provider, APIKey: route.APIKey, BaseURL: route.BaseURL, Model: route.Model, OutputTokenParameter: route.OutputTokenParameter, Network: route.Network}, route.Model)
+	var tuning harness.ThinkingConfig
+	if len(thinking) > 0 {
+		tuning = thinking[0]
+	}
+	text, err := provider.NewReviewText(ctx, route, tuning)
 	if err != nil {
 		return nil, errors.New("cannot initialize permission review model")
 	}
-	var tuning *roleModelTuning
-	if len(thinking) > 0 {
-		tuning = permissionReviewTuning(route, thinking[0])
-	}
+	chat := &maintenanceText{text: text}
 	gate := make(chan struct{}, 4)
 	return &permissionreview.Reviewer{Model: route.Model, Generate: func(ctx context.Context, payload []byte) (string, harness.Usage, error) {
 		ctx, span := telemetry.StartSpan(ctx, "deerflow.permission_review", telemetry.SpanKindInternal,
@@ -130,11 +117,11 @@ func NewPermissionReviewer(ctx context.Context, route harness.ModelRoute, thinki
 		opts := []model.Option{model.WithMaxTokens(4096)}
 		generateOnce := func() (*schema.Message, error) {
 			if mw, ok := ctx.Value(permissionReviewKey{}).(*toolMiddleware); ok && mw.budget != nil && mw.io != nil {
-				tracker := &trackedModel{inner: chat, modelName: route.Model, budget: mw.budget, io: mw.io, sink: mw.sink, tuning: tuning, permissionReview: true}
+				tracker := &trackedModel{inner: chat, modelName: route.Model, budget: mw.budget, io: mw.io, sink: mw.sink, permissionReview: true}
 				// Bounded single-shot request; never run agent retries or apply steering to review.
 				return tracker.generateAttempt(ctx, input, opts...)
 			}
-			return chat.Generate(ctx, input, tuning.options(opts)...)
+			return chat.Generate(ctx, input, opts...)
 		}
 		answer, err := generateOnce()
 		if err != nil && ctx.Err() == nil && isRetryableReviewError(err) && hasRetryHeadroom(ctx, 3*time.Second) {

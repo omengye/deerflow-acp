@@ -298,7 +298,7 @@ func (s *Service) executeAttempt(ctx context.Context, req harness.RunRequest, le
 					continue
 				}
 				a.grants[p.ToolCallID], a.requests[p.ToolCallID] = b.Grant, p
-				targets[b.Interrupt.NativeInterruptID] = interaction.PermissionResume{IntentID: b.Grant.IntentID, IntentVersion: b.Grant.IntentVersion, GrantID: b.Grant.ID}
+				targets[b.Interrupt.NativeInterruptID] = interaction.PermissionResume{IntentID: b.Grant.IntentID, IntentVersion: b.Grant.IntentVersion, GrantID: b.Grant.ID, Decision: b.Grant.Decision}
 			}
 			return nil
 		})

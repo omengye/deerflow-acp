@@ -364,6 +364,20 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		}
 	}
 
+	if err = checkRunEngineTx(ctx, tx, binding.ParentSessionID, binding.OriginRunID); err != nil {
+		return err
+	}
+	// Descendants inherit the parent's engine, including after a restart
+	// with a different default. External ACP and legacy submissions without a
+	// pinned role catalog retain their original executor.
+	parent, err := RunEngineTx(ctx, tx, binding.OriginRunID)
+	if err != nil {
+		return err
+	}
+	workerEngine := parent.Engine
+	if spec.External != nil || spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
+		workerEngine = EngineEino
+	}
 	child := spec.Parent
 	child.ReasoningEffort = "" // Role recipes, not the root selector, own child tuning.
 	child.ThinkingMode = ""
@@ -377,6 +391,13 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 	var childSubagents bool
 	err = tx.QueryRowContext(ctx, `SELECT s.cwd,s.model,s.mode,c.approval_mode,c.subagents,c.version FROM harness_sessions s JOIN harness_session_configs c ON c.session_id=s.id WHERE s.id=?`, child.ID).Scan(&childCWD, &childModel, &childMode, &childApproval, &childSubagents, &childVersion)
 	if err == nil {
+		childEngine, e := SessionEngineTx(ctx, tx, child.ID)
+		if e != nil {
+			return e
+		}
+		if childEngine.Engine != workerEngine {
+			return harness.ErrTaskOriginConflict
+		}
 		if childCWD != child.CWD || childModel != child.Model || childMode != child.Mode || childApproval != child.ApprovalMode || childSubagents != child.Subagents || childVersion != child.ConfigVersion {
 			return harness.ErrTaskOriginConflict
 		}
@@ -391,6 +412,9 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, child.ID, child.CWD, child.Title, child.Mode, child.Model, child.CreatedAt.Format(time.RFC3339Nano), child.UpdatedAt.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
+		if _, err = s.store.createEngineTx(ctx, tx, child.ID, workerEngine, 0); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_session_configs(session_id,approval_mode,subagents,version,max_run_tokens,max_run_model_calls,max_run_tool_calls) VALUES(?,?,?,?,?,?,?)`, child.ID, child.ApprovalMode, child.Subagents, child.ConfigVersion, child.MaxRunTokens, child.MaxRunModelCalls, child.MaxRunToolCalls); err != nil {
 			return err
 		}
@@ -403,6 +427,9 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 	}
 	now := timestamp()
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_runs(id,session_id,input_id,status,created_at,updated_at) VALUES(?,?,?,'pending',?,?)`, binding.TaskID, child.ID, backgroundInputID(binding), now, now); err != nil {
+		return err
+	}
+	if err = validateRunAdmissionTx(ctx, tx, child.ID, binding.TaskID); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_inputs VALUES(?,?,?)`, backgroundInputID(binding), binding.TaskID, input); err != nil {
@@ -584,7 +611,20 @@ func (s *BackgroundExecutionStore) Load(ctx context.Context, binding background.
 	if err != nil {
 		return harness.RunRequest{}, spec, err
 	}
-	return harness.RunRequest{Session: child, RunID: binding.TaskID, InputID: backgroundInputID(binding), RootBudgetID: binding.RootBudgetID, Input: spec.Input}, spec, nil
+	input := spec.Input
+	if spec.Continuation != nil {
+		owner, err := s.store.RunEngine(ctx, binding.TaskID)
+		if err != nil {
+			return harness.RunRequest{}, spec, err
+		}
+		if owner.Engine == EngineADK {
+			input, err = adkNotificationInput(input)
+			if err != nil {
+				return harness.RunRequest{}, spec, err
+			}
+		}
+	}
+	return harness.RunRequest{Session: child, RunID: binding.TaskID, InputID: backgroundInputID(binding), RootBudgetID: binding.RootBudgetID, Input: input}, spec, nil
 }
 
 func backgroundChildPolicy(ctx context.Context, q receiptQuery, binding background.Binding, spec BackgroundExecutionSpec) (harness.Session, error) {
@@ -644,6 +684,16 @@ func (s *BackgroundExecutionStore) BeforeAttemptTx(ctx context.Context, tx *sql.
 	}
 	if status != "pending" && status != "waiting_input" && status != "running" {
 		return harness.ErrExecutionConflict
+	}
+	if err = checkRunEngineTx(ctx, tx, scope.Binding.ChildSessionID, scope.Binding.TaskID); err != nil {
+		return err
+	}
+	child, err := RunEngineTx(ctx, tx, scope.Binding.TaskID)
+	if err != nil {
+		return err
+	}
+	if child.Engine != EngineEino && child.Engine != EngineADK {
+		return harness.ErrTaskOriginConflict
 	}
 	if err = backgroundReceiptFrontier(ctx, tx, scope, false); err != nil {
 		return err

@@ -200,9 +200,19 @@ func newBackgroundHostFixture(t *testing.T) *backgroundHostFixture {
 }
 
 func newBackgroundHostWithScope(t *testing.T, scope string) *backgroundHostFixture {
+	return newBackgroundHostWithEngine(t, scope, EngineEino)
+}
+
+func newBackgroundHostWithEngine(t *testing.T, scope, engine string) *backgroundHostFixture {
 	t.Helper()
 	ctx := context.Background()
 	s, native, ledger, parent := budgetService(t, harness.DefaultBudgetLimits(), budget.Config{})
+	if engine == EngineADK {
+		enableADK(t, s.Store)
+		if _, err := s.MigrateConversationToADK(ctx, "owner", parent.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
 	parent.Subagents = true
 	parent.AutomationScope = scope
 	parent.ConfigVersion++

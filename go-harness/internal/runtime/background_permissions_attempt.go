@@ -22,6 +22,7 @@ type BackgroundInteractionAttempt struct {
 	scope         background.TaskScope
 	fence         BackgroundInteractionFence
 	targets       map[string]interaction.PermissionResume
+	waitTargets   map[string]interaction.TaskWait
 	cancellations map[string]interaction.RoleCancellationResume
 	mu            sync.Mutex
 }
@@ -42,7 +43,21 @@ func (s *BackgroundInteractionStore) OpenAttempt(ctx context.Context, scope back
 		if task.Status != bt.StatusRunning || task.Attempt != scope.Attempt {
 			return harness.ErrExecutionConflict
 		}
+		owner, err := RunEngineTx(ctx, tx, scope.Binding.TaskID)
+		if err != nil {
+			return err
+		}
 		if waiting, err := s.validateReleasedWait(ctx, tx, scope.Binding, task, scope.Attempt, false); waiting || err != nil {
+			if err == nil && owner.Engine == EngineADK {
+				m, _, readErr := s.readTaskWait(ctx, tx, scope.Binding.TaskID)
+				if readErr != nil {
+					return readErr
+				}
+				a.waitTargets = make(map[string]interaction.TaskWait, len(m.Waits))
+				for _, b := range m.Waits {
+					a.waitTargets[b.NativeInterruptID] = b.Wait
+				}
+			}
 			return err
 		}
 		if drained, err := s.validateReleasedDrain(ctx, tx, scope.Binding, task, scope.Attempt, false); drained || err != nil {
@@ -68,8 +83,24 @@ func (s *BackgroundInteractionStore) OpenAttempt(ctx context.Context, scope back
 		if err != nil {
 			return err
 		}
+		if err := verifyBackgroundResumeData(task.PendingResume, targets); err != nil {
+			return err
+		}
 		a.targets, a.cancellations = targets.Permissions, targets.Cancellations
-		return verifyBackgroundResumeData(task.PendingResume, targets)
+		if owner.Engine != EngineADK {
+			// Eino validates complete structural equality against its saved
+			// resume data. Only ADK needs a separate confirmation response.
+			return nil
+		}
+		// Decisions are deliberately absent from serialized resume data.
+		// Retrieve them only for the validated grant and active attempt.
+		for id, target := range a.targets {
+			if err := tx.QueryRowContext(ctx, `SELECT decision FROM harness_background_permission_grants WHERE id=? AND task_id=? AND attempt=? AND intent_id=? AND intent_version=?`, target.GrantID, scope.Binding.TaskID, scope.Attempt, target.IntentID, target.IntentVersion).Scan(&target.Decision); err != nil {
+				return err
+			}
+			a.targets[id] = target
+		}
+		return nil
 	})
 	return a, err
 }
@@ -87,7 +118,7 @@ func (a *BackgroundInteractionAttempt) Hooks() interaction.ExecutionHooks {
 	for id, p := range a.targets {
 		targets[id] = p
 	}
-	return interaction.ExecutionHooks{Broker: a, Targets: targets, Cancellations: a.cancellations, StageCheckpoint: func(context.Context, interaction.StagedExecutionCheckpoint) error {
+	return interaction.ExecutionHooks{Broker: a, Targets: targets, WaitTargets: a.waitTargets, Cancellations: a.cancellations, StageCheckpoint: func(context.Context, interaction.StagedExecutionCheckpoint) error {
 		return errors.New("native background executor owns checkpoint publication")
 	}}
 }

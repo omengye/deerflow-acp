@@ -14,6 +14,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
@@ -73,7 +74,7 @@ func (t *installedSkillTool) owner(ctx context.Context) (string, error) {
 		return "", harness.ErrPermissionDenied
 	}
 	scope, ok := durablebudget.ScopeFromContext(ctx)
-	if !ok || scope.MemberID != t.run.RunID || scope.SessionID != t.run.Session.ID || scope.AttemptID == "" || compose.GetToolCallID(ctx) == "" {
+	if !ok || scope.MemberID != t.run.RunID || scope.SessionID != t.run.Session.ID || scope.AttemptID == "" || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
 		return "", harness.ErrPermissionDenied
 	}
 	return fmt.Sprintf("installed/%x", sha256.Sum256([]byte(t.run.Session.ID))), nil
@@ -171,7 +172,7 @@ func (t *installedSkillTool) InvokableRun(ctx context.Context, args string, _ ..
 		}
 		result, err = t.registry.InspectSkill(ctx, ref)
 	} else {
-		if !einoengine.ConfirmedToolArguments(ctx, "skill_edit", args) {
+		if !interaction.IsConfirmedCall(ctx, "skill_edit", args) && !einoengine.ConfirmedToolArguments(ctx, "skill_edit", args) {
 			return "", harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
 		}
 		var in preparedSkillEdit
@@ -184,7 +185,7 @@ func (t *installedSkillTool) InvokableRun(ctx context.Context, args string, _ ..
 			if e != nil {
 				return "", harness.MarkToolNotExecuted(e)
 			}
-			key := fmt.Sprintf("%x", sha256.Sum256([]byte(t.run.RunID+"/"+compose.GetToolCallID(ctx))))
+			key := fmt.Sprintf("%x", sha256.Sum256([]byte(t.run.RunID+"/"+interaction.ToolCallID(ctx, compose.GetToolCallID))))
 			var review harness.SkillEditReview
 			review, err = t.registry.PrepareEdit(ctx, ref, owner, key, in.Edits)
 			result = map[string]any{"status": "prepared", "live_skill_changed": false, "review": review, "next_action": "Apply edit_id with explicit host confirmation; no installed files have changed."}

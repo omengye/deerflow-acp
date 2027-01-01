@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
@@ -131,7 +132,7 @@ func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Regist
 func (t *skillManageTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 func (t *skillManageTool) actor(ctx context.Context) (string, *agents.Invocation, error) {
-	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || compose.GetToolCallID(ctx) == "" {
+	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
 		return "", nil, harness.ErrPermissionDenied
 	}
 	scope, ok := durablebudget.ScopeFromContext(ctx)
@@ -400,7 +401,7 @@ func (t *skillManageTool) InvokableRun(ctx context.Context, args string, _ ...to
 		return skillManageFailure("permission_denied", "Builtin sources do not accept in-place automatic candidates. New reusable skills require an authorized managed source.")
 	}
 	canonical, _ := json.Marshal(input)
-	identity, _ := json.Marshal([]any{t.run.RunID, compose.GetToolCallID(ctx), author, json.RawMessage(canonical)})
+	identity, _ := json.Marshal([]any{t.run.RunID, interaction.ToolCallID(ctx, compose.GetToolCallID), author, json.RawMessage(canonical)})
 	key := fmt.Sprintf("model/%x", sha256.Sum256(identity))
 	prior, err := t.service.LookupRequest(ctx, target.SourceID, input.Name, key)
 	if err == nil {

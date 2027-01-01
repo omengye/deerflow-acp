@@ -19,6 +19,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"github.com/omengye/deerflow-acp/go-harness/internal/websearch"
@@ -337,7 +338,7 @@ func (t *secretTool) unsealValue(ctx context.Context, in secretManageInput) ([]b
 	if in.Value != "" {
 		return nil, fmt.Errorf("%w: pass value only once", harness.ErrInvalidInput)
 	}
-	raw, err := t.vault.Unseal(secrets.ValueBinding(compose.GetToolCallID(ctx), in.Name), in.ValueSealed)
+	raw, err := t.vault.Unseal(secrets.ValueBinding(interaction.ToolCallID(ctx, compose.GetToolCallID), in.Name), in.ValueSealed)
 	if errors.Is(err, secrets.ErrInvalid) {
 		return nil, fmt.Errorf("%w: value_sealed is written by the host for one call; pass the secret itself in value", harness.ErrInvalidInput)
 	}

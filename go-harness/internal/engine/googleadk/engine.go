@@ -1,0 +1,341 @@
+// Package googleadk runs a host-admitted execution through Google ADK.
+// The host chooses the immutable session owner before calling Run or Resume.
+package googleadk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"strings"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/continuation"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/goalflow"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/genai"
+)
+
+type Binding struct {
+	AppName, UserID, NativeSessionID string
+	Generation                       int64
+}
+
+// Attempt contains only resources pinned by the execution host. Cleanup
+// always runs after the Runner's event iterator (including cancellation).
+type Attempt struct {
+	Roles                 map[string]agents.Spec
+	Metrics               *provider.Metrics
+	Compaction            *compaction.Config
+	BeforeModel           []llmagent.BeforeModelCallback
+	PostRun               func(context.Context, string) error
+	GoalPlan              *goalflow.Plan
+	Goal                  string
+	Policy                []any
+	Temperature           *float32
+	RoleID                string
+	Route                 harness.ModelRoute
+	Instruction           string
+	OutputLimit, MaxCalls int
+	Media                 harness.MediaConfig
+	Thinking              harness.ThinkingConfig
+	Efforts               []string
+	Tools                 *hosttools.Set
+	State                 json.RawMessage
+	Cleanup               func() error
+}
+
+type Engine struct {
+	Sessions    session.Service
+	Checkpoints Checkpoints
+	// A worker uses its task-scoped key and pins the contract before dispatch.
+	TaskID      string
+	PinContract func(context.Context, string) error
+	Assets      harness.AssetResolver
+	Receipts    guard.ReceiptReader
+	Ledger      *budget.Ledger
+	Secrets     *secrets.Vault
+	Binding     func(context.Context, harness.RunRequest) (Binding, error)
+	Open        func(context.Context, Binding, harness.RunRequest, json.RawMessage, harness.PermissionHandler, harness.EventHandler) (Attempt, error)
+}
+
+var _ harness.Engine = (*Engine)(nil)
+
+func (e *Engine) DurableExecutions() bool { return e.Ledger != nil }
+func (e *Engine) SteeringSupported() bool { return e.DurableExecutions() }
+func (e *Engine) Run(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, live harness.PermissionHandler) (harness.RunResult, error) {
+	return e.execute(ctx, req, "", emit, live)
+}
+func (e *Engine) Resume(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, live harness.PermissionHandler) (harness.RunResult, error) {
+	if key == "" {
+		return harness.RunResult{}, harness.ErrCheckpointInvalid
+	}
+	return e.execute(ctx, req, key, emit, live)
+}
+
+func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, live harness.PermissionHandler) (result harness.RunResult, retErr error) {
+	defer func() {
+		if errors.Is(retErr, harness.ErrNoProgress) {
+			result.Limit = "no_progress"
+		}
+	}()
+	if req.Session.ID == "" || req.RunID == "" || emit == nil || e.Binding == nil || e.Sessions == nil || e.Open == nil || e.Checkpoints == nil {
+		return result, harness.ErrInvalidInput
+	}
+	b, err := e.Binding(ctx, req)
+	if err != nil {
+		return result, err
+	}
+	hooks := interaction.FromContext(ctx)
+	scope, ok := budget.ScopeFromContext(ctx)
+	if e.Ledger != nil && (!ok || scope.RootBudgetID != req.RootBudgetID || hooks == nil) {
+		return result, budget.ErrScope
+	}
+	permits := &permissions{hooks: hooks, pending: map[string]approval{}}
+	authorize := live
+	if hooks != nil {
+		authorize = permits.decide
+	}
+	next := checkpointFor(b, req)
+	var prior checkpointData
+	var input *genai.Content
+	var pinned json.RawMessage
+	if key != "" {
+		prior, err = e.load(ctx, key, next)
+		if err != nil {
+			return result, err
+		}
+		if len(prior.Approvals)+len(prior.TaskWaits) == 0 || hooks == nil || prior.TaskWaitsEnabled != hooks.TaskWaitsEnabled {
+			return result, harness.ErrExecutionUnresumable
+		}
+		input, err = permits.response(prior.Approvals)
+		pinned = prior.Extension
+	} else {
+		if hooks != nil && hooks.InputSource != nil {
+			req.Input = hooks.InputSource.Input
+			pinned = hooks.InputSource.PinnedExtension
+		}
+		input, err = provider.Input(ctx, req, e.Assets)
+	}
+	if err != nil {
+		return result, err
+	}
+
+	a, err := e.Open(ctx, b, req, pinned, authorize, emit)
+	if a.Cleanup != nil {
+		defer func() { retErr = errors.Join(retErr, a.Cleanup()) }()
+	}
+	if err != nil {
+		return result, err
+	}
+	if a.Tools == nil || a.OutputLimit < 0 || a.OutputLimit > 1<<30 {
+		return result, harness.ErrInvalidInput
+	}
+	next.TaskWaitsEnabled = hooks != nil && hooks.TaskWaitsEnabled
+	next.Extension = a.State
+	// Bind the public route and the admitted resources, never a credential.
+	next.Contract, err = contract([]any{a.Route.Provider, a.Route.BaseURL, a.Route.Model, a.Route.API, a.Route.OutputTokenParameter, req.Session.ConfigVersion, req.Session.RoleRevision, req.Session.RouteRevision, a.OutputLimit, a.MaxCalls, a.Thinking, a.Efforts, req.Session.ThinkingMode, req.Session.ReasoningEffort, a.Roles, a.State, a.Goal, a.Policy})
+	if err != nil {
+		return result, err
+	}
+	if key != "" && prior.Contract != next.Contract {
+		return result, harness.ErrExecutionUnresumable
+	}
+
+	cfg := llmagent.Config{Name: "lead", Tools: a.Tools.Tools, Toolsets: a.Tools.Toolsets, InstructionProvider: func(agent.ReadonlyContext) (string, error) { return a.Instruction, nil }, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: int32(a.OutputLimit)}}
+	if e.PinContract != nil {
+		if err = e.PinContract(ctx, next.Contract); err != nil {
+			return result, err
+		}
+	}
+	cfg.GenerateContentConfig.Temperature = a.Temperature
+	cfg.BeforeModelCallbacks = a.BeforeModel
+	provider.Media(&cfg, req.Session, e.Assets, a.Media)
+	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
+		return result, err
+	}
+	root, err := goalflow.New(cfg, a.GoalPlan)
+	if err != nil {
+		return result, err
+	}
+	if a.RoleID == "" {
+		a.RoleID = req.Session.Role
+	}
+	g, err := guard.New(guard.Config{
+		Progress: prior.Progress,
+		Metrics:  a.Metrics,
+		Sessions: e.Sessions,
+		AppName:  b.AppName, UserID: b.UserID, NativeSessionID: b.NativeSessionID, SessionID: req.Session.ID, RunID: req.RunID, RoleID: a.RoleID, ConfigVersion: req.Session.ConfigVersion,
+		Secrets: e.Secrets, Receipts: e.Receipts, Emit: emit, Authorize: a.Tools.Authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source,
+		Ledger: e.Ledger, Scope: scope, Estimate: func(r *model.LLMRequest) (int64, int, error) {
+			return estimate(r, a.OutputLimit)
+		},
+	})
+	if err != nil {
+		return result, err
+	}
+	a.Tools.Bind(g)
+	if key != "" {
+		parts, err := a.Tools.ResumeWaits(ctx, prior.TaskWaits, hooks)
+		if err != nil {
+			return result, err
+		}
+		input.Parts = append(input.Parts, parts...)
+	}
+	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: e.Sessions, Compaction: a.Compaction}
+	rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
+	r, err := continuation.New(rc)
+	if err != nil {
+		return result, err
+	}
+	runCfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: a.MaxCalls}
+	var output provider.Output
+	var final, limited bool
+	var answer strings.Builder
+	var events iter.Seq2[*session.Event, error]
+	if key != "" {
+		events = r.Resume(ctx, b.UserID, b.NativeSessionID, prior.Invocation, input, runCfg)
+	} else {
+		events = r.Run(ctx, b.UserID, b.NativeSessionID, input, runCfg)
+	}
+	for event, runErr := range events {
+		// The provider can surface the closed SSE body as a missing terminal
+		// marker on cancellation. Preserve the host's cancellation identity
+		// and any independent accounting or persistence failure.
+		if ctx.Err() != nil && (runErr == nil || errors.Is(runErr, context.Canceled) || errors.Is(runErr, harness.ErrModelResponseInvalid) || errors.Is(runErr, provider.ErrMissingTerminal)) {
+			return result, errors.Join(ctx.Err(), g.Err())
+		}
+		if runErr != nil {
+			return result, errors.Join(runErr, g.Err())
+		}
+		if event == nil {
+			continue
+		}
+		if err = g.Err(); err != nil {
+			return result, err
+		}
+		if event.InvocationID != "" {
+			next.Invocation = event.InvocationID
+		}
+		if err = permits.requests(event, &next); err != nil {
+			return result, err
+		}
+		updates, projectionErr := output.Events(event)
+		for _, update := range updates {
+			update.SessionID, update.RunID = req.Session.ID, req.RunID
+			if update.Kind == "output_limit" {
+				limited = true
+			}
+			if err = emit(ctx, update); err != nil {
+				return result, err
+			}
+		}
+		if projectionErr != nil {
+			return result, projectionErr
+		}
+		if !event.Partial && event.Author == "lead" && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel && len(event.LongRunningToolIDs) == 0 {
+			final = true
+			answer.Reset()
+			for _, p := range event.Content.Parts {
+				if p != nil && !p.Thought {
+					answer.WriteString(p.Text)
+				}
+			}
+		}
+	}
+	if err = errors.Join(ctx.Err(), g.Err()); err != nil {
+		return result, err
+	}
+	next.TaskWaits = g.TaskWaits()
+	if len(next.Approvals)+len(next.TaskWaits) > 0 {
+		next.Progress = g.Progress()
+		if err = e.suspend(ctx, next, hooks); err != nil {
+			return result, err
+		}
+		return harness.RunResult{StopReason: "waiting_input"}, nil
+	}
+	if !final {
+		return result, fmt.Errorf("%w: ADK ended without a terminal response", harness.ErrModelResponseInvalid)
+	}
+	if key != "" {
+		if hooks.StageCheckpoint == nil {
+			return result, harness.ErrExecutionConflict
+		}
+		if err = hooks.StageCheckpoint(ctx, interaction.StagedExecutionCheckpoint{ID: key, Remove: true}); err != nil {
+			return result, err
+		}
+	}
+	if limited {
+		return harness.RunResult{StopReason: "max_tokens"}, nil
+	}
+	if a.PostRun != nil && answer.Len() > 0 {
+		if err = a.PostRun(ctx, answer.String()); err != nil {
+			return result, err
+		}
+	}
+	return harness.RunResult{StopReason: "end_turn", OptionalPostRunSkipped: a.PostRun == nil}, nil
+}
+
+// The guard sees the durable media references, before the model callback
+// resolves their bytes. Count those assets separately from the prompt.
+func estimate(r *model.LLMRequest, output int) (int64, int, error) {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return 0, 0, err
+	}
+	n := budget.EstimatedTextTokens(data) + int64(len(r.Contents))*8
+	for _, c := range r.Contents {
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			if p.FunctionResponse != nil {
+				if raw, ok := p.FunctionResponse.Response["deerflow_tool_images"]; ok {
+					data, err := json.Marshal(raw)
+					var images []json.RawMessage
+					if err != nil || json.Unmarshal(data, &images) != nil {
+						return 0, 0, harness.ErrInvalidInput
+					}
+					n += 4096 * int64(len(images))
+				}
+			}
+			if p.FileData == nil {
+				continue
+			}
+			var ref harness.AssetRef
+			if json.Unmarshal([]byte(p.FileData.DisplayName), &ref) != nil || ref.Size <= 0 {
+				return 0, 0, harness.ErrInvalidInput
+			}
+			switch ref.Kind {
+			case harness.AssetImage:
+				n += 4096
+			case harness.AssetAudio:
+				bytesPerToken := int64(800)
+				if ref.MimeType == "audio/wav" {
+					bytesPerToken = 3200
+				}
+				n += 1 + (ref.Size-1)/bytesPerToken
+			default:
+				return 0, 0, harness.ErrInvalidInput
+			}
+		}
+	}
+	return n, output, nil
+}

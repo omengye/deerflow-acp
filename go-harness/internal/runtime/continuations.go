@@ -288,6 +288,16 @@ func (s *Service) executionInputSourceTx(ctx context.Context, tx *sql.Tx, row ex
 	if err != nil {
 		return nil, err
 	}
+	owner, err := RunEngineTx(ctx, tx, row.State.RunID)
+	if err != nil {
+		return nil, err
+	}
+	if owner.Engine == EngineADK {
+		input, err = adkNotificationInput(input)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var catalog json.RawMessage
 	if source.Spec.Roles != nil {
 		catalog, err = json.Marshal(source.Spec.Roles)
@@ -436,6 +446,12 @@ func (s *Service) beginContinuationTx(ctx context.Context, tx *sql.Tx, owner, se
 	input, _ := json.Marshal(req.Input)
 	now := timestamp()
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_runs(id,session_id,input_id,status,created_at,updated_at) VALUES(?,?,?,'running',?,?)`, req.RunID, sessionID, req.InputID, now, now); err != nil {
+		return
+	}
+	if err = checkRunEngineTx(ctx, tx, sessionID, b.OriginRunID); err != nil {
+		return
+	}
+	if err = validateRunAdmissionTx(ctx, tx, sessionID, req.RunID); err != nil {
 		return
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_inputs VALUES(?,?,?)`, req.InputID, req.RunID, input); err != nil {

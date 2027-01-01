@@ -219,8 +219,11 @@ type Config struct {
 	// Observability configures optional OTLP/HTTP JSON trace export (default off).
 	Observability telemetry.Config
 	// Engine allows embedding a custom execution backend without importing Eino.
-	// When nil, the real Eino DeepAgent and durable SQLite stores are used.
+	// When nil, the built-in engine owns admission and durable execution.
 	Engine harness.Engine
+	// NewSessionEngine selects the built-in engine for future root sessions.
+	// Existing runs and conversations retain their stored engine.
+	NewSessionEngine string
 
 	// secretVault is opened by Open; it is never a caller setting.
 	secretVault  *secrets.Vault
@@ -777,6 +780,10 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	}
 	var liveService *hr.Service
 	engine := cfg.Engine
+	var nativeEngine *einoengine.Engine
+	if engine != nil && cfg.NewSessionEngine != "" {
+		return nil, fmt.Errorf("%w: a custom Engine cannot select a built-in session engine", harness.ErrInvalidInput)
+	}
 	if engine == nil {
 		modelMemory := memoryStore
 		if cfg.MemoryEnabled != nil && !*cfg.MemoryEnabled {
@@ -841,6 +848,11 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if err != nil {
 			return nil, err
 		}
+		nativeEngine = engine.(*einoengine.Engine)
+		engine, err = builtins(ctx, cfg, nativeEngine, business, store, ledger, assetStore, extensions)
+		if err != nil {
+			return nil, err
+		}
 	}
 	service, err := hr.NewServiceWithRunQueue(business, engine, cfg.Model, hr.RunQueueConfig{MaxActiveRuns: cfg.MaxActiveRuns, QueueTimeout: cfg.QueueTimeout})
 	if err != nil {
@@ -879,9 +891,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.CheckExecutionResources = executionResourceChecker(manager)
 	service.Media, service.Assets = cfg.Media, assetStore
 	service.Settings = hr.ConfigSettings{Models: append([]harness.ConfigValue(nil), cfg.Models...), ModelReasoningEfforts: cfg.ModelReasoningEfforts, ModelThinking: cfg.ModelThinking, EnableSubagents: !cfg.DisableSubagents, DefaultSubagents: !cfg.DisableSubagents}
-	var nativeEngine *einoengine.Engine
-	if native, ok := engine.(*einoengine.Engine); ok && cfg.Engine == nil {
-		nativeEngine = native
+	if native := nativeEngine; native != nil {
 		service.BusyClassifier = func(classifyCtx context.Context, in hr.BusyClassifyInput) (hr.BusyClassifyResult, error) {
 			sysPrompt, userPrompt := hr.BuildBusyClassifyPrompt(in)
 			text, usage, called, err := native.AuxiliaryTextGenerate(classifyCtx, in.SessionModel, "classification", sysPrompt, userPrompt, 256)
@@ -900,6 +910,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		if err != nil {
 			return nil, err
 		}
+		background.router, _ = engine.(*builtinRouter)
 		service.Background = background
 		if err = background.restoreHostResources(ctx); err != nil {
 			return nil, err

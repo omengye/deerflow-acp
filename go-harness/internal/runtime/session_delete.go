@@ -117,6 +117,9 @@ func (s *Store) purgeSessionWithHistory(ctx context.Context, id string, automati
 	}
 	var paths []string
 	for _, target := range targets {
+		if err = deleteNativeSessionsTx(ctx, tx, target); err != nil {
+			return false, nil, err
+		}
 		if err = learning.ForgetSessionTx(ctx, tx, target); err != nil {
 			return false, nil, err
 		}

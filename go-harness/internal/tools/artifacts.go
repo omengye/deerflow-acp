@@ -11,6 +11,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
@@ -44,7 +45,7 @@ func (t *artifactTool) InvokableRun(ctx context.Context, args string, _ ...tool.
 	if !ok {
 		return "", harness.ErrInvalidInput
 	}
-	callID := compose.GetToolCallID(ctx)
+	callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
 	if callID == "" {
 		return "", errors.New("artifact publication requires an active tool call")
 	}

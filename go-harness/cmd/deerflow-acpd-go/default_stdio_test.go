@@ -3,16 +3,51 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// Each client closes stdin and waits for its command to exit. In direct
+// mode the command launches the Bridge, which runs another copy of the Go
+// image. Windows can keep that image mapped briefly after Cmd.Wait returns.
+// Join all subtests first, then require the copied images to be removable
+// before TempDir cleans up the rest of the directory.
+func copyStdioFixture(t *testing.T, source, dir, name string) string {
+	t.Helper()
+	path := copyPortableBinary(t, source, dir, name)
+	if runtime.GOOS == "windows" {
+		t.Cleanup(func() {
+			const (
+				accessDenied     = syscall.Errno(5)  // ERROR_ACCESS_DENIED
+				sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+			)
+			deadline := time.Now().Add(10 * time.Second)
+			for delay := 10 * time.Millisecond; ; delay = min(2*delay, 200*time.Millisecond) {
+				err := os.Remove(path)
+				if err == nil {
+					return
+				}
+				locked := errors.Is(err, accessDenied) || errors.Is(err, sharingViolation)
+				if !locked || time.Now().After(deadline) {
+					t.Errorf("releasing stdio fixture after process exit: %v", err)
+					return
+				}
+				time.Sleep(delay)
+			}
+		})
+	}
+	return path
+}
 
 func TestExistingRustBridgeRenamedStandaloneGoStdio(t *testing.T) {
 	direct := os.Getenv("DEERFLOW_TEST_GO_STDIO")
@@ -20,7 +55,7 @@ func TestExistingRustBridgeRenamedStandaloneGoStdio(t *testing.T) {
 		t.Skip("set DEERFLOW_TEST_GO_STDIO to the standalone Go executable")
 	}
 	dir := t.TempDir()
-	program := copyPortableBinary(t, direct, dir, "deerflow-acp"+filepath.Ext(direct))
+	program := copyStdioFixture(t, direct, dir, "deerflow-acp"+filepath.Ext(direct))
 	t.Setenv("DEER_FLOW_CONFIG_PATH", "")
 	t.Setenv("DEER_FLOW_PORTABLE_ROOT", "")
 	t.Setenv("DEERFLOW_MODEL_API_KEY", "local-fixture")
@@ -49,8 +84,8 @@ func TestExistingRustBridgeDirectStdioNegotiatesWithoutProtocolFlag(t *testing.T
 		t.Skip("set DEERFLOW_TEST_BRIDGE and DEERFLOW_TEST_GO_STDIO to matching release binaries")
 	}
 	dir := t.TempDir()
-	copyPortableBinary(t, bridge, dir, "deerflow-acp"+filepath.Ext(bridge))
-	program := copyPortableBinary(t, direct, dir, "deerflow-acp-go"+filepath.Ext(direct))
+	copyStdioFixture(t, bridge, dir, "deerflow-acp"+filepath.Ext(bridge))
+	program := copyStdioFixture(t, direct, dir, "deerflow-acp-go"+filepath.Ext(direct))
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintln(w, `data: {"id":"stdio","choices":[{"index":0,"delta":{"role":"assistant","content":"stdio test reply"},"finish_reason":null}]}`)

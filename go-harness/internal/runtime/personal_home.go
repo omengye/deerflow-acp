@@ -297,7 +297,7 @@ func (s *Service) NewPersonalTopic(ctx context.Context, cwd, approval string, ex
 	}
 	model := s.currentModels().DefaultModel
 	return s.Store.changePersonalTopic(ctx, expected, func(tx *sql.Tx, h *PersonalHome) (string, error) {
-		x, err := createSession(ctx, tx, cwd, model)
+		x, err := s.Store.createSessionTx(ctx, tx, cwd, model)
 		if err != nil {
 			return "", err
 		}

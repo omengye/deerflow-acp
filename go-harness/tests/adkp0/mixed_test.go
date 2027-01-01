@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/continuation"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
@@ -27,6 +29,10 @@ import (
 type mixedProbe struct {
 	path         string
 	noResult     bool
+	extra        bool
+	taskStatus   string
+	taskApproval bool
+	accepted     atomic.Int32
 	invocation   string
 	confirmation map[string]string // original call ID -> ADK confirmation ID
 	effects      map[string]*atomic.Int32
@@ -42,13 +48,20 @@ func (p *mixedProbe) GenerateContent(_ context.Context, req *model.LLMRequest, _
 		p.modelCalls++
 		if p.modelCalls == 1 {
 			call := func(name, id string) *genai.Part {
+				if name == "wait" && p.taskStatus != "" {
+					name = "task_wait"
+				}
 				return &genai.Part{FunctionCall: &genai.FunctionCall{
 					Name: name, ID: id, Args: map[string]any{"target": id},
 				}}
 			}
-			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+			parts := []*genai.Part{
 				call("read", "ok"), call("write", "a"), call("write", "b"), call("wait", "job"),
-			}}}, nil)
+			}
+			if p.extra {
+				parts = append(parts, call("write", "c"), call("wait", "job2"))
+			}
+			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}, nil)
 			return
 		}
 		// Check what a real provider would receive, not only the session log.
@@ -72,13 +85,27 @@ func (p *mixedProbe) tools(t *testing.T) []tool.Tool {
 	t.Helper()
 	var tools []tool.Tool
 	for _, name := range []string{"read", "write", "wait"} {
+		if name == "wait" && p.taskStatus != "" {
+			name = "task_wait"
+		}
 		fn, err := functiontool.New(functiontool.Config{
-			Name: name, RequireConfirmation: name == "write", IsLongRunning: name == "wait",
+			Name: name, RequireConfirmation: name == "write" || name == "task_wait" && p.taskApproval, IsLongRunning: name == "wait" || name == "task_wait",
 		}, func(ctx agent.Context, in mixedArgs) (map[string]string, error) {
 			if in.Target != ctx.FunctionCallID() || p.effects[in.Target] == nil {
 				return nil, errors.New("wrong original call binding")
 			}
 			p.effects[in.Target].Add(1)
+			if name == "task_wait" {
+				switch p.taskStatus {
+				case "pending":
+					ctx.Actions().SkipSummarization = true
+					return map[string]string{"status": "pending"}, nil
+				case "error":
+					return map[string]string{"error": "failed"}, nil
+				default:
+					return map[string]string{"status": "ready", "result": "complete"}, nil
+				}
+			}
 			if name == "wait" {
 				if p.noResult {
 					return nil, nil
@@ -95,83 +122,44 @@ func (p *mixedProbe) tools(t *testing.T) []tool.Tool {
 	return tools
 }
 
-var mixedInvalidReply = errors.New("invalid or incomplete mixed reply")
-
-// This fixture has exactly two approval targets and one task. Validate the
-// host's receipt set before ADK persists the message. ADK still handles all
-// confirmation lookup, tool dispatch, rejection and result merging.
-func (p *mixedProbe) checkReply(ctx agent.InvocationContext, msg *genai.Content) (*genai.Content, error) {
-	if ctx.InvocationID() != p.invocation {
-		return nil, mixedInvalidReply
-	}
-	seen := make(map[string]bool)
-	for ev := range ctx.Session().Events().All() {
-		if ev.Author == "user" {
-			for fr := range ev.FunctionResponses() {
-				seen[fr.ID] = true
-			}
-		}
-	}
-	a, b := p.confirmation["a"], p.confirmation["b"]
-	// Permissions may resume before the task, but never one at a time.
-	permissionsDone := seen[a] && seen[b]
-	for _, part := range msg.Parts {
-		fr := part.FunctionResponse
-		if fr == nil || seen[fr.ID] {
-			return nil, mixedInvalidReply
-		}
-		if permissionsDone {
-			if fr.ID != "job" || fr.Name != "wait" || fr.Response["status"] != "ready" {
-				return nil, mixedInvalidReply
-			}
-		} else {
-			_, ok := fr.Response["confirmed"].(bool)
-			if !ok || (fr.ID != a && fr.ID != b) || fr.Name != toolconfirmation.FunctionCallName {
-				return nil, mixedInvalidReply
-			}
-		}
-		seen[fr.ID] = true
-	}
-	if !seen[a] || !seen[b] || (permissionsDone && !seen["job"]) {
-		return nil, mixedInvalidReply
-	}
-	return nil, nil
-}
-
-func (p *mixedProbe) run(t *testing.T, guarded bool, parts ...*genai.Part) ([]*session.Event, error) {
+func (p *mixedProbe) run(t *testing.T, parts ...*genai.Part) ([]*session.Event, error) {
 	t.Helper()
 	s := openSessionDB(t, p.path)
-	cfg := llmagent.Config{Name: "mixed", Model: p, Tools: p.tools(t)}
-	rc := runner.Config{AppName: "deerflow", SessionService: s}
-	if guarded {
-		gate, err := plugin.New(plugin.Config{Name: "mixed_receipts", OnUserMessageCallback: p.checkReply})
+	a, err := llmagent.New(llmagent.Config{Name: "mixed", Model: p, Tools: p.tools(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := runner.Config{AppName: "deerflow", SessionService: s, Agent: a}
+	msg := &genai.Content{Role: genai.RoleUser, Parts: parts}
+	var stream iter.Seq2[*session.Event, error]
+	if os.Getenv("ADK_P0_NATIVE_ONLY") == "1" {
+		r, err := runner.New(rc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rc.PluginConfig.Plugins = []*plugin.Plugin{gate}
-		// The approved/rejected tools can complete while the task is still
-		// running. Tell ADK not to request a model summary on this step.
-		cfg.AfterToolCallbacks = []llmagent.AfterToolCallback{
-			func(ctx agent.Context, _ tool.Tool, _, _ map[string]any, _ error) (map[string]any, error) {
-				if ctx.ToolConfirmation() != nil {
-					ctx.Actions().SkipSummarization = true
-				}
-				return nil, nil
-			},
+		stream = r.Run(t.Context(), "user", "session", msg, agent.RunConfig{})
+	} else {
+		// An existing host plugin must see accepted inputs only.
+		observer, err := plugin.New(plugin.Config{Name: "host_observer", OnUserMessageCallback: func(agent.InvocationContext, *genai.Content) (*genai.Content, error) {
+			p.accepted.Add(1)
+			return nil, nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc.PluginConfig.Plugins = []*plugin.Plugin{observer}
+		r, err := continuation.New(rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.invocation == "" {
+			stream = r.Run(t.Context(), "user", "session", msg, agent.RunConfig{})
+		} else {
+			stream = r.Resume(t.Context(), "user", "session", p.invocation, msg, agent.RunConfig{})
 		}
 	}
-	a, err := llmagent.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rc.Agent = a
-	r, err := runner.New(rc)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var events []*session.Event
-	msg := &genai.Content{Role: genai.RoleUser, Parts: parts}
-	for ev, err := range r.Run(t.Context(), "user", "session", msg, agent.RunConfig{}) {
+	for ev, err := range stream {
 		if err != nil {
 			return events, err
 		}
@@ -182,14 +170,20 @@ func (p *mixedProbe) run(t *testing.T, guarded bool, parts ...*genai.Part) ([]*s
 	return events, nil
 }
 
-func mixedStart(t *testing.T, noResult bool) *mixedProbe {
+func mixedStart(t *testing.T, noResult, extra bool) *mixedProbe {
 	t.Helper()
 	p := &mixedProbe{
-		path: filepath.Join(t.TempDir(), "mixed.sqlite"), noResult: noResult, confirmation: make(map[string]string),
-		effects: map[string]*atomic.Int32{"ok": {}, "a": {}, "b": {}, "job": {}},
+		extra:        extra,
+		path:         filepath.Join(t.TempDir(), "mixed.sqlite"),
+		noResult:     noResult,
+		confirmation: make(map[string]string),
+		effects:      map[string]*atomic.Int32{"ok": {}, "a": {}, "b": {}, "job": {}},
+	}
+	if extra {
+		p.effects["c"], p.effects["job2"] = &atomic.Int32{}, &atomic.Int32{}
 	}
 	createSession(t, openSessionDB(t, p.path))
-	events, err := p.run(t, false, &genai.Part{Text: "start"})
+	events, err := p.run(t, &genai.Part{Text: "start"})
 	if err != nil {
 		t.Fatalf("GAP: start mixed run: %v", err)
 	}
@@ -232,7 +226,11 @@ func (p *mixedProbe) checkCounts(t *testing.T, modelCalls int, a, b int32) {
 	if p.modelCalls != modelCalls {
 		t.Errorf("GAP: model calls=%d want=%d", p.modelCalls, modelCalls)
 	}
-	for k, want := range map[string]int32{"ok": 1, "a": a, "b": b, "job": 1} {
+	wantCounts := map[string]int32{"ok": 1, "a": a, "b": b, "job": 1}
+	if p.extra {
+		wantCounts["c"], wantCounts["job2"] = a, 1
+	}
+	for k, want := range wantCounts {
 		if got := p.effects[k].Load(); got != want {
 			t.Errorf("GAP: effects for %s=%d want=%d", k, got, want)
 		}
@@ -251,7 +249,7 @@ func mixedJob() *genai.Part {
 	}}
 }
 
-func (p *mixedProbe) checkFinal(t *testing.T, events []*session.Event, combined bool) {
+func (p *mixedProbe) checkFinal(t *testing.T, events []*session.Event) {
 	t.Helper()
 	p.checkCounts(t, 2, 1, 0)
 	var done int
@@ -268,91 +266,148 @@ func (p *mixedProbe) checkFinal(t *testing.T, events []*session.Event, combined 
 	if done != 1 {
 		t.Errorf("GAP: final answers in original invocation=%d want=1", done)
 	}
-	for id, key := range map[string]string{"ok": "executed", "a": "executed", "b": "error", "job": "status"} {
+	wantResults := map[string]string{"ok": "executed", "a": "executed", "b": "error", "job": "status"}
+	if p.extra {
+		wantResults["c"], wantResults["job2"] = "executed", "status"
+	}
+	for id, key := range wantResults {
 		rows := p.results[id]
-		// ADK 2.11 excludes a whole user message containing a confirmation
-		// from model history, including an unrelated task result in that message.
-		if combined && id == "job" && ((p.noResult && len(rows) == 0) ||
-			(!p.noResult && len(rows) == 1 && rows[0][key] == "pending")) {
-			mixedNativeGap(t, "combined reply lost final job status in model context: got %v want ready", rows)
-			continue
-		}
-		if len(rows) != 1 || rows[0][key] == nil || (id == "job" && rows[0][key] != "ready") ||
+		if len(rows) != 1 || rows[0][key] == nil || (key == "status" && rows[0][key] != "ready") ||
 			(key == "executed" && rows[0][key] != id) {
 			t.Errorf("GAP: expected one definitive result for %s in model context, got %v", id, rows)
+		} else if key == "error" {
+			reason, _ := rows[0][key].(string)
+			if !strings.Contains(reason, tool.ErrConfirmationRejected.Error()) {
+				t.Errorf("GAP: rejection of %s did not replace its confirmation placeholder: %v", id, rows)
+			}
 		}
-	}
-}
-
-// Only the measured limitations of the unconfigured v2.11 runner have
-// a diagnostic mode. All other deviations, and every failure with
-// public extension points enabled, fail the suite unconditionally.
-func mixedNativeGap(t *testing.T, format string, args ...any) {
-	t.Helper()
-	if os.Getenv("ADK_P0_NATIVE_ONLY") == "1" {
-		t.Errorf("GAP: "+format, args...)
-	} else {
-		t.Logf("NATIVE GAP: "+format, args...)
 	}
 }
 
 func TestMixed(t *testing.T) {
+	native := os.Getenv("ADK_P0_NATIVE_ONLY") == "1"
 	probe := func(label string, run func(*testing.T, *mixedProbe)) {
 		for _, name := range []string{"pending", "no_result"} {
 			t.Run(label+"/"+name, func(t *testing.T) {
-				run(t, mixedStart(t, name == "no_result"))
+				run(t, mixedStart(t, name == "no_result", false))
 			})
 		}
 	}
-
-	probe("native_combined", func(t *testing.T, p *mixedProbe) {
-		events, err := p.run(t, false, p.reply("b", false), p.reply("a", true), mixedJob())
+	// The same input and side-effect contract applies to both implementations.
+	probe("combined", func(t *testing.T, p *mixedProbe) {
+		events, err := p.run(t, p.reply("b", false), p.reply("a", true), mixedJob())
 		if err != nil {
-			t.Errorf("GAP: native mixed resume: %v", err)
+			t.Errorf("GAP: combined reply: %v", err)
 		}
-		p.checkFinal(t, events, true)
+		p.checkFinal(t, events)
 	})
-
-	probe("native_partial", func(t *testing.T, p *mixedProbe) {
-		_, err := p.run(t, false, p.reply("a", true))
-		if err == nil && p.modelCalls == 2 && p.effects["a"].Load() == 1 {
-			mixedNativeGap(t, "one of two approvals allowed one write and one additional model call")
-			p.checkCounts(t, 2, 1, 0)
-		} else {
-			p.checkCounts(t, 1, 0, 0)
-		}
+	probe("partial", func(t *testing.T, p *mixedProbe) {
+		p.reject(t, "one of two approvals", p.reply("a", true))
+		p.checkCounts(t, 1, 0, 0)
 	})
-
-	probe("native_repeat", func(t *testing.T, p *mixedProbe) {
-		if _, err := p.run(t, false, p.reply("b", false), p.reply("a", true)); err != nil {
+	probe("repeat", func(t *testing.T, p *mixedProbe) {
+		if _, err := p.run(t, p.reply("b", false), p.reply("a", true)); err != nil {
 			t.Errorf("GAP: approvals before job: %v", err)
 		}
-		want := 1
-		if p.modelCalls == 2 {
-			mixedNativeGap(t, "one extra model call before the task was ready")
-			want++
-		}
-		p.checkCounts(t, want, 1, 0)
-		_, err := p.run(t, false, p.reply("a", true), p.reply("b", false))
-		if err == nil && p.modelCalls == want+1 {
-			mixedNativeGap(t, "repeated approvals triggered one more model call, total writes=%d", p.effects["a"].Load())
-			want++
-		}
-		p.checkCounts(t, want, 1, 0)
+		p.checkCounts(t, 1, 1, 0)
+		p.reject(t, "repeated approvals", p.reply("a", true), p.reply("b", false))
+		p.checkCounts(t, 1, 1, 0)
 	})
-
-	if os.Getenv("ADK_P0_NATIVE_ONLY") != "1" {
+	if !native {
+		t.Run("task_wait", mixedHostWait)
 		probe("staged_receipts", mixedStagedReceipts)
+		t.Run("multiple_tasks", func(t *testing.T) {
+			p := mixedStart(t, true, true)
+			second := mixedJob()
+			second.FunctionResponse.ID = "job2"
+			// No writes if a combined submission fails validation in its task portion.
+			p.reject(t, "incomplete combined", p.reply("c", true), p.reply("a", true), p.reply("b", false), second)
+			p.checkCounts(t, 1, 0, 0)
+			if _, err := p.run(t, p.reply("c", true), p.reply("b", false), p.reply("a", true)); err != nil {
+				t.Fatal(err)
+			}
+			p.checkCounts(t, 1, 1, 0)
+			p.reject(t, "partial jobs", second)
+			p.reject(t, "duplicate job", second, second, mixedJob())
+			events, err := p.run(t, second, mixedJob())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.checkFinal(t, events)
+		})
+	}
+}
+
+func mixedHostWait(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		approval     bool
+	}{
+		{"ready", "ready", false}, {"error", "error", false}, {"approved_ready", "ready", true}, {"approved_pending", "pending", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mixedProbe{path: filepath.Join(t.TempDir(), "host.sqlite"), taskStatus: tc.status, taskApproval: tc.approval,
+				confirmation: make(map[string]string), effects: map[string]*atomic.Int32{"ok": {}, "a": {}, "b": {}, "job": {}}}
+			createSession(t, openSessionDB(t, p.path))
+			events, err := p.run(t, &genai.Part{Text: "start"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range events {
+				for call := range ev.FunctionCalls() {
+					if call.Name != toolconfirmation.FunctionCallName {
+						continue
+					}
+					orig, err := toolconfirmation.OriginalCallFrom(call)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p.invocation = ev.InvocationID
+					p.confirmation[orig.ID] = call.ID
+				}
+			}
+			decisions := []*genai.Part{p.reply("a", true), p.reply("b", false)}
+			if tc.approval {
+				decisions = append(decisions, p.reply("job", true))
+			}
+			job := mixedJob()
+			job.FunctionResponse.Name = "task_wait"
+			p.reject(t, "task not actually waiting", append(decisions, job)...)
+			if _, err = p.run(t, decisions...); err != nil {
+				t.Fatal(err)
+			}
+			if tc.status == "pending" {
+				p.checkCounts(t, 1, 1, 0)
+				if _, err = p.run(t, job); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p.checkCounts(t, 2, 1, 0)
+			p.reject(t, "replayed task", job)
+		})
+	}
+}
+
+func (p *mixedProbe) reject(t *testing.T, label string, parts ...*genai.Part) {
+	t.Helper()
+	before := p.accepted.Load()
+	if events, err := p.run(t, parts...); !errors.Is(err, continuation.ErrInvalidReply) || len(events) != 0 || before != p.accepted.Load() {
+		t.Errorf("GAP: %s should stop before user append and host callbacks, events=%d, err=%v", label, len(events), err)
 	}
 }
 
 func mixedStagedReceipts(t *testing.T, p *mixedProbe) {
 	reject := func(label string, parts ...*genai.Part) {
 		t.Helper()
-		if _, err := p.run(t, true, parts...); !errors.Is(err, mixedInvalidReply) {
-			t.Errorf("GAP: %s reply did not fail at the input hook: %v", label, err)
-		}
+		p.reject(t, label, parts...)
 	}
+	invocation := p.invocation
+	p.invocation = "wrong-invocation"
+	reject("wrong invocation", p.reply("b", true), p.reply("a", true))
+	p.invocation = ""
+	reject("unscoped Run", p.reply("b", true), p.reply("a", true))
+	p.invocation = invocation
+	reject("mixed text", p.reply("b", true), &genai.Part{Text: "extra"}, p.reply("a", true))
 	reject("partial", p.reply("a", true))
 	reject("conflicting", p.reply("a", true), p.reply("a", false), p.reply("b", true))
 	reject("malformed", p.reply("b", "yes"), p.reply("a", true))
@@ -361,7 +416,7 @@ func mixedStagedReceipts(t *testing.T, p *mixedProbe) {
 	reject("unbound", unknown, p.reply("a", true))
 	reject("early job", mixedJob())
 	p.checkCounts(t, 1, 0, 0)
-	if _, err := p.run(t, true, p.reply("b", false), p.reply("a", true)); err != nil {
+	if _, err := p.run(t, p.reply("b", false), p.reply("a", true)); err != nil {
 		t.Errorf("GAP: reversed approvals: %v", err)
 	}
 	p.checkCounts(t, 1, 1, 0)
@@ -369,11 +424,11 @@ func mixedStagedReceipts(t *testing.T, p *mixedProbe) {
 	pending := mixedJob()
 	pending.FunctionResponse.Response["status"] = "pending"
 	reject("task still pending", pending)
-	events, err := p.run(t, true, mixedJob())
+	events, err := p.run(t, mixedJob())
 	if err != nil {
 		t.Errorf("GAP: late task response: %v", err)
 	}
-	p.checkFinal(t, events, false)
+	p.checkFinal(t, events)
 	reject("replayed task", mixedJob())
 	p.checkCounts(t, 2, 1, 0)
 	saved, err := openSessionDB(t, p.path).Get(t.Context(), &session.GetRequest{AppName: "deerflow", UserID: "user", SessionID: "session"})
@@ -390,7 +445,7 @@ func mixedStagedReceipts(t *testing.T, p *mixedProbe) {
 		}
 	}
 	// Prompt, two decisions in one event, then the final task response.
-	if inputs != 3 || replies != 3 {
-		t.Errorf("GAP: persisted %d user events with %d replies, want 3/3", inputs, replies)
+	if inputs != 3 || replies != 3 || p.accepted.Load() != 3 {
+		t.Errorf("GAP: persisted %d user events with %d replies and %d host callbacks, want 3/3/3", inputs, replies, p.accepted.Load())
 	}
 }

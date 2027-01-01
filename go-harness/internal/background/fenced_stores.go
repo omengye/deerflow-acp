@@ -49,7 +49,7 @@ func (f *fencedSessionStore) AppendEvents(ctx context.Context, id string, events
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.ready {
+	if state.ready || state.adkClosed {
 		return bt.ErrLeaseLost
 	}
 	if err = f.service.store.AppendEventsTx(ctx, tx, id, events); err != nil {
@@ -135,7 +135,9 @@ func (c checkpointDispatcher) stage(ctx context.Context, key string, write check
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.ready {
+	// Once executeADK has selected the resume address, even the cleanup
+	// window must not allow a stale callback to replace the staged bytes.
+	if state.ready || state.adkClosed {
 		return errors.New("background: checkpoint write after attempt cleanup")
 	}
 	if err = tx.Commit(); err != nil {

@@ -19,6 +19,14 @@ import (
 )
 
 func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
+	runChildApprovalAcrossRestart(t, EngineEino)
+}
+
+func TestBuiltinEngineBackgroundApproval(t *testing.T) {
+	runChildApprovalAcrossRestart(t, EngineADK)
+}
+
+func runChildApprovalAcrossRestart(t *testing.T, engine string) {
 	for _, decision := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce, harness.PermissionCancelled, "inherited_allow_always"} {
 		t.Run(string(decision), func(t *testing.T) {
 			var parentCalls, childCalls atomic.Int32
@@ -102,6 +110,7 @@ func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
 				ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 			one := 1
+			cfg.NewSessionEngine = engine
 			cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}
 			cfg.ModelRoutes = map[string]harness.ModelRoute{"child-route": {Provider: "openai", Model: "child-wire", BaseURL: provider.URL + "/v1", APIKey: "child-fixture"}}
 			cfg.ModelOutputLimits["child-route"] = cfg.ModelOutputLimits["fixture"]
@@ -219,7 +228,13 @@ func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
 				t.Fatalf("child did not durably pause: %+v", task)
 			}
 			preview, previewErr := c.BackgroundPermission(ctx, sess.ID, harness.BackgroundPermissionQuery{TaskID: task.ID, InteractionID: task.Interaction.ID, TaskVersion: task.Version, IntentID: task.Interaction.WaitingInputs[0].ID})
-			if previewErr != nil || preview.ToolName != "write_file" || string(preview.Arguments) != `{ "path": "child.txt", "content": "durable child" }` {
+			expectedArguments := `{ "path": "child.txt", "content": "durable child" }`
+			if engine == EngineADK {
+				// ADK supplies parsed arguments. The broker and receipt both bind
+				// the same deterministic serialization, including across reopen.
+				expectedArguments = `{"content":"durable child","path":"child.txt"}`
+			}
+			if previewErr != nil || preview.ToolName != "write_file" || string(preview.Arguments) != expectedArguments {
 				t.Fatalf("saved child approval preview=%+v err=%v", preview, previewErr)
 			}
 			if _, err := os.Stat(filepath.Join(workspace, "child.txt")); !errors.Is(err, os.ErrNotExist) {

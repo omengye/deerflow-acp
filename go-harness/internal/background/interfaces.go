@@ -69,6 +69,10 @@ type Authorizer interface {
 
 type Attempt struct {
 	Agent adk.ResumableAgent
+	// RunADK is the alternative runner for a host-bound subagent attempt.
+	// It must honor the supplied context and return only after its work joins.
+	// The host continues to own authorization, checkpoints and cleanup.
+	RunADK func(context.Context) (string, error)
 	// StructuredReport is set only by a validated, approved handoff.
 	StructuredReport bool
 	// JoinAndClose must not return nil until all providers, tools and process

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -20,6 +22,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
+	"strings"
 )
 
 // This fixture models the host recipe identity, not access to any real MCP
@@ -97,19 +100,26 @@ func TestMCPReopen(t *testing.T) {
 func mcpWorker(t *testing.T, phase string) {
 	providerIsolateEnvironment(t)
 	db := openSessionDB(t, os.Getenv("ADKP0_DB"))
+	pool := openPool(t, os.Getenv("ADKP0_DB"))
+	host := guard.Config{AppName: "deerflow", UserID: "user", NativeSessionID: "session"}
+	if os.Getenv("ADK_P0_NATIVE_ONLY") != "1" {
+		decision := harness.AllowOnce
+		if phase == "deny" {
+			decision = harness.RejectOnce
+		}
+		host = hostConfig(t, pool, phase == "pause", "fixture_b", decision)
+	} else if phase == "pause" {
+		createSession(t, db)
+	}
 	endpoint := os.Getenv("ADKP0_MCP")
 	binding := endpoint + "#" + os.Getenv("ADKP0_GEN")
 	var msg *genai.Content
 	var before int
 	var invocation string
 	if phase == "pause" {
-		_, err := db.Create(t.Context(), &session.CreateRequest{AppName: "deerflow", UserID: "user", SessionID: "session", State: map[string]any{"source": binding}})
-		if err != nil {
-			t.Fatal(err)
-		}
 		msg = genai.NewContentFromText("run ABC", genai.RoleUser)
 	} else {
-		events := mcpEvents(t, db)
+		events := mcpEvents(t, db, host)
 		before = events.Len()
 		id, inv := mcpConfirmation(t, events)
 		invocation = inv
@@ -128,67 +138,31 @@ func mcpWorker(t *testing.T, phase string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Client resource authority is a DeerFlow responsibility. Test that
-	// ADK's ingress hook can reject a stale generation before persisting input.
-	changed := errors.New("resources waiting")
-	guard, err := plugin.New(plugin.Config{Name: "binding", OnUserMessageCallback: func(ctx agent.InvocationContext, _ *genai.Content) (*genai.Content, error) {
-		saved, err := ctx.Session().State().Get("source")
-		if err != nil {
-			return nil, err
-		}
-		if saved != binding {
-			return nil, changed
-		}
-		if phase == "pause" {
-			return nil, nil
-		}
-		expected, err := ctx.Session().State().Get("schema_b")
-		if err != nil {
-			return nil, err
-		}
-		tools, err := set.Tools(agent.Promote(ctx))
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range tools {
-			if item.Name() != "fixture_b" {
-				continue
-			}
-			digest, err := mcpDefinition(item)
-			if err != nil {
-				return nil, err
-			}
-			if expected == digest {
-				return nil, nil
-			}
-		}
-		return nil, changed
-	}, BeforeToolCallback: func(ctx agent.Context, item tool.Tool, _ map[string]any) (map[string]any, error) {
-		if item.Name() != "fixture_b" {
-			return nil, nil
-		}
-		digest, err := mcpDefinition(item)
-		if err != nil {
-			return nil, err
-		}
-		if ctx.ToolConfirmation() == nil {
-			return nil, ctx.State().Set("schema_b", digest)
-		}
-		expected, err := ctx.State().Get("schema_b")
-		if err != nil || expected != digest {
-			return nil, changed
-		}
-		return nil, nil
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := runner.Config{Agent: root, AppName: "deerflow", SessionService: db}
-	var meter *mcpBudget
+	cfg := runner.Config{Agent: root, AppName: host.AppName, SessionService: db}
+	var gates *guard.Guard
+	var finish func()
 	if os.Getenv("ADK_P0_NATIVE_ONLY") != "1" {
-		var accounting *plugin.Plugin
-		meter, accounting = newMCPBudget(t, os.Getenv("ADKP0_DB"), phase == "pause")
-		cfg.PluginConfig.Plugins = []*plugin.Plugin{guard, accounting}
+		host.Source = func(ctx agent.ReadonlyContext, name string) (guard.Source, error) {
+			tools, err := set.Tools(ctx)
+			if err != nil {
+				return guard.Source{}, err
+			}
+			for _, item := range tools {
+				if item.Name() != name {
+					continue
+				}
+				digest, err := guard.Definition(item)
+				return guard.Source{Server: "fixture", Original: strings.TrimPrefix(name, "fixture_"), Binding: binding, Generation: os.Getenv("ADKP0_GEN"), Definition: digest}, err
+			}
+			return guard.Source{}, harness.ErrResourcesWaiting
+		}
+		var start *plugin.Plugin
+		start, finish = mcpAccounting(t, pool, &host, phase == "pause")
+		gates, err = guard.New(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.PluginConfig.Plugins = []*plugin.Plugin{start, gates.Plugin()}
 	}
 	r, err := runner.New(cfg)
 	if err != nil {
@@ -196,10 +170,10 @@ func mcpWorker(t *testing.T, phase string) {
 	}
 	var answer string
 	var tokens int32
-	for event, err := range r.Run(t.Context(), "user", "session", msg, agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: 2}) {
+	for event, err := range r.Run(t.Context(), host.UserID, host.NativeSessionID, msg, agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: 2}) {
 		if err != nil {
-			if phase == "mismatch" && errors.Is(err, changed) {
-				after := mcpEvents(t, db)
+			if phase == "mismatch" && errors.Is(err, harness.ErrResourcesWaiting) {
+				after := mcpEvents(t, db, host)
 				if after.Len() != before {
 					t.Errorf("GAP: rejected approval appended %d events", after.Len()-before)
 				}
@@ -230,14 +204,17 @@ func mcpWorker(t *testing.T, phase string) {
 	if phase == "mismatch" {
 		t.Fatal("GAP: accepted an approval after a resource change")
 	}
-	if meter != nil {
-		meter.finish(t, phase == "pause")
+	if gates != nil {
+		if err := gates.Err(); err != nil {
+			t.Fatal(err)
+		}
+		finish()
 	}
 	if tokens != 12 {
 		t.Errorf("GAP: token accounting=%d want 12", tokens)
 	}
 	if phase == "pause" {
-		mcpConfirmation(t, mcpEvents(t, db))
+		mcpConfirmation(t, mcpEvents(t, db, host))
 		if answer != "" {
 			t.Errorf("unexpected response before authorization: %q", answer)
 		}
@@ -246,9 +223,9 @@ func mcpWorker(t *testing.T, phase string) {
 	}
 }
 
-func mcpEvents(t *testing.T, s session.Service) session.Events {
+func mcpEvents(t *testing.T, s session.Service, host guard.Config) session.Events {
 	t.Helper()
-	loaded, err := s.Get(t.Context(), &session.GetRequest{AppName: "deerflow", UserID: "user", SessionID: "session"})
+	loaded, err := s.Get(t.Context(), &session.GetRequest{AppName: host.AppName, UserID: host.UserID, SessionID: host.NativeSessionID})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,14 @@ import (
 )
 
 func TestChannelModesNativeToolsAndDesktopResume(t *testing.T) {
+	runChannelModes(t, EngineEino)
+}
+
+func TestBuiltinEngineChannelModes(t *testing.T) {
+	runChannelModes(t, EngineADK)
+}
+
+func runChannelModes(t *testing.T, engine string) {
 	for _, mode := range []harness.PermissionMode{harness.PermissionModeFullAccess, harness.PermissionModeAuto, harness.PermissionModeAsk} {
 		for _, existing := range []bool{false, true} {
 			name := string(mode) + "/new"
@@ -25,6 +33,7 @@ func TestChannelModesNativeToolsAndDesktopResume(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				workspace, cfg := skillFixture(t)
+				cfg.NewSessionEngine = engine
 				cfg.PermissionMode = harness.PermissionModeAuto
 				cfg.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "write_file"}}
 				cfg.Skills.Install = []harness.SkillInstall{{SourceID: "project", Directory: "research", Enabled: true}}

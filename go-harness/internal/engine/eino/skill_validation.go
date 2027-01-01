@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -42,8 +41,7 @@ func skillReviewError(message string) error {
 	return fmt.Errorf("%w: %s", harness.ErrSkillValidation, message)
 }
 
-// NewSkillModelValidator reuses the ordinary Eino provider constructors but
-// binds no tools, history, workspace or agent middleware to either review.
+// NewSkillModelValidator runs isolated ADK text requests for both reviews.
 func NewSkillModelValidator(ctx context.Context, cfg harness.SkillModelReviewConfig) (harness.SkillValidator, error) {
 	if cfg.ResponseFormat != "" && cfg.ResponseFormat != "text" && cfg.ResponseFormat != "json_schema" {
 		return nil, fmt.Errorf("%w: invalid review response format", harness.ErrInvalidInput)
@@ -72,7 +70,20 @@ func NewSkillModelValidator(ctx context.Context, cfg harness.SkillModelReviewCon
 		if strings.TrimSpace(route.Model) == "" {
 			return nil, fmt.Errorf("%w: skill review model is required", harness.ErrInvalidInput)
 		}
-		chat, err := newModel(ctx, Config{ProviderOwnsKey: route.ProviderOwnsKey, API: route.API, Network: route.Network, Provider: route.Provider, APIKey: route.APIKey, BaseURL: route.BaseURL, Model: route.Model, OutputTokenParameter: route.OutputTokenParameter}, route.Model)
+		var responseSchema any
+		if cfg.ResponseFormat == "json_schema" {
+			responseSchema = map[string]any{
+				"type": "object", "additionalProperties": false,
+				"required": []string{"base_version", "candidate_version", "passed", "reason"},
+				"properties": map[string]any{
+					"base_version":      map[string]any{"type": "string"},
+					"candidate_version": map[string]any{"type": "string"},
+					"passed":            map[string]any{"type": "boolean"},
+					"reason":            map[string]any{"type": "string"},
+				},
+			}
+		}
+		chat, err := newMaintenanceText(ctx, route, responseSchema)
 		if err != nil {
 			return nil, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: "validation", DetailCode: "model_initialization_failed"}
 		}
@@ -165,9 +176,6 @@ func (r *skillReviewer) Validate(ctx context.Context, input harness.SkillValidat
 		}
 		var reviewer model.BaseChatModel = r.models[i]
 		options := []model.Option{model.WithMaxTokens(r.config.MaxOutputTokens)}
-		if r.config.ResponseFormat == "json_schema" {
-			options = append(options, openai.WithExtraFields(map[string]any{"response_format": map[string]any{"type": "json_schema", "json_schema": map[string]any{"name": "skill_review", "strict": true, "schema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"base_version", "candidate_version", "passed", "reason"}, "properties": map[string]any{"base_version": map[string]any{"type": "string"}, "candidate_version": map[string]any{"type": "string"}, "passed": map[string]any{"type": "boolean"}, "reason": map[string]any{"type": "string"}}}}}}))
-		}
 		maintenance, maintenanceScope := skillmaintenance.BrokerFromContext(ctx)
 		if runtime, ok := ctx.Value(skillReviewRuntimeKey{}).(*skillReviewRuntime); ok {
 			if maintenanceScope {

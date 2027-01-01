@@ -1,0 +1,392 @@
+package deerflow
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	legacy "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
+	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
+)
+
+const (
+	EngineADK  = hr.EngineADK
+	EngineEino = hr.EngineEino
+)
+
+type EngineMigrationReport = hr.EngineMigrationReport
+
+// InspectEngineMigration reads a consistent inventory, without claiming work
+// or opening the contents of prompts, tasks or checkpoints.
+func (c *Client) InspectEngineMigration(ctx context.Context) (EngineMigrationReport, error) {
+	done, err := c.operation()
+	if err != nil {
+		return EngineMigrationReport{}, err
+	}
+	defer done()
+	return c.service.Store.InspectEngineMigration(ctx)
+}
+
+// ConversationHead returns the host cursor used for a compare-and-swap import.
+func (c *Client) ConversationHead(ctx context.Context, id string) (string, error) {
+	done, err := c.operation()
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	state, err := c.service.ConversationTurns(ctx, c.owner, id)
+	return state.HeadEventID, err
+}
+
+// MigrateConversationToADK imports an idle conversation in one transaction.
+// Never silently change engines in response to a model or tool failure.
+func (c *Client) MigrateConversationToADK(ctx context.Context, id, expectedHeadEventID string) error {
+	done, err := c.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	if c.baseCfg.NewSessionEngine != EngineADK || c.engine == nil {
+		return harness.ErrPermissionDenied
+	}
+	_, err = c.service.MigrateConversationToADK(ctx, c.owner, id, expectedHeadEventID)
+	return err
+}
+
+// RollbackConversationImport restores the previous owner only while both
+// histories are unchanged and no new run has been admitted.
+func (c *Client) RollbackConversationImport(ctx context.Context, id, expectedHeadEventID string) error {
+	done, err := c.operation()
+	if err != nil {
+		return err
+	}
+	defer done()
+	if c.engine == nil {
+		return harness.ErrPermissionDenied
+	}
+	return c.service.RollbackConversationImport(ctx, c.owner, id, expectedHeadEventID)
+}
+
+// Keep the existing session resolver and model catalog during migration.
+// Choosing a different default never changes the owner of an existing run.
+type builtinRouter struct {
+	*legacy.Engine
+	adk         *googleadk.Engine
+	store       *hr.Store
+	extensions  extensionsForRun
+	workerTools hosttools.Config
+	workerTurns int
+}
+
+type extensionsForRun func(context.Context, harness.RunRequest, json.RawMessage) (legacy.RunExtensions, error)
+
+func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Store, db *sqlite.Store, ledger *budget.Ledger, assets *assets.Store, extensions extensionsForRun) (harness.Engine, error) {
+	selected := cfg.NewSessionEngine
+	if selected == "" {
+		selected = EngineEino
+	}
+	if selected != EngineEino && selected != EngineADK {
+		return nil, fmt.Errorf("%w: unknown session engine", harness.ErrInvalidInput)
+	}
+	active, err := store.HasADKSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !active && selected == EngineEino {
+		return old, nil
+	}
+	sessions, err := sessiondb.New(db.DB())
+	if err != nil {
+		return nil, err
+	}
+	if err = store.SetDefaultEngine(selected); err != nil {
+		return nil, err
+	}
+	router := &builtinRouter{Engine: old, store: store, extensions: extensions, workerTurns: cfg.MaxIterations,
+		workerTools: hosttools.Config{Delegated: true, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, ToolImageImporter: assets, ToolOutputStore: assets, Secrets: cfg.secretVault}}
+	router.adk = &googleadk.Engine{Sessions: sessions, Checkpoints: db, Receipts: store, Assets: assets, Ledger: ledger, Secrets: cfg.secretVault,
+		Binding: func(ctx context.Context, req harness.RunRequest) (googleadk.Binding, error) {
+			owner, err := router.owner(ctx, req)
+			if err != nil {
+				return googleadk.Binding{}, err
+			}
+			if owner.Engine != EngineADK {
+				return googleadk.Binding{}, harness.ErrExecutionConflict
+			}
+			return googleadk.Binding{AppName: owner.AppName, UserID: owner.UserID, NativeSessionID: owner.NativeSessionID, Generation: owner.Generation}, nil
+		},
+		Open: func(ctx context.Context, b googleadk.Binding, req harness.RunRequest, pinned json.RawMessage, permission harness.PermissionHandler, emit harness.EventHandler) (googleadk.Attempt, error) {
+			var out googleadk.Attempt
+			admission, err := old.Admit(&req)
+			if err != nil {
+				return out, err
+			}
+			var ext legacy.RunExtensions
+			if !req.Session.Coordinates() {
+				ext, err = old.ADKExtensions(ctx, req, admission, pinned, emit, extensions)
+				out.Cleanup = ext.Cleanup
+				if err != nil {
+					return out, err
+				}
+				if source, ok := interaction.UserInput(ctx); ok && admission.Policy.Allows("ask_user_question") {
+					question, err := tools.AskUserQuestionTool(req, source)
+					if err != nil {
+						return out, err
+					}
+					ext.Tools = append(ext.Tools, question)
+				}
+				more, err := tools.TaskContextTools(store, req)
+				if err != nil {
+					return out, err
+				}
+				ext.Tools = append(ext.Tools, more...)
+			}
+			bound, err := old.BindADK(ctx, req, admission, ext, emit)
+			if bound.Cleanup != nil {
+				out.Cleanup = func() error {
+					err := bound.Cleanup()
+					if ext.Cleanup != nil {
+						err = errors.Join(err, ext.Cleanup())
+					}
+					return err
+				}
+			}
+			if err != nil {
+				return out, err
+			}
+			out.BeforeModel, out.PostRun = bound.BeforeModel, bound.PostRun
+			var closeGoal func() error
+			out.Goal, out.GoalPlan, closeGoal, err = old.ADKGoalPlan(ctx, req, admission, emit, sessions, b.AppName, b.UserID, b.NativeSessionID)
+			if closeGoal != nil {
+				prior := out.Cleanup
+				out.Cleanup = func() error {
+					err := closeGoal()
+					if prior != nil {
+						err = errors.Join(err, prior())
+					}
+					return err
+				}
+			}
+			if err != nil {
+				return out, err
+			}
+			if err = bound.CheckHistory(ctx, sessions, b.AppName, b.UserID, b.NativeSessionID); err != nil {
+				return out, err
+			}
+			out.Compaction = bound.Compaction
+			out.Metrics = bound.Metrics
+			var state extensionState
+			if len(ext.State) > 0 {
+				if err = json.Unmarshal(ext.State, &state); err != nil {
+					return out, err
+				}
+			}
+			origin := ext.MCPOrigin
+			if origin == "" {
+				origin = state.MCPGeneration
+			}
+			out.Tools, err = hosttools.New(ctx, hosttools.Config{Request: req, ToolImageImporter: assets, ToolOutputStore: assets, Tools: ext.Tools, MCP: ext.MCP, MCPExposure: ext.MCPExposure, MCPOrigin: origin, MCPHostRestore: ext.MCPHostRestore, Policy: admission.Policy, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, Permission: permission, Secrets: cfg.secretVault})
+			if err != nil {
+				return out, err
+			}
+			out.Route, out.Media, out.OutputLimit = admission.Route, admission.Media, admission.OutputLimit
+			out.Thinking, out.Efforts = admission.Thinking, admission.Efforts
+			out.State = ext.State
+			out.MaxCalls = cfg.MaxIterations
+			if out.MaxCalls == 0 {
+				out.MaxCalls = -1
+			}
+			out.Instruction = admission.Instruction + ext.InstructionAppend + ext.ForegroundInstructionAppend + out.Goal
+			out.Policy = []any{cfg.Instruction, cfg.PermissionMode, cfg.PermissionRules, admission.Policy, req.Session.ApprovalMode}
+			if hooks := interaction.FromContext(ctx); hooks == nil || hooks.InputSource == nil {
+				if err = router.bindRoles(req, b, cfg, admission, ext, &out, emit); err != nil {
+					return out, err
+				}
+			}
+			return out, nil
+		}}
+	return router, nil
+}
+
+func (r *builtinRouter) owner(ctx context.Context, req harness.RunRequest) (hr.EngineBinding, error) {
+	b, err := r.store.RunEngine(ctx, req.RunID)
+	if err != nil {
+		return b, err
+	}
+	current, err := r.store.SessionEngine(ctx, req.Session.ID)
+	if err != nil {
+		return b, err
+	}
+	if b != current {
+		return b, harness.ErrExecutionConflict
+	}
+	return b, nil
+}
+
+func (r *builtinRouter) Run(ctx context.Context, req harness.RunRequest, emit harness.EventHandler, p harness.PermissionHandler) (harness.RunResult, error) {
+	b, err := r.owner(ctx, req)
+	if err != nil {
+		return harness.RunResult{}, err
+	}
+	switch b.Engine {
+	case EngineADK:
+		return r.adk.Run(ctx, req, emit, p)
+	case EngineEino:
+		return r.Engine.Run(ctx, req, emit, p)
+	default:
+		return harness.RunResult{}, harness.ErrExecutionConflict
+	}
+}
+
+func (r *builtinRouter) Resume(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, p harness.PermissionHandler) (harness.RunResult, error) {
+	b, err := r.owner(ctx, req)
+	if err != nil {
+		return harness.RunResult{}, err
+	}
+	switch b.Engine {
+	case EngineADK:
+		return r.adk.Resume(ctx, req, key, emit, p)
+	case EngineEino:
+		return r.Engine.Resume(ctx, req, key, emit, p)
+	default:
+		return harness.RunResult{}, harness.ErrExecutionConflict
+	}
+}
+
+func (router *builtinRouter) bindRoles(req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler) error {
+	roles, err := admission.ForegroundRoles(req, ext.SkillNames, cfg.MaxIterations)
+	if err != nil {
+		return err
+	}
+	out.Roles = roles
+	if len(roles) == 0 {
+		return nil
+	}
+	graph, err := admission.ForegroundRoleContract()
+	if err != nil {
+		return err
+	}
+	if len(graph) > 0 {
+		out.Policy = append(out.Policy, graph)
+	}
+	// Build one direct edge set for the selected parent. ADK owns each
+	// invocation and tool dispatch; unselected descendants allocate nothing.
+	var bind func(*hosttools.Set, agents.Invocation, map[string]agents.Spec) error
+	bind = func(tools *hosttools.Set, parent agents.Invocation, roles map[string]agents.Spec) error {
+		names := slices.Collect(maps.Keys(roles))
+		run := func(ctx context.Context, callID, role, prompt string) (string, error) {
+			spec, ok := roles[role]
+			if !ok || callID == "" {
+				return "", harness.ErrPermissionDenied
+			}
+			identity := []byte(req.RunID + "\x00" + callID)
+			if parent.ID != "" {
+				// Preserve first-level checkpoint IDs and bind descendants to
+				// their parent even when providers reuse a call ID.
+				identity, _ = json.Marshal([]string{req.RunID, parent.ID, callID})
+			}
+			id := fmt.Sprintf("role/%x", sha256.Sum256(identity))
+			in := agents.Invocation{RootID: req.RootBudgetID, ID: id, ParentID: parent.ID, Depth: parent.Depth + 1, Spec: spec}
+			return router.Engine.WithForegroundRole(ctx, admission, in, func(ctx context.Context, m *provider.Metrics) (string, error) {
+				child := req
+				child.Session.Model, child.Session.ReasoningEffort = spec.Model, spec.ReasoningEffort
+				child.RoleSkills = spec.Skills
+				child.RoleTools = &spec.Tools
+				child.Input = nil
+				model, err := admission.ChildModel(spec)
+				if err != nil {
+					return "", err
+				}
+				descendants, err := admission.ForegroundChildren(in)
+				if err != nil {
+					return "", err
+				}
+				// Synchronous roles cannot acquire new approvals. Only the role's
+				// own descendant-scoped task handles may accompany read tools.
+				read := harness.ToolPolicy{Allowlist: []string{}}
+				for _, n := range []string{"read_file", "list_directory", "ls", "grep", "glob", "search_files", "read_tool_output", "task_status", "task_wait", "task_cancel", "skill", "read_skill_file", "view_image"} {
+					if n == "task_cancel" && in.Depth > 1 {
+						continue
+					}
+					if admission.Policy.Allows(n) && spec.Tools.Allows(n) {
+						read.Allowlist = append(read.Allowlist, n)
+					}
+				}
+				if len(descendants) > 0 {
+					read.Allowlist = append(read.Allowlist, "task")
+				}
+				tc := hosttools.Config{Request: child, Tools: ext.Tools, Delegated: true, Policy: read, PermissionMode: cfg.PermissionMode, PermissionRules: cfg.PermissionRules, ToolImageImporter: router.workerTools.ToolImageImporter, ToolOutputStore: router.workerTools.ToolOutputStore,
+					Permission: func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+						return harness.RejectOnce, nil
+					}}
+				if ext.RoleToolFactory != nil {
+					// An inline role cannot suspend its parent's invocation. Reuse
+					// the bounded host task_wait contract for this tool set only.
+					roleCtx := ctx
+					if h := interaction.FromContext(ctx); h != nil {
+						hooks := *h
+						hooks.TaskWaitsEnabled = false
+						roleCtx = interaction.WithExecutionHooks(ctx, hooks)
+					}
+					tc.RoleTools, err = ext.RoleToolFactory(roleCtx)
+					if err != nil {
+						return "", err
+					}
+				}
+				set, err := roleToolset(ctx, spec, ext, tc)
+				if err != nil {
+					return "", err
+				}
+				if len(descendants) > 0 {
+					if err = bind(set, in, descendants); err != nil {
+						return "", err
+					}
+				}
+				a := googleadk.Attempt{Route: model.Route, Instruction: model.Instruction, OutputLimit: model.OutputLimit, MaxCalls: out.MaxCalls, Tools: set, Media: model.Media, Thinking: model.Thinking, Efforts: model.Efforts, Metrics: m}
+				return router.adk.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO)
+			})
+		}
+		if parent.ID == "" {
+			return tools.AddTask(names, run)
+		}
+		return tools.AddReadOnlySubtask(parent, names, run)
+	}
+	return bind(out.Tools, agents.Invocation{}, roles)
+}
+
+// Resolve model tools against the child's model and use the role-specific
+// snapshot even when an identically named tool is visible to the parent.
+func roleToolset(ctx context.Context, role agents.Spec, ext legacy.RunExtensions, cfg hosttools.Config) (*hosttools.Set, error) {
+	if cfg.Policy.Allows("view_image") && role.Tools.Allows("view_image") && ext.ModelToolFactory != nil {
+		tools, err := ext.ModelToolFactory(ctx, role.Model)
+		if err != nil {
+			return nil, err
+		}
+		cfg.RoleTools = append(cfg.RoleTools, tools...)
+	}
+	if cfg.Policy.Allows("skill") && role.Tools.Allows("skill") && ext.RoleSkillTool != nil {
+		reader, err := ext.RoleSkillTool(role.Skills)
+		if err != nil {
+			return nil, err
+		}
+		if reader != nil {
+			cfg.RoleTools = append(cfg.RoleTools, reader)
+		}
+	}
+	return hosttools.New(ctx, cfg)
+}

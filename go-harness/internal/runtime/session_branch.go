@@ -62,9 +62,16 @@ func captureConversationTurnTx(ctx context.Context, tx *sql.Tx, runID string) er
 	if err := tx.QueryRowContext(ctx, `SELECT session_id FROM harness_runs WHERE id=?`, runID).Scan(&sessionID); err != nil {
 		return err
 	}
+	owner, err := RunEngineTx(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	if owner.Engine == EngineADK {
+		return captureADKTurnTx(ctx, tx, owner, sessionID, runID)
+	}
 	var seq int64
 	var payload []byte
-	err := tx.QueryRowContext(ctx, `SELECT seq,payload FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&seq, &payload)
+	err = tx.QueryRowContext(ctx, `SELECT seq,payload FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&seq, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -94,11 +101,15 @@ func captureConversationTurnTx(ctx context.Context, tx *sql.Tx, runID string) er
 	if _, err = tx.ExecContext(ctx, `RELEASE capture_conversation_backfill`); err != nil {
 		return err
 	}
+	return recordConversationTurnTx(ctx, tx, sessionID, runID, event.EventID, event.TurnID, seq)
+}
+
+func recordConversationTurnTx(ctx context.Context, tx *sql.Tx, sessionID, runID, eventID, turnID string, seq int64) error {
 	var cursor int64
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, sessionID).Scan(&cursor); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, sessionID).Scan(&cursor); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_conversation_turns(session_id,event_id,turn_id,run_id,native_sequence,event_sequence,ordinal) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM harness_conversation_turns WHERE session_id=? AND active=1))`, sessionID, event.EventID, event.TurnID, runID, seq, cursor, sessionID)
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO harness_conversation_turns(session_id,event_id,turn_id,run_id,native_sequence,event_sequence,ordinal) VALUES(?,?,?,?,?,?,(SELECT COALESCE(MAX(ordinal),0)+1 FROM harness_conversation_turns WHERE session_id=? AND active=1))`, sessionID, eventID, turnID, runID, seq, cursor, sessionID)
 	return err
 }
 
@@ -125,7 +136,16 @@ func conversationSafeTx(ctx context.Context, tx *sql.Tx, id string) error {
 
 func conversationStateTx(ctx context.Context, tx *sql.Tx, id string) (ConversationState, error) {
 	state := ConversationState{SessionID: id, Turns: []ConversationTurn{}}
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_id FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1),'')`, id).Scan(&state.HeadEventID); err != nil {
+	b, err := SessionEngineTx(ctx, tx, id)
+	if err != nil {
+		return state, err
+	}
+	if b.Engine == EngineADK {
+		state.HeadEventID, err = adkHeadTx(ctx, tx, b)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_id FROM eino_session_events WHERE session_id=? ORDER BY seq DESC LIMIT 1),'')`, id).Scan(&state.HeadEventID)
+	}
+	if err != nil {
 		return state, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT turn_id,event_id,native_sequence,event_sequence,run_id FROM harness_conversation_turns WHERE session_id=? AND active=1 ORDER BY ordinal`, id)
@@ -152,6 +172,10 @@ func conversationStateTx(ctx context.Context, tx *sql.Tx, id string) (Conversati
 // Legacy histories are admitted only when every native completed turn maps
 // unambiguously to one completed foreground input. No timestamp guessing.
 func backfillConversationTx(ctx context.Context, tx *sql.Tx, id string) error {
+	b, err := SessionEngineTx(ctx, tx, id)
+	if err != nil || b.Engine == EngineADK {
+		return err
+	}
 	var count int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM harness_conversation_turns WHERE session_id=?`, id).Scan(&count); err != nil || count != 0 {
 		return err
@@ -265,12 +289,12 @@ type conversationPayload struct {
 	data                 []byte
 }
 
-func readConversationPayloads(ctx context.Context, tx *sql.Tx, id string, nativeThrough, eventThrough int64) ([]conversationPayload, []conversationPayload, error) {
+func readEinoHistoryTx(ctx context.Context, tx *sql.Tx, id string, nativeThrough int64) ([]conversationPayload, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT seq,event_id,kind,payload FROM eino_session_events WHERE session_id=? AND seq<=? ORDER BY seq`, id, nativeThrough)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var native, business []conversationPayload
+	var native []conversationPayload
 	for rows.Next() {
 		var p conversationPayload
 		if err = rows.Scan(&p.sequence, &p.eventID, &p.kind, &p.data); err != nil {
@@ -282,10 +306,21 @@ func readConversationPayloads(ctx context.Context, tx *sql.Tx, id string, native
 		err = rows.Err()
 	}
 	rows.Close()
+	return native, err
+}
+
+func readConversationPayloads(ctx context.Context, tx *sql.Tx, id string, owner EngineBinding, nativeThrough, eventThrough int64) ([]conversationPayload, []conversationPayload, error) {
+	var native, business []conversationPayload
+	var err error
+	if owner.Engine == EngineADK {
+		native, err = readADKHistoryTx(ctx, tx, id, owner, nativeThrough)
+	} else {
+		native, err = readEinoHistoryTx(ctx, tx, id, nativeThrough)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT sequence,run_id,event FROM harness_events e WHERE session_id=? AND sequence<=? AND NOT EXISTS(SELECT 1 FROM harness_conversation_hidden_events h WHERE h.session_id=e.session_id AND e.sequence BETWEEN h.first_sequence AND h.last_sequence) ORDER BY sequence`, id, eventThrough)
+	rows, err := tx.QueryContext(ctx, `SELECT sequence,run_id,event FROM harness_events e WHERE session_id=? AND sequence<=? AND NOT EXISTS(SELECT 1 FROM harness_conversation_hidden_events h WHERE h.session_id=e.session_id AND e.sequence BETWEEN h.first_sequence AND h.last_sequence) ORDER BY sequence`, id, eventThrough)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -319,6 +354,12 @@ func remapConversationAssets(data []byte, source, target string, mapping map[str
 			// Historical built-in reader calls carry opaque IDs in their JSON
 			// arguments. Rebind only these exact native read operations.
 			if name, _ := v["name"].(string); name == "read_tool_output" || name == "read_attachment" || name == "analyze_attachment" {
+				if args, ok := v["args"].(map[string]any); ok {
+					id, _ := args["id"].(string)
+					if ref, ok := mapping[id]; ok && (name == "read_tool_output" && ref.Kind == harness.AssetToolOutput || name != "read_tool_output" && ref.Kind == harness.AssetFile) {
+						args["id"] = ref.ID
+					}
+				}
 				if raw, ok := v["arguments"].(string); ok {
 					var args map[string]json.RawMessage
 					var id string
@@ -442,6 +483,10 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 	if err = conversationSafeTx(ctx, tx, source.ID); err != nil {
 		return ConversationState{}, err
 	}
+	ownerBinding, err := SessionEngineTx(ctx, tx, source.ID)
+	if err != nil {
+		return ConversationState{}, err
+	}
 	if err = backfillConversationTx(ctx, tx, source.ID); err != nil {
 		return ConversationState{}, err
 	}
@@ -470,13 +515,13 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 		}
 	}
 	if rewind {
-		result, err := s.rewindConversationTx(ctx, tx, req, encoded, state, retained, eventThrough)
+		result, err := s.rewindConversationTx(ctx, tx, req, encoded, state, retained, eventThrough, ownerBinding)
 		if err == nil {
 			s.clearDecisions(owner, req.SessionID)
 		}
 		return result, err
 	}
-	native, business, err := readConversationPayloads(ctx, tx, source.ID, nativeThrough, eventThrough)
+	native, business, err := readConversationPayloads(ctx, tx, source.ID, ownerBinding, nativeThrough, eventThrough)
 	if err != nil {
 		return state, err
 	}
@@ -526,7 +571,18 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 	if current.HeadEventID != state.HeadEventID {
 		return state, harness.ErrExecutionConflict
 	}
+	currentBinding, err := SessionEngineTx(ctx, tx, source.ID)
+	if err != nil {
+		return state, err
+	}
+	if currentBinding != ownerBinding {
+		return state, harness.ErrExecutionConflict
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO harness_sessions(id,cwd,title,mode,model,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, target.ID, target.CWD, target.Title, target.Mode, target.Model, timestamp(), timestamp()); err != nil {
+		return state, err
+	}
+	targetBinding, err := s.Store.createEngineTx(ctx, tx, target.ID, ownerBinding.Engine, 0)
+	if err != nil {
 		return state, err
 	}
 	// Copy persisted configuration columns, but no approval grants or runtime
@@ -546,6 +602,19 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 	}
 	nativePositions := map[string]int64{}
 	eventPositions := map[int64]int64{}
+	if targetBinding.Engine == EngineADK {
+		nativePositions, err = writeADKHistoryTx(ctx, tx, targetBinding, native, source.ID, target.ID, mapping)
+		if err != nil {
+			return state, err
+		}
+		for _, turn := range state.Turns[:retained] {
+			pos := nativePositions[turn.EventID]
+			if pos == 0 || native[pos-1].sequence != turn.nativeSequence {
+				return state, harness.ErrExecutionConflict
+			}
+		}
+		native = nil
+	}
 	for _, p := range native {
 		data, e := remapConversationAssets(p.data, source.ID, target.ID, mapping)
 		if e != nil {
@@ -585,6 +654,9 @@ func (s *Service) BranchConversation(ctx context.Context, owner string, req Conv
 		}
 	}
 	for i, t := range state.Turns[:retained] {
+		if nativePositions[t.EventID] == 0 || eventPositions[t.eventSequence] == 0 {
+			return state, harness.ErrExecutionConflict
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO harness_conversation_turns(session_id,event_id,turn_id,run_id,native_sequence,event_sequence,ordinal) VALUES(?,?,?,?,?,?,?)`, target.ID, t.EventID, t.TurnID, t.runID, nativePositions[t.EventID], eventPositions[t.eventSequence], i+1); err != nil {
 			return state, err
 		}
@@ -654,7 +726,7 @@ func saveConversationOperation(ctx context.Context, tx *sql.Tx, req Conversation
 	return err
 }
 
-func (s *Service) rewindConversationTx(ctx context.Context, tx *sql.Tx, req ConversationBranchRequest, encoded []byte, state ConversationState, retained int, eventThrough int64) (ConversationState, error) {
+func rewindEinoTx(ctx context.Context, tx *sql.Tx, req ConversationBranchRequest, state ConversationState, retained int) error {
 	var events []*adk.SessionEvent[*schema.Message]
 	if retained == 0 {
 		empty := []*schema.Message{}
@@ -665,11 +737,21 @@ func (s *Service) rewindConversationTx(ctx context.Context, tx *sql.Tx, req Conv
 	for _, event := range events {
 		data, err := sqlite.EncodeSessionEvent(event)
 		if err != nil {
-			return state, err
+			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO eino_session_events(session_id,event_id,kind,payload) VALUES(?,?,?,?)`, req.SessionID, event.EventID, string(event.Kind), data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (s *Service) rewindConversationTx(ctx context.Context, tx *sql.Tx, req ConversationBranchRequest, encoded []byte, state ConversationState, retained int, eventThrough int64, owner EngineBinding) (ConversationState, error) {
+	if owner.Engine == EngineADK {
+		if err := s.Store.rewindADKTx(ctx, tx, owner, req.SessionID, state.Turns[:retained]); err != nil {
 			return state, err
 		}
+	} else if err := rewindEinoTx(ctx, tx, req, state, retained); err != nil {
+		return state, err
 	}
 	var head int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM harness_events WHERE session_id=?`, req.SessionID).Scan(&head); err != nil {

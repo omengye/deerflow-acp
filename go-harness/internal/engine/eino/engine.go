@@ -143,6 +143,8 @@ type RunExtensions struct {
 	// a role. Returned handlers replace, rather than append to, parent handlers.
 	SkillNames   []string
 	SkillFactory func(context.Context, []string) ([]adk.ChatModelAgentMiddleware, []tool.BaseTool, error)
+	// RoleSkillTool binds an isolated subset without constructing legacy middleware.
+	RoleSkillTool func([]string) (tool.BaseTool, error)
 	// ModelToolFactory reconstructs model-dependent host tools (for example
 	// view_image) from the same run resources. Role policy still filters them.
 	ModelToolFactory func(context.Context, string) ([]tool.BaseTool, error)

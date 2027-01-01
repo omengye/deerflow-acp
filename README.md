@@ -1,4 +1,4 @@
-# DeerFlow · Eino Go Harness
+# DeerFlow · Go Harness
 
 DeerFlow 是一个能在项目目录里工作的 AI 助手。你可以在 Windows 桌面端让它读取文件、搜索网页、分析数据并生成报告，也可以通过 ACP 接入编辑器，或将 Go SDK 嵌入自己的应用。
 
@@ -6,7 +6,7 @@ DeerFlow 是一个能在项目目录里工作的 AI 助手。你可以在 Window
 
 ## Harness 能力亮点
 
-桌面端、ACP 和 Go SDK 共用基于 [CloudWeGo Eino](https://github.com/cloudwego/eino) 的 Go 运行时。Harness 负责多 Agent 编排、模型调用、工具执行和权限控制，用 SQLite 持久化会话历史、执行检查点、工具回执和预算用量。
+桌面端、ACP 和 Go SDK 共用 Go 运行时。默认使用 [CloudWeGo Eino](https://github.com/cloudwego/eino)。可在独立数据目录通过 `--new-session-engine=adk` 试用 [Google ADK Go](https://github.com/google/adk-go)。开关只影响新会话，已有执行继续使用记录中的引擎。两条路径共用 SQLite 中的权限、工具回执和预算。切换前请阅读[双引擎验收与回退说明](go-harness/tests/adkp0/rollout.md)。
 
 ### 多 Agent 编排
 
@@ -120,7 +120,7 @@ ACP 客户端命令填写 Bridge 的绝对路径，使用相同的环境与 `--r
 
 ## 使用入口
 
-桌面端和 ACP Bridge 使用 Rust。Go 运行时基于 [CloudWeGo Eino](https://github.com/cloudwego/eino)，负责调用模型和执行工具。桌面端默认通过 ACP 连接本地后台服务，无需单独部署 HTTP 服务。
+桌面端和 ACP Bridge 使用 Rust。Go 运行时负责调用模型和执行工具。桌面端默认通过 ACP 连接本地后台服务，无需单独部署 HTTP 服务。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -202,7 +202,7 @@ Waku 桌面发行构建使用 `-Configuration Release -CreateZip`，要求干净
 
 ## 开发验证
 
-当前使用 Eino 0.10 的固定提交 [`221b8559`](go-harness/third_party/eino/PATCH.md) 和 Go `1.26.8`，版本配置见 [go.mod](go-harness/go.mod)。子代理、技能管理与原生 Go 交付的范围见[实施方案](docs/eino-subagents-skill-evolution-plan.md)和[实施记录](docs/eino-subagents-skill-evolution-status.md)。桌面发行包需要单独验收。
+当前使用 Eino 0.10 的固定提交 [`221b8559`](go-harness/third_party/eino/PATCH.md) 和 Go `1.26.12`，版本配置见 [go.mod](go-harness/go.mod)。子代理、技能管理与原生 Go 交付的范围见[实施方案](docs/eino-subagents-skill-evolution-plan.md)和[实施记录](docs/eino-subagents-skill-evolution-status.md)。桌面发行包需要单独验收。
 
 可以先运行 [Harness 行为测试](go-harness/internal/engine/eino/testdata/behavior-evals/README.md)。它用模拟模型和工具驱动实际的 SQLite 会话、检查点和预算逻辑，覆盖审批等待中重启、工具执行中断、上下文超限和重复调用等场景，无需模型密钥。MCP 资源重建在本地模拟服务中有测试覆盖，外部 MCP 服务和桌面真实交互仍需单独验收。
 

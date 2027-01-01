@@ -13,6 +13,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
 
@@ -237,6 +238,48 @@ func TestDurableRuntimeExplicitCancelWinsTransportMarker(t *testing.T) {
 	})
 	if err != nil || result.StopReason != "cancelled" || result.Execution == nil || result.Execution.Status != harness.ExecutionCancelled {
 		t.Fatalf("explicit ACP cancel became disconnect: result=%+v state=%+v err=%v", result, result.Execution, err)
+	}
+}
+
+type cancelCauseEngine struct {
+	*durableRuntimeEngine
+	stop    func() error
+	cleanup error
+}
+
+func (e *cancelCauseEngine) Run(ctx context.Context, _ harness.RunRequest, _ harness.EventHandler, _ harness.PermissionHandler) (harness.RunResult, error) {
+	if err := e.stop(); err != nil {
+		e.t.Fatal(err)
+	}
+	// A canceled HTTP read can return context.Cause rather than ctx.Err.
+	if context.Cause(ctx) != session.ErrExplicitCancel || ctx.Err() != context.Canceled {
+		e.t.Fatalf("unexpected cancellation: %v / %v", context.Cause(ctx), ctx.Err())
+	}
+	return harness.RunResult{}, errors.Join(context.Cause(ctx), e.cleanup)
+}
+
+func TestDurableRuntimeExplicitCancelCause(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cleanup error
+	}{
+		{"cancel", nil},
+		{"cleanup", errors.New("failed to release resource")},
+		{"persistence", &budget.PersistenceError{Operation: "settle", Err: session.ErrExplicitCancel}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, x := budgetService(t, harness.BudgetLimits{}, budget.Config{})
+			s.Engine = &cancelCauseEngine{
+				durableRuntimeEngine: &durableRuntimeEngine{t: t},
+				stop:                 func() error { return s.Cancel(t.Context(), "owner", x.ID) },
+				cleanup:              tc.cleanup,
+			}
+			ctx := WithTransportCancellation(t.Context())
+			result, err := s.Run(ctx, "owner", x.ID, []harness.Content{{Type: "text", Text: "cancel"}}, nil, nil)
+			if result.StopReason != "cancelled" || result.Execution == nil || result.Execution.Status != harness.ExecutionCancelled || !errors.Is(err, tc.cleanup) {
+				t.Fatalf("result=%+v execution=%+v err=%v", result, result.Execution, err)
+			}
+		})
 	}
 }
 

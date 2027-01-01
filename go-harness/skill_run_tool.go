@@ -12,6 +12,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillrun"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
@@ -45,7 +46,7 @@ func newSkillRunTool(snapshot *skills.Snapshot, backend harness.CommandBackend, 
 func (t *skillRunTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 func (t *skillRunTool) authorized(ctx context.Context, name string) (string, error) {
-	if t.req.Session.Mode == "plan" || t.req.Session.IsReadOnly() || compose.GetToolCallID(ctx) == "" {
+	if t.req.Session.Mode == "plan" || t.req.Session.IsReadOnly() || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
 		return "", harness.ErrPermissionDenied
 	}
 	scope, ok := budget.ScopeFromContext(ctx)

@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"unicode"
 
 	openaiapi "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	openaisdk "github.com/meguminnnnnnnnn/go-openai"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 )
 
 func classifyModelContextError(err error) error {
@@ -59,21 +59,7 @@ func contextOverflowMessage(message string) bool {
 	return false
 }
 
-// Estimates remain estimates; reported provider usage is authoritative at settlement.
-// Count CJK runes separately so Chinese text is not treated as four-byte English.
-func estimatedTextTokens(text []byte) int64 {
-	var ascii, other int64
-	for _, r := range string(text) {
-		if r < 128 {
-			ascii++
-		} else if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
-			other += 2
-		} else {
-			other++
-		}
-	}
-	return (ascii+3)/4 + other
-}
+func estimatedTextTokens(text []byte) int64 { return budget.EstimatedTextTokens(text) }
 
 func estimateModelTokens(messages []*schema.Message, tools []*schema.ToolInfo) (int64, error) {
 	encoded, images, err := budgetMessageEncoding(messages)

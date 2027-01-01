@@ -15,8 +15,28 @@ pending tasks after restart and never automatically releases suspended tasks.
 
 The registry registers a stable proxy for each agent name exactly once. Every
 attempt calls `AttemptFactory.Open` to rebuild its agent, sandbox, providers and
-tool middleware from the immutable `Binding`. The returned agent's name must
-match `AgentVersion`. No foreground run closures are captured by the registry.
+tool middleware from the immutable `Binding`. For a registered subagent, choose
+one execution path. An Eino `Attempt.Agent` must match `AgentVersion`. A Google
+ADK `Attempt.RunADK` receives a cancellable attempt context and returns the
+worker's final text. Both paths use the same task manager, child lease, budget
+and transaction hooks. No foreground run closures are captured by the registry.
+
+The ADK worker calls `StageADKCheckpoint(ctx, data, targets)` to pause for
+approval or a descendant result. The dispatcher derives the storage key from
+the active task. The manager stores the interrupt IDs and sequence alongside
+the lifecycle transition. A resumed worker reads the checkpoint through
+`CheckpointsForAttempt` and stages its deletion with nil data on completion.
+The executor rechecks both leases after opening the attempt. Drain, stop and
+timeout revoke new model and tool dispatch even for callbacks using an
+uncancelled cleanup context. A worker may finish staging a checkpoint while it
+still holds both leases. Returning from the runner seals the staged writes.
+
+A drain preserves a staged approval or result wait as `waiting_input`. Only
+a worker with a resumable non-interactive checkpoint can return `suspended`.
+The current Google ADK engine resumes only approvals and result waits. In the
+absence of a safe checkpoint the joined worker fails with
+`ErrDrainCheckpointUnavailable`, preventing replay of an in-flight request.
+
 `Open` must return cleanup ownership for any resources it allocated, including
 when it also returns an error. `JoinAndClose` must wait for actual I/O and process
 cleanup; returning an error quarantines the task and child session.

@@ -16,7 +16,7 @@ import (
 )
 
 type MemoryExtractor struct {
-	chat     model.ToolCallingChatModel
+	chat     model.BaseChatModel
 	identity string
 }
 type MemoryRequest struct {
@@ -28,23 +28,27 @@ type MemoryRequest struct {
 // Provider retries are disabled. The worker must reserve and dispatch every
 // request, and durably save its response/usage before closing the attempt.
 func NewMemoryExtractor(ctx context.Context, cfg Config) (*MemoryExtractor, error) {
+	route := harness.ModelRoute{ProviderOwnsKey: cfg.ProviderOwnsKey, Provider: cfg.Provider, API: cfg.API, Model: cfg.Model, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, OutputTokenParameter: cfg.OutputTokenParameter, Network: cfg.Network}
 	if ref := auxiliaryReference(cfg.AuxiliaryModel, "memory"); ref != "" && ref != cfg.Model {
 		if r, ok := cfg.ModelRoutes[ref]; ok {
-			cfg.ProviderOwnsKey, cfg.API, cfg.Provider, cfg.APIKey, cfg.BaseURL, cfg.Model, cfg.OutputTokenParameter = r.ProviderOwnsKey, r.API, r.Provider, r.APIKey, r.BaseURL, r.Model, r.OutputTokenParameter
+			if !r.Network.Proxy.Enabled && r.Network.Proxy.URL == "" {
+				r.Network = cfg.Network
+			}
+			route = r
 		} else if cfg.ModelRoutes == nil {
 			for _, choice := range cfg.Models {
 				if choice.Value == ref {
-					cfg.Model = ref
+					route.Model = ref
 					break
 				}
 			}
 		}
 	}
-	chat, err := newModel(ctx, cfg, cfg.Model)
+	chat, err := newMaintenanceText(ctx, route, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &MemoryExtractor{chat: chat, identity: cfg.Provider + "/" + string(cfg.API) + "/" + cfg.Model + "/" + cfg.BaseURL}, nil
+	return &MemoryExtractor{chat: chat, identity: route.Provider + "/" + string(route.API) + "/" + route.Model + "/" + route.BaseURL}, nil
 }
 func (e *MemoryExtractor) Prepare(instruction, input string) (MemoryRequest, error) {
 	req := MemoryRequest{messages: []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(input)}}

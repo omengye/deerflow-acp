@@ -367,7 +367,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		if err = decodeBackgroundArguments(args, &in); err != nil || !backgroundText(in.Instruction, 64<<10, false) || !backgroundText(in.Description, 4096, true) || !backgroundText(in.ChildSessionID, 4096, true) {
 			return "", harness.ErrInvalidInput
 		}
-		callID := compose.GetToolCallID(ctx)
+		callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
 		if callID == "" {
 			return "", fmt.Errorf("%w: background submission requires an active tool call", harness.ErrPermissionDenied)
 		}
@@ -465,13 +465,18 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 			}
 		}
 		if t.durableWait {
-			wait := interaction.TaskWait{TaskID: in.TaskID, AfterVersion: in.AfterVersion, CallID: compose.GetToolCallID(ctx), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID}
+			wait := interaction.TaskWait{TaskID: in.TaskID, AfterVersion: in.AfterVersion, CallID: interaction.ToolCallID(ctx, compose.GetToolCallID), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID}
 			if t.mixed {
 				wait.RoleID = t.workerRole
 			}
-			was, has, saved := tool.GetInterruptState[interaction.TaskWait](ctx)
-			if wait.CallID == "" || was && (!has || saved != wait) {
+			hostCall := interaction.ToolCallID(ctx, nil) != ""
+			if wait.CallID == "" {
 				return "", harness.ErrTaskOriginConflict
+			}
+			if !hostCall {
+				if was, has, saved := tool.GetInterruptState[interaction.TaskWait](ctx); was && (!has || saved != wait) {
+					return "", harness.ErrTaskOriginConflict
+				}
 			}
 			ready := true
 			if !t.worker {
@@ -496,6 +501,9 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 					return "", err
 				}
 				return backgroundToolResult(task, false, nil)
+			}
+			if hostCall {
+				return "", &interaction.PendingTaskWait{Wait: wait}
 			}
 			return "", tool.StatefulInterrupt(ctx, &interaction.TaskWaitInterrupt{Wait: wait}, wait)
 		}
@@ -523,7 +531,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 				return "", backgroundAdmissionError(err)
 			}
 		}
-		callID := compose.GetToolCallID(ctx)
+		callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
 		if callID == "" || t.run.RunID == "" {
 			return "", harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
 		}
@@ -548,7 +556,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		return "", harness.ErrInvalidInput
 	}
 	if err == nil && task.BlockedReason == "" && (task.Status == "completed" || task.Status == "failed" || task.Status == "canceled") && (t.info.Name == "task_status" || t.info.Name == "task_cancel") {
-		wait := interaction.TaskWait{TaskID: task.ID, AfterVersion: task.Version, CallID: compose.GetToolCallID(ctx), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID, RoleID: t.workerRole}
+		wait := interaction.TaskWait{TaskID: task.ID, AfterVersion: task.Version, CallID: interaction.ToolCallID(ctx, compose.GetToolCallID), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID, RoleID: t.workerRole}
 		if err = t.observeTaskResult(ctx, task, wait); err != nil {
 			return "", err
 		}

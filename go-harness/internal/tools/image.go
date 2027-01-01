@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
@@ -52,7 +53,7 @@ func (t *imageTool) InvokableRun(ctx context.Context, args *schema.ToolArgument,
 	if dec.Decode(&extra) != io.EOF || strings.TrimSpace(in.Path) == "" || len(in.Path) > 4096 || strings.ContainsRune(in.Path, 0) {
 		return nil, harness.ErrInvalidInput
 	}
-	callID := compose.GetToolCallID(ctx)
+	callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
 	if callID == "" {
 		return nil, errors.New("image inspection requires an active tool call")
 	}

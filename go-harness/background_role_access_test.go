@@ -15,6 +15,14 @@ import (
 )
 
 func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
+	runTaskSiblingIsolation(t, EngineEino)
+}
+
+func TestBuiltinEngineTaskSiblingIsolation(t *testing.T) {
+	runTaskSiblingIsolation(t, EngineADK)
+}
+
+func runTaskSiblingIsolation(t *testing.T, engine string) {
 	for _, forbidden := range []string{"task_status", "task_wait", "task_cancel"} {
 		t.Run(forbidden, func(t *testing.T) {
 			var mu sync.Mutex
@@ -59,6 +67,11 @@ func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
 						}
 					} else {
 						sawDenial = strings.Contains(results[0], "Tool failed:") && !strings.Contains(results[0], "PRIVATE-SIBLING-RESULT")
+						if engine == EngineADK {
+							// Only the native error object may reach the scoped role.
+							// It must not reveal even the existence of a sibling.
+							sawDenial = len(results) == 1 && results[0] == `{"error":"not found"}`
+						}
 						if !sawDenial {
 							t.Errorf("sibling access was not safely denied: %q", results[0])
 						}
@@ -77,7 +90,7 @@ func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			depth, concurrency, tasks := 3, 1, 2
-			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, BackgroundWorkers: 1,
+			cfg := Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, BackgroundWorkers: 1,
 				ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrency, MaxTasksPerRoot: &tasks, CustomAgents: map[string]harness.AgentConfig{}}}
 			for _, role := range []string{"other", "scoped"} {
 				cfg.ModelRoutes[role] = harness.ModelRoute{Provider: "openai", Model: role, APIKey: "fixture", BaseURL: provider.URL + "/v1"}

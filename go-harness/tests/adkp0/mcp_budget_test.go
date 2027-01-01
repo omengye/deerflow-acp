@@ -3,17 +3,14 @@ package adkp0
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"sync"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
@@ -21,16 +18,61 @@ import (
 	"google.golang.org/genai"
 )
 
-// The worker and the parent each reopen the real DeerFlow ledger in the
-// temporary ADK session database. No counters are passed across processes.
-func mcpLedger(t *testing.T, path string) *budget.Ledger {
+// ADK and the host own separate tables in this temporary file. The host
+// creates both sessions atomically. Workers reopen the original run binding.
+func hostConfig(t *testing.T, db *sql.DB, initial bool, protected string, decision harness.PermissionDecision) guard.Config {
 	t.Helper()
-	db, err := sql.Open(sqlite.DriverName, path)
+	store, err := hr.NewStore(t.Context(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { db.Close() })
+	if initial {
+		if err = store.SetDefaultEngine(hr.EngineADK); err != nil {
+			t.Fatal(err)
+		}
+		x, err := store.CreateSession(t.Context(), t.TempDir(), "local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = store.BeginRun(t.Context(), harness.RunRequest{Session: x, RunID: "run", InputID: "input"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := store.RunEngine(t.Context(), "run")
+	if err != nil || b.Engine != hr.EngineADK || b.Generation != 1 {
+		t.Fatalf("invalid ADK run binding %+v: %v", b, err)
+	}
+	x, err := store.Session(t.Context(), b.NativeSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return guard.Config{AppName: b.AppName, UserID: b.UserID, NativeSessionID: b.NativeSessionID, SessionID: x.ID, RunID: "run", ConfigVersion: x.ConfigVersion, Receipts: store,
+		Emit: func(ctx context.Context, e harness.RunEvent) error {
+			_, err := store.Append(ctx, e)
+			return err
+		},
+		// The parent process controls the decision independently of the ADK
+		// confirmation payload. The callback never authorizes unknown tools.
+		Authorize: func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+			switch p.ToolName {
+			case protected:
+				if initial {
+					return "", tool.ErrConfirmationRequired
+				}
+				return decision, nil
+			case "fixture_a", "fixture_c":
+				if protected == "fixture_b" {
+					return harness.AllowOnce, nil
+				}
+			}
+			return "", harness.ErrPermissionDenied
+		},
+	}
+}
+
+func mcpLedger(t *testing.T, db *sql.DB) *budget.Ledger {
+	t.Helper()
 	l, err := budget.New(db, budget.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -40,7 +82,7 @@ func mcpLedger(t *testing.T, path string) *budget.Ledger {
 
 func checkMCPBudget(t *testing.T, path string, models int) {
 	t.Helper()
-	s, err := mcpLedger(t, path).Snapshot(t.Context(), "run")
+	s, err := mcpLedger(t, openPool(t, path)).Snapshot(t.Context(), "run")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,138 +94,33 @@ func checkMCPBudget(t *testing.T, path string, models int) {
 	}
 }
 
-type mcpBudget struct {
-	ledger *budget.Ledger
-	scope  budget.Scope
-	model  budget.Reservation
-	tools  sync.Map // concurrent tool callbacks, keyed by original function call ID
-}
-
-func newMCPBudget(t *testing.T, path string, initial bool) (*mcpBudget, *plugin.Plugin) {
+func mcpAccounting(t *testing.T, db *sql.DB, c *guard.Config, initial bool) (*plugin.Plugin, func()) {
 	t.Helper()
-	b := &mcpBudget{ledger: mcpLedger(t, path), scope: budget.Scope{
-		RootBudgetID: "run", MemberID: "run", SessionID: "session", AttemptID: rand.Text(), Fence: 2,
-	}}
+	c.Ledger = mcpLedger(t, db)
+	c.Scope = budget.Scope{RootBudgetID: c.RunID, MemberID: c.RunID, SessionID: c.SessionID, AttemptID: rand.Text(), Fence: 2}
+	outcome := budget.OutcomeCompleted
 	if initial {
-		b.scope.Fence = 1
-		err := b.ledger.CreateRoot(t.Context(), budget.RootSpec{
-			RootBudgetID: b.scope.RootBudgetID, RootRunID: b.scope.MemberID, SessionID: b.scope.SessionID,
-			Limits: harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 3, MaxTokens: 100000},
-		})
-		if err != nil {
+		c.Scope.Fence = 1
+		outcome = budget.OutcomeWaitingInput
+		if err := c.Ledger.CreateRoot(t.Context(), budget.RootSpec{RootBudgetID: c.RunID, RootRunID: c.RunID, SessionID: c.SessionID, Limits: harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 3, MaxTokens: 100000}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	p, err := plugin.New(plugin.Config{
-		Name: "deerflow-budget",
-		// The binding guard runs before this hook. A rejected resource
-		// change must not open an attempt or consume the paused grant.
-		BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
-			return nil, b.ledger.BeginAttempt(ctx, b.scope)
-		},
-		BeforeModelCallback: b.reserveModel, AfterModelCallback: b.settleModel,
-		BeforeToolCallback: b.reserveTool, AfterToolCallback: b.settleTool,
-	})
-	if err != nil {
-		t.Fatal(err)
+	c.Estimate = func(req *model.LLMRequest) (int64, int, error) {
+		raw, err := json.Marshal(req)
+		return int64(len(raw)), 256, err
 	}
-	return b, p
-}
-
-func (b *mcpBudget) finish(t *testing.T, waiting bool) {
-	t.Helper()
-	outcome := budget.OutcomeCompleted
-	if waiting {
-		outcome = budget.OutcomeWaitingInput
-	}
-	if err := b.ledger.EndAttempt(t.Context(), b.scope, outcome); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (b *mcpBudget) dispatch(ctx context.Context, grant budget.Reservation) error {
-	first, err := b.ledger.MarkDispatched(ctx, grant)
-	if err == nil && !first {
-		return budget.ErrConflict
-	}
-	return err
-}
-
-func (b *mcpBudget) reserveModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	data, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	// Bound this small text fixture by its encoded size for admission.
-	// Settlement uses only the usage frame received from the provider.
-	b.model, err = b.ledger.ReserveModel(ctx, b.scope, budget.ModelRequest{
-		OperationID: rand.Text(), Digest: fmt.Sprintf("%x", sha256.Sum256(data)),
-		InputTokens: int64(len(data)), MaxOutputTokens: 256,
-	})
-	if err != nil {
-		return nil, err
-	}
-	req.Config.MaxOutputTokens = int32(b.model.MaxOutputTokens)
-	return nil, b.dispatch(ctx, b.model)
-}
-
-func (b *mcpBudget) settleModel(ctx agent.Context, resp *model.LLMResponse, err error) (*model.LLMResponse, error) {
-	if err != nil || resp.Partial {
-		return nil, err
-	}
-	u := resp.UsageMetadata
-	if u == nil {
-		return nil, errors.New("missing final model usage")
-	}
-	_, err = b.ledger.Settle(ctx, b.model, budget.Settlement{Complete: true, Usage: harness.Usage{
-		InputTokens: int64(u.PromptTokenCount), OutputTokens: int64(u.CandidatesTokenCount), TotalTokens: int64(u.TotalTokenCount),
+	// In production the runtime, not the plugin, owns attempt admission.
+	// This probe enters only after ADK's ingress hooks accept the reply.
+	p, err := plugin.New(plugin.Config{Name: "fixture-attempt", BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
+		return nil, c.Ledger.BeginAttempt(ctx, c.Scope)
 	}})
-	return nil, err
-}
-
-func (b *mcpBudget) reserveTool(ctx agent.Context, item tool.Tool, args map[string]any) (map[string]any, error) {
-	data, err := json.Marshal([]any{item.Name(), args})
 	if err != nil {
-		return nil, err
+		t.Fatal(err)
 	}
-	id, approval := ctx.FunctionCallID(), ctx.ToolConfirmation()
-	request := budget.ToolRequest{OperationID: rand.Text(), Digest: fmt.Sprintf("%x", sha256.Sum256(data))}
-	var grant budget.Reservation
-	if approval == nil {
-		grant, err = b.ledger.ReserveTool(ctx, b.scope, request)
-	} else {
-		previous, e := ctx.State().Get("paused/" + id)
-		if e != nil {
-			return nil, e
+	return p, func() {
+		if err := c.Ledger.EndAttempt(t.Context(), c.Scope, outcome); err != nil {
+			t.Fatal(err)
 		}
-		old, _ := previous.(string)
-		grant, err = b.ledger.ResumeTool(ctx, b.scope, request, old)
 	}
-	if err != nil {
-		return nil, err
-	}
-	b.tools.Store(id, grant)
-	// The fixture's MCP policy asks for B only. ADK must still run its
-	// confirmation logic for B, but there is no external I/O until approved.
-	if item.Name() == "fixture_b" && (approval == nil || !approval.Confirmed) {
-		return nil, nil
-	}
-	return nil, b.dispatch(ctx, grant)
-}
-
-func (b *mcpBudget) settleTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, callErr error) (map[string]any, error) {
-	id := ctx.FunctionCallID()
-	value, found := b.tools.LoadAndDelete(id)
-	if !found {
-		return nil, budget.ErrScope
-	}
-	grant := value.(budget.Reservation)
-	if errors.Is(callErr, tool.ErrConfirmationRequired) {
-		if err := b.ledger.PauseTool(ctx, grant); err != nil {
-			return nil, err
-		}
-		return nil, ctx.State().Set("paused/"+id, grant.OperationID)
-	}
-	_, err := b.ledger.Settle(ctx, grant, budget.Settlement{Complete: true})
-	return nil, err
 }

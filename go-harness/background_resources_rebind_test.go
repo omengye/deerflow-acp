@@ -158,6 +158,12 @@ func newTwoStepWriteProvider(t *testing.T, observedMCP *[]bool, mu *sync.Mutex) 
 // during the resumed run (and across subsequent suspensions back to the
 // channel), and then make Desktop's MCP servers available on the next turn.
 func TestMCPFreeCheckpointResumesWhenClientMCPAttachedAndNextTurnUsesMCP(t *testing.T) {
+	runMCPFreeCheckpoint(t, EngineEino)
+}
+func TestBuiltinEngineMCPFreeCheckpoint(t *testing.T) {
+	runMCPFreeCheckpoint(t, EngineADK)
+}
+func runMCPFreeCheckpoint(t *testing.T, engine string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	f := newResourceFixture(t)
@@ -165,13 +171,14 @@ func TestMCPFreeCheckpointResumesWhenClientMCPAttachedAndNextTurnUsesMCP(t *test
 	var observedMCP []bool
 	provider := newTwoStepWriteProvider(t, &observedMCP, &mu)
 	cfg := Config{
-		DataDir:        t.TempDir(),
-		Provider:       "openai",
-		Model:          "fixture",
-		APIKey:         "fixture",
-		BaseURL:        provider.URL + "/v1",
-		PermissionMode: harness.PermissionModeAsk,
-		MCP:            harness.MCPPolicy{AllowHTTP: true},
+		NewSessionEngine: engine,
+		DataDir:          t.TempDir(),
+		Provider:         "openai",
+		Model:            "fixture",
+		APIKey:           "fixture",
+		BaseURL:          provider.URL + "/v1",
+		PermissionMode:   harness.PermissionModeAsk,
+		MCP:              harness.MCPPolicy{AllowHTTP: true},
 	}
 	c, err := Open(ctx, cfg)
 	if err != nil {
@@ -262,6 +269,12 @@ func TestMCPFreeCheckpointResumesWhenClientMCPAttachedAndNextTurnUsesMCP(t *test
 // Resumable=false and ResumeExecution rejects BEFORE prompting for permission
 // or burning a new execution attempt.
 func TestMCPBoundCheckpointPrecheckBlocksBeforeApprovalAndAttempt(t *testing.T) {
+	runMCPBoundCheckpoint(t, EngineEino)
+}
+func TestBuiltinEngineMCPBoundCheckpoint(t *testing.T) {
+	runMCPBoundCheckpoint(t, EngineADK)
+}
+func runMCPBoundCheckpoint(t *testing.T, engine string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	f := newResourceFixture(t)
@@ -269,13 +282,14 @@ func TestMCPBoundCheckpointPrecheckBlocksBeforeApprovalAndAttempt(t *testing.T) 
 	var observedMCP []bool
 	provider := newTwoStepWriteProvider(t, &observedMCP, &mu)
 	cfg := Config{
-		DataDir:        t.TempDir(),
-		Provider:       "openai",
-		Model:          "fixture",
-		APIKey:         "fixture",
-		BaseURL:        provider.URL + "/v1",
-		PermissionMode: harness.PermissionModeAsk,
-		MCP:            harness.MCPPolicy{AllowHTTP: true},
+		NewSessionEngine: engine,
+		DataDir:          t.TempDir(),
+		Provider:         "openai",
+		Model:            "fixture",
+		APIKey:           "fixture",
+		BaseURL:          provider.URL + "/v1",
+		PermissionMode:   harness.PermissionModeAsk,
+		MCP:              harness.MCPPolicy{AllowHTTP: true},
 	}
 	c, err := Open(ctx, cfg)
 	if err != nil {

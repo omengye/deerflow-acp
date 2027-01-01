@@ -67,6 +67,14 @@ func connectBackgroundACPWithStatus(t *testing.T, ctx context.Context, client *C
 }
 
 func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
+	runACPBackgroundOwnership(t, EngineEino)
+}
+
+func TestBuiltinEngineACPBackgroundOwnership(t *testing.T) {
+	runACPBackgroundOwnership(t, EngineADK)
+}
+
+func runACPBackgroundOwnership(t *testing.T, engine string) {
 	var parentCalls, childCalls, permissionCalls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -120,7 +128,7 @@ func TestACPRealBackgroundHostApprovalAndNotificationOwnership(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
-	client, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
+	client, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")})
 	if err != nil {
 		t.Fatal(err)

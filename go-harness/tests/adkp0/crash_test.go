@@ -2,9 +2,7 @@ package adkp0
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"iter"
 	"os"
 	"os/exec"
@@ -12,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
@@ -35,27 +34,17 @@ const (
 // SQLite transaction, just as a remote service can commit before we see a reply.
 func TestCrashConfirmation(t *testing.T) {
 	if phase := os.Getenv("ADKP0_CRASH_PHASE"); phase != "" {
-		crashRun(t, os.Getenv("ADKP0_CRASH_DIR"), phase, os.Getenv("ADKP0_CRASH_GUARD") == "true")
+		crashRun(t, os.Getenv("ADKP0_CRASH_DIR"), phase)
 		return
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	nativeOnly := os.Getenv("ADK_P0_NATIVE_ONLY") == "1"
 	for _, tc := range []struct {
 		name  string
 		crash bool
-		guard bool
-	}{
-		{"native_success", false, false},
-		{"native_missing_receipt", true, false},
-		{"host_success", false, true},
-		{"host_missing_receipt", true, true},
-	} {
-		if nativeOnly && tc.guard {
-			continue
-		}
+	}{{"success", false}, {"missing_receipt", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			effects := filepath.Join(dir, "effects")
@@ -67,8 +56,7 @@ func TestCrashConfirmation(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()
 				cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCrashConfirmation$", "-test.v")
-				cmd.Env = append(os.Environ(), "ADKP0_CRASH_DIR="+dir, "ADKP0_CRASH_PHASE="+phase,
-					fmt.Sprintf("ADKP0_CRASH_GUARD=%t", tc.guard))
+				cmd.Env = append(os.Environ(), "ADKP0_CRASH_DIR="+dir, "ADKP0_CRASH_PHASE="+phase)
 				out, err := cmd.CombinedOutput()
 				var exit *exec.ExitError
 				if phase == "crash" && (!errors.As(err, &exit) || exit.ExitCode() != crashExit) {
@@ -82,12 +70,6 @@ func TestCrashConfirmation(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Logf("%s: effects=%d\n%s", phase, len(data), out)
-				// The default suite permits only the measured native deviation.
-				// Both guarded cases and the native-only gate require no replay.
-				if !nativeOnly && phase == "retry_crash" && !tc.guard && len(data) == 2 {
-					t.Log("Native ADK repeated the effect when the original result was missing. The host receipt is required.")
-					return
-				}
 				if len(data) != want {
 					t.Errorf("GAP: %s: observed %d external effects, want %d", phase, len(data), want)
 				}
@@ -125,90 +107,34 @@ func (m *crashModel) GenerateContent(context.Context, *model.LLMRequest, bool) i
 	}
 }
 
-var (
-	crashDuplicate = errors.New("approval already completed")
-	crashUncertain = errors.New("started without an outcome: reconciliation required")
-)
-
-// This fixture has one immutable run and one argument-free call. BeforeTool
-// records a durable dispatch claim, and OnUserMessage rejects stale deliveries
-// before ADK appends another message or requests another model turn.
-func crashGuard(t *testing.T, path, id string) *plugin.Plugin {
-	db, err := sql.Open(sqlite.DriverName, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS probe_receipts(run_id TEXT, call_id TEXT, state TEXT, PRIMARY KEY(run_id,call_id))"); err != nil {
-		t.Fatal(err)
-	}
-	p, err := plugin.New(plugin.Config{
-		Name: "receipt",
-		OnUserMessageCallback: func(ctx agent.InvocationContext, msg *genai.Content) (*genai.Content, error) {
-			if id == "" { // original prompt
-				return nil, nil
-			}
-			if len(msg.Parts) != 1 || msg.Parts[0].FunctionResponse == nil || msg.Parts[0].FunctionResponse.ID != id {
-				return nil, errors.New("wrong confirmation")
-			}
-			var state string
-			err := db.QueryRowContext(ctx, "SELECT state FROM probe_receipts WHERE run_id='run' AND call_id=?", crashID).Scan(&state)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				return nil, nil
-			case err != nil:
-				return nil, err
-			case state == "completed":
-				return nil, crashDuplicate
-			default:
-				return nil, crashUncertain
-			}
-		},
-		BeforeToolCallback: func(ctx agent.Context, _ tool.Tool, _ map[string]any) (map[string]any, error) {
-			if c := ctx.ToolConfirmation(); c == nil || !c.Confirmed {
-				return nil, nil
-			}
-			_, err := db.ExecContext(ctx, "INSERT INTO probe_receipts VALUES ('run',?,'started')", ctx.FunctionCallID())
-			return nil, err
-		},
-		AfterToolCallback: func(ctx agent.Context, _ tool.Tool, _, result map[string]any, callErr error) (map[string]any, error) {
-			if callErr != nil || result["status"] != "committed" {
-				return nil, nil
-			}
-			_, err := db.ExecContext(ctx, "UPDATE probe_receipts SET state='completed' WHERE run_id='run' AND call_id=?", ctx.FunctionCallID())
-			return nil, err
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-func crashRun(t *testing.T, dir, phase string, guard bool) {
+func crashRun(t *testing.T, dir, phase string) {
 	path := filepath.Join(dir, "adk.sqlite")
 	s := openSessionDB(t, path)
+	host := guard.Config{AppName: "deerflow", UserID: "user", NativeSessionID: "session"}
+	if os.Getenv("ADK_P0_NATIVE_ONLY") != "1" {
+		host = hostConfig(t, openPool(t, path), phase == "prompt", crashTool, harness.AllowOnce)
+	} else if phase == "prompt" {
+		createSession(t, s)
+	}
 	input := genai.NewContentFromText("append once", genai.RoleUser)
 	var id string
 	var retryErr error
 	wantAnswers, wantResults := 0, 0
 	switch phase {
 	case "retry_success":
-		retryErr, wantAnswers, wantResults = crashDuplicate, 1, 1
+		retryErr, wantAnswers, wantResults = harness.ErrReceiptConflict, 1, 1
 	case "retry_crash":
-		retryErr, wantAnswers = crashUncertain, 1
+		retryErr, wantAnswers = harness.ErrReconciliationRequired, 1
 	}
 	get := func() session.Session {
-		saved, err := s.Get(t.Context(), &session.GetRequest{AppName: "deerflow", UserID: "user", SessionID: "session"})
+		saved, err := s.Get(t.Context(), &session.GetRequest{AppName: host.AppName, UserID: host.UserID, SessionID: host.NativeSessionID})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return saved.Session
 	}
 	priorEvents := 0
-	if phase == "prompt" {
-		createSession(t, s)
-	} else {
+	if phase != "prompt" {
 		// Read the original confirmation ID from the durable session, even
 		// after the abrupt exit. No in-memory state is passed to the worker.
 		answers, results := 0, 0
@@ -266,9 +192,14 @@ func crashRun(t *testing.T, dir, phase string, guard bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc := runner.Config{AppName: "deerflow", Agent: a, SessionService: s}
-	if guard {
-		rc.PluginConfig.Plugins = []*plugin.Plugin{crashGuard(t, path, id)}
+	rc := runner.Config{AppName: host.AppName, Agent: a, SessionService: s}
+	var gates *guard.Guard
+	if os.Getenv("ADK_P0_NATIVE_ONLY") != "1" {
+		gates, err = guard.New(host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc.PluginConfig.Plugins = []*plugin.Plugin{gates.Plugin()}
 	}
 	r, err := runner.New(rc)
 	if err != nil {
@@ -276,7 +207,7 @@ func crashRun(t *testing.T, dir, phase string, guard bool) {
 	}
 	var status any
 	var runErr error
-	for event, err := range r.Run(t.Context(), "user", "session", input, agent.RunConfig{}) {
+	for event, err := range r.Run(t.Context(), host.UserID, host.NativeSessionID, input, agent.RunConfig{}) {
 		if err != nil {
 			runErr = err
 			break
@@ -291,7 +222,10 @@ func crashRun(t *testing.T, dir, phase string, guard bool) {
 		}
 	}
 	t.Logf("%s: model calls=%d tool status=%v err=%v", phase, m.calls, status, runErr)
-	if guard && retryErr != nil {
+	if gates != nil {
+		runErr = errors.Join(runErr, gates.Err())
+	}
+	if retryErr != nil {
 		if !errors.Is(runErr, retryErr) || m.calls != 0 || get().Events().Len() != priorEvents {
 			t.Errorf("GAP: duplicate must return %v without model calls or new session events", retryErr)
 		}
@@ -299,13 +233,6 @@ func crashRun(t *testing.T, dir, phase string, guard bool) {
 	}
 	if runErr != nil {
 		t.Fatal(runErr)
-	}
-	if retryErr != nil && m.calls > 0 {
-		if os.Getenv("ADK_P0_NATIVE_ONLY") == "1" || m.calls > 1 {
-			t.Errorf("GAP: %s: model calls after duplicate confirmation = %d, want 0", phase, m.calls)
-		} else {
-			t.Log("Native ADK accepted a duplicate confirmation as another model turn. OnUserMessageCallback can reject it before persistence.")
-		}
 	}
 	if phase == "approve" && (status != "committed" || m.calls != 1) {
 		t.Errorf("GAP: normal cross-process confirmation did not complete")

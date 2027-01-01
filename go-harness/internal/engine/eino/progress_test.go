@@ -12,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/progress"
 )
 
 func progressPair(id, name, args, result string) []*schema.Message {
@@ -133,3 +134,12 @@ func TestProgressGuardSurvivesPermissionCheckpoint(t *testing.T) {
 		t.Fatalf("progress reset on resume: calls=%d result=%+v err=%v", fake.calls, result, err)
 	}
 }
+
+const (
+	commandWarn                = progress.CommandWarn
+	commandStop                = progress.CommandStop
+	noProgressStopCycles       = progress.StopCycles
+	failedNoProgressStopCycles = progress.FailedStopCycles
+)
+
+func repeatedCycles(values []string) int { return progress.RepeatedCycles(values) }

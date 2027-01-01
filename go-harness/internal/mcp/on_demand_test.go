@@ -79,7 +79,15 @@ func TestDesktopColdCatalogConcurrentDiscoveryAndUpgrade(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(ctx)
 	first := make(chan error, 1)
 	go func() { first <- l.Discover(cancelCtx, server.Name) }()
-	waitForMCP(t, func() bool { return count(server, "initialize") == 1 })
+	waitForMCP(t, func() bool {
+		select {
+		case early := <-first:
+			t.Fatalf("discovery returned before the gate opened: %v (starts=%d, lists=%d)", early, count(server, "start"), count(server, "tools/list"))
+		default:
+		}
+		// Current SDKs use server/discover. Older protocols use initialize.
+		return count(server, "server/discover")+count(server, "initialize") == 1
+	})
 	results := make(chan error, 20)
 	for range 20 {
 		go func() { results <- l.Discover(ctx, server.Name) }()
@@ -98,7 +106,10 @@ func TestDesktopColdCatalogConcurrentDiscoveryAndUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, event := range []string{"start", "initialize", "tools/list"} {
+	if count(server, "server/discover")+count(server, "initialize") != 1 {
+		t.Fatal("concurrent discovery did not share a single handshake")
+	}
+	for _, event := range []string{"start", "tools/list"} {
 		if count(server, event) != 1 {
 			t.Fatalf("%s count %d", event, count(server, event))
 		}

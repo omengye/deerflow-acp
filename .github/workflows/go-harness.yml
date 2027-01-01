@@ -52,11 +52,15 @@ jobs:
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.12"
           cache-dependency-path: go-harness/go.sum
       # One module check and runner self-test per OS, independent of shard count.
       - run: go mod verify
         if: matrix.shard == 'runtime' || matrix.shard == 'all'
+      - name: Verify ADK recovery, streaming and model history
+        if: matrix.shard == 'packages' || matrix.shard == 'all'
+        shell: pwsh
+        run: ./tests/adkp0/verify.ps1
       - name: Verify Eino checkpoint references and BatchTools dispatch
         if: env.SCOPE == 'full' || env.SCOPE == 'regression' || matrix.shard == 'packages'
         working-directory: go-harness/third_party/eino
@@ -128,7 +132,7 @@ jobs:
       - *windows-test-temp
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.12"
           cache-dependency-path: go-harness/go.sum
       - name: Go race regression (serial bounded batches)
         run: |
@@ -184,7 +188,7 @@ jobs:
       - *windows-test-temp
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.8"
+          go-version: "1.26.12"
           cache-dependency-path: |
             go-harness/go.sum
             integrations/agent-team/go.sum
@@ -257,19 +261,22 @@ jobs:
           $env:DEERFLOW_TEST_BRIDGE = Join-Path $package "deerflow-acp$suffix"
           $env:DEERFLOW_TEST_GO_DAEMON = Join-Path $package "deerflow-acpd$suffix"
           $env:DEERFLOW_TEST_GO_STDIO = Join-Path $package "deerflow-acp-go$suffix"
-          $results = go test -count=1 -json -run '^TestExistingRustBridge' -timeout=5m ./cmd/deerflow-acpd-go
-          if ($LASTEXITCODE) {
-            $results | Write-Output
-            exit $LASTEXITCODE
+          foreach ($engine in 'eino', 'adk') {
+            $env:DEERFLOW_NEW_SESSION_ENGINE = $engine
+            $results = go test -count=1 -json -run '^TestExistingRustBridge' -timeout=5m ./cmd/deerflow-acpd-go
+            if ($LASTEXITCODE) {
+              $results | Write-Output
+              exit $LASTEXITCODE
+            }
+            $events = $results | ForEach-Object { $_ | ConvertFrom-Json }
+            $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -and $_.Test -notlike '*/*' } | ForEach-Object Test)
+            $skipped = @($events | Where-Object Action -eq 'skip' | ForEach-Object Test)
+            if ($skipped.Count) { throw "Packaged checks skipped: $skipped" }
+            foreach ($name in 'PortableDataBinding', 'RenamedStandaloneGoStdio', 'DirectStdioNegotiatesWithoutProtocolFlag', 'V2Lifecycle', 'V2ActiveResume') {
+              if ("TestExistingRustBridge$name" -notin $passed) { throw "Missing packaged check: $name" }
+            }
+            Write-Host "Packaged Bridge checks passed for $engine ($($passed.Count))"
           }
-          $events = $results | ForEach-Object { $_ | ConvertFrom-Json }
-          $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -and $_.Test -notlike '*/*' } | ForEach-Object Test)
-          $skipped = @($events | Where-Object Action -eq 'skip' | ForEach-Object Test)
-          if ($skipped.Count) { throw "Packaged checks skipped: $skipped" }
-          foreach ($name in 'PortableDataBinding', 'RenamedStandaloneGoStdio', 'DirectStdioNegotiatesWithoutProtocolFlag') {
-            if ("TestExistingRustBridge$name" -notin $passed) { throw "Missing packaged check: $name" }
-          }
-          Write-Host "Packaged Bridge checks passed: $($passed.Count)"
       - uses: ./.github/actions/agent-team
         if: inputs.team
       - uses: ./.github/actions/buzz

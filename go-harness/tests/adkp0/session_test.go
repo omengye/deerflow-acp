@@ -2,26 +2,20 @@
 package adkp0
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 
-	"github.com/glebarez/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	"google.golang.org/adk/v2/session"
-	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/session/sessiontestsuite"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
+	_ "modernc.org/sqlite"
 )
 
 // Open a new connection pool on every call, including when reopening a file.
-// Sharing a gorm.DB with the official service lets the test close it explicitly.
-func openSessionDB(t *testing.T, path string) session.Service {
+func openPool(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := db.DB()
+	pool, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,11 +25,13 @@ func openSessionDB(t *testing.T, path string) session.Service {
 			t.Error(err)
 		}
 	})
-	service, err := database.NewSessionServiceFromDB(db)
+	return pool
+}
+
+func openSessionDB(t *testing.T, path string) session.Service {
+	t.Helper()
+	service, err := sessiondb.New(openPool(t, path))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := database.AutoMigrate(service); err != nil {
 		t.Fatal(err)
 	}
 	return service

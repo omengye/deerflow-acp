@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
 
@@ -53,7 +54,7 @@ func (t *userQuestionTool) InvokableRun(ctx context.Context, raw string, _ ...to
 	if err := ctx.Err(); err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}
-	request, err := decodeUserQuestions(raw, t.request.Session.ID, t.request.RunID, compose.GetToolCallID(ctx))
+	request, err := decodeUserQuestions(raw, t.request.Session.ID, t.request.RunID, interaction.ToolCallID(ctx, compose.GetToolCallID))
 	if err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}

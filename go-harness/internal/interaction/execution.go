@@ -19,6 +19,9 @@ type PermissionResume struct {
 	IntentID      string
 	IntentVersion int64
 	GrantID       string
+	// Decision is the host's proposed answer for ADK. It never authorizes
+	// execution: the broker still validates the actual call and grant.
+	Decision harness.PermissionDecision `json:"-"`
 }
 
 // ResolvePermission is read-only. The runtime event callback must consume the

@@ -14,13 +14,16 @@ import (
 )
 
 type checkpointWrite struct {
-	Data   []byte
-	Delete bool
+	Data    []byte
+	Delete  bool
+	targets []string
 }
 type attemptState struct {
 	mu                    sync.Mutex
 	scope                 TaskScope
 	writes                map[string]checkpointWrite
+	adkWorkDone           <-chan struct{}
+	adkClosed             bool
 	joined, ready, failed bool
 	cleanupErr            error
 	executionErr          error
@@ -310,6 +313,13 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt
 			returnErr = fmt.Errorf("background executor panic: %v", recovered)
 			result = nil
 		}
+		// executeADK seals normal returns when it selects a checkpoint.
+		// A panic or a failed Open must also fence callbacks before cleanup.
+		if v.attempt != nil && v.attempt.RunADK != nil {
+			state.mu.Lock()
+			state.adkClosed = true
+			state.mu.Unlock()
+		}
 		if stopMonitor != nil {
 			if monitorErr := stopMonitor(); monitorErr != nil {
 				returnErr = errors.Join(returnErr, monitorErr)
@@ -364,19 +374,27 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt
 		if v.attempt == nil || v.attempt.JoinAndClose == nil {
 			return nil, errors.New("background: attempt factory must provide cleanup ownership")
 		}
-		if b.ExecutorKey == ds.ExecutorKey && (v.attempt.Agent == nil || v.attempt.Agent.Name(ctx) != b.AgentVersion) {
+		if v.attempt.RunADK != nil {
+			if b.ExecutorKey != ds.ExecutorKey || task.Spec.ExecutorKey != ds.ExecutorKey || v.attempt.Agent != nil {
+				return nil, harness.ErrInvalidInput
+			}
+		} else if b.ExecutorKey == ds.ExecutorKey && (v.attempt.Agent == nil || v.attempt.Agent.Name(ctx) != b.AgentVersion) {
 			return nil, errors.New("background: rebuilt agent name does not match durable registration")
 		}
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	runtime, stopControls := observeRuntimeControls(ctx, runtime, v.attempt)
-	defer stopControls()
-	if release, ok := ctx.Value(resourceAdmissionKey{}).(func()); ok {
-		release()
+	if v.attempt != nil && v.attempt.RunADK != nil {
+		result, returnErr = e.executeADK(ctx, task, runtime, v)
+	} else {
+		runtime, stopControls := observeRuntimeControls(ctx, runtime, v.attempt)
+		defer stopControls()
+		if release, ok := ctx.Value(resourceAdmissionKey{}).(func()); ok {
+			release()
+		}
+		result, returnErr = e.inner.Execute(ctx, task, runtime)
 	}
-	result, returnErr = e.inner.Execute(ctx, task, runtime)
 	if returnErr == nil && v.attempt != nil && v.attempt.StructuredReport && result != nil && result.Status == bt.StatusCompleted && result.Error == "" {
 		result.Data = []byte(harness.FormatDelegationReport(string(result.Data)))
 	}

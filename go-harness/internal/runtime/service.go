@@ -632,7 +632,10 @@ func cancellationOnly(err error) bool {
 	if persistence, ok := err.(interface{ PersistenceFailure() bool }); ok && persistence.PersistenceFailure() {
 		return false
 	}
-	if err == context.Canceled {
+	// A transport may return context.Cause(ctx) instead of ctx.Err().
+	// Only an explicit session stop is equivalent. Keep disconnects and
+	// independent errors in a join visible to the caller.
+	if err == context.Canceled || err == session.ErrExplicitCancel {
 		return true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {

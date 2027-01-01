@@ -145,6 +145,9 @@ func (s *Store) discardUnstartedSession(ctx context.Context, id string) error {
 	if used {
 		return harness.ErrBusy
 	}
+	if err = deleteNativeSessionsTx(ctx, tx, id); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM harness_session_configs WHERE session_id=?`, id); err != nil {
 		return err
 	}

@@ -1,40 +1,51 @@
-# Run both suites even when the native path fails. Neither a skipped test nor a
-# passing host fixture can make a failed native gate green.
+# Production-adapter acceptance is the default. -Native is a separate,
+# strict upstream diagnostic and never changes a failure into a pass.
+[CmdletBinding()]
+param([switch] $Native, [switch] $Race)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $previousMode = $env:ADK_P0_NATIVE_ONLY
-$previousWork = $env:GOWORK
-$bad = $false
+$required = @(
+    'TestCrashConfirmation/success'
+    'TestCrashConfirmation/missing_receipt'
+    'TestMCPReopen/replace_endpoint'
+    'TestMCPReopen/new_client_generation'
+    'TestMCPReopen/changed_schema'
+    'TestProviderResponsesOpaqueHistorySQLite/round_trip'
+    foreach ($case in 'combined', 'partial', 'repeat') {
+        "TestMixed/$case/pending"
+        "TestMixed/$case/no_result"
+    }
+    foreach ($api in 'chat_completions', 'responses') {
+        "TestProviderSSE/$api/missing_terminal"
+        "TestProviderSSE/$api/duplicate_key"
+        "TestProviderSSEBatch/$api/duplicate_key"
+    }
+)
+$groups = @('TestAppendEventFailure', 'TestSQLiteSessionConformance',
+    'TestCrashConfirmation', 'TestMCPReopen', 'TestMixed',
+    'TestProviderResponsesOpaqueHistorySQLite', 'TestProviderSSE', 'TestProviderSSEBatch')
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    $env:GOWORK = 'off'
-    foreach ($mode in 'native', 'comparison') {
-        $env:ADK_P0_NATIVE_ONLY = if ($mode -eq 'native') { '1' } else { '0' }
-        $events = go test -mod=readonly -count=1 -timeout=5m -json ./... |
-            ForEach-Object { $_ | ConvertFrom-Json }
-        $status = $LASTEXITCODE
-        $passed = @($events | Where-Object { $_.Action -eq 'pass' -and $_.Test -and $_.Test -notlike '*/*' })
-        $failed = @($events | Where-Object { $_.Action -eq 'fail' -and $_.Test } | ForEach-Object Test)
-        $skipped = @($events | Where-Object { $_.Action -eq 'skip' -and $_.Test })
-        $gaps = foreach ($test in $failed) {
-            if (-not ($failed -like "$test/*")) { $test }
-        }
-        Write-Host "[$mode] passed groups=$($passed.Count) failed cases=$(@($gaps).Count) skips=$($skipped.Count) exit=$status"
-        foreach ($test in $gaps) {
-            Write-Host "  FAIL $test"
-            $events | Where-Object { $_.Test -eq $test -and $_.Output -match 'GAP:|external effects=' } |
-                ForEach-Object { Write-Host "    $($_.Output.Trim())" }
-        }
-        if ($status -or $failed.Count -or $skipped.Count -or $passed.Count -lt 8) {
-            $bad = $true
-            if (-not $failed.Count -or $mode -eq 'comparison') {
-                $events | Where-Object Output | ForEach-Object { Write-Host $_.Output -NoNewline }
-            }
-        }
+    $mode = if ($Native) { 'native' } else { 'adapted' }
+    $env:ADK_P0_NATIVE_ONLY = if ($Native) { '1' } else { '0' }
+    $flags = @('-mod=readonly', '-count=1', '-timeout=10m', '-json')
+    if ($Race) { $flags += '-race' }
+    $events = go test @flags . | ForEach-Object { $_ | ConvertFrom-Json }
+    $status = $LASTEXITCODE
+    $passed = @($events | Where-Object Action -eq 'pass' | ForEach-Object Test)
+    $skipped = @($events | Where-Object Action -eq 'skip' | ForEach-Object Test)
+    $missing = @($required | Where-Object { $_ -cnotin $passed })
+    $missingGroups = @($groups | Where-Object { $_ -cnotin $passed })
+    Write-Host "[$mode] cases=$($required.Count - $missing.Count)/$($required.Count) groups=$($groups.Count - $missingGroups.Count)/$($groups.Count) skips=$($skipped.Count) exit=$status"
+    if ($status -or $missing.Count -or $missingGroups.Count -or $skipped.Count) {
+        $missing | ForEach-Object { Write-Host "  NOT PASSED $_" }
+        $events | Where-Object { $_.Output -and ($_.Output -match 'GAP:|external effects=|--- FAIL:|panic:' -or -not $Native) } |
+            ForEach-Object { Write-Host $_.Output -NoNewline }
+        exit 1
     }
 } finally {
     $env:ADK_P0_NATIVE_ONLY = $previousMode
-    $env:GOWORK = $previousWork
     Pop-Location
 }
-if ($bad) { exit 1 }

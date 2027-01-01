@@ -1,0 +1,94 @@
+package runtime
+
+import (
+	"database/sql"
+	"testing"
+)
+
+func TestInspectEngineMigrationReadOnlyLegacy(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.ExecContext(ctx, `
+CREATE TABLE harness_sessions(id TEXT PRIMARY KEY);
+CREATE TABLE harness_runs(id TEXT PRIMARY KEY,session_id TEXT,status TEXT);
+CREATE TABLE harness_executions(run_id TEXT PRIMARY KEY,status TEXT);
+CREATE TABLE eino_background_tasks(id TEXT PRIMARY KEY,status TEXT,lease_expires_at INTEGER);
+CREATE TABLE eino_task_notifications(id TEXT PRIMARY KEY);
+CREATE TABLE harness_background_inbox(handled INTEGER);
+INSERT INTO harness_sessions VALUES('legacy');
+INSERT INTO harness_runs VALUES('old','legacy','completed'),('new','legacy','waiting_input');
+INSERT INTO harness_executions VALUES('old','completed'),('new','waiting_input');
+INSERT INTO eino_background_tasks VALUES('one','canceled',0),('two','unrecognized',0),('three','completed',123);
+INSERT INTO eino_task_notifications VALUES('pending');
+INSERT INTO harness_background_inbox VALUES(0),(1);
+PRAGMA query_only=ON;`); err != nil {
+		t.Fatal(err)
+	}
+	r, err := InspectEngineMigration(ctx, db)
+	if err != nil || r.BindingVersion != 0 || r.EinoSessions != 1 || r.LegacyRuns != 2 || r.OpenLegacyRuns != 1 || r.OpenLegacyExecutions != 1 || r.LegacyTasks != 3 || r.OpenLegacyTasks != 2 || r.PendingNotifications != 1 || r.UnhandledInbox != 1 || r.CanRetireEino || !r.CanUseEinoOnly {
+		t.Fatalf("inventory=%+v err=%v", r, err)
+	}
+	var changed bool
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('sessions','harness_session_engines','harness_node_meta'))`).Scan(&changed); err != nil || changed {
+		t.Fatal("inspection changed the source schema", err)
+	}
+}
+
+func TestInspectEngineMigrationGate(t *testing.T) {
+	ctx, db, s, x := branchFixture(t)
+	branchTurn(t, ctx, db, s, x, "original")
+	before, err := s.ConversationTurns(ctx, "owner", x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableADK(t, s.Store)
+	inspect := func() EngineMigrationReport {
+		t.Helper()
+		r, err := s.Store.InspectEngineMigration(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := inspect(); !r.CanUseEinoOnly || r.CanRetireEino || r.OpenLegacyRuns != 0 || r.LegacyRuns != 1 {
+		t.Fatal(r)
+	}
+	if _, err = s.MigrateConversationToADK(ctx, "owner", x.ID, before.HeadEventID); err != nil {
+		t.Fatal(err)
+	}
+	if r := inspect(); r.CanUseEinoOnly || !r.CanRetireEino || r.RollbackCandidates != 1 || r.ImportedSessions != 1 || r.ADKGenerations != 1 || r.ADKSessions != 1 || r.EinoSessions != 0 {
+		t.Fatal(r)
+	}
+	run := engineRun(t, s.Store, x)
+	if r := inspect(); r.RollbackCandidates != 0 || r.CanUseEinoOnly {
+		t.Fatalf("new admission must prevent a silent rollback: %+v", r)
+	}
+	if _, err = s.Store.db.ExecContext(ctx, "DELETE FROM harness_run_engines WHERE run_id=?", run); err != nil {
+		t.Fatal(err)
+	}
+	if r := inspect(); r.InvalidBindings == 0 || r.CanRetireEino || r.CanUseEinoOnly {
+		t.Fatal(r)
+	}
+}
+
+func TestInspectEngineMigrationRejectsUnknownSchema(t *testing.T) {
+	s, _ := newSessionTestStore(t)
+	ctx := t.Context()
+	for _, q := range []string{
+		"UPDATE harness_node_meta SET value='3' WHERE key='session_engines_version'",
+		"DELETE FROM harness_node_meta WHERE key='session_engines_version'",
+		"INSERT INTO eino_schema_migrations VALUES(2)",
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := s.InspectEngineMigration(ctx); err == nil || r.CanRetireEino || r.CanUseEinoOnly {
+			t.Fatalf("unsupported schema was allowed: %+v %v", r, err)
+		}
+	}
+}

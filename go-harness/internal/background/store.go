@@ -292,10 +292,17 @@ func (s *Service) CheckEffectTx(ctx context.Context, tx *sql.Tx, scope TaskScope
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.ready {
+	if state.ready || state.adkClosed {
 		return bt.ErrLeaseLost
 	}
-	return nil
+	// Cleanup uses uncancelled contexts for durable receipts. These must
+	// never re-enable model/tool dispatch after drain or lease revocation.
+	select {
+	case <-state.adkWorkDone:
+		return bt.ErrLeaseLost
+	default:
+		return nil
+	}
 }
 
 func (s *Service) checkChildTx(ctx context.Context, tx *sql.Tx, scope TaskScope, allowStopping bool) error {

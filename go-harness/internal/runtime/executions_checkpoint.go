@@ -180,6 +180,9 @@ func (s *Store) SuspendExecutionTx(ctx context.Context, tx *sql.Tx, lease Execut
 	if err != nil {
 		return row.State, err
 	}
+	if err = checkRunEngineTx(ctx, tx, row.State.SessionID, row.State.RunID); err != nil {
+		return row.State, err
+	}
 	if cp.ID != "harness/turn/v1/"+row.State.RunID || len(cp.Data) == 0 {
 		return row.State, fmt.Errorf("%w: invalid staged execution checkpoint identity or data", harness.ErrCheckpointInvalid)
 	}
@@ -262,6 +265,9 @@ func validateExecutionManifest(ctx context.Context, tx *sql.Tx, row executionRow
 	m := row.Manifest
 	if m == nil {
 		return harness.ErrExecutionCheckpointMissing
+	}
+	if err := checkRunEngineTx(ctx, tx, row.State.SessionID, row.State.RunID); err != nil {
+		return err
 	}
 	if (m.Version != 1 && m.Version != 2) || m.Version == 1 && len(m.TaskWaits) > 0 || m.SessionID != row.State.SessionID || m.RunID != row.State.RunID || m.InputID != row.State.InputID || m.SourceKind != row.SourceKind || m.SourceSHA != row.SourceSHA || m.CheckpointID != "harness/turn/v1/"+row.State.RunID || m.ConfigSHA != executionConfigDigest(row.Config) || m.InputSHA != row.InputDigest {
 		return fmt.Errorf("%w: mismatched checkpoint manifest", harness.ErrExecutionUnresumable)

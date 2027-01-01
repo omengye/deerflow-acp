@@ -72,10 +72,13 @@ func skillReviewRequestFailure(stage string, err error) *harness.SkillValidation
 }
 
 func skillReviewHTTPStatus(err error) int {
+	var status interface{ HTTPStatusCode() int }
 	var openAI *openai.APIError
 	var request *openaisdk.RequestError
 	var streamAPI *openaisdk.APIError
 	switch {
+	case errors.As(err, &status):
+		return status.HTTPStatusCode()
 	case errors.As(err, &openAI):
 		return openAI.HTTPStatusCode
 	case errors.As(err, &request):

@@ -27,6 +27,11 @@ func (s *BackgroundInteractionStore) TransitionTx(ctx context.Context, tx *sql.T
 		return err
 	}
 	if before.Status == bt.StatusRunning && after.Status != bt.StatusRunning {
+		if after.Status == bt.StatusCompleted {
+			if err := stageADKBackgroundRoleTx(ctx, tx, scope); err != nil {
+				return err
+			}
+		}
 		publish := after.Status == bt.StatusCompleted || after.Status == bt.StatusWaitingInput || after.Status == bt.StatusSuspended
 		if err := settleRoleContextsTx(ctx, tx, background.BudgetScope(scope), publish); err != nil {
 			return err

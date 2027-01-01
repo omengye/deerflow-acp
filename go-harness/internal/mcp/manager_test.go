@@ -102,7 +102,7 @@ func TestMCPProcessHelper(t *testing.T) {
 	s.AddReceivingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
 			record(method)
-			if method == "initialize" && os.Getenv("HARNESS_MCP_GATE") != "" {
+			if (method == "server/discover" || method == "initialize") && os.Getenv("HARNESS_MCP_GATE") != "" {
 				for {
 					if _, err := os.Stat(os.Getenv("HARNESS_MCP_GATE")); err == nil {
 						break

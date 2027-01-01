@@ -555,16 +555,30 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 		for _, ref := range state.Skills {
 			out.SkillNames = append(out.SkillNames, ref.Name)
 		}
-		out.SkillFactory = func(ctx context.Context, names []string) ([]adk.ChatModelAgentMiddleware, []tool.BaseTool, error) {
+		roleSnapshot := func(names []string) (*skills.Snapshot, error) {
 			child, err := snapshot.Subset(names)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			snapshotMu.Lock()
 			snapshots = append(snapshots, child)
 			snapshotMu.Unlock()
 			if len(child.Refs()) == 0 {
-				return nil, nil, nil
+				return nil, nil
+			}
+			return child, nil
+		}
+		out.RoleSkillTool = func(names []string) (tool.BaseTool, error) {
+			child, err := roleSnapshot(names)
+			if err != nil || child == nil {
+				return nil, err
+			}
+			return child.ReadFileTool(), nil
+		}
+		out.SkillFactory = func(ctx context.Context, names []string) ([]adk.ChatModelAgentMiddleware, []tool.BaseTool, error) {
+			child, err := roleSnapshot(names)
+			if err != nil || child == nil {
+				return nil, nil, err
 			}
 			handler, err := einoskill.NewMiddleware(ctx, &einoskill.Config{Backend: child, BuildContent: child.BuildContent})
 			if err != nil {

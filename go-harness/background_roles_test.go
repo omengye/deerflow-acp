@@ -15,6 +15,12 @@ import (
 )
 
 func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
+	runSharedRoleLimits(t, EngineEino)
+}
+func TestBuiltinEngineSharedRoleLimits(t *testing.T) {
+	runSharedRoleLimits(t, EngineADK)
+}
+func runSharedRoleLimits(t *testing.T, engine string) {
 	for _, limit := range []int{1, 2} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			var childCalls, active, peak atomic.Int32
@@ -27,6 +33,7 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 					Model    string                  `json:"model"`
 					Stream   bool                    `json:"stream"`
 					Messages []struct{ Role string } `json:"messages"`
+					Tools    []struct{ Function struct{ Name string } }
 				}
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					t.Error(err)
@@ -36,6 +43,9 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 				message := map[string]any{"role": "assistant", "content": "done"}
 				finish := "stop"
 				if request.Model == "child" {
+					if engine == EngineADK && len(request.Tools) != 0 {
+						t.Error("explicitly tool-free role inherited sibling or parent tools")
+					}
 					childCalls.Add(1)
 					n := active.Add(1)
 					defer active.Add(-1)
@@ -48,6 +58,16 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 						return
 					}
 				} else {
+					if engine == EngineADK {
+						var task, background bool
+						for _, t := range request.Tools {
+							task = task || t.Function.Name == "task"
+							background = background || t.Function.Name == "background_agent"
+						}
+						if !task || !background {
+							t.Errorf("missing task=%t background=%t", !task, !background)
+						}
+					}
 					hasTool := false
 					for _, m := range request.Messages {
 						hasTool = hasTool || m.Role == "tool"
@@ -81,6 +101,7 @@ func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
 				ModelRoutes:       map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", BaseURL: provider.URL + "/v1", APIKey: "fixture"}},
 				Subagents:         &harness.SubagentsConfig{MaxConcurrent: &limit, CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "work", SystemPrompt: "Complete the delegated task", Model: "child", Tools: []string{}}}},
 			}
+			cfg.NewSessionEngine = engine
 			client, err := Open(ctx, cfg)
 			if err != nil {
 				unblock()

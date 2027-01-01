@@ -15,6 +15,12 @@ import (
 )
 
 func TestACPForegroundSteeringAfterToolApproval(t *testing.T) {
+	runForegroundSteeringAfterApproval(t, EngineEino)
+}
+func TestBuiltinEngineSteeringAfterApproval(t *testing.T) {
+	runForegroundSteeringAfterApproval(t, EngineADK)
+}
+func runForegroundSteeringAfterApproval(t *testing.T, engine string) {
 	const promptID = "desktop-prompt-1"
 	const correction = "Report only the contents of approved.txt."
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -64,7 +70,7 @@ func TestACPForegroundSteeringAfterToolApproval(t *testing.T) {
 	}))
 	t.Cleanup(provider.Close)
 	limits := harness.BudgetLimits{MaxModelCalls: 4, MaxToolCalls: 4, MaxTokens: 100000}
-	client, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", Budget: &limits,
+	client, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture"),
 		APIKey:            "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeAsk})
 	if err != nil {

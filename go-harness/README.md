@@ -1,6 +1,11 @@
 # DeerFlow Go harness
 
-This module is the Go/Eino implementation on `codex/eino-harness-acp-refactor`.
+The built-in runtime supports a staged migration from Eino to Google ADK Go.
+Use `--new-session-engine=adk` or `DEERFLOW_NEW_SESSION_ENGINE=adk` with an
+isolated data directory to exercise the ADK path. Existing sessions retain
+their recorded engine. The default for new sessions remains Eino while
+durable workers and role workflows are being migrated. Read the
+[rollout and verification guide](tests/adkp0/rollout.md) before switching data.
 It is under active development. The complete V1 scope and acceptance gates are
 tracked in [the implementation plan](../docs/eino-subagents-skill-evolution-plan.md)
 and [implementation status](../docs/eino-subagents-skill-evolution-status.md).
@@ -13,14 +18,14 @@ class paths. See [native tool configuration and limits](../docs/go-native-tools.
 
 ## Build and start
 
-Use `GOTOOLCHAIN=go1.26.8` to select the tested toolchain explicitly, including
+Use `GOTOOLCHAIN=go1.26.12` to select the tested toolchain explicitly, including
 when the system Go version is newer. The module requires Go 1.26 because the
 pinned pure Go SQLite driver requires it. No system Go installation or global
 Go environment setting needs to be changed.
 
 ```powershell
 cd go-harness
-$env:GOTOOLCHAIN = "go1.26.8"
+$env:GOTOOLCHAIN = "go1.26.12"
 go build -p=2 -o bin/deerflow-acp-go.exe ./cmd/deerflow-acp-go
 $env:DEERFLOW_MODEL = "your-model-id"
 $env:DEERFLOW_MODEL_API_KEY = "your-api-key"

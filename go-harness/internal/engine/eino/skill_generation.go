@@ -39,7 +39,7 @@ func NewSkillCandidateGenerator(ctx context.Context, cfg skillmaintenance.Genera
 	if cfg.Timeout < time.Second || cfg.Timeout > 5*time.Minute || cfg.MaxInputBytes < 1024 || cfg.MaxInputBytes > 2<<20 || cfg.MaxOutputTokens < 128 || cfg.MaxOutputTokens > 32768 {
 		return nil, skillReviewError("invalid skill generation limits")
 	}
-	chat, err := newModel(ctx, Config{ProviderOwnsKey: cfg.Route.ProviderOwnsKey, API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, Model: cfg.Route.Model, BaseURL: cfg.Route.BaseURL, APIKey: cfg.Route.APIKey, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model)
+	chat, err := newMaintenanceText(ctx, cfg.Route, nil)
 	if err != nil {
 		return nil, skillReviewError("cannot construct configured generation model")
 	}

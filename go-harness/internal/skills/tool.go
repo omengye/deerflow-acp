@@ -23,6 +23,10 @@ type readFileTool struct {
 	snapshot *Snapshot
 }
 
+// SkillSnapshot exposes the same immutable, role-scoped source to engine
+// adapters. Its lifetime remains owned by the extension that issued this tool.
+func (t *readFileTool) SkillSnapshot() *Snapshot { return t.snapshot }
+
 func (t *readFileTool) Info(context.Context) (*schema.ToolInfo, error) {
 	return &schema.ToolInfo{
 		Name: "read_skill_file", Desc: "Read a UTF-8 support file from an authorized immutable skill snapshot. Use the skill name and a relative path such as references/guide.md. skill:// references are virtual; they cannot be opened with workspace or shell tools. This tool never writes or executes files.",

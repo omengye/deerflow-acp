@@ -1,0 +1,293 @@
+// Package hosttools adapts a single attempt's existing host tools and MCP lease
+// to ADK. The extension factory owns their resources and cleanup. This is the
+// only bridge where ADK needs the legacy tool interfaces.
+package hosttools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	legacy "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
+	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
+	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
+	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+)
+
+type Config struct {
+	Request                harness.RunRequest
+	Tools                  []legacy.BaseTool
+	MCP                    *mcp.Lease
+	MCPExposure, MCPOrigin string
+	MCPHostRestore         bool
+	Policy                 harness.ToolPolicy
+	PermissionMode         harness.PermissionMode
+	PermissionRules        harness.PermissionRuleSet
+	Permission             harness.PermissionHandler
+	Secrets                *secrets.Vault
+	ToolImageImporter      harness.ToolImageImporter
+	ToolOutputStore        harness.ToolOutputStore
+	// Delegated attempts must get fresh background capabilities from the role
+	// factory. Never pass the parent's task-management closures to a child.
+	Delegated bool
+	RoleTools []legacy.BaseTool
+}
+
+type Set struct {
+	Tools    []tool.Tool
+	Toolsets []tool.Toolset
+	cfg      Config
+	guard    *guard.Guard
+	local    map[string]*entry
+	remote   *directory
+	refresh  sync.Map // agent.Context -> refreshGrant, only for the actual dispatch
+}
+
+type entry struct {
+	item             tool.Tool
+	trusted          bool
+	base             legacy.BaseTool
+	card             mcp.CatalogTool
+	source           guard.Source
+	mu               sync.Mutex
+	pinnedConnection string
+}
+
+func New(ctx context.Context, c Config) (*Set, error) {
+	if err := c.Policy.Validate(); err != nil {
+		return nil, err
+	}
+	if c.Request.RoleTools != nil {
+		if err := c.Request.RoleTools.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.PermissionRules.Validate(); err != nil {
+		return nil, err
+	}
+	if err := c.PermissionMode.Validate(); err != nil {
+		return nil, err
+	}
+	s := &Set{cfg: c, local: make(map[string]*entry)}
+	for _, group := range []struct {
+		tools []legacy.BaseTool
+		owned bool
+	}{{c.Tools, false}, {c.RoleTools, true}} {
+		for _, t := range group.tools {
+			if t == nil {
+				return nil, harness.ErrInvalidInput
+			}
+			info, err := t.Info(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if info == nil || info.Name == "" {
+				return nil, harness.ErrInvalidInput
+			}
+			name := info.Name
+			trusted := toolidentity.IsBuiltin(t, name)
+			if c.Delegated && !childTool(name, group.owned) {
+				continue
+			}
+			if name == "read_skill_file" && trusted && s.allows("skill", true, "", "") {
+				if src, ok := t.(interface{ SkillSnapshot() *skills.Snapshot }); ok {
+					if err := s.addSkills(ctx, src.SkillSnapshot()); err != nil {
+						return nil, err
+					}
+				}
+			}
+			var server, original string
+			if origin, ok := t.(originProvider); ok {
+				server, original = origin.MCPOrigin()
+				if server == "" || original == "" || c.MCPOrigin == "" || trusted {
+					return nil, harness.ErrResourcesWaiting
+				}
+			}
+			if !s.allows(name, trusted, server, original) {
+				continue
+			}
+			if s.local[name] != nil || name == "mcp_discover" || name == "tool_search" || name == "skill" || name == "load_skill" || name == "load_skill_resource" || name == "list_skills" {
+				return nil, fmt.Errorf("%w: duplicate or reserved tool %q", harness.ErrInvalidInput, name)
+			}
+			switch t.(type) {
+			case legacy.InvokableTool, legacy.EnhancedInvokableTool:
+			default:
+				return nil, fmt.Errorf("%w: unsupported tool %q", harness.ErrInvalidInput, name)
+			}
+			e := &entry{base: t, trusted: trusted}
+			if err := s.adapt(e, info); err != nil {
+				return nil, err
+			}
+			if server != "" {
+				def, err := guard.Definition(e.item)
+				if err != nil {
+					return nil, err
+				}
+				e.source = guard.Source{Server: server, Original: original, Binding: c.MCPOrigin, Generation: c.MCPOrigin, Definition: def}
+			}
+			s.local[name] = e
+			s.Tools = append(s.Tools, e.item)
+		}
+	}
+	if c.ToolOutputStore != nil && s.local["read_tool_output"] == nil && s.allows("read_tool_output", true, "", "") {
+		reader, err := tools.ReadToolOutputTool(c.ToolOutputStore, c.Request.Session)
+		if err != nil {
+			return nil, err
+		}
+		info, err := reader.Info(ctx)
+		if err != nil {
+			return nil, err
+		}
+		e := &entry{trusted: true, base: reader}
+		if err = s.adapt(e, info); err != nil {
+			return nil, err
+		}
+		s.local[info.Name] = e
+		s.Tools = append(s.Tools, e.item)
+	}
+	if c.MCP != nil {
+		if err := c.MCP.Check(); err != nil {
+			return nil, err
+		}
+		s.remote = &directory{set: s, selected: map[string]bool{}, entries: map[string]*entry{}}
+		s.Toolsets = append(s.Toolsets, s.remote)
+	}
+	return s, nil
+}
+
+// Bind must run before the Runner starts. A raw FunctionTool.Run, including a
+// direct invocation carrying a forged ADK ToolConfirmation, has no claim.
+func (s *Set) Bind(g *guard.Guard) { s.guard = g }
+
+func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
+	in, err := info.ParamsOneOf.ToJSONSchema()
+	if err != nil {
+		return err
+	}
+	params := &jsonschema.Schema{Type: "object"}
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, params); err != nil {
+			return fmt.Errorf("host tool %s: %w", info.Name, err)
+		}
+	}
+	name := info.Name
+	wait := e.durableWait(name)
+	e.item, err = functiontool.New(functiontool.Config{Name: name, Description: info.Desc, InputSchema: params, IsLongRunning: wait},
+		func(ctx agent.Context, _ map[string]any) (map[string]any, error) {
+			req, err := s.guard.Claim(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			if req.ID == "" || req.TrustedBuiltin != e.trusted || req.MCPServer != e.source.Server || req.MCPTool != e.source.Original {
+				return nil, harness.ErrPermissionDenied
+			}
+			dispatch, err := s.refreshContext(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			hostCtx := interaction.WithToolCallID(dispatch, req.ToolCallID)
+			if s.cfg.Delegated || s.cfg.Request.Session.TeamControlled() || s.readOnly() {
+				hostCtx = secrets.Disallow(hostCtx)
+			} else {
+				hostCtx = secrets.WithVault(hostCtx, s.cfg.Secrets)
+				if req.CredentialScope != nil {
+					fields, err := secrets.ApprovalFields(req)
+					if err != nil {
+						return nil, err
+					}
+					hostCtx = secrets.WithScopedCredentialGrant(hostCtx, secrets.CredentialScope(*req.CredentialScope), fields)
+				}
+			}
+			if e.card.Name != "" {
+				if err := s.remote.check(e); err != nil {
+					return nil, err
+				}
+			}
+			if name == "tool_search" || name == "mcp_discover" {
+				return s.remote.search(hostCtx, req)
+			}
+			args, err := s.dispatchArguments(hostCtx, req)
+			if err != nil {
+				return nil, err
+			}
+			if args != string(req.Arguments) {
+				hostCtx = secrets.WithPlaceholderUsed(hostCtx)
+			}
+			if e.trusted && name == "skill_edit" {
+				hostCtx = interaction.WithConfirmedCall(hostCtx, name, args)
+			}
+			switch t := e.base.(type) {
+			case legacy.InvokableTool:
+				output, err := t.InvokableRun(hostCtx, args)
+				if wait {
+					return s.waitResult(ctx, output, err)
+				}
+				if err != nil {
+					if output != "" {
+						if recordErr := s.guard.RecordResult(ctx, []harness.Content{{Type: "text", Text: secrets.MaskOutput(output)}}); recordErr != nil {
+							return nil, recordErr
+						}
+					}
+					return nil, maskedError(err)
+				}
+				return s.textResult(ctx, req, output)
+			case legacy.EnhancedInvokableTool:
+				result, err := t.InvokableRun(hostCtx, &schema.ToolArgument{Text: args})
+				if err != nil {
+					return nil, maskedError(err)
+				}
+				return s.enhancedResult(ctx, req, result)
+			}
+			return nil, harness.ErrPermissionDenied
+		})
+	if err != nil {
+		return fmt.Errorf("host tool %s: %w", name, err)
+	}
+	return nil
+}
+
+func maskedError(err error) error {
+	if clean := secrets.MaskOutput(err.Error()); clean != err.Error() {
+		return fmt.Errorf("%s", clean)
+	}
+	return err
+}
+
+func (s *Set) lookup(name string) (*entry, error) {
+	if e := s.local[name]; e != nil {
+		return e, nil
+	}
+	if s.remote != nil {
+		return s.remote.lookup(name)
+	}
+	return nil, harness.ErrPermissionDenied
+}
+
+func (s *Set) Source(_ agent.ReadonlyContext, name string) (guard.Source, error) {
+	e, err := s.lookup(name)
+	if err != nil {
+		return guard.Source{}, err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	src := e.source
+	if e.pinnedConnection != "" {
+		src.Connection = e.pinnedConnection
+	}
+	return src, nil
+}

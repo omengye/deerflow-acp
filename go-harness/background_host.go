@@ -44,6 +44,7 @@ type backgroundHost struct {
 	store               *sqlite.Store
 	runtime             *hr.Service
 	engine              *einoengine.Engine
+	router              *builtinRouter
 	assets              *assets.Store
 	mcp                 *mcp.Manager
 	specs               *hr.BackgroundExecutionStore
@@ -520,6 +521,15 @@ func (h *backgroundHost) Open(ctx context.Context, scope background.TaskScope) (
 	}
 	hooks := broker.Hooks()
 	ctx = interaction.WithExecutionHooks(ctx, hooks)
+	binding, err := h.runtime.Store.RunEngine(ctx, req.RunID)
+	if err != nil {
+		cancel()
+		finishResources()
+		return nil, err
+	}
+	if binding.Engine == EngineADK {
+		return h.adkWorker(ctx, cancel, finishResources, resourceAttempt, scope, req, spec, broker)
+	}
 	var prepared *einoengine.PreparedAttempt
 	if spec.Role != nil {
 		engine := h.engine

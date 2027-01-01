@@ -1,0 +1,194 @@
+package googleadk
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
+)
+
+// RunRole isolates the foreground role's state and plugins. AgentTool inherits
+// the parent's plugins, which are bound to a different native session, model
+// budget and approval scope. Only the host ledger is shared across siblings.
+func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest, in agents.Invocation, prompt string, a Attempt, emit harness.EventHandler, acquire func(context.Context, string) (func(), error)) (answer string, err error) {
+	scope, ok := budget.ScopeFromContext(ctx)
+	if !ok || scope.RootBudgetID != in.RootID || req.RootBudgetID != in.RootID || a.Tools == nil || in.ID == "" || in.Depth < 1 || in.Depth > 3 || (in.Depth == 1) != (in.ParentID == "") || acquire == nil {
+		return "", budget.ErrScope
+	}
+	ctx = secrets.Disallow(ctx)
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	defer func() {
+		if cause := context.Cause(ctx); cause != nil {
+			answer = ""
+			err = errors.Join(err, cause)
+		}
+	}()
+	// Keep the parent's dispatch fence without letting a child consume a
+	// correction addressed to the foreground agent or its background worker.
+	if feed, ok := interaction.Steering(ctx); ok {
+		ctx = interaction.WithSteering(ctx, interaction.SteeringFeed{Pending: feed.Pending})
+	}
+	if feed, ok := interaction.TaskSteering(ctx); ok {
+		ctx = interaction.WithTaskSteering(ctx, interaction.SteeringFeed{Pending: feed.Pending})
+	}
+	svc := session.InMemoryService()
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: b.AppName, UserID: b.UserID})
+	if err != nil {
+		return "", err
+	}
+	id := created.Session.ID()
+	cfg := llmagent.Config{Name: "worker", Tools: a.Tools.Tools, Toolsets: a.Tools.Toolsets, InstructionProvider: func(agent.ReadonlyContext) (string, error) { return a.Instruction, nil }, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: int32(a.OutputLimit)}}
+	if v := in.Spec.ModelSettings.Temperature; v != nil {
+		t := float32(*v)
+		cfg.GenerateContentConfig.Temperature = &t
+	}
+	provider.Media(&cfg, req.Session, e.Assets, a.Media)
+	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
+		return "", err
+	}
+	worker, err := llmagent.New(cfg)
+	if err != nil {
+		return "", err
+	}
+	report := func(c context.Context, event harness.RunEvent) error {
+		event.SessionID, event.RunID, event.AgentName = req.Session.ID, req.RunID, in.Spec.Name
+		return emit(c, event)
+	}
+	authorize := func(c context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+		// An extension whose name resembles a read tool does not inherit
+		// builtin provenance from an ancestor or a full-access session.
+		if in.Depth > 1 && (!p.TrustedBuiltin || !secrets.Disallowed(c)) {
+			return harness.RejectOnce, nil
+		}
+		return a.Tools.Authorize(c, p)
+	}
+	g, err := guard.New(guard.Config{AppName: b.AppName, UserID: b.UserID, NativeSessionID: id, SessionID: req.Session.ID, RunID: req.RunID, RoleID: in.ID, ConfigVersion: req.Session.ConfigVersion,
+		Sessions: svc, Receipts: e.Receipts, Emit: report, Authorize: authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source, Ledger: e.Ledger, Scope: scope, Metrics: a.Metrics,
+		Estimate: func(r *model.LLMRequest) (int64, int, error) { return estimate(r, a.OutputLimit) }})
+	if err != nil {
+		return "", err
+	}
+	a.Tools.Bind(g)
+	rc := runner.Config{AppName: b.AppName, Agent: worker, SessionService: svc}
+	slots, release, err := roleSlots(acquire, stop)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	rc.PluginConfig.Plugins = []*plugin.Plugin{slots, g.Plugin()}
+	r, err := runner.New(rc)
+	if err != nil {
+		return "", err
+	}
+	calls := in.Spec.MaxTurns
+	if calls <= 0 {
+		calls = a.MaxCalls
+	}
+	var text strings.Builder
+	for event, err := range r.Run(ctx, b.UserID, id, genai.NewContentFromText(prompt, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: calls}) {
+		if err != nil || g.Err() != nil {
+			return "", errors.Join(err, g.Err())
+		}
+		if event == nil || event.Partial {
+			continue
+		}
+		if event.ErrorCode != "" || len(event.LongRunningToolIDs) != 0 || event.Interrupted {
+			return "", harness.ErrExecutionUnresumable
+		}
+		if event.UsageMetadata != nil {
+			var out provider.Output
+			updates, err := out.Events(event)
+			if err != nil {
+				return "", err
+			}
+			for _, u := range updates {
+				if u.Kind == "usage" {
+					if err = report(ctx, u); err != nil {
+						return "", err
+					}
+				}
+			}
+		}
+		if event.Author == "worker" && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel {
+			text.Reset()
+			for _, p := range event.Content.Parts {
+				if p != nil && !p.Thought {
+					text.WriteString(p.Text)
+				}
+			}
+		}
+	}
+	if err = errors.Join(ctx.Err(), g.Err()); err != nil {
+		return "", err
+	}
+	if text.Len() == 0 {
+		return "", fmt.Errorf("%w: empty role answer", harness.ErrModelResponseInvalid)
+	}
+	return text.String(), nil
+}
+
+// Native ADK dispatches tools while consuming the terminal model event.
+// Release the model slot on that callback, before a task starts. Other
+// parallel tools retain their own references until their callbacks finish.
+func roleSlots(acquire func(context.Context, string) (func(), error), stop context.CancelCauseFunc) (*plugin.Plugin, func(), error) {
+	var active sync.Map
+	acquireSlot := func(ctx context.Context, key any, kind string) error {
+		done, err := acquire(ctx, kind)
+		if err == nil {
+			if _, used := active.LoadOrStore(key, done); !used {
+				return nil
+			}
+			done()
+			err = agents.ErrInvocationConflict
+		}
+		stop(err)
+		return err
+	}
+	release := func(key any) {
+		if done, ok := active.LoadAndDelete(key); ok {
+			done.(func())()
+		}
+	}
+	const modelKey = "model"
+	slots, err := plugin.New(plugin.Config{
+		Name: "deerflow_role_io",
+		BeforeModelCallback: func(c agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+			return nil, acquireSlot(c, modelKey, "model")
+		},
+		AfterModelCallback: func(_ agent.Context, r *model.LLMResponse, err error) (*model.LLMResponse, error) {
+			if err != nil || r == nil || !r.Partial {
+				release(modelKey)
+			}
+			return nil, nil
+		},
+		BeforeToolCallback: func(c agent.Context, item tool.Tool, _ map[string]any) (map[string]any, error) {
+			if item.Name() == "task" || item.Name() == "task_wait" {
+				return nil, nil
+			}
+			return nil, acquireSlot(c, c, "tool")
+		},
+		AfterToolCallback: func(c agent.Context, _ tool.Tool, _, _ map[string]any, _ error) (map[string]any, error) {
+			release(c)
+			return nil, nil
+		},
+	})
+	return slots, func() { active.Range(func(key, _ any) bool { release(key); return true }) }, err
+}
