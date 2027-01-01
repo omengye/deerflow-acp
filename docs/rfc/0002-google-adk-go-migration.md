@@ -208,7 +208,27 @@ go test -mod=readonly -count=1 -run '^TestSDKMCPDisconnectPreservesUncertainExte
 7. [持久归属](../../go-harness/internal/runtime/session_engines.go) 记录会话代次及每次执行的实际引擎。导入需核对会话头，支持可核验的首轮摘要、文本分块、已合并续写和完整工具调用对。无法投影的私有历史保留原归属。回退仅适用于没有新运行且双侧历史均未改变的导入。只读盘点不会认领任务。[离线转换命令](../../go-harness/cmd/deerflow-engine-migrate/main.go) 使用 SQLite Backup API 复制只读源库，按指定会话批量转换，核验归属、完整性和外键后才发布副本。支持从未继续执行的导入副本撤销。
 8. [进度判断](../../go-harness/internal/progress/progress.go) 复用原有宿主规则。ADK 在 BeforeModel 回调中按模型可见顺序处理工具结果，警告只加入当次模型请求，暂停时保存重复判定摘要。后台排空时再次检查租约，已经交还的尝试不能凭旧上下文发起新操作。
 
+### P3 多级委派和重连
+
+[原生委派诊断](../../go-harness/tests/adkp0/native_delegation_test.go) 用同一模型脚本分别验证一层和两层 `ModeTask`。在 v2.11.0 中，一级能重建 Runner 并恢复确认。二级由中层反复调用模型，达到 8 次上限，叶工具始终未执行。该版本的 [runChat](https://github.com/google/adk-go/blob/v2.11.0/agent/llmagent/llm_agent_wrapper.go#L576-L692) 会转发待完成的委派，[runTask](https://github.com/google/adk-go/blob/v2.11.0/agent/llmagent/llm_agent_wrapper.go#L693-L745) 处理 `finish_task`。当前独立 Runner 方案保留只读约束。只有在逐级委派、原生授权地址、作用域和账本可同时恢复后才能开放嵌套写入。
+
+[另一种原生组合](../../go-harness/tests/adkp0/longrunning_delegation_test.go)使用独立的 `ModeChat` 会话和长期运行工具，逐级交付结果。SQLite 重建后批准与拒绝均通过。已有 `continuation` 回调可在写入事件前拦截错误地址和重复回复。该测试由固定脚本提供可信的父子映射及返回值。生产环境尚需把各层原生调用、角色租约、授权路由和回执原子绑定，并验证取消、抢占和中途崩溃。继续沿用受限同步权限。
+
+[MCP 重连测试](../../go-harness/internal/engine/googleadk/hosttools/mcp_resume_test.go) 重新构建管理器和 Runner。工具搜索选择由 ADK 会话状态保存，校验调用和来源。重连需宿主允许，授权仅供当前确认使用。原生工具集回调防止临时恢复的工具或其同组工具在批准后重新出现在模型请求中。
+
+### P3 后台排空
+
+[模型等待恢复](../../go-harness/internal/engine/googleadk/drain.go)只适用于宿主管理器主动排空、流式 HTTP 尚未收到响应头、所有已派发工具有完成回执且没有待批准或等待项的后台任务。沿用原有角色租约和宿主事务，检查点增加模型输入摘要。重新授权并显式恢复时，使用同一 ADK 数据库会话和新的原生调用。通过 `BeforeRun` 绑定会话，向 `Runner.Run` 传入空指针，避免重复写入提示和重放工具。核对历史、契约和模型输入后才允许再次请求，原中断请求保守计入预算。已开始的响应流、未确认的外部效果、普通取消和持久化异常不走这条路径。
+
+### P4 桌面与旧库演练
+
+用临时工作区、Waku 13、真实 Rust Bridge 和 Go 服务端联测。本地模型和 MCP 测试服务可重现连接失败、审批撤销和速率限制。标准流程、命令审批、用户问答、429、旧 MCP 策略和 MCP 热更新均通过。工具参数中的附件偏移和读取长度可省略。宿主在授权后、命令派发前检查文档路径，拒绝越界操作时必须先写入未执行回执。MCP 发现阶段的连接失败与已经派发但结果未知的调用分开处理。仅在原绑定的桌面授权已明确撤销、原始确认和待执行回执匹配时，才关闭对应授权及回执。
+
+[旧库投影](../../go-harness/internal/runtime/session_import_adk.go)会识别 Eino 插入的技能和角色目录。仅去除来源为原始插入事件、角色为系统且元数据和格式均能核验的旧目录。技能需与条目摘要匹配，角色名必须合法且唯一。ADK 通过 `skilltoolset` 和工具声明提供当前可用目录。原有 MCP 工具信封只有在单个文本块无媒体、私有字段或冲突内容时才能直接转换。用户发送的同名文本原样保留。未知元数据、未配对的工具请求和不明确的轮次仍阻止导入。
+
 ### P5 仍需满足的条件
+
+[只读盘点](../../go-harness/internal/runtime/session_migration_report.go) 对双引擎共用的任务表进行全局检查。`openManagerTasks` 包括仍有租约或状态不明确的任务，`backgroundChildLeases` 检查宿主对子会话的占用，`pendingContinuations` 检查尚无处理依据的续跑。界面已读和自动续跑分别核对。任一项非零都会阻止退役。
 
 本轮[依赖检查](../../scripts/ci/check-adk-cutover.ps1)检测到 Eino 45 个包、Eino 扩展 3 个包、4 个模块要求以及本地替换。任务管理器、旧执行恢复、存量历史投影和部分工具接口仍依赖 Eino。需要在同步角色内暂停并跨重启恢复的委派、无安全检查点的后台排空，以及连接真实外部渠道的客户端和存量数据演练仍未达到全面替换条件。保留旧模块、补丁、数据表和对应测试。数据库盘点仅能判断特定库的状态，不能替代业务兼容验证。
 

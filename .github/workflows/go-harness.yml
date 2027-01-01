@@ -134,6 +134,12 @@ jobs:
         with:
           go-version: "1.26.12"
           cache-dependency-path: go-harness/go.sum
+      - name: Verify ADK recovery and offline migration under Race
+        if: matrix.suite == 'internal' || (matrix.suite == 'focused' && inputs.scope == 'daily')
+        run: |
+          ./tests/adkp0/verify.ps1 -Race
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go test -race -mod=readonly -count=1 -timeout=10m ./cmd/deerflow-engine-inspect ./cmd/deerflow-engine-migrate
       - name: Go race regression (serial bounded batches)
         run: |
           if ($env:RACE_SUITE -eq 'focused') {
