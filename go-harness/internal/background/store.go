@@ -292,7 +292,17 @@ func (s *Service) CheckEffectTx(ctx context.Context, tx *sql.Tx, scope TaskScope
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.ready || state.adkClosed {
+	if state.ready {
+		return bt.ErrLeaseLost
+	}
+	if state.adkClosed {
+		// The Runner immediately seals callbacks on return, before joining
+		// the monitor. A probe already waiting for SQL must still finish
+		// accounting. It has checked the durable leases and stop intent above
+		// and will check resource/policy ownership before committing.
+		if probe, ok := ctx.Value(budgetProbeKey{}).(TaskScope); ok && probe == scope {
+			return nil
+		}
 		return bt.ErrLeaseLost
 	}
 	// Cleanup uses uncancelled contexts for durable receipts. These must

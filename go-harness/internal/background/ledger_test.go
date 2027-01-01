@@ -237,6 +237,93 @@ func TestNativeHeartbeatAndBudgetClockCommitTogetherThroughCleanup(t *testing.T)
 	}
 }
 
+func TestBudgetProbeFinishesAfterRunnerSeals(t *testing.T) {
+	var state *attemptState
+	var seal atomic.Bool
+	work, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, ledger, adapter := realLedgerFixture(t, harness.BudgetLimits{}, func() time.Time {
+		// The ledger samples its clock inside the probe, after acquiring SQL
+		// but before the host checks ownership. Reproduce the Runner returning
+		// at exactly that boundary without racing a ticker or sleeping.
+		if seal.Swap(false) {
+			state.mu.Lock()
+			state.adkClosed = true
+			state.mu.Unlock()
+			cancel()
+		}
+		return time.Now()
+	}, nil)
+	task := submitFixture(t, s, submission("parent", "probe"))
+	_, ctx, attempt := claimFixture(t, s, task.ID)
+	state = attempt
+	state.adkWorkDone = work.Done()
+	if err := adapter.BeforeAttempt(ctx, state.scope); err != nil {
+		t.Fatal(err)
+	}
+	seal.Store(true)
+	if err := adapter.CheckAttemptBudget(ctx, state.scope); err != nil || work.Err() == nil {
+		t.Fatalf("monitor reported lease loss when the Runner returned: %v", err)
+	}
+	if err := s.CheckEffect(ctx); !errors.Is(err, bt.ErrLeaseLost) {
+		t.Fatalf("late callback admitted: %v", err)
+	}
+	scope := BudgetScope(state.scope)
+	if err := ledger.Validate(ctx, scope); !errors.Is(err, bt.ErrLeaseLost) {
+		t.Fatalf("ordinary validation after seal: %v", err)
+	}
+	if _, err := ledger.ReserveTool(ctx, scope, budget.ToolRequest{OperationID: "late", Digest: "x"}); !errors.Is(err, bt.ErrLeaseLost) {
+		t.Fatalf("late tool reservation: %v", err)
+	}
+	state.mu.Lock()
+	state.ready = true
+	state.mu.Unlock()
+	if err := adapter.CheckAttemptBudget(ctx, state.scope); !errors.Is(err, bt.ErrLeaseLost) {
+		t.Fatalf("probe accepted after cleanup: %v", err)
+	}
+}
+
+func TestBudgetProbeAfterSealStillChecksOwnership(t *testing.T) {
+	for _, mode := range []string{"expired", "child", "cancel", "database"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _, adapter := realLedgerFixture(t, harness.BudgetLimits{}, nil, nil)
+			task := submitFixture(t, s, submission("parent", "probe"))
+			_, ctx, state := claimFixture(t, s, task.ID)
+			if err := adapter.BeforeAttempt(ctx, state.scope); err != nil {
+				t.Fatal(err)
+			}
+			state.mu.Lock()
+			state.adkClosed = true
+			state.mu.Unlock()
+			var err error
+			want := bt.ErrLeaseLost
+			switch mode {
+			case "expired":
+				_, err = s.store.DB().Exec("UPDATE eino_background_tasks SET lease_expires_at=1 WHERE id=?", task.ID)
+			case "child":
+				_, err = s.store.DB().Exec("DELETE FROM harness_background_child_leases WHERE task_id=?", task.ID)
+			case "cancel":
+				_, err = s.Cancel(context.Background(), actor("parent"), task.ID, "stop")
+				want = context.Canceled
+			case "database":
+				_, err = s.store.DB().Exec("CREATE TRIGGER probe_fault BEFORE UPDATE ON budget_roots BEGIN SELECT RAISE(ABORT,'probe fault'); END")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = adapter.CheckAttemptBudget(ctx, state.scope)
+			if mode == "database" {
+				var persistence *budget.PersistenceError
+				if !errors.As(err, &persistence) || !strings.Contains(err.Error(), "probe fault") {
+					t.Fatalf("database failure lost: %v", err)
+				}
+			} else if !errors.Is(err, want) {
+				t.Fatalf("probe=%v want=%v", err, want)
+			}
+		})
+	}
+}
+
 func TestBudgetMonitorStopsBlockedFactoryAndExecutor(t *testing.T) {
 	for _, phase := range []string{"factory", "executor"} {
 		t.Run(phase, func(t *testing.T) {

@@ -151,8 +151,12 @@ func (a *LedgerAdapter) HeartbeatAttemptTx(ctx context.Context, tx *sql.Tx, scop
 // HeartbeatInterval is an upper bound for the host's native heartbeat interval.
 func (a *LedgerAdapter) HeartbeatInterval() time.Duration { return a.ledger.HeartbeatInterval() }
 
+type budgetProbeKey struct{}
+
 func (a *LedgerAdapter) CheckAttemptBudget(ctx context.Context, scope TaskScope) error {
-	checked, err := a.ledger.Probe(ctx, BudgetScope(scope))
+	// Keep this marker private to the synchronous probe. The Runner and all
+	// reservation/dispatch callbacks retain their original unmarked contexts.
+	checked, err := a.ledger.Probe(context.WithValue(ctx, budgetProbeKey{}, scope), BudgetScope(scope))
 	if !checked && err == nil {
 		// A checkpoint can hold the single connection past this polling
 		// window. No accounting ran; retry on the next monitor tick. Native
