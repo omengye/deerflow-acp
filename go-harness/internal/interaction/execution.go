@@ -22,6 +22,9 @@ type PermissionResume struct {
 	// Decision is the host's proposed answer for ADK. It never authorizes
 	// execution: the broker still validates the actual call and grant.
 	Decision harness.PermissionDecision `json:"-"`
+	// The foreground broker supplies the original server only to check
+	// for explicit desktop revocation before an MCP confirmation.
+	MCPServer string `json:"-"`
 }
 
 // ResolvePermission is read-only. The runtime event callback must consume the

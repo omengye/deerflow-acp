@@ -48,6 +48,24 @@ func (m *Manager) SetDesktopProfile(profile string) {
 	}
 }
 
+// DesktopGrantRemoved reports only a saved server explicitly absent from a
+// valid desktop settings revision on the original binding. A missing file,
+// an unreadable profile, a replacement endpoint or a closed lease cannot
+// prove revocation. This check never starts a process or opens a connection.
+func (l *Lease) DesktopGrantRemoved(origin, server string) bool {
+	if origin == "" || server == "" || l.Check() != nil || l.binding.generation != origin ||
+		l.binding.desktop == nil || l.manager.desktop == nil {
+		return false
+	}
+	s := l.binding.desktop.find(server)
+	if s == nil || !s.saved {
+		return false
+	}
+	grants, err := l.manager.desktop.grants()
+	_, present := grants[server]
+	return err == nil && grants != nil && !present && l.Check() == nil
+}
+
 // An atomic settings revision authorizes the saved launch definition. Installers
 // can replace the program at the same resolved path between any two turns.
 func (p *desktopPolicy) grants() (map[string]desktopGrant, error) {

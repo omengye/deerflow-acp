@@ -76,7 +76,7 @@ func (s *smoke) answerQuestion(session, runtime, requestID, callID string, answe
 	result := toolResult(requests, callID)
 	need(result != nil, "model did not receive question answers")
 	var response obj
-	must(json.Unmarshal([]byte(messageText(result)), &response))
+	must(json.Unmarshal([]byte(s.toolResultText(result)), &response))
 	need(response["outcome"] == "accepted" && string(jsonBytes(response["answers"])) == string(jsonBytes(answers)), "model received altered question answers: %v", response)
 }
 

@@ -10,8 +10,8 @@ import (
 
 type toolOutputReadInput struct {
 	ID       string `json:"id" jsonschema:"required,description=Opaque snapshot ID returned with an oversized tool result"`
-	Offset   int64  `json:"offset" jsonschema:"description=Byte offset from a prior nextOffset; defaults to 0"`
-	MaxBytes int    `json:"max_bytes" jsonschema:"description=Maximum UTF-8 bytes to read; capped at 4096"`
+	Offset   int64  `json:"offset,omitempty" jsonschema:"description=Byte offset from a prior nextOffset; defaults to 0"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"description=Maximum UTF-8 bytes to read; capped at 4096"`
 }
 
 // ReadToolOutputTool gives the model bounded access to a session-owned result.

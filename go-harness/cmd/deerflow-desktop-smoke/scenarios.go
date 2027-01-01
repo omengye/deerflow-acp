@@ -386,7 +386,8 @@ func (s *smoke) cancelThenChat(session, runtime string) {
 }
 
 func (s *smoke) toolFailureQuestion(session, runtime string) {
-	marker, failedCall := s.fake.plan("read_file", obj{"path": "missing-" + uuid() + ".txt"})
+	missing := "missing-" + uuid() + ".txt"
+	marker, failedCall := s.fake.plan("read_file", obj{"path": missing})
 	start := s.fake.count()
 	s.prompt(session, runtime, marker+": smoke-recovery-question; read this file or ask which file to use.")
 	var events []obj
@@ -399,7 +400,13 @@ func (s *smoke) toolFailureQuestion(session, runtime string) {
 	}
 	need(finished["success"] == true && strings.Contains(question, "Which file should I read?"), "tool error did not reach an ordinary chat question: %v", finished)
 	failed := toolResult(s.fake.since(start), failedCall)
-	need(failed != nil && strings.Contains(messageText(failed), "Tool failed:"), "model did not receive the tool error")
+	need(failed != nil, "model did not receive the failed call's response")
+	if s.newSessionEngine == "adk" {
+		detail := adkToolText(failed, "error")
+		need(strings.Contains(detail, "read_file") && strings.Contains(detail, missing), "model did not receive the missing file error")
+	} else {
+		need(strings.Contains(messageText(failed), "Tool failed:"), "model did not receive the tool error")
+	}
 	marker, nextCall := s.fake.plan("read_file", obj{"path": "full-access.txt"})
 	start = s.fake.count()
 	s.prompt(session, runtime, marker+": Use full-access.txt.")

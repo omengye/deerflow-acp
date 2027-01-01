@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/progress"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
+	hostsession "github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
@@ -70,25 +71,27 @@ type Config struct {
 }
 
 type Guard struct {
-	cfg         Config
-	plugin      *plugin.Plugin
-	mu          sync.Mutex
-	err         error
-	waits       []interaction.TaskWaitBinding
-	inlineBytes int
-	native      session.Session
-	cursor      int64
-	steeringKey string
-	active      sync.Map
-	grants      sync.Map
-	definitions sync.Map
-	modelMu     sync.Mutex
-	progress    progress.State
-	model       *budget.Reservation
-	observation provider.Observation
-	request     budget.ModelRequest
-	modelErr    error
-	probe       bool
+	cfg                 Config
+	documents           harness.Session
+	desktopGrantRemoved func(string) bool
+	plugin              *plugin.Plugin
+	mu                  sync.Mutex
+	err                 error
+	waits               []interaction.TaskWaitBinding
+	inlineBytes         int
+	native              session.Session
+	cursor              int64
+	steeringKey         string
+	active              sync.Map
+	grants              sync.Map
+	definitions         sync.Map
+	modelMu             sync.Mutex
+	progress            progress.State
+	model               *budget.Reservation
+	observation         provider.Observation
+	request             budget.ModelRequest
+	modelErr            error
+	probe               bool
 }
 
 func New(c Config) (*Guard, error) {
@@ -123,6 +126,14 @@ func New(c Config) (*Guard, error) {
 }
 
 func (g *Guard) Plugin() *plugin.Plugin { return g.plugin }
+
+// BindDocumentSession installs the host toolset's workspace and Team scope
+// before starting the Runner. Local document access still requires the live
+// dispatch context and cannot be restored from the approval payload.
+func (g *Guard) BindDocumentSession(x harness.Session) { g.documents = x }
+
+// BindDesktopRevocation installs the host lease check before Runner.Run.
+func (g *Guard) BindDesktopRevocation(removed func(string) bool) { g.desktopGrantRemoved = removed }
 
 // Err must be checked after draining the runner. ADK can surface a callback
 // error as ordinary tool feedback, which must never become a successful run.
@@ -200,11 +211,12 @@ func (g *Guard) call(ctx agent.ReadonlyContext, id, name string, args map[string
 	if err != nil {
 		return call{}, err
 	}
+	req := harness.PermissionRequest{SessionID: c.SessionID, RunID: c.RunID, ConfigVersion: c.ConfigVersion, ToolCallID: id, ToolName: name, Arguments: data}
 	src, err := g.source(ctx, name)
 	if err != nil {
-		return call{}, err
+		return call{request: req}, err
 	}
-	req := harness.PermissionRequest{SessionID: c.SessionID, RunID: c.RunID, ConfigVersion: c.ConfigVersion, ToolCallID: id, ToolName: name, Arguments: data, MCPServer: src.Server, MCPTool: src.Original}
+	req.MCPServer, req.MCPTool = src.Server, src.Original
 	if c.Prepare != nil {
 		req, err = c.Prepare(ctx, req)
 		if err != nil {
@@ -295,11 +307,27 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 	if ask {
 		return nil, g.pause(ctx, c, definition)
 	}
-	if deny {
+	// Check live shell targets only once the host has authorized this call.
+	// Even an approved command must not escape through a relative path.
+	// The ingress check can validate an approval, but cannot perform this
+	// final filesystem check on behalf of the dispatch callback.
+	var documentErr error
+	if allow {
+		documentErr = hostsession.CheckShellDocuments(ctx, g.documents, c.request)
+		if documentErr != nil && !errors.Is(documentErr, harness.ErrPermissionDenied) {
+			return nil, g.fail(errors.Join(documentErr, g.settleTool(context.WithoutCancel(ctx), c)))
+		}
+	}
+	if deny || documentErr != nil {
 		c.receipt = &harness.ToolReceipt{State: harness.ReceiptNotExecuted, FailureCode: "permission", Error: harness.ErrPermissionDenied.Error()}
 		c.content = []harness.Content{{Type: "text", Text: c.receipt.Error}}
 		if err := errors.Join(g.settleTool(ctx, c), g.emit(ctx, c, "tool_end", "failed")); err != nil {
 			return nil, g.fail(err)
+		}
+		if documentErr != nil {
+			// A successful callback response short-circuits ADK dispatch.
+			// No tool_execute event can consume the pending grant.
+			return map[string]any{"error": c.receipt.Error}, nil
 		}
 		return nil, tool.ErrConfirmationRejected
 	}

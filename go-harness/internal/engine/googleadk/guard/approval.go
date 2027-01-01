@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
@@ -167,7 +168,15 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 			return nil, g.fail(harness.ErrPermissionDenied)
 		}
 		c, err := g.call(agent.Promote(ctx), original.ID, original.Name, original.Args)
-		if err != nil {
+		removed := false
+		if err == harness.ErrResourcesWaiting && c.request.ToolCallID != "" && ctx.Err() == nil && g.desktopGrantRemoved != nil {
+			if hooks := interaction.FromContext(ctx); hooks != nil {
+				target := hooks.Targets[res.ID]
+				removed = target.GrantID != "" && target.IntentVersion > 0 && target.IntentID == c.request.RunID+"/"+c.request.ToolCallID &&
+					target.MCPServer != "" && g.desktopGrantRemoved(target.MCPServer)
+			}
+		}
+		if err != nil && !removed {
 			return nil, g.fail(err)
 		}
 		if receipts == nil {
@@ -178,6 +187,13 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 		}
 		if err := requirePending(receipts, c.request); err != nil {
 			return nil, g.fail(err)
+		}
+		if removed {
+			// The host settles this still-pending receipt and revokes the
+			// grant atomically. Never authorize, dispatch or resume this call.
+			c.receipt = &harness.ToolReceipt{State: harness.ReceiptNotExecuted, FailureCode: "permission", Error: harness.ErrResourcesWaiting.Error()}
+			c.content = []harness.Content{{Type: "text", Text: c.receipt.Error}}
+			return nil, g.fail(errors.Join(harness.ErrResourcesWaiting, g.emit(ctx, c, "tool_end", "failed")))
 		}
 		v, err := s.State().Get("deerflow_pending_" + c.identity)
 		raw, _ := v.(string)

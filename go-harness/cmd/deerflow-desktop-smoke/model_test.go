@@ -11,6 +11,36 @@ import (
 	"testing"
 )
 
+func TestSmokeADKToolResultEnvelope(t *testing.T) {
+	text := `{"written":true}`
+	wrapped := string(jsonBytes(obj{"result": text}))
+	m := obj{"role": "tool", "tool_call_id": "call", "content": wrapped}
+	s := &smoke{}
+	if s.toolResultText(m) != wrapped {
+		t.Fatal("default smoke changed the model receipt")
+	}
+	s.newSessionEngine = "adk"
+	if s.toolResultText(m) != text {
+		t.Fatal("ADK receipt did not preserve the exact tool result")
+	}
+	failure := obj{"role": "tool", "tool_call_id": "failure", "content": `{"error":"missing fixture"}`}
+	if adkToolText(failure, "error") != "missing fixture" || safe(func() { adkToolText(m, "error") }) == nil {
+		t.Fatal("ADK failed receipt must be distinct from a successful result")
+	}
+	for _, invalid := range []obj{
+		failure,
+		{"role": "user", "tool_call_id": "call", "content": wrapped},
+		{"role": "tool", "content": wrapped},
+		{"role": "tool", "tool_call_id": "call", "content": text},
+		{"role": "tool", "tool_call_id": "call", "content": `{"result":true}`},
+		{"role": "tool", "tool_call_id": "call", "content": `{"result":"ok","error":"failed"}`},
+	} {
+		if safe(func() { s.toolResultText(invalid) }) == nil {
+			t.Errorf("invalid model tool receipt accepted: %v", invalid)
+		}
+	}
+}
+
 func TestBudgetReadOnlyAllowsBackgroundExtraction(t *testing.T) {
 	const memory = "Extract only durable facts from the real user's accepted message."
 	const skill = "Extract reusable procedural experiences from this one host-defined task episode."

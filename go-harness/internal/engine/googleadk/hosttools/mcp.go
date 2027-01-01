@@ -356,7 +356,24 @@ func (d *directory) search(ctx context.Context, p harness.PermissionRequest, nat
 			return nil, harness.ErrPermissionDenied
 		}
 		if err := d.set.cfg.MCP.Discover(ctx, in.Server); err != nil {
-			return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Discover only connects and lists tools. A setup failure for
+			// this server is a negative catalog result, not an ambiguous
+			// remote tool execution. Do not certify joined or policy errors.
+			setup, ok := err.(*harness.MCPSetupError)
+			if !ok || setup.Server != in.Server {
+				return nil, err
+			}
+			current, err := d.catalog()
+			if err != nil {
+				return nil, err
+			}
+			if !slices.ContainsFunc(current, func(s mcp.CatalogServer) bool { return s.CanDiscover && s.Name == in.Server }) {
+				return nil, harness.ErrResourcesWaiting
+			}
+			return map[string]any{"matches": []string{}, "status": "MCP discovery unavailable"}, nil
 		}
 		servers, err = d.catalog()
 		if err != nil {

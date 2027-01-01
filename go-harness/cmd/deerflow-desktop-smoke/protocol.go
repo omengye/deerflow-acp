@@ -387,3 +387,22 @@ func messageText(m obj) string {
 	}
 	return b.String()
 }
+
+// Read a model tool response from the OpenAI wire request. ADK serializes
+// the FunctionResponse map with either a result string or an error string.
+// ACP and Waku messages keep their independent native assertions.
+func (s *smoke) toolResultText(m obj) string {
+	if s.newSessionEngine != "adk" {
+		return messageText(m)
+	}
+	return adkToolText(m, "result")
+}
+
+func adkToolText(m obj, field string) string {
+	need(m["role"] == "tool" && str(m["tool_call_id"]) != "", "missing model tool identity")
+	var response obj
+	must(json.Unmarshal([]byte(messageText(m)), &response))
+	result, ok := response[field].(string)
+	need(ok && len(response) == 1, "expected ADK text %s for %v", field, m["tool_call_id"])
+	return result
+}

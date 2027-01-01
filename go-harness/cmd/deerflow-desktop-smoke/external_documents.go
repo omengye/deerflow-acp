@@ -32,7 +32,7 @@ func (s *smoke) externalDocuments() {
 		}))
 		need(end["success"] == true && (prompts == 1) == (decision != ""), "wrong approval count for %s: %d", name, prompts)
 		result := toolResult(s.fake.since(start), id)
-		need(result != nil && strings.Contains(messageText(result), want), "missing external document result for %s", name)
+		need(result != nil && strings.Contains(s.toolResultText(result), want), "missing external document result for %s", name)
 	}
 	readDoc := func(path, decision string) { invoke("read_file", obj{"path": path}, decision, content) }
 	quote := func(path string) string { return "'" + strings.ReplaceAll(path, "'", "''") + "'" }

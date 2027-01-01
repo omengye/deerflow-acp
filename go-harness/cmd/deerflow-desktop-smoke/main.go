@@ -26,6 +26,7 @@ type smoke struct {
 	mu                                                                     sync.Mutex
 	legacy                                                                 bool
 	python                                                                 string
+	newSessionEngine                                                       string
 }
 
 func below(path, root string) bool {
@@ -104,6 +105,9 @@ func (s *smoke) environment() []string {
 	}
 	if s.python != "" {
 		values["PATH"] += string(os.PathListSeparator) + filepath.Dir(s.python)
+	}
+	if s.newSessionEngine != "" {
+		values["DEERFLOW_NEW_SESSION_ENGINE"] = s.newSessionEngine
 	}
 	var out []string
 	for k, v := range values {
@@ -297,9 +301,10 @@ func main() {
 			os.Exit(17)
 		}
 	}
-	var packagePath, cache, python string
+	var packagePath, cache, python, newSessionEngine string
 	var fixture, legacy, rateLimitOnly, userInputOnly, mcpOnly, approvalOnly bool
 	flag.StringVar(&packagePath, "package", "", "fresh extracted Windows Go desktop package")
+	flag.StringVar(&newSessionEngine, "new-session-engine", "", "engine for new isolated sessions (eino or adk, default uses daemon settings)")
 	// The fixture intentionally has no Git on PATH. Keep its ordinary chat
 	// workspace outside the source checkout so it cannot inherit repository refs.
 	flag.StringVar(&cache, "cache", filepath.Join(os.TempDir(), "deerflow-desktop-smoke"), "isolated output root; must not be inside the supplied package")
@@ -311,6 +316,10 @@ func main() {
 	flag.BoolVar(&approvalOnly, "approval-only", false, "verify Ask, Auto and Full Access using an isolated workspace and vault")
 	flag.StringVar(&python, "python", "", "optional operator-selected python.exe for pinned skill execution smoke; never installed or bundled")
 	flag.Parse()
+	if newSessionEngine != "" && newSessionEngine != "adk" && newSessionEngine != "eino" {
+		fmt.Fprintln(os.Stderr, "--new-session-engine must be eino or adk")
+		os.Exit(2)
+	}
 	focused := 0
 	for _, enabled := range []bool{mcpOnly, legacy, rateLimitOnly, userInputOnly, approvalOnly} {
 		if enabled {
@@ -348,6 +357,10 @@ func main() {
 		os.Exit(2)
 	}
 	s := &smoke{packagePath: absolute, cache: cache, root: root, logs: filepath.Join(filepath.Dir(root), "logs"), workspace: filepath.Join(root, "smoke-workspace"), config: filepath.Join(root, "user-data", "config", "config.yaml"), runtime: filepath.Join(root, "user-data", "runtime", "acp-go"), legacy: legacy, report: obj{"package": absolute, "smoke_root": root, "ok": false, "checks": []any{}, "cleanup_errors": []any{}}}
+	if newSessionEngine != "" {
+		s.newSessionEngine = newSessionEngine
+		s.report["new_session_engine"] = newSessionEngine
+	}
 	if python != "" {
 		python, e = filepath.Abs(python)
 		if e != nil || !exists(python) || !strings.EqualFold(filepath.Base(python), "python.exe") {

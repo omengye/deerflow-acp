@@ -168,7 +168,15 @@ func New(ctx context.Context, c Config) (*Set, error) {
 
 // Bind must run before the Runner starts. A raw FunctionTool.Run, including a
 // direct invocation carrying a forged ADK ToolConfirmation, has no claim.
-func (s *Set) Bind(g *guard.Guard) { s.guard = g }
+func (s *Set) Bind(g *guard.Guard) {
+	g.BindDocumentSession(s.cfg.Request.Session)
+	if s.remote != nil {
+		g.BindDesktopRevocation(func(server string) bool {
+			return s.cfg.MCP.DesktopGrantRemoved(s.cfg.MCPOrigin, server)
+		})
+	}
+	s.guard = g
+}
 
 func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 	in, err := info.ParamsOneOf.ToJSONSchema()

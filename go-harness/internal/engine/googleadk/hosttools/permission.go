@@ -11,7 +11,6 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
-	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"google.golang.org/adk/v2/agent"
 )
 
@@ -112,9 +111,6 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 		return "", err
 	} else if !allowed {
 		return harness.RejectOnce, nil
-	}
-	if err := session.CheckShellDocuments(ctx, x, p); err != nil {
-		return "", err
 	}
 	if e.trusted && p.ToolName == "ask_user_question" && !s.cfg.Delegated {
 		return harness.AllowOnce, nil
