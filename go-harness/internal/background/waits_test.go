@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type waitResumerFixture struct {
@@ -32,7 +32,7 @@ func pauseWaitFixture(t *testing.T, s *Service, id string) *bt.Task {
 	state.ready, state.joined = true, true
 	state.writes[id+"/checkpoint"] = checkpointWrite{Data: []byte("runner checkpoint")}
 	state.mu.Unlock()
-	task, err := s.tasks.WaitInput(context.Background(), &bt.WaitInputTaskRequest{TaskID: id, ExpectedVersion: native.Version, Checkpoint: []byte("native checkpoint")})
+	task, err := s.tasks.WaitInput(context.Background(), &bt.Checkpoint{TaskID: id, ExpectedVersion: native.Version, Checkpoint: []byte("native checkpoint")})
 	if err != nil {
 		t.Fatal(err)
 	}

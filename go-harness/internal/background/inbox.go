@@ -8,8 +8,8 @@ import (
 	"errors"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // Shared host delivery metadata; independent of native outbox ACK and UI read.
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS harness_task_deliveries (
 // DeliverNotifications commits idempotent parent inbox entries before acking
 // the leased native outbox. A crash between commit and Ack replays safely.
 func (s *Service) DeliverNotifications(ctx context.Context) error {
-	batch, err := s.tasks.Receive(ctx, &bt.ReceiveNotificationsRequest{LeaseDuration: s.config.NotificationLease, Limit: 100})
+	batch, err := s.tasks.Receive(ctx, &bt.OutboxLease{LeaseDuration: s.config.NotificationLease, Limit: 100})
 	if err != nil {
 		return err
 	}

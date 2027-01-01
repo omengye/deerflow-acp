@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
@@ -343,7 +343,7 @@ func TestMemoryStage1LegacyCheckpointKeepsToolAndResourceContract(t *testing.T) 
 			if string(raw) != old {
 				t.Fatalf("legacy schema changed for %s", info.Name)
 			}
-			_, err = candidate.(tool.InvokableTool).InvokableRun(t.Context(), `{"key":"city","scope":"global","content":"","category":"profile","evidence":"请忘记城市","expected_revision":0}`)
+			_, err = candidate.(hosttool.TextTool).Run(t.Context(), `{"key":"city","scope":"global","content":"","category":"profile","evidence":"请忘记城市","expected_revision":0}`)
 			if !errors.Is(err, memory.ErrSourceSnapshotMissing) {
 				t.Fatalf("legacy tool performed a new write: %v", err)
 			}

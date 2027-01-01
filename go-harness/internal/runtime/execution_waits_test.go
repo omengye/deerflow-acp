@@ -7,11 +7,11 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type executionWaitFixture struct {
@@ -85,7 +85,7 @@ func (f *executionWaitFixture) complete(t *testing.T) {
 	}
 	task, err := f.child.tasks.Get(context.Background(), f.child.binding.TaskID)
 	if err == nil {
-		_, err = f.child.tasks.Complete(context.Background(), &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+		_, err = f.child.tasks.Complete(context.Background(), &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 	}
 	if err != nil {
 		t.Fatal(err)

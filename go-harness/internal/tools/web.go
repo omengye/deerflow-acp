@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -51,16 +51,16 @@ type webService struct {
 
 // WebTools uses native Go HTTP and HTML parsing. Proxy settings are explicit;
 // daemon/model credentials and proxy environment variables are not inherited.
-func WebTools(config harness.BuiltinToolConfig) (tool.BaseTool, func() error, error) {
+func WebTools(config harness.BuiltinToolConfig) (hosttool.Tool, func() error, error) {
 	return WebToolsWithSearch(config, nil)
 }
 
-func WebToolsWithSearch(config harness.BuiltinToolConfig, snapshot *websearch.Snapshot, policies ...harness.NetworkConfig) (tool.BaseTool, func() error, error) {
+func WebToolsWithSearch(config harness.BuiltinToolConfig, snapshot *websearch.Snapshot, policies ...harness.NetworkConfig) (hosttool.Tool, func() error, error) {
 	s, err := newWebService(config, policies...)
 	if err != nil {
 		return nil, nil, err
 	}
-	var result tool.BaseTool
+	var result hosttool.Tool
 	s.searchSnapshot = snapshot
 	switch config.Name {
 	case "web_search":

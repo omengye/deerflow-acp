@@ -39,11 +39,11 @@ func TestModelCommandDescriptionsUseToolContract(t *testing.T) {
 		wantArgs map[string]string
 		state    harness.ReceiptState
 	}{
-		{"execute", execute, `{"description":"explain","script":"Get-Location"}`, map[string]string{"script": "Get-Location"}, harness.ReceiptCompleted},
-		{"bash with description", bash, `{"command":"Get-Location","description":"explain"}`, map[string]string{"command": "Get-Location", "description": "explain"}, harness.ReceiptCompleted},
-		{"bash without description", bash, `{"command":"Get-Location"}`, map[string]string{"command": "Get-Location"}, harness.ReceiptCompleted},
-		{"extra field", execute, `{"script":"Get-Location","description":"explain","other":true}`, nil, harness.ReceiptNotExecuted},
-		{"invalid description type", execute, `{"script":"Get-Location","description":42}`, nil, harness.ReceiptNotExecuted},
+		{"execute", HostTool(execute), `{"description":"explain","script":"Get-Location"}`, map[string]string{"script": "Get-Location"}, harness.ReceiptCompleted},
+		{"bash with description", HostTool(bash), `{"command":"Get-Location","description":"explain"}`, map[string]string{"command": "Get-Location", "description": "explain"}, harness.ReceiptCompleted},
+		{"bash without description", HostTool(bash), `{"command":"Get-Location"}`, map[string]string{"command": "Get-Location"}, harness.ReceiptCompleted},
+		{"extra field", HostTool(execute), `{"script":"Get-Location","description":"explain","other":true}`, nil, harness.ReceiptNotExecuted},
+		{"invalid description type", HostTool(execute), `{"script":"Get-Location","description":42}`, nil, harness.ReceiptNotExecuted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, session, _ := runtimeWithReceiptInvocation(t, tc.command, tc.args)
@@ -124,7 +124,7 @@ func TestPowerShellFailureContinuesConversation(t *testing.T) {
 				args, _ := json.Marshal(map[string]any{"script": script})
 				return schema.StreamReaderFromArray([]*schema.Message{{Role: schema.Assistant, ToolCalls: []schema.ToolCall{{ID: id, Type: "function", Function: schema.FunctionCall{Name: "execute", Arguments: string(args)}}}}}), nil
 			}}
-			service, session, _ := runtimeWithReceiptModel(t, command, model)
+			service, session, _ := runtimeWithReceiptModel(t, HostTool(command), model)
 			result, err := service.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "run"}}, nil, approveReceiptTool)
 			if err != nil || result.StopReason != "end_turn" || model.calls != 3 {
 				t.Fatalf("result=%+v err=%v model calls=%d", result, err, model.calls)

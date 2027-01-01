@@ -15,7 +15,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
-	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
 
 func TestHistoryBatchSurvivesNativeReopen(t *testing.T) {
@@ -39,7 +38,7 @@ func TestHistoryBatchSurvivesNativeReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e := newTestEngine(t, Config{ChatModel: m, Model: "fixture", SessionStore: store, ToolFactory: tools.WorkspaceFactory, PermissionMode: harness.PermissionModeFullAccess})
+		e := newTestEngine(t, Config{ChatModel: m, Model: "fixture", SessionStore: store, ToolFactory: HostWorkspaceFactory, PermissionMode: harness.PermissionModeFullAccess})
 		req := request(turn)
 		req.Session.CWD = cwd
 		_, err = e.Run(t.Context(), req, func(_ context.Context, event harness.RunEvent) error {

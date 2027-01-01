@@ -50,7 +50,7 @@ func TestPermissionRefreshRestrictsInitialAndCachedCommand(t *testing.T) {
 	}
 	cfg := &s.Engine.(*Engine).config
 	cfg.Secrets = vault
-	cfg.Tools[0] = command
+	cfg.Tools[0] = HostTool(command)
 	if _, err = s.SetConfigOption(ctx, "owner", x.ID, "approval", harness.ApprovalAuto); err != nil {
 		t.Fatal(err)
 	}

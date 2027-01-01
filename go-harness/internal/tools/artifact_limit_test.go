@@ -17,7 +17,7 @@ func TestPresentFilesDescriptionUsesConfiguredLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(info.Desc, "750.00 MiB") || !strings.Contains(info.Desc, "786432000 bytes") {
-		t.Fatal(info.Desc)
+	if !strings.Contains(info.Description, "750.00 MiB") || !strings.Contains(info.Description, "786432000 bytes") {
+		t.Fatal(info.Description)
 	}
 }

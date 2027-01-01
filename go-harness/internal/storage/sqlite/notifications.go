@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"strings"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func (s *TaskStore) enqueueLifecycle(ctx context.Context, tx *sql.Tx, task *bt.Task, kind bt.NotificationKind) error {
@@ -31,7 +31,7 @@ func insertNotification(ctx context.Context, tx *sql.Tx, n *bt.Notification) err
 	return err
 }
 
-func (s *TaskStore) EnqueueTaskNotification(ctx context.Context, id string, attempt int64, req *bt.NotifyParentRequest) error {
+func (s *TaskStore) EnqueueTaskNotification(ctx context.Context, id string, attempt int64, req *bt.Notice) error {
 	if id == "" || attempt <= 0 || req == nil || req.EventID == "" || len(req.EventID) > 1024 || req.Kind == "" || len(req.Kind) > 64 || len(req.Data) > 256<<10 {
 		return errors.New("backgroundtask: invalid application notification request")
 	}
@@ -74,7 +74,7 @@ func (s *TaskStore) EnqueueTaskNotification(ctx context.Context, id string, atte
 	return err
 }
 
-func (s *TaskStore) Receive(ctx context.Context, req *bt.ReceiveNotificationsRequest) (*bt.ReceiveNotificationsResult, error) {
+func (s *TaskStore) Receive(ctx context.Context, req *bt.OutboxLease) (*bt.Batch, error) {
 	if req == nil || req.LeaseDuration <= 0 {
 		return nil, errors.New("backgroundtask: positive notification lease is required")
 	}
@@ -90,7 +90,7 @@ func (s *TaskStore) Receive(ctx context.Context, req *bt.ReceiveNotificationsReq
 		return nil, err
 	}
 	var seqs []int64
-	result := &bt.ReceiveNotificationsResult{}
+	result := &bt.Batch{}
 	for rows.Next() {
 		var seq int64
 		var data []byte
@@ -109,7 +109,7 @@ func (s *TaskStore) Receive(ctx context.Context, req *bt.ReceiveNotificationsReq
 			return nil, err
 		}
 		seqs = append(seqs, seq)
-		result.Deliveries = append(result.Deliveries, bt.NotificationDelivery{Record: n, Receipt: receipt})
+		result.Deliveries = append(result.Deliveries, bt.Delivery{Record: n, Receipt: receipt})
 	}
 	err = rows.Err()
 	rows.Close()
@@ -127,7 +127,7 @@ func (s *TaskStore) Receive(ctx context.Context, req *bt.ReceiveNotificationsReq
 	return result, nil
 }
 
-func (s *TaskStore) Ack(ctx context.Context, receipt bt.NotificationReceipt) error {
+func (s *TaskStore) Ack(ctx context.Context, receipt bt.Receipt) error {
 	if len(receipt) == 0 {
 		return bt.ErrNotFound
 	}

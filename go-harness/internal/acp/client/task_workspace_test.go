@@ -106,7 +106,7 @@ func TestACPQueuedFollowupCanStopWhileConversationIsBusy(t *testing.T) {
 	waiting, cancel := context.WithTimeout(ctx, time.Millisecond*100)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := delegate.InvokableRun(waiting, `{"agent":"agy","prompt":"queued"}`); done <- err }()
+	go func() { _, err := delegate.Run(waiting, `{"agent":"agy","prompt":"queued"}`); done <- err }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -156,7 +156,7 @@ func TestACPWorkspaceUsesActualSessionAndTaskBindings(t *testing.T) {
 			}
 			return nil
 		}})
-		_, err = tool.InvokableRun(ctx, `{"agent":"agy","prompt":"read the marker"}`)
+		_, err = tool.Run(ctx, `{"agent":"agy","prompt":"read the marker"}`)
 		return err
 	}
 	for _, tc := range []struct {

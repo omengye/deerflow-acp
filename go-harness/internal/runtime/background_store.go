@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // BackgroundExecutionSpec is immutable host policy and input, without provider
@@ -368,14 +368,13 @@ func (s *BackgroundExecutionStore) BindTx(ctx context.Context, tx *sql.Tx, bindi
 		return err
 	}
 	// Descendants inherit the parent's engine, including after a restart
-	// with a different default. External ACP and legacy submissions without a
-	// pinned role catalog retain their original executor.
+	// with a different default. Pre-catalog jobs keep their original executor.
 	parent, err := RunEngineTx(ctx, tx, binding.OriginRunID)
 	if err != nil {
 		return err
 	}
 	workerEngine := parent.Engine
-	if spec.External != nil || spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
+	if spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
 		workerEngine = EngineEino
 	}
 	child := spec.Parent
@@ -812,12 +811,15 @@ func (s *BackgroundExecutionStore) TransitionTx(ctx context.Context, tx *sql.Tx,
 
 func backgroundReceiptFrontier(ctx context.Context, tx *sql.Tx, scope background.TaskScope, completing bool) error {
 	var open bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_tool_receipts WHERE session_id=? AND (`+unmanagedUncertainReceiptSQL("")+` OR (run_id=? AND (state='started' OR (? AND state='pending')))))`, scope.Binding.ChildSessionID, scope.Binding.TaskID, completing).Scan(&open)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_tool_receipts WHERE session_id=? AND (`+unmanagedUncertainReceiptSQL("")+` OR (run_id=? AND ? AND state IN ('started','pending'))))`, scope.Binding.ChildSessionID, scope.Binding.TaskID, completing).Scan(&open)
 	if err != nil {
 		return err
 	}
 	if open {
 		return harness.ErrReceiptConflict
+	}
+	if !completing {
+		return checkWorkerSuspension(ctx, tx, scope)
 	}
 	return nil
 }

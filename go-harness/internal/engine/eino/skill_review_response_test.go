@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 )
@@ -31,7 +30,7 @@ func TestReviewResponseStrictEnvelopeAndPrivateDiagnostics(t *testing.T) {
 		{"trailing", content + " private suffix", "unexpected_fields_or_trailing_output", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := validateReviewResponse(&schema.Message{Content: tc.body}, report, "security")
+			_, err := validateReviewResponse(tc.body, "STOP", report, "security")
 			if tc.detail == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -78,6 +77,8 @@ func TestReviewStructuredResponseFormatOnWire(t *testing.T) {
 
 func TestReviewFinishReasonsNeverRetryRefusal(t *testing.T) {
 	for _, tc := range []struct{ finish, code, detail string }{
+		{"SAFETY", "review_refused", "provider_refusal"},
+		{"MAX_TOKENS", "review_response_incomplete", "output_truncated"},
 		{"content_filter", "review_refused", "provider_refusal"},
 		{"refusal", "review_refused", "provider_refusal"},
 		{"length", "review_response_incomplete", "output_truncated"},
@@ -85,7 +86,7 @@ func TestReviewFinishReasonsNeverRetryRefusal(t *testing.T) {
 		{"unknown-private-reason", "review_response_incomplete", "unexpected_finish_reason"},
 	} {
 		t.Run(tc.finish, func(t *testing.T) {
-			_, err := validateReviewResponse(&schema.Message{Content: "private response", ResponseMeta: &schema.ResponseMeta{FinishReason: tc.finish}}, harness.SkillValidationReport{}, "security")
+			_, err := validateReviewResponse("private response", tc.finish, harness.SkillValidationReport{}, "security")
 			var failure *harness.SkillValidationFailure
 			if !errors.As(err, &failure) || failure.Code != tc.code || failure.DetailCode != tc.detail || failure.Retryable || len(failure.ResponseDigest) != 64 {
 				t.Fatalf("unexpected diagnostic: %+v", failure)

@@ -16,6 +16,17 @@ func (e *Engine) RoleCatalog() (*agents.Catalog, error) {
 	return agents.Snapshot(e.modelSnapshot().Subagents)
 }
 
+// RestoreRoles binds job-owned notification settings to this call only.
+// An empty catalog must not inherit roles added after the job was accepted.
+func (e *Engine) RestoreRoles(ctx context.Context, raw json.RawMessage) (context.Context, *Engine, error) {
+	var catalog *agents.Catalog
+	if len(raw) != 0 && json.Unmarshal(raw, &catalog) != nil {
+		return ctx, nil, harness.ErrTaskOriginConflict
+	}
+	pinned, err := e.WithRoleCatalog(catalog)
+	return context.WithValue(ctx, roleCatalogKey{}, pinnedRoleCatalog{catalog}), pinned, err
+}
+
 // WithRoleCatalog reconstructs definitions while retaining current host tool,
 // provider, permission and budget policy. Changing those constraints still
 // invalidates the original native execution contract.

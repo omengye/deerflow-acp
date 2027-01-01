@@ -17,6 +17,11 @@ import (
 )
 
 func TestEinoMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
+	checkCompletedTurnExtraction(t, "", fixtureModelOutputLimits(2048, "fixture"))
+}
+
+func checkCompletedTurnExtraction(t *testing.T, engine string, caps map[string]harness.ModelOutputLimits) {
+	t.Helper()
 	var mainCalls, extractionCalls atomic.Int32
 	provider := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -66,7 +71,7 @@ func TestEinoMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
 	defer provider.Close()
 	ctx := context.Background()
 	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000}
-	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryExtraction: true, MemoryScope: harness.MemoryGlobal}
+	cfg := Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, ModelOutputLimits: caps, MemoryExtraction: true, MemoryScope: harness.MemoryGlobal}
 	c, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +128,11 @@ func TestEinoMemoryExtractionPromotesOnlyCompletedTurn(t *testing.T) {
 }
 
 func TestDesktopSessionMemoryExtractionStaysInSession(t *testing.T) {
+	checkSessionExtraction(t, "", fixtureModelOutputLimits(2048, "fixture"))
+}
+
+func checkSessionExtraction(t *testing.T, engine string, caps map[string]harness.ModelOutputLimits) {
+	t.Helper()
 	provider := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Messages []struct {
@@ -151,7 +161,7 @@ func TestDesktopSessionMemoryExtractionStaysInSession(t *testing.T) {
 	defer provider.Close()
 	ctx := context.Background()
 	limits := harness.BudgetLimits{MaxModelCalls: 3, MaxTokens: 20000}
-	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, MemoryScope: harness.MemorySession, MemoryMode: "middleware", MemoryExtraction: true})
+	c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", Budget: &limits, ModelOutputLimits: caps, MemoryScope: harness.MemorySession, MemoryMode: "middleware", MemoryExtraction: true})
 	if err != nil {
 		t.Fatal(err)
 	}

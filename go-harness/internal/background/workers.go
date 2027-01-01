@@ -5,8 +5,8 @@ import (
 	"errors"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // StartWorkers starts bounded dispatch and outbox intake. Context cancellation
@@ -81,7 +81,7 @@ func (s *Service) wakeWaiting(ctx context.Context) error {
 			failures = append(failures, harness.ErrInvalidInput)
 			continue
 		}
-		_, err := s.manager.Resume(context.WithValue(ctx, wakeupContextKey{}, wakeup), &bt.ResumeRequest{TaskID: wakeup.TaskID, ExpectedVersion: wakeup.Version, Data: wakeup.Data})
+		_, err := s.tasks.Resume(context.WithValue(ctx, wakeupContextKey{}, wakeup), &bt.Resume{TaskID: wakeup.TaskID, ExpectedVersion: wakeup.Version, Data: wakeup.Data})
 		if err != nil && !errors.Is(err, bt.ErrVersionConflict) && !errors.Is(err, bt.ErrIllegalTransition) && !errors.Is(err, bt.ErrAlreadyTerminal) {
 			failures = append(failures, err)
 		}
@@ -90,13 +90,13 @@ func (s *Service) wakeWaiting(ctx context.Context) error {
 }
 
 func (s *Service) dispatch(ctx context.Context) error {
-	keys := s.registry.Keys()
+	keys := s.keys
 	if len(keys) == 0 {
 		return nil
 	}
 	cursor := ""
 	for {
-		page, err := s.manager.ListPending(ctx, &bt.ListPendingRequest{ExecutorKeys: keys, Cursor: cursor, Limit: 100})
+		page, err := s.tasks.ListPending(ctx, &bt.Filter{ExecutorKeys: keys, Cursor: cursor, Limit: 100})
 		if err != nil {
 			return err
 		}
@@ -209,7 +209,7 @@ func (s *Service) executeAdmitted(ctx context.Context, id string) error {
 		defer finish()
 		ctx = context.WithValue(admitted, resourceAdmissionKey{}, release)
 	}
-	return s.manager.Execute(ctx, id)
+	return s.executeTask(ctx, id)
 }
 
 // DrainAndClose returns nil only after the dispatcher, native executions and
@@ -235,7 +235,7 @@ func (s *Service) DrainAndClose(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	err := s.manager.Close(ctx, bt.WithDrainReason("harness shutdown"))
+	err := s.drainClaims(ctx)
 	if started {
 		select {
 		case <-s.workersDone:

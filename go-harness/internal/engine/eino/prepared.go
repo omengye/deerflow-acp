@@ -191,7 +191,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if len(extensions.State) > 0 && !json.Valid(extensions.State) {
 			return p, errors.New("extension state is not valid JSON")
 		}
-		tools = append(tools, extensions.Tools...)
+		tools = append(tools, HostTools(extensions.Tools)...)
 	}
 	p.State = append(json.RawMessage(nil), extensions.State...)
 	if e.config.ToolFactory != nil && !req.Session.Coordinates() {
@@ -214,7 +214,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if err != nil {
 			return p, fmt.Errorf("tool output reader: %w", err)
 		}
-		tools = append(tools, readOutput)
+		tools = append(tools, HostTool(readOutput))
 	}
 	// User questions belong to the attached root agent. Child cancellation must
 	// not leave a desktop form open while its parent continues the same turn.
@@ -223,7 +223,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if err != nil {
 			return p, fmt.Errorf("user question tool: %w", err)
 		}
-		tools = append(tools, question)
+		tools = append(tools, HostTool(question))
 		p.userInput = true
 	}
 	protected := make(map[string]bool, len(tools))
@@ -236,7 +236,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		if err != nil {
 			return p, err
 		}
-		tools = append(tools, more...)
+		tools = append(tools, HostTools(more)...)
 	}
 	seenTools := make(map[string]bool, len(tools))
 	contracts := make([]*schema.ToolInfo, 0, len(tools))
@@ -293,7 +293,7 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 	}
 	if pinned != nil && trusted["read_file"] {
 		for index, info := range contracts {
-			legacy, legacyErr := harnesstools.LegacyWorkspaceReadInfo(ctx, info)
+			legacy, legacyErr := legacyWorkspaceReadInfo(ctx, info)
 			if legacyErr != nil {
 				return p, legacyErr
 			}
@@ -395,6 +395,18 @@ func (e *Engine) prepareAgent(ctx context.Context, req harness.RunRequest, name 
 		handlers = append(handlers, sealer)
 	}
 	handlers = append(append(handlers, e.config.Handlers...), extensions.Handlers...)
+	if e.config.ToolPolicy.Allows("skill") {
+		for _, t := range extensions.Tools {
+			if !toolidentity.IsBuiltin(t, "read_skill_file") {
+				continue
+			}
+			handler, err := legacySkillHandler(ctx, t)
+			if err != nil {
+				return p, err
+			}
+			handlers = append(handlers, handler)
+		}
+	}
 	windowSize, windowMonitor := e.effectiveWindow(ctx, snap, selectedModel)
 	circuitKey := providerCircuitKey(snap, selectedModel)
 	if extensions.ModelHandlerFactory != nil || extensions.PostRunFactory != nil || extensions.BindToolModel != nil {

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 
-	legacy "github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/agent"
@@ -67,7 +67,7 @@ func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBindi
 	if s.guard == nil || hooks == nil || !hooks.TaskWaitsEnabled || hooks.Broker == nil || e == nil || !e.durableWait("task_wait") || !s.allows("task_wait", true, "", "") {
 		return nil, harness.ErrPermissionDenied
 	}
-	waitTool, ok := e.base.(legacy.InvokableTool)
+	waitTool, ok := e.base.(hosttool.TextTool)
 	if !ok {
 		return nil, harness.ErrResourcesIncompatible
 	}
@@ -109,7 +109,7 @@ func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBindi
 			return nil, err
 		}
 		hostCtx := interaction.WithToolCallID(ctx, w.CallID)
-		output, err := waitTool.InvokableRun(hostCtx, string(raw))
+		output, err := waitTool.Run(hostCtx, string(raw))
 		if err != nil {
 			return nil, err
 		}

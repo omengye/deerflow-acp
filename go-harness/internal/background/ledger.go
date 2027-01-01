@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // LedgerAdapter binds native task lifetime to the durable root ledger. Both

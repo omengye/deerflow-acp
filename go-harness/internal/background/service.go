@@ -9,20 +9,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	ds "github.com/cloudwego/eino/adk/backgroundtask/subagent"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type Service struct {
 	config                Config
 	store                 *sqlite.Store
 	tasks                 *sqlite.TaskStore
-	manager               *bt.Manager
-	registry              *bt.ExecutorRegistry
+	active                map[string]*claim
+	keys                  []string
+	handlers              map[string]Handler
 	mu                    sync.Mutex
 	attempts              map[string]*attemptState
 	inflight              map[string]bool
@@ -67,48 +65,29 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 	if cfg.DrainCancelTimeout <= 0 {
 		cfg.DrainCancelTimeout = 5 * time.Second
 	}
-	s := &Service{config: cfg, store: cfg.Store, registry: bt.NewExecutorRegistry(), attempts: map[string]*attemptState{}, inflight: map[string]bool{}, backoff: map[string]time.Time{}, wakeup: make(chan struct{}, 1), scanDone: make(chan struct{}), workersDone: make(chan struct{}), jobs: make(chan string, cfg.MaxWorkers)}
+	s := &Service{config: cfg, store: cfg.Store, active: make(map[string]*claim), handlers: make(map[string]Handler), attempts: map[string]*attemptState{}, inflight: map[string]bool{}, backoff: map[string]time.Time{}, wakeup: make(chan struct{}, 1), scanDone: make(chan struct{}), workersDone: make(chan struct{}), jobs: make(chan string, cfg.MaxWorkers)}
 	if err := s.migrate(ctx); err != nil {
 		return nil, err
 	}
 	s.tasks = cfg.Store.Tasks().WithHooks(sqlite.TaskHooks{Create: s.onCreate, Transition: s.onTransition})
-	var err error
-	s.manager, err = bt.New(ctx, &bt.Config{Tasks: s.tasks, TaskEvents: s.tasks, Executors: s.registry, HeartbeatInterval: func() time.Duration { return cfg.HeartbeatInterval }, SendTaskCreatedEvent: s.sendCreated})
-	if err != nil {
-		return nil, err
-	}
 	for _, executor := range cfg.AdditionalExecutors {
-		if executor == nil {
-			return nil, errors.New("background: nil executor")
+		if executor == nil || executor.Key() == "" || executor.Key() == subagentKey || s.handlers[executor.Key()] != nil {
+			return nil, errors.New("background: invalid or duplicate executor")
 		}
-		if err = s.registry.Register(&managedExecutor{service: s, inner: executor}); err != nil {
-			return nil, err
-		}
+		s.handlers[executor.Key()] = executor
+		s.keys = append(s.keys, executor.Key())
 	}
 	if len(cfg.AgentNames) > 0 {
-		native, err := ds.NewExecutor(&ds.ExecutorConfig[*schema.Message]{SessionStoreFactory: s.childStore, CheckPointStore: checkpointDispatcher{service: s}, DrainCancelTimeout: cfg.DrainCancelTimeout})
-		if err != nil {
-			return nil, err
-		}
+		seen := map[string]bool{}
 		for _, name := range cfg.AgentNames {
-			if err = native.Register(name, &ds.AgentRegistration[*schema.Message]{Agent: &agentProxy{name: name}}); err != nil {
-				return nil, err
+			if name == "" || seen[name] {
+				return nil, errors.New("background: invalid or duplicate durable agent name")
 			}
+			seen[name] = true
 		}
-		if err = s.registry.Register(&managedExecutor{service: s, inner: native}); err != nil {
-			return nil, err
-		}
+		s.keys = append(s.keys, subagentKey)
 	}
 	return s, nil
-}
-
-func (s *Service) sendCreated(ctx context.Context, task *bt.Task) error {
-	if sessionID, ok := adk.RunnerSessionID(ctx); ok && sessionID == task.Spec.SessionID {
-		return bt.TaskCreatedSessionEventSender[*schema.Message]()(ctx, task)
-	}
-	// SDK/worker submissions have no active parent Runner. The atomic outbox is
-	// their authoritative delivery route; no concurrent parent log writer here.
-	return nil
 }
 
 type createContextKey struct{}
@@ -193,7 +172,7 @@ func (s *Service) Submit(ctx context.Context, actor harness.TaskActor, in Submis
 		}
 	}
 	ctx = context.WithValue(ctx, createContextKey{}, in.Binding)
-	task, submitErr := s.manager.Submit(ctx, &bt.SubmitRequest{Spec: in.Spec})
+	task, submitErr := s.submitTask(ctx, in.Spec)
 	if errors.Is(submitErr, bt.ErrAlreadyExists) {
 		existing, _, loadErr := loadBinding(ctx, s.store.DB(), in.Binding.TaskID)
 		if loadErr != nil {
@@ -211,9 +190,8 @@ func (s *Service) Submit(ctx context.Context, actor harness.TaskActor, in Submis
 	return project(task, in.Binding, ""), submitErr // nonnil accepted result retains ownership on notification failure
 }
 
-// SubmitNativeSubagent uses Eino's public serializer; native payload bytes remain
-// opaque. RequestHash makes repeated origin identity independently verifiable.
-func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskActor, b Binding, input *adk.AgentInput, description string) (harness.BackgroundTask, error) {
+// SubmitNativeSubagent binds immutable agent input to an idempotent task origin.
+func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskActor, b Binding, input *AgentInput, description string) (harness.BackgroundTask, error) {
 	if b.ContinuationOf != "" || b.InvocationID != "" {
 		return harness.BackgroundTask{}, harness.ErrPermissionDenied
 	}
@@ -228,8 +206,7 @@ func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskAc
 	if s.config.Budgets == nil || b.AgentVersion == "" {
 		return harness.BackgroundTask{}, harness.ErrBackgroundUnavailable
 	}
-	// Native Submit serializes its public request. A short-lived request scope
-	// lets the transaction hook derive the final native Spec hash before create.
+	// The transaction hook binds the final serialized spec to the origin.
 	if b.ParentSessionID != "" && b.ParentSessionID != actor.SessionID {
 		return harness.BackgroundTask{}, harness.ErrPermissionDenied
 	}
@@ -238,13 +215,13 @@ func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskAc
 	if err != nil {
 		return harness.BackgroundTask{}, err
 	}
-	b.ExecutorKey = ds.ExecutorKey
+	b.ExecutorKey = subagentKey
 	b.TaskID = originTaskID(b)
 	if b.ChildSessionID == "" {
 		b.ChildSessionID = b.TaskID + "/session"
 	}
 	data, hashErr := json.Marshal(struct {
-		Input       *adk.AgentInput
+		Input       *AgentInput
 		Description string
 	}{input, description})
 	if hashErr != nil {
@@ -263,7 +240,7 @@ func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskAc
 	}
 	request := &nativeSubmission{actor: actor, binding: b}
 	ctx = context.WithValue(ctx, nativeContextKey{}, request)
-	task, err := ds.Submit(ctx, s.manager, &ds.SubmitRequest[*schema.Message]{TaskID: b.TaskID, SubAgentName: b.AgentVersion, Input: input, Description: description, SessionID: actor.SessionID, ChildSessionID: b.ChildSessionID})
+	task, err := s.submitAgent(ctx, b, input, description)
 	if errors.Is(err, bt.ErrAlreadyExists) {
 		return s.nativeReplay(ctx, actor, b)
 	}
@@ -279,7 +256,7 @@ func (s *Service) SubmitNativeSubagent(ctx context.Context, actor harness.TaskAc
 }
 
 func (s *Service) nativeReplay(ctx context.Context, actor harness.TaskActor, b Binding) (harness.BackgroundTask, error) {
-	old, err := s.manager.Get(ctx, b.TaskID)
+	old, err := s.tasks.Get(ctx, b.TaskID)
 	if err != nil {
 		return harness.BackgroundTask{}, err
 	}
@@ -316,28 +293,4 @@ func (s *Service) wake() {
 }
 func attemptKey(scope TaskScope) string {
 	return fmt.Sprintf("%s/%d", scope.Binding.TaskID, scope.Attempt)
-}
-
-type agentProxy struct{ name string }
-
-func (p *agentProxy) Name(context.Context) string        { return p.name }
-func (p *agentProxy) Description(context.Context) string { return "Durable task-owned child agent" }
-func (p *agentProxy) Run(ctx context.Context, input *adk.AgentInput, opts ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	v, ok := ctx.Value(attemptContextKey{}).(*attemptContext)
-	if !ok || v.attempt == nil || v.attempt.Agent == nil {
-		return agentError(harness.ErrBackgroundUnavailable)
-	}
-	return v.attempt.Agent.Run(ctx, input, opts...)
-}
-func (p *agentProxy) Resume(ctx context.Context, info *adk.ResumeInfo, opts ...adk.AgentRunOption) *adk.AsyncIterator[*adk.AgentEvent] {
-	v, ok := ctx.Value(attemptContextKey{}).(*attemptContext)
-	if !ok || v.attempt == nil || v.attempt.Agent == nil {
-		return agentError(harness.ErrBackgroundUnavailable)
-	}
-	return v.attempt.Agent.Resume(ctx, info, opts...)
-}
-func agentError(err error) *adk.AsyncIterator[*adk.AgentEvent] {
-	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
-	go func() { defer gen.Close(); gen.Send(&adk.AgentEvent{Err: err}) }()
-	return iter
 }

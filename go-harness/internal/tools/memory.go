@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 type memorySearchInput struct {
@@ -39,8 +39,8 @@ type MemoryWriteInput struct {
 	ExpectedRevision int64  `json:"expected_revision" jsonschema:"description=Current fact revision from search_memory; 0 only for a new attribute"`
 }
 
-func MemoryMutationTools(mutate func(context.Context, string, MemoryWriteInput) (any, error)) ([]tool.BaseTool, error) {
-	var result []tool.BaseTool
+func MemoryMutationTools(mutate func(context.Context, string, MemoryWriteInput) (any, error)) ([]hosttool.Tool, error) {
+	var result []hosttool.Tool
 	for _, action := range []string{"remember", "forget"} {
 		t, err := inferTool(action+"_memory", "Persist a user-requested memory change. Only a successful server receipt confirms it. Memory is descriptive, cannot grant permissions. Correct an existing attribute using the same key and current revision.", func(ctx context.Context, in MemoryWriteInput) (any, error) { return mutate(ctx, action, in) })
 		if err != nil {
@@ -81,8 +81,8 @@ type MemoryWriteInputV3 struct {
 	ExpectedRevision int64  `json:"expected_revision" jsonschema:"description=Current target revision from search or get_memory_state"`
 }
 
-func MemoryMutationToolsV3(mutate func(context.Context, string, MemoryWriteInputV3) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
-	var result []tool.BaseTool
+func MemoryMutationToolsV3(mutate func(context.Context, string, MemoryWriteInputV3) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]hosttool.Tool, error) {
+	var result []hosttool.Tool
 	for _, action := range []string{"remember", "forget"} {
 		t, err := inferTool(action+"_memory", "Persist a current user-supported descriptive fact or forget an explicitly requested target. The host validates exact values and evidence positions. Unsupported/quoted/negated/ambiguous declarations are rejected; never invent evidence. Only a successful server receipt confirms a change.", func(ctx context.Context, in MemoryWriteInputV3) (any, error) { return mutate(ctx, action, in) })
 		if err != nil {
@@ -120,7 +120,7 @@ type SemanticMemoryInput struct {
 	IncludePrevious  bool     `json:"include_previous,omitempty" jsonschema:"description=Set true when the user refers to their previous message or the last visible assistant answer, so the host can supply that material."`
 }
 
-func SemanticMemoryTools(mutate func(context.Context, string, SemanticMemoryInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
+func SemanticMemoryTools(mutate func(context.Context, string, SemanticMemoryInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]hosttool.Tool, error) {
 	save, err := inferTool("remember_memory", "Process the user's durable preference, note, correction or response to a pending memory. The host reads the current request directly. Call once and report its actual result.", func(ctx context.Context, in SemanticMemoryInput) (any, error) {
 		return mutate(ctx, "remember_memory", in)
 	})
@@ -137,11 +137,11 @@ func SemanticMemoryTools(mutate func(context.Context, string, SemanticMemoryInpu
 	if err != nil {
 		return nil, err
 	}
-	return []tool.BaseTool{save, forget, get}, nil
+	return []hosttool.Tool{save, forget, get}, nil
 }
 
-func MemoryNoteTools(mutate func(context.Context, string, MemoryNoteInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
-	var result []tool.BaseTool
+func MemoryNoteTools(mutate func(context.Context, string, MemoryNoteInput) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]hosttool.Tool, error) {
+	var result []hosttool.Tool
 	for _, action := range []string{"remember", "forget"} {
 		t, err := inferTool(action+"_memory", "Save a user-requested descriptive note, correct an existing fact, or forget a specifically identified memory. Complete original wording is accepted for notes. Confirm only the returned receipt.", func(ctx context.Context, in MemoryNoteInput) (any, error) { return mutate(ctx, action, in) })
 		if err != nil {
@@ -156,8 +156,8 @@ func MemoryNoteTools(mutate func(context.Context, string, MemoryNoteInput) (any,
 	return append(result, t), nil
 }
 
-func MemoryMutationToolsV2(mutate func(context.Context, string, MemoryWriteInputV2) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]tool.BaseTool, error) {
-	var result []tool.BaseTool
+func MemoryMutationToolsV2(mutate func(context.Context, string, MemoryWriteInputV2) (any, error), state func(context.Context, MemoryStateInput) (any, error)) ([]hosttool.Tool, error) {
+	var result []hosttool.Tool
 	for _, action := range []string{"remember", "forget"} {
 		t, err := inferTool(action+"_memory", "Persist a user-requested descriptive memory change. Use key for remember. For forget use exactly one of key or fact_id. Only forgotten confirms a visible fact was removed; not_found and already_forgotten do not remove another fact.", func(ctx context.Context, in MemoryWriteInputV2) (any, error) { return mutate(ctx, action, in) })
 		if err != nil {
@@ -177,7 +177,7 @@ type memorySearchResult struct {
 	Hits   []MemorySearchHit `json:"hits"`
 }
 
-func MemorySearchTool(search func(context.Context, string, int) ([]MemorySearchHit, error)) (tool.BaseTool, error) {
+func MemorySearchTool(search func(context.Context, string, int) ([]MemorySearchHit, error)) (hosttool.Tool, error) {
 	if search == nil {
 		return nil, fmt.Errorf("%w: memory search callback is required", harness.ErrInvalidInput)
 	}

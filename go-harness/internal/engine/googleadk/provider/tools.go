@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -82,10 +83,11 @@ func (a *attempt) checkChat(calls []*genai.FunctionCall) error {
 	}
 	seen := make(map[string]bool)
 	for i, call := range result.Choices[0].Message.ToolCalls {
-		if seen[call.ID] || !matches(calls[i], call.ID, call.Function.Name, call.Function.Arguments) {
+		if seen[call.ID] || !a.matches(calls[i], call.ID, call.Function.Name, call.Function.Arguments) {
 			return ErrInvalidToolCall
 		}
 		seen[call.ID] = true
+		a.arguments = append(a.arguments, call.Function.Arguments)
 	}
 	return nil
 }
@@ -132,10 +134,11 @@ func (a *attempt) checkResponses(calls []*genai.FunctionCall, r *model.LLMRespon
 			}
 		case "function_call":
 			i := len(items)
-			if i >= len(calls) || seen[item.CallID] || (item.Status != "" && item.Status != "completed") || !matches(calls[i], item.CallID, item.Name, item.Arguments.OfString) {
+			if i >= len(calls) || seen[item.CallID] || (item.Status != "" && item.Status != "completed") || !a.matches(calls[i], item.CallID, item.Name, item.Arguments.OfString) {
 				return ErrInvalidToolCall
 			}
 			seen[item.CallID] = true
+			a.arguments = append(a.arguments, item.Arguments.OfString)
 			items = append(items, binding{CallID: item.CallID, ItemID: item.ID, Reasoning: reasoning})
 			reasoning = nil
 		}
@@ -146,12 +149,27 @@ func (a *attempt) checkResponses(calls []*genai.FunctionCall, r *model.LLMRespon
 	return a.history.save(r, items)
 }
 
-func matches(fc *genai.FunctionCall, id, name, raw string) bool {
+func (a *attempt) matches(fc *genai.FunctionCall, id, name, raw string) bool {
 	if id == "" || name == "" || id != fc.ID || name != fc.Name || !validObject(raw, strings.HasPrefix(name, "mcp_")) {
 		return false
 	}
 	var args map[string]any
-	return json.Unmarshal([]byte(raw), &args) == nil && reflect.DeepEqual(args, fc.Args)
+	if json.Unmarshal([]byte(raw), &args) != nil {
+		return false
+	}
+	if reflect.DeepEqual(args, fc.Args) {
+		return true
+	}
+	if name != "secret_manage" || a.sealed == nil {
+		return false
+	}
+	before, err := json.Marshal(args)
+	if err != nil {
+		return false
+	}
+	defer clear(before)
+	after, err := json.Marshal(fc.Args)
+	return err == nil && a.sealed(id, sha256.Sum256(before), sha256.Sum256(after))
 }
 
 func validObject(raw string, mcp bool) bool {

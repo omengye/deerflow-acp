@@ -7,10 +7,9 @@ import (
 	"encoding/json"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 const roleResultNotification bt.NotificationKind = "role_result"
@@ -136,7 +135,7 @@ func readRoleResultTx(ctx context.Context, tx *sql.Tx, b background.Binding, spe
 }
 
 func roleContextSummary(saved savedRoleContext) (string, error) {
-	var messages []*schema.Message
+	var messages []*roleMessage
 	if json.Unmarshal(saved.Context.Messages, &messages) != nil || len(messages) == 0 {
 		return "", continuationConflict("completed role has no result")
 	}

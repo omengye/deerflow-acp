@@ -7,9 +7,9 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func admitContinuationFixture(ctx context.Context, f *backgroundTargetFixture, c *BackgroundContinuation) error {
@@ -39,7 +39,7 @@ func admitContinuationFixture(ctx context.Context, f *backgroundTargetFixture, c
 		}
 		return f.owner.adapter.BindTaskTx(ctx, tx, b)
 	}})
-	_, err := tasks.Create(c.Context(ctx), &bt.CreateTaskRequest{Spec: bt.Spec{ID: b.TaskID, SessionID: b.ParentSessionID, ExecutorKey: "fixture", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
+	_, err := tasks.Create(c.Context(ctx), &bt.Create{Spec: bt.Spec{ID: b.TaskID, SessionID: b.ParentSessionID, ExecutorKey: "fixture", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
 	return err
 }
 

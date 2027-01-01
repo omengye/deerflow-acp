@@ -1,4 +1,4 @@
-// Package background assembles Eino task lifecycle, durable ownership, fenced
+// Package background manages durable task lifecycle, durable ownership, fenced
 // child stores and bounded workers. It never installs model-visible tools.
 package background
 
@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // Binding is immutable deployment-owned intent. SubmittedBy is audit data;
@@ -177,7 +177,7 @@ type Config struct {
 	AgentNames []string
 	// AdditionalExecutors supports explicit deployment executors and fixtures.
 	// They share all binding, lease, budget and lifecycle transaction gates.
-	AdditionalExecutors                                                    []bt.Executor
+	AdditionalExecutors                                                    []Handler
 	MaxWorkers                                                             int
 	PollInterval, HeartbeatInterval, NotificationLease, DrainCancelTimeout time.Duration
 	MaxCheckpointBytes                                                     int

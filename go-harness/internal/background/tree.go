@@ -8,9 +8,9 @@ import (
 	"fmt"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // UNION makes reads terminate even if a damaged database contains a cycle.
@@ -303,7 +303,7 @@ func (s *Service) applyStops(ctx context.Context, subtree string) error {
 			return errors.Join(append(failures, err)...)
 		}
 		for _, item := range batch {
-			_, err = s.manager.RequestCancel(ctx, item.id, bt.WithCancellationReason(item.reason))
+			err = s.requestCancel(ctx, item.id, item.reason)
 			if err != nil && !errors.Is(err, bt.ErrAlreadyTerminal) {
 				failures = append(failures, fmt.Errorf("cancel task %s: %w", item.id, err))
 			}

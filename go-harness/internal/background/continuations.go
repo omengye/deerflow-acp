@@ -8,11 +8,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	ds "github.com/cloudwego/eino/adk/backgroundtask/subagent"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type continuationSubmissionKey struct{}
@@ -28,7 +25,7 @@ func ContinuationTaskID(b Binding) string { return originTaskID(b) }
 // validator which runs in the native creation transaction. The host validator
 // proves the saved notification, role, parent terminal state and quota. No
 // completed worker lease or model-supplied binding can stand in for that proof.
-func (s *Service) SubmitContinuation(ctx context.Context, actor harness.TaskActor, b Binding, input *adk.AgentInput, description string, check func(context.Context, *sql.Tx, Binding) error) (harness.BackgroundTask, error) {
+func (s *Service) SubmitContinuation(ctx context.Context, actor harness.TaskActor, b Binding, input *AgentInput, description string, check func(context.Context, *sql.Tx, Binding) error) (harness.BackgroundTask, error) {
 	if b.ContinuationOf == "" || b.InvocationID == "" || b.RootSession() != actor.SessionID || check == nil || s.config.Attempts == nil {
 		return harness.BackgroundTask{}, harness.ErrPermissionDenied
 	}
@@ -46,7 +43,7 @@ func (s *Service) SubmitContinuation(ctx context.Context, actor harness.TaskActo
 	if s.config.Budgets == nil {
 		return harness.BackgroundTask{}, harness.ErrBackgroundUnavailable
 	}
-	b.TaskID, b.ExecutorKey = originTaskID(b), ds.ExecutorKey
+	b.TaskID, b.ExecutorKey = originTaskID(b), subagentKey
 	if b.ChildSessionID == "" {
 		b.ChildSessionID = b.TaskID + "/session"
 	}
@@ -54,7 +51,7 @@ func (s *Service) SubmitContinuation(ctx context.Context, actor harness.TaskActo
 		return harness.BackgroundTask{}, harness.ErrPermissionDenied
 	}
 	data, err := json.Marshal(struct {
-		Input       *adk.AgentInput
+		Input       *AgentInput
 		Description string
 	}{input, description})
 	if err != nil {
@@ -74,7 +71,7 @@ func (s *Service) SubmitContinuation(ctx context.Context, actor harness.TaskActo
 	}
 	ctx = context.WithValue(ctx, continuationSubmissionKey{}, &continuationSubmission{actor: actor, check: check})
 	ctx = context.WithValue(ctx, nativeContextKey{}, &nativeSubmission{actor: nativeActor, binding: b})
-	task, err := ds.Submit(ctx, s.manager, &ds.SubmitRequest[*schema.Message]{TaskID: b.TaskID, SubAgentName: b.AgentVersion, Input: input, Description: description, SessionID: b.ParentSessionID, ChildSessionID: b.ChildSessionID})
+	task, err := s.submitAgent(ctx, b, input, description)
 	if errors.Is(err, bt.ErrAlreadyExists) {
 		old, _, loadErr := loadBinding(ctx, s.store.DB(), b.TaskID)
 		if loadErr != nil || old.RequestHash != b.RequestHash || old.ExecutionContract != b.ExecutionContract {

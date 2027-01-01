@@ -42,7 +42,7 @@ func TestReadObservationsRequireValidatedContentAndInheritSubset(t *testing.T) {
 	if _, err = child.Get(ctx, "research"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = child.ReadFileTool().InvokableRun(ctx, `{"skill":"research","path":"guide.txt"}`); err != nil {
+	if _, err = child.ReadFileTool().Run(ctx, `{"skill":"research","path":"guide.txt"}`); err != nil {
 		t.Fatal(err)
 	}
 	if len(reads) != 2 || reads[0].Kind != "skill_load" || reads[1].Kind != "support_read" || reads[0].File.Path != "SKILL.md" || reads[1].File.Path != "guide.txt" {
@@ -54,7 +54,7 @@ func TestReadObservationsRequireValidatedContentAndInheritSubset(t *testing.T) {
 		}
 	}
 	for _, args := range []string{`{"skill":"research","path":"binary.dat"}`, `{"skill":"research","path":"missing"}`, `{"skill":"research","path":"../guide.txt"}`} {
-		if _, err = child.ReadFileTool().InvokableRun(ctx, args); err == nil {
+		if _, err = child.ReadFileTool().Run(ctx, args); err == nil {
 			t.Fatal("invalid read succeeded")
 		}
 	}
@@ -76,7 +76,7 @@ func TestReadObserverFailureDoesNotReturnUnrecordedContent(t *testing.T) {
 	if loaded, err := s.Get(context.Background(), "research"); !errors.Is(err, failure) || loaded.Content != "" {
 		t.Fatalf("content escaped unrecorded: %+v %v", loaded, err)
 	}
-	if content, err := s.ReadFileTool().InvokableRun(context.Background(), `{"skill":"research","path":"SKILL.md"}`); !errors.Is(err, failure) || content != "" {
+	if content, err := s.ReadFileTool().Run(context.Background(), `{"skill":"research","path":"SKILL.md"}`); !errors.Is(err, failure) || content != "" {
 		t.Fatalf("file escaped unrecorded: %q %v", content, err)
 	}
 }

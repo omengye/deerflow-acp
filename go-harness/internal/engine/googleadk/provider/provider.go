@@ -103,6 +103,8 @@ type attempt struct {
 	audio                  bool
 	watch                  *watchdog
 	history                history
+	arguments              []string
+	sealed                 func(string, [32]byte, [32]byte) bool
 }
 
 // Bound the transient observation, which is never logged or sent to clients.
@@ -214,6 +216,19 @@ func (g *guard) take(ctx agent.Context) *attempt {
 }
 
 func (g *guard) failed(ctx agent.Context, _ *model.LLMRequest, err error) (*model.LLMResponse, error) {
+	if !g.responses && ctx.Err() == nil && errors.Is(err, openaimodel.ErrNoTextOrToolContent) {
+		id, ok := agent.IdentityFromContext(ctx)
+		if state, found := g.calls.Load(id); ok && found {
+			a := state.(*attempt)
+			if a.invocation == ctx.InvocationID() {
+				if turn := a.emptyAssistantTurn(); turn != nil {
+					// ADK still runs all after-model callbacks for a recovered
+					// response. Leave ownership and accounting to those callbacks.
+					return turn, nil
+				}
+			}
+		}
+	}
 	a := g.take(ctx)
 	return nil, g.recordFailure(ctx, a.failure(err))
 }
@@ -263,8 +278,22 @@ func (g *guard) after(ctx agent.Context, r *model.LLMResponse, err error) (*mode
 	if r.FinishReason != genai.FinishReasonStop || r.Interrupted || r.ErrorCode != "" {
 		return nil, ErrInvalidToolCall
 	}
-	if g.responses {
-		return nil, a.checkResponses(calls, r)
+	if g.metrics != nil {
+		a.sealed = g.metrics.SealedArguments
 	}
-	return nil, a.checkChat(calls)
+	if g.responses {
+		err = a.checkResponses(calls, r)
+	} else {
+		err = a.checkChat(calls)
+	}
+	if err == nil && g.metrics != nil && g.metrics.WireArguments != nil {
+		for i, fc := range calls {
+			// Secret management arguments must be sealed by the output
+			// guard before any other host component receives them.
+			if fc.Name != "secret_manage" {
+				g.metrics.WireArguments(ctx.InvocationID(), ctx.AgentName(), fc.ID, fc.Name, a.arguments[i])
+			}
+		}
+	}
+	return nil, err
 }

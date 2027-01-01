@@ -45,7 +45,7 @@ func TestHashlineExtensionPinsLegacyAndAutomaticContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			if info.Name == "edit_file" {
-				if strings.Contains(info.Desc, "anchors") != want {
+				if strings.Contains(info.Description, "anchors") != want {
 					t.Fatalf("expected anchored editor=%v", want)
 				}
 				return run.State

@@ -8,9 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // Native Manager treats ErrDrainCheckpointUnavailable as an instruction to
@@ -34,7 +33,7 @@ func backgroundExecutionDiagnostic(err error) error {
 	if marker, ok := err.(interface{ PersistenceFailure() bool }); ok && marker.PersistenceFailure() {
 		return err
 	}
-	if _, ok := err.(*adk.CancelError); ok || err == context.Canceled || err == adk.ErrStreamCanceled {
+	if err == context.Canceled || legacyCancellation(err) {
 		return nil
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {

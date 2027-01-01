@@ -61,6 +61,14 @@ func (s *Set) Prepare(ctx context.Context, p harness.PermissionRequest) (harness
 	if s.cfg.ForegroundRole {
 		p.OnceOnly, p.RequiresHuman = true, true
 	}
+	if s.cfg.Delegated && p.ToolName == "skill_run" {
+		req := s.cfg.Request
+		var target struct{ Name string }
+		if !p.TrustedBuiltin || s.readOnly() || req.RoleTools == nil || !req.RoleTools.Allows("execute") ||
+			json.Unmarshal(p.Arguments, &target) != nil || !slices.Contains(req.RoleSkills, target.Name) {
+			return p, harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
+		}
+	}
 	if allowed, err := s.roleSkillAllowed(p); err != nil || !allowed {
 		if err != nil || !x.TeamControlled() {
 			return p, harness.ErrPermissionDenied
@@ -118,41 +126,12 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 	if e.trusted && p.ToolName == "ask_user_question" && !s.cfg.Delegated {
 		return harness.AllowOnce, nil
 	}
-	protected := c.PermissionMode.RequiresToolPermission(p.ToolName, e.trusted)
-	interactive := x.UsesSessionApproval()
-	ask := protected || interactive || s.readOnly() || x.TeamControlled()
-	if e.durableWait(p.ToolName) && !s.readOnly() && !x.TeamControlled() {
-		// Waiting reads an existing authorized dependency. Explicit rules
-		// below still apply, including an operator-specified prompt.
-		ask = false
-	}
-	if interactive && !s.readOnly() && !x.TeamControlled() && e.trusted && !protected {
-		switch x.ApprovalMode {
-		case harness.ApprovalFullAccess:
-			ask = false
-		case harness.ApprovalAuto:
-			ask = harness.ToolRisk(p, x.CWD, "") != harness.RiskLow
-		}
-	}
-	explicit := harness.ExplicitSecretApproval(p) || p.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil || p.ToolName == "skill_edit"
-	if len(c.PermissionRules) > 0 {
-		action, _, _ := c.PermissionRules.Evaluate(p, x.CWD)
-		switch action {
-		case harness.PermissionActionDeny:
-			return harness.RejectOnce, nil
-		case harness.PermissionActionAsk:
-			ask = true
-			p.OnceOnly = true
-		case harness.PermissionActionAllow:
-			if sensitive, _ := harness.IsSensitiveWorkspace(x.CWD); sensitive {
-				ask = true
-				p.OnceOnly = true
-			} else if !interactive && !s.readOnly() && !x.TeamControlled() {
-				ask = false
-			}
-		}
-	}
-	if !ask && !explicit && !p.RequiresHuman {
+	route := s.permissionRoute(ctx, e, &p)
+	switch route.Route {
+	case "policy_deny":
+		return harness.RejectOnce, nil
+	case "pending":
+	default:
 		return harness.AllowOnce, nil
 	}
 	if c.Permission == nil {
@@ -171,6 +150,69 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 		return s.authorizeRefresh(ctx, p)
 	}
 	return decision, nil
+}
+
+func (s *Set) trace(ctx context.Context, p harness.PermissionRequest) *harness.PermissionTrace {
+	e, err := s.lookup(p.ToolName)
+	if err != nil {
+		return nil
+	}
+	return s.permissionRoute(ctx, e, &p)
+}
+
+func (s *Set) permissionRoute(ctx context.Context, e *entry, req *harness.PermissionRequest) *harness.PermissionTrace {
+	c := s.cfg
+	x := c.Request.Session
+	p := *req
+	trace := &harness.PermissionTrace{Session: x, Route: "pending"}
+	protected := c.PermissionMode.RequiresToolPermission(p.ToolName, e.trusted)
+	interactive := x.UsesSessionApproval()
+	ask := protected || interactive || s.readOnly() || x.TeamControlled()
+	if e.durableWait(p.ToolName) && !s.readOnly() && !x.TeamControlled() {
+		// Waiting reads an existing authorized dependency. Explicit rules
+		// below still apply, including an operator-specified prompt.
+		ask = false
+	}
+	if interactive && !s.readOnly() && !x.TeamControlled() && e.trusted && !protected {
+		switch x.ApprovalMode {
+		case harness.ApprovalFullAccess:
+			ask = false
+		case harness.ApprovalAuto:
+			ask = harness.ToolRisk(p, x.CWD, "") != harness.RiskLow
+		}
+	}
+	explicit := harness.ExplicitSecretApproval(p) || p.CredentialScope != nil && secrets.RemoteEnrollmentHandler(ctx) != nil || p.ToolName == "skill_edit"
+	if len(c.PermissionRules) > 0 {
+		action, rule, _ := c.PermissionRules.Evaluate(p, x.CWD)
+		if rule != nil {
+			trace.RuleID = rule.ID
+		}
+		switch action {
+		case harness.PermissionActionDeny:
+			trace.Route = "policy_deny"
+			return trace
+		case harness.PermissionActionAsk:
+			ask = true
+			req.OnceOnly = true
+		case harness.PermissionActionAllow:
+			if sensitive, _ := harness.IsSensitiveWorkspace(x.CWD); sensitive {
+				ask = true
+				req.OnceOnly = true
+			} else if !interactive && !s.readOnly() && !x.TeamControlled() {
+				ask = false
+			}
+		}
+	}
+	if !ask && !explicit && !p.RequiresHuman {
+		trace.Route = "builtin_safe"
+		if x.ApprovalMode == harness.ApprovalFullAccess {
+			trace.Route = "full_access"
+		} else if trace.RuleID != "" {
+			trace.Route = "policy_allow"
+		}
+	}
+
+	return trace
 }
 
 type refreshGrant struct {

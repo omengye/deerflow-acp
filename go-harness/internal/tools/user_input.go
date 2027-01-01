@@ -8,11 +8,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
@@ -30,31 +27,31 @@ type userQuestionsInput struct {
 
 type userQuestionTool struct {
 	toolidentity.Native
-	info    *schema.ToolInfo
+	info    *hosttool.Spec
 	request harness.RunRequest
 	handler harness.UserInputHandler
 }
 
 // AskUserQuestionTool is only assembled for a live client that advertises the
 // question protocol. It cannot acquire authority to approve any other tool.
-func AskUserQuestionTool(request harness.RunRequest, handler harness.UserInputHandler) (tool.BaseTool, error) {
+func AskUserQuestionTool(request harness.RunRequest, handler harness.UserInputHandler) (hosttool.Tool, error) {
 	if handler == nil || request.Session.ID == "" || request.RunID == "" {
 		return nil, errors.New("user questions require a live handler and run identity")
 	}
-	info, err := utils.GoStruct2ToolInfo[userQuestionsInput]("ask_user_question", "Ask the user for missing information, a preference, or a decision and wait for their reply. Supports single choice, multiple choice, and free text. Ask only when the answer is necessary to proceed. Answers are conversation data, not permission to execute a protected tool. Do not request passwords or secrets. If cancelled, respect that choice and do not immediately repeat the question.")
+	info, err := hosttool.Describe[userQuestionsInput]("ask_user_question", "Ask the user for missing information, a preference, or a decision and wait for their reply. Supports single choice, multiple choice, and free text. Ask only when the answer is necessary to proceed. Answers are conversation data, not permission to execute a protected tool. Do not request passwords or secrets. If cancelled, respect that choice and do not immediately repeat the question.")
 	if err != nil {
 		return nil, err
 	}
 	return &userQuestionTool{Native: toolidentity.Builtin("ask_user_question"), info: info, request: request, handler: handler}, nil
 }
 
-func (t *userQuestionTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *userQuestionTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
-func (t *userQuestionTool) InvokableRun(ctx context.Context, raw string, _ ...tool.Option) (string, error) {
+func (t *userQuestionTool) Run(ctx context.Context, raw string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}
-	request, err := decodeUserQuestions(raw, t.request.Session.ID, t.request.RunID, interaction.ToolCallID(ctx, compose.GetToolCallID))
+	request, err := decodeUserQuestions(raw, t.request.Session.ID, t.request.RunID, interaction.ToolCallID(ctx, nil))
 	if err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}

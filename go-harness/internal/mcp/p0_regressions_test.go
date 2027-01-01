@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	official "github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
@@ -48,7 +47,7 @@ func TestEmbeddedResourceTextAcceptedBinaryRejected(t *testing.T) {
 			Text:     "# Hello from MCP resource",
 		},
 	}
-	got, err := captureToolImages(ctx, official.ToolCallInfo{}, &sdk.CallToolResult{
+	got, err := captureToolImages(ctx, &sdk.CallToolResult{
 		Content: []sdk.Content{textRes},
 	})
 	if err != nil || got == nil || len(got.Content) != 1 {
@@ -62,7 +61,7 @@ func TestEmbeddedResourceTextAcceptedBinaryRejected(t *testing.T) {
 			Blob:     []byte{0x01, 0x02, 0x03},
 		},
 	}
-	if _, err := captureToolImages(ctx, official.ToolCallInfo{}, &sdk.CallToolResult{
+	if _, err := captureToolImages(ctx, &sdk.CallToolResult{
 		Content: []sdk.Content{binRes},
 	}); !errors.Is(err, harness.ErrInvalidInput) {
 		t.Fatalf("binary EmbeddedResource was not rejected: %v", err)

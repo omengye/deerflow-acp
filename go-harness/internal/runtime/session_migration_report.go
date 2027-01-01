@@ -58,6 +58,11 @@ func InspectEngineMigration(ctx context.Context, db *sql.DB) (EngineMigrationRep
 		return report, err
 	}
 	defer tx.Rollback()
+	return inspectEngineMigrationTx(ctx, tx)
+}
+
+func inspectEngineMigrationTx(ctx context.Context, tx *sql.Tx) (EngineMigrationReport, error) {
+	var report EngineMigrationReport
 	tables, err := sessionTables(ctx, tx)
 	if err != nil {
 		return report, err
@@ -236,6 +241,8 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 	for _, q := range []string{
 		`SELECT COUNT(*) FROM harness_sessions s WHERE
           (SELECT COUNT(*) FROM harness_session_engines b WHERE b.session_id=s.id AND active=1)<>1`,
+		`SELECT COUNT(*) FROM harness_run_engines r LEFT JOIN harness_runs h ON h.id=r.run_id
+          WHERE h.id IS NULL`,
 		`SELECT COUNT(*) FROM harness_runs h LEFT JOIN harness_run_engines r ON r.run_id=h.id
           LEFT JOIN harness_session_engines b ON b.session_id=h.session_id AND b.generation=r.generation
           WHERE h.session_id<>r.session_id OR b.engine IS NULL OR
@@ -284,7 +291,8 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 }
 
 // Private role sessions are never independent session owners. Require the
-// exact call identity, run generation and active execution, not just a prefix.
+// exact call identity and run generation plus an active lease or a retained
+// continuation. Never exclude sessions solely by their prefix.
 func inspectPrivateRoleOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool, r *EngineMigrationReport) error {
 	const orphan = `FROM sessions s WHERE s.app_name='deerflow' AND NOT EXISTS
 	(SELECT 1 FROM harness_session_engines b WHERE b.engine='adk' AND s.app_name=b.app_name AND s.user_id=b.user_id AND s.id=b.native_session_id)`
@@ -293,18 +301,34 @@ func inspectPrivateRoleOwners(ctx context.Context, tx *sql.Tx, tables map[string
 		return err
 	}
 	r.InvalidBindings += count
-	if count == 0 || !tables["harness_foreground_delegations"] || !tables["harness_agent_invocations"] || !tables["harness_executions"] {
+	if count == 0 || !tables["harness_foreground_delegations"] || !tables["harness_agent_invocations"] {
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT d.invocation_id,d.run_id,i.parent_id,d.tool_call_id
+	ownership := "0"
+	if tables["harness_executions"] {
+		ownership += ` OR (b.active=1 AND EXISTS(SELECT 1 FROM harness_executions e WHERE e.run_id=d.run_id AND e.root_budget_id=i.root_id
+			AND e.session_id=b.session_id AND e.status IN ('running','resuming','suspending','waiting_input')))`
+	}
+	if tables["harness_background_specs"] && tables["budget_members"] && tables["eino_background_tasks"] {
+		ownership += ` OR (b.active=1 AND EXISTS(SELECT 1 FROM harness_background_specs t
+			JOIN budget_members m ON m.id=t.task_id AND m.session_id=t.child_session_id AND m.root_id=i.root_id
+			JOIN eino_background_tasks k ON k.id=t.task_id
+			WHERE t.task_id=d.run_id AND t.child_session_id=b.session_id AND k.status IN ('running','pending','suspended','waiting_input')))`
+	}
+	prefix := ""
+	if tables["harness_role_contexts"] && tables["harness_role_context_stages"] {
+		prefix = retainedRoleSessions + " "
+		ownership += ` OR EXISTS(SELECT 1 FROM retained p WHERE p.run_id=d.run_id AND p.role_id=i.id AND p.root_id=i.root_id)`
+	}
+	rows, err := tx.QueryContext(ctx, prefix+`SELECT d.invocation_id,d.run_id,i.parent_id,d.tool_call_id
 FROM harness_foreground_delegations d
 JOIN harness_agent_invocations i ON i.id=d.invocation_id
-JOIN harness_executions e ON e.run_id=d.run_id AND e.root_budget_id=i.root_id
-JOIN harness_run_engines r ON r.run_id=e.run_id AND r.session_id=e.session_id
+JOIN harness_runs h ON h.id=d.run_id
+JOIN harness_run_engines r ON r.run_id=d.run_id AND r.session_id=h.session_id
 JOIN harness_session_engines b ON b.session_id=r.session_id AND b.generation=r.generation
 JOIN (SELECT s.app_name,s.user_id,s.id `+orphan+`) n ON n.app_name=b.app_name AND n.user_id=b.user_id
 AND n.id='df-role:'||b.native_session_id||':'||substr(d.invocation_id,6)
-WHERE b.engine='adk' AND b.active=1 AND e.status IN ('running','resuming','suspending','waiting_input')`)
+WHERE b.engine='adk' AND (`+ownership+`)`)
 	if err != nil {
 		return err
 	}

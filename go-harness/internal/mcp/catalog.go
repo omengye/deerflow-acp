@@ -13,9 +13,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 const maxCatalogBytes = 8 << 20
@@ -42,12 +41,12 @@ func (c CatalogTool) HasDefinition() bool { return len(c.definition) > 0 }
 
 // Give model providers a private copy of just the selected definitions.
 // The immutable bytes also identify the exact adapter used for dispatch.
-func (c CatalogTool) Definition() (*schema.ToolInfo, error) {
-	var info schema.ToolInfo
+func (c CatalogTool) Definition() (*hosttool.Spec, error) {
+	var info catalogDefinition
 	if err := json.Unmarshal(c.definition, &info); err != nil {
 		return nil, err
 	}
-	return &info, nil
+	return info.spec()
 }
 
 type CatalogServer struct {
@@ -62,11 +61,11 @@ func cardFor(t *guardTool) (CatalogTool, error) {
 	if err != nil {
 		return CatalogTool{}, err
 	}
-	runes := []rune(strings.Join(strings.Fields(info.Desc), " "))
+	runes := []rune(strings.Join(strings.Fields(info.Description), " "))
 	return CatalogTool{ToolPin: ToolPin{Server: t.endpoint.name, Name: info.Name, Digest: fmt.Sprintf("%x", sha256.Sum256(t.info))}, Original: t.original, Description: string(runes[:min(240, len(runes))]), definition: t.info}, nil
 }
 
-func catalogTools(items []tool.BaseTool) ([]CatalogTool, int, error) {
+func catalogTools(items []hosttool.Tool) ([]CatalogTool, int, error) {
 	cards := make([]CatalogTool, 0, len(items))
 	size := 0
 	for _, item := range items {
@@ -200,7 +199,7 @@ func (l *Lease) Discover(ctx context.Context, name string) error {
 
 // Pin obtains the actual adapter before approval. Its reference prevents idle
 // recycle during the attempt. Dispatch checks this same adapter again.
-func (l *Lease) Pin(ctx context.Context, pin ToolPin) (tool.BaseTool, ToolPin, error) {
+func (l *Lease) Pin(ctx context.Context, pin ToolPin) (hosttool.Tool, ToolPin, error) {
 	if err := l.Check(); err != nil {
 		return nil, pin, err
 	}
@@ -293,7 +292,7 @@ func (l *Lease) Pin(ctx context.Context, pin ToolPin) (tool.BaseTool, ToolPin, e
 // checked the full pinned resource descriptor. Only the connection may
 // change. Pin rechecks the executable, wire name, server and schema. Never
 // transfer a third-party adapter's approval to a fresh connection.
-func (l *Lease) RestoreTeamPin(ctx context.Context, origin string, pin ToolPin) (tool.BaseTool, ToolPin, error) {
+func (l *Lease) RestoreTeamPin(ctx context.Context, origin string, pin ToolPin) (hosttool.Tool, ToolPin, error) {
 	if !l.pinned || l.manager.hostOnly || l.binding.desktop != nil || origin == "" ||
 		pin.Server != "agent-team" || pin.Binding != origin || pin.Connection != origin || origin == l.binding.generation {
 		return nil, pin, harness.ErrResourcesWaiting
@@ -307,7 +306,7 @@ func (l *Lease) RestoreTeamPin(ctx context.Context, origin string, pin ToolPin) 
 
 // The caller holds an explicit restorable host recipe grant. A crashed child
 // in the same binding cannot inherit approval using an equal schema.
-func (l *Lease) RestorePin(ctx context.Context, origin string, pin ToolPin) (tool.BaseTool, ToolPin, error) {
+func (l *Lease) RestorePin(ctx context.Context, origin string, pin ToolPin) (hosttool.Tool, ToolPin, error) {
 	if !l.manager.hostOnly || origin == l.binding.generation || pin.Binding == l.binding.generation || pin.Binding == "" {
 		return nil, pin, harness.ErrResourcesWaiting
 	}

@@ -20,12 +20,28 @@ type maintenanceText struct {
 	responseSchema any
 }
 
-func newMaintenanceText(ctx context.Context, route harness.ModelRoute, responseSchema any) (model.BaseChatModel, error) {
-	text, err := provider.NewText(ctx, route)
-	if err != nil {
-		return nil, err
+func skillUsage(u *schema.TokenUsage) *harness.Usage {
+	if u == nil {
+		return nil
 	}
-	return &maintenanceText{text: text, responseSchema: responseSchema}, nil
+	return &harness.Usage{InputTokens: int64(u.PromptTokens), OutputTokens: int64(u.CompletionTokens), TotalTokens: int64(u.TotalTokens)}
+}
+
+// Only the legacy Eino middleware still owns a trackedModel. ADK skill
+// management receives its parent budget from guard.WithSkillReview.
+func withLegacySkillReview(ctx context.Context, budget *runBudget, io *runIO, sink *eventSink) context.Context {
+	return provider.WithSkillReview(ctx, func(ctx context.Context, text *provider.Text, name string, req provider.TextRequest) (provider.TextResult, error) {
+		legacy := &maintenanceText{text: text, responseSchema: req.JSONSchema}
+		reviewer := &trackedModel{inner: legacy, budget: budget, io: io, sink: sink, modelName: name}
+		answer, err := reviewer.Generate(ctx, []*schema.Message{schema.SystemMessage(req.System), schema.UserMessage(req.User)}, model.WithMaxTokens(req.MaxOutputTokens))
+		if err != nil {
+			return provider.TextResult{}, err
+		}
+		if answer == nil || answer.ResponseMeta == nil || len(answer.ToolCalls) != 0 {
+			return provider.TextResult{}, provider.ErrMissingTerminal
+		}
+		return provider.TextResult{Text: answer.Content, Finish: genai.FinishReason(answer.ResponseMeta.FinishReason), Usage: skillUsage(answer.ResponseMeta.Usage)}, nil
+	})
 }
 
 func (m *maintenanceText) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
@@ -68,7 +84,7 @@ func (m *maintenanceText) Generate(ctx context.Context, input []*schema.Message,
 
 func (m *maintenanceText) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	// ADK drains the stream before producing its complete response and
-	// includes the usage tail. Send that snapshot once to the memory job.
+	// includes the usage tail. Send that snapshot once to the legacy ledger.
 	answer, err := m.Generate(ctx, input, opts...)
 	if err != nil {
 		return nil, err

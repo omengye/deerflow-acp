@@ -9,10 +9,10 @@ import (
 	"math"
 	"strings"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func validateTaskArtifactRead(r harness.TaskArtifactReadRequest) (int, error) {

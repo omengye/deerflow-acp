@@ -3,24 +3,21 @@ package eino
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"strings"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 )
 
 type MemoryExtractor struct {
-	chat     model.BaseChatModel
+	chat     *provider.Text
 	identity string
 }
+
 type MemoryRequest struct {
-	messages    []*schema.Message
+	input       provider.TextRequest
 	Digest      string
 	InputTokens int64
 }
@@ -44,71 +41,82 @@ func NewMemoryExtractor(ctx context.Context, cfg Config) (*MemoryExtractor, erro
 			}
 		}
 	}
-	chat, err := newMaintenanceText(ctx, route, nil)
+	chat, err := provider.NewText(ctx, route)
 	if err != nil {
 		return nil, err
 	}
 	return &MemoryExtractor{chat: chat, identity: route.Provider + "/" + string(route.API) + "/" + route.Model + "/" + route.BaseURL}, nil
 }
+
 func (e *MemoryExtractor) Prepare(instruction, input string) (MemoryRequest, error) {
-	req := MemoryRequest{messages: []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(input)}}
-	raw, err := json.Marshal(req.messages)
+	req := MemoryRequest{input: provider.TextRequest{System: instruction, User: input}}
+	raw, err := req.input.AccountingInput()
 	if err != nil {
 		return req, err
 	}
 	req.Digest = fmt.Sprintf("%x", sha256.Sum256(append([]byte(e.identity+"\x00"), raw...)))
-	req.InputTokens, err = estimateModelTokens(req.messages, nil)
-	return req, err
+	// Existing reservations include two message envelopes and an empty
+	// tool list. Keep those units identical when resuming a queued job.
+	req.InputTokens = budget.EstimatedTextTokens(raw) + budget.EstimatedTextTokens([]byte("null")) + 2*8
+	return req, nil
 }
+
 func (e *MemoryExtractor) Stream(ctx context.Context, req MemoryRequest, outputCap int) memory.JobResponse {
-	result := memory.JobResponse{}
-	stream, err := e.chat.Stream(ctx, req.messages, model.WithMaxTokens(outputCap))
+	req.input.MaxOutputTokens = outputCap
+	answer, err := e.chat.Generate(ctx, req.input)
 	if err != nil {
-		result.ErrorCode = "model_request_failed"
+		return memory.JobResponse{ErrorCode: "model_request_failed"}
+	}
+	// The official connector drains the complete stream, including the
+	// trailing usage. Consume its final snapshot exactly once.
+	var out memoryOutput
+	out.observe(answer)
+	return out.finish()
+}
+
+type memoryOutput struct {
+	result                    memory.JobResponse
+	known, terminal, oversize bool
+}
+
+func (out *memoryOutput) observe(part provider.TextResult) {
+	if out.result.ErrorCode != "" {
+		return
+	}
+	if len(out.result.Raw)+len(part.Text) > 16384 {
+		out.oversize = true
+	} else if !out.oversize {
+		out.result.Raw += part.Text
+	}
+	if part.Finish != "" {
+		out.terminal = true
+	}
+	if u := part.Usage; u != nil {
+		if u.InputTokens < 0 || u.OutputTokens < 0 || u.TotalTokens < 0 {
+			out.result.ErrorCode = "invalid_usage"
+			return
+		}
+		out.known = out.known || out.terminal
+		current := &out.result.Usage
+		current.InputTokens = max(current.InputTokens, u.InputTokens)
+		current.OutputTokens = max(current.OutputTokens, u.OutputTokens)
+		current.TotalTokens = max(current.TotalTokens, u.TotalTokens)
+	}
+}
+
+func (out *memoryOutput) finish() memory.JobResponse {
+	result := out.result
+	if result.ErrorCode != "" {
 		return result
 	}
-	defer stream.Close()
-	var text strings.Builder
-	known, terminal, oversize := false, false, false
-	for {
-		part, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			result.Raw = text.String()
-			result.Complete = known && terminal
-			if !terminal {
-				result.ErrorCode = "stream_incomplete"
-			} else if !known {
-				result.ErrorCode = "usage_missing"
-			} else if oversize {
-				result.ErrorCode = "response_too_large"
-			}
-			return result
-		}
-		if err != nil {
-			result.Raw = text.String()
-			result.ErrorCode = "model_stream_failed"
-			return result
-		}
-		if part == nil {
-			continue
-		}
-		if text.Len()+len(part.Content) > 16384 {
-			oversize = true
-		} else if !oversize {
-			text.WriteString(part.Content)
-		}
-		// Usage may arrive after the final content/finish_reason. Always drain EOF.
-		if part.ResponseMeta != nil && part.ResponseMeta.FinishReason != "" {
-			terminal = true
-		}
-		if part.ResponseMeta != nil && part.ResponseMeta.Usage != nil {
-			u := part.ResponseMeta.Usage
-			if u.PromptTokens < 0 || u.CompletionTokens < 0 || u.TotalTokens < 0 {
-				result.ErrorCode = "invalid_usage"
-				return result
-			}
-			known = known || terminal
-			result.Usage = harness.Usage{InputTokens: max(result.Usage.InputTokens, int64(u.PromptTokens)), OutputTokens: max(result.Usage.OutputTokens, int64(u.CompletionTokens)), TotalTokens: max(result.Usage.TotalTokens, int64(u.TotalTokens))}
-		}
+	result.Complete = out.known && out.terminal
+	switch {
+	case !out.terminal:
+		result.ErrorCode = "stream_incomplete"
+	case !out.known:
+		result.ErrorCode = "usage_missing"
+	case out.oversize:
+		result.ErrorCode = "response_too_large"
 	}
+	return result
 }

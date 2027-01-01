@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 // The binding owns the workers, including their final child waits. Only a
@@ -326,7 +326,7 @@ func (d *desktopProcesses) relist(ctx context.Context, m *Manager, b *binding, s
 	return d.publish(m, b, s, p, e, items)
 }
 
-func (d *desktopProcesses) publish(m *Manager, b *binding, s *desktopServer, p *desktopProcess, e *endpoint, items []tool.BaseTool) error {
+func (d *desktopProcesses) publish(m *Manager, b *binding, s *desktopServer, p *desktopProcess, e *endpoint, items []hosttool.Tool) error {
 	cards, size, err := catalogTools(items)
 	if err != nil {
 		return err

@@ -8,9 +8,8 @@ import (
 	"fmt"
 	"sync"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	ds "github.com/cloudwego/eino/adk/backgroundtask/subagent"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type checkpointWrite struct {
@@ -221,7 +220,7 @@ func (s *Service) onTransition(ctx context.Context, tx *sql.Tx, before, after *b
 					return err
 				}
 				if !state.failed && (after.Status == bt.StatusWaitingInput || after.Status == bt.StatusSuspended || after.Status == bt.StatusCompleted) {
-					if b.ExecutorKey == ds.ExecutorKey && after.Status != bt.StatusCompleted {
+					if b.ExecutorKey == subagentKey && after.Status != bt.StatusCompleted {
 						key := b.TaskID + "/checkpoint"
 						write, staged := state.writes[key]
 						if staged && (write.Delete || len(write.Data) == 0) {
@@ -268,15 +267,9 @@ func (s *Service) hostTransitionTx(ctx context.Context, tx *sql.Tx, scope TaskSc
 
 type managedExecutor struct {
 	service *Service
-	inner   bt.Executor
+	inner   Handler
 }
 
-func (e *managedExecutor) Key() string { return e.inner.Key() }
-func (e *managedExecutor) LeaseExpiryPolicy() bt.LeaseExpiryPolicy {
-	return e.inner.LeaseExpiryPolicy()
-}
-func (e *managedExecutor) ValidateSpec(spec bt.Spec) error { return e.inner.ValidateSpec(spec) }
-func (e *managedExecutor) SupportsDrain() bool             { return e.inner.SupportsDrain() }
 func (e *managedExecutor) ValidateExecution(ctx context.Context, task *bt.Task) error {
 	b, blocked, err := loadBinding(ctx, e.service.store.DB(), task.Spec.ID)
 	if err != nil {
@@ -293,9 +286,23 @@ func (e *managedExecutor) ValidateExecution(ctx context.Context, task *bt.Task) 
 			return err
 		}
 	}
-	return e.inner.ValidateExecution(ctx, task)
+	if b.ExecutorKey != task.Spec.ExecutorKey || task.Spec.SessionID != b.ParentSessionID || len(task.ContextSnapshot) != 0 {
+		return harness.ErrInvalidInput
+	}
+	// A stale or damaged payload must not run under the accepted binding.
+	accepted, err := prepareSubmission(harness.TaskActor{OwnerID: b.SubmittedBy, SessionID: b.ParentSessionID}, Submission{Binding: b, Spec: task.Spec})
+	if err != nil || accepted.Binding.IntentHash != b.IntentHash || accepted.Binding.TaskID != task.Spec.ID {
+		return harness.ErrTaskOriginConflict
+	}
+	if b.ExecutorKey == subagentKey {
+		return e.service.validateAgent(task.Spec, b)
+	}
+	if e.inner == nil {
+		return harness.ErrBackgroundUnavailable
+	}
+	return nil
 }
-func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt.ExecutionRuntime) (result *bt.ExecutionResult, returnErr error) {
+func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime *workerIO) (result *outcome, returnErr error) {
 	s := e.service
 	b, _, err := loadBinding(ctx, s.store.DB(), task.Spec.ID)
 	if err != nil {
@@ -375,10 +382,10 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt
 			return nil, errors.New("background: attempt factory must provide cleanup ownership")
 		}
 		if v.attempt.RunADK != nil {
-			if b.ExecutorKey != ds.ExecutorKey || task.Spec.ExecutorKey != ds.ExecutorKey || v.attempt.Agent != nil {
+			if b.ExecutorKey != subagentKey || task.Spec.ExecutorKey != subagentKey || v.attempt.Agent != nil {
 				return nil, harness.ErrInvalidInput
 			}
-		} else if b.ExecutorKey == ds.ExecutorKey && (v.attempt.Agent == nil || v.attempt.Agent.Name(ctx) != b.AgentVersion) {
+		} else if b.ExecutorKey == subagentKey && (v.attempt.Agent == nil || v.attempt.Agent.Name(ctx) != b.AgentVersion) {
 			return nil, errors.New("background: rebuilt agent name does not match durable registration")
 		}
 	}
@@ -393,7 +400,11 @@ func (e *managedExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt
 		if release, ok := ctx.Value(resourceAdmissionKey{}).(func()); ok {
 			release()
 		}
-		result, returnErr = e.inner.Execute(ctx, task, runtime)
+		if task.Spec.ExecutorKey == subagentKey {
+			result, returnErr = s.executeLegacy(ctx, task, runtime, v.attempt)
+		} else {
+			result, returnErr = e.inner.Execute(ctx, task, runtime)
+		}
 	}
 	if returnErr == nil && v.attempt != nil && v.attempt.StructuredReport && result != nil && result.Status == bt.StatusCompleted && result.Error == "" {
 		result.Data = []byte(harness.FormatDelegationReport(string(result.Data)))
@@ -442,7 +453,7 @@ func (s *Service) ResolveApproval(ctx context.Context, actor harness.TaskActor, 
 		return harness.BackgroundTask{}, harness.ErrInvalidInput
 	}
 	ctx = context.WithValue(ctx, resumeContextKey{}, &resumeContext{actor: actor, binding: b, grant: grant})
-	if _, err = s.manager.Resume(ctx, &bt.ResumeRequest{TaskID: id, ExpectedVersion: request.TaskVersion, Data: grant.Data}); err != nil {
+	if _, err = s.tasks.Resume(ctx, &bt.Resume{TaskID: id, ExpectedVersion: request.TaskVersion, Data: grant.Data}); err != nil {
 		return harness.BackgroundTask{}, err
 	}
 	s.wake()
@@ -463,7 +474,11 @@ func (s *Service) ReleaseSuspension(ctx context.Context, actor harness.TaskActor
 			return harness.BackgroundTask{}, err
 		}
 	}
-	if _, err = s.manager.ReleaseSuspension(ctx, id); err != nil {
+	current, err := s.tasks.Get(ctx, id)
+	if err != nil {
+		return harness.BackgroundTask{}, err
+	}
+	if _, err = s.tasks.ReleaseSuspension(ctx, &bt.Release{TaskID: id, ExpectedVersion: current.Version}); err != nil {
 		return harness.BackgroundTask{}, err
 	}
 	s.wake()

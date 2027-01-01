@@ -214,6 +214,19 @@ func adkGoalEvidence(sess session.Session, invocation, answer string, receipts m
 				continue
 			}
 			value, isText := fr.Response["result"].(string)
+			// Built-in workspace tools can return a structured ADK
+			// function response. Use it only for a matching completed
+			// receipt and never project ADK control or error payloads.
+			if !isText && completedGoalTool(r) && fr.Response["error"] == nil && len(fr.Response) > 0 {
+				switch fr.Name {
+				case "execute", "bash", "read_file", "write_file", "edit_file", "str_replace":
+					raw, err := json.Marshal(fr.Response)
+					if err != nil {
+						return nil, false, err
+					}
+					value, isText = string(raw), true
+				}
+			}
 			if !completedGoalTool(r) {
 				// Error and approval payloads can contain private material.
 				// A failure is context for recovery, never a positive proof.

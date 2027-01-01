@@ -6,19 +6,13 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
-type controlRuntimeFixture struct{ controls chan bt.ControlRequest }
-
-func (r *controlRuntimeFixture) Controls() <-chan bt.ControlRequest { return r.controls }
-func (*controlRuntimeFixture) EmitProgress(context.Context, string, []byte) (bt.ProgressEmission, error) {
-	return bt.ProgressEmission{EventID: "preserved-runtime"}, nil
-}
-func (*controlRuntimeFixture) ReportTranscriptFailure(context.Context, error) error { return nil }
-
 func TestObservedControlsRecordsBeforeForwardingAndPreservesRuntime(t *testing.T) {
-	runtime := &controlRuntimeFixture{controls: make(chan bt.ControlRequest, 2)}
+	runtime := &workerIO{controls: make(chan bt.ControlRequest, 2), emit: func(context.Context, string, []byte) (*bt.ProgressReceipt, error) {
+		return &bt.ProgressReceipt{Event: &bt.Progress{EventID: "preserved-runtime"}}, nil
+	}}
 	want := []bt.ControlRequest{{Kind: bt.ControlDrain, Reason: "shutdown"}, {Kind: bt.ControlStop, Reason: "owner"}}
 	var seen []bt.ControlRequest
 	wrapped, stop := observeRuntimeControls(context.Background(), runtime, &Attempt{ObserveControl: func(c bt.ControlRequest) { seen = append(seen, c) }})
@@ -34,8 +28,8 @@ func TestObservedControlsRecordsBeforeForwardingAndPreservesRuntime(t *testing.T
 			t.Fatal("control was not forwarded")
 		}
 	}
-	progress, err := wrapped.EmitProgress(context.Background(), "event", nil)
-	if err != nil || progress.EventID != "preserved-runtime" {
+	progress, err := wrapped.emit(context.Background(), "event", nil)
+	if err != nil || progress.Event.EventID != "preserved-runtime" {
 		t.Fatalf("runtime projection changed: %+v %v", progress, err)
 	}
 	close(runtime.controls)
@@ -54,7 +48,7 @@ func TestObservedControlsJoinWhileForwardingIsBlocked(t *testing.T) {
 		t.Run(shutdown, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			runtime := &controlRuntimeFixture{controls: make(chan bt.ControlRequest, 1)}
+			runtime := &workerIO{controls: make(chan bt.ControlRequest, 1)}
 			observed := make(chan struct{})
 			wrapped, stop := observeRuntimeControls(ctx, runtime, &Attempt{ObserveControl: func(bt.ControlRequest) { close(observed) }})
 			defer stop()
@@ -105,7 +99,7 @@ func TestObservedControlsJoinWhileForwardingIsBlocked(t *testing.T) {
 }
 
 func TestObservedControlsOptionalObserverAndNilSource(t *testing.T) {
-	runtime := &controlRuntimeFixture{controls: make(chan bt.ControlRequest, 1)}
+	runtime := &workerIO{controls: make(chan bt.ControlRequest, 1)}
 	for _, attempt := range []*Attempt{nil, {}} {
 		wrapped, stop := observeRuntimeControls(context.Background(), runtime, attempt)
 		if wrapped != runtime {
@@ -113,7 +107,7 @@ func TestObservedControlsOptionalObserverAndNilSource(t *testing.T) {
 		}
 		stop()
 	}
-	nilSource := &controlRuntimeFixture{}
+	nilSource := &workerIO{}
 	wrapped, stop := observeRuntimeControls(context.Background(), nilSource, &Attempt{ObserveControl: func(bt.ControlRequest) { t.Error("nil source invoked observer") }})
 	if wrapped != nilSource || wrapped.Controls() != nil {
 		t.Fatal("nil source changed runtime")
@@ -122,7 +116,7 @@ func TestObservedControlsOptionalObserverAndNilSource(t *testing.T) {
 }
 
 func TestObservedControlsHostDrainSurvivesManagerChannelClose(t *testing.T) {
-	runtime := &controlRuntimeFixture{controls: make(chan bt.ControlRequest)}
+	runtime := &workerIO{controls: make(chan bt.ControlRequest)}
 	host := make(chan bt.ControlRequest, 1)
 	observed := make(chan bt.ControlRequest, 1)
 	wrapped, stop := observeRuntimeControls(context.Background(), runtime, &Attempt{HostControls: host, ObserveControl: func(c bt.ControlRequest) { observed <- c }})

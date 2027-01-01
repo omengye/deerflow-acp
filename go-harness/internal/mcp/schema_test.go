@@ -3,11 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/cloudwego/eino/schema"
 )
 
 func TestToolMetadataSurvivesApprovalCheckpoint(t *testing.T) {
@@ -18,17 +17,17 @@ func TestToolMetadataSurvivesApprovalCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serializer := &schema.GobSerializer{}
-	data, err := serializer.Marshal(info)
+
+	data, err := json.Marshal(info)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored schema.ToolInfo
-	if err := serializer.Unmarshal(data, &restored); err != nil {
+	var restored hosttool.Spec
+	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(info, &restored) {
-		t.Fatalf("checkpoint changed tool metadata: got %#v, want %#v", restored.Extra, info.Extra)
+		t.Fatalf("checkpoint changed tool metadata: got %#v, want %#v", restored.Metadata, info.Metadata)
 	}
 }
 
@@ -37,7 +36,7 @@ func TestCanonicalToolInfoPreservesSchemaValues(t *testing.T) {
 	reordered := `{"json_schema":{"required":["options","count"],"properties":{"count":{"minimum":9007199254740993,"type":"integer"},"options":{"properties":{"action":{"enum":["launch","queue"],"type":"string"},"timezone":{"type":"string"}},"type":"object"}},"type":"object"},"has_params_one_of":true,"name":"record"}`
 	encode := func(raw string) string {
 		t.Helper()
-		var info schema.ToolInfo
+		var info catalogDefinition
 		if err := json.Unmarshal([]byte(raw), &info); err != nil {
 			t.Fatal(err)
 		}

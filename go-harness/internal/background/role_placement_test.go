@@ -6,7 +6,6 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
@@ -35,7 +34,7 @@ func TestMixedRolePlacementRechecksLiveParentInsideCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	active = false
-	if _, err = s.manager.Submit(context.WithValue(ctx, createContextKey{}, in.Binding), &bt.SubmitRequest{Spec: in.Spec}); !errors.Is(err, harness.ErrPermissionDenied) {
+	if _, err = s.submitTask(context.WithValue(ctx, createContextKey{}, in.Binding), in.Spec); !errors.Is(err, harness.ErrPermissionDenied) {
 		t.Fatalf("inactive role accepted: %v", err)
 	}
 	for _, table := range []string{"eino_background_tasks", "harness_background_bindings", "harness_background_tree", "fixture_budget"} {

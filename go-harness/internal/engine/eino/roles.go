@@ -292,7 +292,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range roleTools {
+		for _, t := range HostTools(roleTools) {
 			info, err := t.Info(ctx)
 			if err != nil {
 				return nil, err
@@ -311,7 +311,7 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		if err != nil {
 			return nil, fmt.Errorf("subagent %s model tools: %w", name, err)
 		}
-		for _, t := range modelTools {
+		for _, t := range HostTools(modelTools) {
 			if err := addTool(t); err != nil {
 				return nil, err
 			}
@@ -322,22 +322,26 @@ func (e *Engine) buildRoleAgent(ctx context.Context, spec agents.Spec, parent ag
 		handlers = append(handlers, sealer)
 	}
 	handlers = append(handlers, e.config.Handlers...)
-	if extensions.SkillFactory != nil && spec.Tools.Allows("skill") {
-		skillHandlers, skillTools, err := extensions.SkillFactory(ctx, spec.Skills)
+	if extensions.RoleSkillTool != nil && spec.Tools.Allows("skill") {
+		reader, err := extensions.RoleSkillTool(spec.Skills)
 		if err != nil {
 			return nil, fmt.Errorf("subagent %s skills: %w", name, err)
 		}
-		handlers = append(handlers, skillHandlers...)
-		for _, t := range skillTools {
-			if err := addTool(t); err != nil {
+		if reader != nil {
+			handler, err := legacySkillHandler(ctx, reader)
+			if err != nil {
+				return nil, err
+			}
+			handlers = append(handlers, handler)
+			if err := addTool(HostTool(reader)); err != nil {
 				return nil, err
 			}
 		}
-	} else if extensions.SkillFactory == nil && spec.Skills == nil {
+	} else if extensions.RoleSkillTool == nil && spec.Skills == nil {
 		// Custom SDK extension factories without skills retain their own
 		// middleware. Explicit skill selection requires a snapshot factory.
 		handlers = append(handlers, extensions.Handlers...)
-	} else if extensions.SkillFactory == nil && len(spec.Skills) > 0 {
+	} else if extensions.RoleSkillTool == nil && len(spec.Skills) > 0 {
 		return nil, fmt.Errorf("subagent %s: skill selection requires a pinned skill factory", name)
 	}
 	for _, native := range []string{"skill", "write_todos", "task"} {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"io"
 	"maps"
 	"os"
@@ -18,7 +19,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/gofrs/flock"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/agent"
@@ -30,6 +30,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/learning"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
@@ -785,6 +786,9 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 		return nil, fmt.Errorf("%w: a custom Engine cannot select a built-in session engine", harness.ErrInvalidInput)
 	}
 	if engine == nil {
+		if cfg.NewSessionEngine == "" {
+			cfg.NewSessionEngine = defaultNewSessionEngine
+		}
 		modelMemory := memoryStore
 		if cfg.MemoryEnabled != nil && !*cfg.MemoryEnabled {
 			modelMemory = nil
@@ -835,7 +839,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 			out.Tools = append(out.Tools, vaultTools...)
 			out.ForegroundInstructionAppend += vaultInstruction
 			state := append(json.RawMessage(nil), out.State...)
-			out.RoleToolFactory = func(ctx context.Context) ([]tool.BaseTool, error) {
+			out.RoleToolFactory = func(ctx context.Context) ([]hosttool.Tool, error) {
 				return background.RoleToolsForRun(ctx, req, state)
 			}
 			return out, err
@@ -865,7 +869,7 @@ func open(ctx context.Context, cfg Config, manualGenerator skillmaintenance.Gene
 	service.PermissionMode = cfg.PermissionMode
 	service.PermissionRules = slices.Clone(cfg.PermissionRules)
 	if cfg.Engine == nil {
-		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(cfg), permissionReviewThinking(cfg))
+		reviewer, err := provider.NewPermissionReviewer(ctx, permissionReviewRoute(cfg), permissionReviewThinking(cfg))
 		if err != nil {
 			return nil, err
 		}
@@ -1186,7 +1190,7 @@ func (c *Client) ReloadModels(ctx context.Context, next Config) error {
 		}
 	}
 	if c.engine != nil {
-		reviewer, err := einoengine.NewPermissionReviewer(ctx, permissionReviewRoute(next), permissionReviewThinking(next))
+		reviewer, err := provider.NewPermissionReviewer(ctx, permissionReviewRoute(next), permissionReviewThinking(next))
 		if err != nil {
 			return err
 		}
@@ -1457,7 +1461,7 @@ func (c *Client) Close() error {
 	return c.closeErr
 }
 
-func hasToolNamed(ctx context.Context, tools []tool.BaseTool, name string) bool {
+func hasToolNamed(ctx context.Context, tools []hosttool.Tool, name string) bool {
 	for _, t := range tools {
 		if t == nil {
 			continue

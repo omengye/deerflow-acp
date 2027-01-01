@@ -16,7 +16,7 @@ import (
 // connection string or tool argument enters ADK session state here.
 type pending struct {
 	Definition, Source, Operation string
-	Binding, Restore              string `json:",omitempty"`
+	Binding, Restore, Input       string `json:",omitempty"`
 	Approved                      bool   `json:"-"`
 	// Only an ingress-validated confirmation can restore tool visibility.
 	// Never recover this capability from serialized session state.
@@ -83,7 +83,7 @@ func (g *Guard) pause(ctx agent.Context, c call, definition string) error {
 			return g.fail(err)
 		}
 	}
-	saved := pending{Definition: definition, Source: sourceKey(c.source), Operation: c.grant.OperationID, Restore: recoveryKey(c.source)}
+	saved := pending{Definition: definition, Source: sourceKey(c.source), Operation: c.grant.OperationID, Restore: recoveryKey(c.source), Input: c.input}
 	if saved.Restore != "" {
 		saved.Binding = digest([]byte(c.source.Binding))
 	}
@@ -167,7 +167,13 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 		if original == nil {
 			return nil, g.fail(harness.ErrPermissionDenied)
 		}
+		if err := g.recoverArguments(ctx, res.ID, original); err != nil {
+			return nil, g.fail(err)
+		}
 		c, err := g.call(agent.Promote(ctx), original.ID, original.Name, original.Args)
+		if c.receipt != nil {
+			return nil, g.fail(harness.ErrReceiptConflict)
+		}
 		removed := false
 		if err == harness.ErrResourcesWaiting && c.request.ToolCallID != "" && ctx.Err() == nil && g.desktopGrantRemoved != nil {
 			if hooks := interaction.FromContext(ctx); hooks != nil {
@@ -198,7 +204,7 @@ func (g *Guard) ingress(ctx agent.InvocationContext, msg *genai.Content) (*genai
 		v, err := s.State().Get("deerflow_pending_" + c.identity)
 		raw, _ := v.(string)
 		var saved pending
-		if err != nil || json.Unmarshal([]byte(raw), &saved) != nil || !saved.matches(c.source) || (saved.Operation == "") != (g.cfg.Ledger == nil) {
+		if err != nil || json.Unmarshal([]byte(raw), &saved) != nil || !saved.matches(c.source) || (saved.Operation == "") != (g.cfg.Ledger == nil) || (saved.Input != "" && saved.Input != c.input) {
 			return nil, g.fail(harness.ErrResourcesWaiting)
 		}
 		choice, err := g.cfg.Authorize(ctx, c.request)

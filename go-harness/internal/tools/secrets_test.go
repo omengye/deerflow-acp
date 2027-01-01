@@ -68,12 +68,12 @@ func TestCommandToolInjectsSecretsAndReportsWriteBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, _ := command.Info(context.Background())
-	schema, _ := info.ParamsOneOf.ToJSONSchema()
+	schema := info.InputSchema
 	encoded, _ := json.Marshal(schema)
 	if !strings.Contains(string(encoded), `"secrets"`) || !strings.Contains(string(encoded), `"secret_out"`) {
 		t.Fatalf("schema lacks secret parameters: %s", encoded)
 	}
-	out, err := command.InvokableRun(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"TOKEN"},"secret_out":true}`)
+	out, err := command.Run(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"TOKEN"},"secret_out":true}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,18 +109,18 @@ func TestCommandToolRejectsUnavailableSecretsBeforeStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, _ := plain.Info(context.Background())
-	schema, _ := info.ParamsOneOf.ToJSONSchema()
+	schema := info.InputSchema
 	if encoded, _ := json.Marshal(schema); strings.Contains(string(encoded), `"secrets"`) {
 		t.Fatalf("schema without vault advertises secrets: %s", encoded)
 	}
-	if _, err := plain.InvokableRun(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"TOKEN"}}`); !notExecuted(err) {
+	if _, err := plain.Run(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"TOKEN"}}`); !notExecuted(err) {
 		t.Fatalf("secrets without vault = %v", err)
 	}
 	withVault, err := CommandTool(backend, harness.SandboxLocal, WithSecretVault(v))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = withVault.InvokableRun(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"MISSING"}}`)
+	_, err = withVault.Run(context.Background(), `{"executable":"/allowed","secrets":{"API_TOKEN":"MISSING"}}`)
 	if !notExecuted(err) || !errors.Is(err, secrets.ErrNotFound) {
 		t.Fatalf("missing secret = %v", err)
 	}
@@ -128,7 +128,7 @@ func TestCommandToolRejectsUnavailableSecretsBeforeStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bash.InvokableRun(context.Background(), `{"command":"true","secrets":{"PATH":"TOKEN"}}`); !notExecuted(err) {
+	if _, err := bash.Run(context.Background(), `{"command":"true","secrets":{"PATH":"TOKEN"}}`); !notExecuted(err) {
 		t.Fatalf("reserved variable = %v", err)
 	}
 	if backend.starts != 0 {
@@ -157,7 +157,7 @@ func TestWorkspaceWritesRestoreSecretMarkers(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return named[name].InvokableRun(ctx, string(b))
+				return named[name].Run(ctx, string(b))
 			}
 			read := func(path string) (content, version string) {
 				t.Helper()

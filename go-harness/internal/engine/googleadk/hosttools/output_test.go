@@ -12,10 +12,9 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	legacy "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
@@ -28,8 +27,8 @@ type mcpTerminalError struct {
 }
 
 func (e mcpTerminalError) Unwrap() error { return e.error }
-func (e mcpTerminalError) EnhancedToolResult() *schema.ToolResult {
-	return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: e.text}}}
+func (e mcpTerminalError) ToolContent() []harness.Content {
+	return []harness.Content{{Type: "text", Text: e.text}}
 }
 
 func TestTeamResultFailureProjection(t *testing.T) {
@@ -175,17 +174,17 @@ func TestViewImageStagesOnlyReferences(t *testing.T) {
 	store, media, _, req := storedSession(t)
 	ctx := t.Context()
 	const encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII="
-	image, err := tools.ViewImageTool(func(_ context.Context, id, path string) (*schema.ToolResult, error) {
+	image, err := tools.ViewImageTool(func(_ context.Context, id, path string) ([]harness.Content, error) {
 		if id != "call" || path != "example.png" {
 			return nil, harness.ErrPermissionDenied
 		}
 		data := encoded
-		return &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeImage, Image: &schema.ToolOutputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &data, MIMEType: "image/png"}}}}}, nil
+		return []harness.Content{{Type: "image", Data: data, MimeType: "image/png"}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(ctx, Config{Request: req, Tools: []legacy.BaseTool{image}, ToolImageImporter: media, PermissionMode: harness.PermissionModeAuto})
+	s, err := New(ctx, Config{Request: req, Tools: []hosttool.Tool{image}, ToolImageImporter: media, PermissionMode: harness.PermissionModeAuto})
 	if err != nil {
 		t.Fatal(err)
 	}

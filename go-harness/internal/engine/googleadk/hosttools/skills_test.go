@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	legacy "github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
@@ -58,7 +58,7 @@ func TestNativeSkillsetUsesObservedRoleSnapshot(t *testing.T) {
 		return nil
 	})
 	defer bound.Close()
-	c := Config{Request: harness.RunRequest{RunID: "run", Session: harness.Session{ID: "session", CWD: ws}, RoleSkills: []string{"research"}}, Tools: []legacy.BaseTool{bound.ReadFileTool()}, PermissionMode: harness.PermissionModeAuto}
+	c := Config{Request: harness.RunRequest{RunID: "run", Session: harness.Session{ID: "session", CWD: ws}, RoleSkills: []string{"research"}}, Tools: []hosttool.Tool{bound.ReadFileTool()}, PermissionMode: harness.PermissionModeAuto}
 	s, err := New(ctx, c)
 	if err != nil {
 		t.Fatal(err)

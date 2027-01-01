@@ -9,9 +9,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/agent"
 )
@@ -35,13 +35,13 @@ func (s *Set) enhancedError(p harness.PermissionRequest, err error) error {
 	if !s.teamResult(p) {
 		return maskedError(err)
 	}
-	carrier, ok := err.(interface{ EnhancedToolResult() *schema.ToolResult })
+	carrier, ok := err.(hosttool.ContentError)
 	var terminal *harness.ToolExecutionFailedError
 	if !ok || !errors.As(err, &terminal) {
 		return maskedError(err)
 	}
-	out := carrier.EnhancedToolResult()
-	if out == nil || len(out.Parts) != 1 || out.Parts[0].Type != schema.ToolPartTypeText || len(out.Parts[0].Text) > 512 {
+	out := carrier.ToolContent()
+	if out == nil || len(out) != 1 || out[0].Type != "text" || len(out[0].Text) > 512 {
 		return maskedError(err)
 	}
 	var envelope struct {
@@ -57,7 +57,7 @@ func (s *Set) enhancedError(p harness.PermissionRequest, err error) error {
 	default:
 		return maskedError(err)
 	}
-	if json.Unmarshal([]byte(out.Parts[0].Text), &envelope) == nil && envelope.IsError &&
+	if json.Unmarshal([]byte(out[0].Text), &envelope) == nil && envelope.IsError &&
 		len(envelope.Content) == 1 && envelope.Content[0].Type == "text" && envelope.Content[0].Text == expected {
 		return teamFailure{err, expected}
 	}
@@ -94,6 +94,11 @@ func (s *Set) textResult(ctx agent.Context, p harness.PermissionRequest, text st
 		switch p.ToolName {
 		case "background_agent", "task_status", "task_wait", "task_send", "task_cancel":
 			return taskResult(preview), nil
+		}
+	}
+	if preview == text {
+		if fields := structuredResult(p, preview); fields != nil {
+			return fields, nil
 		}
 	}
 	return map[string]any{"result": preview}, nil
@@ -137,63 +142,63 @@ func (s *Set) preview(ctx context.Context, p harness.PermissionRequest, text str
 
 // enhancedResult never serializes an untrusted enhanced tool part into ADK
 // history. Inline images are staged first and become public only at tool_end.
-func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, result *schema.ToolResult) (map[string]any, error) {
+func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, result []harness.Content) (map[string]any, error) {
 	if result == nil {
 		return nil, harness.ErrInvalidInput
 	}
 	var content, raw []harness.Content
 	var slots []int
 	var texts []string
-	for _, part := range result.Parts {
-		if part.Audio != nil || part.Video != nil {
+	for _, part := range result {
+		if part.OutputURI != "" {
 			return nil, harness.ErrInvalidInput
 		}
 		switch part.Type {
-		case schema.ToolPartTypeText:
-			if part.Image != nil || part.File != nil {
+		case "text":
+			if part.Asset != nil || part.URI != "" || part.Data != "" {
 				return nil, harness.ErrInvalidInput
 			}
 			value := secrets.MaskOutput(strings.ToValidUTF8(part.Text, "\ufffd"))
 			texts = append(texts, value)
 			content = append(content, harness.Content{Type: "text", Text: value})
-		case schema.ToolPartTypeImage:
-			if part.Image == nil || part.Text != "" || part.File != nil || len(part.Image.Extra) > 0 {
+		case "image", "resource_link":
+			if part.Text != "" {
 				return nil, harness.ErrInvalidInput
 			}
-			if data := part.Image.Base64Data; data != nil {
-				if part.Image.URL != nil || len(part.Extra) > 0 || part.Image.MIMEType == "" || s.cfg.ToolImageImporter == nil {
+			if part.Data != "" {
+				if part.Type != "image" || part.URI != "" || part.Asset != nil || part.MimeType == "" || s.cfg.ToolImageImporter == nil {
 					return nil, harness.ErrInvalidInput
 				}
 				slots = append(slots, len(content))
-				raw = append(raw, harness.Content{Type: "image", Data: *data, MimeType: part.Image.MIMEType})
+				raw = append(raw, harness.Content{Type: "image", Data: part.Data, MimeType: part.MimeType})
 				content = append(content, harness.Content{})
 				continue
 			}
-			item, err := mediaReference(p.SessionID, part.Image.URL, part.Image.MIMEType, part.Extra, harness.AssetImage)
-			if err != nil {
-				return nil, err
-			}
-			content = append(content, item)
-		case schema.ToolPartTypeFile:
-			if part.File == nil || part.Image != nil || part.Text != "" || part.File.Base64Data != nil || part.File.URL == nil {
-				return nil, harness.ErrInvalidInput
-			}
-			if len(part.Extra) == 0 {
-				u, err := url.Parse(*part.File.URL)
-				if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.HasPrefix(part.File.MIMEType, "image/") {
+			if part.Asset == nil {
+				u, err := url.Parse(part.URI)
+				if part.Type != "resource_link" || err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.HasPrefix(part.MimeType, "image/") {
 					return nil, harness.ErrInvalidInput
 				}
 				link := secrets.MaskOutput(u.String())
 				texts = append(texts, link)
-				content = append(content, harness.Content{Type: "resource_link", URI: link, MimeType: part.File.MIMEType})
+				content = append(content, harness.Content{Type: "resource_link", URI: link, MimeType: part.MimeType})
 				continue
 			}
-			item, err := mediaReference(p.SessionID, part.File.URL, part.File.MIMEType, part.Extra, harness.AssetFile)
-			if err != nil {
+			ref := *part.Asset
+			kind := harness.AssetFile
+			if part.Type == "image" {
+				kind = harness.AssetImage
+			}
+			if ref.Kind != kind || part.URI != harness.AssetURI(ref) || ref.MimeType != part.MimeType {
+				return nil, harness.ErrInvalidInput
+			}
+			if err := provider.ValidateAsset(ref, p.SessionID); err != nil {
 				return nil, err
 			}
-			content = append(content, item)
-			texts = append(texts, item.URI)
+			content = append(content, harness.Content{Type: part.Type, URI: part.URI, MimeType: ref.MimeType, Asset: &ref, Name: ref.Name, Size: &ref.Size})
+			if part.Type == "resource_link" {
+				texts = append(texts, part.URI)
+			}
 		default:
 			return nil, harness.ErrInvalidInput
 		}
@@ -242,6 +247,11 @@ func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, res
 		if envelope := s.teamEnvelope(p, preview); envelope != nil {
 			return envelope, nil
 		}
+		if preview == content[0].Text {
+			if fields := structuredResult(p, preview); fields != nil {
+				return fields, nil
+			}
+		}
 	}
 	reply := map[string]any{"result": preview}
 	if len(images) > 0 {
@@ -251,20 +261,4 @@ func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, res
 		}
 	}
 	return reply, nil
-}
-
-func mediaReference(sessionID string, uri *string, mime string, extra map[string]any, kind string) (harness.Content, error) {
-	raw, _ := extra["deerflow_asset_ref"].(string)
-	var ref harness.AssetRef
-	if len(extra) != 1 || json.Unmarshal([]byte(raw), &ref) != nil || uri == nil || *uri != harness.AssetURI(ref) || ref.Kind != kind || ref.MimeType != mime {
-		return harness.Content{}, harness.ErrInvalidInput
-	}
-	if err := provider.ValidateAsset(ref, sessionID); err != nil {
-		return harness.Content{}, err
-	}
-	typ := "resource_link"
-	if kind == harness.AssetImage {
-		typ = "image"
-	}
-	return harness.Content{Type: typ, URI: *uri, MimeType: mime, Asset: &ref, Name: ref.Name, Size: &ref.Size}, nil
 }

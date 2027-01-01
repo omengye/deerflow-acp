@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func (s *Service) migrate(ctx context.Context) error {
@@ -176,7 +176,7 @@ func (s *Service) Get(ctx context.Context, actor harness.TaskActor, id string) (
 	if err != nil {
 		return harness.BackgroundTask{}, err
 	}
-	task, err := s.manager.Get(ctx, id)
+	task, err := s.tasks.Get(ctx, id)
 	if err != nil {
 		return harness.BackgroundTask{}, err
 	}
@@ -251,7 +251,7 @@ func (s *Service) Wait(ctx context.Context, actor harness.TaskActor, id string, 
 	if _, _, err := s.authorizedBinding(ctx, actor, id); err != nil {
 		return harness.BackgroundTask{}, err
 	}
-	if _, err := s.manager.WaitForTaskVersion(ctx, &bt.WaitForTaskVersionRequest{TaskID: id, AfterVersion: after}); err != nil {
+	if _, err := s.tasks.WaitForTaskVersion(ctx, &bt.Wait{TaskID: id, AfterVersion: after}); err != nil {
 		return harness.BackgroundTask{}, err
 	}
 	return s.Get(ctx, actor, id) // revalidate an attachment that may have changed while waiting

@@ -278,7 +278,7 @@ func (d *mcpDiscovery) BeforeModelRewriteState(ctx context.Context, state *adk.C
 				return ctx, nil, fmt.Errorf("duplicate MCP tool %q", c.Name)
 			}
 			if c.HasDefinition() && (d.full || !i.search || !d.discoveryAllowed("tool_search") || i.selected[c.Name]) {
-				info, err := c.Definition()
+				info, err := legacyInfo(c.Definition())
 				if err != nil {
 					return ctx, nil, err
 				}
@@ -368,15 +368,15 @@ func (d *mcpDiscovery) batch(ctx context.Context, msg *schema.Message, calls []s
 		if pin.Name != name || (d.sessionPolicy == nil && !d.policy.Allows(name)) || base[name] {
 			return ctx, nil, harness.ErrPermissionDenied
 		}
-		adapter, real, err := d.lease.Pin(ctx, pin)
+		item, real, err := d.lease.Pin(ctx, pin)
 		if err != nil && d.sessionPolicy != nil && pin.Server == "agent-team" {
 			b := d.sessionPolicy.session.Team
 			if b != nil && b.ExecutionKind == "work" && b.BindingID != "" && b.ResourceIdentity != "" {
-				adapter, real, err = d.lease.RestoreTeamPin(ctx, d.origin, pin)
+				item, real, err = d.lease.RestoreTeamPin(ctx, d.origin, pin)
 			}
 		}
 		if err != nil && d.restore {
-			adapter, real, err = d.lease.RestorePin(ctx, d.origin, pin)
+			item, real, err = d.lease.RestorePin(ctx, d.origin, pin)
 		}
 		if err != nil {
 			if resumed, _, _ := compose.GetInterruptState[any](ctx); resumed {
@@ -384,6 +384,7 @@ func (d *mcpDiscovery) batch(ctx context.Context, msg *schema.Message, calls []s
 			}
 			continue
 		} // unknown-tool middleware records a no-effect refusal
+		adapter := HostTool(item)
 		if d.sessionPolicy != nil {
 			origin, ok := originOf(adapter, name)
 			if !ok || origin.Server != real.Server || !d.sessionPolicy.allows(name, false, origin.Server, origin.Original) {

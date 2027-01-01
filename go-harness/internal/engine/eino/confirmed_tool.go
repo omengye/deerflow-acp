@@ -1,21 +1,10 @@
 package eino
 
 import (
-	"context"
 	"errors"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
-
-type confirmedToolKey struct{}
-type confirmedTool struct{ name, arguments string }
-
-// ConfirmedToolArguments is host evidence set only after permission/admission
-// for these exact arguments. A model-provided JSON field cannot create it.
-func ConfirmedToolArguments(ctx context.Context, name, arguments string) bool {
-	value, ok := ctx.Value(confirmedToolKey{}).(confirmedTool)
-	return ok && value.name == name && value.arguments == arguments
-}
 
 func safePreparationError(err error) string {
 	var arguments *harness.SkillEditArgumentError

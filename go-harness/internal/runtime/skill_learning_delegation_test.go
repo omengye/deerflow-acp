@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
@@ -21,6 +20,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func learningDelegationNative(t *testing.T, s *Service) *sqlite.Store {
@@ -120,7 +120,7 @@ func learningDelegationComplete(t *testing.T, f *backgroundHostFixture, tool str
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Data: []byte(`"PRIVATE_NATIVE_CHILD_RESULT"`)}); err != nil {
+	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Data: []byte(`"PRIVATE_NATIVE_CHILD_RESULT"`)}); err != nil {
 		t.Fatal(err)
 	}
 }

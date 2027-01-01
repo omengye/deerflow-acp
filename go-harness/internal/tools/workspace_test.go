@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
@@ -57,7 +57,7 @@ func TestWorkspacePermissionRejectsAmbiguousPath(t *testing.T) {
 			`{"path":"allowed","Path":"other","content":"sample"}`,
 			`{"path":"allowed","\u0070ath":"other","content":"sample"}`,
 		} {
-			if _, err := item.(tool.InvokableTool).InvokableRun(t.Context(), args); err == nil {
+			if _, err := item.(hosttool.TextTool).Run(t.Context(), args); err == nil {
 				t.Fatal("ambiguous path was accepted")
 			}
 		}
@@ -96,7 +96,7 @@ func TestRunKeepsPinnedWorkspaceDirectory(t *testing.T) {
 	for _, item := range items {
 		info, _ := item.Info(context.Background())
 		if info.Name == "read_file" {
-			value, err := item.(tool.InvokableTool).InvokableRun(context.Background(), `{"path":"note"}`)
+			value, err := item.(hosttool.TextTool).Run(context.Background(), `{"path":"note"}`)
 			if err != nil || !strings.Contains(value, "original") || strings.Contains(value, "replacement") {
 				t.Fatalf("root was reopened: %q %v", value, err)
 			}

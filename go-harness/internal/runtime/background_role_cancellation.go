@@ -34,6 +34,9 @@ func recordBackgroundIntentRole(ctx context.Context, tx *sql.Tx, b background.Bi
 	if err = agents.CheckStopped(ctx, tx, b.RootBudgetID, p.RoleID); err != nil {
 		return "", err
 	}
+	if err = checkWorkerChild(ctx, tx, b, p); err != nil {
+		return "", err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO harness_background_intent_roles(intent_id,root_id,invocation_id,operation_id) VALUES(?,?,?,?) ON CONFLICT(intent_id) DO NOTHING`, intent, p.RootID, p.RoleID, p.OperationID)
 	if err != nil {
 		return "", err

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func uncertainWaitChild(t *testing.T, f *executionWaitFixture, state harness.ReceiptState) []byte {
@@ -171,7 +171,7 @@ func TestFailedBackgroundWaitClosureIsAtomicAndLegacyWaitsRemainUnchanged(t *tes
 			if err != nil || parent.Status != bt.StatusFailed || len(parent.Checkpoint) != 0 || parent.ResultError == "" {
 				t.Fatal("parent did not end as failed", parent, err)
 			}
-			if _, err = f.native.Tasks().Resume(ctx, &bt.ResumeRequest{TaskID: parent.Spec.ID, ExpectedVersion: parent.Version, Data: []byte(`{}`)}); err == nil {
+			if _, err = f.native.Tasks().Resume(ctx, &bt.Resume{TaskID: parent.Spec.ID, ExpectedVersion: parent.Version, Data: []byte(`{}`)}); err == nil {
 				t.Fatal("old failed parent resumed")
 			}
 		})

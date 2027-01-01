@@ -26,6 +26,23 @@ func RequireStreaming(t *testing.T, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// ToolText decodes the exact string-valued FunctionResponse produced by
+// ADK's OpenAI adapter for the isolated behavior fixture tools.
+func ToolText(t *testing.T, raw string) string {
+	t.Helper()
+	var v struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Errorf("invalid fixture tool response: %v", err)
+		return ""
+	}
+	if canonical, err := json.Marshal(v); err != nil || string(canonical) != raw {
+		t.Errorf("unexpected fixture tool response: %q", raw)
+	}
+	return v.Result
+}
+
 // WriteCompletion emits content/tool deltas, then a separate usage-only tail.
 // Keeping the tail separate catches collectors that stop at finish_reason.
 func WriteCompletion(w http.ResponseWriter, body map[string]any) error {

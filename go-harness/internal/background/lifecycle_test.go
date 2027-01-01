@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestDrainAndCancelWaitForActualCleanup(t *testing.T) {
@@ -25,14 +25,14 @@ func TestDrainAndCancelWaitForActualCleanup(t *testing.T) {
 					close(release)
 				}
 			})
-			executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+			executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt *workerIO) (*outcome, error) {
 				close(started)
 				select {
 				case control := <-rt.Controls():
 					if control.Kind == bt.ControlStop {
-						return &bt.ExecutionResult{Status: bt.StatusCanceled, Error: "stopped"}, nil
+						return &outcome{Status: bt.StatusCanceled, Error: "stopped"}, nil
 					}
-					return &bt.ExecutionResult{Status: bt.StatusSuspended, Checkpoint: []byte("safe")}, nil
+					return &outcome{Status: bt.StatusSuspended, Checkpoint: []byte("safe")}, nil
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				}
@@ -41,7 +41,7 @@ func TestDrainAndCancelWaitForActualCleanup(t *testing.T) {
 				return &Attempt{JoinAndClose: func(context.Context) error { close(joining); <-release; return nil }}, nil
 			}}
 			s, _ := newFixture(t, func(c *Config) {
-				c.AdditionalExecutors = []bt.Executor{executor}
+				c.AdditionalExecutors = []Handler{executor}
 				c.Attempts = factory
 				c.MaxWorkers = 1
 			})
@@ -132,7 +132,7 @@ func TestCleanupFailureQuarantinesAcrossRestartAndChildContinuation(t *testing.T
 	}}
 	s, _ := newFixture(t, func(c *Config) { c.Attempts = factory })
 	task := submitFixture(t, s, submission("parent", "one"))
-	if err := s.manager.Execute(context.Background(), task.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
+	if err := s.executeTask(context.Background(), task.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
 		t.Fatalf("cleanup failure: %v", err)
 	}
 	got, err := s.Get(context.Background(), actor("parent"), task.ID)
@@ -149,13 +149,13 @@ func TestCleanupFailureQuarantinesAcrossRestartAndChildContinuation(t *testing.T
 	if _, err = reopened.Get(context.Background(), actor("parent"), task.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err = reopened.manager.Execute(context.Background(), task.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
+	if err = reopened.executeTask(context.Background(), task.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
 		t.Fatalf("restarted quarantined task: %v", err)
 	}
 	in := submission("parent", "two")
 	in.Binding.ChildSessionID = task.ChildSessionID
 	second := submitFixture(t, reopened, in)
-	if err = reopened.manager.Execute(context.Background(), second.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
+	if err = reopened.executeTask(context.Background(), second.ID); !errors.Is(err, harness.ErrBackgroundUncertain) {
 		t.Fatalf("uncertain child reused: %v", err)
 	}
 	deadline, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -173,24 +173,24 @@ func TestCancelLeaseExpiryDoesNotPublishBeforeLocalCleanup(t *testing.T) {
 			close(release)
 		}
 	})
-	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt *workerIO) (*outcome, error) {
 		close(started)
 		select {
 		case <-rt.Controls():
-			return &bt.ExecutionResult{Status: bt.StatusCanceled, Error: "stop"}, nil
+			return &outcome{Status: bt.StatusCanceled, Error: "stop"}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}}
 	s, _ := newFixture(t, func(c *Config) {
-		c.AdditionalExecutors = []bt.Executor{executor}
+		c.AdditionalExecutors = []Handler{executor}
 		c.Attempts = &fixtureFactory{open: func(context.Context, TaskScope) (*Attempt, error) {
 			return &Attempt{JoinAndClose: func(context.Context) error { close(joining); <-release; return nil }}, nil
 		}}
 	})
 	task := submitFixture(t, s, submission("parent", "one"))
 	done := make(chan error, 1)
-	go func() { done <- s.manager.Execute(context.Background(), task.ID) }()
+	go func() { done <- s.executeTask(context.Background(), task.ID) }()
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -211,7 +211,7 @@ func TestCancelLeaseExpiryDoesNotPublishBeforeLocalCleanup(t *testing.T) {
 	if err != nil || got.Status != "pending" {
 		t.Fatalf("retry expiry must preserve pending cancellation before cleanup: %+v %v", got, err)
 	}
-	if _, err = s.tasks.Start(context.Background(), &bt.StartTaskRequest{TaskID: task.ID, ExpectedVersion: got.Version}); !errors.Is(err, harness.ErrChildSessionBusy) {
+	if _, err = s.tasks.Start(context.Background(), &bt.Revision{TaskID: task.ID, ExpectedVersion: got.Version}); !errors.Is(err, harness.ErrChildSessionBusy) {
 		t.Fatalf("expired cancellation reentered child before cleanup: %v", err)
 	}
 	var status string
@@ -307,7 +307,8 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	}
 	ctx := context.Background()
 	binding := submission("parent", "one").Binding
-	input := &adk.AgentInput{Messages: []*schema.Message{schema.UserMessage("hello")}}
+	input := TextInput("hello")
+	input.EnableStreaming = false
 	task, err := s.SubmitNativeSubagent(ctx, actor("parent"), binding, input, "native fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -319,7 +320,7 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	if _, err = s.SubmitNativeSubagent(ctx, actor("parent"), binding, input, "changed"); !errors.Is(err, harness.ErrTaskOriginConflict) {
 		t.Fatalf("native conflicting replay: %v", err)
 	}
-	if err = s.manager.Execute(ctx, task.ID); err != nil {
+	if err = s.executeTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	paused, err := s.Get(ctx, actor("parent"), task.ID)
@@ -358,7 +359,7 @@ func TestNativeSubagentCheckpointAndApprovalResumeAfterReconstruction(t *testing
 	if _, err = reopened.ResolveApproval(ctx, actor("parent"), task.ID, approval); !errors.Is(err, bt.ErrVersionConflict) {
 		t.Fatalf("stale approval replay: %v", err)
 	}
-	if err = reopened.manager.Execute(ctx, task.ID); err != nil {
+	if err = reopened.executeTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	finished, err := reopened.Get(ctx, actor("parent"), task.ID)

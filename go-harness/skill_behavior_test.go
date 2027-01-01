@@ -60,9 +60,10 @@ func TestSkillBehaviorSDKManualAndGeneratedCandidates(t *testing.T) {
 					case last.Role == "user":
 						tool("read-input", "read_file", map[string]string{"path": "input.txt"})
 					case last.Role == "tool" && last.ToolCallID == "read-input":
+						input := modelstreamtest.ToolText(t, last.Content)
 						value := "OLD"
 						if mode != "manual-failed" && strings.Contains(request.Messages[0].Content, "VERIFIED_CANDIDATE") {
-							value = last.Content
+							value = input
 						}
 						tool("write-output", "write_file", map[string]string{"path": "output.txt", "content": value})
 					case last.Role == "tool" && last.ToolCallID == "write-output":

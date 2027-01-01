@@ -1,19 +1,17 @@
 // Package hosttools adapts a single attempt's existing host tools and MCP lease
-// to ADK. The extension factory owns their resources and cleanup. This is the
-// only bridge where ADK needs the legacy tool interfaces.
+// to ADK. The extension factory owns their resources and cleanup.
 package hosttools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"sync"
 
-	legacy "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -27,7 +25,7 @@ import (
 
 type Config struct {
 	Request                harness.RunRequest
-	Tools                  []legacy.BaseTool
+	Tools                  []hosttool.Tool
 	MCP                    *mcp.Lease
 	MCPExposure, MCPOrigin string
 	MCPHostRestore         bool
@@ -44,7 +42,7 @@ type Config struct {
 	// ForegroundRole never inherits a remembered grant or a credential
 	// from the root session. Each requested effect requires a new decision.
 	ForegroundRole bool
-	RoleTools      []legacy.BaseTool
+	RoleTools      []hosttool.Tool
 }
 
 type Set struct {
@@ -60,7 +58,7 @@ type Set struct {
 type entry struct {
 	item             tool.Tool
 	trusted          bool
-	base             legacy.BaseTool
+	base             hosttool.Tool
 	card             mcp.CatalogTool
 	source           guard.Source
 	mu               sync.Mutex
@@ -84,7 +82,7 @@ func New(ctx context.Context, c Config) (*Set, error) {
 	}
 	s := &Set{cfg: c, local: make(map[string]*entry)}
 	for _, group := range []struct {
-		tools []legacy.BaseTool
+		tools []hosttool.Tool
 		owned bool
 	}{{c.Tools, false}, {c.RoleTools, true}} {
 		for _, t := range group.tools {
@@ -124,7 +122,7 @@ func New(ctx context.Context, c Config) (*Set, error) {
 				return nil, fmt.Errorf("%w: duplicate or reserved tool %q", harness.ErrInvalidInput, name)
 			}
 			switch t.(type) {
-			case legacy.InvokableTool, legacy.EnhancedInvokableTool:
+			case hosttool.TextTool, hosttool.ContentTool:
 			default:
 				return nil, fmt.Errorf("%w: unsupported tool %q", harness.ErrInvalidInput, name)
 			}
@@ -173,6 +171,7 @@ func New(ctx context.Context, c Config) (*Set, error) {
 // direct invocation carrying a forged ADK ToolConfirmation, has no claim.
 func (s *Set) Bind(g *guard.Guard) {
 	g.BindDocumentSession(s.cfg.Request.Session)
+	g.BindPermissionTrace(s.trace)
 	if e := s.local["task"]; e != nil && e.trusted && e.base == nil && e.item.IsLongRunning() {
 		g.BindDelegation(e.item)
 	}
@@ -184,24 +183,30 @@ func (s *Set) Bind(g *guard.Guard) {
 	s.guard = g
 }
 
-func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
-	in, err := info.ParamsOneOf.ToJSONSchema()
-	if err != nil {
-		return err
+func (s *Set) adapt(e *entry, info *hosttool.Spec) error {
+	params := info.InputSchema
+	if params == nil {
+		params = &jsonschema.Schema{Type: "object"}
 	}
-	params := &jsonschema.Schema{Type: "object"}
-	if in != nil {
-		raw, err := json.Marshal(in)
-		if err != nil {
-			return err
-		}
-		if err = json.Unmarshal(raw, params); err != nil {
-			return fmt.Errorf("host tool %s: %w", info.Name, err)
-		}
-	}
+	var err error
 	name := info.Name
+	// Background commands take their lifetime from the task. Older
+	// callers still send a valid foreground timeout, which the command
+	// backend validates and ignores. Keep all other schema checks intact.
+	if e.trusted && s.cfg.Delegated && (name == "execute" || name == "bash") {
+		key := "timeout_seconds"
+		if name == "bash" {
+			key = "timeout"
+		}
+		if params.Properties[key] == nil {
+			clone := *params
+			clone.Properties = maps.Clone(params.Properties)
+			clone.Properties[key] = &jsonschema.Schema{Type: "integer", Description: "Ignored for task-owned commands. The background task controls the lifetime."}
+			params = &clone
+		}
+	}
 	wait := e.durableWait(name)
-	e.item, err = functiontool.New(functiontool.Config{Name: name, Description: info.Desc, InputSchema: params, IsLongRunning: wait},
+	e.item, err = functiontool.New(functiontool.Config{Name: name, Description: info.Description, InputSchema: params, IsLongRunning: wait},
 		func(ctx agent.Context, _ map[string]any) (map[string]any, error) {
 			req, err := s.guard.Claim(ctx, name)
 			if err != nil {
@@ -245,9 +250,17 @@ func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 			if e.trusted && name == "skill_edit" {
 				hostCtx = interaction.WithConfirmedCall(hostCtx, name, args)
 			}
+			if e.trusted && name == "skill_manage" {
+				hostCtx = s.guard.WithSkillReview(hostCtx)
+			}
 			switch t := e.base.(type) {
-			case legacy.InvokableTool:
-				output, err := t.InvokableRun(hostCtx, args)
+			case hosttool.TextTool:
+				var output string
+				if e.trusted && name == "invoke_acp_agent" {
+					output, err = s.guard.InvokeACP(ctx, hostCtx, req, args, t.Run)
+				} else {
+					output, err = t.Run(hostCtx, args)
+				}
 				if wait {
 					return s.waitResult(ctx, output, err)
 				}
@@ -260,8 +273,8 @@ func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 					return nil, maskedError(err)
 				}
 				return s.textResult(ctx, req, output)
-			case legacy.EnhancedInvokableTool:
-				result, err := t.InvokableRun(hostCtx, &schema.ToolArgument{Text: args})
+			case hosttool.ContentTool:
+				result, err := t.RunContent(hostCtx, args)
 				if err != nil {
 					return nil, s.enhancedError(req, err)
 				}
@@ -271,6 +284,13 @@ func (s *Set) adapt(e *entry, info *schema.ToolInfo) error {
 		})
 	if err != nil {
 		return fmt.Errorf("host tool %s: %w", name, err)
+	}
+	if e.trusted && name == "secret_manage" {
+		fn, ok := e.item.(mcpFunction)
+		if !ok {
+			return harness.ErrInvalidInput
+		}
+		e.item = secretFunction{fn}
 	}
 	return nil
 }

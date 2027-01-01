@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type backgroundTargetFixture struct {
@@ -127,7 +127,7 @@ func newBackgroundTargetFixture(t *testing.T, foreground bool) *backgroundTarget
 	}
 	task, err := child.tasks.Get(ctx, child.binding.TaskID)
 	if err == nil {
-		task, err = child.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+		task, err = child.tasks.Complete(ctx, &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +161,7 @@ func (f *backgroundTargetFixture) completeParent(t *testing.T) {
 	ctx := context.Background()
 	native, err := f.owner.tasks.Get(ctx, f.owner.binding.TaskID)
 	if err == nil {
-		_, err = f.owner.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: native.Spec.ID, ExpectedVersion: native.Version})
+		_, err = f.owner.tasks.Complete(ctx, &bt.Completion{TaskID: native.Spec.ID, ExpectedVersion: native.Version})
 	}
 	if err != nil {
 		t.Fatal(err)

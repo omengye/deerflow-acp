@@ -201,16 +201,10 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 			return "", err
 		}
 	}
-	// Background workers own the slot for their attempt. Foreground ADK
-	// runners acquire it per model/tool callback, as a parent can wait for
-	// a synchronous child on the same single-slot root.
+	// ADK acquires slots around model/tool I/O. The durable invocation
+	// lease stays active while the slot is released to a nested role.
 	limit := time.Duration(invocation.Spec.TimeoutSeconds * float64(time.Second))
 	if task == nil && suspended != nil {
-		unlock, err := controller.Acquire(ctx, invocation.RootID, invocation.ID)
-		if err != nil {
-			return "", err
-		}
-		defer unlock()
 		limit = 0
 	}
 	var attempt *agents.Attempt
@@ -244,7 +238,8 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 		return "", err
 	}
 	work := context.WithValue(ctx, roleWorkKey{}, roleWork{controller: controller, rootID: invocation.RootID, id: invocation.ID, attempt: attempt, invocation: invocation})
-	if task != nil {
+	hooks := interaction.FromContext(ctx)
+	if task != nil || (hooks != nil && hooks.InputSource != nil && hooks.InputSource.RoleContext != nil && hooks.InputSource.RoleContext.Invocation.ID == invocation.ID) {
 		work = agents.WithForegroundAttempt(work, attempt)
 	}
 	if limit > 0 {

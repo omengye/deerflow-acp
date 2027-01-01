@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
@@ -25,6 +24,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 const backgroundAgentVersion = "deerflow-child-v1"

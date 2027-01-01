@@ -24,7 +24,7 @@ func TestOpenCLIRejectionCarriesNotExecutedEvidence(t *testing.T) {
 		inputs = append(inputs, string(raw))
 	}
 	for _, input := range inputs {
-		_, err := item.InvokableRun(context.Background(), input)
+		_, err := item.Run(context.Background(), input)
 		var evidence *harness.ToolNotExecutedError
 		if err == nil || !errors.As(err, &evidence) {
 			t.Fatalf("rejection lacks execution evidence: %v", err)
@@ -32,7 +32,7 @@ func TestOpenCLIRejectionCarriesNotExecutedEvidence(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = item.InvokableRun(ctx, `{"site":"web","command":"get"}`)
+	_, err = item.Run(ctx, `{"site":"web","command":"get"}`)
 	var evidence *harness.ToolNotExecutedError
 	if !errors.Is(err, context.Canceled) || !errors.As(err, &evidence) {
 		t.Fatalf("cancelled preflight: %v", err)
@@ -78,7 +78,7 @@ func TestOpenCLIHelpAndDiscoveryPlan(t *testing.T) {
 				t.Fatal(err)
 			}
 			encoded, _ := json.Marshal(test.input)
-			if _, err := item.InvokableRun(context.Background(), string(encoded)); err != nil {
+			if _, err := item.Run(context.Background(), string(encoded)); err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(backend.request.Args, append([]string{"fixed.js"}, test.argv...)) || backend.request.Script != "" || backend.request.Executable != "/fixed" || backend.starts != 1 {
@@ -109,7 +109,7 @@ func TestOpenCLIDiscoveryDoesNotExpandExecutionPolicy(t *testing.T) {
 		`{"command":"doctor","arguments":["--format","json"]}`,
 		`{"command":"version","arguments":["twitter"]}`,
 	} {
-		_, err := item.InvokableRun(context.Background(), input)
+		_, err := item.Run(context.Background(), input)
 		var rejected *harness.ToolNotExecutedError
 		if !errors.As(err, &rejected) {
 			t.Fatalf("unsafe diagnostic escaped preflight: %s %v", input, err)
@@ -145,7 +145,7 @@ func TestOpenCLITerminalDiagnosticFailureEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			encoded, _ := json.Marshal(test.input)
-			output, err := item.InvokableRun(context.Background(), string(encoded))
+			output, err := item.Run(context.Background(), string(encoded))
 			var noEffect *harness.ToolNoEffectError
 			var notExecuted *harness.ToolNotExecutedError
 			var result interface{ ToolResult() string }
@@ -163,7 +163,7 @@ func TestOpenCLIExecutedFailureDoesNotClaimNotExecuted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := item.InvokableRun(context.Background(), `{"site":"web","command":"get"}`)
+	output, err := item.Run(context.Background(), `{"site":"web","command":"get"}`)
 	var evidence *harness.ToolNotExecutedError
 	var result interface{ ToolResult() string }
 	if err == nil || errors.As(err, &evidence) || !errors.As(err, &result) || result.ToolResult() != output || backend.starts != 1 || !strings.Contains(output, "external effect may have occurred") {

@@ -141,7 +141,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		if err != nil {
 			return "", err
 		}
-		if err = a.Foreground.resume(ctx, req, prior, a, g, input); err != nil {
+		if err = a.resumeCalls(ctx, req, prior, g, input, interaction.FromContext(ctx)); err != nil {
 			return "", err
 		}
 		if len(input.Parts) > 0 {
@@ -200,9 +200,11 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		return "", err
 	}
 	if delivery != nil {
-		if state.Invocation == "" || len(g.TaskWaits()) != 0 {
+		if state.Invocation == "" {
 			return "", harness.ErrExecutionUnresumable
 		}
+		state.TaskWaits = g.TaskWaits()
+		state.TaskWaitsEnabled = delivery.permits.hooks.TaskWaitsEnabled
 		state.Delegations, err = a.Foreground.collect(g)
 		if err != nil {
 			return "", err
@@ -212,7 +214,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		if err != nil {
 			return "", err
 		}
-		delivery.suspended = len(state.Approvals)+len(state.Delegations) > 0
+		delivery.suspended = len(state.Approvals)+len(state.Delegations)+len(state.TaskWaits) > 0
 		delivery.next = roleCheckpoint{ID: in.ID, Name: in.Spec.Name, Version: in.Spec.Version, State: state, Complete: !delivery.suspended}
 		if delivery.suspended {
 			return "", nil
@@ -220,6 +222,16 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	}
 	if text.Len() == 0 {
 		return "", fmt.Errorf("%w: empty role answer", harness.ErrModelResponseInvalid)
+	}
+	// Only the committed role can receive a completion notice from one of
+	// its background children. The host derives the revision directly from
+	// the native history under the task and role fences.
+	if delivery != nil && len(in.Spec.DelegateTo) > 0 {
+		if broker, ok := delivery.permits.hooks.Broker.(interaction.RoleContextBroker); ok {
+			if err := broker.StageRoleContext(ctx, interaction.RoleContext{Invocation: in, SessionID: req.Session.ID, RunID: req.RunID}); err != nil {
+				return "", err
+			}
+		}
 	}
 	return text.String(), nil
 }
@@ -250,6 +262,11 @@ func roleSlots(acquire func(context.Context, string) (func(), error), stop conte
 	slots, err := plugin.New(plugin.Config{
 		Name: "deerflow_role_io",
 		BeforeModelCallback: func(c agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+			// A host-fixed ACP turn returns from the before-model plugin.
+			// Only the remote tool performs I/O and earns a worker slot.
+			if consumed == nil {
+				return nil, nil
+			}
 			// A confirmation starts another Runner.Run. Keep the role's
 			// original ceiling across those native per-Run counters.
 			if limit > 0 && *consumed >= limit {

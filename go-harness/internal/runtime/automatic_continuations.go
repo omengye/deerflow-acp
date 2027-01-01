@@ -7,11 +7,11 @@ import (
 	"errors"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type automaticNotificationKey struct{}

@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
@@ -114,7 +114,7 @@ func TestMemoryModelFixInstructionVersionAndPinnedV3(t *testing.T) {
 		t.Fatal("V6 checkpoint lost its original contract")
 	}
 	for _, ext := range []struct {
-		list     []tool.BaseTool
+		list     []hosttool.Tool
 		open     bool
 		semantic bool
 	}{{v5.Tools, false, false}, {v6.Tools, true, false}, {modern.Tools, false, true}} {
@@ -128,10 +128,7 @@ func TestMemoryModelFixInstructionVersionAndPinnedV3(t *testing.T) {
 				continue
 			}
 			found = true
-			params, err := info.ParamsOneOf.ToJSONSchema()
-			if err != nil {
-				t.Fatal(err)
-			}
+			params := info.InputSchema
 			raw, err := json.Marshal(params)
 			if err != nil || bytes.Contains(raw, []byte("evidence_source")) != ext.open || bytes.Contains(raw, []byte(`"evidence"`)) == ext.semantic {
 				t.Fatalf("versioned remember_memory schema, open=%v err=%v", ext.open, err)

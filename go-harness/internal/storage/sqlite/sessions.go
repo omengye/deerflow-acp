@@ -13,6 +13,15 @@ import (
 )
 
 var _ adk.SessionEventStore[*schema.Message] = (*Store)(nil)
+var _ adk.CheckPointStore = (*Store)(nil)
+var _ adk.CheckPointDeleter = (*Store)(nil)
+
+func (s *Store) legacyEventSerializer() EventSerializer {
+	if s.serializer != nil {
+		return s.serializer
+	}
+	return &canonicalEventSerializer{}
+}
 
 // AppendEvents validates the whole batch and commits it atomically. An exact
 // retry of persisted bytes is a no-op; conflicting IDs and duplicate IDs in an
@@ -54,7 +63,7 @@ func (s *Store) AppendEventsTx(ctx context.Context, tx *sql.Tx, sessionID string
 		if err := validateSessionWrite(event); err != nil {
 			return err
 		}
-		data, err := s.serializer.Marshal(event)
+		data, err := s.legacyEventSerializer().Marshal(event)
 		if err != nil {
 			return fmt.Errorf("sqlite: encode session event: %w", err)
 		}
@@ -143,7 +152,7 @@ func (s *Store) LoadEvents(ctx context.Context, sessionID string, req *adk.LoadS
 			break
 		}
 		var event adk.SessionEvent[*schema.Message]
-		if err = s.serializer.Unmarshal(data, &event); err != nil {
+		if err = s.legacyEventSerializer().Unmarshal(data, &event); err != nil {
 			return nil, fmt.Errorf("sqlite: decode event %q: %w", id, err)
 		}
 		result.Events = append(result.Events, &event)

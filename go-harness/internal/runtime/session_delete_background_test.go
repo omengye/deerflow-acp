@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func completedGraphFixture(t *testing.T) *backgroundHostFixture {
@@ -27,7 +27,7 @@ func completedGraphFixture(t *testing.T) *backgroundHostFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = f.store.Append(ctx, harness.RunEvent{SessionID: f.binding.ParentSessionID, RunID: f.binding.OriginRunID, Kind: "tool_end", ToolCallID: f.binding.OriginToolCallID, ToolName: "background_agent", Status: "completed"}); err != nil {
@@ -237,7 +237,7 @@ func nestedGraphFixture(t *testing.T) (*backgroundHostFixture, []background.Bind
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+		if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 			t.Fatal(err)
 		}
 	}

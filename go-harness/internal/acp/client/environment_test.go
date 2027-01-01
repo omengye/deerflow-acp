@@ -86,7 +86,7 @@ func TestExternalRunAndProbeUseSameProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tool.InvokableRun(context.Background(), `{"agent":"agy","prompt":"inspect"}`); err != nil {
+	if _, err = tool.Run(context.Background(), `{"agent":"agy","prompt":"inspect"}`); err != nil {
 		t.Fatal(err)
 	}
 }

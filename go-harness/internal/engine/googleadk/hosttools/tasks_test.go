@@ -7,11 +7,10 @@ import (
 	"slices"
 	"testing"
 
-	legacy "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/continuation"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"google.golang.org/adk/v2/agent"
@@ -30,10 +29,10 @@ type waitFixture struct {
 }
 
 func (*waitFixture) DurableTaskWait() bool { return true }
-func (*waitFixture) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: "task_wait"}, nil
+func (*waitFixture) Info(context.Context) (*hosttool.Spec, error) {
+	return &hosttool.Spec{Name: "task_wait"}, nil
 }
-func (w *waitFixture) InvokableRun(ctx context.Context, raw string, _ ...legacy.Option) (string, error) {
+func (w *waitFixture) Run(ctx context.Context, raw string) (string, error) {
 	id := interaction.ToolCallID(ctx, nil)
 	var in struct {
 		TaskID       string
@@ -59,7 +58,7 @@ func TestWaitBindingSurvivesMixedCheckpoint(t *testing.T) {
 	req := harness.RunRequest{RunID: "run", RootBudgetID: "budget", Session: harness.Session{ID: "session"}}
 	receiptsWritten := 0
 	attempt := func() (*Set, *continuation.Runner) {
-		s, err := New(t.Context(), Config{Request: req, Tools: []legacy.BaseTool{wait}, PermissionMode: harness.PermissionModeAuto})
+		s, err := New(t.Context(), Config{Request: req, Tools: []hosttool.Tool{wait}, PermissionMode: harness.PermissionModeAuto})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -60,7 +60,7 @@ func TestPermissionRegressionApprovalScope(t *testing.T) {
 			ctx := context.Background()
 			m := permissionScript("write_file", []string{`{"path":"a.txt","content":"review1"}`, `{"path":"b.txt","content":"review2"}`})
 			s, a, _ := runtimeWithDurableInteractionMode(t, m, &receiptEffectTool{}, false, harness.PermissionModeAsk)
-			s.Engine.(*Engine).config.ToolFactory = htools.WorkspaceFactory
+			s.Engine.(*Engine).config.ToolFactory = HostWorkspaceFactory
 			if n := runPermissionTurn(t, s, "owner", a.ID, harness.AllowAlways); n != 1 {
 				t.Fatalf("initial prompt count %d", n)
 			}
@@ -185,7 +185,7 @@ func TestPermissionRegressionDefaultBashApprovals(t *testing.T) {
 				t.Fatal(err)
 			}
 			input, _ := json.Marshal(map[string]string{"command": tc.cmd})
-			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("bash", []string{string(input)}), bash, false, harness.PermissionModeAuto)
+			s, a, _ := runtimeWithDurableInteractionMode(t, permissionScript("bash", []string{string(input)}), HostTool(bash), false, harness.PermissionModeAuto)
 			s.Engine.(*Engine).config.PermissionRules = doc.Local.Rules
 			s.PermissionRules = doc.Local.Rules
 			if _, err = s.SetConfigOption(context.Background(), "owner", a.ID, "approval", tc.mode); err != nil {
@@ -215,7 +215,7 @@ func TestPermissionRegressionCommandIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := permissionScript("bash", []string{`{"command":"review-first","Command":"review-second"}`})
-	s, a, _ := runtimeWithDurableInteractionMode(t, model, bash, false, harness.PermissionModeAuto)
+	s, a, _ := runtimeWithDurableInteractionMode(t, model, HostTool(bash), false, harness.PermissionModeAuto)
 	rules := harness.PermissionRuleSet{{Action: harness.PermissionActionAllow, Tool: "bash", CommandPrefix: "review-first"}}
 	s.Engine.(*Engine).config.PermissionRules = rules
 	s.PermissionRules = rules
@@ -339,7 +339,7 @@ func TestPermissionRegressionStaticDenyReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			m := permissionScript("bash", []string{`{"command":"git branch"}`})
-			s, a, native := runtimeWithDurableInteractionMode(t, m, b, false, harness.PermissionModeAsk)
+			s, a, native := runtimeWithDurableInteractionMode(t, m, HostTool(b), false, harness.PermissionModeAsk)
 			if policy == "static-deny" {
 				s.PermissionRules = harness.PermissionRuleSet{{Action: harness.PermissionActionDeny, Tool: "bash", Note: "test deny"}}
 				s.Engine.(*Engine).config.PermissionRules = s.PermissionRules

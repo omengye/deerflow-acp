@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func newRoleContextFixture(t *testing.T) (*executionFixture, *executionAttempt, interaction.RoleContext) {

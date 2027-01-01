@@ -7,11 +7,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
@@ -21,30 +18,30 @@ type imageInput struct {
 }
 type imageTool struct {
 	toolidentity.Native
-	info *schema.ToolInfo
-	load func(context.Context, string, string) (*schema.ToolResult, error)
+	info *hosttool.Spec
+	load func(context.Context, string, string) ([]harness.Content, error)
 }
 
 // ViewImageTool returns only a staged canonical asset reference. Its caller
 // commits that snapshot with the terminal receipt, then hydrates it immediately
 // before a vision model invocation. The tool never downloads a URL.
-func ViewImageTool(load func(context.Context, string, string) (*schema.ToolResult, error)) (tool.EnhancedInvokableTool, error) {
+func ViewImageTool(load func(context.Context, string, string) ([]harness.Content, error)) (hosttool.ContentTool, error) {
 	if load == nil {
 		return nil, errors.New("image backend is required")
 	}
-	info, err := utils.GoStruct2ToolInfo[imageInput]("view_image", "Inspect a PNG, JPEG, GIF, or WebP file from the selected workspace with the current vision model. The file must be at most 20 MiB. Remote URLs are not downloaded. This is a read-only operation; it does not publish an output artifact.")
+	info, err := hosttool.Describe[imageInput]("view_image", "Inspect a PNG, JPEG, GIF, or WebP file from the selected workspace with the current vision model. The file must be at most 20 MiB. Remote URLs are not downloaded. This is a read-only operation; it does not publish an output artifact.")
 	if err != nil {
 		return nil, err
 	}
 	return &imageTool{Native: toolidentity.Builtin("view_image"), info: info, load: load}, nil
 }
-func (t *imageTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
-func (t *imageTool) InvokableRun(ctx context.Context, args *schema.ToolArgument, _ ...tool.Option) (*schema.ToolResult, error) {
-	if args == nil || len(args.Text) > 8192 {
+func (t *imageTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
+func (t *imageTool) RunContent(ctx context.Context, args string) ([]harness.Content, error) {
+	if len(args) > 8192 {
 		return nil, harness.ErrInvalidInput
 	}
 	var in imageInput
-	dec := json.NewDecoder(strings.NewReader(args.Text))
+	dec := json.NewDecoder(strings.NewReader(args))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {
 		return nil, harness.ErrInvalidInput
@@ -53,7 +50,7 @@ func (t *imageTool) InvokableRun(ctx context.Context, args *schema.ToolArgument,
 	if dec.Decode(&extra) != io.EOF || strings.TrimSpace(in.Path) == "" || len(in.Path) > 4096 || strings.ContainsRune(in.Path, 0) {
 		return nil, harness.ErrInvalidInput
 	}
-	callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
+	callID := interaction.ToolCallID(ctx, nil)
 	if callID == "" {
 		return nil, errors.New("image inspection requires an active tool call")
 	}

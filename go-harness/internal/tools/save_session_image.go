@@ -15,8 +15,8 @@ import (
 	"strings"
 
 	"github.com/HugoSmits86/nativewebp"
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"golang.org/x/image/bmp"
 )
 
@@ -31,7 +31,7 @@ type saveImageInput struct {
 	ImageIndex   *int   `json:"image_index,omitempty" jsonschema:"description=1-based image position in that message in original order (default 1)"`
 }
 
-func saveSessionImageTool(paths workspacePaths, load SessionImageLoader) (tool.InvokableTool, error) {
+func saveSessionImageTool(paths workspacePaths, load SessionImageLoader) (hosttool.TextTool, error) {
 	return inferTool("save_session_image", "Save a picture pasted or attached by the user in this conversation to a new local file. Use once per image. Preserves original bytes for the same format. Conversion produces a still image (first frame for GIF). Creates parent folders and never overwrites existing files.", func(ctx context.Context, in saveImageInput) (string, error) {
 		format, err := outputImageFormat(in.Path, in.Format)
 		if err != nil {

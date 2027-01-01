@@ -7,18 +7,18 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func cancelledLateFailureFixture(t *testing.T, late error) (*Service, harness.BackgroundTask, <-chan error, chan struct{}) {
 	t.Helper()
 	started, finish := make(chan struct{}), make(chan struct{})
-	executor := &fixtureExecutor{run: func(context.Context, *bt.Task, bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	executor := &fixtureExecutor{run: func(context.Context, *bt.Task, *workerIO) (*outcome, error) {
 		close(started)
 		<-finish
-		return &bt.ExecutionResult{Status: bt.StatusCanceled, Error: "user stopped"}, nil
+		return &outcome{Status: bt.StatusCanceled, Error: "user stopped"}, nil
 	}}
 	s, _, _ := realLedgerFixture(t, harness.BudgetLimits{}, nil, executor)
 	s.config.Attempts = &fixtureFactory{open: func(context.Context, TaskScope) (*Attempt, error) {
@@ -26,7 +26,7 @@ func cancelledLateFailureFixture(t *testing.T, late error) (*Service, harness.Ba
 	}}
 	task := submitFixture(t, s, submission("parent", "late-cancel"))
 	done := make(chan error, 1)
-	go func() { done <- s.manager.Execute(context.Background(), task.ID) }()
+	go func() { done <- s.executeTask(context.Background(), task.ID) }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -128,7 +128,7 @@ func TestCancellationFailureDiagnosticAndLedgerRollbackTogether(t *testing.T) {
 			if _, err = s.store.DB().Exec(`DROP TRIGGER cancellation_fault`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = s.tasks.AckCancel(context.Background(), &bt.AckCancelRequest{TaskID: task.ID, ExpectedVersion: pending.Version, Reason: "user stopped"}); err != nil {
+			if _, err = s.tasks.AckCancel(context.Background(), &bt.Cancellation{TaskID: task.ID, ExpectedVersion: pending.Version, Reason: "user stopped"}); err != nil {
 				t.Fatal(err)
 			}
 			got, err := s.Get(context.Background(), actor("parent"), task.ID)
@@ -147,14 +147,14 @@ func TestJoinedDrainCheckpointFailureSettlesRealLedger(t *testing.T) {
 	if errors.Is(wrapped, bt.ErrDrainCheckpointUnavailable) || !errors.Is(wrapped, late) || !errors.As(wrapped, &actual) || actual != late {
 		t.Fatal("drain normalization lost actual persistence cause")
 	}
-	s, _, _ := realLedgerFixture(t, harness.BudgetLimits{}, nil, &fixtureExecutor{run: func(context.Context, *bt.Task, bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	s, _, _ := realLedgerFixture(t, harness.BudgetLimits{}, nil, &fixtureExecutor{run: func(context.Context, *bt.Task, *workerIO) (*outcome, error) {
 		return nil, joined
 	}})
 	s.config.Attempts = &fixtureFactory{open: func(context.Context, TaskScope) (*Attempt, error) {
 		return &Attempt{JoinAndClose: func(context.Context) error { return nil }}, nil
 	}}
 	task := submitFixture(t, s, submission("parent", "joined-drain-failure"))
-	if err := s.manager.Execute(context.Background(), task.ID); err != nil {
+	if err := s.executeTask(context.Background(), task.ID); err != nil {
 		t.Fatal("joined failure should commit native failed state", err)
 	}
 	got, err := s.Get(context.Background(), actor("parent"), task.ID)
@@ -214,7 +214,7 @@ func TestWorkerRetainsJoinedAttemptAfterTerminalCommitFailure(t *testing.T) {
 	if err != nil || pending.Status != bt.StatusRunning {
 		t.Fatal(pending, err)
 	}
-	if _, err = s.tasks.Fail(context.Background(), &bt.FailTaskRequest{TaskID: task.ID, ExpectedVersion: pending.Version, Error: late.Error()}); err != nil {
+	if _, err = s.tasks.Fail(context.Background(), &bt.Failure{TaskID: task.ID, ExpectedVersion: pending.Version, Error: late.Error()}); err != nil {
 		t.Fatal(err)
 	}
 	var state, outcome string
@@ -240,7 +240,7 @@ func TestBudgetMonitorDistinguishesDurableCancellationFromLeaseAndDatabaseFaults
 					t.Fatal(err)
 				}
 			} else if mutation != "no_cancel" {
-				if _, err := s.tasks.RequestCancel(ctx, &bt.RequestCancelRequest{TaskID: task.ID, ExpectedVersion: native.Version, Reason: "stop"}); err != nil {
+				if _, err := s.tasks.RequestCancel(ctx, &bt.Cancellation{TaskID: task.ID, ExpectedVersion: native.Version, Reason: "stop"}); err != nil {
 					t.Fatal(err)
 				}
 			}

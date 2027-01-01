@@ -43,6 +43,8 @@ type Source struct {
 }
 
 type Config struct {
+	ACP                                       *ACPJob
+	Live                                      harness.PermissionHandler
 	AppName, UserID, SessionID, RunID, RoleID string
 	ConfigVersion                             int64
 	// ForegroundRole binds new permission intents to a durable child and
@@ -76,6 +78,7 @@ type Config struct {
 type Guard struct {
 	cfg                 Config
 	documents           harness.Session
+	trace               func(context.Context, harness.PermissionRequest) *harness.PermissionTrace
 	desktopGrantRemoved func(string) bool
 	delegation          tool.Tool
 	suspended           []Delegation
@@ -90,6 +93,7 @@ type Guard struct {
 	steeringKey         string
 	active              sync.Map
 	grants              sync.Map
+	arguments           sync.Map // argumentKey -> argumentBytes, current batch only
 	definitions         sync.Map
 	modelMu             sync.Mutex
 	progress            progress.State
@@ -111,6 +115,10 @@ func New(c Config) (*Guard, error) {
 		return nil, budget.ErrScope
 	}
 	g := &Guard{cfg: c}
+	if c.Metrics != nil {
+		c.Metrics.WireArguments = g.captureArguments
+		c.Metrics.SealedArguments = g.checkSealedArguments
+	}
 	if c.Progress != nil {
 		g.progress = *c.Progress
 	}
@@ -138,6 +146,12 @@ func (g *Guard) Plugin() *plugin.Plugin { return g.plugin }
 // dispatch context and cannot be restored from the approval payload.
 func (g *Guard) BindDocumentSession(x harness.Session) { g.documents = x }
 
+// BindPermissionTrace supplies the host's initial routing decision for the
+// durable audit row. The permission broker can refine pending decisions.
+func (g *Guard) BindPermissionTrace(fn func(context.Context, harness.PermissionRequest) *harness.PermissionTrace) {
+	g.trace = fn
+}
+
 // BindDesktopRevocation installs the host lease check before Runner.Run.
 func (g *Guard) BindDesktopRevocation(removed func(string) bool) { g.desktopGrantRemoved = removed }
 
@@ -161,9 +175,11 @@ func (g *Guard) fail(err error) error {
 }
 
 type call struct {
+	commit   func(context.Context) error
 	request  harness.PermissionRequest
 	source   Source
 	identity string
+	input    string
 	grant    budget.Reservation
 	content  []harness.Content
 	receipt  *harness.ToolReceipt
@@ -219,6 +235,18 @@ func (g *Guard) call(ctx agent.ReadonlyContext, id, name string, args map[string
 	if err != nil {
 		return call{}, err
 	}
+	input := digest(data)
+	var approvedSkill []byte
+	if v, ok := g.arguments.Load(argumentKey{ctx.InvocationID(), ctx.AgentName(), id, name}); ok {
+		saved := v.(argumentBytes)
+		if saved.wire != "" {
+			if !sameArguments([]byte(saved.wire), data, name) {
+				return call{}, harness.ErrReceiptConflict
+			}
+			data = []byte(saved.wire)
+		}
+		approvedSkill = saved.approvedSkill
+	}
 	req := harness.PermissionRequest{SessionID: c.SessionID, RunID: c.RunID, ConfigVersion: c.ConfigVersion, ToolCallID: id, ToolName: name, Arguments: data}
 	src, err := g.source(ctx, name)
 	if err != nil {
@@ -228,7 +256,18 @@ func (g *Guard) call(ctx agent.ReadonlyContext, id, name string, args map[string
 	if c.Prepare != nil {
 		req, err = c.Prepare(ctx, req)
 		if err != nil {
+			if src == (Source{}) && req.TrustedBuiltin && req.ToolName == name && req.ToolCallID == id && req.SessionID == c.SessionID && req.RunID == c.RunID && ctx.Err() == nil {
+				if rejected, ok := rejectedArguments(req, err); ok {
+					return rejected, nil
+				}
+			}
 			return call{}, err
+		}
+		if len(approvedSkill) != 0 && req.TrustedBuiltin && name == "skill_run" {
+			if !sameSkillScope(approvedSkill, req.Arguments) {
+				return call{}, harness.ErrReceiptConflict
+			}
+			req.Arguments = append(json.RawMessage(nil), approvedSkill...)
 		}
 		if src != (Source{}) && src.Connection == "" {
 			pinned, err := g.source(ctx, name)
@@ -245,7 +284,7 @@ func (g *Guard) call(ctx agent.ReadonlyContext, id, name string, args map[string
 	if err != nil {
 		return call{}, err
 	}
-	return call{request: req, source: src, identity: identity}, nil
+	return call{request: req, source: src, identity: identity, input: input}, nil
 }
 
 func (g *Guard) callIdentity(author, invocation string, req harness.PermissionRequest) (string, error) {
@@ -264,6 +303,14 @@ func (g *Guard) emit(ctx context.Context, c call, kind, status string) error {
 	e := harness.RunEvent{SessionID: p.SessionID, RunID: p.RunID, ToolName: p.ToolName, ToolCallID: p.ToolCallID, Kind: kind, Status: status}
 	if kind == "tool_start" {
 		e.Arguments = p.Arguments
+		if c.receipt != nil {
+			e.PermissionTrace = &harness.PermissionTrace{Session: g.documents, Route: "validation"}
+		} else if g.trace != nil {
+			e.PermissionTrace = g.trace(ctx, p)
+			if e.PermissionTrace != nil && e.PermissionTrace.Route == "policy_deny" && e.PermissionTrace.RuleID == "" {
+				e.Arguments = json.RawMessage(`{}`)
+			}
+		}
 	} else if kind == "tool_end" {
 		e.Content, e.Receipt = c.content, c.receipt
 	}
@@ -283,6 +330,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		return nil, g.fail(harness.ErrResourcesWaiting)
 	}
 	confirmation := ctx.ToolConfirmation()
+	if confirmation != nil && c.receipt != nil {
+		return nil, g.fail(harness.ErrReceiptConflict)
+	}
 	var paused string
 	if confirmation == nil {
 		if offered, ok := g.definitions.Load(item.Name()); !ok || !offered.(offer).accepts(definition, c.source) {
@@ -297,13 +347,19 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 			}
 			return nil, g.fail(err)
 		}
+		if c.receipt != nil {
+			if err := g.emit(ctx, c, "tool_end", "failed"); err != nil {
+				return nil, g.fail(err)
+			}
+			return map[string]any{"error": c.receipt.Error}, nil
+		}
 	} else {
 		value, ok := g.grants.LoadAndDelete(c.identity)
 		if !ok {
 			return nil, g.fail(harness.ErrPermissionDenied)
 		}
 		saved := value.(pending)
-		if saved.Definition != definition || !saved.matches(c.source) || saved.Approved != confirmation.Confirmed {
+		if saved.Definition != definition || !saved.matches(c.source) || saved.Approved != confirmation.Confirmed || saved.Input != "" && saved.Input != c.input {
 			return nil, g.fail(harness.ErrResourcesWaiting)
 		}
 		paused = saved.Operation
@@ -325,7 +381,18 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		}
 		return g.fail(err)
 	}
-	decision, authErr := g.cfg.Authorize(permissionCtx, c.request)
+	var review permissionreview.Verdict
+	authorize := g.cfg.Authorize
+	if confirmation == nil {
+		// A resumed grant already has a decision. Pass its original ADK
+		// context through unchanged for one-use credential refresh.
+		authorize = g.authorize
+		permissionCtx = permissionreview.WithFeedback(permissionCtx, &review)
+	}
+	decision, authErr := authorize(permissionCtx, c.request)
+	if err := g.Err(); err != nil {
+		return nil, authFailure(err)
+	}
 	ask := errors.Is(authErr, tool.ErrConfirmationRequired) && confirmation == nil
 	if !ask && authErr != nil {
 		return nil, authFailure(authErr)
@@ -359,6 +426,11 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		c.content = []harness.Content{{Type: "text", Text: c.receipt.Error}}
 		if err := errors.Join(g.settleTool(ctx, c), g.emit(ctx, c, "tool_end", "failed")); err != nil {
 			return nil, g.fail(err)
+		}
+		if deny && review.Decision == permissionreview.Deny {
+			// Report supplies a closed set of reason codes. No reviewer
+			// payload, prompt or free-form provider text reaches the agent.
+			return map[string]any{"error": c.receipt.Error + ". Independent review: " + review.Reason + ". Do not retry this action or bypass the restriction."}, nil
 		}
 		if documentErr != nil {
 			// A successful callback response short-circuits ADK dispatch.
@@ -428,7 +500,11 @@ func (g *Guard) afterTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, c
 			}
 		}
 	}
-	return nil, g.fail(errors.Join(settleErr, controlErr, g.emit(cleanup, c, "tool_end", status)))
+	err := errors.Join(settleErr, controlErr, g.emit(cleanup, c, "tool_end", status))
+	if err == nil && callErr == nil && c.commit != nil {
+		err = c.commit(cleanup)
+	}
+	return nil, g.fail(err)
 }
 
 // RecordResult keeps full, masked host evidence separate from the bounded

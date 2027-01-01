@@ -12,6 +12,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -148,5 +149,87 @@ func TestADKForegroundSessionOwnershipAndDeletion(t *testing.T) {
 	}
 	if n := engineRowCount(t, f.s, `SELECT COUNT(*) FROM events`); n != 3 {
 		t.Fatalf("session event cleanup crossed scope, retained=%d", n)
+	}
+}
+
+func TestADKPrivateRoleRetentionAcrossPublication(t *testing.T) {
+	for _, publish := range []bool{true, false} {
+		name := "discard"
+		if publish {
+			name = "publish"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newExecutionFixtureWithEngine(t, EngineADK)
+			b := engineOwner(t, f.s, f.req.Session.ID)
+			db, err := sessiondb.New(f.s.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller, err := agents.NewController(f.s.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			roles, err := agents.New(harness.SubagentsConfig{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec, err := roles.Resolve("general-purpose", agents.Parent{Model: f.req.Session.Model})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := func(call, parent string, depth int, lease *agents.Attempt) (agents.Invocation, *agents.Attempt) {
+				t.Helper()
+				in := agents.Invocation{ID: agents.ForegroundRoleID(f.req.RunID, parent, call), RootID: f.req.RootBudgetID, ParentID: parent, Depth: depth, Spec: spec}
+				a, err := controller.BeginForegroundAttempt(ctx, in, agents.ForegroundTask{RunID: f.req.RunID, CallID: call, OperationID: "op-" + call, Parent: lease}, 1, 3, time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = db.Create(ctx, &session.CreateRequest{AppName: b.AppName, UserID: b.UserID, SessionID: agents.PrivateSessionID(b.NativeSessionID, in.ID)}); err != nil {
+					t.Fatal(err)
+				}
+				return in, a
+			}
+			root, lease := start("root", "", 1, nil)
+			child, childLease := start("receiver", root.ID, 2, lease)
+			if err = childLease.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = lease.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, sibling := start("unrelated", "", 1, nil)
+			if err = sibling.Finish(ctx); err != nil {
+				t.Fatal(err)
+			}
+			mustExecutionTx(t, f, func(tx *sql.Tx) error {
+				state := interaction.RoleContext{SessionID: f.req.Session.ID, RunID: f.req.RunID, Invocation: child, Messages: json.RawMessage(`[{"role":"assistant","content":"deliver here"}]`)}
+				if err := stageRoleContextTx(ctx, tx, f.lease.Scope, state); err != nil {
+					return err
+				}
+				if err := discardExecutionCheckpointTx(ctx, tx, f.req.RunID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE harness_executions SET status='completed' WHERE run_id=?", f.req.RunID); err != nil {
+					return err
+				}
+				return settleRoleContextsTx(ctx, tx, f.lease.Scope, publish)
+			})
+			want := 1
+			if publish {
+				want += 2
+			}
+			if n := engineRowCount(t, f.s, "SELECT COUNT(*) FROM sessions"); n != want {
+				t.Fatalf("sessions after publication=%d, want %d", n, want)
+			}
+			r, err := f.s.InspectEngineMigration(ctx)
+			if err != nil || r.InvalidBindings != 0 {
+				t.Fatalf("inventory=%+v err=%v", r, err)
+			}
+			mustExecutionTx(t, f, func(tx *sql.Tx) error { return deleteNativeSessionsTx(ctx, tx, f.req.Session.ID) })
+			if n := engineRowCount(t, f.s, "SELECT COUNT(*) FROM sessions"); n != 0 {
+				t.Fatal("user deletion retained private sessions")
+			}
+		})
 	}
 }

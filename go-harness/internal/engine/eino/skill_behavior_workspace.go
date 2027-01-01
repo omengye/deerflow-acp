@@ -13,8 +13,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cloudwego/eino/schema"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillbehavior"
 )
 
@@ -111,15 +112,19 @@ func builtinBehaviorParameters(name string) map[string]harness.SkillBehaviorPara
 		return map[string]harness.SkillBehaviorParameter{}
 	}
 }
-func behaviorInfo(name, description string, parameters map[string]harness.SkillBehaviorParameter) *schema.ToolInfo {
-	params := map[string]*schema.ParameterInfo{}
+func behaviorInfo(name, description string, parameters map[string]harness.SkillBehaviorParameter) *hosttool.Spec {
+	input := &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}, AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}}}
 	for name, p := range parameters {
-		params[name] = &schema.ParameterInfo{Type: schema.DataType(p.Type), Desc: p.Description, Required: p.Required}
+		input.Properties[name] = &jsonschema.Schema{Type: p.Type, Description: p.Description}
+		if p.Required {
+			input.Required = append(input.Required, name)
+		}
 	}
-	return &schema.ToolInfo{Name: name, Desc: description, ParamsOneOf: schema.NewParamsOneOfByParams(params)}
+	slices.Sort(input.Required)
+	return &hosttool.Spec{Name: name, Description: description, InputSchema: input}
 }
-func (w *behaviorWorkspace) infos() []*schema.ToolInfo {
-	infos := []*schema.ToolInfo{}
+func (w *behaviorWorkspace) infos() []*hosttool.Spec {
+	infos := []*hosttool.Spec{}
 	if skillbehavior.HasScripts(w.files) {
 		infos = append(infos, behaviorInfo("run_script", "Execute a package .py or .sh script in an isolated container without network. args_json is a JSON array of string arguments. Task files form the working directory.", builtinBehaviorParameters("run_script")))
 	}

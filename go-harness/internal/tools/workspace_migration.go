@@ -17,8 +17,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/bmatcuk/doublestar/v4"
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
@@ -80,8 +80,8 @@ type migratedMove struct {
 
 // Mutations share a process-wide lock. All operations use the pinned os.Root,
 // including recursive deletion; no absolute path is passed to a shell.
-func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths, standard []tool.BaseTool, configs []harness.BuiltinToolConfig) ([]tool.BaseTool, error) {
-	add := func(t tool.BaseTool, err error) error {
+func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths, standard []hosttool.Tool, configs []harness.BuiltinToolConfig) ([]hosttool.Tool, error) {
+	add := func(t hosttool.Tool, err error) error {
 		if err != nil {
 			return err
 		}
@@ -90,7 +90,7 @@ func migratedWorkspaceTools(ctx context.Context, req harness.RunRequest, paths w
 			return err
 		}
 		if info.Name == "str_replace" && paths.hashline != HashlineOff {
-			t, err = hashlineTool(paths, true, t.(tool.InvokableTool))
+			t, err = hashlineTool(paths, true, t.(hosttool.TextTool))
 			if err != nil {
 				return err
 			}

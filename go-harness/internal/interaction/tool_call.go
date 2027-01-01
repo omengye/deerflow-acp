@@ -30,7 +30,8 @@ func (*PendingTaskWait) Error() string { return "background task is not ready" }
 type confirmedCallKey struct{}
 type confirmedCall struct{ name, args string }
 
-// WithConfirmedCall is issued by the engine after it claims the receipt.
+// WithConfirmedCall binds an engine-approved call to the exact arguments
+// checked by admission. A model-provided field cannot create this evidence.
 func WithConfirmedCall(ctx context.Context, name, args string) context.Context {
 	return context.WithValue(ctx, confirmedCallKey{}, confirmedCall{name, args})
 }

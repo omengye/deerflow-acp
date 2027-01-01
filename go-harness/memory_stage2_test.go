@@ -12,10 +12,10 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/memory"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
@@ -214,7 +214,7 @@ func TestMemoryStage2V2CheckpointKeepsSchemaButRejectsNewEffects(t *testing.T) {
 		}
 		delete(want, info.Name)
 		if info.Name == "remember_memory" || info.Name == "forget_memory" {
-			_, err = candidate.(tool.InvokableTool).InvokableRun(t.Context(), `{"scope":"global","key":"city","evidence":"我在北京","expected_revision":0}`)
+			_, err = candidate.(hosttool.TextTool).Run(t.Context(), `{"scope":"global","key":"city","evidence":"我在北京","expected_revision":0}`)
 			if !errors.Is(err, memory.ErrSourcePolicyMissing) {
 				t.Fatalf("legacy effect admitted: %v", err)
 			}

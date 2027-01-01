@@ -17,6 +17,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
@@ -196,7 +197,7 @@ func (m *toolMiddleware) startTool(ctx context.Context, tc *adk.ToolContext, arg
 		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied, trace)
 	}
 	request := m.requestFor(ctx, tc, arguments)
-	ctx = context.WithValue(ctx, permissionReviewKey{}, m)
+	ctx = m.withReview(ctx)
 	if !m.sessionPolicy.allows(tc.Name, request.TrustedBuiltin, request.MCPServer, request.MCPTool) {
 		return m.denyBeforeDispatch(ctx, tc, arguments, harness.ErrPermissionDenied, trace)
 	}
@@ -898,7 +899,7 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 						arguments = json.RawMessage(`{}`)
 					}
 					done := beginRoleActivity(ctx, "approval")
-					decision, err := permission(context.WithValue(ctx, permissionReviewKey{}, m), harness.PermissionRequest{
+					decision, err := permission(m.withReview(ctx), harness.PermissionRequest{
 						ID:                  m.sink.request.RunID + "/" + tc.CallID + "/external/" + call.ToolCallID,
 						SessionID:           m.sink.request.Session.ID,
 						RunID:               m.sink.request.RunID,
@@ -923,10 +924,10 @@ func (m *toolMiddleware) WrapInvokableToolCall(_ context.Context, next adk.Invok
 			})
 		}
 		if tc.Name == "skill_manage" {
-			ctx = context.WithValue(ctx, skillReviewRuntimeKey{}, &skillReviewRuntime{budget: m.budget, io: m.io, sink: m.sink})
+			ctx = withLegacySkillReview(ctx, m.budget, m.io, m.sink)
 		}
 		if tc.Name == "skill_edit" {
-			ctx = context.WithValue(ctx, confirmedToolKey{}, confirmedTool{tc.Name, args})
+			ctx = interaction.WithConfirmedCall(ctx, tc.Name, args)
 		}
 		if len(placeholders) > 0 {
 			ctx = secrets.WithPlaceholderUsed(ctx)

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestRuntimeStatusSnapshotIncludesChildCompletedWhileDetached(t *testing.T) {
@@ -43,7 +43,7 @@ func TestRuntimeStatusSnapshotIncludesChildCompletedWhileDetached(t *testing.T) 
 	}
 	releaseChild()
 	// Wait on the test host, with no desktop attachment or ACP queries.
-	wait := &bt.WaitForTaskVersionRequest{TaskID: execution.WaitingTasks[0]}
+	wait := &bt.Wait{TaskID: execution.WaitingTasks[0]}
 	for {
 		child, err := f.c.store.Tasks().WaitForTaskVersion(f.ctx, wait)
 		if err != nil {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // Permission previews one exact pending request without creating a grant,

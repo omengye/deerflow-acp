@@ -7,8 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// PrivateSessionID places a role under its owner's session generation.
+func PrivateSessionID(native, id string) string {
+	return "df-role:" + native + ":" + strings.TrimPrefix(id, "role/")
+}
 
 // ForegroundRoleID binds a task call to the run and its immediate parent.
 // Preserve the original first-level identity for existing task trees.

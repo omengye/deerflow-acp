@@ -4,21 +4,14 @@ import (
 	"context"
 	"sync"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
-type observedControlRuntime struct {
-	bt.ExecutionRuntime
-	controls <-chan bt.ControlRequest
-}
-
-func (r *observedControlRuntime) Controls() <-chan bt.ControlRequest { return r.controls }
-
-// Observe a manager-owned control before the native executor can receive it.
+// Observe a worker-owned control before the native executor can receive it.
 // Native cancellation may surface as an opaque graph interrupt inside an agent;
 // this signal lets the attempt distinguish it from an unsupported business
 // interrupt. It conveys no permission grant or checkpoint state.
-func observeRuntimeControls(ctx context.Context, runtime bt.ExecutionRuntime, attempt *Attempt) (bt.ExecutionRuntime, func()) {
+func observeRuntimeControls(ctx context.Context, runtime *workerIO, attempt *Attempt) (*workerIO, func()) {
 	noop := func() {}
 	if attempt == nil || attempt.ObserveControl == nil {
 		return runtime, noop
@@ -75,7 +68,9 @@ func observeRuntimeControls(ctx context.Context, runtime bt.ExecutionRuntime, at
 		}
 	}()
 	var once sync.Once
-	return &observedControlRuntime{ExecutionRuntime: runtime, controls: controls}, func() {
+	forward := *runtime
+	forward.controls = controls
+	return &forward, func() {
 		once.Do(func() { close(stop) })
 		<-done
 	}

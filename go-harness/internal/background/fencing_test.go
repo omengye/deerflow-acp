@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func claimFixture(t *testing.T, s *Service, id string) (*bt.Task, context.Context, *attemptState) {
@@ -18,7 +18,7 @@ func claimFixture(t *testing.T, s *Service, id string) (*bt.Task, context.Contex
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.tasks.Start(ctx, &bt.StartTaskRequest{TaskID: id, ExpectedVersion: task.Version})
+	task, err = s.tasks.Start(ctx, &bt.Revision{TaskID: id, ExpectedVersion: task.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestChildLeaseClaimRollsBackAndFencesExpiredAttempt(t *testing.T) {
 	in.Binding.ChildSessionID = first.ChildSessionID
 	second := submitFixture(t, s, in)
 	task, oldContext, _ := claimFixture(t, s, first.ID)
-	if _, err := s.tasks.Start(context.Background(), &bt.StartTaskRequest{TaskID: second.ID, ExpectedVersion: second.Version}); !errors.Is(err, harness.ErrChildSessionBusy) {
+	if _, err := s.tasks.Start(context.Background(), &bt.Revision{TaskID: second.ID, ExpectedVersion: second.Version}); !errors.Is(err, harness.ErrChildSessionBusy) {
 		t.Fatalf("second child claim: %v", err)
 	}
 	unchanged, err := s.tasks.Get(context.Background(), second.ID)
@@ -111,7 +111,7 @@ func TestCheckpointCommitIsAtomicAndRequiresCleanup(t *testing.T) {
 	if err := s.CheckpointsForAttempt().Set(ctx, key, []byte("new-safe")); err != nil {
 		t.Fatal(err)
 	}
-	pause := &bt.WaitInputTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("new-native-metadata")}
+	pause := &bt.Checkpoint{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("new-native-metadata")}
 	if _, err := s.tasks.WaitInput(ctx, pause); err == nil {
 		t.Fatal("published pause before cleanup")
 	}
@@ -198,7 +198,7 @@ func TestLateWritesAndFailedAttemptPreserveSafeCheckpoint(t *testing.T) {
 	if err = s.CheckEffect(ctx); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("effect after join: %v", err)
 	}
-	if _, err = s.tasks.Fail(ctx, &bt.FailTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Error: "fixture failed"}); err != nil {
+	if _, err = s.tasks.Fail(ctx, &bt.Failure{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Error: "fixture failed"}); err != nil {
 		t.Fatal(err)
 	}
 	data, ok, err := s.store.Get(ctx, key)

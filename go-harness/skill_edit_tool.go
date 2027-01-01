@@ -7,13 +7,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
@@ -34,21 +31,21 @@ type preparedSkillEdit struct {
 }
 type installedSkillTool struct {
 	toolidentity.Native
-	info      *schema.ToolInfo
+	info      *hosttool.Spec
 	registry  *skills.Registry
 	run       harness.RunRequest
 	refs      []harness.SkillRef
 	selection harness.SkillSelection
 }
 
-func newInstalledSkillTools(registry *skills.Registry, req harness.RunRequest, refs []harness.SkillRef, selection harness.SkillSelection, editable bool) ([]tool.BaseTool, error) {
-	inspect, err := utils.GoStruct2ToolInfo[skillInspectInput]("skill_inspect", "Inspect the authoritative installed skill identity, source directory, immutable pinned version, current head and file manifest. A workspace copy is NOT the installation. Read file bodies using read_skill_file.")
+func newInstalledSkillTools(registry *skills.Registry, req harness.RunRequest, refs []harness.SkillRef, selection harness.SkillSelection, editable bool) ([]hosttool.Tool, error) {
+	inspect, err := hosttool.Describe[skillInspectInput]("skill_inspect", "Inspect the authoritative installed skill identity, source directory, immutable pinned version, current head and file manifest. A workspace copy is NOT the installation. Read file bodies using read_skill_file.")
 	if err != nil {
 		return nil, err
 	}
-	tools := []tool.BaseTool{&installedSkillTool{toolidentity.Builtin(inspect.Name), inspect, registry, req, refs, selection}}
+	tools := []hosttool.Tool{&installedSkillTool{toolidentity.Builtin(inspect.Name), inspect, registry, req, refs, selection}}
 	if editable {
-		info, err := utils.GoStruct2ToolInfo[skillEditInput]("skill_edit", `Edit the authoritative installed directory, never a workspace copy or database-only overlay. First inspect, then prepare a bounded multi-file edit, then apply its edit_id. Arguments: prepare requires {"action":"prepare","name":"<skill>","edits":[...]}; apply requires {"action":"apply","edit_id":"<edit_id>"}; status requires {"action":"status","edit_id":"<edit_id>"}. Omit name and edits for apply/status; omit edit_id for prepare. An argument error does not invalidate a prepared edit: correct the arguments and retry the same edit_id. Apply ALWAYS requires explicit host confirmation of the exact redacted diff and target; general session permission is insufficient. Existing Python/scripts are structurally validated, never executed. Prepared is NOT applied. Only status=applied AND live_matches=true AND source_matches=true confirms success. Each new ordinary turn re-reads the source directory; this execution/resume stays pinned. This direct directory edit is separate from automatic evolution. Use skill_manage for learned improvements: the host validates and adopts them automatically without this confirmation. A submitted candidate alone does not change files.`)
+		info, err := hosttool.Describe[skillEditInput]("skill_edit", `Edit the authoritative installed directory, never a workspace copy or database-only overlay. First inspect, then prepare a bounded multi-file edit, then apply its edit_id. Arguments: prepare requires {"action":"prepare","name":"<skill>","edits":[...]}; apply requires {"action":"apply","edit_id":"<edit_id>"}; status requires {"action":"status","edit_id":"<edit_id>"}. Omit name and edits for apply/status; omit edit_id for prepare. An argument error does not invalidate a prepared edit: correct the arguments and retry the same edit_id. Apply ALWAYS requires explicit host confirmation of the exact redacted diff and target; general session permission is insufficient. Existing Python/scripts are structurally validated, never executed. Prepared is NOT applied. Only status=applied AND live_matches=true AND source_matches=true confirms success. Each new ordinary turn re-reads the source directory; this execution/resume stays pinned. This direct directory edit is separate from automatic evolution. Use skill_manage for learned improvements: the host validates and adopts them automatically without this confirmation. A submitted candidate alone does not change files.`)
 		if err != nil {
 			return nil, err
 		}
@@ -57,7 +54,7 @@ func newInstalledSkillTools(registry *skills.Registry, req harness.RunRequest, r
 	return tools, nil
 }
 
-func (t *installedSkillTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *installedSkillTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 func (t *installedSkillTool) ref(ctx context.Context, name string) (harness.SkillRef, error) {
 	for _, ref := range t.refs {
 		if ref.Name == name {
@@ -74,7 +71,7 @@ func (t *installedSkillTool) owner(ctx context.Context) (string, error) {
 		return "", harness.ErrPermissionDenied
 	}
 	scope, ok := durablebudget.ScopeFromContext(ctx)
-	if !ok || scope.MemberID != t.run.RunID || scope.SessionID != t.run.Session.ID || scope.AttemptID == "" || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
+	if !ok || scope.MemberID != t.run.RunID || scope.SessionID != t.run.Session.ID || scope.AttemptID == "" || interaction.ToolCallID(ctx, nil) == "" {
 		return "", harness.ErrPermissionDenied
 	}
 	return fmt.Sprintf("installed/%x", sha256.Sum256([]byte(t.run.Session.ID))), nil
@@ -155,7 +152,7 @@ func (t *installedSkillTool) PrepareToolArguments(ctx context.Context, args stri
 	return string(data), err
 }
 
-func (t *installedSkillTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *installedSkillTool) Run(ctx context.Context, args string) (string, error) {
 	owner, err := t.owner(ctx)
 	if err != nil {
 		return "", harness.MarkToolNotExecuted(err)
@@ -172,7 +169,7 @@ func (t *installedSkillTool) InvokableRun(ctx context.Context, args string, _ ..
 		}
 		result, err = t.registry.InspectSkill(ctx, ref)
 	} else {
-		if !interaction.IsConfirmedCall(ctx, "skill_edit", args) && !einoengine.ConfirmedToolArguments(ctx, "skill_edit", args) {
+		if !interaction.IsConfirmedCall(ctx, "skill_edit", args) {
 			return "", harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
 		}
 		var in preparedSkillEdit
@@ -185,7 +182,7 @@ func (t *installedSkillTool) InvokableRun(ctx context.Context, args string, _ ..
 			if e != nil {
 				return "", harness.MarkToolNotExecuted(e)
 			}
-			key := fmt.Sprintf("%x", sha256.Sum256([]byte(t.run.RunID+"/"+interaction.ToolCallID(ctx, compose.GetToolCallID))))
+			key := fmt.Sprintf("%x", sha256.Sum256([]byte(t.run.RunID+"/"+interaction.ToolCallID(ctx, nil))))
 			var review harness.SkillEditReview
 			review, err = t.registry.PrepareEdit(ctx, ref, owner, key, in.Edits)
 			result = map[string]any{"status": "prepared", "live_skill_changed": false, "review": review, "next_action": "Apply edit_id with explicit host confirmation; no installed files have changed."}

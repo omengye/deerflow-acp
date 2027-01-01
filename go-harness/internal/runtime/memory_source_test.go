@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestMemoryStage1SyntheticInputsDoNotCaptureHumanAuthority(t *testing.T) {

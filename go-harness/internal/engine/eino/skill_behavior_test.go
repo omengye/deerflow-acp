@@ -64,12 +64,12 @@ func TestSkillBehaviorActualToolLoopVariantIsolationAndReceipts(t *testing.T) {
 		case 0:
 			writeBehaviorAnswer(w, "", behaviorCall("read", "read_file", `{"path":"input.txt"}`))
 		case 1:
-			if request.Messages[len(request.Messages)-1].Content != "21" {
+			if modelstreamtest.ToolText(t, request.Messages[len(request.Messages)-1].Content) != "21" {
 				t.Error("fixture read not executed")
 			}
 			writeBehaviorAnswer(w, "", behaviorCall("compute", "calculate", `{"value":21}`))
 		case 2:
-			if request.Messages[len(request.Messages)-1].Content != "42" {
+			if modelstreamtest.ToolText(t, request.Messages[len(request.Messages)-1].Content) != "42" {
 				t.Error("closed fixture not executed")
 			}
 			value := "42"
@@ -327,7 +327,7 @@ func TestSkillBehaviorSharedEvaluatorConcurrentCaseIsolation(t *testing.T) {
 			}
 			writeBehaviorAnswer(w, "", behaviorCall("read", "read_file", `{"path":"result.txt"}`))
 		default:
-			actual := request.Messages[len(request.Messages)-1].Content
+			actual := modelstreamtest.ToolText(t, request.Messages[len(request.Messages)-1].Content)
 			if actual != label {
 				t.Errorf("case workspace mixed: %s received %s", label, actual)
 			}

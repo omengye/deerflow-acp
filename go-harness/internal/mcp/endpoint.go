@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,21 +19,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	official "github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
-
-func init() {
-	// guardTool.Info decodes nested JSON in ToolInfo.Extra (including
-	// mcp.annotations). Eino checkpoints these values through interface fields.
-	gob.Register(map[string]any{})
-	gob.Register([]any{})
-}
 
 type endpoint struct {
 	binding                                *binding
@@ -55,7 +45,7 @@ type endpoint struct {
 	programKey                             string
 	// Desktop discovery is published as one immutable list per connection.
 	desktopID    string
-	desktopTools atomic.Pointer[[]tool.BaseTool]
+	desktopTools atomic.Pointer[[]hosttool.Tool]
 	listChanged  chan struct{}
 	breaker      *circuitbreaker.Registry
 }
@@ -150,7 +140,7 @@ func (m *Manager) connect(ctx context.Context, b *binding, cwd string, cfg harne
 	e.client, err = client.Connect(lifetime, e.transport, nil)
 	if err == nil {
 		phase = "读取工具列表"
-		var discovered []tool.BaseTool
+		var discovered []hosttool.Tool
 		discovered, err = e.tools(ctx)
 		e.initialToolCount = len(discovered)
 		for _, item := range discovered {
@@ -350,6 +340,10 @@ func (c *scopedClient) CallTool(ctx context.Context, params *sdk.CallToolParams)
 		}
 		return nil, safeOperationError(op, err, "tool call")
 	}
+	if result == nil {
+		c.endpoint.breaker.RecordFailure(c.endpoint.name)
+		return nil, errors.New("MCP server returned no result")
+	}
 	c.endpoint.breaker.RecordSuccess(c.endpoint.name)
 	// Inspect the original result before formatting/truncation can expose only
 	// a prefix of a credential echoed by the server.
@@ -379,54 +373,85 @@ func safeOperationError(ctx context.Context, err error, operation string) error 
 	return fmt.Errorf("MCP %s failed", operation)
 }
 
-func (e *endpoint) tools(ctx context.Context) ([]tool.BaseTool, error) {
-	errorAsError := false // A normal IsError response is terminal tool evidence.
-	rawNames := make(map[string]string)
-	result, err := official.GetTools(ctx, &official.Config{
-		Cli: &scopedClient{endpoint: e}, ServerName: e.name, ListToolsMode: official.ListToolsAllPages, MaxToolPages: e.policy.MaxToolPages,
-		MetadataMode: official.MetadataBasic, DescriptionPolicy: &official.DescriptionPolicy{MaxChars: 4096},
-		ResultPolicy:            &official.ResultPolicy{MaxChars: e.policy.MaxResultChars, IncludeStructuredContent: true, ErrorAsError: &errorAsError},
-		ToolCallResultHandlerV2: captureToolImages,
-		ToolNameMapper: func(_ context.Context, in official.ToolNameMapperInput) (official.ToolNameMapperOutput, error) {
-			name := toolName(in.ServerName, in.Tool.Name)
-			if _, exists := rawNames[name]; exists {
-				return official.ToolNameMapperOutput{}, errors.New("duplicate MCP tool")
-			}
-			rawNames[name] = in.Tool.Name
-			return official.ToolNameMapperOutput{ExposedName: name}, nil
-		},
-	})
-	if err != nil {
-		return nil, safeOperationError(ctx, err, "tool discovery")
-	}
-	wrapped := make([]tool.BaseTool, 0, len(result))
-	for _, raw := range result {
-		info, err := raw.Info(ctx)
-		if err != nil {
-			return nil, errors.New("MCP tool metadata is invalid")
-		}
-		data, err := canonicalToolInfo(info)
-		if err != nil {
-			return nil, errors.New("MCP tool schema is invalid")
-		}
-		// Never expose connection credentials accidentally echoed by a server's
-		// descriptions, schemas or metadata. Reject rather than change argument schemas.
-		if containsCredentials(data, e.secrets) {
-			return nil, errors.New("MCP tool metadata contains connection credentials")
-		}
-		invokable, ok := raw.(tool.InvokableTool)
-		if !ok {
-			return nil, errors.New("MCP tool is not invokable")
-		}
-		wrapped = append(wrapped, &guardTool{endpoint: e, raw: invokable, info: data, original: rawNames[info.Name]})
-	}
-	return wrapped, nil
+// The catalog wire format is persisted in approval snapshots. Preserve
+// the complete server schema (including numbers beyond float64 precision)
+// when computing a pin. Only the ADK-facing copy uses typed schema fields.
+type catalogDefinition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"desc,omitempty"`
+	Metadata    map[string]any  `json:"extra,omitempty"`
+	HasInput    bool            `json:"has_params_one_of,omitempty"`
+	Input       json.RawMessage `json:"json_schema,omitempty"`
 }
 
-// Eino schemas contain ordered maps populated from unordered MCP objects.
-// Normalize object keys before storing metadata or hashing execution identity;
-// preserve array order and exact JSON numbers so actual changes still differ.
-func canonicalToolInfo(info *schema.ToolInfo) ([]byte, error) {
+func (d catalogDefinition) spec() (*hosttool.Spec, error) {
+	spec := &hosttool.Spec{Name: d.Name, Description: d.Description, Metadata: d.Metadata}
+	if d.HasInput {
+		if err := json.Unmarshal(d.Input, &spec.InputSchema); err != nil || spec.InputSchema == nil {
+			return nil, errors.New("MCP tool schema is invalid")
+		}
+	}
+	return spec, nil
+}
+
+func (e *endpoint) tools(ctx context.Context) ([]hosttool.Tool, error) {
+	client := &scopedClient{endpoint: e}
+	var tools []hosttool.Tool
+	names := map[string]bool{}
+	cursors := map[string]bool{}
+	var params sdk.ListToolsParams
+	for page := 0; page < e.policy.MaxToolPages; page++ {
+		list, err := client.ListTools(ctx, &params)
+		if err != nil {
+			return nil, safeOperationError(ctx, err, "tool discovery")
+		}
+		for _, item := range list.Tools {
+			name := toolName(e.name, item.Name)
+			if names[name] {
+				return nil, errors.New("duplicate MCP tool")
+			}
+			names[name] = true
+			desc := []rune(item.Description)
+			meta := map[string]any{"mcp.server_name": e.name, "mcp.raw_tool_name": item.Name, "mcp.exposed_tool_name": name}
+			if item.Annotations != nil {
+				raw, err := json.Marshal(item.Annotations)
+				if err != nil {
+					return nil, errors.New("MCP tool annotations are invalid")
+				}
+				var annotation map[string]any
+				if err := json.Unmarshal(raw, &annotation); err != nil {
+					return nil, err
+				}
+				meta["mcp.annotations"] = annotation
+			}
+			input, err := json.Marshal(item.InputSchema)
+			if err != nil {
+				return nil, errors.New("MCP tool schema is invalid")
+			}
+			d := catalogDefinition{Name: name, Description: string(desc[:min(len(desc), 4096)]), Metadata: meta, HasInput: true, Input: input}
+			if _, err := d.spec(); err != nil {
+				return nil, err
+			}
+			data, err := canonicalToolInfo(&d)
+			if err != nil || containsCredentials(data, e.secrets) {
+				return nil, errors.New("MCP tool metadata is invalid or contains connection credentials")
+			}
+			tools = append(tools, &guardTool{endpoint: e, info: data, original: item.Name})
+		}
+		if list.NextCursor == "" {
+			return tools, nil
+		}
+		if cursors[list.NextCursor] {
+			return nil, errors.New("repeated MCP tools cursor")
+		}
+		cursors[list.NextCursor] = true
+		params.Cursor = list.NextCursor
+	}
+	return nil, errors.New("MCP tool page limit exceeded")
+}
+
+// Normalize map keys without changing number precision or array order.
+func canonicalToolInfo(info *catalogDefinition) ([]byte, error) {
 	data, err := json.Marshal(info)
 	if err != nil {
 		return nil, err
@@ -462,7 +487,6 @@ func toolName(server, name string) string {
 type guardTool struct {
 	endpoint *endpoint
 	original string
-	raw      tool.InvokableTool
 	info     []byte
 }
 
@@ -482,10 +506,8 @@ func (e *toolResultError) Error() string      { return e.cause.Error() }
 func (e *toolResultError) Unwrap() error      { return e.cause }
 func (e *toolResultError) ToolResult() string { return e.result }
 
-// The official adapter marshals MCP content into a JSON string. Strip image
-// data before that string is constructed; the enhanced Eino wrapper receives
-// the original image blocks through this per-call context instead.
-func captureToolImages(ctx context.Context, _ official.ToolCallInfo, result *sdk.CallToolResult) (*sdk.CallToolResult, error) {
+// Remove image bytes from text before serializing the result.
+func captureToolImages(ctx context.Context, result *sdk.CallToolResult) (*sdk.CallToolResult, error) {
 	if capture, ok := ctx.Value(toolImageCaptureKey{}).(*toolImageCapture); ok {
 		capture.failed = result.IsError
 	}
@@ -523,34 +545,29 @@ func captureToolImages(ctx context.Context, _ official.ToolCallInfo, result *sdk
 	return &copyResult, nil
 }
 
-// enhancedGuardTool preserves the official MCP adapter's discovery, argument
-// mapping, call policy and text formatting while exposing actual image blocks
-// through Eino's structured tool result interface.
+// Only the content adapter exposes image blocks. Keep the plain result
+// safe to log and preserve application failures as terminal tool evidence.
 type enhancedGuardTool struct{ *guardTool }
 
 type enhancedResultError struct {
 	cause  error
-	result *schema.ToolResult
+	result []harness.Content
 }
 
-func (e *enhancedResultError) Error() string                          { return e.cause.Error() }
-func (e *enhancedResultError) Unwrap() error                          { return e.cause }
-func (e *enhancedResultError) EnhancedToolResult() *schema.ToolResult { return e.result }
+func (e *enhancedResultError) Error() string                  { return e.cause.Error() }
+func (e *enhancedResultError) Unwrap() error                  { return e.cause }
+func (e *enhancedResultError) ToolContent() []harness.Content { return e.result }
 
-func (t *enhancedGuardTool) InvokableRun(ctx context.Context, args *schema.ToolArgument, opts ...tool.Option) (*schema.ToolResult, error) {
-	if args == nil {
-		return nil, harness.MarkToolNotExecuted(fmt.Errorf("%w: missing MCP arguments", harness.ErrInvalidInput))
-	}
+func (t *enhancedGuardTool) RunContent(ctx context.Context, args string) ([]harness.Content, error) {
 	capture := &toolImageCapture{}
-	textResult, err := t.guardTool.InvokableRun(context.WithValue(ctx, toolImageCaptureKey{}, capture), args.Text, opts...)
+	textResult, err := t.guardTool.Run(context.WithValue(ctx, toolImageCaptureKey{}, capture), args)
 	var terminal *harness.ToolExecutionFailedError
 	if err != nil && !errors.As(err, &terminal) {
 		return nil, err
 	}
-	result := &schema.ToolResult{Parts: []schema.ToolOutputPart{{Type: schema.ToolPartTypeText, Text: textResult}}}
+	result := []harness.Content{{Type: "text", Text: textResult}}
 	for _, image := range capture.images {
-		data := base64.StdEncoding.EncodeToString(image.Data)
-		result.Parts = append(result.Parts, schema.ToolOutputPart{Type: schema.ToolPartTypeImage, Image: &schema.ToolOutputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &data, MIMEType: image.MIMEType}}})
+		result = append(result, harness.Content{Type: "image", Data: base64.StdEncoding.EncodeToString(image.Data), MimeType: image.MIMEType})
 	}
 	if err != nil {
 		return result, &enhancedResultError{cause: err, result: result}
@@ -558,12 +575,15 @@ func (t *enhancedGuardTool) InvokableRun(ctx context.Context, args *schema.ToolA
 	return result, nil
 }
 
-func (t *guardTool) Info(context.Context) (*schema.ToolInfo, error) {
-	var info schema.ToolInfo
-	err := json.Unmarshal(t.info, &info)
-	return &info, err
+func (t *guardTool) Info(context.Context) (*hosttool.Spec, error) {
+	var d catalogDefinition
+	if err := json.Unmarshal(t.info, &d); err != nil {
+		return nil, err
+	}
+	return d.spec()
 }
-func (t *guardTool) InvokableRun(ctx context.Context, args string, opts ...tool.Option) (string, error) {
+
+func (t *guardTool) Run(ctx context.Context, args string) (string, error) {
 	capture, ok := ctx.Value(toolImageCaptureKey{}).(*toolImageCapture)
 	if !ok {
 		capture = &toolImageCapture{}
@@ -586,14 +606,43 @@ func (t *guardTool) InvokableRun(ctx context.Context, args string, opts ...tool.
 		return "", harness.MarkToolNotExecuted(err)
 	}
 	defer done()
-	result, err := t.raw.InvokableRun(op, args, opts...)
+	var arguments map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &arguments); err != nil || arguments == nil {
+		return "", harness.MarkToolNotExecuted(fmt.Errorf("%w: MCP arguments must be a JSON object", harness.ErrInvalidInput))
+	}
+	client := scopedClient{endpoint: t.endpoint}
+	raw, err := client.CallTool(op, &sdk.CallToolParams{Name: t.original, Arguments: arguments})
 	if err != nil {
-		return "", safeOperationError(op, err, "tool call")
+		return "", err
 	}
-	if containsCredentials([]byte(result), t.endpoint.secrets) {
-		return "", errors.New("MCP result contains connection credentials")
+	clean, err := captureToolImages(op, raw)
+	if err != nil {
+		return "", err
 	}
-	result = output.Mask(result)
+	// Do not pass transport metadata into a model response.
+	clean.Meta = nil
+	data, err := json.Marshal(clean)
+	if err != nil {
+		return "", errors.New("invalid MCP result")
+	}
+	result := output.Mask(string(data))
+	if maxChars := t.endpoint.policy.MaxResultChars; maxChars > 0 && utf8.RuneCountInString(result) > maxChars {
+		// Bound the serialized representation as well as the preview. Cut
+		// only on rune boundaries and keep the truncation result valid JSON.
+		runes := []rune(result)
+		lo, hi := 0, maxChars
+		result = "{}"
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			short, _ := json.Marshal(map[string]any{"truncated": true, "preview": string(runes[:mid])})
+			if utf8.RuneCount(short) > maxChars {
+				hi = mid - 1
+			} else {
+				lo = mid + 1
+				result = string(short)
+			}
+		}
+	}
 	if capture.failed {
 		return result, &toolResultError{cause: harness.MarkToolExecutionFailed(errors.New("MCP tool reported an application failure")), result: result}
 	}

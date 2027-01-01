@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestJoinedExecutionFailureFailsTaskWithoutQuarantiningResources(t *testing.T) {
@@ -28,7 +28,7 @@ func TestJoinedExecutionFailureFailsTaskWithoutQuarantiningResources(t *testing.
 		}}
 	})
 	task := submitFixture(t, s, submission("parent", "joined-failure"))
-	err := s.manager.Execute(context.Background(), task.ID)
+	err := s.executeTask(context.Background(), task.ID)
 	if errors.Is(err, harness.ErrBackgroundUncertain) {
 		t.Fatalf("known execution failure quarantined: %v", err)
 	}
@@ -48,13 +48,13 @@ func TestJoinedExecutionFailureFailsTaskWithoutQuarantiningResources(t *testing.
 
 func TestReleaseSuspensionVersionChecksNativeTransition(t *testing.T) {
 	s, _ := newFixture(t, func(c *Config) {
-		c.AdditionalExecutors = []bt.Executor{&fixtureExecutor{run: func(context.Context, *bt.Task, bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
-			return &bt.ExecutionResult{Status: bt.StatusSuspended, Checkpoint: []byte("checkpoint")}, nil
+		c.AdditionalExecutors = []Handler{&fixtureExecutor{run: func(context.Context, *bt.Task, *workerIO) (*outcome, error) {
+			return &outcome{Status: bt.StatusSuspended, Checkpoint: []byte("checkpoint")}, nil
 		}}}
 	})
 	ctx := context.Background()
 	task := submitFixture(t, s, submission("parent", "versioned-release"))
-	if err := s.manager.Execute(ctx, task.ID); err != nil {
+	if err := s.executeTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	task, err := s.Get(ctx, actor("parent"), task.ID)
@@ -81,7 +81,7 @@ func TestReleaseSuspensionVersionChecksNativeTransition(t *testing.T) {
 	if _, err = s.ReleaseSuspensionVersion(ctx, actor("parent"), task.ID, task.Version); err == nil {
 		t.Fatal("duplicate release accepted")
 	}
-	if err = s.manager.Execute(ctx, task.ID); err != nil {
+	if err = s.executeTask(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	again, err := s.Get(ctx, actor("parent"), task.ID)

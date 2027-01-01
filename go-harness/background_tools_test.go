@@ -9,25 +9,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
 
 type backgroundToolsBackend struct {
-	submit func(context.Context, harness.TaskActor, background.Binding, *adk.AgentInput, string) (harness.BackgroundTask, error)
+	submit func(context.Context, harness.TaskActor, background.Binding, *background.AgentInput, string) (harness.BackgroundTask, error)
 	get    func(context.Context, harness.TaskActor, string) (harness.BackgroundTask, error)
 	wait   func(context.Context, harness.TaskActor, string, int64) (harness.BackgroundTask, error)
 	cancel func(context.Context, harness.TaskActor, string, string) (harness.BackgroundTask, error)
 }
 
-func (b *backgroundToolsBackend) SubmitNativeSubagent(ctx context.Context, actor harness.TaskActor, binding background.Binding, input *adk.AgentInput, description string) (harness.BackgroundTask, error) {
+func (b *backgroundToolsBackend) SubmitNativeSubagent(ctx context.Context, actor harness.TaskActor, binding background.Binding, input *background.AgentInput, description string) (harness.BackgroundTask, error) {
 	if b.submit == nil {
 		return harness.BackgroundTask{}, errors.New("unexpected submission")
 	}
@@ -85,32 +83,28 @@ func withBackgroundToolsRun(t *testing.T, check func(context.Context, harness.Ru
 	}
 }
 
-func backgroundToolsByName(t *testing.T, list []tool.BaseTool) map[string]tool.InvokableTool {
+func backgroundToolsByName(t *testing.T, list []hosttool.Tool) map[string]hosttool.TextTool {
 	t.Helper()
-	result := make(map[string]tool.InvokableTool)
+	result := make(map[string]hosttool.TextTool)
 	for _, item := range list {
 		info, err := item.Info(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		result[info.Name] = item.(tool.InvokableTool)
+		result[info.Name] = item.(hosttool.TextTool)
 	}
 	return result
 }
 
-func invokeBackgroundTool(ctx context.Context, selected tool.BaseTool, name, callID, args string) (string, error) {
-	node, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{Tools: []tool.BaseTool{selected}})
+func invokeBackgroundTool(ctx context.Context, selected hosttool.Tool, name, callID, args string) (string, error) {
+	info, err := selected.Info(ctx)
 	if err != nil {
 		return "", err
 	}
-	messages, err := node.Invoke(ctx, schema.AssistantMessage("", []schema.ToolCall{{ID: callID, Type: "function", Function: schema.FunctionCall{Name: name, Arguments: args}}}))
-	if err != nil {
-		return "", err
+	if info.Name != name {
+		return "", harness.ErrPermissionDenied
 	}
-	if len(messages) != 1 {
-		return "", errors.New("expected one native tool result")
-	}
-	return messages[0].Content, nil
+	return selected.(hosttool.TextTool).Run(interaction.WithToolCallID(ctx, callID), args)
 }
 
 func TestBackgroundToolsSubmitUsesRuntimeIdentityAndExactArguments(t *testing.T) {
@@ -119,7 +113,7 @@ func TestBackgroundToolsSubmitUsesRuntimeIdentityAndExactArguments(t *testing.T)
 		state := json.RawMessage(`{"version":1,"skills":[],"sandboxPolicy":"disabled"}`)
 		expectedState := string(state)
 		calls := 0
-		backend := &backgroundToolsBackend{submit: func(ctx context.Context, actor harness.TaskActor, b background.Binding, input *adk.AgentInput, description string) (harness.BackgroundTask, error) {
+		backend := &backgroundToolsBackend{submit: func(ctx context.Context, actor harness.TaskActor, b background.Binding, input *background.AgentInput, description string) (harness.BackgroundTask, error) {
 			calls++
 			if actor.OwnerID != "tool-owner" || actor.SessionID != req.Session.ID || b.ParentSessionID != req.Session.ID || b.OriginRunID != req.RunID || b.OriginToolCallID != "native-call" || b.RootBudgetID != req.RootBudgetID || b.Workspace != req.Session.CWD || b.ConfigVersion != req.Session.ConfigVersion || b.ChildSessionID != "prior-child" || b.AgentVersion != backgroundAgentVersion || b.TaskID != "" {
 				t.Fatalf("submission identity: actor=%+v binding=%+v req=%+v", actor, b, req)
@@ -132,7 +126,8 @@ func TestBackgroundToolsSubmitUsesRuntimeIdentityAndExactArguments(t *testing.T)
 			if err != nil || contract != b.ExecutionContract {
 				t.Fatalf("contract=%s binding=%s err=%v", contract, b.ExecutionContract, err)
 			}
-			if description != "inspect" || input == nil || !input.EnableStreaming || len(input.Messages) != 1 || input.Messages[0].Role != schema.User || input.Messages[0].Content != "child task" {
+			var messages []struct{ Role, Content string }
+			if description != "inspect" || input == nil || !input.EnableStreaming || json.Unmarshal(input.Messages, &messages) != nil || len(messages) != 1 || messages[0].Role != "user" || messages[0].Content != "child task" {
 				t.Fatalf("child input=%+v description=%s", input, description)
 			}
 			return harness.BackgroundTask{ID: "accepted", SessionID: actor.SessionID, ChildSessionID: "prior-child", Status: "pending", Version: 1}, nil
@@ -163,14 +158,14 @@ func TestBackgroundToolsScopeAndInputFailuresNeverReachBackend(t *testing.T) {
 		}
 		byName := backgroundToolsByName(t, list)
 		for _, args := range []string{`null`, `[]`, `{}`, `{"instruction":" "}`, `{"instruction":"ok","rootBudgetId":"foreign"}`, `{"instruction":"ok","sessionId":"foreign"}`, `{"instruction":"ok","originRunId":"foreign"}`, `{"instruction":"ok"} {}`, `{"instruction":"ok","childSessionId":"\u0000"}`} {
-			if _, err := byName["background_agent"].InvokableRun(ctx, args); !errors.Is(err, harness.ErrInvalidInput) {
+			if _, err := byName["background_agent"].Run(ctx, args); !errors.Is(err, harness.ErrInvalidInput) {
 				t.Fatalf("bad arguments %s reached backend: %v", args, err)
 			}
 		}
-		if _, err := byName["background_agent"].InvokableRun(ctx, `{"instruction":"ok"}`); !errors.Is(err, harness.ErrPermissionDenied) {
+		if _, err := byName["background_agent"].Run(ctx, `{"instruction":"ok"}`); !errors.Is(err, harness.ErrPermissionDenied) {
 			t.Fatalf("missing native call ID: %v", err)
 		}
-		if _, err := byName["task_status"].InvokableRun(context.Background(), `{"taskId":"id"}`); !errors.Is(err, harness.ErrPermissionDenied) {
+		if _, err := byName["task_status"].Run(context.Background(), `{"taskId":"id"}`); !errors.Is(err, harness.ErrPermissionDenied) {
 			t.Fatalf("missing current actor: %v", err)
 		}
 		foreign := req
@@ -179,13 +174,13 @@ func TestBackgroundToolsScopeAndInputFailuresNeverReachBackend(t *testing.T) {
 			t.Fatalf("borrowed foreign actor: %v", err)
 		}
 		for name, args := range map[string]string{"task_status": `{"taskId":"id","sessionId":"foreign"}`, "task_cancel": `{"taskId":"id","reason":"model override"}`, "task_wait": `{"taskId":"id","afterVersion":0}`} {
-			if _, err := byName[name].InvokableRun(ctx, args); !errors.Is(err, harness.ErrInvalidInput) {
+			if _, err := byName[name].Run(ctx, args); !errors.Is(err, harness.ErrInvalidInput) {
 				t.Fatalf("invalid management args %s: %v", name, err)
 			}
 		}
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		if _, err := byName["task_status"].InvokableRun(cancelled, `{"taskId":"id"}`); !errors.Is(err, context.Canceled) {
+		if _, err := byName["task_status"].Run(cancelled, `{"taskId":"id"}`); !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled operation reached backend: %v", err)
 		}
 	})
@@ -264,7 +259,7 @@ func TestBackgroundToolsManagementRechecksAuthorityAndBoundsWait(t *testing.T) {
 		}
 		names := backgroundToolsByName(t, list)
 		for name, args := range map[string]string{"task_status": `{"taskId":"task"}`, "task_cancel": `{"taskId":"task"}`, "task_wait": `{"taskId":"task","afterVersion":2}`} {
-			out, err := names[name].InvokableRun(ctx, args)
+			out, err := names[name].Run(ctx, args)
 			if err != nil || !strings.Contains(out, `"status":"running"`) || name == "task_wait" && !strings.Contains(out, `"timedOut":true`) {
 				t.Fatalf("%s=%s: %v", name, out, err)
 			}
@@ -273,7 +268,7 @@ func TestBackgroundToolsManagementRechecksAuthorityAndBoundsWait(t *testing.T) {
 			t.Fatalf("calls get=%d wait=%d cancel=%d", gets, waits, cancels)
 		}
 		allowed = false
-		if _, err := names["task_cancel"].InvokableRun(ctx, `{"taskId":"task"}`); !errors.Is(err, harness.ErrNotAttached) || cancels != 1 {
+		if _, err := names["task_cancel"].Run(ctx, `{"taskId":"task"}`); !errors.Is(err, harness.ErrNotAttached) || cancels != 1 {
 			t.Fatalf("revoked attachment used cached authority: %v calls=%d", err, cancels)
 		}
 	})
@@ -292,7 +287,7 @@ func TestBackgroundToolsWaitPropagatesCallerCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := backgroundToolsByName(t, list)["task_wait"].InvokableRun(waitCtx, `{"taskId":"task","afterVersion":1}`); !errors.Is(err, context.Canceled) {
+		if _, err := backgroundToolsByName(t, list)["task_wait"].Run(waitCtx, `{"taskId":"task","afterVersion":1}`); !errors.Is(err, context.Canceled) {
 			t.Fatalf("caller cancellation hidden: %v", err)
 		}
 	})
@@ -308,7 +303,7 @@ func TestBackgroundStatusCertifiesOnlyKnownAdmissionFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = backgroundToolsByName(t, list)["task_status"].InvokableRun(ctx, `{"taskId":"task"}`)
+			_, err = backgroundToolsByName(t, list)["task_status"].Run(ctx, `{"taskId":"task"}`)
 			var notExecuted *harness.ToolNotExecutedError
 			want := cause == harness.ErrPermissionDenied || cause == harness.ErrNotAttached || cause == harness.ErrNotFound
 			if !errors.Is(err, cause) || errors.As(err, &notExecuted) != want {

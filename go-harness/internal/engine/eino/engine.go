@@ -23,6 +23,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
@@ -131,7 +132,7 @@ type RunExtensions struct {
 	MCPExposure    string
 	MCPOrigin      string
 	MCPHostRestore bool
-	Tools          []tool.BaseTool
+	Tools          []hosttool.Tool
 	Handlers       []adk.ChatModelAgentMiddleware
 	// InstructionAppend is pinned by State and added to this run's native
 	// DeepAgent instruction. It contains only host-selected descriptive data.
@@ -139,18 +140,16 @@ type RunExtensions struct {
 	// ForegroundInstructionAppend is added only to the lead (foreground) agent,
 	// never to delegated subagents.
 	ForegroundInstructionAppend string
-	// SkillNames and SkillFactory narrow an immutable parent skill snapshot for
-	// a role. Returned handlers replace, rather than append to, parent handlers.
-	SkillNames   []string
-	SkillFactory func(context.Context, []string) ([]adk.ChatModelAgentMiddleware, []tool.BaseTool, error)
-	// RoleSkillTool binds an isolated subset without constructing legacy middleware.
-	RoleSkillTool func([]string) (tool.BaseTool, error)
+	// SkillNames describes the pinned parent selection. RoleSkillTool binds
+	// an isolated subset backed by the same immutable snapshot.
+	SkillNames    []string
+	RoleSkillTool func([]string) (hosttool.Tool, error)
 	// ModelToolFactory reconstructs model-dependent host tools (for example
 	// view_image) from the same run resources. Role policy still filters them.
-	ModelToolFactory func(context.Context, string) ([]tool.BaseTool, error)
+	ModelToolFactory func(context.Context, string) ([]hosttool.Tool, error)
 	// RoleToolFactory creates capabilities for the actual role invocation. A
 	// child never receives a parent's closures for managing background tasks.
-	RoleToolFactory func(context.Context) ([]tool.BaseTool, error)
+	RoleToolFactory func(context.Context) ([]hosttool.Tool, error)
 	// ModelHandlerFactory builds middleware that makes its own model calls,
 	// such as summarization or memory extraction. The supplied model is tracked
 	// by the same I/O lifecycle and durable budget as the main agent. It must

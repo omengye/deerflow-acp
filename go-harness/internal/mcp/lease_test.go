@@ -13,10 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 func describeLease(t *testing.T, m *Manager, id string) (harness.MCPResourceDescriptor, string) {
@@ -113,20 +112,20 @@ func TestLeaseCloseIsLocalAndPreservesEnhancedMedia(t *testing.T) {
 	if err := second.Check(); err != nil {
 		t.Fatalf("borrower closed sibling: %v", err)
 	}
-	args := &schema.ToolArgument{Text: `{"value":"go"}`}
-	_, err = first.Tools[0].(tool.EnhancedInvokableTool).InvokableRun(ctx, args)
+	args := `{"value":"go"}`
+	_, err = first.Tools[0].(hosttool.ContentTool).RunContent(ctx, args)
 	var noEffect *harness.ToolNoEffectError
 	if !errors.As(err, &noEffect) {
 		t.Fatalf("closed borrower dispatched: %v", err)
 	}
-	result, err := second.Tools[0].(tool.EnhancedInvokableTool).InvokableRun(ctx, args)
+	result, err := second.Tools[0].(hosttool.ContentTool).RunContent(ctx, args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Parts) != 2 || result.Parts[1].Image == nil || result.Parts[1].Image.Base64Data == nil {
+	if len(result) != 2 || result[1].Type != "image" || result[1].Data == "" {
 		t.Fatalf("image was lost: %+v", result)
 	}
-	if strings.Contains(result.Parts[0].Text, "iVBORw0KGgo") {
+	if strings.Contains(result[0].Text, "iVBORw0KGgo") {
 		t.Fatal("image leaked into text")
 	}
 	if got, err := m.Generation(ctx, "s"); err != nil || got != generation {
@@ -219,7 +218,7 @@ func TestLeaseTransportLossPreservesUncertainEffectWithoutReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Close()
-	_, err = lease.Tools[0].(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: `{"value":"drop"}`})
+	_, err = lease.Tools[0].(hosttool.ContentTool).RunContent(ctx, `{"value":"drop"}`)
 	var noEffect *harness.ToolNoEffectError
 	if err == nil || errors.As(err, &noEffect) {
 		t.Fatalf("unknown external effect hidden: %v", err)
@@ -236,7 +235,7 @@ func TestLeaseTransportLossPreservesUncertainEffectWithoutReplay(t *testing.T) {
 	if err != nil || string(data) != "effect\n" {
 		t.Fatalf("external effect count: %q %v", data, err)
 	}
-	_, err = lease.Tools[0].(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: `{"value":"drop"}`})
+	_, err = lease.Tools[0].(hosttool.ContentTool).RunContent(ctx, `{"value":"drop"}`)
 	if !errors.As(err, &noEffect) {
 		t.Fatalf("revoked lease was not refused before dispatch: %v", err)
 	}
@@ -283,7 +282,7 @@ func TestLeaseCloseCancelsOnlyItsInflightCall(t *testing.T) {
 	defer lease.Close()
 	done := make(chan error, 1)
 	go func() {
-		_, err := lease.Tools[0].(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: `{"value":"block"}`})
+		_, err := lease.Tools[0].(hosttool.ContentTool).RunContent(ctx, `{"value":"block"}`)
 		done <- err
 	}()
 	select {

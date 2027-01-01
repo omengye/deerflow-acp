@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -27,6 +28,15 @@ type TextRequest struct {
 	User            string
 	MaxOutputTokens int
 	JSONSchema      any
+}
+
+// AccountingInput preserves the existing host digest and input cost across
+// upgrades. This is a ledger format only. ADK builds the actual request.
+func (in TextRequest) AccountingInput() ([]byte, error) {
+	return json.Marshal([2]struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}{{"system", in.System}, {"user", in.User}})
 }
 
 type TextResult struct {
@@ -93,6 +103,10 @@ func newText(ctx context.Context, route harness.ModelRoute, disable harness.Thin
 // The final non-partial ADK response contains the consolidated answer.
 // A tool request is never executable, even via an unexpected provider reply.
 func (t *Text) Generate(ctx context.Context, in TextRequest) (TextResult, error) {
+	return t.generate(ctx, in, nil)
+}
+
+func (t *Text) generate(ctx context.Context, in TextRequest, observation *Observation) (TextResult, error) {
 	var result TextResult
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -112,6 +126,9 @@ func (t *Text) Generate(ctx context.Context, in TextRequest) (TextResult, error)
 	capture := &attempt{stream: true}
 	ctx = context.WithValue(ctx, textAttemptKey{}, capture)
 	for r, err := range t.llm.GenerateContent(ctx, req, true) {
+		if observation != nil {
+			observation.Progress(r)
+		}
 		if cause := ctx.Err(); cause != nil {
 			return result, cause
 		}

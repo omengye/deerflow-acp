@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	legacy "github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
 )
@@ -72,7 +72,7 @@ func TestTeamSkillDenialBeforeDispatch(t *testing.T) {
 					},
 				},
 			}
-			s, err := New(ctx, Config{Request: req, Tools: []legacy.BaseTool{bound.ReadFileTool()}, PermissionMode: harness.PermissionModeFullAccess, Permission: func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
+			s, err := New(ctx, Config{Request: req, Tools: []hosttool.Tool{bound.ReadFileTool()}, PermissionMode: harness.PermissionModeFullAccess, Permission: func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 				permissions++
 				return harness.AllowOnce, nil
 			}})

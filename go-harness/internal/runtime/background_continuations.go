@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 )
@@ -28,7 +26,7 @@ type backgroundContinuationSource struct {
 type BackgroundContinuation struct {
 	Binding background.Binding
 	Spec    BackgroundExecutionSpec
-	Input   *adk.AgentInput
+	Input   *background.AgentInput
 	source  backgroundContinuationSource
 	service *Service
 }
@@ -170,23 +168,19 @@ func (s *Service) PrepareBackgroundContinuation(ctx context.Context, owner, root
 		if err != nil {
 			return err
 		}
-		var messages []*schema.Message
+		// ADK reuses the authenticated native prefix in the admission
+		// transaction. Only the new notification belongs in its input.
+		prompt := backgroundNotificationPrompt + input[0].Text
+		agentInput := background.TextInput(prompt)
 		if owner.Engine == EngineEino {
-			if err = json.Unmarshal(target.Role.Context.Messages, &messages); err != nil {
+			agentInput, err = legacyContinuationInput(target.Role.Context.Messages, prompt)
+			if err != nil {
 				return err
 			}
+		} else if owner.Engine != EngineADK {
+			return harness.ErrExecutionConflict
 		}
-		filtered := make([]*schema.Message, 0, len(messages)+1)
-		for _, message := range messages {
-			if message == nil {
-				return harness.ErrExecutionConflict
-			}
-			if message.Role != schema.System {
-				filtered = append(filtered, message)
-			}
-		}
-		filtered = append(filtered, schema.UserMessage(backgroundNotificationPrompt+input[0].Text))
-		candidate = &BackgroundContinuation{Binding: binding, Spec: next, Input: &adk.AgentInput{Messages: filtered, EnableStreaming: true}, source: source, service: s}
+		candidate = &BackgroundContinuation{Binding: binding, Spec: next, Input: agentInput, source: source, service: s}
 		return nil
 	})
 	return candidate, existing, err

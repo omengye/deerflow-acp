@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func backgroundDeliveryFixture(t *testing.T) (*backgroundPermissionFixture, interaction.TaskResultDelivery) {
@@ -54,7 +54,7 @@ func TestBackgroundTaskDeliveryAtomicCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	complete := func() error {
-		_, err := f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: parent.Spec.ID, ExpectedVersion: parent.Version})
+		_, err := f.tasks.Complete(ctx, &bt.Completion{TaskID: parent.Spec.ID, ExpectedVersion: parent.Version})
 		return err
 	}
 	// The task's native CAS happens after the business transition hook.
@@ -102,9 +102,9 @@ func TestBackgroundTaskDeliveryCommitsOnlySavedProgress(t *testing.T) {
 				stageWaitTarget(t, f, child)
 				err = f.wait(t)
 			case "suspend":
-				_, err = f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("saved progress")})
+				_, err = f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("saved progress")})
 			case "failed":
-				_, err = f.tasks.Fail(ctx, &bt.FailTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Error: "model failed before saving progress"})
+				_, err = f.tasks.Fail(ctx, &bt.Failure{TaskID: f.binding.TaskID, ExpectedVersion: 2, Error: "model failed before saving progress"})
 			}
 			if err != nil {
 				t.Fatal(err)

@@ -7,16 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"io"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
@@ -29,7 +25,7 @@ import (
 const backgroundToolWaitLimit = 10 * time.Second
 
 type backgroundToolService interface {
-	SubmitNativeSubagent(context.Context, harness.TaskActor, background.Binding, *adk.AgentInput, string) (harness.BackgroundTask, error)
+	SubmitNativeSubagent(context.Context, harness.TaskActor, background.Binding, *background.AgentInput, string) (harness.BackgroundTask, error)
 	Get(context.Context, harness.TaskActor, string) (harness.BackgroundTask, error)
 	Wait(context.Context, harness.TaskActor, string, int64) (harness.BackgroundTask, error)
 	Cancel(context.Context, harness.TaskActor, string, string) (harness.BackgroundTask, error)
@@ -80,7 +76,7 @@ type backgroundTool struct {
 	worker           bool
 	durableWait      bool
 	authorizeTarget  func(context.Context, string) error
-	info             *schema.ToolInfo
+	info             *hosttool.Spec
 	run              harness.RunRequest
 	state            json.RawMessage
 	policy           string
@@ -93,7 +89,7 @@ type backgroundTool struct {
 // Client MCP is inherited only through the fixed resource reference and an
 // independently authorized task lease; no foreground tool closure is copied.
 // Engine middleware owns logical receipts, permissions and budget admission.
-func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest, state json.RawMessage) ([]tool.BaseTool, error) {
+func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest, state json.RawMessage) ([]hosttool.Tool, error) {
 	if h == nil || h.service == nil {
 		return nil, nil
 	}
@@ -157,7 +153,7 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 					names = append(names, name)
 				}
 				slices.Sort(names)
-				bt.info, err = utils.GoStruct2ToolInfo[externalBackgroundInput]("background_agent", bt.info.Desc+" For an external agent use externalAgent (configured: "+strings.Join(names, ", ")+"). Use a fresh task per independent job (worktree=true for parallel edits); use followupTaskId to continue a specific completed external task. Return the task ID to the user while the worker runs.")
+				bt.info, err = hosttool.Describe[externalBackgroundInput]("background_agent", bt.info.Description+" For an external agent use externalAgent (configured: "+strings.Join(names, ", ")+"). Use a fresh task per independent job (worktree=true for parallel edits); use followupTaskId to continue a specific completed external task. Return the task ID to the user while the worker runs.")
 				if err != nil {
 					return nil, err
 				}
@@ -170,7 +166,7 @@ func (h *backgroundHost) ToolsForRun(ctx context.Context, req harness.RunRequest
 // RoleToolsForRun builds fresh capabilities bound to one live role invocation.
 // The connection/worker owns the transport, while the role's durable ancestry
 // restricts which tasks the model can create, inspect, wait for or cancel.
-func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunRequest, state json.RawMessage) ([]tool.BaseTool, error) {
+func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunRequest, state json.RawMessage) ([]hosttool.Tool, error) {
 	if h == nil || h.service == nil {
 		return nil, nil
 	}
@@ -204,7 +200,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 	if err != nil {
 		return nil, err
 	}
-	var selected []tool.BaseTool
+	var selected []hosttool.Tool
 	for _, item := range tools {
 		t := item.(*backgroundTool)
 		t.roles, t.tree, t.mixed, t.parentTask, t.depth = catalog, true, mixed, scope.Binding.TaskID, invocation.Depth+1
@@ -236,7 +232,7 @@ func (h *backgroundHost) RoleToolsForRun(ctx context.Context, req harness.RunReq
 	return selected, nil
 }
 
-func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.RawMessage, policy string, service backgroundToolService, authorize func(context.Context, harness.TaskActor) error, steering harness.BackgroundSteeringController, resolve ...func(string) (agents.Spec, error)) ([]tool.BaseTool, error) {
+func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.RawMessage, policy string, service backgroundToolService, authorize func(context.Context, harness.TaskActor) error, steering harness.BackgroundSteeringController, resolve ...func(string) (agents.Spec, error)) ([]hosttool.Tool, error) {
 	base := backgroundTool{run: req, state: bytes.Clone(state), policy: policy, service: service, authorize: authorize, steering: steering}
 	invocation, active, err := einoengine.CurrentRole(ctx)
 	if err != nil {
@@ -264,30 +260,30 @@ func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.
 	if err := decodeBackgroundArguments(string(state), &pinned); err != nil || pinned.Version != 1 {
 		return nil, fmt.Errorf("%w: invalid background resource state", harness.ErrInvalidInput)
 	}
-	status, err := utils.GoStruct2ToolInfo[backgroundTaskInput]("task_status", "Read the current state and result of an authorized background task. A waiting_input task may be waiting for descendants or for human tool approval. Descendant waits resume automatically; the root session handles human approvals. The agent cannot approve tools.")
+	status, err := hosttool.Describe[backgroundTaskInput]("task_status", "Read the current state and result of an authorized background task. A waiting_input task may be waiting for descendants or for human tool approval. Descendant waits resume automatically; the root session handles human approvals. The agent cannot approve tools.")
 	if err != nil {
 		return nil, err
 	}
-	wait, err := utils.GoStruct2ToolInfo[backgroundTaskWaitInput]("task_wait", "Wait for a background task version to change, for at most ten seconds. A timeout returns the current state with timedOut=true. Cancellation stops this wait; it does not cancel the task.")
+	wait, err := hosttool.Describe[backgroundTaskWaitInput]("task_wait", "Wait for a background task version to change, for at most ten seconds. A timeout returns the current state with timedOut=true. Cancellation stops this wait; it does not cancel the task.")
 	if err != nil {
 		return nil, err
 	}
 	if base.durableWait {
-		wait.Desc = "Suspend this agent until the descendant task finishes. The host saves a checkpoint and releases this worker while waiting. Human approvals are handled by the root session. Cancellation of the parent cancels its descendants."
+		wait.Description = "Suspend this agent until the descendant task finishes. The host saves a checkpoint and releases this worker while waiting. Human approvals are handled by the root session. Cancellation of the parent cancels its descendants."
 		if !base.worker {
-			wait.Desc = "Suspend this execution until an authorized background task in the same root work finishes. The host saves a checkpoint and releases execution resources while waiting. Human tool approvals remain separate."
+			wait.Description = "Suspend this execution until an authorized background task in the same root work finishes. The host saves a checkpoint and releases execution resources while waiting. Human tool approvals remain separate."
 		}
 	}
-	infos := []*schema.ToolInfo{status, wait}
+	infos := []*hosttool.Spec{status, wait}
 	readOnly := req.Session.Mode == "plan" || req.Session.IsReadOnly()
 	if !readOnly {
-		cancel, err := utils.GoStruct2ToolInfo[backgroundTaskInput]("task_cancel", "Request cancellation of a background task in this parent session. Running tasks can remain running until their work and cleanup have joined; inspect the returned state.")
+		cancel, err := hosttool.Describe[backgroundTaskInput]("task_cancel", "Request cancellation of a background task in this parent session. Running tasks can remain running until their work and cleanup have joined; inspect the returned state.")
 		if err != nil {
 			return nil, err
 		}
 		infos = append(infos, cancel)
 		if !base.worker && steering != nil {
-			send, err := utils.GoStruct2ToolInfo[backgroundTaskSendInput]("task_send", "Send a durable follow-up instruction or correction to a currently running native background task in this parent session. Requires the exact taskId (never guess). Takes effect before the task's next model request; rejected if the task is waiting for approval, ended, or external.")
+			send, err := hosttool.Describe[backgroundTaskSendInput]("task_send", "Send a durable follow-up instruction or correction to a currently running native background task in this parent session. Requires the exact taskId (never guess). Takes effect before the task's next model request; rejected if the task is waiting for approval, ended, or external.")
 			if err != nil {
 				return nil, err
 			}
@@ -298,13 +294,13 @@ func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.
 		if req.RootBudgetID == "" || req.RunID == "" || req.Session.ConfigVersion < 1 || policy == "" {
 			return nil, harness.ErrBackgroundUnavailable
 		}
-		agent, err := utils.GoStruct2ToolInfo[backgroundAgentInput]("background_agent", "Start a durable child agent with isolated conversation state and inherited workspace, permissions and total budget. Only explicit text instructions are copied. Return immediately with a task ID; use task_status or task_wait for progress. Human approval can pause the child. Reuse only a childSessionId returned by an earlier task in this parent session.")
+		agent, err := hosttool.Describe[backgroundAgentInput]("background_agent", "Start a durable child agent with isolated conversation state and inherited workspace, permissions and total budget. Only explicit text instructions are copied. Return immediately with a task ID; use task_status or task_wait for progress. Human approval can pause the child. Reuse only a childSessionId returned by an earlier task in this parent session.")
 		if err != nil {
 			return nil, err
 		}
 		infos = append(infos, agent)
 	}
-	out := make([]tool.BaseTool, 0, len(infos))
+	out := make([]hosttool.Tool, 0, len(infos))
 	for _, info := range infos {
 		instance := base
 		instance.Native = toolidentity.Builtin(info.Name)
@@ -314,7 +310,7 @@ func newBackgroundTools(ctx context.Context, req harness.RunRequest, state json.
 	return out, nil
 }
 
-func (t *backgroundTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *backgroundTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 func (t *backgroundTool) DurableTaskWait() bool { return t.info.Name == "task_wait" && t.durableWait }
 
@@ -355,7 +351,7 @@ func (t *backgroundTool) actor(ctx context.Context) (harness.TaskActor, error) {
 	return actor, nil
 }
 
-func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *backgroundTool) Run(ctx context.Context, args string) (string, error) {
 	actor, err := t.actor(ctx)
 	if err != nil {
 		return "", backgroundAdmissionError(err)
@@ -367,7 +363,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		if err = decodeBackgroundArguments(args, &in); err != nil || !backgroundText(in.Instruction, 64<<10, false) || !backgroundText(in.Description, 4096, true) || !backgroundText(in.ChildSessionID, 4096, true) {
 			return "", harness.ErrInvalidInput
 		}
-		callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
+		callID := interaction.ToolCallID(ctx, nil)
 		if callID == "" {
 			return "", fmt.Errorf("%w: background submission requires an active tool call", harness.ErrPermissionDenied)
 		}
@@ -428,7 +424,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		binding.ParentInvocationID = spec.ParentInvocationID
 		ctx = context.WithValue(ctx, backgroundSpecKey{}, spec)
 		// Match foreground execution; some compatible providers reject non-streaming requests.
-		task, err = t.service.SubmitNativeSubagent(ctx, actor, binding, &adk.AgentInput{Messages: []*schema.Message{schema.UserMessage(in.Instruction)}, EnableStreaming: true}, in.Description)
+		task, err = t.service.SubmitNativeSubagent(ctx, actor, binding, background.TextInput(in.Instruction), in.Description)
 		if task.ID == "" && errors.Is(err, agents.ErrTaskLimit) {
 			err = harness.MarkToolNotExecuted(err)
 		}
@@ -465,18 +461,15 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 			}
 		}
 		if t.durableWait {
-			wait := interaction.TaskWait{TaskID: in.TaskID, AfterVersion: in.AfterVersion, CallID: interaction.ToolCallID(ctx, compose.GetToolCallID), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID}
+			wait := interaction.TaskWait{TaskID: in.TaskID, AfterVersion: in.AfterVersion, CallID: interaction.ToolCallID(ctx, nil), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID}
 			if t.mixed {
 				wait.RoleID = t.workerRole
 			}
-			hostCall := interaction.ToolCallID(ctx, nil) != ""
 			if wait.CallID == "" {
 				return "", harness.ErrTaskOriginConflict
 			}
-			if !hostCall {
-				if was, has, saved := tool.GetInterruptState[interaction.TaskWait](ctx); was && (!has || saved != wait) {
-					return "", harness.ErrTaskOriginConflict
-				}
+			if prior, ok := interaction.PriorTaskWait(ctx); ok && prior != wait {
+				return "", harness.ErrTaskOriginConflict
 			}
 			ready := true
 			if !t.worker {
@@ -502,10 +495,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 				}
 				return backgroundToolResult(task, false, nil)
 			}
-			if hostCall {
-				return "", &interaction.PendingTaskWait{Wait: wait}
-			}
-			return "", tool.StatefulInterrupt(ctx, &interaction.TaskWaitInterrupt{Wait: wait}, wait)
+			return "", &interaction.PendingTaskWait{Wait: wait}
 		}
 		waitCtx, cancel := context.WithTimeout(ctx, backgroundToolWaitLimit)
 		task, err = t.service.Wait(waitCtx, actor, in.TaskID, in.AfterVersion)
@@ -531,7 +521,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 				return "", backgroundAdmissionError(err)
 			}
 		}
-		callID := interaction.ToolCallID(ctx, compose.GetToolCallID)
+		callID := interaction.ToolCallID(ctx, nil)
 		if callID == "" || t.run.RunID == "" {
 			return "", harness.MarkToolNotExecuted(harness.ErrPermissionDenied)
 		}
@@ -556,7 +546,7 @@ func (t *backgroundTool) InvokableRun(ctx context.Context, args string, _ ...too
 		return "", harness.ErrInvalidInput
 	}
 	if err == nil && task.BlockedReason == "" && (task.Status == "completed" || task.Status == "failed" || task.Status == "canceled") && (t.info.Name == "task_status" || t.info.Name == "task_cancel") {
-		wait := interaction.TaskWait{TaskID: task.ID, AfterVersion: task.Version, CallID: interaction.ToolCallID(ctx, compose.GetToolCallID), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID, RoleID: t.workerRole}
+		wait := interaction.TaskWait{TaskID: task.ID, AfterVersion: task.Version, CallID: interaction.ToolCallID(ctx, nil), SessionID: t.run.Session.ID, RunID: t.run.RunID, RootBudgetID: t.run.RootBudgetID, RoleID: t.workerRole}
 		if err = t.observeTaskResult(ctx, task, wait); err != nil {
 			return "", err
 		}
@@ -641,4 +631,4 @@ func backgroundToolResult(task harness.BackgroundTask, timedOut bool, err error)
 	return string(data), nil
 }
 
-var _ tool.InvokableTool = (*backgroundTool)(nil)
+var _ hosttool.TextTool = (*backgroundTool)(nil)

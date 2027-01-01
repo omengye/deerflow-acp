@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillrun"
@@ -21,7 +18,7 @@ import (
 
 type skillRunTool struct {
 	toolidentity.Native
-	info     *schema.ToolInfo
+	info     *hosttool.Spec
 	snapshot *skills.Snapshot
 	backend  harness.CommandBackend
 	policy   harness.SandboxConfig
@@ -36,17 +33,17 @@ type preparedSkillRun struct {
 }
 
 func newSkillRunTool(snapshot *skills.Snapshot, backend harness.CommandBackend, policy harness.SandboxConfig, req harness.RunRequest, vault *secrets.Vault) (*skillRunTool, error) {
-	info, err := utils.GoStruct2ToolInfo[skillrun.Input]("skill_run", "Check Python readiness or execute a packaged .py entrypoint from this session's immutable skill version. check runs only a host-owned standard-library metadata probe, never skill code or installs. run checks dependencies then executes pinned files through the configured command backend and existing permission policy. Missing dependencies do not unpublish a skill. No automatic pip installs. Local/PowerShell/WSL are not security isolation. Results distinguish readiness, command exit and termination. Use skill-runtime.json for min_version, distribution packages and entrypoints. Arguments and file outputs are relative to the session workspace; never execute skill:// or a mutable installation path.")
+	info, err := hosttool.Describe[skillrun.Input]("skill_run", "Check Python readiness or execute a packaged .py entrypoint from this session's immutable skill version. check runs only a host-owned standard-library metadata probe, never skill code or installs. run checks dependencies then executes pinned files through the configured command backend and existing permission policy. Missing dependencies do not unpublish a skill. No automatic pip installs. Local/PowerShell/WSL are not security isolation. Results distinguish readiness, command exit and termination. Use skill-runtime.json for min_version, distribution packages and entrypoints. Arguments and file outputs are relative to the session workspace; never execute skill:// or a mutable installation path.")
 	if err != nil {
 		return nil, err
 	}
 	return &skillRunTool{toolidentity.Builtin("skill_run"), info, snapshot, backend, policy, req, vault}, nil
 }
 
-func (t *skillRunTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *skillRunTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 func (t *skillRunTool) authorized(ctx context.Context, name string) (string, error) {
-	if t.req.Session.Mode == "plan" || t.req.Session.IsReadOnly() || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
+	if t.req.Session.Mode == "plan" || t.req.Session.IsReadOnly() || interaction.ToolCallID(ctx, nil) == "" {
 		return "", harness.ErrPermissionDenied
 	}
 	scope, ok := budget.ScopeFromContext(ctx)
@@ -89,7 +86,7 @@ func (t *skillRunTool) PrepareToolArguments(ctx context.Context, args string) (s
 	return string(data), err
 }
 
-func (t *skillRunTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *skillRunTool) Run(ctx context.Context, args string) (string, error) {
 	var in preparedSkillRun
 	if len(args) > 65536 || decodeBackgroundArguments(args, &in) != nil {
 		return "", harness.MarkToolNotExecuted(harness.ErrInvalidInput)

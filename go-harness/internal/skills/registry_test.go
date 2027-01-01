@@ -126,11 +126,11 @@ func TestImmutableVersionsProgressiveLoadingAndRestart(t *testing.T) {
 	if string(again) != "original reference" {
 		t.Fatal("read buffer changed stored version")
 	}
-	toolResult, err := pinned.ReadFileTool().InvokableRun(ctx, `{"skill":"research","path":"references/guide.md"}`)
+	toolResult, err := pinned.ReadFileTool().Run(ctx, `{"skill":"research","path":"references/guide.md"}`)
 	if err != nil || toolResult != "original reference" {
 		t.Fatalf("tool %q %v", toolResult, err)
 	}
-	content, err := pinned.BuildContent(ctx, loaded, "")
+	content, err := pinned.BuildContent(ctx, loaded)
 	if err != nil || !strings.Contains(content, "read_skill_file") {
 		t.Fatal(content, err)
 	}
@@ -483,13 +483,13 @@ func TestScanFindingsDoNotClaimSafetyOrEchoSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := snapshot(t, r, harness.SkillSelection{IncludeGlobal: true})
-	if _, err = snap.ReadFileTool().InvokableRun(ctx, `{"skill":"review","path":"asset.bin"}`); !errors.Is(err, harness.ErrInvalidInput) {
+	if _, err = snap.ReadFileTool().Run(ctx, `{"skill":"review","path":"asset.bin"}`); !errors.Is(err, harness.ErrInvalidInput) {
 		t.Fatal("binary tool response accepted", err)
 	}
 	if data, err := snap.ReadFile(ctx, "review", "asset.bin"); err != nil || len(data) != 3 {
 		t.Fatal(data, err)
 	}
-	if _, err = snap.ReadFileTool().InvokableRun(ctx, `{"skill":"review","path":"SKILL.md","write":true}`); !errors.Is(err, harness.ErrInvalidInput) {
+	if _, err = snap.ReadFileTool().Run(ctx, `{"skill":"review","path":"SKILL.md","write":true}`); !errors.Is(err, harness.ErrInvalidInput) {
 		t.Fatal("unknown tool operation accepted", err)
 	}
 }

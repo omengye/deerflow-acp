@@ -10,11 +10,28 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
+
+func (g *Guard) authorize(ctx context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+	if g.cfg.Ledger != nil {
+		ctx = provider.WithReviewAttempt(ctx, func(ctx context.Context, text *provider.Text, name string, req provider.TextRequest) (provider.TextResult, error) {
+			m := provider.MeteredText{Text: text, Ledger: g.cfg.Ledger, Scope: g.cfg.Scope, Emit: g.cfg.Emit, Model: name, Purpose: "permission_review"}
+			out, err := m.Generate(ctx, req)
+			// The reviewer can turn a model outage into ASK. A broken ledger
+			// or event sink must still stop dispatch and the entire attempt.
+			if err != nil && !provider.OnlyModelFailure(err) && err != context.Canceled && err != context.DeadlineExceeded {
+				g.fail(err)
+			}
+			return out, err
+		})
+	}
+	return g.cfg.Authorize(ctx, req)
+}
 
 func (g *Guard) dispatch(ctx context.Context, r budget.Reservation) error {
 	if g.cfg.Ledger == nil {
@@ -61,6 +78,7 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 		return nil, g.fail(budget.ErrConflict)
 	}
 	g.definitions.Clear()
+	g.arguments.Clear()
 	g.mu.Lock()
 	g.inlineBytes = 0
 	g.mu.Unlock()
@@ -88,6 +106,12 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	}
 	if err := g.checkProgress(ctx, req); err != nil {
 		return nil, g.fail(err)
+	}
+	if g.cfg.ACP != nil {
+		if err := ack(); err != nil {
+			return nil, g.fail(err)
+		}
+		return g.acpTurn(req)
 	}
 	if g.cfg.Ledger == nil {
 		return nil, g.fail(ack())
@@ -167,7 +191,7 @@ func (g *Guard) afterModel(ctx agent.Context, resp *model.LLMResponse, err error
 	if err := g.sealSecrets(resp); err != nil {
 		return nil, g.fail(err)
 	}
-	if g.cfg.Ledger == nil {
+	if g.cfg.Ledger == nil || g.cfg.ACP != nil {
 		return nil, nil
 	}
 	g.modelMu.Lock()
@@ -251,6 +275,7 @@ func (g *Guard) releaseProbe() {
 // The Runner can leave without an AfterModel callback on stream failure.
 // Let the existing ledger conservatively settle the outstanding reservation.
 func (g *Guard) finishModel(ctx agent.InvocationContext) {
+	g.arguments.Clear()
 	g.modelMu.Lock()
 	defer g.modelMu.Unlock()
 	defer g.releaseProbe()

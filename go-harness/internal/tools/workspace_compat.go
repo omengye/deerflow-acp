@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/cloudwego/eino/schema"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 const workspaceReadDescription = "Read a UTF-8 text file by workspace path or absolute document path. Without offset/limit the whole file is returned (at most 512 KiB). With offset (1-based line) and/or limit (lines) a line range is returned from files up to 8 MiB, with startLine, endLine and totalLines. Returns version; pass it as expected_version when writing or editing."
@@ -16,7 +16,7 @@ const legacyWorkspaceReadDescription = "Read a UTF-8 text file inside the worksp
 // size bound, read-only behavior and version result. This is an explicit schema
 // migration, not permission to ignore arbitrary tool/schema/policy changes.
 // The caller must separately verify that this is a trusted builtin.
-func LegacyWorkspaceReadInfo(ctx context.Context, info *schema.ToolInfo) (*schema.ToolInfo, error) {
+func LegacyWorkspaceReadInfo(ctx context.Context, info *hosttool.Spec) (*hosttool.Spec, error) {
 	if info == nil || info.Name != "read_file" {
 		return nil, nil
 	}

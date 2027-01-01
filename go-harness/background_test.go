@@ -228,12 +228,9 @@ func runChildApprovalAcrossRestart(t *testing.T, engine string) {
 				t.Fatalf("child did not durably pause: %+v", task)
 			}
 			preview, previewErr := c.BackgroundPermission(ctx, sess.ID, harness.BackgroundPermissionQuery{TaskID: task.ID, InteractionID: task.Interaction.ID, TaskVersion: task.Version, IntentID: task.Interaction.WaitingInputs[0].ID})
-			expectedArguments := `{ "path": "child.txt", "content": "durable child" }`
-			if engine == EngineADK {
-				// ADK supplies parsed arguments. The broker and receipt both bind
-				// the same deterministic serialization, including across reopen.
-				expectedArguments = `{"content":"durable child","path":"child.txt"}`
-			}
+			// The broker binds the exact validated provider bytes, including
+			// key order and whitespace, for both initial and reopened previews.
+			const expectedArguments = `{ "path": "child.txt", "content": "durable child" }`
 			if previewErr != nil || preview.ToolName != "write_file" || string(preview.Arguments) != expectedArguments {
 				t.Fatalf("saved child approval preview=%+v err=%v", preview, previewErr)
 			}
@@ -270,6 +267,10 @@ func runChildApprovalAcrossRestart(t *testing.T, engine string) {
 			}
 			if childCalls.Load() != 1 {
 				t.Fatal("startup replayed waiting task")
+			}
+			preview, previewErr = c.BackgroundPermission(ctx, sess.ID, harness.BackgroundPermissionQuery{TaskID: reopened.ID, InteractionID: reopened.Interaction.ID, TaskVersion: reopened.Version, IntentID: task.Interaction.WaitingInputs[0].ID})
+			if previewErr != nil || preview.ToolName != "write_file" || string(preview.Arguments) != expectedArguments {
+				t.Fatalf("reopened child approval preview=%+v err=%v", preview, previewErr)
 			}
 			approval := harness.TaskApproval{ID: reopened.Interaction.ID, TaskVersion: reopened.Version, Decision: decision}
 			if decision == harness.PermissionCancelled {

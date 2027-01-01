@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestManagementDrainAccountsForBackgroundWork(t *testing.T) {
@@ -23,7 +23,7 @@ func TestManagementDrainAccountsForBackgroundWork(t *testing.T) {
 	})
 	s, _ := newFixture(t, func(c *Config) {
 		c.MaxWorkers = 1
-		c.AdditionalExecutors = []bt.Executor{&fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+		c.AdditionalExecutors = []Handler{&fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ *workerIO) (*outcome, error) {
 			if task.Spec.ID == firstID {
 				close(started)
 				select {
@@ -32,7 +32,7 @@ func TestManagementDrainAccountsForBackgroundWork(t *testing.T) {
 					return nil, ctx.Err()
 				}
 			}
-			return &bt.ExecutionResult{Status: bt.StatusCompleted}, nil
+			return &outcome{Status: bt.StatusCompleted}, nil
 		}}}
 	})
 	firstID = submitFixture(t, s, submission("parent", "one")).ID

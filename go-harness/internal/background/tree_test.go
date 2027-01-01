@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func submitDescendant(t *testing.T, s *Service, ctx context.Context, origin string) harness.BackgroundTask {
@@ -29,7 +29,7 @@ func finishTreeFixture(t *testing.T, s *Service, task *bt.Task, state *attemptSt
 	state.mu.Lock()
 	state.ready, state.joined = true, true
 	state.mu.Unlock()
-	if _, err := s.tasks.Complete(context.Background(), &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+	if _, err := s.tasks.Complete(context.Background(), &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -225,7 +225,7 @@ func TestBackgroundTreeStopFencesAlreadyPreparedSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	createCtx := context.WithValue(ctx, createContextKey{}, in.Binding)
-	if _, err = s.manager.Submit(createCtx, &bt.SubmitRequest{Spec: in.Spec}); !errors.Is(err, bt.ErrLeaseLost) {
+	if _, err = s.submitTask(createCtx, in.Spec); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("stop lost race with child creation: %v", err)
 	}
 	if err = s.CheckEffect(ctx); !errors.Is(err, bt.ErrLeaseLost) {
@@ -297,7 +297,7 @@ func TestBackgroundTreeLiveCascadeWaitsForAllCleanup(t *testing.T) {
 		}
 	})
 	var service *Service
-	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, runtime bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, runtime *workerIO) (*outcome, error) {
 		scope, ok := ScopeFromContext(ctx)
 		if !ok {
 			return nil, errors.New("missing managed worker identity")
@@ -314,14 +314,14 @@ func TestBackgroundTreeLiveCascadeWaitsForAllCleanup(t *testing.T) {
 		started <- scope
 		select {
 		case <-runtime.Controls():
-			return &bt.ExecutionResult{Status: bt.StatusCanceled}, nil
+			return &outcome{Status: bt.StatusCanceled}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}}
 	service, _ = newFixture(t, func(c *Config) {
 		c.MaxWorkers = 2
-		c.AdditionalExecutors = []bt.Executor{executor}
+		c.AdditionalExecutors = []Handler{executor}
 		c.Attempts = &fixtureFactory{open: func(context.Context, TaskScope) (*Attempt, error) {
 			return &Attempt{JoinAndClose: func(context.Context) error { cleaning <- struct{}{}; <-release; return nil }}, nil
 		}}

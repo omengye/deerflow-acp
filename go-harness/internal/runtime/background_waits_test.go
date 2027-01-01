@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // Descendant execution is driven by the native store here; SDK fixtures cover
@@ -20,7 +20,7 @@ import (
 func addWaitTarget(t *testing.T, f *backgroundPermissionFixture, id string) *bt.Task {
 	t.Helper()
 	ctx := context.Background()
-	task, err := f.native.Tasks().Create(ctx, &bt.CreateTaskRequest{Spec: bt.Spec{ID: id, SessionID: f.binding.ChildSessionID, ExecutorKey: "fixture"}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
+	task, err := f.native.Tasks().Create(ctx, &bt.Create{Spec: bt.Spec{ID: id, SessionID: f.binding.ChildSessionID, ExecutorKey: "fixture"}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,11 +53,11 @@ func stageWaitTarget(t *testing.T, f *backgroundPermissionFixture, child *bt.Tas
 func finishWaitTarget(t *testing.T, f *backgroundPermissionFixture, child *bt.Task) {
 	t.Helper()
 	ctx := context.Background()
-	running, err := f.native.Tasks().Start(ctx, &bt.StartTaskRequest{TaskID: child.Spec.ID, ExpectedVersion: child.Version})
+	running, err := f.native.Tasks().Start(ctx, &bt.Revision{TaskID: child.Spec.ID, ExpectedVersion: child.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.native.Tasks().Complete(ctx, &bt.CompleteTaskRequest{TaskID: child.Spec.ID, ExpectedVersion: running.Version}); err != nil {
+	if _, err = f.native.Tasks().Complete(ctx, &bt.Completion{TaskID: child.Spec.ID, ExpectedVersion: running.Version}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -130,7 +130,7 @@ func TestBackgroundWaitReadinessAndAtomicResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	resume := func() error {
-		_, err := f.tasks.Resume(ctx, &bt.ResumeRequest{TaskID: w.TaskID, ExpectedVersion: w.Version, Data: w.Data})
+		_, err := f.tasks.Resume(ctx, &bt.Resume{TaskID: w.TaskID, ExpectedVersion: w.Version, Data: w.Data})
 		return err
 	}
 	if err := resume(); err == nil {
@@ -220,11 +220,11 @@ func TestBackgroundWaitCorruptManifestDoesNotStarveReadyTask(t *testing.T) {
 	// A deliberately corrupt record sorted before the valid parent. The root
 	// input is otherwise unused by background specs, preserving SQL constraints.
 	bad := addWaitTarget(t, f, "a-corrupt")
-	bad, err := f.native.Tasks().Start(ctx, &bt.StartTaskRequest{TaskID: bad.Spec.ID, ExpectedVersion: bad.Version})
+	bad, err := f.native.Tasks().Start(ctx, &bt.Revision{TaskID: bad.Spec.ID, ExpectedVersion: bad.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.native.Tasks().WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: bad.Spec.ID, ExpectedVersion: bad.Version, Checkpoint: []byte("bad")}); err != nil {
+	if _, err = f.native.Tasks().WaitInput(ctx, &bt.Checkpoint{TaskID: bad.Spec.ID, ExpectedVersion: bad.Version, Checkpoint: []byte("bad")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = f.native.DB().Exec(`INSERT INTO harness_background_specs(task_id,child_session_id,input_id,contract,payload,binding) SELECT ?,?,id,'bad','bad','bad' FROM harness_inputs WHERE run_id=?`, bad.Spec.ID, f.binding.RootSession(), f.binding.OriginRunID); err != nil {
@@ -287,11 +287,11 @@ func TestBackgroundWaitUncertainReceiptRequiresReconciliation(t *testing.T) {
 			f, child := pausedWaitFixture(t)
 			ctx := context.Background()
 			if tc.recoverable && tc.state == harness.ReceiptUncertain {
-				running, err := f.native.Tasks().Start(ctx, &bt.StartTaskRequest{TaskID: child.Spec.ID, ExpectedVersion: child.Version})
+				running, err := f.native.Tasks().Start(ctx, &bt.Revision{TaskID: child.Spec.ID, ExpectedVersion: child.Version})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err = f.native.Tasks().Fail(ctx, &bt.FailTaskRequest{TaskID: child.Spec.ID, ExpectedVersion: running.Version, Error: "tool failed with unconfirmed effects"}); err != nil {
+				if _, err = f.native.Tasks().Fail(ctx, &bt.Failure{TaskID: child.Spec.ID, ExpectedVersion: running.Version, Error: "tool failed with unconfirmed effects"}); err != nil {
 					t.Fatal(err)
 				}
 			} else {

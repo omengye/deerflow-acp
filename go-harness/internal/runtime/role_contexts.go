@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
@@ -34,11 +33,21 @@ type savedRoleContext struct {
 	Context  interaction.RoleContext `json:"context"`
 }
 
+// roleMessage is the host projection stored at a role revision. Keep the
+// JSON names and field order stable: revisions are compared by byte digest.
+// The original Messages bytes, including all provider fields, stay intact.
+type roleMessage struct {
+	Role      string            `json:"role"`
+	Content   string            `json:"content"`
+	ToolCalls []json.RawMessage `json:"tool_calls,omitempty"`
+	Extra     map[string]any    `json:"extra,omitempty"`
+}
+
 func validateRoleContext(ctx context.Context, tx *sql.Tx, scope budget.Scope, state interaction.RoleContext) error {
 	if state.RunID != scope.MemberID || state.SessionID != scope.SessionID || state.Invocation.RootID != scope.RootBudgetID || state.Invocation.ID == "" || len(state.Messages) == 0 || len(state.Messages) > 64<<20 {
 		return harness.ErrExecutionConflict
 	}
-	var messages []*schema.Message
+	var messages []*roleMessage
 	if err := json.Unmarshal(state.Messages, &messages); err != nil || len(messages) == 0 {
 		return harness.ErrExecutionConflict
 	}
@@ -65,6 +74,35 @@ func validateRoleContext(ctx context.Context, tx *sql.Tx, scope budget.Scope, st
 }
 
 func stageRoleContextTx(ctx context.Context, tx *sql.Tx, scope budget.Scope, state interaction.RoleContext) error {
+	if len(state.Messages) == 0 {
+		owner, err := RunEngineTx(ctx, tx, scope.MemberID)
+		if err != nil {
+			return err
+		}
+		if owner.Engine != EngineADK {
+			return harness.ErrExecutionConflict
+		}
+		if err = agents.CheckForegroundAttemptTx(ctx, tx, scope.RootBudgetID, state.Invocation.ID); err != nil {
+			return err
+		}
+		// Only a role with a background descendant can receive a later
+		// notification. Purely synchronous roles end with their parent.
+		var needed bool
+		if err = tx.QueryRowContext(ctx, `WITH RECURSIVE children(id) AS (
+ SELECT id FROM harness_agent_invocations WHERE root_id=? AND parent_id=?
+ UNION SELECT i.id FROM harness_agent_invocations i JOIN children c ON i.parent_id=c.id WHERE i.root_id=?
+) SELECT EXISTS(SELECT 1 FROM children WHERE id GLOB 'background/*')`, scope.RootBudgetID, state.Invocation.ID, scope.RootBudgetID).Scan(&needed); err != nil {
+			return err
+		}
+		if !needed {
+			return nil
+		}
+		owner.NativeSessionID = agents.PrivateSessionID(owner.NativeSessionID, state.Invocation.ID)
+		_, state.Messages, err = rolePrefixTx(ctx, tx, owner)
+		if err != nil {
+			return err
+		}
+	}
 	if err := validateRoleContext(ctx, tx, scope, state); err != nil {
 		return err
 	}
@@ -158,7 +196,16 @@ func settleRoleContextsTx(ctx context.Context, tx *sql.Tx, scope budget.Scope, p
 			}
 		}
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM harness_role_context_stages WHERE run_id=? AND attempt_id=?`, scope.MemberID, scope.AttemptID)
+	removed, err := tx.ExecContext(ctx, `DELETE FROM harness_role_context_stages WHERE run_id=? AND attempt_id=?`, scope.MemberID, scope.AttemptID)
+	if err == nil && !publish {
+		n, e := removed.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n > 0 {
+			return discardRoleSessionsTx(ctx, tx, scope.MemberID)
+		}
+	}
 	return err
 }
 

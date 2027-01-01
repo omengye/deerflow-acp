@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/cloudwego/eino/adk"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/checkpoint"
@@ -49,7 +48,10 @@ type ExecutionCheckpoint struct {
 // The runner records a resume request before it commits status_running. If that
 // second write fails the original checkpoint is still live. Keep the intent
 // in the timeline, but do not treat it as evidence of execution.
-const resumeRequestStarted = adk.SessionEventExtensionPrefix + "resume.request_started"
+const (
+	resumeRequestStarted   = "x.resume.request_started"
+	legacyMessagesReplaced = "messages_replaced"
+)
 
 func executionNativeHead(ctx context.Context, tx *sql.Tx, sessionID string) (ExecutionNativeHead, error) {
 	var h ExecutionNativeHead
@@ -67,7 +69,7 @@ func executionNativeHead(ctx context.Context, tx *sql.Tx, sessionID string) (Exe
 func executionSummaryHead(ctx context.Context, tx *sql.Tx, sessionID string) (ExecutionNativeHead, error) {
 	var h ExecutionNativeHead
 	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? AND kind=? ORDER BY seq DESC LIMIT 1`, sessionID, string(adk.SessionEventMessagesReplaced)).Scan(&h.Sequence, &h.EventID, &data)
+	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? AND kind=? ORDER BY seq DESC LIMIT 1`, sessionID, legacyMessagesReplaced).Scan(&h.Sequence, &h.EventID, &data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return h, nil
 	}
@@ -230,7 +232,7 @@ func (s *Store) SuspendExecutionTx(ctx context.Context, tx *sql.Tx, lease Execut
 	if err != nil {
 		return row.State, err
 	}
-	m.ReceiptFrontier, err = checkpointReceiptFrontier(ctx, tx, row, m.Interrupts)
+	m.ReceiptFrontier, err = checkpointReceiptFrontier(ctx, tx, row, m.Interrupts, m.TaskWaits...)
 	if err != nil {
 		return row.State, err
 	}
@@ -328,7 +330,7 @@ func validateExecutionManifest(ctx context.Context, tx *sql.Tx, row executionRow
 	if cursor != m.EventCursor {
 		return fmt.Errorf("%w: execution events advanced", harness.ErrExecutionUnresumable)
 	}
-	frontier, err := checkpointReceiptFrontier(ctx, tx, row, m.Interrupts)
+	frontier, err := checkpointReceiptFrontier(ctx, tx, row, m.Interrupts, m.TaskWaits...)
 	if err != nil {
 		return err
 	}

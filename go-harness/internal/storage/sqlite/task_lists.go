@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func pageLimit(limit int) int {
@@ -50,7 +50,7 @@ type taskListCursor struct {
 	Last    string    `json:"last"`
 }
 
-func (s *TaskStore) ListPending(ctx context.Context, req *bt.ListPendingRequest) (*bt.ListPendingResult, error) {
+func (s *TaskStore) ListPending(ctx context.Context, req *bt.Filter) (*bt.Page, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: pending list request is required")
 	}
@@ -58,9 +58,9 @@ func (s *TaskStore) ListPending(ctx context.Context, req *bt.ListPendingRequest)
 	if err != nil {
 		return nil, err
 	}
-	return &bt.ListPendingResult{Tasks: tasks, NextCursor: next}, nil
+	return &bt.Page{Tasks: tasks, NextCursor: next}, nil
 }
-func (s *TaskStore) ListSuspended(ctx context.Context, req *bt.ListSuspendedRequest) (*bt.ListSuspendedResult, error) {
+func (s *TaskStore) ListSuspended(ctx context.Context, req *bt.Filter) (*bt.Page, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: suspended list request is required")
 	}
@@ -68,7 +68,7 @@ func (s *TaskStore) ListSuspended(ctx context.Context, req *bt.ListSuspendedRequ
 	if err != nil {
 		return nil, err
 	}
-	return &bt.ListSuspendedResult{Tasks: tasks, NextCursor: next}, nil
+	return &bt.Page{Tasks: tasks, NextCursor: next}, nil
 }
 
 func (s *TaskStore) listTasks(ctx context.Context, keys []string, value string, limit int, status bt.Status) ([]*bt.Task, string, error) {

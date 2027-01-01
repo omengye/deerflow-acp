@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // TaskDelivery is trusted host evidence, after the runtime checks the live

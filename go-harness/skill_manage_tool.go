@@ -10,14 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
@@ -72,7 +69,7 @@ type skillManageInput struct {
 
 type skillManageTool struct {
 	toolidentity.Native
-	info        *schema.ToolInfo
+	info        *hosttool.Spec
 	service     *evolution.Service
 	run         harness.RunRequest
 	targets     []harness.SkillTarget
@@ -84,7 +81,7 @@ type skillManageTool struct {
 	readAllowed bool
 }
 
-func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Registry, req harness.RunRequest, refs []harness.SkillRef) (tool.BaseTool, error) {
+func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Registry, req harness.RunRequest, refs []harness.SkillRef) (hosttool.Tool, error) {
 	if cfg.skillEvolution == nil {
 		return nil, fmt.Errorf("%w: skill proposal service is missing", harness.ErrInvalidInput)
 	}
@@ -122,17 +119,17 @@ func newSkillManageTool(ctx context.Context, cfg Config, registry *skills.Regist
 	if len(targets) == 0 {
 		return nil, nil
 	}
-	info, err := utils.GoStruct2ToolInfo[skillManageInput]("skill_manage", "Submit complete skill packages for host safety review. The host automatically installs authorized creations and updates after safety passes. No usage evidence, behavioral tests, observation period or extra user confirmation is required. Use get with the returned proposal_id to check progress; publish only resumes a previously admitted file installation. Report publication and next-turn availability from host receipts. Scripts, credentials and external effects require their normal runtime permissions. Read skill-creator before authoring and keep drafts outside installed roots. Existing skills must be pinned and visible. Authorized candidate sources: "+strings.Join(descriptions, ", "))
+	info, err := hosttool.Describe[skillManageInput]("skill_manage", "Submit complete skill packages for host safety review. The host automatically installs authorized creations and updates after safety passes. No usage evidence, behavioral tests, observation period or extra user confirmation is required. Use get with the returned proposal_id to check progress; publish only resumes a previously admitted file installation. Report publication and next-turn availability from host receipts. Scripts, credentials and external effects require their normal runtime permissions. Read skill-creator before authoring and keep drafts outside installed roots. Existing skills must be pinned and visible. Authorized candidate sources: "+strings.Join(descriptions, ", "))
 	if err != nil {
 		return nil, err
 	}
 	return &skillManageTool{Native: toolidentity.Builtin("skill_manage"), info: info, service: cfg.skillEvolution, run: req, targets: targets, refs: slices.Clone(refs), builtin: builtin, registry: registry, selection: cfg.SkillSelection, dataDir: cfg.DataDir, readAllowed: cfg.ToolPolicy.Allows("skill") || cfg.ToolPolicy.Allows("read_skill_file")}, nil
 }
 
-func (t *skillManageTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *skillManageTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 func (t *skillManageTool) actor(ctx context.Context) (string, *agents.Invocation, error) {
-	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || interaction.ToolCallID(ctx, compose.GetToolCallID) == "" {
+	if t.run.Session.Mode == "plan" || t.run.Session.IsReadOnly() || interaction.ToolCallID(ctx, nil) == "" {
 		return "", nil, harness.ErrPermissionDenied
 	}
 	scope, ok := durablebudget.ScopeFromContext(ctx)
@@ -295,7 +292,7 @@ func skillManageFailure(code, message string) (string, error) {
 	return string(data), harness.MarkToolNotExecuted(&skillToolRejection{message: message, result: string(data)})
 }
 
-// Eino may discard the value accompanying an error. Keep the bounded rejection
+// An engine may discard the value accompanying an error. Keep the bounded rejection
 // available to the middleware without turning a rejected mutation into success.
 type skillToolRejection struct{ message, result string }
 
@@ -347,7 +344,7 @@ func (t *skillManageTool) owns(p harness.SkillProposal, author string, role *age
 	return visible
 }
 
-func (t *skillManageTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *skillManageTool) Run(ctx context.Context, args string) (string, error) {
 	if len(args) > 512<<10 {
 		return skillManageFailure("invalid_request", "Candidate request exceeds bounds.")
 	}
@@ -401,7 +398,7 @@ func (t *skillManageTool) InvokableRun(ctx context.Context, args string, _ ...to
 		return skillManageFailure("permission_denied", "Builtin sources do not accept in-place automatic candidates. New reusable skills require an authorized managed source.")
 	}
 	canonical, _ := json.Marshal(input)
-	identity, _ := json.Marshal([]any{t.run.RunID, interaction.ToolCallID(ctx, compose.GetToolCallID), author, json.RawMessage(canonical)})
+	identity, _ := json.Marshal([]any{t.run.RunID, interaction.ToolCallID(ctx, nil), author, json.RawMessage(canonical)})
 	key := fmt.Sprintf("model/%x", sha256.Sum256(identity))
 	prior, err := t.service.LookupRequest(ctx, target.SourceID, input.Name, key)
 	if err == nil {

@@ -28,6 +28,12 @@ type Metrics struct {
 	// Never infer it from a missing model event or an incomplete SSE stream.
 	CanceledBeforeResponse func(invocation string)
 	ObserveWindow          func(context.Context, int64, bool)
+	// WireArguments receives only a successfully checked complete batch.
+	// It is an attempt-local transport hook, never an observation or log.
+	WireArguments func(invocation, author, id, name, raw string)
+	// ADK runs the admission plugin before the agent's AfterModel callback.
+	// Compare pre- and post-seal digests without retaining the secret.
+	SealedArguments func(id string, before, after [32]byte) bool
 }
 
 func (m *Metrics) RecordWindow(ctx context.Context, r budget.Reservation, u harness.Usage, err error) {

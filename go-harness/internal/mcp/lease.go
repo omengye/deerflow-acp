@@ -11,9 +11,8 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
 
@@ -157,7 +156,7 @@ func (m *Manager) snapshot(ctx context.Context, id string, legacy *harness.MCPRe
 	}
 	var adapters []*guardTool
 	for _, e := range endpoints {
-		var items []tool.BaseTool
+		var items []hosttool.Tool
 		if e.desktopID != "" {
 			items = *e.desktopTools.Load()
 			if len(adapters)+len(items) > m.policy.MaxTools {
@@ -194,10 +193,7 @@ func (m *Manager) snapshot(ctx context.Context, id string, legacy *harness.MCPRe
 		if err != nil || info == nil {
 			return empty, errors.New("MCP tool schema is invalid")
 		}
-		data, err := canonicalToolInfo(info)
-		if err != nil {
-			return empty, errors.New("MCP tool schema is invalid")
-		}
+		data := json.RawMessage(adapter.info)
 		entries = append(entries, entry{Name: info.Name, Info: data, Adapter: adapter})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
@@ -235,7 +231,7 @@ func (m *Manager) snapshot(ctx context.Context, id string, legacy *harness.MCPRe
 // cancels only this borrower. Done also closes on binding or transport loss.
 // The returned Tools slice must be treated as read-only.
 type Lease struct {
-	Tools           []tool.BaseTool
+	Tools           []hosttool.Tool
 	eagerCatalog    []CatalogServer
 	Done            <-chan struct{}
 	manager         *Manager
@@ -297,7 +293,7 @@ func (m *Manager) leaseSnapshot(s resourceSnapshot, pinned bool) (*Lease, error)
 		parent = s.lifetime
 	}
 	lifetime, cancel := context.WithCancel(parent)
-	lease := &Lease{manager: m, binding: s.binding, ctx: lifetime, cancel: cancel, pinned: pinned, Done: lifetime.Done(), Tools: make([]tool.BaseTool, 0, len(s.tools))}
+	lease := &Lease{manager: m, binding: s.binding, ctx: lifetime, cancel: cancel, pinned: pinned, Done: lifetime.Done(), Tools: make([]hosttool.Tool, 0, len(s.tools))}
 	if pinned {
 		lease.requiredDesktop = s.desktop
 		for _, e := range s.desktop {
@@ -380,9 +376,9 @@ func (t *leasedTool) MCPOrigin() (server, tool string) {
 func (t *leasedTool) CredentialScope(args string) (secrets.CredentialScope, error) {
 	return t.raw.CredentialScope(args)
 }
-func (t *leasedTool) Info(ctx context.Context) (*schema.ToolInfo, error) { return t.raw.Info(ctx) }
+func (t *leasedTool) Info(ctx context.Context) (*hosttool.Spec, error) { return t.raw.Info(ctx) }
 
-func (t *leasedTool) InvokableRun(ctx context.Context, args *schema.ToolArgument, opts ...tool.Option) (*schema.ToolResult, error) {
+func (t *leasedTool) RunContent(ctx context.Context, args string) ([]harness.Content, error) {
 	if err := t.lease.Check(); err != nil {
 		return nil, harness.MarkToolNoEffect(err)
 	}
@@ -395,7 +391,7 @@ func (t *leasedTool) InvokableRun(ctx context.Context, args *schema.ToolArgument
 		if err != nil || !current {
 			return nil, harness.MarkToolNoEffect(harness.ErrResourcesWaiting)
 		}
-		if !slices.ContainsFunc(*t.raw.endpoint.desktopTools.Load(), func(item tool.BaseTool) bool {
+		if !slices.ContainsFunc(*t.raw.endpoint.desktopTools.Load(), func(item hosttool.Tool) bool {
 			other := item.(*guardTool)
 			return t.raw.original == other.original && bytes.Equal(t.raw.info, other.info)
 		}) {
@@ -413,7 +409,7 @@ func (t *leasedTool) InvokableRun(ctx context.Context, args *schema.ToolArgument
 	}
 	// Once dispatched, connection errors remain uncertain; never retry or
 	// relabel an external effect just because the borrower's lease was lost.
-	return t.raw.InvokableRun(op, args, opts...)
+	return t.raw.RunContent(op, args)
 }
 
-var _ tool.EnhancedInvokableTool = (*leasedTool)(nil)
+var _ hosttool.ContentTool = (*leasedTool)(nil)

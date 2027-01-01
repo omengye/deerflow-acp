@@ -11,7 +11,9 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	legacy "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
@@ -28,6 +30,75 @@ type workerSessions struct {
 	scope background.TaskScope
 }
 
+// A background worker may also run a synchronous child. A caller-supplied
+// session prefix is insufficient: require the live lease chain, the exact
+// derived address and the worker to which this delegation was admitted.
+func (s workerSessions) checkWrite(ctx context.Context, tx *sql.Tx, app, user, id string, creating bool) error {
+	if err := s.host.checkAttemptTx(ctx, tx, s.scope, false); err != nil {
+		return err
+	}
+	b := s.scope.Binding
+	owner, err := hr.RunEngineTx(ctx, tx, b.TaskID)
+	if err != nil {
+		return err
+	}
+	if owner.Engine != EngineADK || owner.AppName != app || owner.UserID != user {
+		return harness.ErrTaskOriginConflict
+	}
+	if !creating && owner.NativeSessionID == id {
+		return nil
+	}
+	role, active, err := legacy.CurrentRoleTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !active || role.RootID != b.RootBudgetID || role.ID == b.RoleID() || id != agents.PrivateSessionID(owner.NativeSessionID, role.ID) {
+		return harness.ErrTaskOriginConflict
+	}
+	ok, err := agents.IsDescendant(ctx, tx, b.RootBudgetID, b.RoleID(), role.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return harness.ErrTaskOriginConflict
+	}
+	var bound bool
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_foreground_delegations WHERE run_id=? AND invocation_id=?)`, b.TaskID, role.ID).Scan(&bound)
+	if err != nil {
+		return err
+	}
+	if !bound {
+		return harness.ErrTaskOriginConflict
+	}
+	return agents.CheckForegroundAttemptTx(ctx, tx, b.RootBudgetID, role.ID)
+}
+
+func (s workerSessions) Create(ctx context.Context, r *session.CreateRequest) (*session.CreateResponse, error) {
+	if r == nil {
+		return nil, harness.ErrInvalidInput
+	}
+	tx, err := s.host.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err = s.checkWrite(ctx, tx, r.AppName, r.UserID, r.SessionID, true); err != nil {
+		return nil, err
+	}
+	db, err := sessiondb.InTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	res, err := db.Create(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func (s workerSessions) AppendEvent(ctx context.Context, cur session.Session, event *session.Event) error {
 	if event == nil || cur == nil {
 		return harness.ErrInvalidInput
@@ -40,15 +111,8 @@ func (s workerSessions) AppendEvent(ctx context.Context, cur session.Session, ev
 		return err
 	}
 	defer tx.Rollback()
-	if err = s.host.checkAttemptTx(ctx, tx, s.scope, false); err != nil {
+	if err = s.checkWrite(ctx, tx, cur.AppName(), cur.UserID(), cur.ID(), false); err != nil {
 		return err
-	}
-	owner, err := hr.RunEngineTx(ctx, tx, s.scope.Binding.TaskID)
-	if err != nil {
-		return err
-	}
-	if owner.Engine != EngineADK || owner.NativeSessionID != cur.ID() || owner.AppName != cur.AppName() || owner.UserID != cur.UserID() {
-		return harness.ErrTaskOriginConflict
 	}
 	db, err := sessiondb.InTx(tx)
 	if err != nil {
@@ -76,7 +140,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	if resources != nil {
 		a.HostControls = resources.controls
 	}
-	if h.router == nil || spec.External != nil || spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
+	if h.router == nil || spec.Role == nil || spec.Roles == nil || spec.Depth < 1 {
 		return a, harness.ErrTaskOriginConflict
 	}
 	pinned, err := h.engine.WithRoleCatalog(spec.Roles)
@@ -106,9 +170,6 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	}
 	hooks := broker.Hooks()
 	hooks.TaskWaitsEnabled = true
-	if len(hooks.Cancellations) > 0 {
-		return a, harness.ErrExecutionUnresumable
-	}
 	key := req.RunID + "/checkpoint"
 	stage := func(ctx context.Context, c interaction.StagedExecutionCheckpoint) error {
 		if c.ID != key {
@@ -142,6 +203,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	}
 	e := *h.router.adk
 	e.TaskID = req.RunID
+	e.WorkerRole = inv
 	e.Checkpoints = h.service.CheckpointsForAttempt()
 	e.Sessions = workerSessions{e.Sessions, h, scope}
 	e.PinContract = func(ctx context.Context, digest string) error {
@@ -173,7 +235,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 			if !stop() {
 				return "", run.Err()
 			}
-			modelCtx, cancelModel := context.WithCancel(work)
+			modelCtx, cancelModel := context.WithCancel(secrets.Disallow(work))
 			defer cancelModel()
 			detach := context.AfterFunc(run, cancelModel)
 			defer detach()
@@ -206,8 +268,19 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 					return out, err
 				}
 				tc := h.router.workerTools
+				tc.Secrets = nil
 				tc.Request, tc.Tools, tc.Policy, tc.Permission = req, ext.Tools, admission.Policy, permission
 				tc.MCP, tc.MCPExposure, tc.MCPOrigin, tc.MCPHostRestore = ext.MCP, ext.MCPExposure, ext.MCPOrigin, ext.MCPHostRestore
+				if spec.External != nil {
+					job, ok := ctx.Value(acpJobKey{}).(*guard.ACPJob)
+					if !ok || job.Agent != spec.External.Agent || !tc.Policy.Allows("invoke_acp_agent") {
+						return out, harness.ErrTaskOriginConflict
+					}
+					out.ACP = job
+					tc.Policy = harness.ToolPolicy{Allowlist: []string{"invoke_acp_agent"}}
+					tc.Request.RoleTools = &tc.Policy
+					tc.MCP = nil
+				}
 				if ext.RoleToolFactory != nil {
 					if tc.RoleTools, err = ext.RoleToolFactory(ctx); err != nil {
 						return out, err
@@ -236,6 +309,18 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 					out.Temperature = &temp
 				}
 				out.Policy = []any{inv, model.Instruction, scope.Binding.ExecutionContract, tc.PermissionMode, tc.PermissionRules, tc.Policy}
+				out.AcquireRoleIO = legacy.BeginForegroundRoleIO
+				children, err := admission.ForegroundChildren(inv)
+				if err != nil {
+					return out, err
+				}
+				if len(children) > 0 && spec.External == nil {
+					out.Roles = children
+					cfg := Config{PermissionMode: tc.PermissionMode, PermissionRules: tc.PermissionRules}
+					if err = h.router.bindChildren(ctx, req, b, cfg, admission, ext, &out, emit, inv, children, &e); err != nil {
+						return out, err
+					}
+				}
 				out.PostRun = func(_ context.Context, text string) error { answer = secrets.MaskOutput(text); return nil }
 				return out, nil
 			}

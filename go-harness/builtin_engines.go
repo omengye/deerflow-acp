@@ -30,6 +30,11 @@ const (
 
 type EngineMigrationReport = hr.EngineMigrationReport
 
+// The candidate build overrides this with the Go linker's -X option to
+// exercise the same SDK and command tests with new ADK sessions. Explicit
+// SDK choices, custom engines and persisted session owners take priority.
+var defaultNewSessionEngine = EngineEino
+
 // InspectEngineMigration reads a consistent inventory, without claiming work
 // or opening the contents of prompts, tasks or checkpoints.
 func (c *Client) InspectEngineMigration(ctx context.Context) (EngineMigrationReport, error) {
@@ -96,9 +101,6 @@ type extensionsForRun func(context.Context, harness.RunRequest, json.RawMessage)
 
 func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Store, db *sqlite.Store, ledger *budget.Ledger, assets *assets.Store, extensions extensionsForRun) (harness.Engine, error) {
 	selected := cfg.NewSessionEngine
-	if selected == "" {
-		selected = EngineEino
-	}
 	if selected != EngineEino && selected != EngineADK {
 		return nil, fmt.Errorf("%w: unknown session engine", harness.ErrInvalidInput)
 	}
@@ -131,13 +133,32 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 		},
 		Open: func(ctx context.Context, b googleadk.Binding, req harness.RunRequest, pinned json.RawMessage, permission harness.PermissionHandler, emit harness.EventHandler) (googleadk.Attempt, error) {
 			var out googleadk.Attempt
-			admission, err := old.Admit(&req)
+			engine := old
+			hooks := interaction.FromContext(ctx)
+			if hooks != nil && hooks.InputSource != nil {
+				source := hooks.InputSource
+				if source.Kind != "background_notification" || source.RoleContext != nil {
+					return out, harness.ErrTaskOriginConflict
+				}
+				var err error
+				ctx, engine, err = old.RestoreRoles(ctx, source.RoleCatalog)
+				if err != nil {
+					return out, err
+				}
+			} else if raw := googleadk.SavedRoleCatalog(ctx); len(raw) != 0 {
+				var err error
+				ctx, engine, err = old.RestoreRoles(ctx, raw)
+				if err != nil {
+					return out, err
+				}
+			}
+			admission, err := engine.Admit(&req)
 			if err != nil {
 				return out, err
 			}
 			var ext legacy.RunExtensions
 			if !req.Session.Coordinates() {
-				ext, err = old.ADKExtensions(ctx, req, admission, pinned, emit, extensions)
+				ext, err = engine.ADKExtensions(ctx, req, admission, pinned, emit, extensions)
 				out.Cleanup = ext.Cleanup
 				if err != nil {
 					return out, err
@@ -155,7 +176,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 				}
 				ext.Tools = append(ext.Tools, more...)
 			}
-			bound, err := old.BindADK(ctx, req, admission, ext, emit)
+			bound, err := engine.BindADK(ctx, req, admission, ext, emit)
 			if bound.Cleanup != nil {
 				out.Cleanup = func() error {
 					err := bound.Cleanup()
@@ -170,7 +191,7 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			}
 			out.BeforeModel, out.PostRun = bound.BeforeModel, bound.PostRun
 			var closeGoal func() error
-			out.Goal, out.GoalPlan, closeGoal, err = old.ADKGoalPlan(ctx, req, admission, emit, sessions, b.AppName, b.UserID, b.NativeSessionID)
+			out.Goal, out.GoalPlan, closeGoal, err = engine.ADKGoalPlan(ctx, req, admission, emit, sessions, b.AppName, b.UserID, b.NativeSessionID)
 			if closeGoal != nil {
 				prior := out.Cleanup
 				out.Cleanup = func() error {
@@ -206,6 +227,11 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			if err != nil {
 				return out, err
 			}
+			if admission.Policy.Allows("write_todos") {
+				if err = out.Tools.AddTodos(emit); err != nil {
+					return out, err
+				}
+			}
 			out.Route, out.Media, out.OutputLimit = admission.Route, admission.Media, admission.OutputLimit
 			out.Thinking, out.Efforts = admission.Thinking, admission.Efforts
 			out.State = ext.State
@@ -215,10 +241,16 @@ func builtins(ctx context.Context, cfg Config, old *legacy.Engine, store *hr.Sto
 			}
 			out.Instruction = admission.Instruction + ext.InstructionAppend + ext.ForegroundInstructionAppend + out.Goal
 			out.Policy = []any{cfg.Instruction, cfg.PermissionMode, cfg.PermissionRules, admission.Policy, req.Session.ApprovalMode}
-			if hooks := interaction.FromContext(ctx); hooks == nil || hooks.InputSource == nil {
-				if err = router.bindRoles(ctx, req, b, cfg, admission, ext, &out, emit); err != nil {
+			if catalog, err := engine.RoleCatalog(); err != nil {
+				return out, err
+			} else if catalog != nil {
+				out.RoleCatalog, err = json.Marshal(catalog)
+				if err != nil {
 					return out, err
 				}
+			}
+			if err = router.bindRoles(ctx, req, b, cfg, admission, ext, &out, emit); err != nil {
+				return out, err
 			}
 			return out, nil
 		}}
@@ -247,6 +279,9 @@ func (r *builtinRouter) Run(ctx context.Context, req harness.RunRequest, emit ha
 	}
 	switch b.Engine {
 	case EngineADK:
+		if source := privateSource(ctx); source != nil {
+			return r.continuePrivate(ctx, req, "", source, emit, p)
+		}
 		return r.adk.Run(ctx, req, emit, p)
 	case EngineEino:
 		return r.Engine.Run(ctx, req, emit, p)
@@ -262,6 +297,9 @@ func (r *builtinRouter) Resume(ctx context.Context, req harness.RunRequest, key 
 	}
 	switch b.Engine {
 	case EngineADK:
+		if source := privateSource(ctx); source != nil {
+			return r.continuePrivate(ctx, req, key, source, emit, p)
+		}
 		return r.adk.Resume(ctx, req, key, emit, p)
 	case EngineEino:
 		return r.Engine.Resume(ctx, req, key, emit, p)
@@ -286,10 +324,35 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 	if len(graph) > 0 {
 		out.Policy = append(out.Policy, graph)
 	}
+	return router.bindChildren(ctx, req, b, cfg, admission, ext, out, emit, agents.Invocation{}, roles)
+}
+
+// The parent is supplied by the admitted worker lease or by the root
+// session. A model can only select a direct edge of that parent's recipe.
+func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRequest, b googleadk.Binding, cfg Config, admission legacy.Admission, ext legacy.RunExtensions, out *googleadk.Attempt, emit harness.EventHandler, root agents.Invocation, roles map[string]agents.Spec, worker ...*googleadk.Engine) error {
 	// Build one direct edge set for the selected parent. ADK owns each
 	// invocation and tool dispatch; unselected descendants allocate nothing.
 	hooks := interaction.FromContext(ctx)
-	durable := hooks != nil && hooks.Broker != nil && hooks.StageCheckpoint != nil && req.Session.EffectiveApproval(cfg.PermissionMode) == harness.ApprovalAsk && !req.Session.TeamControlled()
+	engine := router.adk
+	if root.ID != "" {
+		if len(worker) != 1 || worker[0] == nil || worker[0].WorkerRole.ID != root.ID || worker[0].TaskID != req.RunID {
+			return harness.ErrPermissionDenied
+		}
+		engine = worker[0]
+	}
+	approval := req.Session.EffectiveApproval(cfg.PermissionMode)
+	ask := approval == harness.ApprovalAsk
+	// A mixed role can submit only through its own invocation-bound tools
+	// and must be able to wait for the result within that same scope.
+	mixed := func(spec agents.Spec) bool {
+		return ext.RoleToolFactory != nil && len(spec.DelegateTo) > 0 &&
+			admission.Policy.Allows("background_agent") && spec.Tools.Allows("background_agent") &&
+			admission.Policy.Allows("task_wait") && spec.Tools.Allows("task_wait")
+	}
+	// An Auto session can still require the broker for an observation such
+	// as view_image. Keep its read-only ceiling while providing a real
+	// confirmation route. A child must never inherit the parent's decision.
+	durable := hooks != nil && hooks.InputSource == nil && hooks.Broker != nil && hooks.StageCheckpoint != nil && !req.Session.TeamControlled() && (ask || approval == harness.ApprovalAuto || root.ID != "" || slices.ContainsFunc(slices.Collect(maps.Values(roles)), mixed))
 	var bind func(*googleadk.Attempt, agents.Invocation, map[string]agents.Spec) error
 	bind = func(frame *googleadk.Attempt, parent agents.Invocation, roles map[string]agents.Spec) error {
 		tools := frame.Tools
@@ -330,9 +393,25 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 						read.Allowlist = append(read.Allowlist, n)
 					}
 				}
+				// An explicitly selected skill runner uses the pinned host skill,
+				// never a raw shell tool or the parent's credential scope. The
+				// tool verifies live role, execution policy and skill membership
+				// again before preparation and before dispatch.
+				if root.ID == "" && !child.Session.IsReadOnly() && child.Session.Mode != "plan" &&
+					(approval == harness.ApprovalFullAccess || ask && delivery != nil) &&
+					admission.Policy.Allows("skill_run") && admission.Policy.Allows("execute") &&
+					spec.Tools.Allows("skill_run") && admission.ExplicitRoleTool(role, "skill_run") {
+					read.Allowlist = append(read.Allowlist, "skill_run")
+				}
 				if delivery != nil && !child.Session.IsReadOnly() && child.Session.Mode != "plan" {
-					for _, n := range []string{"write_file", "edit_file", "str_replace", "execute"} {
-						if admission.Policy.Allows(n) && admission.ExplicitRoleTool(role, n) && spec.Tools.Allows(n) {
+					if mixed(spec) && len(descendants) > 0 {
+						read.Allowlist = append(read.Allowlist, "background_agent")
+					}
+					for _, n := range []string{"write_file", "edit_file", "str_replace", "execute", "present_files"} {
+						confirm := root.ID != "" && slices.ContainsFunc(cfg.PermissionRules, func(r harness.PermissionRule) bool {
+							return r.Tool == n && r.Action == harness.PermissionActionAsk && r.PathPattern == "" && r.CommandPrefix == "" && r.CommandPattern == ""
+						})
+						if admission.Policy.Allows(n) && spec.Tools.Allows(n) && (ask && admission.ExplicitRoleTool(role, n) || confirm) {
 							read.Allowlist = append(read.Allowlist, n)
 						}
 					}
@@ -346,14 +425,11 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 					}}
 				if delivery != nil {
 					tc.Permission = delivery.Authorize
-					tc.PermissionMode = harness.PermissionModeAsk
-					tc.ForegroundRole = true
+					tc.ForegroundRole = ask
 				}
 				if ext.RoleToolFactory != nil {
-					// Foreground roles use bounded task_wait. Durable delegation
-					// checkpoints carry approvals, never background wait handles.
 					roleCtx := ctx
-					if h := interaction.FromContext(ctx); h != nil {
+					if h := interaction.FromContext(ctx); h != nil && delivery == nil {
 						hooks := *h
 						hooks.TaskWaitsEnabled = false
 						roleCtx = interaction.WithExecutionHooks(ctx, hooks)
@@ -373,11 +449,11 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 						return "", err
 					}
 				}
-				return router.adk.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO, delivery)
+				return engine.RunRole(ctx, b, child, in, prompt, a, emit, legacy.BeginForegroundRoleIO, delivery)
 			}, opts...)
 		}
 		if durable {
-			frame.Foreground = router.adk.NewForeground(driver)
+			frame.Foreground = engine.NewForeground(driver)
 			return tools.AddDurableTask(parent, names, frame.Foreground.Start)
 		}
 		run := func(c context.Context, id, role, prompt string) (string, error) {
@@ -388,7 +464,7 @@ func (router *builtinRouter) bindRoles(ctx context.Context, req harness.RunReque
 		}
 		return tools.AddReadOnlySubtask(parent, names, run)
 	}
-	return bind(out, agents.Invocation{}, roles)
+	return bind(out, root, roles)
 }
 
 // Resolve model tools against the child's model and use the role-specific

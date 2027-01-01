@@ -10,12 +10,12 @@ import (
 	"sync"
 	"sync/atomic"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type backgroundResourceAttempt struct {

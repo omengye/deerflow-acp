@@ -53,10 +53,10 @@ func TestTaskSendControllerAndTargetAuthorization(t *testing.T) {
 		if sender == nil || sender.externalHost != nil {
 			t.Fatal("native steering depends on external agents")
 		}
-		if _, err := sender.InvokableRun(context.Background(), args); !errors.Is(err, harness.ErrPermissionDenied) {
+		if _, err := sender.Run(context.Background(), args); !errors.Is(err, harness.ErrPermissionDenied) {
 			t.Fatalf("missing actor: %v", err)
 		}
-		if _, err := sender.InvokableRun(ctx, args); !errors.Is(err, harness.ErrPermissionDenied) {
+		if _, err := sender.Run(ctx, args); !errors.Is(err, harness.ErrPermissionDenied) {
 			t.Fatalf("missing call id: %v", err)
 		}
 		sender.authorizeTarget = func(context.Context, string) error { return harness.ErrNotFound }

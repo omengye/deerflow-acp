@@ -9,12 +9,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
-func versionTools(t *testing.T, cwd string, migrated bool) map[string]tool.InvokableTool {
+func versionTools(t *testing.T, cwd string, migrated bool) map[string]hosttool.TextTool {
 	t.Helper()
 	var configs []harness.BuiltinToolConfig
 	if migrated {
@@ -29,21 +29,21 @@ func versionTools(t *testing.T, cwd string, migrated bool) map[string]tool.Invok
 			t.Error(err)
 		}
 	})
-	named := map[string]tool.InvokableTool{}
+	named := map[string]hosttool.TextTool{}
 	for _, item := range items {
 		info, _ := item.Info(context.Background())
-		named[info.Name] = item.(tool.InvokableTool)
+		named[info.Name] = item.(hosttool.TextTool)
 	}
 	return named
 }
 
-func versionCall(t *testing.T, tools map[string]tool.InvokableTool, name string, args any) (string, error) {
+func versionCall(t *testing.T, tools map[string]hosttool.TextTool, name string, args any) (string, error) {
 	t.Helper()
 	b, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tools[name].InvokableRun(context.Background(), string(b))
+	return tools[name].Run(context.Background(), string(b))
 }
 
 func TestVersionedWorkspaceConflictsAndFreshRead(t *testing.T) {
@@ -110,13 +110,13 @@ func TestVersionedWorkspaceConcurrentFactories(t *testing.T) {
 	start := make(chan struct{})
 	outcomes := make(chan error, 2)
 	var wg sync.WaitGroup
-	for _, tools := range []map[string]tool.InvokableTool{one, two} {
+	for _, tools := range []map[string]hosttool.TextTool{one, two} {
 		wg.Add(1)
-		go func(tools map[string]tool.InvokableTool) {
+		go func(tools map[string]hosttool.TextTool) {
 			defer wg.Done()
 			<-start
 			args, _ := json.Marshal(map[string]any{"path": "note", "content": "changed", "expected_version": fileVersion("base")})
-			_, err := tools["write_file"].InvokableRun(context.Background(), string(args))
+			_, err := tools["write_file"].Run(context.Background(), string(args))
 			outcomes <- err
 		}(tools)
 	}

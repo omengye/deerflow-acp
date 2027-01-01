@@ -16,10 +16,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	deerflow "github.com/omengye/deerflow-acp/go-harness"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 	"github.com/omengye/deerflow-acp/go-harness/internal/opencli"
 	nativetools "github.com/omengye/deerflow-acp/go-harness/internal/tools"
@@ -137,7 +137,7 @@ func TestToolSettingsSaveLaunchAndNativeProxyRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	result, err := web.(tool.InvokableTool).InvokableRun(context.Background(), `{"url":"http://fixture.invalid/page"}`)
+	result, err := web.(hosttool.TextTool).Run(context.Background(), `{"url":"http://fixture.invalid/page"}`)
 	if err != nil {
 		t.Fatal(err)
 	}

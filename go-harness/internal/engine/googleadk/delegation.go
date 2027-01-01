@@ -34,8 +34,16 @@ func (c checkpointData) allApprovals() []approval {
 	return out
 }
 
+func (c checkpointData) nestedWaits() (waits []interaction.TaskWaitBinding) {
+	for _, r := range c.Delegations {
+		waits = append(waits, r.State.TaskWaits...)
+		waits = append(waits, r.State.nestedWaits()...)
+	}
+	return waits
+}
+
 func roleBinding(root Binding, id string) Binding {
-	root.NativeSessionID = "df-role:" + root.NativeSessionID + ":" + strings.TrimPrefix(id, "role/")
+	root.NativeSessionID = agents.PrivateSessionID(root.NativeSessionID, id)
 	return root
 }
 
@@ -46,20 +54,42 @@ func (e *Engine) validateRoles(ctx context.Context, root Binding, req harness.Ru
 		if len(h.Targets) != len(saved.Approvals) || len(h.Cancellations) != 0 {
 			return harness.ErrExecutionConflict
 		}
+		for id, target := range h.WaitTargets {
+			if !slices.Contains(saved.TaskWaits, interaction.TaskWaitBinding{NativeInterruptID: id, Wait: target}) {
+				return harness.ErrExecutionConflict
+			}
+		}
 		return nil
 	}
-	if e.TaskID != "" || h.Broker == nil || h.InputSource != nil {
+	if h.Broker == nil || h.InputSource != nil {
+		return harness.ErrExecutionConflict
+	}
+	anchor := e.WorkerRole
+	if e.TaskID != "" {
+		if req.RunID != e.TaskID || anchor.ID == "" || anchor.RootID != req.RootBudgetID || anchor.Depth < 1 || anchor.Depth >= 3 {
+			return harness.ErrExecutionConflict
+		}
+	} else if anchor.ID != "" || anchor.Depth != 0 {
 		return harness.ErrExecutionConflict
 	}
 	seen, ids, calls := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	waits := map[string]interaction.TaskWait{}
 	var walk func(checkpointData, []string) error
 	walk = func(c checkpointData, path []string) error {
-		var parent string
+		parent := anchor.ID
 		if len(path) > 0 {
 			parent = path[len(path)-1]
 		}
-		if len(path) > 3 || c.Format != saved.Format || c.Head == "" || c.Contract == "" || c.RoleCalls < 0 || c.Invocation == "" || c.SessionID != req.Session.ID || c.RunID != req.RunID || c.BudgetID != req.RootBudgetID || c.InputID != req.InputID {
+		if anchor.Depth+len(path) > 3 || c.Format != saved.Format || c.Head == "" || c.Contract == "" || c.RoleCalls < 0 || c.Invocation == "" || c.SessionID != req.Session.ID || c.RunID != req.RunID || c.BudgetID != req.RootBudgetID || c.InputID != req.InputID {
 			return harness.ErrCheckpointInvalid
+		}
+		for _, b := range c.TaskWaits {
+			w := b.Wait
+			if !h.TaskWaitsEnabled || !c.TaskWaitsEnabled || w.RoleID != parent || w.CallID == "" || w.TaskID == "" || w.RunID != req.RunID || w.SessionID != req.Session.ID || w.RootBudgetID != req.RootBudgetID || w.AfterVersion < 1 || w.CallID != b.NativeInterruptID || calls[w.CallID] {
+				return harness.ErrTaskOriginConflict
+			}
+			calls[w.CallID] = true
+			waits[w.CallID] = w
 		}
 		for _, a := range c.Approvals {
 			if seen[a.Address] || a.Address == "" || a.CallID == "" || calls[a.CallID] || a.Intent.ID != req.RunID+"/"+a.CallID || a.Intent.RoleID != parent {
@@ -83,13 +113,13 @@ func (e *Engine) validateRoles(ctx context.Context, root Binding, req harness.Ru
 		}
 		for _, r := range c.Delegations {
 			d := r.Task
-			if ids[r.ID] || r.Name == "" || r.Version == "" || d.CallID == "" || calls[d.CallID] || d.RunID != req.RunID || d.SessionID != req.Session.ID || d.InvocationID != c.Invocation || r.ID != agents.ForegroundRoleID(req.RunID, parent, d.CallID) || r.State.Native != roleBinding(root, r.ID) || r.State.ResumeModel != "" || len(r.State.TaskWaits) != 0 {
+			if ids[r.ID] || r.Name == "" || r.Version == "" || d.CallID == "" || calls[d.CallID] || d.RunID != req.RunID || d.SessionID != req.Session.ID || d.InvocationID != c.Invocation || r.ID != agents.ForegroundRoleID(req.RunID, parent, d.CallID) || r.State.Native != roleBinding(root, r.ID) || r.State.ResumeModel != "" {
 				return harness.ErrCheckpointInvalid
 			}
-			if len(path) > 0 && d.RoleID != parent {
+			if parent != "" && d.RoleID != parent {
 				return harness.ErrTaskOriginConflict
 			}
-			if (r.Complete || r.Cancelled) != (len(r.State.Approvals)+len(r.State.Delegations) == 0) || r.Complete && r.Cancelled {
+			if (r.Complete || r.Cancelled) != (len(r.State.Approvals)+len(r.State.Delegations)+len(r.State.TaskWaits) == 0) || r.Complete && r.Cancelled {
 				return harness.ErrCheckpointInvalid
 			}
 			ids[r.ID], calls[d.CallID] = true, true
@@ -108,6 +138,41 @@ func (e *Engine) validateRoles(ctx context.Context, root Binding, req harness.Ru
 	}
 	if len(seen) != len(h.Targets)+len(h.Cancellations) {
 		return harness.ErrExecutionConflict
+	}
+	for id, w := range h.WaitTargets {
+		if expected, ok := waits[id]; !ok || expected != w || seen[id] {
+			return harness.ErrExecutionConflict
+		}
+	}
+	return nil
+}
+
+// ADK resumes a batch of long-running calls in a single native session.
+// The host wakeup map spans the tree, so filter it after validating the
+// entire checkpoint and before any tool is allowed to observe its result.
+func (a Attempt) resumeCalls(ctx context.Context, req harness.RunRequest, c checkpointData, g *guard.Guard, input *genai.Content, h *interaction.ExecutionHooks) error {
+	local := *h
+	local.WaitTargets = make(map[string]interaction.TaskWait)
+	for _, b := range c.TaskWaits {
+		if wait, ok := h.WaitTargets[b.NativeInterruptID]; ok {
+			local.WaitTargets[b.NativeInterruptID] = wait
+		}
+	}
+	parts, err := a.Tools.ResumeWaits(ctx, c.TaskWaits, &local)
+	if err != nil {
+		return err
+	}
+	if err = a.Foreground.resume(ctx, req, c, a, g, input); err != nil {
+		return err
+	}
+	if len(parts) > 0 && a.Foreground.waiting() {
+		for _, b := range c.TaskWaits {
+			if err := g.KeepTaskWait(b.Wait); err != nil {
+				return err
+			}
+		}
+	} else {
+		input.Parts = append(input.Parts, parts...)
 	}
 	return nil
 }
@@ -294,6 +359,7 @@ func (f *Foreground) resume(ctx context.Context, req harness.RunRequest, c check
 			err = broker.CancelStoppedRole(ctx, r.ID)
 			r.State.Approvals = nil
 			r.State.Delegations = nil
+			r.State.TaskWaits = nil
 			r.Cancelled = true
 			answers[i] = cancelledRoleResult
 			states[i] = r

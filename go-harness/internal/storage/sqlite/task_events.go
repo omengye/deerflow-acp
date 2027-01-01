@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func (s *TaskStore) authorizeAttempt(r *taskRecord, attempt int64) error {
@@ -17,14 +17,14 @@ func (s *TaskStore) authorizeAttempt(r *taskRecord, attempt int64) error {
 	return nil
 }
 
-func (s *TaskStore) AppendTaskEvent(ctx context.Context, req *bt.AppendTaskEventRequest) (*bt.AppendTaskEventResult, error) {
+func (s *TaskStore) AppendTaskEvent(ctx context.Context, req *bt.ProgressWrite) (*bt.ProgressReceipt, error) {
 	if req == nil || req.TaskID == "" || req.Attempt <= 0 || req.EventID == "" || len(req.EventID) > 1024 || len(req.Data) == 0 {
 		return nil, errors.New("backgroundtask: event requires task, attempt, event id (up to 1024 bytes), and data")
 	}
 	if err := s.checkSize("event data", req.Data); err != nil {
 		return nil, err
 	}
-	result := &bt.AppendTaskEventResult{}
+	result := &bt.ProgressReceipt{}
 	_, err := s.withTask(ctx, req.TaskID, true, func(tx *sql.Tx, r *taskRecord) error {
 		if err := s.authorizeAttempt(r, req.Attempt); err != nil {
 			return err
@@ -40,7 +40,7 @@ func (s *TaskStore) AppendTaskEvent(ctx context.Context, req *bt.AppendTaskEvent
 			if parseErr != nil {
 				return parseErr
 			}
-			result.Event = &bt.TaskEvent{TaskID: req.TaskID, EventID: req.EventID, Data: data, CreatedAt: at}
+			result.Event = &bt.Progress{TaskID: req.TaskID, EventID: req.EventID, Data: data, CreatedAt: at}
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -52,7 +52,7 @@ func (s *TaskStore) AppendTaskEvent(ctx context.Context, req *bt.AppendTaskEvent
 			return err
 		}
 		result.Inserted = true
-		result.Event = &bt.TaskEvent{TaskID: req.TaskID, EventID: req.EventID, Data: append([]byte(nil), req.Data...), CreatedAt: now}
+		result.Event = &bt.Progress{TaskID: req.TaskID, EventID: req.EventID, Data: append([]byte(nil), req.Data...), CreatedAt: now}
 		return nil
 	})
 	if err != nil {
@@ -70,7 +70,7 @@ type taskEventCursor struct {
 	Reverse  bool   `json:"reverse"`
 }
 
-func (s *TaskStore) ListTaskEvents(ctx context.Context, req *bt.ListTaskEventsRequest) (*bt.ListTaskEventsResult, error) {
+func (s *TaskStore) ListTaskEvents(ctx context.Context, req *bt.ProgressFilter) (*bt.ProgressPage, error) {
 	if req == nil || req.TaskID == "" {
 		return nil, errors.New("backgroundtask: task id is required")
 	}
@@ -130,11 +130,11 @@ func (s *TaskStore) ListTaskEvents(ctx context.Context, req *bt.ListTaskEventsRe
 	if err != nil {
 		return nil, err
 	}
-	result := &bt.ListTaskEventsResult{}
+	result := &bt.ProgressPage{}
 	for rows.Next() {
 		var seq int64
 		var created string
-		e := &bt.TaskEvent{TaskID: req.TaskID}
+		e := &bt.Progress{TaskID: req.TaskID}
 		if err = rows.Scan(&seq, &e.EventID, &e.Data, &created); err != nil {
 			rows.Close()
 			return nil, err

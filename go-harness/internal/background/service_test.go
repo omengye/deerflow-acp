@@ -11,25 +11,22 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type fixtureExecutor struct {
-	run func(context.Context, *bt.Task, bt.ExecutionRuntime) (*bt.ExecutionResult, error)
+	run func(context.Context, *bt.Task, *workerIO) (*outcome, error)
 }
 
-func (*fixtureExecutor) Key() string                                       { return "harness.fixture" }
-func (*fixtureExecutor) LeaseExpiryPolicy() bt.LeaseExpiryPolicy           { return bt.LeaseExpiryRetry }
-func (*fixtureExecutor) ValidateSpec(bt.Spec) error                        { return nil }
-func (*fixtureExecutor) ValidateExecution(context.Context, *bt.Task) error { return nil }
-func (*fixtureExecutor) SupportsDrain() bool                               { return true }
-func (f *fixtureExecutor) Execute(ctx context.Context, task *bt.Task, runtime bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+func (*fixtureExecutor) Key() string                             { return "harness.fixture" }
+func (*fixtureExecutor) LeaseExpiryPolicy() bt.LeaseExpiryPolicy { return bt.LeaseExpiryRetry }
+func (f *fixtureExecutor) Execute(ctx context.Context, task *bt.Task, runtime *workerIO) (*outcome, error) {
 	if f.run != nil {
 		return f.run(ctx, task, runtime)
 	}
-	return &bt.ExecutionResult{Status: bt.StatusCompleted, Data: []byte("done")}, nil
+	return &outcome{Status: bt.StatusCompleted, Data: []byte("done")}, nil
 }
 
 type fixtureAuthorizer struct{}
@@ -94,7 +91,7 @@ func newFixture(t *testing.T, config func(*Config)) (*Service, *fixtureBudget) {
 	budget := &fixtureBudget{}
 	// Outbox replay tests expire leases explicitly in SQL. Leave enough wall
 	// time for receive/commit/ack under race instrumentation and shared runners.
-	cfg := Config{Store: store, Authorizer: fixtureAuthorizer{}, Budgets: budget, AdditionalExecutors: []bt.Executor{&fixtureExecutor{}}, PollInterval: 5 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond, NotificationLease: 5 * time.Second}
+	cfg := Config{Store: store, Authorizer: fixtureAuthorizer{}, Budgets: budget, AdditionalExecutors: []Handler{&fixtureExecutor{}}, PollInterval: 5 * time.Millisecond, HeartbeatInterval: 20 * time.Millisecond, NotificationLease: 5 * time.Second}
 	if config != nil {
 		config(&cfg)
 	}
@@ -239,21 +236,21 @@ func TestOwnershipAndChildSessionAuthority(t *testing.T) {
 func TestWorkersBoundedAndDiscoverPendingAfterReopen(t *testing.T) {
 	var running, peak atomic.Int64
 	release := make(chan struct{})
-	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, rt *workerIO) (*outcome, error) {
 		n := running.Add(1)
 		defer running.Add(-1)
 		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
 		}
 		select {
 		case <-release:
-			return &bt.ExecutionResult{Status: bt.StatusCompleted}, nil
+			return &outcome{Status: bt.StatusCompleted}, nil
 		case <-rt.Controls():
-			return &bt.ExecutionResult{Status: bt.StatusSuspended, Checkpoint: []byte("pause")}, nil
+			return &outcome{Status: bt.StatusSuspended, Checkpoint: []byte("pause")}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}}
-	s, _ := newFixture(t, func(c *Config) { c.MaxWorkers = 2; c.AdditionalExecutors = []bt.Executor{executor} })
+	s, _ := newFixture(t, func(c *Config) { c.MaxWorkers = 2; c.AdditionalExecutors = []Handler{executor} })
 	var tasks []harness.BackgroundTask
 	for i := 0; i < 7; i++ {
 		tasks = append(tasks, submitFixture(t, s, submission("parent", fmt.Sprintf("origin-%d", i))))

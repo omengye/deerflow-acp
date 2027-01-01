@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func (s *BackgroundInteractionStore) captureFrontier(ctx context.Context, tx *sql.Tx, scope background.TaskScope, task *bt.Task) (backgroundPermissionManifest, error) {
@@ -42,7 +42,10 @@ func (s *BackgroundInteractionStore) captureFrontier(ctx context.Context, tx *sq
 	if m.EventCursor, err = executionEventCursor(ctx, tx, scope.Binding.ChildSessionID); err != nil {
 		return m, err
 	}
-	m.ReceiptFrontier, err = executionReceiptFrontier(ctx, tx, scope.Binding.ChildSessionID, scope.Binding.TaskID)
+	if m.Waits, err = stagedWorkerWaits(ctx, tx, scope); err != nil {
+		return m, err
+	}
+	m.ReceiptFrontier, err = backgroundDelegationFrontier(ctx, tx, scope.Binding, nil, m.Waits...)
 	return m, err
 }
 

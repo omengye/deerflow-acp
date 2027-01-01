@@ -47,7 +47,7 @@ func TestToolFailureRegressionCommandSpawn(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := `{"executable":` + strconv.Quote(exe) + `}`
-	service, session, _ := runtimeWithReceiptInvocation(t, command, args)
+	service, session, _ := runtimeWithReceiptInvocation(t, HostTool(command), args)
 	result, runErr := service.Run(ctx, "owner", session.ID, []harness.Content{{Type: "text", Text: "fixture"}}, nil, approveReceiptTool)
 	receipts, err := service.ListToolReceipts(ctx, "owner", session.ID)
 	if err != nil || len(receipts) != 1 {
@@ -81,7 +81,7 @@ func TestToolFailureRegressionMCP(t *testing.T) {
 	if err != nil || len(found) != 1 {
 		t.Fatalf("tools=%d err=%v", len(found), err)
 	}
-	var underlying tool.BaseTool = found[0]
+	underlying := HostTool(found[0])
 	info, err := underlying.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestToolFailureRegressionReadOnly(t *testing.T) {
 	for _, candidate := range found {
 		info, _ := candidate.Info(ctx)
 		if info.Name == "list_directory" {
-			underlying = candidate
+			underlying = HostTool(candidate)
 			break
 		}
 	}
@@ -181,7 +181,7 @@ func TestEnhancedMCPPermissionDeniedReturnsModelFeedback(t *testing.T) {
 		sawDenied = strings.Contains(string(data), "Tool permission denied; no operation was performed.")
 		return textStream("acknowledged denial"), nil
 	}}
-	service, session, _ := runtimeWithReceiptModel(t, found[0], model)
+	service, session, _ := runtimeWithReceiptModel(t, HostTool(found[0]), model)
 	deny := func(context.Context, harness.PermissionRequest) (harness.PermissionDecision, error) {
 		return harness.RejectOnce, nil
 	}

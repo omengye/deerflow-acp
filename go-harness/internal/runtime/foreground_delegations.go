@@ -9,7 +9,9 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 )
 
 // Only a joined, budget-paused ADK orchestration can remain started over a
@@ -56,11 +58,45 @@ WHERE d.run_id=? AND r.session_id=? AND b.kind='tool' AND b.state='paused' AND b
 	return out, rows.Err()
 }
 
-func checkpointReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow, interrupts []ExecutionInterruptBinding) (string, error) {
+func backgroundDelegationFrontier(ctx context.Context, tx *sql.Tx, binding background.Binding, interrupts []interaction.ExecutionInterruptBinding, waits ...interaction.TaskWaitBinding) (string, error) {
+	parent := binding.RoleID()
+	nested := false
+	for _, b := range interrupts {
+		nested = nested || b.RoleID != "" && b.RoleID != parent
+	}
+	for _, b := range waits {
+		nested = nested || b.Wait.RoleID != "" && b.Wait.RoleID != parent
+	}
+	if !nested {
+		return executionReceiptFrontier(ctx, tx, binding.ChildSessionID, binding.TaskID)
+	}
+	task, err := readBackgroundNativeTask(ctx, tx, binding.TaskID)
+	if err != nil {
+		return "", err
+	}
+	scope := background.BudgetScope(background.TaskScope{Binding: binding, Attempt: task.Attempt})
+	row := executionRow{State: harness.ExecutionState{SessionID: scope.SessionID, RunID: scope.MemberID, Attempt: scope.Fence, AttemptID: scope.AttemptID}, RootBudgetID: scope.RootBudgetID, Config: harness.Session{ConfigVersion: binding.ConfigVersion}}
+	bindings := make([]ExecutionInterruptBinding, len(interrupts))
+	for i, b := range interrupts {
+		bindings[i] = ExecutionInterruptBinding{RoleID: b.RoleID}
+	}
+	return scopedReceiptFrontier(ctx, tx, row, parent, binding.TaskDepth(), bindings, waits)
+}
+
+func checkpointReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow, interrupts []ExecutionInterruptBinding, waits ...interaction.TaskWaitBinding) (string, error) {
+	return scopedReceiptFrontier(ctx, tx, row, "", 0, interrupts, waits)
+}
+
+func scopedReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow, parent string, depth int, interrupts []ExecutionInterruptBinding, waits []interaction.TaskWaitBinding) (string, error) {
 	roles := make(map[string]bool)
 	for _, b := range interrupts {
-		if b.RoleID != "" {
+		if b.RoleID != "" && b.RoleID != parent {
 			roles[b.RoleID] = true
+		}
+	}
+	for _, b := range waits {
+		if b.Wait.RoleID != "" && b.Wait.RoleID != parent {
+			roles[b.Wait.RoleID] = true
 		}
 	}
 	if len(roles) == 0 {
@@ -78,10 +114,16 @@ func checkpointReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow
 		return "", err
 	}
 	calls, batches := make(map[string]bool), make(map[string]bool)
+	depthOf := func(id string) int {
+		if id == parent {
+			return depth
+		}
+		return paused[id].depth
+	}
 	for id := range roles {
-		for id != "" {
+		for id != parent {
 			d, ok := paused[id]
-			if !ok || d.state != "waiting_input" && d.state != "cancelling" || d.depth != paused[d.parent].depth+1 {
+			if !ok || d.state != "waiting_input" && d.state != "cancelling" || d.depth != depthOf(d.parent)+1 {
 				return "", harness.ErrReconciliationRequired
 			}
 			if d.state == "cancelling" {
@@ -100,7 +142,7 @@ func checkpointReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow
 	// ADK requires one response group for parallel calls. Already joined
 	// siblings can await delivery, but cannot be admitted a second time.
 	for _, d := range paused {
-		if (d.state == "completed" || d.state == "cancelled") && batches[d.parent] && d.depth == paused[d.parent].depth+1 {
+		if (d.state == "completed" || d.state == "cancelled") && batches[d.parent] && d.depth == depthOf(d.parent)+1 {
 			if d.state == "cancelled" {
 				if err = agents.CheckStopped(ctx, tx, row.RootBudgetID, d.id); !errors.Is(err, agents.ErrStopped) {
 					if err != nil {
@@ -188,6 +230,9 @@ func (s *Store) cancelWaitingDelegations(ctx context.Context, tx *sql.Tx, row ex
 	var role bool
 	for _, b := range row.Manifest.Interrupts {
 		role = role || b.RoleID != ""
+	}
+	for _, b := range row.Manifest.TaskWaits {
+		role = role || b.Wait.RoleID != ""
 	}
 	if !role {
 		return nil

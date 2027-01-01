@@ -10,13 +10,14 @@ import (
 	"slices"
 	"sync"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/delivery"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func (h *backgroundHost) externalSubmission(ctx context.Context, actor harness.TaskActor, in externalBackgroundInput, cwd string) (*hr.ExternalACPTask, error) {
@@ -59,6 +60,8 @@ func (h *backgroundHost) externalSubmission(ctx context.Context, actor harness.T
 	return ext, nil
 }
 
+type acpJobKey struct{}
+
 func (h *backgroundHost) externalTaskContext(ctx context.Context, scope background.TaskScope, spec hr.BackgroundExecutionSpec) context.Context {
 	b := scope.Binding
 	job := spec.External
@@ -69,7 +72,7 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 	ctx = acpclient.WithTaskBinding(ctx, acpclient.TaskBinding{ParentSessionID: b.RootSession(), TaskID: key, Worktree: job.Worktree, RequireExisting: job.TaskID != ""})
 	recorder := delivery.New(h.dataDir, b.RootSession(), b.TaskID, job.Agent)
 	recorder.Changed = func() { h.store.Status.ActivityChanged(b.RootSession()) }
-	return einoengine.WithExternalRole(ctx, &einoengine.ExternalRole{Agent: job.Agent, Prompt: spec.Input[0].Text, WorkspaceReady: recorder.Begin, Update: recorder.Update, Finish: recorder.Finish, Permission: func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
+	callbacks := &guard.ACPJob{Agent: job.Agent, Prompt: spec.Input[0].Text, WorkspaceReady: recorder.Begin, Update: recorder.Update, Finish: recorder.Finish, Permission: func(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 		active, err := h.store.Tasks().Get(ctx, b.TaskID)
 		if err != nil {
 			return "", err
@@ -93,13 +96,15 @@ func (h *backgroundHost) externalTaskContext(ctx context.Context, scope backgrou
 			return decision, nil
 		}
 		decision, err := h.externalPermissions.ask(ctx, scope, active.Version, p, func(id string) error {
-			return h.store.Tasks().EnqueueTaskNotification(ctx, b.TaskID, scope.Attempt, &bt.NotifyParentRequest{EventID: id, Kind: "external_permission", Data: []byte(`{"kind":"permission"}`)})
+			return h.store.Tasks().EnqueueTaskNotification(ctx, b.TaskID, scope.Attempt, &bt.Notice{EventID: id, Kind: "external_permission", Data: []byte(`{"kind":"permission"}`)})
 		})
 		if err == nil {
 			err = h.runtime.BackgroundExternalAnswer(ctx, req, p, decision)
 		}
 		return decision, err
-	}})
+	}}
+	ctx = context.WithValue(ctx, acpJobKey{}, callbacks)
+	return einoengine.WithExternalRole(ctx, (*einoengine.ExternalRole)(callbacks))
 }
 
 // A reverse permission is valid only while its exact external process is

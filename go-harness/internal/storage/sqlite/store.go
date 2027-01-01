@@ -1,4 +1,4 @@
-// Package sqlite provides durable Eino stores in the harness database.
+// Package sqlite provides durable host state in the harness database.
 package sqlite
 
 import (
@@ -12,24 +12,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
 )
 
-// Config controls persistence serialization and task lease limits. A deployment
-// must keep its serializer compatible with previously persisted session events.
+// EventSerializer is the codec for legacy event rows only. Native ADK
+// sessions and opaque host checkpoints never pass through it.
+type EventSerializer interface {
+	Marshal(any) ([]byte, error)
+	Unmarshal([]byte, any) error
+}
+
+// Config controls persistence serialization and task lease limits.
 type Config struct {
-	EventSerializer      schema.Serializer
+	EventSerializer      EventSerializer
 	ActiveAttemptTimeout time.Duration
 	MaxTaskValueBytes    int64
 }
 
-// Store owns one SQLite connection pool. Eino tables are prefixed with eino_;
-// applications may use DB for independent business tables in the same database.
+// Store owns one SQLite connection pool. The existing eino_ table names
+// are part of the durable storage format and retained across upgrades.
 type Store struct {
 	db         *sql.DB
 	Status     *statusfeed.Feed
-	serializer schema.Serializer
+	serializer EventSerializer
 	tasks      *TaskStore
 }
 
@@ -70,9 +75,6 @@ func OpenWithConfig(path string, cfg Config) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	s := &Store{db: db, Status: status, serializer: cfg.EventSerializer}
-	if s.serializer == nil {
-		s.serializer = &canonicalEventSerializer{}
-	}
 	if _, err = db.Exec("PRAGMA journal_mode=WAL"); err == nil {
 		err = s.migrate(context.Background())
 	}

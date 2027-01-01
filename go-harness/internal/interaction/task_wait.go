@@ -1,9 +1,6 @@
 package interaction
 
-import (
-	"context"
-	"github.com/cloudwego/eino/schema"
-)
+import "context"
 
 // The runtime commits staged delivery only with a saved checkpoint or a
 // completed attempt. Merely fetching a result is not model delivery.
@@ -30,7 +27,13 @@ type TaskWaitBinding struct {
 	NativeInterruptID string
 }
 
-func init() {
-	schema.Register[TaskWait]()
-	schema.Register[*TaskWaitInterrupt]()
+type priorWaitKey struct{}
+
+func WithPriorTaskWait(ctx context.Context, wait TaskWait) context.Context {
+	return context.WithValue(ctx, priorWaitKey{}, wait)
+}
+
+func PriorTaskWait(ctx context.Context) (TaskWait, bool) {
+	wait, ok := ctx.Value(priorWaitKey{}).(TaskWait)
+	return wait, ok
 }

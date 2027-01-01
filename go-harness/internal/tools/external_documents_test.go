@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
@@ -35,13 +35,13 @@ func TestExternalDocumentVersionedIO(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer done()
-			tt := map[string]tool.InvokableTool{}
+			tt := map[string]hosttool.TextTool{}
 			for _, item := range items {
 				info, err := item.Info(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
-				tt[info.Name] = item.(tool.InvokableTool)
+				tt[info.Name] = item.(hosttool.TextTool)
 			}
 			invoke := func(name string, args map[string]any, want bool) string {
 				t.Helper()
@@ -49,7 +49,7 @@ func TestExternalDocumentVersionedIO(t *testing.T) {
 				if tt[name] == nil {
 					t.Fatalf("tool %s unavailable", name)
 				}
-				got, err := tt[name].InvokableRun(ctx, string(raw))
+				got, err := tt[name].Run(ctx, string(raw))
 				if (err == nil) != want {
 					t.Fatalf("%s got %s err=%v", name, got, err)
 				}

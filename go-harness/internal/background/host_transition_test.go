@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestHostIdleCancellationProjectionRollback(t *testing.T) {

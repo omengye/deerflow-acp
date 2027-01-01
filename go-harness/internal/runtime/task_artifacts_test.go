@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type taskArtifactFixture struct {
@@ -246,7 +246,7 @@ func TestTaskArtifactReadRetainsHistoricalLogicalNodeAttribution(t *testing.T) {
 	newer.TaskID, newer.ChildSessionID = "continued-task", "continued-task/session"
 	newer.OriginToolCallID = "continued-call"
 	newer.InvocationID, newer.ContinuationOf = f.request.NodeID, f.host.binding.TaskID
-	if _, err := f.host.native.Tasks().Create(ctx, &bt.CreateTaskRequest{Spec: bt.Spec{ID: newer.TaskID, ExecutorKey: "fixture", SessionID: newer.ParentSessionID}, LeaseExpiryPolicy: bt.LeaseExpiryFail}); err != nil {
+	if _, err := f.host.native.Tasks().Create(ctx, &bt.Create{Spec: bt.Spec{ID: newer.TaskID, ExecutorKey: "fixture", SessionID: newer.ParentSessionID}, LeaseExpiryPolicy: bt.LeaseExpiryFail}); err != nil {
 		t.Fatal(err)
 	}
 	encoded, err := json.Marshal(newer)

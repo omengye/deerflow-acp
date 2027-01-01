@@ -54,7 +54,7 @@ func TestLiveAgyTask(t *testing.T) {
 		}
 		taskID := fmt.Sprintf("physical-%d", i+1)
 		recorder := delivery.New(root, binding.ParentSessionID, taskID, "agy")
-		result, err := invoke.InvokableRun(WithCallbacks(ctx, Callbacks{
+		result, err := invoke.Run(WithCallbacks(ctx, Callbacks{
 			WorkspaceReady: recorder.Begin,
 			Update: func(ctx context.Context, raw json.RawMessage) error {
 				updates.Add(1)

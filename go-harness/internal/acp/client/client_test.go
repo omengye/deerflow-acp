@@ -188,12 +188,12 @@ func TestInvokeToolPersistsRemoteSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, prompt := range []string{"first", "second"} {
-		output, err := tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"`+prompt+`"}`)
+		output, err := tool.Run(context.Background(), `{"agent":"fixture","prompt":"`+prompt+`"}`)
 		if err != nil || output != "hello" {
 			t.Fatalf("%s: %q %v", prompt, output, err)
 		}
 	}
-	_, err = tool.InvokableRun(context.Background(), `{"agent":"unknown","prompt":"task"}`)
+	_, err = tool.Run(context.Background(), `{"agent":"unknown","prompt":"task"}`)
 	if err == nil {
 		t.Fatal("unconfigured agent accepted")
 	}
@@ -223,7 +223,7 @@ func TestInvokeToolWaitsForCommittedReceiptBeforeNextPrompt(t *testing.T) {
 	}
 	var complete func(context.Context) error
 	ctx := WithCallbacks(context.Background(), Callbacks{RegisterCompletion: func(fn func(context.Context) error) { complete = fn }})
-	output, err := tool.InvokableRun(ctx, `{"agent":"fixture","prompt":"first"}`)
+	output, err := tool.Run(ctx, `{"agent":"fixture","prompt":"first"}`)
 	if err != nil || output != "hello" || complete == nil {
 		t.Fatalf("first prompt=%q err=%v completion=%t", output, err, complete != nil)
 	}
@@ -234,13 +234,13 @@ func TestInvokeToolWaitsForCommittedReceiptBeforeNextPrompt(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &state) != nil || state.Pending == nil || state.Pending.ID == "" {
 		t.Fatalf("unacknowledged prompt not pinned: %+v %v", state, err)
 	}
-	if _, err := tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"second"}`); !errors.Is(err, harness.ErrCommandUncertain) {
+	if _, err := tool.Run(context.Background(), `{"agent":"fixture","prompt":"second"}`); !errors.Is(err, harness.ErrCommandUncertain) {
 		t.Fatalf("new prompt bypassed unacknowledged remote result: %v", err)
 	}
 	if err := complete(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	output, err = tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"second"}`)
+	output, err = tool.Run(context.Background(), `{"agent":"fixture","prompt":"second"}`)
 	if err != nil || output != "hello" {
 		t.Fatalf("prompt after receipt acknowledgement=%q err=%v", output, err)
 	}
@@ -266,10 +266,10 @@ func TestInvokeToolBlocksAfterRemotePromptBecomesUncertain(t *testing.T) {
 		time.AfterFunc(100*time.Millisecond, cancel)
 		return nil
 	}})
-	if _, err := tool.InvokableRun(ctx, `{"agent":"fixture","prompt":"hang"}`); !errors.Is(err, harness.ErrCommandUncertain) {
+	if _, err := tool.Run(ctx, `{"agent":"fixture","prompt":"hang"}`); !errors.Is(err, harness.ErrCommandUncertain) {
 		t.Fatalf("timed-out remote prompt was not marked uncertain: %v", err)
 	}
-	if _, err := tool.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"retry"}`); !errors.Is(err, harness.ErrCommandUncertain) {
+	if _, err := tool.Run(context.Background(), `{"agent":"fixture","prompt":"retry"}`); !errors.Is(err, harness.ErrCommandUncertain) {
 		t.Fatalf("uncertain prompt allowed a new remote invocation: %v", err)
 	}
 }

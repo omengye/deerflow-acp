@@ -18,9 +18,54 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/sessiondb"
+	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
+
+func newADKPermissionFixture(t *testing.T, url string) *fixture {
+	t.Helper()
+	f := newFixture(t, nil)
+	f.service.PermissionMode = harness.PermissionModeAsk
+	store := f.service.Store
+	ledger, err := budget.New(f.db.DB(), budget.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.BudgetLedger, store.BudgetLimits = ledger, harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 1}
+	sessions, err := sessiondb.New(f.db.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SetDefaultEngine(hr.EngineADK); err != nil {
+		t.Fatal(err)
+	}
+	f.service.Engine = &googleadk.Engine{
+		Sessions: sessions, Checkpoints: f.db, Receipts: store, Ledger: ledger,
+		Binding: func(ctx context.Context, req harness.RunRequest) (googleadk.Binding, error) {
+			owner, err := store.RunEngine(ctx, req.RunID)
+			if err != nil {
+				return googleadk.Binding{}, err
+			}
+			if owner.Engine != hr.EngineADK {
+				return googleadk.Binding{}, harness.ErrExecutionConflict
+			}
+			return googleadk.Binding{AppName: owner.AppName, UserID: owner.UserID, NativeSessionID: owner.NativeSessionID, Generation: owner.Generation}, nil
+		},
+		Open: func(ctx context.Context, _ googleadk.Binding, req harness.RunRequest, _ json.RawMessage, permit harness.PermissionHandler, _ harness.EventHandler) (googleadk.Attempt, error) {
+			items, cleanup, err := tools.WorkspaceFactory(ctx, req)
+			a := googleadk.Attempt{Cleanup: cleanup, MaxCalls: 2, Instruction: "Use the workspace tools for file operations.", Route: harness.ModelRoute{Provider: "openai", APIKey: "fixture", BaseURL: url + "/v1", Model: "fixture"}}
+			if err != nil {
+				return a, err
+			}
+			a.Tools, err = hosttools.New(ctx, hosttools.Config{Request: req, Tools: items, PermissionMode: harness.PermissionModeAsk, Permission: permit})
+			return a, err
+		},
+	}
+	return f
+}
 
 func executionPermissionMessage(t *testing.T, c *client) wireMessage {
 	t.Helper()
@@ -72,19 +117,7 @@ func TestACPExecutionDisconnectResumeAndCancel(t *testing.T) {
 				fmt.Fprint(w, "data: [DONE]\n\n")
 			}))
 			defer provider.Close()
-			f := newFixture(t, nil)
-			f.service.PermissionMode = harness.PermissionModeAsk
-			ctx := context.Background()
-			ledger, err := budget.New(f.db.DB(), budget.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			limits := harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 1}
-			f.service.Store.BudgetLedger, f.service.Store.BudgetLimits = ledger, limits
-			f.service.Engine, err = einoengine.New(ctx, einoengine.Config{Provider: "openai", APIKey: "fixture", BaseURL: provider.URL + "/v1", Model: "fixture", DisableSubAgent: true, BudgetLedger: ledger, Budget: limits, CheckpointStore: f.db, SessionStore: f.db, ToolFactory: tools.WorkspaceFactory})
-			if err != nil {
-				t.Fatal(err)
-			}
+			f := newADKPermissionFixture(t, provider.URL)
 			c := connect(t, f.service)
 			init := c.success(t, c.request(t, "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}))
 			if !bytes.Contains(init, []byte(`"resumeMethod":"_deerflow/executions/resume"`)) {

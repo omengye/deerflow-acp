@@ -3,10 +3,8 @@ package tools
 import (
 	"errors"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 )
 
@@ -25,7 +23,7 @@ type bashSecretInput struct {
 	SecretOut   bool                       `json:"secret_out,omitempty" jsonschema_description:"Omit when only using existing secrets. Enable only to save a new or refreshed secret via the private DEERFLOW_SECRET_OUT directory. After the command ends, each file written there and named like a secret (for example $DEERFLOW_SECRET_OUT/API_TOKEN) is stored as that secret's new version, so refreshed tokens or generated keys are saved without printing them."`
 }
 
-func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (tool.InvokableTool, error) {
+func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (hosttool.TextTool, error) {
 	o := applyCommandOptions(options)
 	desc := "Run a foreground shell command in the workspace using the configured " + string(provider) + " provider. Put the shell text in command. Optionally supply a short description and a timeout in seconds. On Windows powershell, use PowerShell syntax. Requires host shell opt-in and session permission. Returns bounded stdout/stderr and exit code; background jobs are not supported."
 	if o.taskOwned {
@@ -37,12 +35,12 @@ func BashTool(backend harness.CommandBackend, provider harness.SandboxProvider, 
 	if backend == nil {
 		return nil, errors.New("command backend is required")
 	}
-	var info *schema.ToolInfo
+	var info *hosttool.Spec
 	var err error
 	if o.vault != nil {
-		info, err = utils.GoStruct2ToolInfo[bashSecretInput]("bash", desc)
+		info, err = hosttool.Describe[bashSecretInput]("bash", desc)
 	} else {
-		info, err = utils.GoStruct2ToolInfo[bashInput]("bash", desc)
+		info, err = hosttool.Describe[bashInput]("bash", desc)
 	}
 	if err != nil {
 		return nil, err

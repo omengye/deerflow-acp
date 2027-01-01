@@ -7,11 +7,11 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestBackgroundHostSpecSharesNativeCreationTransaction(t *testing.T) {
@@ -55,7 +55,7 @@ func TestBackgroundHostSpecSharesNativeCreationTransaction(t *testing.T) {
 		}
 		return adapter.BindTaskTx(ctx, tx, binding)
 	}})
-	request := &bt.CreateTaskRequest{Spec: bt.Spec{ID: binding.TaskID, ExecutorKey: "fixture", SessionID: parent.ID, Description: "child", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail}
+	request := &bt.Create{Spec: bt.Spec{ID: binding.TaskID, ExecutorKey: "fixture", SessionID: parent.ID, Description: "child", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail}
 	if _, err := native.DB().Exec(`CREATE TRIGGER fail_host_spec BEFORE INSERT ON harness_background_specs BEGIN SELECT RAISE(ABORT,'host spec failure'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestBackgroundHostSpecSharesNativeCreationTransaction(t *testing.T) {
 	if err := host.PinEngineContract(ctx, scope, "engine-v1", check); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("unclaimed attempt pinned contract: %v", err)
 	}
-	if _, err := native.Tasks().Start(ctx, &bt.StartTaskRequest{TaskID: binding.TaskID, ExpectedVersion: 1}); err != nil {
+	if _, err := native.Tasks().Start(ctx, &bt.Revision{TaskID: binding.TaskID, ExpectedVersion: 1}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -293,7 +293,7 @@ func (f *backgroundHostFixture) installTaskHooks() {
 }
 
 func (f *backgroundHostFixture) create() error {
-	_, err := f.tasks.Create(context.Background(), &bt.CreateTaskRequest{Spec: bt.Spec{ID: f.binding.TaskID, ExecutorKey: "fixture", SessionID: f.binding.ParentSessionID, NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
+	_, err := f.tasks.Create(context.Background(), &bt.Create{Spec: bt.Spec{ID: f.binding.TaskID, ExecutorKey: "fixture", SessionID: f.binding.ParentSessionID, NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
 	return err
 }
 
@@ -303,7 +303,7 @@ func (f *backgroundHostFixture) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = f.tasks.Start(context.Background(), &bt.StartTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: task.Version})
+	task, err = f.tasks.Start(context.Background(), &bt.Revision{TaskID: f.binding.TaskID, ExpectedVersion: task.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,11 +442,11 @@ func TestBackgroundHostWaitingPreservesReceiptsAcrossAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := f.receipt(t, "write", "write_file", false)
-	if _, err := f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2}); !errors.Is(err, harness.ErrReceiptConflict) {
+	if _, err := f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: 2}); !errors.Is(err, harness.ErrReceiptConflict) {
 		t.Fatalf("completed with pending receipt: %v", err)
 	}
 	f.assertState(t, "running", "")
-	paused, err := f.tasks.WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
+	paused, err := f.tasks.WaitInput(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +455,7 @@ func TestBackgroundHostWaitingPreservesReceiptsAcrossAttempts(t *testing.T) {
 	if err != nil || after.State != before.State || after.Version != before.Version || after.ArgumentsDigest != before.ArgumentsDigest {
 		t.Fatalf("pause changed pending receipt: %+v %v", after, err)
 	}
-	if _, err = f.tasks.Resume(ctx, &bt.ResumeRequest{TaskID: f.binding.TaskID, ExpectedVersion: paused.Version, Data: []byte(`{"approved":true}`)}); err != nil {
+	if _, err = f.tasks.Resume(ctx, &bt.Resume{TaskID: f.binding.TaskID, ExpectedVersion: paused.Version, Data: []byte(`{"approved":true}`)}); err != nil {
 		t.Fatal(err)
 	}
 	oldScope := f.scope
@@ -478,7 +478,7 @@ func TestBackgroundHostWaitingPreservesReceiptsAcrossAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 	f.assertState(t, "completed", "completed")
@@ -508,16 +508,16 @@ func TestBackgroundHostRejectsUnsafeWaitingAndCompletion(t *testing.T) {
 			}
 			for _, operation := range []func() (*bt.Task, error){
 				func() (*bt.Task, error) {
-					return f.tasks.WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("unsafe")})
+					return f.tasks.WaitInput(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("unsafe")})
 				},
 				func() (*bt.Task, error) {
-					return f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("unsafe")})
+					return f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("unsafe")})
 				},
 				func() (*bt.Task, error) {
-					return f.tasks.Yield(ctx, &bt.YieldTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2})
+					return f.tasks.Yield(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2})
 				},
 				func() (*bt.Task, error) {
-					return f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2})
+					return f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: 2})
 				},
 			} {
 				if _, err := operation(); !errors.Is(err, harness.ErrReceiptConflict) {
@@ -561,10 +561,10 @@ func TestBackgroundHostTerminalReceiptAndLedgerRollback(t *testing.T) {
 				}
 				finish := func() error {
 					if outcome == "failed" {
-						_, err := f.tasks.Fail(ctx, &bt.FailTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Error: "provider stopped"})
+						_, err := f.tasks.Fail(ctx, &bt.Failure{TaskID: f.binding.TaskID, ExpectedVersion: 2, Error: "provider stopped"})
 						return err
 					}
-					_, err := f.tasks.AckCancel(ctx, &bt.AckCancelRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Reason: "user cancelled"})
+					_, err := f.tasks.AckCancel(ctx, &bt.Cancellation{TaskID: f.binding.TaskID, ExpectedVersion: 2, Reason: "user cancelled"})
 					return err
 				}
 				if trigger != "" {
@@ -617,9 +617,9 @@ func TestBackgroundHostIdleCancellationProjectsWithoutEndingBudgetAgain(t *testi
 				f.receipt(t, "approve", "write_file", false)
 				var err error
 				if from == "waiting_input" {
-					_, err = f.tasks.WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
+					_, err = f.tasks.WaitInput(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
 				} else {
-					_, err = f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
+					_, err = f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: 2, Checkpoint: []byte("checkpoint")})
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -631,7 +631,7 @@ func TestBackgroundHostIdleCancellationProjectsWithoutEndingBudgetAgain(t *testi
 				t.Fatal(err)
 			}
 			cancel := func() error {
-				_, err := f.tasks.RequestCancel(ctx, &bt.RequestCancelRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Reason: "user cancelled idle task"})
+				_, err := f.tasks.RequestCancel(ctx, &bt.Cancellation{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Reason: "user cancelled idle task"})
 				return err
 			}
 			if _, err = f.native.DB().Exec(`CREATE TRIGGER idle_cancel_fault BEFORE UPDATE ON harness_runs BEGIN SELECT RAISE(ABORT,'idle projection fault'); END`); err != nil {

@@ -14,9 +14,6 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
-	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
-	"github.com/omengye/deerflow-acp/go-harness/internal/tools"
 )
 
 func TestCancelPermissionThenPromptOnSameConnection(t *testing.T) {
@@ -33,18 +30,7 @@ func TestCancelPermissionThenPromptOnSameConnection(t *testing.T) {
 				fmt.Fprint(w, "data: [DONE]\n\n")
 			}))
 			defer provider.Close()
-			f := newFixture(t, nil)
-			f.service.PermissionMode = harness.PermissionModeAsk
-			ledger, err := budget.New(f.db.DB(), budget.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			limits := harness.BudgetLimits{MaxModelCalls: 2, MaxToolCalls: 1}
-			f.service.Store.BudgetLedger, f.service.Store.BudgetLimits = ledger, limits
-			f.service.Engine, err = einoengine.New(context.Background(), einoengine.Config{Provider: "openai", APIKey: "fixture", BaseURL: provider.URL + "/v1", Model: "fixture", DisableSubAgent: true, BudgetLedger: ledger, Budget: limits, CheckpointStore: f.db, SessionStore: f.db, ToolFactory: tools.WorkspaceFactory})
-			if err != nil {
-				t.Fatal(err)
-			}
+			f := newADKPermissionFixture(t, provider.URL)
 			c := connect(t, f.service)
 			// Cancellation joins checkpoint/receipt persistence before replying.
 			// Keep one bounded fixture deadline rather than a five-second timer
@@ -75,7 +61,7 @@ func TestCancelPermissionThenPromptOnSameConnection(t *testing.T) {
 				}
 				frames = append(append(frames, response...), '\n')
 			}
-			if _, err = c.in.Write(frames); err != nil {
+			if _, err := c.in.Write(frames); err != nil {
 				t.Fatal(err)
 			}
 			want := "cancelled"
@@ -99,7 +85,7 @@ func TestCancelPermissionThenPromptOnSameConnection(t *testing.T) {
 			if calls.Load() != 2 {
 				t.Fatalf("unexpected model calls after stop: %d", calls.Load())
 			}
-			if _, err = os.Stat(filepath.Join(f.cwd, "cancelled.txt")); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(filepath.Join(f.cwd, "cancelled.txt")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("stopped write executed: %v", err)
 			}
 			receipts := listWireReceipts(t, c, sid)

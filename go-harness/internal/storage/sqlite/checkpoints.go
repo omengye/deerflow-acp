@@ -5,12 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"time"
-
-	"github.com/cloudwego/eino/adk"
 )
-
-var _ adk.CheckPointStore = (*Store)(nil)
-var _ adk.CheckPointDeleter = (*Store)(nil)
 
 func (s *Store) Get(ctx context.Context, id string) ([]byte, bool, error) {
 	var data []byte

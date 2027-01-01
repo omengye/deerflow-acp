@@ -272,6 +272,22 @@ func deleteNativeSessionsTx(ctx context.Context, tx *sql.Tx, id string) error {
 	return nil
 }
 
+// A child may notify an already completed parent. Its private conversation
+// and its immediate callers must survive until that session is deleted.
+// The stages are visible before role revisions are published in the same
+// transaction. Ancestor lookup never changes the run or the budget root.
+const retainedRoleSessions = `WITH RECURSIVE retained(run_id,role_id,root_id) AS (
+ SELECT c.run_id,c.role_id,c.root_id FROM harness_role_contexts c
+ JOIN harness_run_engines r ON r.run_id=c.run_id AND r.session_id=c.session_id
+ UNION
+ SELECT c.run_id,c.role_id,i.root_id FROM harness_role_context_stages c
+ JOIN harness_agent_invocations i ON i.id=c.role_id
+ UNION
+ SELECT p.run_id,i.parent_id,p.root_id FROM retained p
+ JOIN harness_agent_invocations i ON i.id=p.role_id AND i.root_id=p.root_id
+ WHERE i.parent_id<>''
+)`
+
 // The role namespace is private to a single generation of one ADK history.
 // Do not use LIKE here: '_' and '%' in a native ID are literal characters.
 // During ordinary termination restrict deletion further to this run's roles.
@@ -282,7 +298,10 @@ WHERE app_name=? AND user_id=? AND length(id)=length(?)+64 AND substr(id,1,lengt
   AND substr(id,-64) NOT GLOB '*[^0-9a-f]*'`
 	args := []any{b.AppName, b.UserID, prefix, prefix, prefix}
 	if runID != "" {
-		query += ` AND 'role/'||substr(id,-64) IN (SELECT invocation_id FROM harness_foreground_delegations WHERE run_id=?)`
+		query = retainedRoleSessions + " " + query + ` AND 'role/'||substr(id,-64) IN (
+ SELECT d.invocation_id FROM harness_foreground_delegations d WHERE d.run_id=?
+ AND NOT EXISTS(SELECT 1 FROM retained p JOIN harness_agent_invocations i ON i.root_id=p.root_id AND i.id=p.role_id
+                WHERE p.run_id=d.run_id AND p.role_id=d.invocation_id))`
 		args = append(args, runID)
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -314,6 +333,10 @@ func discardExecutionCheckpointTx(ctx context.Context, tx *sql.Tx, runID string)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM eino_checkpoints WHERE id=?`, "harness/turn/v1/"+runID); err != nil {
 		return err
 	}
+	return discardRoleSessionsTx(ctx, tx, runID)
+}
+
+func discardRoleSessionsTx(ctx context.Context, tx *sql.Tx, runID string) error {
 	var enabled bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_foreground_delegations')
 AND EXISTS(SELECT 1 FROM harness_run_engines r JOIN harness_session_engines b ON b.session_id=r.session_id AND b.generation=r.generation

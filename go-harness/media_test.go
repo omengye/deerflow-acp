@@ -475,8 +475,37 @@ func TestSDKTextParentCanDelegateImageInspectionToVisionRole(t *testing.T) {
 		t.Fatalf("result=%+v parent=%d child=%d err=%v", result, parentCalls.Load(), childCalls.Load(), err)
 	}
 	receipts, err := c.ListToolReceipts(ctx, sess.ID)
-	if err != nil || len(receipts) != 1 || receipts[0].State != harness.ReceiptCompleted {
+	if err != nil {
 		t.Fatalf("receipts=%+v err=%v", receipts, err)
+	}
+	owner, err := c.service.Store.RunEngine(ctx, result.Execution.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner.Engine == EngineADK {
+		// ADK records the authorized delegation and the child's actual
+		// inspection independently, under the same root session and run.
+		want := map[string]string{"delegate-vision": "task", "role-image": "view_image"}
+		for _, r := range receipts {
+			if r.State != harness.ReceiptCompleted || r.SessionID != sess.ID || r.RunID != result.Execution.RunID || want[r.ToolCallID] != r.ToolName || r.ToolName == "" {
+				t.Fatalf("unexpected delegated receipt: %+v", r)
+			}
+			delete(want, r.ToolCallID)
+			if r.ToolName == "view_image" {
+				if len(r.Result) != 1 || r.Result[0].Type != "image" || r.Result[0].Asset == nil || r.Result[0].Data != "" {
+					t.Fatalf("missing committed image reference: %+v", r.Result)
+				}
+				got, err := c.ResolveAsset(ctx, sess.ID, *r.Result[0].Asset)
+				if err != nil || !bytes.Equal(got, decoded) {
+					t.Fatalf("unexpected delegated image bytes: %v", err)
+				}
+			}
+		}
+		if len(want) != 0 {
+			t.Fatalf("missing delegated receipts: %+v", want)
+		}
+	} else if owner.Engine != EngineEino || len(receipts) != 1 || receipts[0].State != harness.ReceiptCompleted {
+		t.Fatalf("engine=%s receipts=%+v", owner.Engine, receipts)
 	}
 	assertNoStoredBase64(t, c, data)
 }

@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // TaskHooks extend the provider's transaction without replacing its lifecycle

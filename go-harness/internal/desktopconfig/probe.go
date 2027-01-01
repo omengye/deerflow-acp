@@ -7,7 +7,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
-	"github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	adkprovider "github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 )
 
@@ -68,19 +68,19 @@ func (s service) testModel(request map[string]any) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	started := time.Now()
-	probeConfig := eino.Config{ProviderOwnsKey: str(model, "provider_id", "") != "", Provider: provider, API: harness.ModelAPI(str(model, "api", "auto")), Model: str(model, "model", ""), BaseURL: baseURL, APIKey: apiKey, Network: network, OutputTokenParameter: parameter}
+	probeConfig := harness.ModelRoute{ProviderOwnsKey: str(model, "provider_id", "") != "", Provider: provider, API: harness.ModelAPI(str(model, "api", "auto")), Model: str(model, "model", ""), BaseURL: baseURL, APIKey: apiKey, Network: network, OutputTokenParameter: parameter}
 	profile, _ := request["profile"].(string)
 	if profile != "" && profile != "text" && profile != "agent" {
 		return nil, errors.New("invalid model probe profile")
 	}
 	if profile == "agent" {
-		capabilities, err := eino.ProbeAgentCapabilitiesWithConfig(ctx, probeConfig)
+		capabilities, err := adkprovider.ProbeAgent(ctx, probeConfig)
 		if err != nil {
 			return map[string]any{"ok": false, "error_type": "ModelRequestError", "note": "无法构建模型能力测试，请检查配置"}, nil
 		}
 		return map[string]any{"ok": capabilities.Streaming.OK && capabilities.Tools.OK, "latency_ms": time.Since(started).Milliseconds(), "capabilities": capabilities, "note": "最多两次请求；工具不执行；usage 缺失仍按估算记账；未测试图片和 thinking"}, nil
 	}
-	err = eino.ProbeModelWithConfig(ctx, probeConfig)
+	err = adkprovider.ProbeText(ctx, probeConfig)
 	if err != nil {
 		errorType := "ModelRequestError"
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {

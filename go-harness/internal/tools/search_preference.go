@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cloudwego/eino/components/tool"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/websearch"
 )
 
-func SearchPreferenceTool(manager *websearch.Manager) (tool.BaseTool, error) {
+func SearchPreferenceTool(manager *websearch.Manager) (hosttool.Tool, error) {
 	type input struct {
 		Provider string `json:"provider" jsonschema:"description=brave/deepseek/searxng; only set a future default when explicitly requested by the user"`
 	}

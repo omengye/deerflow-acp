@@ -13,31 +13,31 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/circuitbreaker"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 var ErrClosed = errors.New("MCP resources are closed")
 
 type Manager struct {
-	mu        sync.Mutex
-	policy    harness.MCPPolicy
+	mu          sync.Mutex
+	policy      harness.MCPPolicy
 	allowed     map[string]os.FileInfo
 	allowedURLs []urlPrefix
 	desktop     *desktopPolicy
-	bindings  map[string]*binding
-	pending   map[string]*binding
-	all       map[*binding]struct{}
-	retired   map[string]bool
-	closed    bool
-	closeOnce sync.Once
-	closeDone chan struct{}
-	closeErr  error
-	host      *hostRegistry // configured once, before exposing this manager
-	hostOnly  bool
-	catalogDB *sql.DB
-	breaker   *circuitbreaker.Registry
+	bindings    map[string]*binding
+	pending     map[string]*binding
+	all         map[*binding]struct{}
+	retired     map[string]bool
+	closed      bool
+	closeOnce   sync.Once
+	closeDone   chan struct{}
+	closeErr    error
+	host        *hostRegistry // configured once, before exposing this manager
+	hostOnly    bool
+	catalogDB   *sql.DB
+	breaker     *circuitbreaker.Registry
 }
 
 type binding struct {
@@ -249,7 +249,7 @@ func (m *Manager) Bind(ctx context.Context, owner, id, cwd string, servers []har
 	return nil
 }
 
-func (m *Manager) Tools(ctx context.Context, id string) ([]tool.BaseTool, error) {
+func (m *Manager) Tools(ctx context.Context, id string) ([]hosttool.Tool, error) {
 	if host, recipe := m.hostBinding(id); host != nil {
 		return host.Tools(ctx, recipe)
 	}
@@ -257,7 +257,7 @@ func (m *Manager) Tools(ctx context.Context, id string) ([]tool.BaseTool, error)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]tool.BaseTool, 0, len(snapshot.tools))
+	result := make([]hosttool.Tool, 0, len(snapshot.tools))
 	for _, t := range snapshot.tools {
 		result = append(result, t)
 	}
@@ -266,12 +266,12 @@ func (m *Manager) Tools(ctx context.Context, id string) ([]tool.BaseTool, error)
 
 // EnhancedTools projects MCP image blocks into Eino's native tool media path.
 // The run's tool middleware imports them before returning a result to Eino.
-func (m *Manager) EnhancedTools(ctx context.Context, id string) ([]tool.BaseTool, error) {
+func (m *Manager) EnhancedTools(ctx context.Context, id string) ([]hosttool.Tool, error) {
 	base, err := m.Tools(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]tool.BaseTool, 0, len(base))
+	result := make([]hosttool.Tool, 0, len(base))
 	for _, item := range base {
 		guard, ok := item.(*guardTool)
 		if !ok {

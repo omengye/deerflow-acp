@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 type toolOutputReadInput struct {
@@ -17,7 +17,7 @@ type toolOutputReadInput struct {
 // ReadToolOutputTool gives the model bounded access to a session-owned result.
 // The store validates the ID against the current session and workspace on each
 // invocation; this tool never accepts a filesystem path.
-func ReadToolOutputTool(store harness.ToolOutputStore, x harness.Session) (tool.InvokableTool, error) {
+func ReadToolOutputTool(store harness.ToolOutputStore, x harness.Session) (hosttool.TextTool, error) {
 	if store == nil {
 		return nil, errors.New("tool output store is required")
 	}

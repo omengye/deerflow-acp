@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
@@ -102,7 +102,7 @@ func TestSaveSessionImageWorkspace(t *testing.T) {
 		}
 		return src, nil
 	}
-	find := func(mode, approval string) tool.InvokableTool {
+	find := func(mode, approval string) hosttool.TextTool {
 		req := harness.RunRequest{Session: harness.Session{ID: "session", CWD: cwd, Mode: mode, ApprovalMode: approval}}
 		items, cleanup, err := ConfiguredWorkspaceFactory(ctx, req, nil, load)
 		if err != nil {
@@ -115,7 +115,7 @@ func TestSaveSessionImageWorkspace(t *testing.T) {
 				t.Fatal(err)
 			}
 			if info.Name == "save_session_image" {
-				return item.(tool.InvokableTool)
+				return item.(hosttool.TextTool)
 			}
 		}
 		return nil
@@ -129,7 +129,7 @@ func TestSaveSessionImageWorkspace(t *testing.T) {
 	}
 	run := func(path, format string) (string, error) {
 		args, _ := json.Marshal(saveImageInput{Path: path, Format: format})
-		return save.InvokableRun(ctx, string(args))
+		return save.Run(ctx, string(args))
 	}
 	for _, pair := range [][2]string{
 		{"../escape.png", ""}, {filepath.Join(base, "outside.png"), ""},
@@ -139,7 +139,7 @@ func TestSaveSessionImageWorkspace(t *testing.T) {
 			t.Fatalf("accepted %q", pair)
 		}
 	}
-	if _, err := save.InvokableRun(ctx, `{"path":"test.png","session_id":"other"}`); err == nil || calls != 0 {
+	if _, err := save.Run(ctx, `{"path":"test.png","session_id":"other"}`); err == nil || calls != 0 {
 		t.Fatal("unexpected access to image content")
 	}
 	name := filepath.Join("子目录", "截图.PNG")

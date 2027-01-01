@@ -12,17 +12,17 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillmaintenance"
+	"google.golang.org/genai"
 )
 
 const skillGenerationPromptVersion = "eino-skill-generation-v4"
 
 type skillGenerator struct {
 	config   skillmaintenance.GenerationConfig
-	chat     model.BaseChatModel
+	chat     *provider.Text
 	identity string
 }
 
@@ -39,7 +39,7 @@ func NewSkillCandidateGenerator(ctx context.Context, cfg skillmaintenance.Genera
 	if cfg.Timeout < time.Second || cfg.Timeout > 5*time.Minute || cfg.MaxInputBytes < 1024 || cfg.MaxInputBytes > 2<<20 || cfg.MaxOutputTokens < 128 || cfg.MaxOutputTokens > 32768 {
 		return nil, skillReviewError("invalid skill generation limits")
 	}
-	chat, err := newMaintenanceText(ctx, cfg.Route, nil)
+	chat, err := provider.NewText(ctx, cfg.Route)
 	if err != nil {
 		return nil, skillReviewError("cannot construct configured generation model")
 	}
@@ -56,7 +56,7 @@ func (g *skillGenerator) Generate(ctx context.Context, input skillmaintenance.Ge
 	if !ok {
 		return result, skillReviewError("generation requires an independent maintenance budget")
 	}
-	if _, parent := ctx.Value(skillReviewRuntimeKey{}).(*skillReviewRuntime); parent {
+	if _, parent := provider.SkillReviewFromContext(ctx); parent {
 		return result, skillReviewError("generation cannot use a parent task budget")
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.config.Timeout)
@@ -103,15 +103,14 @@ func (g *skillGenerator) Generate(ctx context.Context, input skillmaintenance.Ge
 			instruction += ` Create exactly one file, SKILL.md, using the host-pinned readable skill_name and a specific description of when it applies and when it does not. Do not add scripts, support files, tools, permissions, external dependencies or task-specific identifiers. A historical procedure does not grant permission to repeat its side effects.`
 		}
 	}
-	options := []model.Option{model.WithMaxTokens(g.config.MaxOutputTokens)}
-	answer, err := generateSkillMaintenance(ctx, broker, g.chat, g.config.Route, "generation", []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(string(payload))}, g.config.MaxOutputTokens, options...)
+	answer, err := generateSkillText(ctx, broker, g.chat, g.config.Route, "generation", instruction, string(payload), g.config.MaxOutputTokens)
 	if err != nil {
 		return result, skillMaintenanceFailure(err)
 	}
-	if answer == nil || len(answer.ToolCalls) != 0 || len(answer.Content) > 768<<10 || answer.ResponseMeta != nil && answer.ResponseMeta.FinishReason != "" && answer.ResponseMeta.FinishReason != "stop" && answer.ResponseMeta.FinishReason != "end_turn" {
+	if len(answer.Text) > 768<<10 || answer.Finish != genai.FinishReasonStop {
 		return result, skillReviewError("generation response is incomplete or invalid")
 	}
-	return parseSkillCandidate(answer.Content, input.Target.Name, input.Base.Version)
+	return parseSkillCandidate(answer.Text, input.Target.Name, input.Base.Version)
 }
 
 func validGenerationText(text string, limit int) bool {

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	einoskill "github.com/cloudwego/eino/adk/middlewares/skill"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
@@ -23,7 +22,15 @@ type snapshotEntry struct {
 	unavailable bool
 }
 
-// Snapshot is an immutable selection and implements Eino's progressive backend.
+// Document is the verified body of one pinned skill. Its base directory
+// is a virtual URI and never identifies a mutable installation path.
+type Document struct {
+	metadata
+	Content       string
+	BaseDirectory string
+}
+
+// Snapshot is an immutable selection of installed skill versions.
 // It owns no directory handles and never consults mutable source files. Its
 // caller owns the database lifetime and persists Refs alongside checkpoints.
 type Snapshot struct {
@@ -36,8 +43,6 @@ type Snapshot struct {
 	observe  ReadObserver
 	warnings string
 }
-
-var _ einoskill.Backend = (*Snapshot)(nil)
 
 // Subset restricts an already pinned snapshot without consulting the mutable
 // installation pointer. nil inherits all entries; an empty list grants none.
@@ -268,38 +273,38 @@ func (s *Snapshot) Refs() []harness.SkillRef {
 }
 
 // List returns only validated name/description metadata. No SQL file body read
-// occurs, even when Eino refreshes this list before every model turn.
-func (s *Snapshot) List(ctx context.Context) ([]einoskill.FrontMatter, error) {
+// occurs, even when the model requests a fresh catalog on each turn.
+func (s *Snapshot) List(ctx context.Context) ([]metadata, error) {
 	if s.closed != nil && s.closed.Load() {
 		return nil, ErrClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]einoskill.FrontMatter, 0, len(s.names))
+	out := make([]metadata, 0, len(s.names))
 	for _, name := range s.names {
 		e := s.entries[name]
-		out = append(out, einoskill.FrontMatter{Name: name, Description: e.meta.Description})
+		out = append(out, metadata{Name: name, Description: e.meta.Description})
 	}
 	return out, nil
 }
-func (s *Snapshot) Get(ctx context.Context, name string) (einoskill.Skill, error) {
+func (s *Snapshot) Get(ctx context.Context, name string) (Document, error) {
 	data, err := s.ReadFile(ctx, name, "SKILL.md")
 	if err != nil {
-		return einoskill.Skill{}, err
+		return Document{}, err
 	}
 	fm, body, err := parse(data)
 	if err != nil {
-		return einoskill.Skill{}, err
+		return Document{}, err
 	}
 	e := s.entries[name]
 	if fm.Name != name || fm.Description != e.meta.Description {
-		return einoskill.Skill{}, errors.New("skills metadata does not match immutable content")
+		return Document{}, errors.New("skills metadata does not match immutable content")
 	}
 	if err = s.observeRead(ctx, name, "SKILL.md", "skill_load"); err != nil {
-		return einoskill.Skill{}, err
+		return Document{}, err
 	}
-	return einoskill.Skill{FrontMatter: einoskill.FrontMatter{Name: name, Description: fm.Description}, Content: body, BaseDirectory: "skill://" + e.ref.Version + "/" + name}, nil
+	return Document{metadata: metadata{Name: name, Description: fm.Description}, Content: body, BaseDirectory: "skill://" + e.ref.Version + "/" + name}, nil
 }
 
 func (s *Snapshot) Files(ctx context.Context, name string) ([]harness.SkillFileInfo, error) {
@@ -354,10 +359,10 @@ func (s *Snapshot) ReadFile(ctx context.Context, name, relativePath string) ([]b
 	return data, nil
 }
 
-// BuildContent plugs directly into skill.Config.BuildContent. The projection is
+// BuildContent projects an immutable document. Its base directory is
 // virtual and read-only; a shell/workspace tool must never interpret its URI as
 // an executable location or fall back to a mutable source path.
-func (s *Snapshot) BuildContent(ctx context.Context, loaded einoskill.Skill, _ string) (string, error) {
+func (s *Snapshot) BuildContent(ctx context.Context, loaded Document) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

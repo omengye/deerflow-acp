@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/checkpoint"
@@ -16,6 +17,14 @@ import (
 
 type Checkpoints interface {
 	Get(context.Context, string) ([]byte, bool, error)
+}
+
+type roleCatalogKey struct{}
+
+// SavedRoleCatalog is available only for a validated resume of a task tree.
+func SavedRoleCatalog(ctx context.Context) json.RawMessage {
+	stored, _ := ctx.Value(roleCatalogKey{}).(json.RawMessage)
+	return stored
 }
 
 // ADK persists the actual execution state. This record only binds the
@@ -29,6 +38,7 @@ type checkpointData struct {
 	Approvals                           []approval
 	RoleCalls                           int                           `json:"roleCalls,omitempty"`
 	Delegations                         []roleCheckpoint              `json:"delegations,omitempty"`
+	RoleCatalog                         json.RawMessage               `json:"roleCatalog,omitempty"`
 	Progress                            *progress.State               `json:"progress,omitempty"`
 	TaskWaits                           []interaction.TaskWaitBinding `json:"taskWaits,omitempty"`
 	TaskWaitsEnabled                    bool                          `json:"taskWaitsEnabled"`
@@ -99,6 +109,14 @@ func (e *Engine) load(ctx context.Context, key string, want checkpointData) (che
 	if head != saved.Head {
 		return want, harness.ErrExecutionUnresumable
 	}
+	// The public manifest lists all dependencies. Each private Runner
+	// receives only its own responses, in the original role scope.
+	nested := saved.nestedWaits()
+	n := len(saved.TaskWaits) - len(nested)
+	if n < 0 || !slices.Equal(saved.TaskWaits[n:], nested) {
+		return want, harness.ErrCheckpointInvalid
+	}
+	saved.TaskWaits = saved.TaskWaits[:n:n]
 	return saved, nil
 }
 
@@ -111,6 +129,10 @@ func (e *Engine) suspend(ctx context.Context, saved checkpointData, hooks *inter
 		return err
 	}
 	saved.Head = head
+	saved.TaskWaits = append(saved.TaskWaits, saved.nestedWaits()...)
+	if len(saved.TaskWaits) == 0 {
+		saved.RoleCatalog = nil
+	}
 	metadata, err := json.Marshal(saved)
 	if err != nil {
 		return err

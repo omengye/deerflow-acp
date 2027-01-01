@@ -145,6 +145,26 @@ func (e *httpFailure) Error() string       { return fmt.Sprintf("model provider 
 func (e *httpFailure) Unwrap() error       { return e.cause }
 func (e *httpFailure) HTTPStatusCode() int { return e.status }
 
+// OnlyModelFailure excludes joined host failures, including persistence or
+// cleanup errors, from the private role's ordinary-failure result path.
+func OnlyModelFailure(err error) bool {
+	switch e := err.(type) {
+	case *httpFailure:
+		return true
+	case interface{ Unwrap() []error }:
+		children := e.Unwrap()
+		for _, child := range children {
+			if !OnlyModelFailure(child) {
+				return false
+			}
+		}
+		return len(children) > 0
+	case interface{ Unwrap() error }:
+		return OnlyModelFailure(e.Unwrap())
+	}
+	return err == harness.ErrModelUnavailable || err == harness.ErrModelRateLimited || err == harness.ErrModelResponseInvalid
+}
+
 func modelError(err error) error {
 	var stop harness.ModelStreamStop
 	var api *openai.Error

@@ -29,14 +29,14 @@ func TestUnavailableOpenCLIKeepsContractAndNotExecutedEvidence(t *testing.T) {
 	if string(gotJSON) != string(wantJSON) {
 		t.Fatalf("availability changed the tool schema: %s != %s", gotJSON, wantJSON)
 	}
-	_, err = unavailable.InvokableRun(ctx, `{"site":"twitter","command":"timeline"}`)
+	_, err = unavailable.Run(ctx, `{"site":"twitter","command":"timeline"}`)
 	var notExecuted *harness.ToolNotExecutedError
 	if !errors.As(err, &notExecuted) || !errors.Is(err, cause) || !strings.Contains(err.Error(), "OpenCLI is unavailable") {
 		t.Fatalf("unavailable command lacks diagnostic or no-execution evidence: %v", err)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = unavailable.InvokableRun(ctx, `{}`)
+	_, err = unavailable.Run(ctx, `{}`)
 	if !errors.Is(err, context.Canceled) || !errors.As(err, &notExecuted) {
 		t.Fatalf("unavailability swallowed cancellation: %v", err)
 	}

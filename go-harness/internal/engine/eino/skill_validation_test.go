@@ -163,8 +163,7 @@ func TestSkillModelValidatorPreservesAdmissionStorageFailure(t *testing.T) {
 			}
 			work := newRunIO(context.Background())
 			defer work.closeAndWait()
-			runtime := &skillReviewRuntime{budget: &runBudget{limits: limits, ledger: ledger, scope: scope}, io: work, sink: &eventSink{}}
-			ctx := context.WithValue(context.Background(), skillReviewRuntimeKey{}, runtime)
+			ctx := withLegacySkillReview(context.Background(), &runBudget{limits: limits, ledger: ledger, scope: scope}, work, &eventSink{})
 			_, err = validator.Validate(ctx, reviewInput())
 			var persisted *durablebudget.PersistenceError
 			if !errors.Is(err, harness.ErrSkillValidation) || !errors.As(work.failure(), &persisted) || calls.Load() != 0 {

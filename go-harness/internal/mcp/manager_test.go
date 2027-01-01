@@ -16,11 +16,9 @@ import (
 	"testing"
 	"time"
 
-	official "github.com/cloudwego/eino-ext/components/tool/mcp/officialmcp"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
@@ -267,7 +265,7 @@ func TestDesktopRemoteGrantsAndOnDemandCalls(t *testing.T) {
 				t.Fatal(err)
 			}
 			call := func() error {
-				_, err := base.(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: `{"value":"hello"}`})
+				_, err := base.(hosttool.ContentTool).RunContent(ctx, `{"value":"hello"}`)
 				return err
 			}
 			if err := call(); err != nil || calls.Load() != 1 || wrongHeaders.Load() != 0 {
@@ -400,9 +398,9 @@ func TestDesktopProcessLossPreservesForegroundAndDoesNotReplay(t *testing.T) {
 	if _, _, err := pinned.Pin(ctx, firstPin); err != nil {
 		t.Fatal(err)
 	}
-	call := func(tl tool.BaseTool, value string) error {
+	call := func(tl hosttool.Tool, value string) error {
 		data, _ := json.Marshal(echoArgs{Value: value})
-		_, err := tl.(tool.EnhancedInvokableTool).InvokableRun(ctx, &schema.ToolArgument{Text: string(data)})
+		_, err := tl.(hosttool.ContentTool).RunContent(ctx, string(data))
 		return err
 	}
 	if err := call(first, "drop"); err == nil {
@@ -486,19 +484,19 @@ func testManager(t *testing.T, policy harness.MCPPolicy) *Manager {
 	return m
 }
 
-func firstTool(t *testing.T, m *Manager, id string) tool.InvokableTool {
+func firstTool(t *testing.T, m *Manager, id string) hosttool.TextTool {
 	t.Helper()
 	ts, err := m.Tools(context.Background(), id)
 	if err != nil || len(ts) != 1 {
 		t.Fatalf("Tools = %d, %v", len(ts), err)
 	}
-	return ts[0].(tool.InvokableTool)
+	return ts[0].(hosttool.TextTool)
 }
 
-func invoke(t *testing.T, tt tool.InvokableTool, value string) string {
+func invoke(t *testing.T, tt hosttool.TextTool, value string) string {
 	t.Helper()
 	args, _ := json.Marshal(echoArgs{Value: value})
-	got, err := tt.InvokableRun(context.Background(), string(args))
+	got, err := tt.Run(context.Background(), string(args))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,12 +518,12 @@ func TestRealMCPImageUsesEnhancedResultWithoutBase64Text(t *testing.T) {
 	if err != nil || len(tools) != 1 {
 		t.Fatalf("enhanced tools: %d, %v", len(tools), err)
 	}
-	run := tools[0].(tool.EnhancedInvokableTool)
-	result, err := run.InvokableRun(context.Background(), &schema.ToolArgument{Text: `{"value":"go"}`})
-	if err != nil || len(result.Parts) != 2 || result.Parts[1].Image == nil || result.Parts[1].Image.Base64Data == nil {
+	run := tools[0].(hosttool.ContentTool)
+	result, err := run.RunContent(context.Background(), `{"value":"go"}`)
+	if err != nil || len(result) != 2 || result[1].Type != "image" || result[1].Data == "" {
 		t.Fatalf("enhanced image missing: %+v %v", result, err)
 	}
-	if strings.Contains(result.Parts[0].Text, "iVBORw0KGgo") || result.Parts[1].Image.MIMEType != "image/png" {
+	if strings.Contains(result[0].Text, "iVBORw0KGgo") || result[1].MimeType != "image/png" {
 		t.Fatal("image data leaked into text or MIME changed")
 	}
 }
@@ -536,7 +534,7 @@ func TestMCPBinaryResultGuardRejectsUnsupportedAndOversizedContent(t *testing.T)
 		&sdk.AudioContent{MIMEType: "audio/wav", Data: []byte("secret-audio")},
 		&sdk.ImageContent{MIMEType: "image/png", Data: make([]byte, harness.MaxInputImageBytes+1)},
 	} {
-		if _, err := captureToolImages(ctx, official.ToolCallInfo{}, &sdk.CallToolResult{Content: []sdk.Content{content}}); !errors.Is(err, harness.ErrInvalidInput) {
+		if _, err := captureToolImages(ctx, &sdk.CallToolResult{Content: []sdk.Content{content}}); !errors.Is(err, harness.ErrInvalidInput) {
 			t.Fatalf("unsafe binary content accepted: %v", err)
 		}
 	}
@@ -572,7 +570,7 @@ func TestStdioLifecycleEnvironmentAndStaleTools(t *testing.T) {
 	if next.Name == "tampered" {
 		t.Fatal("tool schema is caller mutable")
 	}
-	if _, err := tt.InvokableRun(context.Background(), `{"value":"leak"}`); err == nil || strings.Contains(err.Error(), fixtureSecret) {
+	if _, err := tt.Run(context.Background(), `{"value":"leak"}`); err == nil || strings.Contains(err.Error(), fixtureSecret) {
 		t.Fatalf("credential result: %v", err)
 	}
 	b := m.bindings["s"]
@@ -588,7 +586,7 @@ func TestStdioLifecycleEnvironmentAndStaleTools(t *testing.T) {
 	default:
 		t.Fatal("stdio child was not reaped")
 	}
-	if _, err := tt.InvokableRun(context.Background(), `{"value":"hello"}`); !errors.Is(err, ErrClosed) {
+	if _, err := tt.Run(context.Background(), `{"value":"hello"}`); !errors.Is(err, ErrClosed) {
 		t.Fatalf("stale tool: %v", err)
 	}
 	if err := m.ReleaseOwner(context.Background(), "owner"); err != nil {
@@ -630,7 +628,7 @@ func TestAtomicReplacementAndFailedCandidate(t *testing.T) {
 	if err := m.Bind(context.Background(), "owner", "s", cwd, []harness.MCPServer{newCfg}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.InvokableRun(context.Background(), `{"value":"ok"}`); !errors.Is(err, ErrClosed) {
+	if _, err := old.Run(context.Background(), `{"value":"ok"}`); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(invoke(t, firstTool(t, m, "s"), "ok"), "two:ok") {
@@ -646,13 +644,13 @@ func TestStdioCallCancellationAndNoReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt := firstTool(t, m, "s")
-	if _, err := tt.InvokableRun(context.Background(), `{"value":"block"}`); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := tt.Run(context.Background(), `{"value":"block"}`); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("call deadline: %v", err)
 	}
 	if !strings.Contains(invoke(t, tt, "again"), "one:again") {
 		t.Fatal("cancelled call killed session")
 	}
-	if _, err := tt.InvokableRun(context.Background(), `{"value":"drop"}`); err == nil {
+	if _, err := tt.Run(context.Background(), `{"value":"drop"}`); err == nil {
 		t.Fatal("connection loss succeeded")
 	}
 	data, err := os.ReadFile(cfg.Env["HARNESS_MCP_EFFECTS"])
@@ -1008,7 +1006,7 @@ waitReady:
 	case <-time.After(3 * time.Second):
 		t.Fatal("replacement not cancelled")
 	}
-	if _, err := old.InvokableRun(context.Background(), `{"value":"stale"}`); !errors.Is(err, ErrClosed) {
+	if _, err := old.Run(context.Background(), `{"value":"stale"}`); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 	if err := m.Bind(context.Background(), "owner", "s", cwd, []harness.MCPServer{cfg}); err != nil {

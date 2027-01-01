@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
 )
 
@@ -41,7 +42,7 @@ func TestAgentProbeBoundedRequestsAndCapabilities(t *testing.T) {
 			defer server.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			result, err := ProbeAgentCapabilities(ctx, "openai", "fixture", server.URL, "private-key")
+			result, err := provider.ProbeAgent(ctx, harness.ModelRoute{Provider: "openai", Model: "fixture", BaseURL: server.URL, APIKey: "private-key"})
 			if err != nil || calls.Load() != 2 || result.Requests != 2 || result.Streaming.OK == failed || result.Tools.OK == failed {
 				t.Fatalf("probe=%+v calls=%d err=%v", result, calls.Load(), err)
 			}
@@ -52,7 +53,7 @@ func TestAgentProbeBoundedRequestsAndCapabilities(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	result, err := ProbeAgentCapabilities(ctx, "openai", "fixture", "http://127.0.0.1:1", "key")
+	result, err := provider.ProbeAgent(ctx, harness.ModelRoute{Provider: "openai", Model: "fixture", BaseURL: "http://127.0.0.1:1", APIKey: "key"})
 	if err != nil || result.Requests != 1 || result.Tools.Code != "cancelled" {
 		t.Fatalf("cancelled=%+v err=%v", result, err)
 	}

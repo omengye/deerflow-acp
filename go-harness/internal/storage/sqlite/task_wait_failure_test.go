@@ -7,22 +7,22 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func waitingFailureFixture(t *testing.T) (*Store, *bt.Task) {
 	t.Helper()
 	s := testStore(t)
 	ctx := context.Background()
-	task, err := s.Tasks().Create(ctx, &bt.CreateTaskRequest{Spec: bt.Spec{ID: "waiting-parent", ExecutorKey: "fixture", SessionID: "parent-session", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
+	task, err := s.Tasks().Create(ctx, &bt.Create{Spec: bt.Spec{ID: "waiting-parent", ExecutorKey: "fixture", SessionID: "parent-session", NotifySession: true}, LeaseExpiryPolicy: bt.LeaseExpiryFail})
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.Tasks().Start(ctx, &bt.StartTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+	task, err = s.Tasks().Start(ctx, &bt.Revision{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = s.Tasks().WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("unreplayable wait checkpoint")})
+	task, err = s.Tasks().WaitInput(ctx, &bt.Checkpoint{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("unreplayable wait checkpoint")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestFailWaitingTaskTxCommitsNativeFailureAndOutbox(t *testing.T) {
 	if err = json.Unmarshal(raw, &notification); err != nil || notification.Kind != bt.NotificationFailed || notification.Version != saved.Version || notification.SessionID != "parent-session" {
 		t.Fatalf("failed outbox=%+v err=%v", notification, err)
 	}
-	if _, err = s.Tasks().Resume(ctx, &bt.ResumeRequest{TaskID: task.Spec.ID, ExpectedVersion: saved.Version}); !errors.Is(err, bt.ErrIllegalTransition) {
+	if _, err = s.Tasks().Resume(ctx, &bt.Resume{TaskID: task.Spec.ID, ExpectedVersion: saved.Version}); !errors.Is(err, bt.ErrIllegalTransition) {
 		t.Fatalf("failed waiter remained resumable: %v", err)
 	}
 }

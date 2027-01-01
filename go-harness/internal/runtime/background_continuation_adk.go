@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
@@ -36,6 +35,33 @@ func adkRolePrefixTx(ctx context.Context, tx *sql.Tx, b background.Binding, owne
 	if err := checkRunEngineTx(ctx, tx, b.ChildSessionID, b.TaskID); err != nil {
 		return nil, nil, err
 	}
+	return rolePrefixTx(ctx, tx, owner)
+}
+
+// CheckPrivateHistory verifies the last published revision before adding a
+// notification. A resumed turn verifies its own checkpoint head instead.
+func (s *Store) CheckPrivateHistory(ctx context.Context, runID string, source interaction.RoleContext) error {
+	return withExecutionTransaction(ctx, s, func(tx *sql.Tx) error {
+		owner, err := RunEngineTx(ctx, tx, runID)
+		if err != nil {
+			return err
+		}
+		if owner.Engine != EngineADK {
+			return harness.ErrExecutionConflict
+		}
+		owner.NativeSessionID = agents.PrivateSessionID(owner.NativeSessionID, source.Invocation.ID)
+		_, messages, err := rolePrefixTx(ctx, tx, owner)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(messages, source.Messages) {
+			return continuationConflict("ADK private history changed")
+		}
+		return nil
+	})
+}
+
+func rolePrefixTx(ctx context.Context, tx *sql.Tx, owner EngineBinding) ([]conversationPayload, json.RawMessage, error) {
 	_, s, err := adkHistoryTx(ctx, tx, owner, 0)
 	if err != nil {
 		return nil, nil, err
@@ -73,11 +99,14 @@ func adkRolePrefixTx(ctx context.Context, tx *sql.Tx, b background.Binding, owne
 		if part.FunctionCall != nil || part.FunctionResponse != nil {
 			return nil, nil, harness.ErrExecutionConflict
 		}
-		answer.WriteString(part.Text)
+		if !part.Thought {
+			answer.WriteString(part.Text)
+		}
 	}
-	m := schema.AssistantMessage(secrets.MaskOutput(answer.String()), nil)
-	m.Extra = map[string]any{"deerflow_adk_history_sha256": fmt.Sprintf("%x", h.Sum(nil))}
-	messages, err := json.Marshal([]*schema.Message{m})
+	messages, err := json.Marshal([]roleMessage{{
+		Role: "assistant", Content: secrets.MaskOutput(answer.String()),
+		Extra: map[string]any{"deerflow_adk_history_sha256": fmt.Sprintf("%x", h.Sum(nil))},
+	}})
 	return prefix, messages, err
 }
 
@@ -119,12 +148,22 @@ func copyADKBackgroundRoleTx(ctx context.Context, tx *sql.Tx, b background.Bindi
 		return nil
 	}
 	role := target.Role.Context
-	if target.Host.RoleID() != b.RoleID() || b.RoleID() != role.Invocation.ID || role.Invocation.RootID != b.RootBudgetID ||
+	if b.RoleID() != role.Invocation.ID || role.Invocation.RootID != b.RootBudgetID ||
 		role.SessionID != target.Host.ChildSessionID || role.RunID != target.Host.TaskID || b.ContinuationOf != role.RunID || b.ChildSessionID == role.SessionID {
 		return harness.ErrTaskOriginConflict
 	}
 	if err = checkRunEngineTx(ctx, tx, b.ChildSessionID, b.TaskID); err != nil {
 		return err
+	}
+	if target.Host.RoleID() != b.RoleID() {
+		allowed, err := agents.IsDescendant(ctx, tx, b.RootBudgetID, target.Host.RoleID(), b.RoleID())
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return harness.ErrTaskOriginConflict
+		}
+		src.NativeSessionID = agents.PrivateSessionID(src.NativeSessionID, b.RoleID())
 	}
 	prefix, messages, err := adkRolePrefixTx(ctx, tx, target.Host, src)
 	if err != nil {

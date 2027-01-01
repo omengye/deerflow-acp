@@ -9,10 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/opencli"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
@@ -24,7 +22,7 @@ type opencliInput struct {
 	Arguments   []string `json:"arguments,omitempty" jsonschema:"description=Literal CLI arguments; never provide a shell command string"`
 }
 
-func OpenCLITool(backend harness.CommandBackend, plan opencli.Launcher, sites []string) (tool.InvokableTool, error) {
+func OpenCLITool(backend harness.CommandBackend, plan opencli.Launcher, sites []string) (hosttool.TextTool, error) {
 	if backend == nil {
 		return nil, errors.New("OpenCLI command backend is required")
 	}
@@ -35,13 +33,13 @@ func OpenCLITool(backend harness.CommandBackend, plan opencli.Launcher, sites []
 	return &opencliTool{Native: toolidentity.Builtin("host_opencli"), info: info, backend: backend, plan: plan, sites: slices.Clone(sites)}, nil
 }
 
-func openCLIToolInfo(sites []string) (*schema.ToolInfo, error) {
-	return utils.GoStruct2ToolInfo[opencliInput]("host_opencli", "Run a host-installed OpenCLI command. Allowed adapter sites: "+strings.Join(sites, ", ")+". Discover commands with {command:'list'} or {site:'twitter',command:'help'}; use help with arguments:['search'] for one adapter command's options. Omit site for list/help/doctor/version. Only adapter execution and list request JSON by default; help/version/doctor use their native output. Browser adapters require the user's OpenCLI browser bridge. Returns bounded stdout/stderr, exit_code, state, truncation flags and termination confirmation. Execution can have side effects and requires the session's tool approval policy.")
+func openCLIToolInfo(sites []string) (*hosttool.Spec, error) {
+	return hosttool.Describe[opencliInput]("host_opencli", "Run a host-installed OpenCLI command. Allowed adapter sites: "+strings.Join(sites, ", ")+". Discover commands with {command:'list'} or {site:'twitter',command:'help'}; use help with arguments:['search'] for one adapter command's options. Omit site for list/help/doctor/version. Only adapter execution and list request JSON by default; help/version/doctor use their native output. Browser adapters require the user's OpenCLI browser bridge. Returns bounded stdout/stderr, exit_code, state, truncation flags and termination confirmation. Execution can have side effects and requires the session's tool approval policy.")
 }
 
 // Optional host setup failures belong to a tool result, not agent assembly.
 // Keep the exact tool schema and approval boundary while certifying no effects.
-func UnavailableOpenCLITool(cause error, sites []string) (tool.InvokableTool, error) {
+func UnavailableOpenCLITool(cause error, sites []string) (hosttool.TextTool, error) {
 	if cause == nil {
 		return nil, errors.New("OpenCLI unavailability reason is required")
 	}
@@ -54,15 +52,15 @@ func UnavailableOpenCLITool(cause error, sites []string) (tool.InvokableTool, er
 
 type unavailableOpenCLITool struct {
 	toolidentity.Native
-	info  *schema.ToolInfo
+	info  *hosttool.Spec
 	cause error
 }
 
-func (t *unavailableOpenCLITool) Info(context.Context) (*schema.ToolInfo, error) {
+func (t *unavailableOpenCLITool) Info(context.Context) (*hosttool.Spec, error) {
 	return t.info, nil
 }
 
-func (t *unavailableOpenCLITool) InvokableRun(ctx context.Context, _ string, _ ...tool.Option) (string, error) {
+func (t *unavailableOpenCLITool) Run(ctx context.Context, _ string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}
@@ -71,14 +69,14 @@ func (t *unavailableOpenCLITool) InvokableRun(ctx context.Context, _ string, _ .
 
 type opencliTool struct {
 	toolidentity.Native
-	info    *schema.ToolInfo
+	info    *hosttool.Spec
 	backend harness.CommandBackend
 	plan    opencli.Launcher
 	sites   []string
 }
 
-func (t *opencliTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
-func (t *opencliTool) InvokableRun(ctx context.Context, raw string, _ ...tool.Option) (string, error) {
+func (t *opencliTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
+func (t *opencliTool) Run(ctx context.Context, raw string) (string, error) {
 	if len(raw) > 64<<10 {
 		return "", harness.MarkToolNotExecuted(errors.New("OpenCLI input exceeds 64 KiB"))
 	}

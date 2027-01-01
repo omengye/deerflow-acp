@@ -9,15 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/adk"
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func submitADKFixture(t *testing.T, s *Service) string {
 	t.Helper()
-	input := &adk.AgentInput{Messages: []*schema.Message{schema.UserMessage("work")}}
+	input := TextInput("work")
 	task, err := s.SubmitNativeSubagent(t.Context(), actor("parent"), submission("parent", "adk").Binding, input, "adk fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +76,7 @@ func TestADKCheckpointApprovalAndCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := submitADKFixture(t, current)
-	if err := current.manager.Execute(ctx, id); err != nil {
+	if err := current.executeTask(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	wait, err := current.tasks.Get(ctx, id)
@@ -110,7 +108,7 @@ func TestADKCheckpointApprovalAndCompletion(t *testing.T) {
 	if _, err = current.ResolveApproval(ctx, actor("parent"), id, decision); !errors.Is(err, bt.ErrVersionConflict) {
 		t.Fatal("replayed grant", err)
 	}
-	if err = current.manager.Execute(ctx, id); err != nil {
+	if err = current.executeTask(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	done, err := current.tasks.Get(ctx, id)
@@ -158,7 +156,7 @@ func TestADKManagerControls(t *testing.T) {
 			s, _ := newFixture(t, func(c *Config) { c.AgentNames = []string{"fixture-v1"}; c.Attempts = factory })
 			id := submitADKFixture(t, s)
 			done := make(chan error, 1)
-			go func() { done <- s.manager.Execute(ctx, id) }()
+			go func() { done <- s.executeTask(ctx, id) }()
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -228,7 +226,7 @@ func TestADKRejectsInvalidAttemptOrRevokedLeaseBeforeWork(t *testing.T) {
 			} else {
 				id = submitADKFixture(t, s)
 			}
-			if err := s.manager.Execute(t.Context(), id); err != nil {
+			if err := s.executeTask(t.Context(), id); err != nil {
 				t.Fatal(err)
 			}
 			task, err := s.tasks.Get(t.Context(), id)

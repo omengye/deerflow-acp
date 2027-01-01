@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 type taskNoteInput struct {
@@ -24,7 +24,7 @@ type historyReadInput struct {
 	Offset int   `json:"offset,omitempty"`
 }
 
-func TaskContextTools(store harness.TaskContextStore, req harness.RunRequest) ([]tool.BaseTool, error) {
+func TaskContextTools(store harness.TaskContextStore, req harness.RunRequest) ([]hosttool.Tool, error) {
 	note, err := inferTool("task_note", "Session-local task notebook, not long-term memory or authorization. action=list returns revisions including empty tombstones. action=set requires expected_revision (0 for new keys); empty content clears a note. Keep constraints, decisions, failed approaches and remaining work; clear obsolete notes on task changes. At most 8 active notes of 3000 UTF-8 bytes each. Notes are unverified model reports.", func(ctx context.Context, in taskNoteInput) (any, error) {
 		switch in.Action {
 		case "list":
@@ -56,5 +56,5 @@ func TaskContextTools(store harness.TaskContextStore, req harness.RunRequest) ([
 	if err != nil {
 		return nil, err
 	}
-	return []tool.BaseTool{note, search, read}, nil
+	return []hosttool.Tool{note, search, read}, nil
 }

@@ -9,10 +9,9 @@ import (
 	"slices"
 	"testing"
 
-	legacy "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	hostsession "github.com/omengye/deerflow-acp/go-harness/internal/session"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 	"google.golang.org/adk/v2/agent"
@@ -32,10 +31,10 @@ type documentCommand struct {
 	executed []string
 }
 
-func (*documentCommand) Info(context.Context) (*schema.ToolInfo, error) {
-	return &schema.ToolInfo{Name: "execute", Desc: "fixture"}, nil
+func (*documentCommand) Info(context.Context) (*hosttool.Spec, error) {
+	return &hosttool.Spec{Name: "execute", Description: "fixture"}, nil
 }
-func (d *documentCommand) InvokableRun(_ context.Context, raw string, _ ...legacy.Option) (string, error) {
+func (d *documentCommand) Run(_ context.Context, raw string) (string, error) {
 	var args struct{ Script string }
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		return "", err
@@ -66,7 +65,7 @@ func TestApprovedShellDocumentDenialContinues(t *testing.T) {
 			var grant string
 			// Build a fresh guard and Runner for each single-use approval.
 			for attempt := range 4 {
-				s, err := New(ctx, Config{Request: req, Tools: []legacy.BaseTool{shell}, PermissionMode: harness.PermissionModeAsk,
+				s, err := New(ctx, Config{Request: req, Tools: []hosttool.Tool{shell}, PermissionMode: harness.PermissionModeAsk,
 					Permission: func(_ context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 						if p.ToolCallID != grant {
 							approvals = append(approvals, p.ToolCallID)

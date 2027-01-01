@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
-func realLedgerFixture(t *testing.T, limits harness.BudgetLimits, clock func() time.Time, executor bt.Executor) (*Service, *budget.Ledger, *LedgerAdapter) {
+func realLedgerFixture(t *testing.T, limits harness.BudgetLimits, clock func() time.Time, executor Handler) (*Service, *budget.Ledger, *LedgerAdapter) {
 	t.Helper()
 	var service *Service
 	var ledger *budget.Ledger
@@ -39,7 +39,7 @@ func realLedgerFixture(t *testing.T, limits harness.BudgetLimits, clock func() t
 		}
 		c.Budgets = adapter
 		if executor != nil {
-			c.AdditionalExecutors = []bt.Executor{executor}
+			c.AdditionalExecutors = []Handler{executor}
 		}
 	})
 	return service, ledger, adapter
@@ -98,7 +98,7 @@ func TestLedgerAdapterSettlesBeforeNativeOutcome(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var s *Service
 			var ledger *budget.Ledger
-			executor := &fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+			executor := &fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ *workerIO) (*outcome, error) {
 				scope, ok := ScopeFromContext(ctx)
 				if !ok {
 					return nil, budget.ErrScope
@@ -114,12 +114,12 @@ func TestLedgerAdapterSettlesBeforeNativeOutcome(t *testing.T) {
 					if _, err = ledger.Settle(ctx, grant, budget.Settlement{Complete: true, Usage: harness.Usage{TotalTokens: 12}}); err != nil {
 						return nil, err
 					}
-					return &bt.ExecutionResult{Status: bt.StatusCompleted}, nil
+					return &outcome{Status: bt.StatusCompleted}, nil
 				}
 				if err = s.CheckpointsForAttempt().Set(ctx, task.Spec.ID+"/checkpoint", []byte("unsafe-new")); err != nil {
 					return nil, err
 				}
-				return &bt.ExecutionResult{Status: bt.StatusWaitingInput, Checkpoint: []byte("new-metadata")}, nil
+				return &outcome{Status: bt.StatusWaitingInput, Checkpoint: []byte("new-metadata")}, nil
 			}}
 			s, ledger, _ = realLedgerFixture(t, harness.BudgetLimits{MaxTokens: 100}, nil, executor)
 			task := submitFixture(t, s, submission("parent", "task"))
@@ -127,7 +127,7 @@ func TestLedgerAdapterSettlesBeforeNativeOutcome(t *testing.T) {
 			if err := s.store.Set(ctx, task.ID+"/checkpoint", []byte("prior-safe")); err != nil {
 				t.Fatal(err)
 			}
-			err := s.manager.Execute(ctx, task.ID)
+			err := s.executeTask(ctx, task.ID)
 			if settle && err != nil {
 				t.Fatal(err)
 			}
@@ -177,7 +177,7 @@ func TestNativeHeartbeatAndBudgetClockCommitTogetherThroughCleanup(t *testing.T)
 	if _, err := s.store.DB().Exec("CREATE TRIGGER fixture_native_heartbeat_fault BEFORE UPDATE ON eino_background_tasks BEGIN SELECT RAISE(ABORT,'native heartbeat fault'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.tasks.Heartbeat(ctx, &bt.HeartbeatRequest{TaskID: task.ID, ExpectedVersion: native.Version}); err == nil {
+	if _, err := s.tasks.Heartbeat(ctx, &bt.Revision{TaskID: task.ID, ExpectedVersion: native.Version}); err == nil {
 		t.Fatal("wanted native heartbeat fault")
 	}
 	var lease, elapsed int64
@@ -193,7 +193,7 @@ func TestNativeHeartbeatAndBudgetClockCommitTogetherThroughCleanup(t *testing.T)
 	if _, err := s.store.DB().Exec("DROP TRIGGER fixture_native_heartbeat_fault"); err != nil {
 		t.Fatal(err)
 	}
-	renewed, err := s.tasks.Heartbeat(ctx, &bt.HeartbeatRequest{TaskID: task.ID, ExpectedVersion: native.Version})
+	renewed, err := s.tasks.Heartbeat(ctx, &bt.Revision{TaskID: task.ID, ExpectedVersion: native.Version})
 	if err != nil {
 		t.Fatalf("quota exhaustion rolled back heartbeat: %v", err)
 	}
@@ -213,14 +213,14 @@ func TestNativeHeartbeatAndBudgetClockCommitTogetherThroughCleanup(t *testing.T)
 		t.Fatalf("cancel allowed new effects: %v", err)
 	}
 	nanos.Add(int64(15 * time.Second))
-	if _, err = s.tasks.Heartbeat(ctx, &bt.HeartbeatRequest{TaskID: task.ID, ExpectedVersion: current.Version}); !errors.Is(err, bt.ErrLeaseLost) {
+	if _, err = s.tasks.Heartbeat(ctx, &bt.Revision{TaskID: task.ID, ExpectedVersion: current.Version}); !errors.Is(err, bt.ErrLeaseLost) {
 		t.Fatalf("native heartbeat after cancel must retain upstream semantics: %v", err)
 	}
 	state.mu.Lock()
 	state.ready = true
 	state.joined = true
 	state.mu.Unlock()
-	if _, err = s.tasks.AckCancel(ctx, &bt.AckCancelRequest{TaskID: task.ID, ExpectedVersion: current.Version, Reason: "stop"}); err != nil {
+	if _, err = s.tasks.AckCancel(ctx, &bt.Cancellation{TaskID: task.ID, ExpectedVersion: current.Version, Reason: "stop"}); err != nil {
 		t.Fatal(err)
 	}
 	nanos.Add(int64(time.Hour))
@@ -241,10 +241,10 @@ func TestBudgetMonitorStopsBlockedFactoryAndExecutor(t *testing.T) {
 	for _, phase := range []string{"factory", "executor"} {
 		t.Run(phase, func(t *testing.T) {
 			var entered, joined atomic.Bool
-			executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+			executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, _ *workerIO) (*outcome, error) {
 				entered.Store(true)
 				<-ctx.Done()
-				return &bt.ExecutionResult{Status: bt.StatusCompleted}, nil
+				return &outcome{Status: bt.StatusCompleted}, nil
 			}}
 			s, ledger, _ := realLedgerFixture(t, harness.BudgetLimits{Timeout: 40 * time.Millisecond}, nil, executor)
 			s.config.Attempts = &fixtureFactory{open: func(ctx context.Context, _ TaskScope) (*Attempt, error) {
@@ -256,7 +256,7 @@ func TestBudgetMonitorStopsBlockedFactoryAndExecutor(t *testing.T) {
 			}}
 			task := submitFixture(t, s, submission("parent", "blocked"))
 			done := make(chan error, 1)
-			go func() { done <- s.manager.Execute(context.Background(), task.ID) }()
+			go func() { done <- s.executeTask(context.Background(), task.ID) }()
 			select {
 			case err := <-done:
 				if err != nil {
@@ -293,14 +293,14 @@ func (failingMonitor) CheckAttemptBudget(context.Context, TaskScope) error {
 }
 
 func TestBudgetMonitorPreservesPersistenceFailureWhenExecutorSwallowsCancel(t *testing.T) {
-	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+	executor := &fixtureExecutor{run: func(ctx context.Context, _ *bt.Task, _ *workerIO) (*outcome, error) {
 		<-ctx.Done()
-		return &bt.ExecutionResult{Status: bt.StatusCompleted}, nil
+		return &outcome{Status: bt.StatusCompleted}, nil
 	}}
 	s, _, adapter := realLedgerFixture(t, harness.BudgetLimits{}, nil, executor)
 	s.config.Budgets = failingMonitor{BudgetLedger: adapter, HeartbeatBudgetLedger: adapter}
 	task := submitFixture(t, s, submission("parent", "blocked"))
-	if err := s.manager.Execute(context.Background(), task.ID); err != nil {
+	if err := s.executeTask(context.Background(), task.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Get(context.Background(), actor("parent"), task.ID)
@@ -332,7 +332,7 @@ func TestJoinedUncommittedAttemptLeaseExpiryDoesNotLivelock(t *testing.T) {
 			var s *Service
 			var ledger *budget.Ledger
 			var runs atomic.Int32
-			base := &fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ bt.ExecutionRuntime) (*bt.ExecutionResult, error) {
+			base := &fixtureExecutor{run: func(ctx context.Context, task *bt.Task, _ *workerIO) (*outcome, error) {
 				runs.Add(1)
 				scope, ok := ScopeFromContext(ctx)
 				if !ok {
@@ -356,7 +356,7 @@ func TestJoinedUncommittedAttemptLeaseExpiryDoesNotLivelock(t *testing.T) {
 			if err := s.store.Set(ctx, task.ID+"/checkpoint", []byte("prior-safe")); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.manager.Execute(ctx, task.ID); !errors.Is(err, budget.ErrUnknown) {
+			if err := s.executeTask(ctx, task.ID); !errors.Is(err, budget.ErrUnknown) {
 				t.Fatalf("expected unsettled commit failure, got %v", err)
 			}
 			if _, err := s.store.DB().Exec("UPDATE eino_background_tasks SET lease_expires_at=1 WHERE id=?", task.ID); err != nil {
@@ -381,7 +381,7 @@ func TestJoinedUncommittedAttemptLeaseExpiryDoesNotLivelock(t *testing.T) {
 				t.Fatal("expired attempt retained child lease")
 			}
 			if tc.policy == bt.LeaseExpiryRetry {
-				if err := s.manager.Execute(ctx, task.ID); err != nil {
+				if err := s.executeTask(ctx, task.ID); err != nil {
 					t.Fatalf("retry execute commit failed: %v", err)
 				}
 				if runs.Load() != 1 {

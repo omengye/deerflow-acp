@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
@@ -140,7 +140,7 @@ func runDrainFixture(t *testing.T, requireConfirmation bool) {
 	s, _ = newFixture(t, func(c *Config) { c.AgentNames = []string{"fixture-v1"}; c.Attempts = factory })
 	id := submitADKFixture(t, s)
 	done := make(chan error, 1)
-	go func() { done <- s.manager.Execute(ctx, id) }()
+	go func() { done <- s.executeTask(ctx, id) }()
 	select {
 	case <-started:
 	case err := <-done:
@@ -201,7 +201,7 @@ func TestADKDrainPreflightRechecksLeaseAfterOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		e := &managedExecutor{service: s}
-		if result, err := e.executeADK(ctx, task, &controlRuntimeFixture{}, v); !errors.Is(err, bt.ErrLeaseLost) || result != nil {
+		if result, err := e.executeADK(ctx, task, &workerIO{}, v); !errors.Is(err, bt.ErrLeaseLost) || result != nil {
 			t.Fatal("stale lease", result, err)
 		}
 	}
@@ -225,7 +225,7 @@ func TestADKDrainNormalReturnClosesEffectsBeforeCleanup(t *testing.T) {
 		}}
 		s, _ = newFixture(t, func(c *Config) { c.AgentNames = []string{"fixture-v1"}; c.Attempts = factory })
 		id := submitADKFixture(t, s)
-		if err := s.manager.Execute(t.Context(), id); err != nil {
+		if err := s.executeTask(t.Context(), id); err != nil {
 			t.Fatal(err)
 		}
 		if len(fenced) != 1 || !<-fenced {

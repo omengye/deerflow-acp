@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // FailWaitingTaskTx terminates an idle dependency wait without starting another

@@ -14,9 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/hosttools"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
@@ -343,13 +344,42 @@ func TestExtensionFactoryRestoresPinnedSkillAndRejectsChangedResources(t *testin
 		t.Fatal(err)
 	}
 	defer first.Cleanup()
-	filtered, err := extensionFactory(Config{Skills: cfg.Skills, ToolPolicy: harness.ToolPolicy{Denylist: []string{"skill"}}}, manager, registry, nil)(context.Background(), req, nil)
+	skillLoaders := func(ext einoengine.RunExtensions, policy harness.ToolPolicy) int {
+		t.Helper()
+		set, err := hosttools.New(context.Background(), hosttools.Config{Request: req, Tools: ext.Tools, Policy: policy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tools := set.Tools
+		for _, group := range set.Toolsets {
+			items, err := group.Tools(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools = append(tools, items...)
+		}
+		count := 0
+		for _, tool := range tools {
+			switch tool.Name() {
+			case "skill":
+				count++
+			case "load_skill", "load_skill_resource", "list_skills":
+				t.Fatalf("unguarded skill tool exposed: %s", tool.Name())
+			}
+		}
+		return count
+	}
+	if skillLoaders(first, cfg.ToolPolicy) != 1 {
+		t.Fatal("pinned skill loader missing")
+	}
+	denied := harness.ToolPolicy{Denylist: []string{"skill"}}
+	filtered, err := extensionFactory(Config{Skills: cfg.Skills, ToolPolicy: denied}, manager, registry, nil)(context.Background(), req, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer filtered.Cleanup()
-	if len(filtered.Handlers) != 0 {
-		t.Fatal("host-denied skill middleware still injected its native tool")
+	if skillLoaders(filtered, denied) != 0 {
+		t.Fatal("host-denied skill loader still exposed")
 	}
 	if err = os.WriteFile(filepath.Join(cfg.Skills.Sources[0].Root, "research", "guide.txt"), []byte("NEW_REFERENCE"), 0600); err != nil {
 		t.Fatal(err)
@@ -372,7 +402,7 @@ func TestExtensionFactoryRestoresPinnedSkillAndRejectsChangedResources(t *testin
 		for _, x := range ext.Tools {
 			info, _ := x.Info(context.Background())
 			if info.Name == "read_skill_file" {
-				out, err := x.(tool.InvokableTool).InvokableRun(context.Background(), `{"skill":"research","path":"guide.txt"}`)
+				out, err := x.(hosttool.TextTool).Run(context.Background(), `{"skill":"research","path":"guide.txt"}`)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -390,7 +420,7 @@ func TestExtensionFactoryRestoresPinnedSkillAndRejectsChangedResources(t *testin
 		t.Fatal(err)
 	}
 	defer next.Cleanup()
-	if len(next.Handlers) != 0 {
+	if skillLoaders(next, cfg.ToolPolicy) != 0 {
 		t.Fatal("disabled skill appears in new run")
 	}
 	req.Session.CWD = t.TempDir()

@@ -8,9 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
-	ds "github.com/cloudwego/eino/adk/backgroundtask/subagent"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type adkStageKey struct{}
@@ -36,7 +35,7 @@ func StageADKCheckpoint(ctx context.Context, data []byte, targets []string) erro
 	writer, _ := ctx.Value(adkStageKey{}).(adkWriter)
 	v, _ := ctx.Value(attemptContextKey{}).(*attemptContext)
 	scope, ok := ScopeFromContext(ctx)
-	if writer.service == nil || !ok || writer.state != v.state || scope.Binding.ExecutorKey != ds.ExecutorKey || scope.Binding.TaskID == "" {
+	if writer.service == nil || !ok || writer.state != v.state || scope.Binding.ExecutorKey != subagentKey || scope.Binding.TaskID == "" {
 		return harness.ErrPermissionDenied
 	}
 	if data == nil && len(targets) != 0 || data != nil && len(data) == 0 || !validTargets(targets) {
@@ -90,7 +89,7 @@ func nextADKSequence(task *bt.Task) (int64, error) {
 	return old.Sequence + 1, nil
 }
 
-func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime bt.ExecutionRuntime, v *attemptContext) (*bt.ExecutionResult, error) {
+func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime *workerIO, v *attemptContext) (*outcome, error) {
 	attempt := *v.attempt
 	var draining atomic.Bool
 	work, cancel := context.WithCancel(context.WithValue(ctx, adkStageKey{}, adkWriter{e.service, v.state, &draining}))
@@ -172,12 +171,12 @@ func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime
 		if control.Reason == "" {
 			control.Reason = "task was canceled"
 		}
-		return &bt.ExecutionResult{Status: bt.StatusCanceled, Error: control.Reason}, nil
+		return &outcome{Status: bt.StatusCanceled, Error: control.Reason}, nil
 	case bt.ControlTimeout:
 		if control.Reason == "" {
 			control.Reason = "background task timed out"
 		}
-		return &bt.ExecutionResult{Status: bt.StatusFailed, Error: control.Reason}, nil
+		return &outcome{Status: bt.StatusFailed, Error: control.Reason}, nil
 	case bt.ControlDrain:
 		if len(write.Data) == 0 || sequence == 0 {
 			return nil, bt.ErrDrainCheckpointUnavailable
@@ -190,7 +189,7 @@ func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime
 			return nil, work.Err()
 		}
 		if len(write.Data) == 0 {
-			return &bt.ExecutionResult{Status: bt.StatusCompleted, Data: []byte(text)}, nil
+			return &outcome{Status: bt.StatusCompleted, Data: []byte(text)}, nil
 		}
 	default:
 		return nil, harness.ErrExecutionConflict
@@ -206,5 +205,5 @@ func (e *managedExecutor) executeADK(ctx context.Context, task *bt.Task, runtime
 	if err != nil {
 		return nil, err
 	}
-	return &bt.ExecutionResult{Status: status, Checkpoint: data}, nil
+	return &outcome{Status: status, Checkpoint: data}, nil
 }

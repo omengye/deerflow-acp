@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // TransitionTx runs in the native task transaction after checkpoint promotion
@@ -123,7 +123,10 @@ func (s *BackgroundInteractionStore) TransitionTx(ctx context.Context, tx *sql.T
 		if m.EventCursor, err = executionEventCursor(ctx, tx, scope.Binding.ChildSessionID); err != nil {
 			return err
 		}
-		if m.ReceiptFrontier, err = executionReceiptFrontier(ctx, tx, scope.Binding.ChildSessionID, scope.Binding.TaskID); err != nil {
+		if m.Waits, err = stagedWorkerWaits(ctx, tx, scope); err != nil {
+			return err
+		}
+		if m.ReceiptFrontier, err = backgroundDelegationFrontier(ctx, tx, scope.Binding, m.Interrupts, m.Waits...); err != nil {
 			return err
 		}
 		data, err := json.Marshal(m)
@@ -146,6 +149,9 @@ func (s *BackgroundInteractionStore) TransitionTx(ctx context.Context, tx *sql.T
 		return err
 	}
 	if after.Status == bt.StatusCompleted || after.Status == bt.StatusFailed || after.Status == bt.StatusCanceled {
+		if err := discardRoleSessionsTx(ctx, tx, scope.Binding.TaskID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE harness_background_wait_manifests SET state='closed' WHERE task_id=?`, scope.Binding.TaskID); err != nil {
 			return err
 		}

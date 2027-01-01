@@ -27,44 +27,44 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // taskStoreConfig configures TaskStore conformance. New returns an isolated
 // provider for each subtest. ExpireActiveAttempt must wait for or advance the
 // provider until the supplied running attempt's lease has expired.
 type taskStoreConfig struct {
-	New                 func(testing.TB) backgroundtask.TaskStore
-	ExpireActiveAttempt func(testing.TB, backgroundtask.TaskStore, *backgroundtask.Task)
+	New                 func(testing.TB) *TaskStore
+	ExpireActiveAttempt func(testing.TB, *TaskStore, *bt.Task)
 }
 
 // taskEventStoreConfig configures TaskEventStore conformance. New returns
 // lifecycle and event capabilities sharing one task namespace.
 type taskEventStoreConfig struct {
-	New func(testing.TB) (backgroundtask.TaskStore, backgroundtask.TaskEventStore)
+	New func(testing.TB) (*TaskStore, *TaskStore)
 }
 
 // notificationOutboxConfig configures NotificationOutbox conformance. New
 // returns lifecycle and outbox capabilities sharing one task namespace.
 // ExpireLease must wait for or advance the provider past the requested lease.
 type notificationOutboxConfig struct {
-	New         func(testing.TB) (backgroundtask.TaskStore, backgroundtask.NotificationOutbox)
-	ExpireLease func(testing.TB, backgroundtask.NotificationOutbox, time.Duration)
+	New         func(testing.TB) (*TaskStore, *TaskStore)
+	ExpireLease func(testing.TB, *TaskStore, time.Duration)
 }
 
 // notificationWriterConfig configures NotificationWriter conformance. New
 // returns lifecycle and outbox capabilities sharing one task namespace; the
-// returned TaskStore must also implement backgroundtask.NotificationWriter.
+// task and outbox operations share the same transactional provider.
 type notificationWriterConfig struct {
-	ExpireLease func(testing.TB, backgroundtask.NotificationOutbox, time.Duration)
+	ExpireLease func(testing.TB, *TaskStore, time.Duration)
 	New         func(testing.TB) (
-		backgroundtask.TaskStore,
-		backgroundtask.NotificationOutbox,
+		*TaskStore,
+		*TaskStore,
 	)
 	ExpireActiveAttempt func(
 		testing.TB,
-		backgroundtask.TaskStore,
-		*backgroundtask.Task,
+		*TaskStore,
+		*bt.Task,
 	)
 }
 
@@ -85,29 +85,29 @@ func runTaskStoreConformance(t *testing.T, config taskStoreConfig) {
 
 	t.Run("transitions_and_cas", func(t *testing.T) {
 		store := config.New(t)
-		started := createAndStart(t, store, "transitions", backgroundtask.LeaseExpiryRetry)
-		_, err := store.Heartbeat(context.Background(), &backgroundtask.HeartbeatRequest{
+		started := createAndStart(t, store, "transitions", bt.LeaseExpiryRetry)
+		_, err := store.Heartbeat(context.Background(), &bt.Revision{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version - 1,
 		})
-		require.ErrorIs(t, err, backgroundtask.ErrVersionConflict)
-		heartbeat, err := store.Heartbeat(context.Background(), &backgroundtask.HeartbeatRequest{
+		require.ErrorIs(t, err, bt.ErrVersionConflict)
+		heartbeat, err := store.Heartbeat(context.Background(), &bt.Revision{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 		})
 		require.NoError(t, err)
-		completed, err := store.Complete(context.Background(), &backgroundtask.CompleteTaskRequest{
+		completed, err := store.Complete(context.Background(), &bt.Completion{
 			TaskID: heartbeat.Spec.ID, ExpectedVersion: heartbeat.Version, Data: []byte("done"),
 		})
 		require.NoError(t, err)
-		require.Equal(t, backgroundtask.StatusCompleted, completed.Status)
+		require.Equal(t, bt.StatusCompleted, completed.Status)
 		require.Equal(t, "done", string(completed.ResultData))
 		require.NotNil(t, completed.DoneAt)
-		_, err = store.Fail(context.Background(), &backgroundtask.FailTaskRequest{
+		_, err = store.Fail(context.Background(), &bt.Failure{
 			TaskID: completed.Spec.ID, ExpectedVersion: completed.Version, Error: "late",
 		})
 		require.Error(t, err)
 		require.True(t,
-			errors.Is(err, backgroundtask.ErrAlreadyTerminal) ||
-				errors.Is(err, backgroundtask.ErrLeaseLost),
+			errors.Is(err, bt.ErrAlreadyTerminal) ||
+				errors.Is(err, bt.ErrLeaseLost),
 		)
 	})
 
@@ -117,40 +117,40 @@ func runTaskStoreConformance(t *testing.T, config taskStoreConfig) {
 			t,
 			store,
 			"running-checkpoint",
-			backgroundtask.LeaseExpiryRetry,
+			bt.LeaseExpiryRetry,
 		)
 		checkpoint := []byte("recovery")
 		saved, err := store.CommitStart(
 			context.Background(),
-			&backgroundtask.CommitStartRequest{
+			&bt.Checkpoint{
 				TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 				Checkpoint: checkpoint,
 			},
 		)
 		require.NoError(t, err)
 		checkpoint[0] = 'X'
-		require.Equal(t, backgroundtask.StatusRunning, saved.Status)
+		require.Equal(t, bt.StatusRunning, saved.Status)
 		require.Equal(t, started.Version+1, saved.Version)
 		require.Equal(t, "recovery", string(saved.Checkpoint))
 		_, err = store.CommitStart(
 			context.Background(),
-			&backgroundtask.CommitStartRequest{
+			&bt.Checkpoint{
 				TaskID: saved.Spec.ID, ExpectedVersion: started.Version,
 				Checkpoint: []byte("stale"),
 			},
 		)
-		require.ErrorIs(t, err, backgroundtask.ErrVersionConflict)
+		require.ErrorIs(t, err, bt.ErrVersionConflict)
 		_, err = store.CommitStart(
 			context.Background(),
-			&backgroundtask.CommitStartRequest{
+			&bt.Checkpoint{
 				TaskID: saved.Spec.ID, ExpectedVersion: saved.Version,
 				Checkpoint: []byte("duplicate"),
 			},
 		)
-		require.ErrorIs(t, err, backgroundtask.ErrIllegalTransition)
+		require.ErrorIs(t, err, bt.ErrIllegalTransition)
 		yielded, err := store.Yield(
 			context.Background(),
-			&backgroundtask.YieldTaskRequest{
+			&bt.Checkpoint{
 				TaskID: saved.Spec.ID, ExpectedVersion: saved.Version,
 			},
 		)
@@ -160,86 +160,86 @@ func runTaskStoreConformance(t *testing.T, config taskStoreConfig) {
 
 	t.Run("waiting_resume_suspend_release_and_yield", func(t *testing.T) {
 		store := config.New(t)
-		started := createAndStart(t, store, "waiting", backgroundtask.LeaseExpiryRetry)
-		waiting, err := store.WaitInput(context.Background(), &backgroundtask.WaitInputTaskRequest{
+		started := createAndStart(t, store, "waiting", bt.LeaseExpiryRetry)
+		waiting, err := store.WaitInput(context.Background(), &bt.Checkpoint{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version, Checkpoint: []byte("cp"),
 		})
 		require.NoError(t, err)
-		resumed, err := store.Resume(context.Background(), &backgroundtask.ResumeRequest{
+		resumed, err := store.Resume(context.Background(), &bt.Resume{
 			TaskID: waiting.Spec.ID, ExpectedVersion: waiting.Version, Data: []byte("input"),
 		})
 		require.NoError(t, err)
-		require.Equal(t, backgroundtask.StatusPending, resumed.Status)
+		require.Equal(t, bt.StatusPending, resumed.Status)
 		require.Equal(t, "input", string(resumed.PendingResume))
-		started, err = store.Start(context.Background(), &backgroundtask.StartTaskRequest{
+		started, err = store.Start(context.Background(), &bt.Revision{
 			TaskID: resumed.Spec.ID, ExpectedVersion: resumed.Version,
 		})
 		require.NoError(t, err)
-		yielded, err := store.Yield(context.Background(), &backgroundtask.YieldTaskRequest{
+		yielded, err := store.Yield(context.Background(), &bt.Checkpoint{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 		})
 		require.NoError(t, err)
 		require.Equal(t, "input", string(yielded.PendingResume))
-		started, err = store.Start(context.Background(), &backgroundtask.StartTaskRequest{
+		started, err = store.Start(context.Background(), &bt.Revision{
 			TaskID: yielded.Spec.ID, ExpectedVersion: yielded.Version,
 		})
 		require.NoError(t, err)
-		suspended, err := store.Suspend(context.Background(), &backgroundtask.SuspendTaskRequest{
+		suspended, err := store.Suspend(context.Background(), &bt.Checkpoint{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version, Checkpoint: []byte("safe"),
 		})
 		require.NoError(t, err)
-		released, err := store.ReleaseSuspension(context.Background(), &backgroundtask.ReleaseSuspensionRequest{
+		released, err := store.ReleaseSuspension(context.Background(), &bt.Release{
 			TaskID: suspended.Spec.ID, ExpectedVersion: suspended.Version,
 		})
 		require.NoError(t, err)
-		started, err = store.Start(context.Background(), &backgroundtask.StartTaskRequest{
+		started, err = store.Start(context.Background(), &bt.Revision{
 			TaskID: released.Spec.ID, ExpectedVersion: released.Version,
 		})
 		require.NoError(t, err)
-		yielded, err = store.Yield(context.Background(), &backgroundtask.YieldTaskRequest{
+		yielded, err = store.Yield(context.Background(), &bt.Checkpoint{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 		})
 		require.NoError(t, err)
-		require.Equal(t, backgroundtask.StatusPending, yielded.Status)
+		require.Equal(t, bt.StatusPending, yielded.Status)
 		require.Equal(t, "safe", string(yielded.Checkpoint))
 	})
 
 	t.Run("cancellation_is_first_write_and_fences", func(t *testing.T) {
 		store := config.New(t)
-		started := createAndStart(t, store, "cancel", backgroundtask.LeaseExpiryRetry)
-		requested, err := store.RequestCancel(context.Background(), &backgroundtask.RequestCancelRequest{
+		started := createAndStart(t, store, "cancel", bt.LeaseExpiryRetry)
+		requested, err := store.RequestCancel(context.Background(), &bt.Cancellation{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version, Reason: "first",
 		})
 		require.NoError(t, err)
-		repeated, err := store.RequestCancel(context.Background(), &backgroundtask.RequestCancelRequest{
+		repeated, err := store.RequestCancel(context.Background(), &bt.Cancellation{
 			TaskID: requested.Spec.ID, ExpectedVersion: requested.Version, Reason: "second",
 		})
 		require.NoError(t, err)
 		require.Equal(t, "first", repeated.CancelReason)
-		_, err = store.Complete(context.Background(), &backgroundtask.CompleteTaskRequest{
+		_, err = store.Complete(context.Background(), &bt.Completion{
 			TaskID: repeated.Spec.ID, ExpectedVersion: repeated.Version,
 		})
-		require.ErrorIs(t, err, backgroundtask.ErrLeaseLost)
-		canceled, err := store.AckCancel(context.Background(), &backgroundtask.AckCancelRequest{
+		require.ErrorIs(t, err, bt.ErrLeaseLost)
+		canceled, err := store.AckCancel(context.Background(), &bt.Cancellation{
 			TaskID: repeated.Spec.ID, ExpectedVersion: repeated.Version,
 		})
 		require.NoError(t, err)
-		require.Equal(t, backgroundtask.StatusCanceled, canceled.Status)
+		require.Equal(t, bt.StatusCanceled, canceled.Status)
 		require.Equal(t, "first", canceled.ResultError)
 	})
 
 	t.Run("listing_and_cursor", func(t *testing.T) {
 		store := config.New(t)
 		for _, id := range []string{"b", "a", "c"} {
-			create(t, store, testSpec(id), backgroundtask.LeaseExpiryRetry)
+			create(t, store, testSpec(id), bt.LeaseExpiryRetry)
 		}
-		first, err := store.ListPending(context.Background(), &backgroundtask.ListPendingRequest{
+		first, err := store.ListPending(context.Background(), &bt.Filter{
 			ExecutorKeys: []string{"test"}, Limit: 2,
 		})
 		require.NoError(t, err)
 		require.Equal(t, []string{"a", "b"}, taskIDs(first.Tasks))
 		require.NotEmpty(t, first.NextCursor)
-		second, err := store.ListPending(context.Background(), &backgroundtask.ListPendingRequest{
+		second, err := store.ListPending(context.Background(), &bt.Filter{
 			ExecutorKeys: []string{"test"}, Cursor: first.NextCursor, Limit: 2,
 		})
 		require.NoError(t, err)
@@ -247,8 +247,8 @@ func runTaskStoreConformance(t *testing.T, config taskStoreConfig) {
 		require.Empty(t, second.NextCursor)
 	})
 
-	for _, policy := range []backgroundtask.LeaseExpiryPolicy{
-		backgroundtask.LeaseExpiryRetry, backgroundtask.LeaseExpiryFail,
+	for _, policy := range []bt.LeaseExpiryPolicy{
+		bt.LeaseExpiryRetry, bt.LeaseExpiryFail,
 	} {
 		t.Run("lease_expiry_"+string(policy), func(t *testing.T) {
 			store := config.New(t)
@@ -256,10 +256,10 @@ func runTaskStoreConformance(t *testing.T, config taskStoreConfig) {
 			config.ExpireActiveAttempt(t, store, started)
 			expired, err := store.Get(context.Background(), started.Spec.ID)
 			require.NoError(t, err)
-			if policy == backgroundtask.LeaseExpiryRetry {
-				require.Equal(t, backgroundtask.StatusPending, expired.Status)
+			if policy == bt.LeaseExpiryRetry {
+				require.Equal(t, bt.StatusPending, expired.Status)
 			} else {
-				require.Equal(t, backgroundtask.StatusFailed, expired.Status)
+				require.Equal(t, bt.StatusFailed, expired.Status)
 			}
 		})
 	}
@@ -271,54 +271,54 @@ func runTaskEventStoreConformance(t *testing.T, config taskEventStoreConfig) {
 	t.Helper()
 	require.NotNil(t, config.New)
 	tasks, events := config.New(t)
-	started := createAndStart(t, tasks, "events", backgroundtask.LeaseExpiryRetry)
+	started := createAndStart(t, tasks, "events", bt.LeaseExpiryRetry)
 	appendEvent(t, events, started, "one", "one")
-	replay, err := events.AppendTaskEvent(context.Background(), &backgroundtask.AppendTaskEventRequest{
+	replay, err := events.AppendTaskEvent(context.Background(), &bt.ProgressWrite{
 		TaskID: started.Spec.ID, Attempt: started.Attempt, EventID: "one", Data: []byte("one"),
 	})
 	require.NoError(t, err)
 	require.False(t, replay.Inserted)
-	_, err = events.AppendTaskEvent(context.Background(), &backgroundtask.AppendTaskEventRequest{
+	_, err = events.AppendTaskEvent(context.Background(), &bt.ProgressWrite{
 		TaskID: started.Spec.ID, Attempt: started.Attempt, EventID: "one", Data: []byte("different"),
 	})
-	require.ErrorIs(t, err, backgroundtask.ErrTaskEventIDConflict)
+	require.ErrorIs(t, err, bt.ErrTaskEventIDConflict)
 	appendEvent(t, events, started, "two", "two")
 	appendEvent(t, events, started, "three", "three")
-	first, err := events.ListTaskEvents(context.Background(), &backgroundtask.ListTaskEventsRequest{
+	first, err := events.ListTaskEvents(context.Background(), &bt.ProgressFilter{
 		TaskID: started.Spec.ID, Limit: 2,
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"one", "two"}, eventIDs(first.Events))
 	appendEvent(t, events, started, "four", "four")
-	second, err := events.ListTaskEvents(context.Background(), &backgroundtask.ListTaskEventsRequest{
+	second, err := events.ListTaskEvents(context.Background(), &bt.ProgressFilter{
 		TaskID: started.Spec.ID, Cursor: first.NextCursor, Limit: 2,
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"three"}, eventIDs(second.Events))
-	recent, err := events.ListTaskEvents(context.Background(), &backgroundtask.ListTaskEventsRequest{
+	recent, err := events.ListTaskEvents(context.Background(), &bt.ProgressFilter{
 		TaskID: started.Spec.ID, Limit: 2, NewestFirst: true,
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"four", "three"}, eventIDs(recent.Events))
 
-	yielded, err := tasks.Yield(context.Background(), &backgroundtask.YieldTaskRequest{
+	yielded, err := tasks.Yield(context.Background(), &bt.Checkpoint{
 		TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 	})
 	require.NoError(t, err)
-	restarted, err := tasks.Start(context.Background(), &backgroundtask.StartTaskRequest{
+	restarted, err := tasks.Start(context.Background(), &bt.Revision{
 		TaskID: yielded.Spec.ID, ExpectedVersion: yielded.Version,
 	})
 	require.NoError(t, err)
-	_, err = events.AppendTaskEvent(context.Background(), &backgroundtask.AppendTaskEventRequest{
+	_, err = events.AppendTaskEvent(context.Background(), &bt.ProgressWrite{
 		TaskID: restarted.Spec.ID, Attempt: started.Attempt, EventID: "one", Data: []byte("one"),
 	})
-	require.ErrorIs(t, err, backgroundtask.ErrLeaseLost)
+	require.ErrorIs(t, err, bt.ErrLeaseLost)
 
-	other := create(t, tasks, testSpec("other"), backgroundtask.LeaseExpiryRetry)
-	_, err = events.ListTaskEvents(context.Background(), &backgroundtask.ListTaskEventsRequest{
+	other := create(t, tasks, testSpec("other"), bt.LeaseExpiryRetry)
+	_, err = events.ListTaskEvents(context.Background(), &bt.ProgressFilter{
 		TaskID: other.Spec.ID, Cursor: recent.NextCursor, NewestFirst: true,
 	})
-	require.ErrorIs(t, err, backgroundtask.ErrInvalidCursor)
+	require.ErrorIs(t, err, bt.ErrInvalidCursor)
 }
 
 // runNotificationOutboxConformance checks lease exclusion, expiry, redelivery,
@@ -330,23 +330,23 @@ func runNotificationOutboxConformance(t *testing.T, config notificationOutboxCon
 	tasks, outbox := config.New(t)
 	spec := testSpec("notification")
 	spec.SessionID = "session"
-	create(t, tasks, spec, backgroundtask.LeaseExpiryRetry)
+	create(t, tasks, spec, bt.LeaseExpiryRetry)
 	lease := 20 * time.Millisecond
-	first, err := outbox.Receive(context.Background(), &backgroundtask.ReceiveNotificationsRequest{
+	first, err := outbox.Receive(context.Background(), &bt.OutboxLease{
 		Limit: 1, LeaseDuration: lease,
 	})
 	require.NoError(t, err)
 	require.Len(t, first.Deliveries, 1)
-	require.Equal(t, backgroundtask.NotificationTaskCreated, first.Deliveries[0].Record.Kind)
+	require.Equal(t, bt.NotificationTaskCreated, first.Deliveries[0].Record.Kind)
 	require.Equal(t, spec.SessionID, first.Deliveries[0].Record.SessionID)
-	concurrent, err := outbox.Receive(context.Background(), &backgroundtask.ReceiveNotificationsRequest{
+	concurrent, err := outbox.Receive(context.Background(), &bt.OutboxLease{
 		Limit: 1, LeaseDuration: lease,
 	})
 	require.NoError(t, err)
 	require.Empty(t, concurrent.Deliveries)
 	config.ExpireLease(t, outbox, lease)
-	require.ErrorIs(t, outbox.Ack(context.Background(), first.Deliveries[0].Receipt), backgroundtask.ErrLeaseLost)
-	second, err := outbox.Receive(context.Background(), &backgroundtask.ReceiveNotificationsRequest{
+	require.ErrorIs(t, outbox.Ack(context.Background(), first.Deliveries[0].Receipt), bt.ErrLeaseLost)
+	second, err := outbox.Receive(context.Background(), &bt.OutboxLease{
 		Limit: 1, LeaseDuration: lease,
 	})
 	require.NoError(t, err)
@@ -368,7 +368,7 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		tasks, outbox := config.New(t)
 		writer := notificationWriter(t, tasks)
 		started := createParentAndStart(t, tasks, "notify-replay")
-		req := &backgroundtask.NotifyParentRequest{
+		req := &bt.Notice{
 			EventID: "event", Kind: "application.update", Data: []byte("original"),
 		}
 		require.NoError(t, writer.EnqueueTaskNotification(
@@ -380,25 +380,25 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		require.NotEqual(t, lifecycle.Record.ID, custom.Record.ID)
 		require.NoError(t, outbox.Ack(context.Background(), custom.Receipt))
 
-		yielded, err := tasks.Yield(context.Background(), &backgroundtask.YieldTaskRequest{
+		yielded, err := tasks.Yield(context.Background(), &bt.Checkpoint{
 			TaskID: started.Spec.ID, ExpectedVersion: started.Version,
 		})
 		require.NoError(t, err)
-		restarted, err := tasks.Start(context.Background(), &backgroundtask.StartTaskRequest{
+		restarted, err := tasks.Start(context.Background(), &bt.Revision{
 			TaskID: yielded.Spec.ID, ExpectedVersion: yielded.Version,
 		})
 		require.NoError(t, err)
-		original := &backgroundtask.NotifyParentRequest{
+		original := &bt.Notice{
 			EventID: "event", Kind: "application.update", Data: []byte("original"),
 		}
 		require.ErrorIs(t, writer.EnqueueTaskNotification(
 			context.Background(),
 			started.Spec.ID,
 			started.Attempt,
-			&backgroundtask.NotifyParentRequest{
+			&bt.Notice{
 				EventID: "event", Kind: "application.changed", Data: []byte("changed"),
 			},
-		), backgroundtask.ErrLeaseLost)
+		), bt.ErrLeaseLost)
 		require.NoError(t, writer.EnqueueTaskNotification(
 			context.Background(), restarted.Spec.ID, restarted.Attempt, original,
 		))
@@ -406,13 +406,13 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 			context.Background(),
 			restarted.Spec.ID,
 			restarted.Attempt,
-			&backgroundtask.NotifyParentRequest{
+			&bt.Notice{
 				EventID: "event", Kind: "application.changed", Data: []byte("changed"),
 			},
-		), backgroundtask.ErrNotificationEventIDConflict)
+		), bt.ErrNotificationEventIDConflict)
 		afterReplay, err := outbox.Receive(
 			context.Background(),
-			&backgroundtask.ReceiveNotificationsRequest{
+			&bt.OutboxLease{
 				Limit: 100, LeaseDuration: time.Second,
 			},
 		)
@@ -424,23 +424,23 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		config.ExpireActiveAttempt(t, tasks, restarted)
 		require.ErrorIs(t, writer.EnqueueTaskNotification(
 			context.Background(), restarted.Spec.ID, restarted.Attempt, original,
-		), backgroundtask.ErrLeaseLost)
+		), bt.ErrLeaseLost)
 		pending, err := tasks.Get(context.Background(), restarted.Spec.ID)
 		require.NoError(t, err)
-		current, err := tasks.Start(context.Background(), &backgroundtask.StartTaskRequest{
+		current, err := tasks.Start(context.Background(), &bt.Revision{
 			TaskID: pending.Spec.ID, ExpectedVersion: pending.Version,
 		})
 		require.NoError(t, err)
 		canceled, err := tasks.RequestCancel(
 			context.Background(),
-			&backgroundtask.RequestCancelRequest{
+			&bt.Cancellation{
 				TaskID: current.Spec.ID, ExpectedVersion: current.Version,
 			},
 		)
 		require.NoError(t, err)
 		require.ErrorIs(t, writer.EnqueueTaskNotification(
 			context.Background(), canceled.Spec.ID, current.Attempt, original,
-		), backgroundtask.ErrLeaseLost)
+		), bt.ErrLeaseLost)
 	})
 
 	t.Run("identity_state_version_and_copy_ownership", func(t *testing.T) {
@@ -449,7 +449,7 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		started := createParentAndStart(t, tasks, "notify-state")
 		before, err := tasks.Get(context.Background(), started.Spec.ID)
 		require.NoError(t, err)
-		req := &backgroundtask.NotifyParentRequest{
+		req := &bt.Notice{
 			EventID: "state-event", Kind: "application.state", Data: []byte("data"),
 		}
 		require.NoError(t, writer.EnqueueTaskNotification(
@@ -463,7 +463,7 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		require.Equal(t, started.Spec.ID, custom.Record.TaskID)
 		require.Equal(t, "parent-session", custom.Record.SessionID)
 		require.Equal(t, started.Version, custom.Record.Version)
-		require.Equal(t, backgroundtask.NotificationKind("application.state"), custom.Record.Kind)
+		require.Equal(t, bt.NotificationKind("application.state"), custom.Record.Kind)
 		require.Equal(t, "data", string(custom.Record.Data))
 		firstID := custom.Record.ID
 		custom.Record.Data[0] = 'X'
@@ -475,7 +475,7 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 			context.Background(),
 			started.Spec.ID,
 			started.Attempt,
-			&backgroundtask.NotifyParentRequest{
+			&bt.Notice{
 				EventID: "state-event", Kind: "application.state", Data: []byte("data"),
 			},
 		))
@@ -485,7 +485,7 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		otherStarted := createParentAndStart(t, otherTasks, "notify-state")
 		require.NoError(t, otherWriter.EnqueueTaskNotification(
 			context.Background(), otherStarted.Spec.ID, otherStarted.Attempt,
-			&backgroundtask.NotifyParentRequest{
+			&bt.Notice{
 				EventID: "state-event", Kind: "application.state", Data: []byte("data"),
 			},
 		))
@@ -497,32 +497,32 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 		tasks, _ := config.New(t)
 		writer := notificationWriter(t, tasks)
 		started := createParentAndStart(t, tasks, "notify-validation")
-		write := func(req *backgroundtask.NotifyParentRequest) error {
+		write := func(req *bt.Notice) error {
 			return writer.EnqueueTaskNotification(
 				context.Background(), started.Spec.ID, started.Attempt, req,
 			)
 		}
-		for _, req := range []*backgroundtask.NotifyParentRequest{
+		for _, req := range []*bt.Notice{
 			nil,
 			{Kind: "application.valid"},
 			{EventID: strings.Repeat("e", 1025), Kind: "application.valid"},
 			{EventID: "empty-kind"},
-			{EventID: "long-kind", Kind: backgroundtask.NotificationKind(strings.Repeat("k", 65))},
-			{EventID: "lifecycle", Kind: backgroundtask.NotificationCompleted},
+			{EventID: "long-kind", Kind: bt.NotificationKind(strings.Repeat("k", 65))},
+			{EventID: "lifecycle", Kind: bt.NotificationCompleted},
 			{EventID: "reserved", Kind: "eino.application"},
 			{EventID: "large-data", Kind: "application.valid", Data: make([]byte, (256<<10)+1)},
 		} {
 			require.Error(t, write(req))
 		}
-		require.NoError(t, write(&backgroundtask.NotifyParentRequest{
+		require.NoError(t, write(&bt.Notice{
 			EventID: strings.Repeat("e", 1024),
-			Kind:    backgroundtask.NotificationKind(strings.Repeat("k", 64)),
+			Kind:    bt.NotificationKind(strings.Repeat("k", 64)),
 			Data:    make([]byte, 256<<10),
 		}))
-		require.NoError(t, write(&backgroundtask.NotifyParentRequest{
+		require.NoError(t, write(&bt.Notice{
 			EventID: "nil-empty", Kind: "application.empty",
 		}))
-		require.NoError(t, write(&backgroundtask.NotifyParentRequest{
+		require.NoError(t, write(&bt.Notice{
 			EventID: "nil-empty", Kind: "application.empty", Data: []byte{},
 		}))
 	})
@@ -530,24 +530,23 @@ func runNotificationWriterConformance(t *testing.T, config notificationWriterCon
 
 func notificationWriter(
 	t testing.TB,
-	tasks backgroundtask.TaskStore,
-) backgroundtask.NotificationWriter {
+	tasks *TaskStore,
+) *TaskStore {
 	t.Helper()
-	writer, ok := tasks.(backgroundtask.NotificationWriter)
-	require.True(t, ok)
-	return writer
+	require.NotNil(t, tasks)
+	return tasks
 }
 
 func createParentAndStart(
 	t testing.TB,
-	tasks backgroundtask.TaskStore,
+	tasks *TaskStore,
 	id string,
-) *backgroundtask.Task {
+) *bt.Task {
 	t.Helper()
 	spec := testSpec(id)
 	spec.SessionID = "parent-session"
-	created := create(t, tasks, spec, backgroundtask.LeaseExpiryRetry)
-	started, err := tasks.Start(context.Background(), &backgroundtask.StartTaskRequest{
+	created := create(t, tasks, spec, bt.LeaseExpiryRetry)
+	started, err := tasks.Start(context.Background(), &bt.Revision{
 		TaskID: created.Spec.ID, ExpectedVersion: created.Version,
 	})
 	require.NoError(t, err)
@@ -556,29 +555,29 @@ func createParentAndStart(
 
 func receiveNotificationKinds(
 	t testing.TB,
-	outbox backgroundtask.NotificationOutbox,
-) (backgroundtask.NotificationDelivery, backgroundtask.NotificationDelivery) {
+	outbox *TaskStore,
+) (bt.Delivery, bt.Delivery) {
 	t.Helper()
 	return receiveNotificationKindsWithLease(t, outbox, time.Second)
 }
 
 func receiveNotificationKindsWithLease(
 	t testing.TB,
-	outbox backgroundtask.NotificationOutbox,
+	outbox *TaskStore,
 	lease time.Duration,
-) (backgroundtask.NotificationDelivery, backgroundtask.NotificationDelivery) {
+) (bt.Delivery, bt.Delivery) {
 	t.Helper()
 	result, err := outbox.Receive(
 		context.Background(),
-		&backgroundtask.ReceiveNotificationsRequest{
+		&bt.OutboxLease{
 			Limit: 100, LeaseDuration: lease,
 		},
 	)
 	require.NoError(t, err)
-	var custom backgroundtask.NotificationDelivery
-	var lifecycle backgroundtask.NotificationDelivery
+	var custom bt.Delivery
+	var lifecycle bt.Delivery
 	for _, delivery := range result.Deliveries {
-		if delivery.Record.Kind == backgroundtask.NotificationTaskCreated {
+		if delivery.Record.Kind == bt.NotificationTaskCreated {
 			lifecycle = delivery
 		} else {
 			custom = delivery
@@ -589,19 +588,19 @@ func receiveNotificationKindsWithLease(
 	return custom, lifecycle
 }
 
-func testSpec(id string) backgroundtask.Spec {
-	return backgroundtask.Spec{
+func testSpec(id string) bt.Spec {
+	return bt.Spec{
 		ID: id, ExecutorKey: "test", Payload: []byte("payload"),
 	}
 }
 
-func runCreateSnapshotConformance(t testing.TB, store backgroundtask.TaskStore) {
+func runCreateSnapshotConformance(t testing.TB, store *TaskStore) {
 	t.Helper()
 	spec := testSpec("create")
-	created := create(t, store, spec, backgroundtask.LeaseExpiryRetry)
+	created := create(t, store, spec, bt.LeaseExpiryRetry)
 	require.False(t, created.CreatedAt.IsZero())
 	require.Equal(t, created.CreatedAt, created.UpdatedAt)
-	require.Equal(t, backgroundtask.StatusPending, created.Status)
+	require.Equal(t, bt.StatusPending, created.Status)
 	spec.Payload[0] = 'X'
 	created.Spec.Payload[0] = 'Y'
 	stored, err := store.Get(context.Background(), spec.ID)
@@ -611,13 +610,13 @@ func runCreateSnapshotConformance(t testing.TB, store backgroundtask.TaskStore) 
 
 func runCreateInitialCheckpointConformance(
 	t testing.TB,
-	store backgroundtask.TaskStore,
+	store *TaskStore,
 ) {
 	t.Helper()
 	spec := testSpec("initial-checkpoint")
 	checkpoint := []byte("checkpoint")
-	created, err := store.Create(context.Background(), &backgroundtask.CreateTaskRequest{
-		Spec: spec, LeaseExpiryPolicy: backgroundtask.LeaseExpiryRetry,
+	created, err := store.Create(context.Background(), &bt.Create{
+		Spec: spec, LeaseExpiryPolicy: bt.LeaseExpiryRetry,
 		Checkpoint: checkpoint,
 	})
 	require.NoError(t, err)
@@ -631,12 +630,12 @@ func runCreateInitialCheckpointConformance(
 
 func create(
 	t testing.TB,
-	store backgroundtask.TaskStore,
-	spec backgroundtask.Spec,
-	policy backgroundtask.LeaseExpiryPolicy,
-) *backgroundtask.Task {
+	store *TaskStore,
+	spec bt.Spec,
+	policy bt.LeaseExpiryPolicy,
+) *bt.Task {
 	t.Helper()
-	task, err := store.Create(context.Background(), &backgroundtask.CreateTaskRequest{
+	task, err := store.Create(context.Background(), &bt.Create{
 		Spec: spec, LeaseExpiryPolicy: policy,
 	})
 	require.NoError(t, err)
@@ -645,13 +644,13 @@ func create(
 
 func createAndStart(
 	t testing.TB,
-	store backgroundtask.TaskStore,
+	store *TaskStore,
 	id string,
-	policy backgroundtask.LeaseExpiryPolicy,
-) *backgroundtask.Task {
+	policy bt.LeaseExpiryPolicy,
+) *bt.Task {
 	t.Helper()
 	created := create(t, store, testSpec(id), policy)
-	started, err := store.Start(context.Background(), &backgroundtask.StartTaskRequest{
+	started, err := store.Start(context.Background(), &bt.Revision{
 		TaskID: id, ExpectedVersion: created.Version,
 	})
 	require.NoError(t, err)
@@ -660,20 +659,20 @@ func createAndStart(
 
 func appendEvent(
 	t testing.TB,
-	store backgroundtask.TaskEventStore,
-	task *backgroundtask.Task,
+	store *TaskStore,
+	task *bt.Task,
 	id string,
 	data string,
 ) {
 	t.Helper()
-	result, err := store.AppendTaskEvent(context.Background(), &backgroundtask.AppendTaskEventRequest{
+	result, err := store.AppendTaskEvent(context.Background(), &bt.ProgressWrite{
 		TaskID: task.Spec.ID, Attempt: task.Attempt, EventID: id, Data: []byte(data),
 	})
 	require.NoError(t, err)
 	require.True(t, result.Inserted)
 }
 
-func taskIDs(tasks []*backgroundtask.Task) []string {
+func taskIDs(tasks []*bt.Task) []string {
 	result := make([]string, len(tasks))
 	for i, task := range tasks {
 		result[i] = task.Spec.ID
@@ -681,7 +680,7 @@ func taskIDs(tasks []*backgroundtask.Task) []string {
 	return result
 }
 
-func eventIDs(events []*backgroundtask.TaskEvent) []string {
+func eventIDs(events []*bt.Progress) []string {
 	result := make([]string, len(events))
 	for i, event := range events {
 		result[i] = event.EventID

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"io"
 	"maps"
 	"regexp"
@@ -16,10 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/adk"
-	einoskill "github.com/cloudwego/eino/adk/middlewares/skill"
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	acpclient "github.com/omengye/deerflow-acp/go-harness/internal/acp/client"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
@@ -568,23 +565,12 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 			return child, nil
 		}
-		out.RoleSkillTool = func(names []string) (tool.BaseTool, error) {
+		out.RoleSkillTool = func(names []string) (hosttool.Tool, error) {
 			child, err := roleSnapshot(names)
 			if err != nil || child == nil {
 				return nil, err
 			}
 			return child.ReadFileTool(), nil
-		}
-		out.SkillFactory = func(ctx context.Context, names []string) ([]adk.ChatModelAgentMiddleware, []tool.BaseTool, error) {
-			child, err := roleSnapshot(names)
-			if err != nil || child == nil {
-				return nil, nil, err
-			}
-			handler, err := einoskill.NewMiddleware(ctx, &einoskill.Config{Backend: child, BuildContent: child.BuildContent})
-			if err != nil {
-				return nil, nil, err
-			}
-			return []adk.ChatModelAgentMiddleware{handler}, []tool.BaseTool{child.ReadFileTool()}, nil
 		}
 		memoryForInjection := state.Memory
 		if cfg.MemorySingleUser && memoryStore != nil {
@@ -690,13 +676,6 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 				out.Tools = append(out.Tools, mutations...)
 			}
 		}
-		if len(state.Skills) > 0 && cfg.ToolPolicy.Allows("skill") {
-			handler, err := einoskill.NewMiddleware(ctx, &einoskill.Config{Backend: snapshot, BuildContent: snapshot.BuildContent})
-			if err != nil {
-				return out, err
-			}
-			out.Handlers = append(out.Handlers, handler)
-		}
 		if len(state.Skills) > 0 {
 			out.Tools = append(out.Tools, snapshot.ReadFileTool())
 		}
@@ -719,7 +698,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 					"Use skill_manage get with the returned proposal_id to check progress. Report publication and next-turn availability from the host receipts. Address a rejected package through the same review process. Running scripts or producing external effects requires the usual runtime permissions."
 			}
 		}
-		out.ModelToolFactory = func(ctx context.Context, model string) ([]tool.BaseTool, error) {
+		out.ModelToolFactory = func(ctx context.Context, model string) ([]hosttool.Tool, error) {
 			media := cfg.Media
 			if cfg.mediaPolicy != nil {
 				media = cfg.mediaPolicy()
@@ -727,17 +706,17 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			if assetStore == nil || !media.SupportsVision(model) {
 				return nil, nil
 			}
-			view, err := tools.ViewImageTool(func(ctx context.Context, callID, path string) (*schema.ToolResult, error) {
+			view, err := tools.ViewImageTool(func(ctx context.Context, callID, path string) ([]harness.Content, error) {
 				content, err := assetStore.StageImage(ctx, req.Session, req.RunID, callID, path)
 				if err != nil {
 					return nil, err
 				}
-				return einoengine.ProjectToolContent([]harness.Content{content})
+				return []harness.Content{content}, nil
 			})
 			if err != nil {
 				return nil, err
 			}
-			return []tool.BaseTool{view}, nil
+			return []hosttool.Tool{view}, nil
 		}
 		modelTools, err := out.ModelToolFactory(ctx, req.Session.Model)
 		if err != nil {
@@ -843,7 +822,7 @@ func extensionFactory(cfg Config, manager *mcp.Manager, registry *skills.Registr
 			}
 			out.Tools = append(out.Tools, present)
 		}
-		var remote []tool.BaseTool
+		var remote []hosttool.Tool
 		if remoteLease != nil {
 			if state.MCPResources.Version == 2 {
 				out.MCP, out.MCPExposure = remoteLease, state.MCPResources.ToolExposure

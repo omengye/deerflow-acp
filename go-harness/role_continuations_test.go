@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestSDKPrivateParentContinuationKeepsContextAndApprovalAcrossRestart(t *testing.T) {
@@ -297,6 +297,16 @@ func runPrivateParentContinuation(t *testing.T, automatic, ancestor, fail bool) 
 	}
 	if err = c.store.DB().QueryRow(`SELECT count(*) FROM eino_session_events WHERE session_id=? AND CAST(payload AS TEXT) LIKE '%LEAF_FINISHED_RESULT%'`, sess.ID).Scan(&nativeLeaks); err != nil || nativeLeaks != 0 {
 		t.Fatalf("private continuation polluted root history %d %v", nativeLeaks, err)
+	}
+	// Inspect the actual root binding, including its generated native id.
+	// A query against the public id alone would miss every ADK event.
+	var rootEvents int
+	if defaultNewSessionEngine == EngineADK {
+		if err = c.store.DB().QueryRow(`SELECT count(*),coalesce(sum(instr(e.content,'LEAF_FINISHED_RESULT')>0),0)
+FROM events e JOIN harness_session_engines b ON b.native_session_id=e.session_id AND b.user_id=e.user_id AND b.app_name=e.app_name
+WHERE b.session_id=? AND b.engine='adk'`, sess.ID).Scan(&rootEvents, &nativeLeaks); err != nil || nativeLeaks != 0 || defaultNewSessionEngine == EngineADK && rootEvents == 0 {
+			t.Fatalf("ADK root history has %d events and %d private leaks: %v", rootEvents, nativeLeaks, err)
+		}
 	}
 	before := continuations.Load()
 	duplicate, err := c.ProcessBackgroundNotification(ctx, sess.ID, note.ID, nil, nil)

@@ -8,10 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolargs"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
@@ -62,14 +60,13 @@ type powerShellSecretInput struct {
 type commandTool struct {
 	taskOwned bool
 	toolidentity.Native
-	info    *schema.ToolInfo
+	info    *hosttool.Spec
 	backend harness.CommandBackend
 	vault   *secrets.Vault
 }
 
-// Eino's tool adapter discards a returned string whenever an error accompanies
-// it. Keep the process receipt on the error so harness middleware can recover
-// it without treating a failed command as a successful tool execution.
+// An engine can discard a returned string when an error accompanies it.
+// Preserve the process receipt without marking the command successful.
 type commandResultError struct {
 	cause  error
 	result string
@@ -81,7 +78,7 @@ func (e *commandResultError) ToolResult() string { return e.result }
 
 // CommandTool exposes foreground execution only. Permission and the durable
 // execution receipt are enforced by the engine before this endpoint is called.
-func CommandTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (tool.InvokableTool, error) {
+func CommandTool(backend harness.CommandBackend, provider harness.SandboxProvider, options ...CommandOption) (hosttool.TextTool, error) {
 	if backend == nil {
 		return nil, errors.New("command backend is required")
 	}
@@ -95,17 +92,17 @@ func CommandTool(backend harness.CommandBackend, provider harness.SandboxProvide
 	if !o.taskOwned {
 		desc += " Set timeout_seconds for an optional timeout."
 	}
-	var info *schema.ToolInfo
+	var info *hosttool.Spec
 	var err error
 	switch {
 	case powerShell && o.vault != nil:
-		info, err = utils.GoStruct2ToolInfo[powerShellSecretInput]("execute", desc)
+		info, err = hosttool.Describe[powerShellSecretInput]("execute", desc)
 	case powerShell:
-		info, err = utils.GoStruct2ToolInfo[powerShellCommandInput]("execute", desc)
+		info, err = hosttool.Describe[powerShellCommandInput]("execute", desc)
 	case o.vault != nil:
-		info, err = utils.GoStruct2ToolInfo[commandSecretSchema]("execute", desc)
+		info, err = hosttool.Describe[commandSecretSchema]("execute", desc)
 	default:
-		info, err = utils.GoStruct2ToolInfo[commandSchema]("execute", desc)
+		info, err = hosttool.Describe[commandSchema]("execute", desc)
 	}
 	if err != nil {
 		return nil, err
@@ -113,19 +110,14 @@ func CommandTool(backend harness.CommandBackend, provider harness.SandboxProvide
 	return configuredCommandTool(info, backend, o, "timeout_seconds")
 }
 
-func configuredCommandTool(info *schema.ToolInfo, backend harness.CommandBackend, o commandOptions, timeoutField string) (tool.InvokableTool, error) {
+func configuredCommandTool(info *hosttool.Spec, backend harness.CommandBackend, o commandOptions, timeoutField string) (hosttool.TextTool, error) {
 	if o.taskOwned {
-		params, err := info.ParamsOneOf.ToJSONSchema()
-		if err != nil {
-			return nil, err
-		}
-		params.Properties.Delete(timeoutField)
-		info.ParamsOneOf = schema.NewParamsOneOfByJSONSchema(params)
-		info.Desc += " This command runs inside the background task until it exits or the task is stopped. Stream build output to stdout/stderr so progress is visible."
+		delete(info.InputSchema.Properties, timeoutField)
+		info.Description += " This command runs inside the background task until it exits or the task is stopped. Stream build output to stdout/stderr so progress is visible."
 	}
 	return &commandTool{Native: toolidentity.Builtin(info.Name), info: info, backend: backend, vault: o.vault, taskOwned: o.taskOwned}, nil
 }
-func (t *commandTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *commandTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 // checkedInput validates the same request before permission and at dispatch. Errors
 // returned to the model must never echo argument values or unknown field names.
@@ -214,7 +206,7 @@ func (t *commandTool) PrepareToolArguments(_ context.Context, args string) (stri
 	return args, nil
 }
 
-func (t *commandTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *commandTool) Run(ctx context.Context, args string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", harness.MarkToolNotExecuted(err)
 	}

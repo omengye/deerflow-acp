@@ -81,7 +81,7 @@ func TestSecretManageLifecycleNeverReturnsValues(t *testing.T) {
 	call := func(tool *secretTool, args map[string]any) map[string]any {
 		t.Helper()
 		b, _ := json.Marshal(args)
-		out, err := tool.InvokableRun(ctx, string(b))
+		out, err := tool.Run(ctx, string(b))
 		if err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
@@ -129,7 +129,7 @@ func TestSecretManageLifecycleNeverReturnsValues(t *testing.T) {
 	}
 
 	// reveal is intentionally not exposed to agents; plaintext never returns to the model.
-	if _, err := manage.InvokableRun(ctx, `{"action":"reveal","name":"API_TOKEN"}`); !secretNotExecuted(err) || !errors.Is(err, harness.ErrInvalidInput) {
+	if _, err := manage.Run(ctx, `{"action":"reveal","name":"API_TOKEN"}`); !secretNotExecuted(err) || !errors.Is(err, harness.ErrInvalidInput) {
 		t.Fatalf("reveal was not rejected as invalid action: %v", err)
 	}
 }
@@ -154,12 +154,12 @@ func TestSecretToolArgumentsAreStrictAndNeverEchoed(t *testing.T) {
 		`{"action":"rotate","name":"API_TOKEN","value":"` + value + `"}`,
 		`{"malformed_arguments":true}`,
 	} {
-		_, err := manage.InvokableRun(ctx, args)
+		_, err := manage.Run(ctx, args)
 		if !secretNotExecuted(err) || strings.Contains(err.Error(), value) {
 			t.Fatalf("%s: %v", args, err)
 		}
 	}
-	if _, err := read.InvokableRun(ctx, `{"action":"list","value":"`+value+`"}`); !secretNotExecuted(err) || strings.Contains(err.Error(), value) {
+	if _, err := read.Run(ctx, `{"action":"list","value":"`+value+`"}`); !secretNotExecuted(err) || strings.Contains(err.Error(), value) {
 		t.Fatalf("secret_read accepted a value: %v", err)
 	}
 	if items, err := vault.List(ctx, true); err != nil || len(items) != 0 {
@@ -185,15 +185,15 @@ func TestSecretManageSealedValueIsBoundToCallAndName(t *testing.T) {
 	}
 	// Outside a tool node the call ID is empty, so "" is the matching binding.
 	for _, bad := range []string{args("API_TOKEN", seal("another-call", "API_TOKEN")), args("OTHER_TOKEN", seal("", "API_TOKEN")), args("API_TOKEN", "v1.forged.value")} {
-		if _, err := manage.InvokableRun(ctx, bad); !secretNotExecuted(err) || !errors.Is(err, harness.ErrInvalidInput) {
+		if _, err := manage.Run(ctx, bad); !secretNotExecuted(err) || !errors.Is(err, harness.ErrInvalidInput) {
 			t.Fatalf("%s: %v", bad, err)
 		}
 	}
 	both, _ := json.Marshal(map[string]any{"action": "set", "name": "API_TOKEN", "value": "plain-value-123", "value_sealed": seal("", "API_TOKEN")})
-	if _, err := manage.InvokableRun(ctx, string(both)); !secretNotExecuted(err) {
+	if _, err := manage.Run(ctx, string(both)); !secretNotExecuted(err) {
 		t.Fatalf("value and value_sealed together: %v", err)
 	}
-	if _, err := manage.InvokableRun(ctx, args("API_TOKEN", seal("", "API_TOKEN"))); err != nil {
+	if _, err := manage.Run(ctx, args("API_TOKEN", seal("", "API_TOKEN"))); err != nil {
 		t.Fatal(err)
 	}
 	if got := resolveSecret(t, vault, "API_TOKEN"); got != value {
@@ -208,7 +208,7 @@ func TestSecretManageImportsWorkspaceFilesAndGenerates(t *testing.T) {
 	call := func(args map[string]any) (map[string]any, error) {
 		t.Helper()
 		b, _ := json.Marshal(args)
-		out, err := manage.InvokableRun(ctx, string(b))
+		out, err := manage.Run(ctx, string(b))
 		if err != nil {
 			return nil, err
 		}
@@ -310,11 +310,11 @@ func TestSecretManageIsDeniedInReadOnlySessions(t *testing.T) {
 				`{"action":"delete","name":"API_TOKEN"}`,
 				`{"action":"restore","name":"API_TOKEN","version":1}`,
 			} {
-				if _, err := manage.InvokableRun(ctx, args); !secretNotExecuted(err) || !errors.Is(err, harness.ErrPermissionDenied) {
+				if _, err := manage.Run(ctx, args); !secretNotExecuted(err) || !errors.Is(err, harness.ErrPermissionDenied) {
 					t.Fatalf("%s: %v", args, err)
 				}
 			}
-			out, err := read.InvokableRun(ctx, `{"action":"list"}`)
+			out, err := read.Run(ctx, `{"action":"list"}`)
 			if err != nil || !strings.Contains(out, `"count":1`) {
 				t.Fatalf("secret_read: %s, %v", out, err)
 			}

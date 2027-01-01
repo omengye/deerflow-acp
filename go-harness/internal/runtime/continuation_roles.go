@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 )

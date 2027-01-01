@@ -13,12 +13,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	einoengine "github.com/omengye/deerflow-acp/go-harness/internal/engine/eino"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
@@ -69,7 +66,7 @@ const secretUseHint = "Use by reference: execute/bash secrets={ENV_VAR: NAME} (s
 
 type secretTool struct {
 	toolidentity.Native
-	info    *schema.ToolInfo
+	info    *hosttool.Spec
 	vault   *secrets.Vault
 	run     harness.RunRequest
 	sources secretSources
@@ -91,19 +88,19 @@ func viewSecret(meta secrets.Metadata) secretView {
 	return view
 }
 
-func secretTools(vault *secrets.Vault, req harness.RunRequest, sources secretSources) ([]tool.BaseTool, string, error) {
+func secretTools(vault *secrets.Vault, req harness.RunRequest, sources secretSources) ([]hosttool.Tool, string, error) {
 	if vault == nil {
 		return nil, "", nil
 	}
-	read, err := utils.GoStruct2ToolInfo[secretReadInput]("secret_read", "List or inspect secrets stored in the DeerFlow secret vault. Results show names, kinds, versions, descriptions, keyed fingerprints and the marker that stands for the value in output; they never contain values.")
+	read, err := hosttool.Describe[secretReadInput]("secret_read", "List or inspect secrets stored in the DeerFlow secret vault. Results show names, kinds, versions, descriptions, keyed fingerprints and the marker that stands for the value in output; they never contain values.")
 	if err != nil {
 		return nil, "", err
 	}
-	manage, err := utils.GoStruct2ToolInfo[secretManageSchema](einoengine.SecretManageToolName, "Add, change, delete or restore secrets in the DeerFlow secret vault. set stores a workspace file (from_path) or host-generated secret (generate) as a new current version (the previous versions stay restorable). delete is a soft delete: the secret stays restorable for 30 days. restore with version rolls back to a retained version; without version it undeletes. import_config moves the plaintext credentials of DeerFlow's own config.yaml and saved search settings into the vault and replaces them with ${secret:NAME} references; run it with dry_run first. Secret values are never returned to the model.")
+	manage, err := hosttool.Describe[secretManageSchema](einoengine.SecretManageToolName, "Add, change, delete or restore secrets in the DeerFlow secret vault. set stores a workspace file (from_path) or host-generated secret (generate) as a new current version (the previous versions stay restorable). delete is a soft delete: the secret stays restorable for 30 days. restore with version rolls back to a retained version; without version it undeletes. import_config moves the plaintext credentials of DeerFlow's own config.yaml and saved search settings into the vault and replaces them with ${secret:NAME} references; run it with dry_run first. Secret values are never returned to the model.")
 	if err != nil {
 		return nil, "", err
 	}
-	items := []tool.BaseTool{
+	items := []hosttool.Tool{
 		&secretTool{Native: toolidentity.Builtin(read.Name), info: read, vault: vault, run: req, sources: sources},
 		&secretTool{Native: toolidentity.Builtin(manage.Name), info: manage, vault: vault, run: req, sources: sources},
 	}
@@ -111,7 +108,7 @@ func secretTools(vault *secrets.Vault, req harness.RunRequest, sources secretSou
 	return items, instruction, nil
 }
 
-func (t *secretTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *secretTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 func (t *secretTool) authorize(ctx context.Context, manage bool) error {
 	if einoengine.IsDelegatedToolContext(ctx) {
@@ -128,7 +125,7 @@ func (t *secretTool) authorize(ctx context.Context, manage bool) error {
 
 func (t *secretTool) actor() string { return "secret_manage:" + t.run.Session.ID }
 
-func (t *secretTool) InvokableRun(ctx context.Context, raw string, _ ...tool.Option) (string, error) {
+func (t *secretTool) Run(ctx context.Context, raw string) (string, error) {
 	manage := t.info.Name == einoengine.SecretManageToolName
 	if err := t.authorize(ctx, manage); err != nil {
 		return "", harness.MarkToolNotExecuted(err)
@@ -338,7 +335,7 @@ func (t *secretTool) unsealValue(ctx context.Context, in secretManageInput) ([]b
 	if in.Value != "" {
 		return nil, fmt.Errorf("%w: pass value only once", harness.ErrInvalidInput)
 	}
-	raw, err := t.vault.Unseal(secrets.ValueBinding(interaction.ToolCallID(ctx, compose.GetToolCallID), in.Name), in.ValueSealed)
+	raw, err := t.vault.Unseal(secrets.ValueBinding(interaction.ToolCallID(ctx, nil), in.Name), in.ValueSealed)
 	if errors.Is(err, secrets.ErrInvalid) {
 		return nil, fmt.Errorf("%w: value_sealed is written by the host for one call; pass the secret itself in value", harness.ErrInvalidInput)
 	}

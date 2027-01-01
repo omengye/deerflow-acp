@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 // TaskStore persists lifecycle snapshots, attempt leases, events and an atomic
@@ -22,13 +22,6 @@ type TaskStore struct {
 	namespace     string
 	hooks         TaskHooks
 }
-
-var (
-	_ bt.TaskStore          = (*TaskStore)(nil)
-	_ bt.TaskEventStore     = (*TaskStore)(nil)
-	_ bt.NotificationOutbox = (*TaskStore)(nil)
-	_ bt.NotificationWriter = (*TaskStore)(nil)
-)
 
 func newTaskStore(store *Store, cfg Config) (*TaskStore, error) {
 	s := &TaskStore{store: store, activeTimeout: cfg.ActiveAttemptTimeout, maxValue: cfg.MaxTaskValueBytes, now: time.Now}
@@ -95,7 +88,7 @@ func (s *TaskStore) checkSize(name string, data []byte) error {
 	return nil
 }
 
-func (s *TaskStore) Create(ctx context.Context, req *bt.CreateTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Create(ctx context.Context, req *bt.Create) (*bt.Task, error) {
 	if req == nil || req.Spec.ID == "" || req.Spec.ExecutorKey == "" {
 		return nil, errors.New("backgroundtask: id and executor key are required")
 	}
@@ -291,7 +284,7 @@ func (s *TaskStore) checkActive(r *taskRecord, version int64, allowCancel bool) 
 	return nil
 }
 
-func (s *TaskStore) Start(ctx context.Context, req *bt.StartTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Start(ctx context.Context, req *bt.Revision) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: start request is required")
 	}
@@ -310,7 +303,7 @@ func (s *TaskStore) Start(ctx context.Context, req *bt.StartTaskRequest) (*bt.Ta
 	})
 }
 
-func (s *TaskStore) Heartbeat(ctx context.Context, req *bt.HeartbeatRequest) (*bt.Task, error) {
+func (s *TaskStore) Heartbeat(ctx context.Context, req *bt.Revision) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: heartbeat request is required")
 	}
@@ -324,7 +317,7 @@ func (s *TaskStore) Heartbeat(ctx context.Context, req *bt.HeartbeatRequest) (*b
 	})
 }
 
-func (s *TaskStore) CommitStart(ctx context.Context, req *bt.CommitStartRequest) (*bt.Task, error) {
+func (s *TaskStore) CommitStart(ctx context.Context, req *bt.Checkpoint) (*bt.Task, error) {
 	if req == nil || len(req.Checkpoint) == 0 {
 		return nil, errors.New("backgroundtask: initial checkpoint is required")
 	}
@@ -344,7 +337,7 @@ func (s *TaskStore) CommitStart(ctx context.Context, req *bt.CommitStartRequest)
 	})
 }
 
-func (s *TaskStore) ReportTranscriptFailure(ctx context.Context, req *bt.ReportTranscriptFailureRequest) (*bt.Task, error) {
+func (s *TaskStore) ReportTranscriptFailure(ctx context.Context, req *bt.Failure) (*bt.Task, error) {
 	if req == nil || req.Error == "" || len(req.Error) > 4096 {
 		return nil, errors.New("backgroundtask: transcript error must be 1 to 4096 bytes")
 	}
@@ -360,7 +353,7 @@ func (s *TaskStore) ReportTranscriptFailure(ctx context.Context, req *bt.ReportT
 	})
 }
 
-func (s *TaskStore) Complete(ctx context.Context, req *bt.CompleteTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Complete(ctx context.Context, req *bt.Completion) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: complete request is required")
 	}
@@ -379,7 +372,7 @@ func (s *TaskStore) Complete(ctx context.Context, req *bt.CompleteTaskRequest) (
 	})
 }
 
-func (s *TaskStore) Fail(ctx context.Context, req *bt.FailTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Fail(ctx context.Context, req *bt.Failure) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: fail request is required")
 	}
@@ -425,26 +418,26 @@ func (s *TaskStore) pause(ctx context.Context, id string, version int64, checkpo
 	})
 }
 
-func (s *TaskStore) WaitInput(ctx context.Context, req *bt.WaitInputTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) WaitInput(ctx context.Context, req *bt.Checkpoint) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: wait input request is required")
 	}
 	return s.pause(ctx, req.TaskID, req.ExpectedVersion, req.Checkpoint, bt.StatusWaitingInput)
 }
-func (s *TaskStore) Suspend(ctx context.Context, req *bt.SuspendTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Suspend(ctx context.Context, req *bt.Checkpoint) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: suspend request is required")
 	}
 	return s.pause(ctx, req.TaskID, req.ExpectedVersion, req.Checkpoint, bt.StatusSuspended)
 }
-func (s *TaskStore) Yield(ctx context.Context, req *bt.YieldTaskRequest) (*bt.Task, error) {
+func (s *TaskStore) Yield(ctx context.Context, req *bt.Checkpoint) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: yield request is required")
 	}
 	return s.pause(ctx, req.TaskID, req.ExpectedVersion, req.Checkpoint, bt.StatusPending)
 }
 
-func (s *TaskStore) AckCancel(ctx context.Context, req *bt.AckCancelRequest) (*bt.Task, error) {
+func (s *TaskStore) AckCancel(ctx context.Context, req *bt.Cancellation) (*bt.Task, error) {
 	if req == nil || len(req.Reason) > 4096 {
 		return nil, errors.New("backgroundtask: cancellation request is required and reason cannot exceed 4096 bytes")
 	}
@@ -464,7 +457,7 @@ func (s *TaskStore) AckCancel(ctx context.Context, req *bt.AckCancelRequest) (*b
 	})
 }
 
-func (s *TaskStore) RequestCancel(ctx context.Context, req *bt.RequestCancelRequest) (*bt.Task, error) {
+func (s *TaskStore) RequestCancel(ctx context.Context, req *bt.Cancellation) (*bt.Task, error) {
 	if req == nil || len(req.Reason) > 4096 {
 		return nil, errors.New("backgroundtask: cancellation request is required and reason cannot exceed 4096 bytes")
 	}
@@ -495,7 +488,7 @@ func (s *TaskStore) RequestCancel(ctx context.Context, req *bt.RequestCancelRequ
 	})
 }
 
-func (s *TaskStore) Resume(ctx context.Context, req *bt.ResumeRequest) (*bt.Task, error) {
+func (s *TaskStore) Resume(ctx context.Context, req *bt.Resume) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: resume request is required")
 	}
@@ -522,7 +515,7 @@ func (s *TaskStore) Resume(ctx context.Context, req *bt.ResumeRequest) (*bt.Task
 	})
 }
 
-func (s *TaskStore) ReleaseSuspension(ctx context.Context, req *bt.ReleaseSuspensionRequest) (*bt.Task, error) {
+func (s *TaskStore) ReleaseSuspension(ctx context.Context, req *bt.Release) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: release request is required")
 	}
@@ -545,7 +538,7 @@ func (s *TaskStore) ReleaseSuspension(ctx context.Context, req *bt.ReleaseSuspen
 	})
 }
 
-func (s *TaskStore) WaitForTaskVersion(ctx context.Context, req *bt.WaitForTaskVersionRequest) (*bt.Task, error) {
+func (s *TaskStore) WaitForTaskVersion(ctx context.Context, req *bt.Wait) (*bt.Task, error) {
 	if req == nil {
 		return nil, errors.New("backgroundtask: version wait request is required")
 	}

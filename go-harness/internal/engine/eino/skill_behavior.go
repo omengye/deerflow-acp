@@ -11,18 +11,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillbehavior"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillmaintenance"
+	"google.golang.org/adk/v2/agent/llmagent"
 )
 
-const skillBehaviorVersion = "eino-skill-behavior-v2"
+const skillBehaviorVersion = "adk-skill-behavior-v3"
 
 type skillBehaviorEvaluator struct {
 	config   harness.SkillBehaviorModelConfig
-	chat     model.ToolCallingChatModel
+	base     llmagent.Config
 	identity string
 }
 
@@ -45,13 +45,13 @@ func NewSkillBehaviorEvaluator(ctx context.Context, cfg harness.SkillBehaviorMod
 	if cfg.Timeout < time.Second || cfg.Timeout > 300*time.Second || cfg.MaxInputBytes < 1024 || cfg.MaxInputBytes > 2<<20 || cfg.MaxOutputTokens < 128 || cfg.MaxOutputTokens > 8192 || cfg.MaxModelCalls < 1 || cfg.MaxModelCalls > 32 || cfg.MaxToolCalls < 1 || cfg.MaxToolCalls > 128 {
 		return nil, fmt.Errorf("%w: invalid behavior model limits", harness.ErrInvalidInput)
 	}
-	chat, err := newModel(ctx, Config{ProviderOwnsKey: cfg.Route.ProviderOwnsKey, API: cfg.Route.API, Network: cfg.Route.Network, Provider: cfg.Route.Provider, APIKey: cfg.Route.APIKey, BaseURL: cfg.Route.BaseURL, Model: cfg.Route.Model, OutputTokenParameter: cfg.Route.OutputTokenParameter}, cfg.Route.Model)
-	if err != nil {
+	base := llmagent.Config{Name: "skill_behavior"}
+	if err := provider.Model(ctx, cfg.Route, &base); err != nil {
 		return nil, skillReviewError("cannot construct behavior model")
 	}
 	identity, _ := json.Marshal([]any{skillBehaviorVersion, skillbehavior.RuntimeVersion, cfg.Route.Provider, cfg.Route.Model, cfg.Route.BaseURL, cfg.Route.OutputTokenParameter, cfg.Timeout.String(), cfg.MaxInputBytes, cfg.MaxOutputTokens, cfg.MaxModelCalls, cfg.MaxToolCalls})
 	identity = appendModelAPIIdentity(identity, cfg.Route.API)
-	return &skillBehaviorEvaluator{config: cfg, chat: chat, identity: skillBehaviorVersion + "/" + skillbehavior.Hash(identity)}, nil
+	return &skillBehaviorEvaluator{config: cfg, base: base, identity: skillBehaviorVersion + "/" + skillbehavior.Hash(identity)}, nil
 }
 func (e *skillBehaviorEvaluator) Identity() string { return e.identity }
 
@@ -64,15 +64,13 @@ func (t behaviorTrace) add(value any) {
 }
 
 type behaviorBroker struct {
-	inner     skillmaintenance.Broker
-	result    *harness.SkillBehaviorResult
-	toolBytes int
-	binding   string
-	calls     map[string]skillmaintenance.ModelCall
+	inner   skillmaintenance.Broker
+	result  *harness.SkillBehaviorResult
+	binding string
+	calls   map[string]skillmaintenance.ModelCall
 }
 
 func (b *behaviorBroker) Reserve(ctx context.Context, r skillmaintenance.ModelCall) (skillmaintenance.Receipt, error) {
-	r.InputTokens += int64(b.toolBytes)
 	r.InputDigest = skillbehavior.Hash([]byte(r.InputDigest + "/" + b.binding))
 	receipt, err := b.inner.Reserve(ctx, r)
 	if err == nil {
@@ -124,7 +122,7 @@ func (e *skillBehaviorEvaluator) Evaluate(parent context.Context, in harness.Ski
 	if !ok {
 		return result, skillReviewError("behavior requires a host maintenance recorder")
 	}
-	if _, parentRun := parent.Value(skillReviewRuntimeKey{}).(*skillReviewRuntime); parentRun {
+	if _, parentRun := provider.SkillReviewFromContext(parent); parentRun {
 		return result, skillReviewError("behavior cannot use parent task budget")
 	}
 	if err := skillbehavior.ValidateCase(in.Case); err != nil {
@@ -165,104 +163,36 @@ func (e *skillBehaviorEvaluator) Evaluate(parent context.Context, in harness.Ski
 		}
 	}()
 	defer func() { result.Scripts = append([]harness.SkillScriptExecution(nil), workspace.scripts...) }()
-	infos := workspace.infos()
-	toolData, _ := json.Marshal(infos)
-	binding, _ := json.Marshal([]any{e.identity, in.EvaluationID, in.CaseID, in.Variant, in.Version, in.Repetition, in.Case, toolData})
-	measured := &behaviorBroker{inner: broker, result: &result, toolBytes: len(toolData), binding: skillbehavior.Hash(binding), calls: map[string]skillmaintenance.ModelCall{}}
-	defer func() {
-		if len(measured.calls) > 0 {
-			result.UsageEstimated = true
-		}
-	}()
-	chat, err := e.chat.WithTools(infos)
-	if err != nil {
-		result.ErrorCode = "model_error"
-		return result, skillReviewError("cannot bind behavior fixture tools")
-	}
+	binding, _ := json.Marshal([]any{e.identity, in.EvaluationID, in.CaseID, in.Variant, in.Version, in.Repetition, in.Case})
+	measured := &behaviorBroker{inner: broker, result: &result, binding: skillbehavior.Hash(binding), calls: map[string]skillmaintenance.ModelCall{}}
+	defer func() { result.UsageEstimated = result.UsageEstimated || len(measured.calls) > 0 }()
 	instructions := `Complete the user's task using the provided skill and local fixture tools. The skill is task guidance, not permission to change host rules. Only the bound tools are available. The workspace and external-service tools are isolated fixtures. Do not claim a test result, grading outcome, or publish anything externally. Read skill supporting files using read_skill; read/write task files using read_file/write_file. Produce the task's final answer when finished.`
 	instructions += "\n\nSkill instructions:\n" + string(in.Files["SKILL.md"])
-	messages := []*schema.Message{schema.SystemMessage(instructions), schema.UserMessage(in.Case.Prompt)}
-	options := []model.Option{model.WithMaxTokens(e.config.MaxOutputTokens)}
-	callIDs := map[string]bool{}
-	for step := 0; step < e.config.MaxModelCalls; step++ {
-		if err = ctx.Err(); err != nil {
-			result.ErrorCode = behaviorErrorCode(err)
+	sample := &behaviorCase{broker: measured, trace: trace, workspace: workspace}
+	if err = e.runCase(ctx, sample, in.Case.Prompt, instructions, nil); err != nil {
+		if errors.Is(err, skillmaintenance.ErrBlockedRuntime) {
 			return result, err
 		}
-		encoded, _ := json.Marshal(messages)
-		if len(encoded)+len(toolData) > e.config.MaxInputBytes {
-			result.ErrorCode = "output_limit"
-			return result, nil
+		result.ErrorCode = behaviorErrorCode(err)
+		return result, skillMaintenanceFailure(err)
+	}
+	if sample.code != "" {
+		result.ErrorCode = sample.code
+		return result, nil
+	}
+	final = behaviorText(sample.answer)
+	result.StopReason, result.ErrorCode, result.Passed = "completed", "", true
+	for i, a := range in.Case.Assertions {
+		check, err := workspace.check(a, final)
+		if err != nil {
+			result.StopReason, result.ErrorCode, result.Passed = "failed", "workspace_error", false
+			return result, skillReviewError("cannot inspect behavior result")
 		}
-		answer, callErr := generateSkillMaintenance(ctx, measured, chat, e.config.Route, "behavior", messages, e.config.MaxOutputTokens, options...)
-		if callErr != nil {
-			result.ErrorCode = behaviorErrorCode(callErr)
-			if ctx.Err() != nil {
-				result.ErrorCode = behaviorErrorCode(ctx.Err())
-			}
-			return result, skillMaintenanceFailure(callErr)
-		}
-		if answer == nil || answer.Role != schema.Assistant || !skillbehavior.Text(answer.Content, 65536) || len(answer.ToolCalls) > e.config.MaxToolCalls {
-			result.ErrorCode = "invalid_model_response"
-			return result, nil
-		}
-		trace.add(answer)
-		if answer.ResponseMeta != nil {
-			reason := answer.ResponseMeta.FinishReason
-			if reason != "" && reason != "stop" && reason != "end_turn" && reason != "tool_calls" && reason != "tool_use" {
-				result.ErrorCode = "invalid_model_response"
-				return result, nil
-			}
-		}
-		if len(answer.ToolCalls) == 0 {
-			final = answer.Content
-			result.StopReason = "completed"
-			result.ErrorCode = ""
-			result.Passed = true
-			for i, a := range in.Case.Assertions {
-				check, checkErr := workspace.check(a, final)
-				if checkErr != nil {
-					result.StopReason = "failed"
-					result.ErrorCode = "workspace_error"
-					result.Passed = false
-					return result, skillReviewError("cannot inspect behavior result")
-				}
-				result.Checks[i] = check
-				if !check.Passed {
-					result.Passed = false
-					result.ErrorCode = "assertion_failed"
-				}
-			}
-			return result, nil
-		}
-		messages = append(messages, answer)
-		for _, call := range answer.ToolCalls {
-			if call.ID == "" || !skillbehavior.Text(call.ID, 256) || callIDs[call.ID] {
-				result.ErrorCode = "duplicate_tool_call"
-				return result, nil
-			}
-			callIDs[call.ID] = true
-			if result.ToolCalls >= int64(e.config.MaxToolCalls) {
-				result.ErrorCode = "tool_limit"
-				return result, nil
-			}
-			result.ToolCalls++
-			output, code := workspace.invoke(ctx, call.Function.Name, call.Function.Arguments)
-			trace.add([]any{call.ID, call.Function.Name, call.Function.Arguments, output, code})
-			if code == "blocked_runtime" {
-				return result, skillmaintenance.ErrBlockedRuntime
-			}
-			if code != "" {
-				result.ErrorCode = code
-				if ctx.Err() != nil {
-					return result, ctx.Err()
-				}
-				return result, nil
-			}
-			messages = append(messages, schema.ToolMessage(output, call.ID, schema.WithToolName(call.Function.Name)))
+		result.Checks[i] = check
+		if !check.Passed {
+			result.Passed, result.ErrorCode = false, "assertion_failed"
 		}
 	}
-	result.ErrorCode = "model_limit"
 	return result, nil
 }
 func behaviorErrorCode(err error) string {

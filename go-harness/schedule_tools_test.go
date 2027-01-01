@@ -138,7 +138,7 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 		tools := backgroundToolsByName(t, list)
 		invoke := func(name string, input any) string {
 			raw, _ := json.Marshal(input)
-			out, err := tools[name].InvokableRun(ctx, string(raw))
+			out, err := tools[name].Run(ctx, string(raw))
 			if err != nil {
 				t.Fatal(phase, err)
 			}
@@ -158,7 +158,7 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 			if created.Spec.Source.Sender != "alice" || created.Spec.Notify.Conversation != "private" || created.Spec.Notify.ReplyTo != "message-1" {
 				t.Fatal(created)
 			}
-			if _, err = tools["schedule_manage"].InvokableRun(ctx, `{"action":"create","workspace":"/other"}`); err == nil {
+			if _, err = tools["schedule_manage"].Run(ctx, `{"action":"create","workspace":"/other"}`); err == nil {
 				t.Fatal("untrusted authority accepted")
 			}
 		case "other":
@@ -166,7 +166,7 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 				t.Fatal("foreign tasks leaked", out)
 			}
 			for _, action := range []string{"get", "history"} {
-				if _, err = tools["schedule_read"].InvokableRun(ctx, `{"action":"`+action+`","id":"`+created.Spec.ID+`"}`); !errors.Is(err, automation.ErrNotFound) {
+				if _, err = tools["schedule_read"].Run(ctx, `{"action":"`+action+`","id":"`+created.Spec.ID+`"}`); !errors.Is(err, automation.ErrNotFound) {
 					t.Fatal(err)
 				}
 			}
@@ -190,15 +190,15 @@ func TestScheduleToolsOwnershipLifecycleAndSourcePinning(t *testing.T) {
 				t.Fatal("corrupt task exposed to a model")
 			}
 			for _, input := range []string{`{"action":"get","id":"` + created.Spec.ID + `"}`} {
-				if _, err = tools["schedule_read"].InvokableRun(ctx, input); !errors.Is(err, automation.ErrNotFound) {
+				if _, err = tools["schedule_read"].Run(ctx, input); !errors.Is(err, automation.ErrNotFound) {
 					t.Fatal(err)
 				}
 			}
-			if _, err = tools["schedule_manage"].InvokableRun(ctx, fmt.Sprintf(`{"action":"delete","id":%q,"expected_revision":%d}`, created.Spec.ID, created.Revision)); !errors.Is(err, automation.ErrNotFound) {
+			if _, err = tools["schedule_manage"].Run(ctx, fmt.Sprintf(`{"action":"delete","id":%q,"expected_revision":%d}`, created.Spec.ID, created.Revision)); !errors.Is(err, automation.ErrNotFound) {
 				t.Fatal("model deleted a task with an unverifiable source", err)
 			}
 		case "revoked":
-			if _, err = tools["schedule_manage"].InvokableRun(ctx, `{"action":"delete","id":"`+created.Spec.ID+`","expected_revision":1}`); !errors.Is(err, harness.ErrPermissionDenied) {
+			if _, err = tools["schedule_manage"].Run(ctx, `{"action":"delete","id":"`+created.Spec.ID+`","expected_revision":1}`); !errors.Is(err, harness.ErrPermissionDenied) {
 				t.Fatal("grant bypass", err)
 			}
 		}
@@ -586,7 +586,7 @@ func TestScheduleToolsUpdateAndRunKeepAuthorityHostBound(t *testing.T) {
 		tools := backgroundToolsByName(t, list)
 		invoke := func(input any) (automation.Schedule, error) {
 			raw, _ := json.Marshal(input)
-			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			out, err := tools["schedule_manage"].Run(ctx, string(raw))
 			var v automation.Schedule
 			if err == nil {
 				err = json.Unmarshal([]byte(out), &v)
@@ -674,7 +674,7 @@ func TestDesktopScheduleNotificationPollAndAckLifecycle(t *testing.T) {
 		tools := backgroundToolsByName(t, list)
 		invoke := func(input any) automation.Schedule {
 			raw, _ := json.Marshal(input)
-			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			out, err := tools["schedule_manage"].Run(ctx, string(raw))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -816,7 +816,7 @@ func TestBotScheduleDynamicRouteLiveEventsAndCancel(t *testing.T) {
 				"prompt": "执行巡检",
 				"timing": map[string]any{"kind": "interval", "every_seconds": 3600, "timezone": "Asia/Shanghai"},
 			})
-			out, err := tools["schedule_manage"].InvokableRun(ctx, string(raw))
+			out, err := tools["schedule_manage"].Run(ctx, string(raw))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1044,10 +1044,10 @@ func TestPhase2ScheduleResultEventInboxTriageAndBotPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	created, err := c.scheduler.Create(ctx, automation.Spec{
-		Name:      "Daily digest",
-		Workspace: ws,
-		Prompt:    "Summarize commits",
-		Kind:      "interval",
+		Name:         "Daily digest",
+		Workspace:    ws,
+		Prompt:       "Summarize commits",
+		Kind:         "interval",
 		EverySeconds: 3600,
 		Notify: &automation.NotificationTarget{
 			Channel:      "desktop",

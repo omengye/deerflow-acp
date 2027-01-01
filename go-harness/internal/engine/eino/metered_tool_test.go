@@ -6,18 +6,23 @@ import (
 	"testing"
 
 	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	durablebudget "github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 type meteredToolProbe struct {
-	recordingTool
 	tracked model.BaseChatModel
 }
 
-func (p *meteredToolProbe) InvokableRun(ctx context.Context, _ string, _ ...tool.Option) (string, error) {
+func (p *meteredToolProbe) Info(context.Context) (*hosttool.Spec, error) {
+	type args struct {
+		Value string `json:"value,omitempty"`
+	}
+	return hosttool.Describe[args]("read_workspace", "read a workspace value")
+}
+func (p *meteredToolProbe) Run(ctx context.Context, _ string) (string, error) {
 	response, err := p.tracked.Generate(ctx, []*schema.Message{schema.UserMessage("isolated tool input")}, model.WithMaxTokens(32))
 	if err != nil {
 		return "", err
@@ -54,7 +59,7 @@ func TestToolModelIsLazyAndChargesParentRun(t *testing.T) {
 			probe := &meteredToolProbe{}
 			engine := newTestEngine(t, Config{ChatModel: fake, Budget: limits, BudgetLedger: ledger,
 				ExtensionFactory: func(context.Context, harness.RunRequest, json.RawMessage) (RunExtensions, error) {
-					return RunExtensions{Tools: []tool.BaseTool{probe}, BindToolModel: func(m model.BaseChatModel) { probe.tracked = m }}, nil
+					return RunExtensions{Tools: []hosttool.Tool{probe}, BindToolModel: func(m model.BaseChatModel) { probe.tracked = m }}, nil
 				},
 			})
 			result, err := engine.Run(durablebudget.WithScope(t.Context(), scope), req, nil, allowTool)

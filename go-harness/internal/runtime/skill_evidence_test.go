@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func evidenceSkill(t *testing.T, db *sql.DB, workspace string) skills.ReadObservation {
@@ -181,7 +181,7 @@ func TestSkillReadEvidenceAndOutcomeForLegacyBackground(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.attempt.RecordSkillRead(ctx, e); err == nil {
@@ -201,7 +201,7 @@ func TestSkillOutcomeBackgroundFailureTransactionPreservesUncertainty(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := &bt.FailTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Error: "PRIVATE_PROVIDER_FAILURE"}
+	request := &bt.Failure{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Error: "PRIVATE_PROVIDER_FAILURE"}
 	if _, err = f.store.db.Exec(`CREATE TRIGGER evidence_fault BEFORE INSERT ON harness_skill_outcomes BEGIN SELECT RAISE(ABORT,'fixture outbox fault'); END`); err != nil {
 		t.Fatal(err)
 	}

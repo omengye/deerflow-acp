@@ -16,10 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolidentity"
 )
@@ -30,7 +28,7 @@ var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 type callbackKey struct{}
 
 // WithCallbacks scopes external updates and reverse permission decisions to
-// the active Eino tool call. No callback or decision is retained by the tool.
+// the active host tool call. No callback or decision is retained by the tool.
 func WithCallbacks(ctx context.Context, callbacks Callbacks) context.Context {
 	return context.WithValue(ctx, callbackKey{}, callbacks)
 }
@@ -47,7 +45,7 @@ type invokeInput struct {
 
 type invokeTool struct {
 	toolidentity.Native
-	info    *schema.ToolInfo
+	info    *hosttool.Spec
 	root    string
 	parent  harness.Session
 	agents  map[string]harness.ACPAgentConfig
@@ -98,13 +96,13 @@ func lockInvocation(ctx context.Context, path string) (func(), error) {
 
 // Tool exposes only host configured agent names. A nonempty map is an explicit
 // opt-in; the caller omits this tool entirely in read-only/plan sessions.
-func Tool(root string, parent harness.Session, agents map[string]harness.ACPAgentConfig) (tool.InvokableTool, error) {
+func Tool(root string, parent harness.Session, agents map[string]harness.ACPAgentConfig) (hosttool.TextTool, error) {
 	return ToolForContext(context.Background(), root, parent, agents)
 }
 
 // ToolForContext retains the binding selected by the trusted task host even
 // when the model invokes the tool in a fresh execution context.
-func ToolForContext(ctx context.Context, root string, parent harness.Session, agents map[string]harness.ACPAgentConfig, policies ...harness.NetworkConfig) (tool.InvokableTool, error) {
+func ToolForContext(ctx context.Context, root string, parent harness.Session, agents map[string]harness.ACPAgentConfig, policies ...harness.NetworkConfig) (hosttool.TextTool, error) {
 	if !filepath.IsAbs(root) || parent.ID == "" || len(agents) == 0 || len(agents) > 16 {
 		return nil, errors.New("external ACP tool requires an absolute state root, parent session and 1..16 agents")
 	}
@@ -150,7 +148,7 @@ func ToolForContext(ctx context.Context, root string, parent harness.Session, ag
 		}
 	}
 	description += ". The host selects its working directory. The agent may request additional permission."
-	info, err := utils.GoStruct2ToolInfo[invokeInput]("invoke_acp_agent", description)
+	info, err := hosttool.Describe[invokeInput]("invoke_acp_agent", description)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +171,7 @@ func cloneEnv(src map[string]string) map[string]string {
 	return dst
 }
 
-func (t *invokeTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
+func (t *invokeTool) Info(context.Context) (*hosttool.Spec, error) { return t.info, nil }
 
 type sessionState struct {
 	SessionID    string         `json:"session_id"`
@@ -210,7 +208,7 @@ func sessionPersistenceFailure(operation string, err error) error {
 	return &sessionPersistenceError{operation: operation, cause: err}
 }
 
-func (t *invokeTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
+func (t *invokeTool) Run(ctx context.Context, args string) (string, error) {
 	var input invokeInput
 	decoder := json.NewDecoder(strings.NewReader(args))
 	decoder.DisallowUnknownFields()

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 func TestBackgroundPermissionInheritedPolicyGrant(t *testing.T) {
@@ -119,15 +119,15 @@ func TestBackgroundPermissionSuspendAfterApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"drain":"checkpoint after completed effect"}`)})
+	task, err = f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"drain":"checkpoint after completed effect"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = f.tasks.ReleaseSuspension(ctx, &bt.ReleaseSuspensionRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+	task, err = f.tasks.ReleaseSuspension(ctx, &bt.Release{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Start(ctx, &bt.StartTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.Start(ctx, &bt.Revision{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatalf("gracefully suspended checkpoint cannot start its next native attempt: %v", err)
 	}
 	f.scope.Attempt++
@@ -162,7 +162,7 @@ func suspendBackgroundPermissionFixture(t *testing.T, f *backgroundPermissionFix
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err = f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"drain":"new native checkpoint"}`)})
+	task, err = f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"drain":"new native checkpoint"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestBackgroundPermissionDrainWithoutPriorApproval(t *testing.T) {
 	f := newBackgroundPermissionFixture(t)
 	for _, expected := range []int64{2, 3} {
 		task := suspendBackgroundPermissionFixture(t, f)
-		if _, err := f.tasks.ReleaseSuspension(context.Background(), &bt.ReleaseSuspensionRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+		if _, err := f.tasks.ReleaseSuspension(context.Background(), &bt.Release{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 			t.Fatal(err)
 		}
 		f.open(t)
@@ -192,7 +192,7 @@ func TestBackgroundPermissionDrainFrontierRejectsDrift(t *testing.T) {
 				task := suspendBackgroundPermissionFixture(t, f)
 				var err error
 				if released {
-					task, err = f.tasks.ReleaseSuspension(ctx, &bt.ReleaseSuspensionRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+					task, err = f.tasks.ReleaseSuspension(ctx, &bt.Release{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -213,9 +213,9 @@ func TestBackgroundPermissionDrainFrontierRejectsDrift(t *testing.T) {
 					t.Fatal(err)
 				}
 				if released {
-					_, err = f.tasks.Start(ctx, &bt.StartTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+					_, err = f.tasks.Start(ctx, &bt.Revision{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 				} else {
-					_, err = f.tasks.ReleaseSuspension(ctx, &bt.ReleaseSuspensionRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
+					_, err = f.tasks.ReleaseSuspension(ctx, &bt.Release{TaskID: task.Spec.ID, ExpectedVersion: task.Version})
 				}
 				if err == nil {
 					t.Fatal("changed drain frontier resumed execution")
@@ -244,7 +244,7 @@ func TestBackgroundPermissionDrainRevokesUnusedGrantAtomically(t *testing.T) {
 	if _, err = f.native.DB().Exec(`CREATE TRIGGER fail_drain BEFORE INSERT ON harness_background_drain_manifests BEGIN SELECT RAISE(ABORT,'drain fault'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Suspend(ctx, &bt.SuspendTaskRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("next checkpoint")}); err == nil {
+	if _, err = f.tasks.Suspend(ctx, &bt.Checkpoint{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Checkpoint: []byte("next checkpoint")}); err == nil {
 		t.Fatal("drain frontier failure was ignored")
 	}
 	f.assertState(t, "running", "")
@@ -259,7 +259,7 @@ func TestBackgroundPermissionDrainRevokesUnusedGrantAtomically(t *testing.T) {
 	if err = f.native.DB().QueryRow(`SELECT state FROM harness_background_permission_grants WHERE id=?`, previous.GrantID).Scan(&state); err != nil || state != "revoked" {
 		t.Fatal("drain retained old attempt authority", state, err)
 	}
-	if _, err = f.tasks.ReleaseSuspension(ctx, &bt.ReleaseSuspensionRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.ReleaseSuspension(ctx, &bt.Release{TaskID: task.Spec.ID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 	f.open(t)

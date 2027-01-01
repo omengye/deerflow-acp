@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
 	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
@@ -70,7 +70,7 @@ func TestCommandTerminalResultsAndUncertainRetention(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			output, err := command.InvokableRun(context.Background(), `{"executable":"/allowed"}`)
+			output, err := command.Run(context.Background(), `{"executable":"/allowed"}`)
 			if (err != nil) != test.fail {
 				t.Fatalf("error=%v", err)
 			}
@@ -113,7 +113,7 @@ func TestCommandRejectsAmbiguousFieldsBeforeApprovalAndDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		command tool.InvokableTool
+		command hosttool.TextTool
 		raw     string
 	}{
 		{bash, `{"command":"first","Command":"private-second"}`},
@@ -129,7 +129,7 @@ func TestCommandRejectsAmbiguousFieldsBeforeApprovalAndDispatch(t *testing.T) {
 		if prepared, err := tc.command.(harness.ToolArgumentPreparer).PrepareToolArguments(t.Context(), tc.raw); prepared != "" || !errors.As(err, &invalid) || strings.Contains(err.Error(), "private-second") {
 			t.Errorf("unexpected preparation: %q %v", prepared, err)
 		}
-		if _, err := tc.command.InvokableRun(t.Context(), tc.raw); !errors.As(err, &invalid) || strings.Contains(err.Error(), "private-second") {
+		if _, err := tc.command.Run(t.Context(), tc.raw); !errors.As(err, &invalid) || strings.Contains(err.Error(), "private-second") {
 			t.Errorf("unexpected dispatch: %v", err)
 		}
 	}
@@ -161,7 +161,7 @@ func TestCommandCancellationJoinsBeforeReturning(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := command.InvokableRun(ctx, `{"executable":"/allowed"}`); done <- err }()
+	go func() { _, err := command.Run(ctx, `{"executable":"/allowed"}`); done <- err }()
 	select {
 	case <-waiting:
 	case <-time.After(3 * time.Second):
@@ -199,7 +199,7 @@ func TestCommandRejectsMalformedInputBeforeStarting(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, input := range []string{`null`, `[]`, `{"unknown":true}`, `{"executable":"/allowed"} {}`, `{"executable":"/allowed"} trailing`, `{"timeout_seconds":-1}`, `{"timeout_seconds":9223372036854775807}`} {
-		_, err := command.InvokableRun(context.Background(), input)
+		_, err := command.Run(context.Background(), input)
 		var rejected *harness.ToolNotExecutedError
 		if !errors.As(err, &rejected) {
 			t.Fatalf("missing pre-execution evidence for %q: %v", input, err)
@@ -207,7 +207,7 @@ func TestCommandRejectsMalformedInputBeforeStarting(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := command.InvokableRun(ctx, `{"executable":"/allowed"}`); !errors.Is(err, context.Canceled) {
+	if _, err := command.Run(ctx, `{"executable":"/allowed"}`); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled call=%v", err)
 	}
 	if backend.starts != 0 {
@@ -232,7 +232,7 @@ func TestCommandPreflightRejectsBeforeCredentialUse(t *testing.T) {
 	vault := toolTestVault(t)
 	for _, tc := range []struct {
 		name    string
-		build   func(harness.CommandBackend, harness.SandboxProvider, ...CommandOption) (tool.InvokableTool, error)
+		build   func(harness.CommandBackend, harness.SandboxProvider, ...CommandOption) (hosttool.TextTool, error)
 		args    string
 		message string
 	}{
@@ -258,7 +258,7 @@ func TestCommandPreflightRejectsBeforeCredentialUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := command.InvokableRun(t.Context(), `{"script":"fixture"}`); !errors.Is(err, harness.ErrPermissionDenied) {
+	if _, err := command.Run(t.Context(), `{"script":"fixture"}`); !errors.Is(err, harness.ErrPermissionDenied) {
 		t.Fatalf("direct invocation lost the host policy denial: %v", err)
 	}
 }
@@ -272,16 +272,13 @@ func TestPowerShellCommandSchemaRequiresScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema, err := info.ParamsOneOf.ToJSONSchema()
-	if err != nil {
-		t.Fatal(err)
-	}
+	schema := info.InputSchema
 	encoded, err := json.Marshal(schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(encoded), `"script"`) || strings.Contains(string(encoded), `"executable"`) || strings.Contains(string(encoded), `"args"`) || !strings.Contains(info.Desc, "PowerShell script") {
-		t.Fatalf("misleading PowerShell contract: %s %s", info.Desc, encoded)
+	if !strings.Contains(string(encoded), `"script"`) || strings.Contains(string(encoded), `"executable"`) || strings.Contains(string(encoded), `"args"`) || !strings.Contains(info.Description, "PowerShell script") {
+		t.Fatalf("misleading PowerShell contract: %s %s", info.Description, encoded)
 	}
 }
 
@@ -292,7 +289,7 @@ func TestCommandCleanupFailureRemainsVisible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := command.InvokableRun(context.Background(), `{"executable":"/allowed"}`)
+	output, err := command.Run(context.Background(), `{"executable":"/allowed"}`)
 	if !errors.Is(err, failure) || !strings.Contains(output, "owned-command") {
 		t.Fatalf("output=%q error=%v", output, err)
 	}
@@ -306,7 +303,7 @@ func TestCommandFailedExitDoesNotHideCleanupFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = command.InvokableRun(context.Background(), `{"executable":"/allowed"}`)
+	_, err = command.Run(context.Background(), `{"executable":"/allowed"}`)
 	var failed *harness.ToolExecutionFailedError
 	if !errors.Is(err, failure) || errors.As(err, &failed) {
 		t.Fatalf("cleanup error incorrectly classified as command failure: %v", err)
@@ -328,7 +325,7 @@ func TestCommandSpawnCertificateDoesNotHideWaitOrCleanupFailure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = command.InvokableRun(context.Background(), `{"executable":"/allowed"}`)
+			_, err = command.Run(context.Background(), `{"executable":"/allowed"}`)
 			var rejected *harness.ToolNotExecutedError
 			if err == nil || errors.As(err, &rejected) != (kind == "spawn") {
 				t.Fatalf("unsafe pre-execution classification: %v", err)

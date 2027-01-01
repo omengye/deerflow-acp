@@ -21,7 +21,7 @@ func TestInferToolRejectedArgumentsCarryNotExecutedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{`null`, `[]`, `{"count":"wrong"}`, `{"unknown":true}`, `{"count":1} {}`, `{"count":1} trailing`} {
-		_, err := item.InvokableRun(context.Background(), raw)
+		_, err := item.Run(context.Background(), raw)
 		var evidence *harness.ToolNotExecutedError
 		if !errors.As(err, &evidence) {
 			t.Fatalf("missing rejection evidence for %q: %v", raw, err)
@@ -30,7 +30,7 @@ func TestInferToolRejectedArgumentsCarryNotExecutedEvidence(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("malformed input invoked function %d times", calls)
 	}
-	if _, err := item.InvokableRun(context.Background(), `{"count":1}`); err != nil || calls != 1 {
+	if _, err := item.Run(context.Background(), `{"count":1}`); err != nil || calls != 1 {
 		t.Fatalf("valid input failed: %d %v", calls, err)
 	}
 }
@@ -43,7 +43,7 @@ func TestNativeReadOnlyFailuresCarryTerminalEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = item.InvokableRun(context.Background(), `{}`)
+			_, err = item.Run(context.Background(), `{}`)
 			var evidence *harness.ToolNoEffectError
 			if !errors.Is(err, cause) || errors.As(err, &evidence) != (name != "fixture_write") {
 				t.Fatalf("incorrect evidence for %s: %v", name, err)

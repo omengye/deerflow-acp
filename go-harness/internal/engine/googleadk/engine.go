@@ -38,8 +38,11 @@ type Binding struct {
 // Attempt contains only resources pinned by the execution host. Cleanup
 // always runs after the Runner's event iterator (including cancellation).
 type Attempt struct {
+	ACP                   *guard.ACPJob
+	AcquireRoleIO         func(context.Context, string) (func(), error)
 	Foreground            *Foreground
 	Roles                 map[string]agents.Spec
+	RoleCatalog           json.RawMessage
 	Metrics               *provider.Metrics
 	Compaction            *compaction.Config
 	BeforeModel           []llmagent.BeforeModelCallback
@@ -65,6 +68,7 @@ type Engine struct {
 	Checkpoints Checkpoints
 	// A worker uses its task-scoped key and pins the contract before dispatch.
 	TaskID      string
+	WorkerRole  agents.Invocation
 	Draining    func() bool
 	PinContract func(context.Context, string) error
 	Assets      harness.AssetResolver
@@ -90,10 +94,24 @@ func (e *Engine) Resume(ctx context.Context, req harness.RunRequest, key string,
 }
 
 func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, live harness.PermissionHandler) (result harness.RunResult, retErr error) {
+	caller := ctx
+	var postRunAvailable, postRunInvoked bool
 	defer func() {
 		if errors.Is(retErr, harness.ErrNoProgress) {
 			result.Limit = "no_progress"
 		}
+		// A hard host quota is a normal stop for a user turn. A worker
+		// needs the error to settle its own task and release its lease.
+		if e.TaskID == "" && retErr != nil && emit != nil {
+			if reason, resource, ok := quotaStop(retErr); ok {
+				result = harness.RunResult{StopReason: reason, Limit: resource}
+				retErr = emit(context.WithoutCancel(ctx), harness.RunEvent{SessionID: req.Session.ID, RunID: req.RunID, Kind: "budget_exhausted", Text: "run " + resource + " budget exhausted"})
+			}
+		}
+		// Set this evidence only after quota normalization and cleanup. A
+		// suspended turn can still finish and run its hook after resumption.
+		result.OptionalPostRunSkipped = retErr == nil && caller.Err() == nil && postRunAvailable && !postRunInvoked &&
+			result.StopReason != "waiting_input" && result.StopReason != "suspended" && result.StopReason != "cancelled"
 	}()
 	if req.Session.ID == "" || req.RunID == "" || emit == nil || e.Binding == nil || e.Sessions == nil || e.Open == nil || e.Checkpoints == nil {
 		return result, harness.ErrInvalidInput
@@ -148,7 +166,11 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		return result, err
 	}
 
+	if len(prior.RoleCatalog) != 0 {
+		ctx = context.WithValue(ctx, roleCatalogKey{}, prior.RoleCatalog)
+	}
 	a, err := e.Open(ctx, b, req, pinned, authorize, emit)
+	postRunAvailable = a.PostRun != nil
 	if a.Cleanup != nil {
 		defer func() { retErr = errors.Join(retErr, a.Cleanup()) }()
 	}
@@ -160,6 +182,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	next.TaskWaitsEnabled = hooks != nil && hooks.TaskWaitsEnabled
 	next.Extension = a.State
+	next.RoleCatalog = a.RoleCatalog
 	// Bind the public route and the admitted resources, never a credential.
 	next.Contract, err = contract([]any{a.Route.Provider, a.Route.BaseURL, a.Route.Model, a.Route.API, a.Route.OutputTokenParameter, req.Session.ConfigVersion, req.Session.RoleRevision, req.Session.RouteRevision, a.OutputLimit, a.MaxCalls, a.Thinking, a.Efforts, req.Session.ThinkingMode, req.Session.ReasoningEffort, a.Roles, a.State, a.Goal, a.Policy})
 	if err != nil {
@@ -170,6 +193,10 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 
 	cfg := llmagent.Config{Name: "lead", Tools: a.Tools.Tools, Toolsets: a.Tools.Toolsets, InstructionProvider: func(agent.ReadonlyContext) (string, error) { return a.Instruction, nil }, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: int32(a.OutputLimit)}}
+	private := hooks != nil && hooks.InputSource != nil && hooks.InputSource.RoleContext != nil
+	if private {
+		cfg.Name = "worker"
+	}
 	if e.PinContract != nil {
 		if err = e.PinContract(ctx, next.Contract); err != nil {
 			return result, err
@@ -196,6 +223,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		a.RoleID = req.Session.Role
 	}
 	g, err := guard.New(guard.Config{
+		ACP: a.ACP, Live: live,
 		Progress: prior.Progress,
 		Metrics:  a.Metrics,
 		Sessions: e.Sessions,
@@ -215,24 +243,8 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	a.Tools.Bind(g)
 	if key != "" && prior.ResumeModel == "" {
-		parts, err := a.Tools.ResumeWaits(ctx, prior.TaskWaits, hooks)
-		if err != nil {
+		if err = a.resumeCalls(ctx, req, prior, g, input, hooks); err != nil {
 			return result, err
-		}
-		if err = a.Foreground.resume(ctx, req, prior, a, g, input); err != nil {
-			return result, err
-		}
-		// ADK accepts decisions alone but expects all outstanding long
-		// running results in one delivery. Keep even a ready task_wait
-		// while a sibling delegation has paused again.
-		if len(parts) != 0 && a.Foreground.waiting() {
-			for _, b := range prior.TaskWaits {
-				if err := g.KeepTaskWait(b.Wait); err != nil {
-					return result, err
-				}
-			}
-		} else {
-			input.Parts = append(input.Parts, parts...)
 		}
 		if len(input.Parts) == 0 {
 			next.Invocation, next.Progress, next.TaskWaits = prior.Invocation, prior.Progress, g.TaskWaits()
@@ -248,6 +260,21 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: e.Sessions, Compaction: a.Compaction}
 	rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
+	if a.AcquireRoleIO != nil {
+		var stop context.CancelCauseFunc
+		ctx, stop = context.WithCancelCause(ctx)
+		defer stop(nil)
+		calls := new(int)
+		if a.ACP != nil {
+			calls = nil
+		}
+		slots, release, err := roleSlots(a.AcquireRoleIO, stop, 0, calls)
+		if err != nil {
+			return result, err
+		}
+		defer release()
+		rc.PluginConfig.Plugins = []*plugin.Plugin{slots, g.Plugin()}
+	}
 	if prior.ResumeModel != "" {
 		bind, err := plugin.New(plugin.Config{Name: "deerflow_resume_model", BeforeRunCallback: g.ResumeModel})
 		if err != nil {
@@ -261,7 +288,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	runCfg := agent.RunConfig{StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: a.MaxCalls}
 	var output provider.Output
-	var final, limited bool
+	var final, limited, refused bool
 	var answer strings.Builder
 	var events iter.Seq2[*session.Event, error]
 	if key != "" && prior.ResumeModel == "" {
@@ -311,7 +338,15 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		}
 		updates, projectionErr := output.Events(event)
 		for _, update := range updates {
+			if private {
+				continue
+			}
 			update.SessionID, update.RunID = req.Session.ID, req.RunID
+			// Channels and schedules filter by the public root agent name.
+			// Keep ADK's private author unchanged in native session history.
+			if update.AgentName == "lead" {
+				update.AgentName = "deerflow"
+			}
 			if update.Kind == "output_limit" {
 				limited = true
 			}
@@ -322,8 +357,9 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		if projectionErr != nil {
 			return result, projectionErr
 		}
-		if !event.Partial && event.Author == "lead" && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel && len(event.LongRunningToolIDs) == 0 {
+		if !event.Partial && event.Author == cfg.Name && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel && len(event.LongRunningToolIDs) == 0 {
 			final = true
+			refused = event.FinishReason == genai.FinishReasonSafety
 			answer.Reset()
 			for _, p := range event.Content.Parts {
 				if p != nil && !p.Thought {
@@ -362,12 +398,49 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	if limited {
 		return harness.RunResult{StopReason: "max_tokens"}, nil
 	}
+	if refused {
+		return harness.RunResult{StopReason: "refusal"}, nil
+	}
 	if a.PostRun != nil && answer.Len() > 0 {
+		postRunInvoked = true
 		if err = a.PostRun(ctx, answer.String()); err != nil {
 			return result, err
 		}
 	}
-	return harness.RunResult{StopReason: "end_turn", OptionalPostRunSkipped: a.PostRun == nil}, nil
+	return harness.RunResult{StopReason: "end_turn"}, nil
+}
+
+// The same quota can surface through the guard and the Runner. Never hide
+// a joined persistence error, a temporary hold, or an unrelated failure.
+func quotaStop(err error) (reason, resource string, ok bool) {
+	switch e := err.(type) {
+	case *budget.LimitError:
+		if e.Temporary {
+			return "", "", false
+		}
+		switch e.Resource {
+		case "model_calls", "tool_calls":
+			return "max_turn_requests", e.Resource, true
+		case "tokens":
+			return "max_tokens", e.Resource, true
+		case "time":
+			return "cancelled", e.Resource, true
+		}
+	case *budget.PersistenceError:
+		return "", "", false
+	case interface{ Unwrap() []error }:
+		for _, part := range e.Unwrap() {
+			stop, name, matched := quotaStop(part)
+			if !matched || resource != "" && resource != name {
+				return "", "", false
+			}
+			reason, resource = stop, name
+		}
+		return reason, resource, resource != ""
+	case interface{ Unwrap() error }:
+		return quotaStop(e.Unwrap())
+	}
+	return "", "", false
 }
 
 // The guard sees the durable media references, before the model callback

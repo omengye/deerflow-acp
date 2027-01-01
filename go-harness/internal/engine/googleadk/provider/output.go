@@ -88,7 +88,7 @@ func (out *Output) Events(e *session.Event) ([]harness.RunEvent, error) {
 	switch e.FinishReason {
 	case genai.FinishReasonMaxTokens:
 		events = append(events, harness.RunEvent{Kind: "output_limit", Text: "The model reached its output token limit."})
-	case "", genai.FinishReasonUnspecified, genai.FinishReasonStop:
+	case "", genai.FinishReasonUnspecified, genai.FinishReasonStop, genai.FinishReasonSafety:
 	default:
 		return events, harness.ErrModelResponseInvalid
 	}

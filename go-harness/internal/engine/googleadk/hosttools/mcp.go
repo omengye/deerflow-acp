@@ -10,10 +10,10 @@ import (
 	"strings"
 	"sync"
 
-	legacy "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/mcp"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -145,13 +145,14 @@ func (d *directory) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 			continue
 		}
 		e := &entry{trusted: true}
-		params := map[string]*schema.ParameterInfo{"query": {Type: schema.String, Desc: "Tool name or keywords."}}
+		params := &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{"query": {Type: "string", Description: "Tool name or keywords."}}}
 		desc := "Search the authorized MCP catalog. Matches are available on the next model step."
 		if name == "mcp_discover" {
-			params["server"] = &schema.ParameterInfo{Type: schema.String, Required: true, Desc: "Exact server name."}
+			params.Properties["server"] = &jsonschema.Schema{Type: "string", Description: "Exact server name."}
+			params.Required = []string{"server"}
 			desc = "Discover tools from one authorized MCP server."
 		}
-		info := &schema.ToolInfo{Name: name, Desc: desc + " Authorized servers: " + strings.Join(names, ", "), ParamsOneOf: schema.NewParamsOneOfByParams(params)}
+		info := &hosttool.Spec{Name: name, Description: desc + " Authorized servers: " + strings.Join(names, ", "), InputSchema: params}
 		if err := d.set.adapt(e, info); err != nil {
 			return nil, err
 		}
@@ -311,7 +312,7 @@ func (d *directory) pin(ctx context.Context, e *entry) error {
 	defer e.mu.Unlock()
 	c := d.set.cfg
 	pin := e.card.ToolPin
-	var adapter legacy.BaseTool
+	var adapter hosttool.Tool
 	var actual mcp.ToolPin
 	var err error
 	if c.MCPOrigin != "" && c.MCPOrigin != pin.Binding && (c.MCPHostRestore || d.teamRestore(e.card)) {

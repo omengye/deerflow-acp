@@ -12,8 +12,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
 )
@@ -46,16 +46,16 @@ type searchInput struct {
 
 // WorkspaceFactory pins one directory handle for the entire run. The engine
 // must call cleanup after all model and tool work has terminated.
-func WorkspaceFactory(ctx context.Context, req harness.RunRequest) ([]tool.BaseTool, func() error, error) {
+func WorkspaceFactory(ctx context.Context, req harness.RunRequest) ([]hosttool.Tool, func() error, error) {
 	return ConfiguredWorkspaceFactory(ctx, req, nil, nil)
 }
 
-func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]tool.BaseTool, func() error, error) {
+func ConfiguredWorkspaceFactory(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]hosttool.Tool, func() error, error) {
 	mode := WorkspaceHashline(req, harness.ToolPolicy{}, configured)
 	return mode.WorkspaceTools(ctx, req, configured, loadImage)
 }
 
-func (mode HashlineMode) WorkspaceTools(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]tool.BaseTool, func() error, error) {
+func (mode HashlineMode) WorkspaceTools(ctx context.Context, req harness.RunRequest, configured []harness.BuiltinToolConfig, loadImage SessionImageLoader) ([]hosttool.Tool, func() error, error) {
 	if mode != HashlineOff && mode != HashlineCode && mode != HashlineAll {
 		return nil, nil, fmt.Errorf("%w: unknown hashline mode", harness.ErrInvalidInput)
 	}
@@ -92,7 +92,7 @@ func (mode HashlineMode) WorkspaceTools(ctx context.Context, req harness.RunRequ
 		result, err = migratedWorkspaceTools(ctx, req, paths, result, configured)
 	}
 	if err == nil && loadImage != nil && req.Session.Mode != "plan" && !req.Session.IsReadOnly() {
-		var save tool.InvokableTool
+		var save hosttool.TextTool
 		save, err = saveSessionImageTool(paths, loadImage)
 		result = append(result, save)
 	}
@@ -179,7 +179,7 @@ func formatResultPath(root *os.Root, additional bool, name string) string {
 	return filepath.Join(root.Name(), filepath.FromSlash(name))
 }
 
-func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths) ([]tool.BaseTool, error) {
+func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspacePaths) ([]hosttool.Tool, error) {
 	read, err := inferTool("read_file", workspaceReadDescription, func(ctx context.Context, in readInput) (string, error) {
 		root, path, done, err := paths.document(ctx, in.Path, false, false)
 		if err != nil {
@@ -299,7 +299,7 @@ func workspaceTools(ctx context.Context, req harness.RunRequest, paths workspace
 	if err != nil {
 		return nil, err
 	}
-	result := []tool.BaseTool{read, list, search}
+	result := []hosttool.Tool{read, list, search}
 	if req.Session.Mode == "plan" {
 		return result, nil
 	}

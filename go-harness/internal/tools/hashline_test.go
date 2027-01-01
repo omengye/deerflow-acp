@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 )
 
 func TestHashlineAutomaticSourceFilesAndPinnedMode(t *testing.T) {
@@ -46,7 +46,7 @@ func TestHashlineAutomaticSourceFilesAndPinnedMode(t *testing.T) {
 				}
 				for name, code := range map[string]bool{"source.GO": true, "script.ps1": true, "Dockerfile": true, "notes.md": false, "report.log": false} {
 					input, _ := json.Marshal(map[string]string{"path": name})
-					raw, err := item.(tool.InvokableTool).InvokableRun(ctx, string(input))
+					raw, err := item.(hosttool.TextTool).Run(ctx, string(input))
 					if err != nil || strings.Contains(raw, `"anchors"`) != (code && !restricted) {
 						t.Fatalf("read %s: migrated=%v restricted=%v result=%s err=%v", name, migrated, restricted, raw, err)
 					}
@@ -115,20 +115,20 @@ func TestHashlineWorkspaceContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer close()
-			selected := map[string]tool.InvokableTool{}
+			selected := map[string]hosttool.TextTool{}
 			for _, entry := range tools {
 				info, err := entry.Info(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if info.Name == name || info.Name == "read_file" {
-					selected[info.Name] = entry.(tool.InvokableTool)
+					selected[info.Name] = entry.(hosttool.TextTool)
 				}
 			}
 			if selected[name] == nil || selected["read_file"] == nil {
 				t.Fatal("missing tools")
 			}
-			result, err := selected["read_file"].InvokableRun(ctx, `{"path":"a.txt"}`)
+			result, err := selected["read_file"].Run(ctx, `{"path":"a.txt"}`)
 			var page struct {
 				Version string
 				Anchors []string
@@ -140,7 +140,7 @@ func TestHashlineWorkspaceContract(t *testing.T) {
 			params := map[string]any{"path": "a.txt", "expected_version": page.Version, "edits": edits}
 			invoke := func() error {
 				raw, _ := json.Marshal(params)
-				_, err := selected[name].InvokableRun(ctx, string(raw))
+				_, err := selected[name].Run(ctx, string(raw))
 				return err
 			}
 			check := func(want string) {

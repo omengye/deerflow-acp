@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type backgroundInteractionAttemptKey struct{}
@@ -209,6 +209,13 @@ func (a *BackgroundInteractionAttempt) validateGrantTx(ctx context.Context, tx *
 	}
 	if p.SessionID != a.scope.Binding.ChildSessionID || p.RunID != a.scope.Binding.TaskID {
 		return "", harness.ErrExecutionConflict
+	}
+	provenance, err := readBackgroundIntentRole(ctx, tx, a.scope.Binding.RootBudgetID, intent.ID)
+	if err != nil {
+		return "", err
+	}
+	if err = checkWorkerChild(ctx, tx, a.scope.Binding, provenance); err != nil {
+		return "", err
 	}
 	var decision harness.PermissionDecision
 	var grantState string

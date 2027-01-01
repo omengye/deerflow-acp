@@ -13,8 +13,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/toolargs"
 )
 
@@ -224,7 +224,7 @@ func replaceLines(ctx context.Context, original string, edits []lineEdit) (strin
 	return out.String(), nil
 }
 
-func hashlineTool(paths workspacePaths, migrated bool, exact tool.InvokableTool) (tool.InvokableTool, error) {
+func hashlineTool(paths workspacePaths, migrated bool, exact hosttool.TextTool) (hosttool.TextTool, error) {
 	const desc = " Supply either the exact old/new pair or edits with inclusive start and optional end anchors from read_file. Each text replaces whole lines, empty deletes. Supply the full expected_version. All edits use the same original file."
 	apply := func(ctx context.Context, in anchoredEdit, all bool) (string, error) {
 		if in.Edits == nil {
@@ -239,7 +239,7 @@ func hashlineTool(paths workspacePaths, migrated bool, exact tool.InvokableTool)
 			if err != nil {
 				return "", err
 			}
-			return exact.InvokableRun(ctx, string(raw))
+			return exact.Run(ctx, string(raw))
 		}
 		if in.Old != nil || in.New != nil || all || len(in.ExpectedVersion) != 64 {
 			return "", harness.MarkToolNotExecuted(errors.New("line edits require a file version and cannot mix with exact replacement"))

@@ -59,7 +59,7 @@ func TestInvokeToolCorruptStateStopsBeforeRemoteDispatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = invoke.InvokableRun(context.Background(), `{"agent":"fixture","prompt":"work"}`)
+			_, err = invoke.Run(context.Background(), `{"agent":"fixture","prompt":"work"}`)
 			requireSessionPersistenceFailure(t, err)
 			body, err := os.ReadFile(file)
 			if err != nil || string(body) != state {

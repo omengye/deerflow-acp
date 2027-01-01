@@ -6,8 +6,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -40,7 +40,7 @@ func TestConfiguredLiveReadOnlyWebTools(t *testing.T) {
 			if c.Name == "web_fetch" {
 				args = `{"url":"https://www.cloudwego.io/docs/eino/"}`
 			}
-			out, err := item.(tool.InvokableTool).InvokableRun(context.Background(), args)
+			out, err := item.(hosttool.TextTool).Run(context.Background(), args)
 			if err != nil {
 				t.Fatal(err)
 			}

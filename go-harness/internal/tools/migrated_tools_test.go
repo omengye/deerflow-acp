@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/opencli"
 	"github.com/omengye/deerflow-acp/go-harness/internal/sandbox"
 	"github.com/omengye/deerflow-acp/go-harness/internal/session"
@@ -34,15 +34,15 @@ func TestMigratedWorkspaceOperationsAndBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeTools()
-	named := map[string]tool.InvokableTool{}
+	named := map[string]hosttool.TextTool{}
 	for _, item := range items {
 		info, _ := item.Info(ctx)
-		named[info.Name] = item.(tool.InvokableTool)
+		named[info.Name] = item.(hosttool.TextTool)
 	}
 	run := func(name string, args any) string {
 		t.Helper()
 		data, _ := json.Marshal(args)
-		out, err := named[name].InvokableRun(ctx, string(data))
+		out, err := named[name].Run(ctx, string(data))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -83,12 +83,12 @@ func TestMigratedWorkspaceOperationsAndBoundaries(t *testing.T) {
 		{"delete_path", map[string]any{"path": cwd, "recursive": true}},
 	} {
 		data, _ := json.Marshal(test.args)
-		if _, err := named[test.name].InvokableRun(ctx, string(data)); err == nil {
+		if _, err := named[test.name].Run(ctx, string(data)); err == nil {
 			t.Fatalf("accepted %s %+v", test.name, test.args)
 		}
 	}
 	run("write_file", map[string]any{"path": "moved/existing.txt", "content": "existing"})
-	if _, err := named["move_path"].InvokableRun(ctx, `{"source":"moved/note.txt","destination":"moved/existing.txt"}`); err == nil {
+	if _, err := named["move_path"].Run(ctx, `{"source":"moved/note.txt","destination":"moved/existing.txt"}`); err == nil {
 		t.Fatal("implicit overwrite")
 	}
 	run("delete_path", map[string]any{"path": "moved", "recursive": true})
@@ -123,10 +123,10 @@ func TestMigratedWorkspaceSymlinkMutationBoundary(t *testing.T) {
 	for _, item := range items {
 		info, _ := item.Info(context.Background())
 		if info.Name == "delete_path" {
-			if _, err := item.(tool.InvokableTool).InvokableRun(context.Background(), `{"path":"link/keep.txt","recursive":true}`); err == nil {
+			if _, err := item.(hosttool.TextTool).Run(context.Background(), `{"path":"link/keep.txt","recursive":true}`); err == nil {
 				t.Fatal("escaped symlink parent")
 			}
-			if _, err := item.(tool.InvokableTool).InvokableRun(context.Background(), `{"path":"link","recursive":true}`); err != nil {
+			if _, err := item.(hosttool.TextTool).Run(context.Background(), `{"path":"link","recursive":true}`); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -146,10 +146,10 @@ func TestWorkspacePreMutationRejectionsCarryEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	named := map[string]tool.InvokableTool{}
+	named := map[string]hosttool.TextTool{}
 	for _, item := range items {
 		info, _ := item.Info(context.Background())
-		named[info.Name] = item.(tool.InvokableTool)
+		named[info.Name] = item.(hosttool.TextTool)
 	}
 	for _, test := range []struct {
 		name string
@@ -162,7 +162,7 @@ func TestWorkspacePreMutationRejectionsCarryEvidence(t *testing.T) {
 		{"delete_path", map[string]any{"path": ".", "recursive": true}},
 	} {
 		encoded, _ := json.Marshal(test.args)
-		_, err := named[test.name].InvokableRun(context.Background(), string(encoded))
+		_, err := named[test.name].Run(context.Background(), string(encoded))
 		var rejected *harness.ToolNotExecutedError
 		if !errors.As(err, &rejected) {
 			t.Fatalf("pre-mutation %s lacks evidence: %v", test.name, err)
@@ -176,7 +176,7 @@ func TestWorkspacePreMutationRejectionsCarryEvidence(t *testing.T) {
 	}
 	// Once a mutation is attempted, do not claim that the operation was never
 	// executed merely because the OS rejects it.
-	_, err = named["delete_path"].InvokableRun(context.Background(), `{"path":".","recursive":false}`)
+	_, err = named["delete_path"].Run(context.Background(), `{"path":".","recursive":false}`)
 	var rejected *harness.ToolNotExecutedError
 	if !errors.As(err, &rejected) {
 		t.Fatal("workspace-root check must remain pre-execution")
@@ -187,7 +187,7 @@ func TestWorkspacePreMutationRejectionsCarryEvidence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "nonempty", "keep.txt"), []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = named["delete_path"].InvokableRun(context.Background(), `{"path":"nonempty"}`)
+	_, err = named["delete_path"].Run(context.Background(), `{"path":"nonempty"}`)
 	if err == nil || errors.As(err, &rejected) {
 		t.Fatalf("attempted removal falsely certified not executed: %v", err)
 	}
@@ -360,7 +360,7 @@ func TestOpenCLIArgumentsAndFailedReceipt(t *testing.T) {
 	}
 	literal := `a & echo PWNED $(danger) %PATH% "quoted"`
 	input, _ := json.Marshal(map[string]any{"site": "web", "command": "fetch", "arguments": []string{literal}})
-	out, err := item.InvokableRun(context.Background(), string(input))
+	out, err := item.Run(context.Background(), string(input))
 	var receipt interface{ ToolResult() string }
 	if err == nil || !errors.As(err, &receipt) || receipt.ToolResult() != out || !strings.Contains(out, `"exit_code":7`) || !strings.Contains(out, `"stdout_truncated":true`) {
 		t.Fatalf("receipt %s %v", out, err)
@@ -370,7 +370,7 @@ func TestOpenCLIArgumentsAndFailedReceipt(t *testing.T) {
 	}
 	starts := b.starts
 	for _, raw := range []string{`{"site":"github","command":"create"}`, `{"site":"web","command":"--delete"}`, `{"site":"web","command":"fetch","executable":"evil"}`, `{"site":"web","command":"fetch"} {}`} {
-		if _, err := item.InvokableRun(context.Background(), raw); err == nil {
+		if _, err := item.Run(context.Background(), raw); err == nil {
 			t.Fatal("untrusted input accepted")
 		}
 	}
@@ -433,14 +433,14 @@ func TestAdditionalWorkspaceRootsProtectPrimaryAndReturnReadablePaths(t *testing
 		t.Fatal(err)
 	}
 	defer closeTools()
-	named := map[string]tool.InvokableTool{}
+	named := map[string]hosttool.TextTool{}
 	for _, item := range items {
 		info, _ := item.Info(ctx)
-		named[info.Name] = item.(tool.InvokableTool)
+		named[info.Name] = item.(hosttool.TextTool)
 	}
 	run := func(name string, args any) (string, error) {
 		raw, _ := json.Marshal(args)
-		return named[name].InvokableRun(ctx, string(raw))
+		return named[name].Run(ctx, string(raw))
 	}
 
 	// Overlapping ancestor additional root must not bypass delete_path root protection.
@@ -508,7 +508,7 @@ func TestAdditionalWorkspaceRootsProtectPrimaryAndReturnReadablePaths(t *testing
 		info, _ := item.Info(ctx)
 		if info.Name == "search_files" {
 			raw, _ := json.Marshal(map[string]any{"path": extra, "text": "extra-needle"})
-			out, err := item.(tool.InvokableTool).InvokableRun(ctx, string(raw))
+			out, err := item.(hosttool.TextTool).Run(ctx, string(raw))
 			var matches []string
 			if err != nil || json.Unmarshal([]byte(out), &matches) != nil || len(matches) != 1 || !strings.HasPrefix(matches[0], globOut.Matches[0]+":") {
 				t.Fatalf("search_files did not return qualified path: %q %v", out, err)

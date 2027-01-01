@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type backgroundPermissionAuthority struct{ owner, session string }
@@ -157,7 +157,7 @@ func (f *backgroundPermissionFixture) wait(t *testing.T) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.tasks.WaitInput(ctx, &bt.WaitInputTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"sequence":1,"waiting":true}`)})
+	_, err = f.tasks.WaitInput(ctx, &bt.Checkpoint{TaskID: f.binding.TaskID, ExpectedVersion: task.Version, Checkpoint: []byte(`{"sequence":1,"waiting":true}`)})
 	if err != nil {
 		return err
 	}
@@ -174,7 +174,7 @@ func (f *backgroundPermissionFixture) resume(request harness.TaskApproval) error
 		return err
 	}
 	ctx = context.WithValue(ctx, backgroundPermissionGrantKey{}, grant)
-	_, err = f.tasks.Resume(ctx, &bt.ResumeRequest{TaskID: f.binding.TaskID, ExpectedVersion: request.TaskVersion, Data: grant.Data})
+	_, err = f.tasks.Resume(ctx, &bt.Resume{TaskID: f.binding.TaskID, ExpectedVersion: request.TaskVersion, Data: grant.Data})
 	return err
 }
 
@@ -293,7 +293,7 @@ func TestBackgroundPermissionParallelNativeTargetsAndOneUseGrants(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.tasks.Complete(ctx, &bt.CompleteTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
+	if _, err = f.tasks.Complete(ctx, &bt.Completion{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err != nil {
 		t.Fatal(err)
 	}
 	f.assertState(t, "completed", "completed")
@@ -415,7 +415,7 @@ func TestBackgroundPermissionDriftBlocksApprovedDispatch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = f.tasks.Start(context.Background(), &bt.StartTaskRequest{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err == nil {
+			if _, err = f.tasks.Start(context.Background(), &bt.Revision{TaskID: f.binding.TaskID, ExpectedVersion: task.Version}); err == nil {
 				t.Fatal("stale checkpoint authorized new attempt")
 			}
 		})
@@ -469,7 +469,7 @@ func TestBackgroundPermissionIdleCancellationRevokesAtomically(t *testing.T) {
 				t.Fatal(err)
 			}
 			cancel := func() error {
-				_, err := f.tasks.RequestCancel(ctx, &bt.RequestCancelRequest{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Reason: "cancel waiting work"})
+				_, err := f.tasks.RequestCancel(ctx, &bt.Cancellation{TaskID: task.Spec.ID, ExpectedVersion: task.Version, Reason: "cancel waiting work"})
 				return err
 			}
 			if _, err = f.native.DB().Exec(`CREATE TRIGGER fail_broker_cancel BEFORE UPDATE ON harness_background_permission_manifests WHEN NEW.state='closed' BEGIN SELECT RAISE(ABORT,'cancel broker fault'); END`); err != nil {

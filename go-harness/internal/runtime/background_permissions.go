@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 
-	bt "github.com/cloudwego/eino/adk/backgroundtask"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	bt "github.com/omengye/deerflow-acp/go-harness/internal/task"
 )
 
 type BackgroundInteractionFence func(context.Context, *sql.Tx, background.TaskScope, bool) error
@@ -77,6 +77,7 @@ type backgroundPermissionManifest struct {
 	SummaryHead                                                        ExecutionNativeHead
 	EventCursor                                                        int64
 	Interrupts                                                         []interaction.ExecutionInterruptBinding
+	Waits                                                              []interaction.TaskWaitBinding `json:"waits,omitempty"`
 }
 
 func readBackgroundNativeTask(ctx context.Context, tx *sql.Tx, id string) (*bt.Task, error) {
@@ -280,7 +281,7 @@ func (s *BackgroundInteractionStore) validateFrontier(ctx context.Context, tx *s
 	if cursor != m.EventCursor {
 		return harness.ErrExecutionUnresumable
 	}
-	frontier, err := executionReceiptFrontier(ctx, tx, m.Binding.ChildSessionID, m.Binding.TaskID)
+	frontier, err := backgroundDelegationFrontier(ctx, tx, m.Binding, m.Interrupts, m.Waits...)
 	if err != nil {
 		return err
 	}

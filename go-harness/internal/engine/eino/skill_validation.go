@@ -12,30 +12,22 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/model"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillmaintenance"
 )
 
 const skillReviewPromptVersion = "eino-skill-review-v2"
 
 type skillReviewer struct {
-	config  harness.SkillModelReviewConfig
-	models  [2]model.BaseChatModel
-	gate    chan struct{}
-	version string
+	config         harness.SkillModelReviewConfig
+	models         [2]*provider.Text
+	responseSchema any
+	gate           chan struct{}
+	version        string
 }
-
-type skillReviewRuntimeKey struct{}
 
 func (r *skillReviewer) Identity() string { return r.version }
-
-type skillReviewRuntime struct {
-	budget *runBudget
-	io     *runIO
-	sink   *eventSink
-}
 
 func skillReviewError(message string) error {
 	return fmt.Errorf("%w: %s", harness.ErrSkillValidation, message)
@@ -70,9 +62,8 @@ func NewSkillModelValidator(ctx context.Context, cfg harness.SkillModelReviewCon
 		if strings.TrimSpace(route.Model) == "" {
 			return nil, fmt.Errorf("%w: skill review model is required", harness.ErrInvalidInput)
 		}
-		var responseSchema any
 		if cfg.ResponseFormat == "json_schema" {
-			responseSchema = map[string]any{
+			r.responseSchema = map[string]any{
 				"type": "object", "additionalProperties": false,
 				"required": []string{"base_version", "candidate_version", "passed", "reason"},
 				"properties": map[string]any{
@@ -83,7 +74,7 @@ func NewSkillModelValidator(ctx context.Context, cfg harness.SkillModelReviewCon
 				},
 			}
 		}
-		chat, err := newMaintenanceText(ctx, route, responseSchema)
+		chat, err := provider.NewText(ctx, route)
 		if err != nil {
 			return nil, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: "validation", DetailCode: "model_initialization_failed"}
 		}
@@ -174,23 +165,19 @@ func (r *skillReviewer) Validate(ctx context.Context, input harness.SkillValidat
 		if i == 1 {
 			route = r.config.Evaluation
 		}
-		var reviewer model.BaseChatModel = r.models[i]
-		options := []model.Option{model.WithMaxTokens(r.config.MaxOutputTokens)}
+		req := provider.TextRequest{System: instruction, User: string(payload), MaxOutputTokens: r.config.MaxOutputTokens, JSONSchema: r.responseSchema}
 		maintenance, maintenanceScope := skillmaintenance.BrokerFromContext(ctx)
-		if runtime, ok := ctx.Value(skillReviewRuntimeKey{}).(*skillReviewRuntime); ok {
-			if maintenanceScope {
-				return report, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: stage}
-			}
-			// The candidate tool is still inside the parent's tracked I/O. Reuse
-			// its root ledger and usage sink for every actual review model call.
-			reviewer = &trackedModel{inner: reviewer, budget: runtime.budget, io: runtime.io, sink: runtime.sink}
-		}
-		messages := []*schema.Message{schema.SystemMessage(instruction), schema.UserMessage(string(payload))}
-		var answer *schema.Message
-		if maintenanceScope {
-			answer, err = generateSkillMaintenance(ctx, maintenance, reviewer, route, stage, messages, r.config.MaxOutputTokens, options...)
-		} else {
-			answer, err = reviewer.Generate(ctx, messages, options...)
+		review, parentScope := provider.SkillReviewFromContext(ctx)
+		var answer provider.TextResult
+		switch {
+		case parentScope && maintenanceScope:
+			return report, &harness.SkillValidationFailure{Code: "review_configuration_error", Stage: stage}
+		case parentScope:
+			answer, err = review(ctx, r.models[i], route.Model, req)
+		case maintenanceScope:
+			answer, err = generateSkillRequest(ctx, maintenance, r.models[i], route, stage, req)
+		default:
+			answer, err = r.models[i].Generate(ctx, req)
 		}
 		if err != nil || ctx.Err() != nil {
 			cause := err
@@ -206,18 +193,15 @@ func (r *skillReviewer) Validate(ctx context.Context, input harness.SkillValidat
 			}
 			return report, failure
 		}
-		decision, err := validateReviewResponse(answer, report, stage)
+		decision, err := validateReviewResponse(answer.Text, string(answer.Finish), report, stage)
 		if err != nil {
 			return report, err
 		}
-		check := harness.SkillModelCheck{Stage: stage, Provider: route.Provider, Model: route.Model, Passed: decision.Passed, Reason: decision.Reason, InputHash: fmt.Sprintf("%x", sha256.Sum256(append([]byte(instruction), payload...))), UsageEstimated: true, InputTokens: len(instruction) + len(payload), OutputTokens: len(answer.Content)}
-		if answer.ResponseMeta != nil && answer.ResponseMeta.Usage != nil {
-			usage := answer.ResponseMeta.Usage
-			if validSkillModelUsage(usage) {
-				check.InputTokens = usage.PromptTokens
-				check.OutputTokens = usage.CompletionTokens
-				check.UsageEstimated = false
-			}
+		check := harness.SkillModelCheck{Stage: stage, Provider: route.Provider, Model: route.Model, Passed: decision.Passed, Reason: decision.Reason, InputHash: fmt.Sprintf("%x", sha256.Sum256(append([]byte(instruction), payload...))), UsageEstimated: true, InputTokens: len(instruction) + len(payload), OutputTokens: len(answer.Text)}
+		if usage := answer.Usage; validSkillUsage(usage) {
+			check.InputTokens = int(usage.InputTokens)
+			check.OutputTokens = int(usage.OutputTokens)
+			check.UsageEstimated = false
 		}
 		report.ModelChecks = append(report.ModelChecks, check)
 		if stage == "security" {

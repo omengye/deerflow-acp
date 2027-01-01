@@ -6,10 +6,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/compose"
-	"github.com/cloudwego/eino/schema"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
+	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
 )
 
 func TestAskUserQuestionToolUsesHostIdentityAndReturnsAnswers(t *testing.T) {
@@ -22,16 +21,12 @@ func TestAskUserQuestionToolUsesHostIdentityAndReturnsAnswers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := compose.NewToolNode(context.Background(), &compose.ToolsNodeConfig{Tools: []tool.BaseTool{item}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, err := node.Invoke(context.Background(), schema.AssistantMessage("", []schema.ToolCall{{ID: "question-call", Type: "function", Function: schema.FunctionCall{Name: "ask_user_question", Arguments: `{"questions":[{"header":"环境","question":"部署到哪里？","options":[{"label":"测试"},{"label":"生产"}]},{"question":"备注是什么？"}]}`}}}))
-	if err != nil || len(output) != 1 {
+	output, err := item.(hosttool.TextTool).Run(interaction.WithToolCallID(context.Background(), "question-call"), `{"questions":[{"header":"环境","question":"部署到哪里？","options":[{"label":"测试"},{"label":"生产"}]},{"question":"备注是什么？"}]}`)
+	if err != nil || output == "" {
 		t.Fatalf("tool exchange failed: %+v %v", output, err)
 	}
 	var response harness.UserInputResponse
-	if err = json.Unmarshal([]byte(output[0].Content), &response); err != nil || response.Outcome != "accepted" || response.Answers[1].Answers[0] != "用户填写的文本" {
+	if err = json.Unmarshal([]byte(output), &response); err != nil || response.Outcome != "accepted" || response.Answers[1].Answers[0] != "用户填写的文本" {
 		t.Fatalf("answer lost: %+v %v", output, err)
 	}
 }
@@ -46,7 +41,7 @@ func TestAskUserQuestionRejectsInvalidArgumentsBeforeClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, raw := range []string{`null`, `{}`, `{"questions":[]}`, `{"questions":[{"id":"forged","question":"q"}]}`, `{"sessionId":"foreign","questions":[{"question":"q"}]}`, `{"questions":[{"question":"q"}]} {}`} {
-		_, err = item.(tool.InvokableTool).InvokableRun(context.Background(), raw)
+		_, err = item.(hosttool.TextTool).Run(context.Background(), raw)
 		var rejected *harness.ToolNotExecutedError
 		if !errors.As(err, &rejected) || called {
 			t.Fatalf("invalid request reached client: %s %v", raw, err)

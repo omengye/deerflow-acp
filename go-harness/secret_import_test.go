@@ -111,7 +111,7 @@ func newImportFixture(t *testing.T) importFixture {
 func (f importFixture) call(t *testing.T, args map[string]any) (map[string]any, error) {
 	t.Helper()
 	b, _ := json.Marshal(args)
-	out, err := f.manage.InvokableRun(context.Background(), string(b))
+	out, err := f.manage.Run(context.Background(), string(b))
 	for name, value := range f.values {
 		if strings.Contains(out, value) || err != nil && strings.Contains(err.Error(), value) {
 			t.Fatalf("%v exposed the %s value", args, name)
@@ -278,19 +278,19 @@ func TestSecretImportConfigWaitsForOtherConfigWriters(t *testing.T) {
 	// leaves everything as it was.
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := f.manage.InvokableRun(ctx, `{"action":"import_config"}`); err == nil || !secretNotExecuted(err) {
+	if _, err := f.manage.Run(ctx, `{"action":"import_config"}`); err == nil || !secretNotExecuted(err) {
 		t.Fatalf("import cancelled while another writer holds the lock = %v", err)
 	}
 	defer func(wait time.Duration) { configLockWait = wait }(configLockWait)
 	configLockWait = 200 * time.Millisecond
-	if _, err := f.manage.InvokableRun(context.Background(), `{"action":"import_config"}`); err == nil || !secretNotExecuted(err) || !strings.Contains(err.Error(), "retry shortly") {
+	if _, err := f.manage.Run(context.Background(), `{"action":"import_config"}`); err == nil || !secretNotExecuted(err) || !strings.Contains(err.Error(), "retry shortly") {
 		t.Fatalf("import while another writer keeps the lock = %v", err)
 	}
 	configLockWait = 10 * time.Second
 	// Otherwise the import waits for the other writer, then runs.
 	done := make(chan error, 1)
 	go func() {
-		_, err := f.manage.InvokableRun(context.Background(), `{"action":"import_config","fields":["network.proxy.url"]}`)
+		_, err := f.manage.Run(context.Background(), `{"action":"import_config","fields":["network.proxy.url"]}`)
 		done <- err
 	}()
 	select {
@@ -333,7 +333,7 @@ func TestSecretImportConfigWaitsForOtherConfigWriters(t *testing.T) {
 	// Without a config.yaml there is nothing to import.
 	none := *f.manage
 	none.sources = secretSources{}
-	if _, err := none.InvokableRun(context.Background(), `{"action":"import_config","dry_run":true}`); err == nil || !secretNotExecuted(err) || !strings.Contains(err.Error(), "without a config.yaml") {
+	if _, err := none.Run(context.Background(), `{"action":"import_config","dry_run":true}`); err == nil || !secretNotExecuted(err) || !strings.Contains(err.Error(), "without a config.yaml") {
 		t.Fatalf("import without config = %v", err)
 	}
 
@@ -341,7 +341,7 @@ func TestSecretImportConfigWaitsForOtherConfigWriters(t *testing.T) {
 	for _, session := range []harness.Session{{ID: "s1", Mode: "plan"}, {ID: "s1", Mode: "default", ApprovalMode: harness.ApprovalReadOnly}} {
 		limited := *f.manage
 		limited.run.Session = session
-		if _, err := limited.InvokableRun(context.Background(), `{"action":"import_config","dry_run":true}`); !errors.Is(err, harness.ErrPermissionDenied) || !secretNotExecuted(err) {
+		if _, err := limited.Run(context.Background(), `{"action":"import_config","dry_run":true}`); !errors.Is(err, harness.ErrPermissionDenied) || !secretNotExecuted(err) {
 			t.Fatalf("import in a %s/%s session = %v", session.Mode, session.ApprovalMode, err)
 		}
 	}
@@ -397,7 +397,7 @@ func TestImportConfigSkipsLegacyWebSearchHTTPSProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outRaw, err := items[1].(*secretTool).InvokableRun(context.Background(), `{"action":"import_config"}`)
+	outRaw, err := items[1].(*secretTool).Run(context.Background(), `{"action":"import_config"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
