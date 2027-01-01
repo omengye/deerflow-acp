@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSkillManageNativeProposalOwnership(t *testing.T) {
@@ -71,7 +72,7 @@ func TestSkillManageNativeProposalOwnership(t *testing.T) {
 				cfg.ModelRoutes = map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", BaseURL: server.URL + "/v1", APIKey: "fixture"}}
 				cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"editor": {Description: "Improve skills", SystemPrompt: "Propose improvements", Model: "child", Tools: []string{"skill_manage"}, Skills: []string{"research"}}}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 			defer cancel()
 			c := openSkillManageQueue(t, ctx, cfg)
 			defer func() {

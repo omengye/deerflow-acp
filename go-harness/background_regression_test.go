@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
@@ -128,7 +129,7 @@ func runTaskInspection(t *testing.T, engine string) {
 				skillToolResponse(w, req.Stream, "background_agent", args, "")
 			}))
 			defer provider.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 			defer cancel()
 			c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess})
 			if err != nil {

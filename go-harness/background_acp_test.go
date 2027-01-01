@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/acp/protocol"
 	"github.com/omengye/deerflow-acp/go-harness/internal/statusfeed"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func connectBackgroundACP(t *testing.T, ctx context.Context, client *Client, handler protocol.Handler) *protocol.Peer {
@@ -125,7 +126,7 @@ func runACPBackgroundOwnership(t *testing.T, engine string) {
 		fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":30,\"total_tokens\":80}}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(provider.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(40*time.Second))
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 8, MaxToolCalls: 2, MaxTokens: 100000}
 	client, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,

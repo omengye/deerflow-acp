@@ -15,6 +15,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skillmaintenance"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type sdkExperienceExtractor struct {
@@ -99,7 +100,7 @@ func testSkillLearningSDKNativeExecution(t *testing.T, bounded bool) {
 	if bounded {
 		cfg.ModelOutputLimits = fixtureModelOutputLimits(4096, "fixture")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(15*time.Second))
 	defer cancel()
 	c, err := Open(ctx, cfg)
 	if err != nil {

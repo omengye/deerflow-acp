@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestChannelModesNativeToolsAndDesktopResume(t *testing.T) {
@@ -73,7 +74,7 @@ func runChannelModes(t *testing.T, engine string) {
 				}))
 				defer provider.Close()
 				cfg.Provider, cfg.Model, cfg.BaseURL, cfg.APIKey = "openai", "fixture", provider.URL+"/v1", "fixture"
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 				defer cancel()
 				c, err := Open(ctx, cfg)
 				if err != nil {

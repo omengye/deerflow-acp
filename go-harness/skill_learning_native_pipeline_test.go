@@ -15,6 +15,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/runtime"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skilllearningtest"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 const nativeLearningInstruction = skilllearningtest.Instruction
@@ -37,7 +38,7 @@ func nativeLearningPipeline(t *testing.T, resolution bool, historicalStatus ...s
 			name = "automatic-existing"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(70*time.Second))
 			defer cancel()
 			workspace, cfg := skillFixture(t)
 			if err := os.WriteFile(filepath.Join(workspace, "config.json"), []byte(`{"verified":true,"token":"NATIVE_PRIVATE_TOKEN"}`), 0600); err != nil {

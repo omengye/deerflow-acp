@@ -15,6 +15,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type discoveryProvider struct {
@@ -219,7 +220,7 @@ func waitDiscoveryConsideredAfter(t *testing.T, ctx context.Context, c *Client, 
 }
 
 func TestSkillDiscoveryRepeatedRevisionsDoNotReplaceDistinctRoots(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(35*time.Second))
 	defer cancel()
 	workspace, cfg, provider := skillDiscoveryFixture(t)
 	cfg.SkillDiscovery = discoveryOptions()
@@ -269,7 +270,7 @@ func TestSkillDiscoveryRepeatedRevisionsDoNotReplaceDistinctRoots(t *testing.T) 
 }
 
 func TestSkillDiscoverySDKAndAuthenticatedManagement(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(50*time.Second))
 	defer cancel()
 	workspace, cfg, provider := skillDiscoveryFixture(t)
 	c, err := Open(ctx, cfg)

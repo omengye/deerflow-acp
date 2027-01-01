@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func skillToolResponse(w http.ResponseWriter, stream bool, name, args, text string, callIDs ...string) {
@@ -164,7 +165,7 @@ func TestSkillManageNativeCandidateScopeAndBudget(t *testing.T) {
 			if mode == "tool-denied" || mode == "host-denied-role" {
 				cfg.ToolPolicy = harness.ToolPolicy{Denylist: []string{"skill_manage"}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 			defer cancel()
 			c := openSkillManageQueue(t, ctx, cfg)
 			defer c.Close()

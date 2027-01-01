@@ -15,12 +15,13 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skilllearningtest"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSkillLearningNativeDelegatedPipelineAutomaticReviewAndPublication(t *testing.T) {
 	for _, automatic := range []bool{true} {
 		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(65*time.Second))
 			defer cancel()
 			workspace, cfg := skillFixture(t)
 			if err := os.WriteFile(filepath.Join(workspace, "config.json"), []byte(`{"verified":true,"token":"NATIVE_PRIVATE_LOCAL_TOKEN"}`), 0600); err != nil {

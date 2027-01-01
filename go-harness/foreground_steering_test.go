@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestACPForegroundSteeringAfterToolApproval(t *testing.T) {
@@ -23,7 +24,7 @@ func TestBuiltinEngineSteeringAfterApproval(t *testing.T) {
 func runForegroundSteeringAfterApproval(t *testing.T, engine string) {
 	const promptID = "desktop-prompt-1"
 	const correction = "Report only the contents of approved.txt."
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.IntegrationTimeout(30*time.Second))
 	defer cancel()
 	afterTool, releaseModel := make(chan struct{}), make(chan struct{})
 	var modelCalls, approvals atomic.Int32

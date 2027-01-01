@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSDKBackgroundParentContinuation(t *testing.T) {
@@ -170,7 +171,7 @@ func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool,
 	defer provider.Close()
 	// This scenario opens the durable SDK three times. Give setup/recovery its
 	// own headroom; each asynchronous task wait still has a shorter hard bound.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.IntegrationTimeout(2*time.Minute))
 	defer cancel()
 	started := time.Now()
 	phase := "initial tasks"

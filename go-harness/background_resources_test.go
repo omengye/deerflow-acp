@@ -14,6 +14,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type resourceFixture struct {
@@ -169,7 +170,7 @@ func TestBuiltinEngineMCPResourceDisconnectDrain(t *testing.T) {
 func runMCPResourceDisconnectDrain(t *testing.T, engine string) {
 	f := newResourceFixture(t)
 	f.config.NewSessionEngine = engine
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(45*time.Second))
 	defer cancel()
 	c, err := Open(ctx, f.config)
 	if err != nil {

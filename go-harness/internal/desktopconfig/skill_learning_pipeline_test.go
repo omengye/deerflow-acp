@@ -15,6 +15,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills/evolution"
 	"github.com/omengye/deerflow-acp/go-harness/internal/storage/sqlite"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -29,7 +30,7 @@ import (
 func TestSkillLearningSettingsNativeAutomaticPipeline(t *testing.T) {
 	for _, create := range []bool{false, true} {
 		t.Run(fmt.Sprintf("create=%t", create), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(120*time.Second))
 			defer cancel()
 			options, doc := reviewDocument(t)
 			provider := skilllearningtest.PrimaryRoutes(t, create)

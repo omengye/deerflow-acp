@@ -16,6 +16,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 // This fixture uses the public SDK and real ADK Runner, with a local model
@@ -132,7 +133,7 @@ func newContinuationRoleFixture(t *testing.T, write bool, roles *harness.Subagen
 	}))
 	t.Cleanup(provider.Close)
 	var cancel context.CancelFunc
-	f.ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
+	f.ctx, cancel = context.WithTimeout(context.Background(), testutil.IntegrationTimeout(45*time.Second))
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 4, MaxTokens: 100000}
 	if len(modelLimit) > 0 {

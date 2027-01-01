@@ -18,6 +18,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/channels"
 	pr "github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	hr "github.com/omengye/deerflow-acp/go-harness/internal/runtime"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func bindTestBotChannel(t *testing.T, c *Client, workspace, mode string, revision int64) (channels.Dispatch, channels.BotTarget) {
@@ -54,7 +55,7 @@ func runBotChannelMatrix(t *testing.T, engine string) {
 	for i, bot := range modes {
 		for j, channel := range modes {
 			t.Run(bot+"/"+channel, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), testutil.IntegrationTimeout(45*time.Second))
 				defer cancel()
 				var calls atomic.Int32
 				model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -135,7 +136,7 @@ func runBotChannelMatrix(t *testing.T, engine string) {
 }
 
 func TestBotChannelPinnedOriginAndRevocation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.IntegrationTimeout(40*time.Second))
 	defer cancel()
 	exe, err := os.Executable()
 	if err != nil {

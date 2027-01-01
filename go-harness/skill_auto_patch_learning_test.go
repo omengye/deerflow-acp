@@ -11,6 +11,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type sdkAutoPatchLearningEvaluator struct{}
@@ -53,7 +54,7 @@ func TestSkillLearningAutoPatchSDKStageReadinessAndManagementStatus(t *testing.T
 			case "no-matching":
 				cfg.SkillLearning.Matching, cfg.SkillExperienceMatcher = nil, nil
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(10*time.Second))
 			defer cancel()
 			c, err := Open(ctx, cfg)
 			if err != nil {

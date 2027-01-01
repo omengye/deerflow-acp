@@ -12,6 +12,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSkillLearningCreationRetryManagementStrictCompleteObjects(t *testing.T) {
@@ -98,7 +99,7 @@ func TestSkillLearningCreationRetrySDKManagementSharedDispatcherAndDisabledRepla
 		}
 		return harness.RunResult{StopReason: "end_turn"}, nil
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(35*time.Second))
 	defer cancel()
 	c, err := Open(ctx, cfg)
 	if err != nil {
@@ -120,7 +121,7 @@ func TestSkillLearningCreationRetrySDKManagementSharedDispatcherAndDisabledRepla
 		}
 	}
 	var proposal, job string
-	for deadline := time.Now().Add(14 * time.Second); time.Now().Before(deadline); {
+	for deadline := time.Now().Add(testutil.IntegrationTimeout(14 * time.Second)); time.Now().Before(deadline); {
 		_ = c.store.DB().QueryRow(`SELECT i.proposal_id,i.job_id FROM df_skill_generation_inputs i JOIN df_skill_proposals p ON p.id=i.proposal_id JOIN df_skill_maintenance_jobs j ON j.id=i.job_id WHERE p.status='pending_review' AND j.state='completed' LIMIT 1`).Scan(&proposal, &job)
 		if proposal != "" {
 			break

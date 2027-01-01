@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSDKSkillReadsAttributeForegroundAndBackgroundToOneRoot(t *testing.T) {
@@ -69,7 +70,7 @@ func TestSDKSkillReadsAttributeForegroundAndBackgroundToOneRoot(t *testing.T) {
 	cfg.ModelOutputLimits = fixtureModelOutputLimits(128, cfg.Model, "child")
 	cfg.Subagents = &harness.SubagentsConfig{CustomAgents: map[string]harness.AgentConfig{"reader": {Description: "Read skills", SystemPrompt: "Read the assigned skill and support file", Model: "child", Tools: []string{"skill", "read_skill_file"}, Skills: []string{"research"}}}}
 	cfg.Budget = &harness.BudgetLimits{MaxModelCalls: 12, MaxToolCalls: 8, MaxTokens: 100000}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(20*time.Second))
 	defer cancel()
 	c, err := Open(ctx, cfg)
 	if err != nil {

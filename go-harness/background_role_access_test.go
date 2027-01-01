@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSDKRoleCannotUseRootTaskAuthorityForSibling(t *testing.T) {
@@ -83,7 +84,7 @@ func runTaskSiblingIsolation(t *testing.T, engine string) {
 				writeTreeModelResponse(w, req.Stream, message, finish)
 			}))
 			defer provider.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(20*time.Second))
 			defer cancel()
 			depth, concurrency, tasks := 3, 1, 2
 			cfg := Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", PermissionMode: harness.PermissionModeFullAccess, BackgroundWorkers: 1,

@@ -18,10 +18,11 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSkillFeedbackSDKAndAuthenticatedManagement(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 	defer cancel()
 	workspace, cfg := skillFixture(t)
 	var modelCalls atomic.Int32

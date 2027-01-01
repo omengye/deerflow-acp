@@ -13,6 +13,7 @@ import (
 	deerflow "github.com/omengye/deerflow-acp/go-harness"
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestManagedSourcesSaveLaunchAndRegistrySettingsStaySeparate(t *testing.T) {
@@ -58,7 +59,7 @@ func TestManagedSourcesSaveLaunchAndRegistrySettingsStaySeparate(t *testing.T) {
 		t.Fatalf("managed YAML not consumed: %+v", cfg.Skills)
 	}
 	// Use this fixture's portable state directory across configuration reloads.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(20*time.Second))
 	defer cancel()
 	client, err := deerflow.Open(ctx, cfg)
 	if err != nil {

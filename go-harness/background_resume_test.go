@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) {
@@ -105,7 +106,7 @@ func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
 		fmt.Fprint(w, "data: {\"id\":\"fixture\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":30,\"total_tokens\":80}}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(provider.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(50*time.Second))
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 2, MaxTokens: 100000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,

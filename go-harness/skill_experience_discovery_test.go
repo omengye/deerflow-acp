@@ -12,6 +12,7 @@ import (
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/modelstreamtest"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type sdkExperienceReview struct{}
@@ -136,7 +137,7 @@ func sdkExperienceDiscoveryLoopbackOptions(t *testing.T, newCapability, automati
 		}
 		return harness.RunResult{StopReason: "end_turn"}, nil
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 	defer cancel()
 	c, err := Open(ctx, cfg)
 	if err != nil {

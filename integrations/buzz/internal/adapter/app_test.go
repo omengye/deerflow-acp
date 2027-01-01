@@ -192,7 +192,11 @@ func TestAppReactionFailureDoesNotBlockACP(t *testing.T) {
 	for _, mode := range []string{"rejected", "transport", "delivery_unknown", "invalid receipt", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			a, agent := offlineApp(t)
-			a.Config.Buzz.Acknowledgement.Timeout = .01
+			// Only the timeout case needs an artificially short deadline.
+			// A transport failure must exercise the entire retry policy.
+			if mode == "timeout" {
+				a.Config.Buzz.Acknowledgement.Timeout = .01
+			}
 			m := testMessage(t, "a", 1)
 			if _, err := a.State.EnqueueAndAdvance(context.Background(), m.Channel, 1, []Message{m}, "thread"); err != nil {
 				t.Fatal(err)

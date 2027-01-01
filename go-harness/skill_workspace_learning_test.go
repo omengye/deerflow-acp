@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 type sdkWorkspaceConsolidator struct{ calls atomic.Int32 }
@@ -63,7 +64,7 @@ func TestSkillLearningWorkspaceSDKManagementConsentLineageAndDispatcher(t *testi
 				}
 				cfg.SkillGeneration = &harness.SkillGenerationOptions{Model: harness.SkillGenerationModelConfig{Route: route}, Policy: budget, Sources: []string{"project"}}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(25*time.Second))
 			defer cancel()
 			c, err := Open(ctx, cfg)
 			if err != nil {

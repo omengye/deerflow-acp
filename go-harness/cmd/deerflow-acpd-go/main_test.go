@@ -23,6 +23,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/internal/configschema"
 	"github.com/omengye/deerflow-acp/go-harness/internal/launch"
 	"github.com/omengye/deerflow-acp/go-harness/internal/localhost"
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 // Running the compiled test binary as a child exercises the actual daemon main
@@ -149,7 +150,7 @@ func TestDaemonRetentionOnRestartHonorsExplicitFlag(t *testing.T) {
 
 func (p *daemonProcess) endpoint(t *testing.T, dir string) localhost.Endpoint {
 	t.Helper()
-	deadline := time.NewTimer(20 * time.Second)
+	deadline := time.NewTimer(testutil.IntegrationTimeout(20 * time.Second))
 	defer deadline.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -188,7 +189,11 @@ func connectCommand(t *testing.T, ep localhost.Endpoint, command string) (net.Co
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	// One connection covers initialization, model changes and multiple
+	// prompts. Instrumented SQLite runs inside the daemon on every turn.
+	if err = c.SetDeadline(time.Now().Add(testutil.IntegrationTimeout(10 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = fmt.Fprintf(c, "DFACP/1 %s %s\n", ep.Token, command); err != nil {
 		t.Fatal(err)
 	}
