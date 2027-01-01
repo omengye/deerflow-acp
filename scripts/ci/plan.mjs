@@ -40,7 +40,7 @@ export function plan(event, paths) {
                /^docs\/(go-acp-portable|harness-reliability-20261012|skill-business-suites|deerflow-capabilities|channel-plugins)\.md$/.test(path)) {
       // Both portable assemblers copy these files into the package.
       result.desktop = result.portable = true;
-    } else if (/^docs\/(go-native-tools|search-plugins|eino-external-acp|model-output-limits|skill-python-support-20261018|eino-three-iterations-20261004)\.md$/.test(path)) {
+    } else if (/^docs\/(go-native-tools|search-plugins|external-acp|model-output-limits|skill-python-support-20261018|eino-three-iterations-20261004)\.md$/.test(path)) {
       result.desktop = true;
     } else if (!/^(docs\/|[^/]+\.md$|\.gitignore$)/.test(path)) {
       // A new build input must not silently turn into a docs-only change.

@@ -16,6 +16,7 @@ test('docs only, desktop, Team and Buzz are independent', () => {
 
 test('packaged documentation keeps its build checks, including a rename into ordinary docs', () => {
   assert.deepEqual(pr('docs/go-native-tools.md'), { ...none, desktop: true });
+  assert.deepEqual(pr('docs/external-acp.md'), { ...none, desktop: true });
   assert.deepEqual(pr('docs/channel-plugins.md', 'docs/renamed.md'), { ...none, portable: true, desktop: true });
 });
 
