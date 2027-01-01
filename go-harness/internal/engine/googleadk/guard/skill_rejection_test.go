@@ -15,6 +15,25 @@ type rejectedProposal string
 func (e rejectedProposal) SkillRejectionCode() string { return string(e) }
 func (e rejectedProposal) Error() string              { return "private-proposal-id" }
 
+func TestInvalidCandidateGuidanceDoesNotEchoArguments(t *testing.T) {
+	req := harness.PermissionRequest{
+		ToolName: "skill_manage", TrustedBuiltin: true,
+		Arguments: json.RawMessage(`{"action":"get","target":"private-target"}`),
+	}
+	c, ok := rejectedArguments(req, harness.MarkToolNotExecuted(harness.ErrInvalidInput))
+	if !ok || string(c.request.Arguments) != "{}" || c.receipt.Error != invalidCandidateGuidance {
+		t.Fatal("preflight must replace raw arguments with fixed guidance")
+	}
+	for _, err := range []error{nil, harness.MarkToolNotExecuted(rejectedProposal("invalid_request"))} {
+		response := skillRejection(c, err)
+		body, marshalErr := json.Marshal(response)
+		if marshalErr != nil || response["code"] != "invalid_request" || response["error"] != invalidCandidateGuidance ||
+			response["live_skill_changed"] != false || strings.Contains(string(body), "private-") {
+			t.Fatal("candidate failure must remain actionable without revealing the target")
+		}
+	}
+}
+
 func TestSkillRejectionRequiresCertifiedLocalOutcome(t *testing.T) {
 	rejection := harness.MarkToolNotExecuted(rejectedProposal("not_found"))
 	for _, tc := range []struct {

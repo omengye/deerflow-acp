@@ -6,6 +6,10 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 )
 
+// Use the same bounded guidance for preflight and execution failures. The
+// preflight receipt has already discarded the rejected arguments.
+const invalidCandidateGuidance = "Invalid skill candidate request. Submit a complete candidate with create or edit. For inspection, get requires the proposal_id returned by create/edit. Use automatic validation and never write registry tables."
+
 // Never forward a proposal ID, private target, raw error or extension output
 // after a rejection. The terminal receipt must have been persisted first.
 func skillRejection(c call, err error) map[string]any {
@@ -27,7 +31,7 @@ func skillRejection(c call, err error) map[string]any {
 	var message string
 	switch code {
 	case "invalid_request":
-		message = "Invalid skill candidate request."
+		message = invalidCandidateGuidance
 	case "permission_denied":
 		message = "The target is outside this agent's authorized skill scope."
 	case "not_found":

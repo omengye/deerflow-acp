@@ -30,7 +30,7 @@ func rejectedArguments(p harness.PermissionRequest, err error) (call, bool) {
 		if !errors.Is(err, harness.ErrInvalidInput) {
 			return call{}, false
 		}
-		code, message = "invalid_request", "Invalid skill candidate request."
+		code, message = "invalid_request", invalidCandidateGuidance
 	case "execute", "bash":
 		var invalid *harness.ToolArgumentError
 		if !errors.As(err, &invalid) || (invalid.Code != "invalid_command_request" && invalid.Code != "invalid_command_arguments") {
