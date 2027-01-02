@@ -60,8 +60,8 @@ $selection = Get-DailyGoSelection "$module/internal/runtime" @($limit, 'TestNew'
 Assert-Batch (($selection.Names -join ',') -ceq 'TestNew,TestConcurrentNew' -and $selection.Deferred[0] -ceq $limit) 'Capacity deferral leaked to a new test'
 $selection = Get-DailyGoSelection "$module/internal/runtime/nested" @($limit) $policy
 Assert-Batch ($selection.Names.Count -eq 1) 'Capacity policy leaked to another package'
-$selection = Get-DailyGoSelection $module @('TestConcurrentNew','TestNew','TestSDKMixedRoleAncestryAndSingleSlotWait') $policy -Race
-Assert-Batch ($selection.Names.Count -eq 2 -and $selection.Deferred[0] -ceq 'TestNew') 'Wrong daily Race selection'
+$selection = Get-DailyGoSelection $module @('TestConcurrentNew','TestNew','TestSDKMixedRoleAncestryAndSingleSlotWait','TestSDKMCPDisconnectPreservesUncertainExternalEffect') $policy -Race
+Assert-Batch ($selection.Names.Count -eq 3 -and $selection.Deferred[0] -ceq 'TestNew') 'Wrong daily Race selection'
 $mixedPattern = Get-GoTestPattern @('TestOne', 'TestTwo', 'TestMore') @{TestOne=@('a','b');TestTwo=@('c')}
 Assert-Batch ($mixedPattern -ceq '^(TestMore)$|^TestOne$/^(a|b)$|^TestTwo$/^(c)$') 'Go subtests lost their parent boundary'
 Assert-BatchFailure { Get-GoTestPattern @('TestX') @{TestX=@('.*')} } 'Invalid subtest'

@@ -3,13 +3,10 @@ package provider
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
-	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/model/openaimodel"
 	"google.golang.org/genai"
 )
 
@@ -56,50 +53,36 @@ func NewReviewText(ctx context.Context, route harness.ModelRoute, thinking harne
 }
 
 func newText(ctx context.Context, route harness.ModelRoute, disable harness.ThinkingConfig) (*Text, error) {
-	cfg, legacy, err := routeClient(ctx, route)
+	spec, err := routeSpec(ctx, route)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := prepareClient(cfg); err != nil {
-		return nil, err
-	}
-	policy, err := streamTimeouts()
-	if err != nil {
-		return nil, err
+	setExtra := func(k string, v any) {
+		if spec.extraJSON == nil {
+			spec.extraJSON = make(map[string]any)
+		}
+		spec.extraJSON[k] = v
 	}
 	switch disable.Parameter {
 	case "enable_thinking":
-		cfg.Options = append(cfg.Options, option.WithJSONSet("enable_thinking", false))
+		setExtra("enable_thinking", false)
 	case "thinking_type":
-		cfg.Options = append(cfg.Options, option.WithJSONSet("thinking.type", "disabled"))
+		setExtra("thinking.type", "disabled")
 	case "reasoning_effort":
 		field := "reasoning_effort"
-		if cfg.API == openaimodel.APIResponses {
+		if spec.responses {
 			field = "reasoning.effort"
 		}
-		cfg.Options = append(cfg.Options, option.WithJSONSet(field, "none"))
+		setExtra(field, "none")
 	}
-	cfg.Options = append(cfg.Options, option.WithMiddleware(func(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-		r.Header.Set("Accept", "text/event-stream")
-		if legacy {
-			if err := chatFields(r, true, false); err != nil {
-				return nil, err
-			}
-		}
-		capture, ok := r.Context().Value(textAttemptKey{}).(*attempt)
-		if !ok {
-			return nil, errContext
-		}
-		return capture.dispatch(r, next, policy)
-	}))
-	llm, err := openaimodel.NewModel(ctx, route.Model, cfg)
+	llm, err := newThinLLM(spec)
 	if err != nil {
 		return nil, err
 	}
-	return &Text{llm: llm, chat: cfg.API == openaimodel.APIChatCompletions}, nil
+	return &Text{llm: llm, chat: !spec.responses}, nil
 }
 
-// Generate consumes the entire official stream, including trailing usage.
+// Generate consumes the entire stream, including trailing usage.
 // The final non-partial ADK response contains the consolidated answer.
 // A tool request is never executable, even via an unexpected provider reply.
 func (t *Text) Generate(ctx context.Context, in TextRequest) (TextResult, error) {
@@ -123,8 +106,6 @@ func (t *Text) generate(ctx context.Context, in TextRequest, observation *Observ
 		cfg.ResponseJsonSchema = in.JSONSchema
 	}
 	req := &model.LLMRequest{Model: t.llm.Name(), Contents: []*genai.Content{genai.NewContentFromText(in.User, genai.RoleUser)}, Config: cfg}
-	capture := &attempt{stream: true}
-	ctx = context.WithValue(ctx, textAttemptKey{}, capture)
 	for r, err := range t.llm.GenerateContent(ctx, req, true) {
 		if observation != nil {
 			observation.Progress(r)
@@ -133,12 +114,9 @@ func (t *Text) generate(ctx context.Context, in TextRequest, observation *Observ
 			return result, cause
 		}
 		if err != nil {
-			return result, capture.failure(err)
+			return result, err
 		}
 		if r == nil || r.Partial {
-			if r != nil && capture.watch != nil {
-				capture.watch.progress()
-			}
 			continue
 		}
 		if r.ErrorCode != "" || r.Interrupted {
@@ -148,9 +126,6 @@ func (t *Text) generate(ctx context.Context, in TextRequest, observation *Observ
 			return result, ErrMissingTerminal
 		}
 		result.Finish = r.FinishReason
-		if t.chat && result.Finish == genai.FinishReasonOther {
-			result.Finish = capture.chatFinish()
-		}
 		result.Usage = modelUsage(r.UsageMetadata)
 		if r.Content != nil {
 			var text strings.Builder

@@ -19,18 +19,14 @@ import (
 )
 
 func TestSDKBackgroundDrainReopenExplicitResumeDoesNotRepeatWrite(t *testing.T) {
-	runBackgroundDrainReopen(t, "", false)
-}
-
-func TestBuiltinEngineBackgroundDrainReopen(t *testing.T) {
-	runBackgroundDrainReopen(t, EngineADK, false)
+	runBackgroundDrainReopen(t, false)
 }
 
 func TestBuiltinEngineBackgroundDrainRejectsPartial(t *testing.T) {
-	runBackgroundDrainReopen(t, EngineADK, true)
+	runBackgroundDrainReopen(t, true)
 }
 
-func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
+func runBackgroundDrainReopen(t *testing.T, partial bool) {
 	var parentCalls, childCalls atomic.Int32
 	secondChildStarted, secondChildStopped := make(chan struct{}), make(chan struct{})
 	thirdChildStarted, releaseBlocked := make(chan struct{}), make(chan struct{})
@@ -110,7 +106,7 @@ func runBackgroundDrainReopen(t *testing.T, engine string, partial bool) {
 	t.Cleanup(cancel)
 	limits := harness.BudgetLimits{MaxModelCalls: 10, MaxToolCalls: 2, MaxTokens: 100000}
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
-		NewSessionEngine: engine, ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
+		ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 	client, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)

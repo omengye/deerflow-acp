@@ -108,7 +108,7 @@ func (a Admission) ChildModel(spec agents.Spec) (Admission, error) {
 	if cap := spec.ModelSettings.MaxTokens; cap != nil && (limit == 0 || *cap < limit) {
 		limit = *cap
 	}
-	return Admission{Route: r, Instruction: a.Instruction + "\n\n" + spec.Instruction, Media: a.Media, Thinking: a.catalog.ModelThinking[m], Efforts: a.catalog.ModelReasoningEfforts[m], OutputLimit: limit, Policy: spec.Tools}, nil
+	return Admission{Route: r, Instruction: a.Instruction + "\n\n" + spec.Instruction, Media: a.Media, Thinking: a.catalog.ModelThinking[m], Efforts: a.catalog.ModelReasoningEfforts[m], OutputLimit: limit, Policy: spec.Tools, catalog: a.catalog}, nil
 }
 
 type ForegroundRoleOptions struct {
@@ -203,8 +203,10 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 	}
 	// ADK acquires slots around model/tool I/O. The durable invocation
 	// lease stays active while the slot is released to a nested role.
+	hooks := interaction.FromContext(ctx)
+	privateRole := hooks != nil && hooks.InputSource != nil && hooks.InputSource.RoleContext != nil && hooks.InputSource.RoleContext.Invocation.ID == invocation.ID
 	limit := time.Duration(invocation.Spec.TimeoutSeconds * float64(time.Second))
-	if task == nil && suspended != nil {
+	if task == nil && suspended != nil && !privateRole {
 		limit = 0
 	}
 	var attempt *agents.Attempt
@@ -238,8 +240,7 @@ func (e *Engine) withADKRole(ctx context.Context, a Admission, invocation agents
 		return "", err
 	}
 	work := context.WithValue(ctx, roleWorkKey{}, roleWork{controller: controller, rootID: invocation.RootID, id: invocation.ID, attempt: attempt, invocation: invocation})
-	hooks := interaction.FromContext(ctx)
-	if task != nil || (hooks != nil && hooks.InputSource != nil && hooks.InputSource.RoleContext != nil && hooks.InputSource.RoleContext.Invocation.ID == invocation.ID) {
+	if task != nil || privateRole {
 		work = agents.WithForegroundAttempt(work, attempt)
 	}
 	if limit > 0 {

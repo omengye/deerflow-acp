@@ -2,11 +2,11 @@
   ".": {
     "samples": {
       "TestSDKMixedRoleAncestryAndSingleSlotWait": ["FBF", "BFB_restart", "BBB_parallel_root_permission_restart"],
-      "TestSDKBackgroundParentContinuation": ["BB", "BFB_automatic"],
-      "TestSDKBackgroundParentContinuationCancellation": ["BB_subtree", "BFB_automatic_root"],
-      "TestSDKBackgroundParentContinuationSiblings": ["FBB"],
+      "TestSDKBackgroundParentContinuation": ["BB", "BB_automatic", "BFB_automatic"],
+      "TestSDKBackgroundParentContinuationCancellation": ["BB_subtree", "BB_automatic_root", "BFB_automatic_root"],
+      "TestSDKBackgroundParentContinuationSiblings": ["BB", "FBB"],
       "TestSDKPrivateParentContinuationKeepsContextAndApprovalAcrossRestart": ["explicit_two_private_ancestors", "automatic_ordinary_failure"],
-      "TestSDKNestedBackgroundRolesKeepTreeAndSharedLimits": ["durable_wait_true", "mixed_wait_and_permission"],
+      "TestSDKNestedBackgroundRolesKeepTreeAndSharedLimits": ["durable_wait_true", "restart_with_leaf_permission", "mixed_wait_and_permission"],
       "TestExplicitDeleteFailedMemoryModelRequiresEvidence": ["active_lease", "mismatched_fence", "missing_usage_record"],
       "TestMemoryStage3ScopeAndDispatchFences": ["root", "lease", "change_after_reserve"],
       "TestSkillLearningMatchingSDKLifecycleSharedDispatcherAndBudget": ["generation-shared", "tools-denied"]

@@ -158,8 +158,10 @@ func adkGoalEvidence(sess session.Session, invocation, answer string, receipts m
 			events = keep
 			continue
 		}
-		if ev.Author == "lead" && ev.Content != nil {
-			last = ev
+		if ev.Content != nil && (ev.Author == "lead" || ev.Author == "user") {
+			if ev.Author == "lead" {
+				last = ev
+			}
 			events = append(events, ev)
 		}
 	}
@@ -197,18 +199,16 @@ func adkGoalEvidence(sess session.Session, invocation, answer string, receipts m
 				continue
 			}
 			value, isText := fr.Response["result"].(string)
-			// Built-in workspace tools can return a structured ADK
+			// Built-in host tools (including resumed task/task_wait and
+			// structured workspace tools) can return a structured ADK
 			// function response. Use it only for a matching completed
 			// receipt and never project ADK control or error payloads.
 			if !isText && completedGoalTool(r) && fr.Response["error"] == nil && len(fr.Response) > 0 {
-				switch fr.Name {
-				case "execute", "bash", "read_file", "write_file", "edit_file", "str_replace":
-					raw, err := json.Marshal(fr.Response)
-					if err != nil {
-						return nil, false, err
-					}
-					value, isText = string(raw), true
+				raw, err := json.Marshal(fr.Response)
+				if err != nil {
+					return nil, false, err
 				}
+				value, isText = string(raw), true
 			}
 			if !completedGoalTool(r) {
 				// Error and approval payloads can contain private material.

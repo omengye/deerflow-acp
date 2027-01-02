@@ -40,8 +40,9 @@ type modelDrain struct {
 	interrupted               bool
 }
 
-// Called by the guard's BeforeModel callback after projecting durable
-// steering and progress, but before reserving another model call.
+// Called by the guard's BeforeModel callback before projecting transient
+// progress warnings or acknowledging steering, so a drain check hashes
+// deterministic persisted history and never leaks steering acks on mismatch.
 func (d *modelDrain) before(req *model.LLMRequest) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -89,7 +90,7 @@ func (e *Engine) stageModelDrain(ctx context.Context, d *modelDrain, saved check
 		return false, err
 	}
 	for _, r := range receipts {
-		if r.RunID == saved.RunID && r.State != harness.ReceiptCompleted {
+		if r.RunID == saved.RunID && r.State != harness.ReceiptCompleted && r.State != harness.ReceiptNoEffect && r.State != harness.ReceiptFailed {
 			return false, nil
 		}
 	}

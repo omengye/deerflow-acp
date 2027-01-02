@@ -65,7 +65,7 @@ function Get-DailyGoSelection {
     $samples = if ($rules) { $rules['samples'] }
     # Normal regression defaults to all new top-level tests. Race targets
     # concurrency and selected long-lived workflows on the same platforms.
-    $racePattern = 'Concurrent|Concurrency|Race|Deadlock|Coalesc|Parallel|SingleFlight|Cancel|Heartbeat|Drain|Atomic|Lease|Serializ|CAS|Shutdown|' +
+    $racePattern = 'Concurrent|Concurrency|Race|Deadlock|Coalesc|Parallel|SingleFlight|Cancel|Heartbeat|Drain|MCPDisconnect|Atomic|Lease|Serializ|CAS|Shutdown|' +
         '^Test(SDKMixedRoleAncestry|SkillLearningAutoPatchAdmission|SkillLearningMatchingSDKLifecycle|MemoryStage4FixedFlushWait|' +
         'ScheduleDeferredManual|ScheduledImagesResume|Plugin(InboxCapacity|PermissionsIgnore|HistoryKeeps|NotificationSkips))'
     $selected = [Collections.Generic.List[string]]::new()

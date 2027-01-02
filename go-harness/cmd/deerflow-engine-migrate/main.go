@@ -207,10 +207,60 @@ func convert(ctx context.Context, exe, work, stage string, ids []string, undo bo
 	if json.Unmarshal(stdout.Bytes(), &claimed) != nil {
 		return initial, errors.New("invalid converter report")
 	}
-	return verify(ctx, stage, initial, claimed, ids, undo)
+	want := "adk"
+	if undo {
+		want = "eino"
+	}
+	changed, err := countEngineDelta(ctx, work, ids, want)
+	if err != nil {
+		return initial, err
+	}
+	delta := changed
+	if undo {
+		delta = -changed
+	}
+	return verifyWithDelta(ctx, stage, initial, claimed, ids, undo, delta)
+}
+
+func countEngineDelta(ctx context.Context, src string, ids []string, want string) (int, error) {
+	db, err := sqlite.OpenReadOnly(src)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	var hasTable bool
+	if err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_session_engines')").Scan(&hasTable); err != nil {
+		return 0, err
+	}
+	if !hasTable {
+		if want == "adk" {
+			return len(ids), nil
+		}
+		return 0, nil
+	}
+	changed := 0
+	for _, id := range ids {
+		var owner string
+		err := db.QueryRowContext(ctx, "SELECT engine FROM harness_session_engines WHERE session_id=? AND active=1", id).Scan(&owner)
+		if err != nil {
+			owner = "eino"
+		}
+		if owner != want {
+			changed++
+		}
+	}
+	return changed, nil
 }
 
 func verify(ctx context.Context, stage string, initial, claimed hr.EngineMigrationReport, ids []string, undo bool) (report hr.EngineMigrationReport, err error) {
+	delta := len(ids)
+	if undo {
+		delta = -delta
+	}
+	return verifyWithDelta(ctx, stage, initial, claimed, ids, undo, delta)
+}
+
+func verifyWithDelta(ctx context.Context, stage string, initial, claimed hr.EngineMigrationReport, ids []string, undo bool, delta int) (report hr.EngineMigrationReport, err error) {
 	path := filepath.Join(stage, "harness.db")
 	info, err := os.Lstat(stage)
 	if err != nil || !info.IsDir() {
@@ -239,9 +289,9 @@ func verify(ctx context.Context, stage string, initial, claimed hr.EngineMigrati
 	if err != nil {
 		return report, err
 	}
-	delta, want := len(ids), "adk"
+	want := "adk"
 	if undo {
-		delta, want = -delta, "eino"
+		want = "eino"
 	}
 	if report != claimed || report.InvalidBindings != 0 || report.ADKSessions != initial.ADKSessions+delta || report.EinoSessions != initial.EinoSessions-delta {
 		return report, errors.New("invalid destination engine bindings")

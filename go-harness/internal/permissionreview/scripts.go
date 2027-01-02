@@ -1248,6 +1248,19 @@ func loadPinnedScriptWithReason(root, rel string, writes map[string]string, opts
 	if detail != "" {
 		return detail
 	}
+	if detail := scriptContentDetail(root, rel, script, opts.AllowWorkspaceScripts); detail != "" {
+		return detail
+	}
+	scripts[rel] = script
+	if recurse {
+		if !attachNestedPowerShellEvidence(root, rel, script, writes, opts, scripts) {
+			return "script_unreadable"
+		}
+	}
+	return ""
+}
+
+func scriptContentDetail(root, rel, script string, allowWorkspace bool) string {
 	ext := strings.ToLower(filepath.Ext(rel))
 	if hasSensitiveContent(script) || secretAccess.MatchString(script) {
 		return "script_sensitive"
@@ -1257,7 +1270,7 @@ func loadPinnedScriptWithReason(root, rel string, writes map[string]string, opts
 	}
 	switch ext {
 	case ".js", ".cjs", ".mjs", ".ts", ".mts", ".cts":
-		if dynamic.MatchString(stripSafeNodeRequires(root, rel, script, opts.AllowWorkspaceScripts)) {
+		if dynamic.MatchString(stripSafeNodeRequires(root, rel, script, allowWorkspace)) {
 			return "script_dynamic_import"
 		}
 	case ".py":
@@ -1267,12 +1280,6 @@ func loadPinnedScriptWithReason(root, rel string, writes map[string]string, opts
 	default:
 		if dynamic.MatchString(script) {
 			return "script_dynamic_import"
-		}
-	}
-	scripts[rel] = script
-	if recurse {
-		if !attachNestedPowerShellEvidence(root, rel, script, writes, opts, scripts) {
-			return "script_unreadable"
 		}
 	}
 	return ""

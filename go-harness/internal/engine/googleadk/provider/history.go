@@ -24,13 +24,15 @@ type binding struct {
 }
 
 type snapshot struct {
-	Prefix string
-	Items  []binding
+	Prefix        string
+	Items         []binding         `json:",omitempty"`
+	TurnReasoning []json.RawMessage `json:",omitempty"`
 }
 
 type history struct {
-	prefix  hash.Hash
-	allowed map[string]binding
+	prefix        hash.Hash
+	allowed       map[string]binding
+	turnReasoning map[int][]json.RawMessage
 }
 
 // The ordered prefix binds opaque items to the same owner, session, agent,
@@ -48,7 +50,7 @@ func (h *history) prepare(ctx agent.InvocationContext, req *model.LLMRequest, en
 			return err
 		}
 	}
-	stored := make(map[string][]binding)
+	stored := make(map[string]snapshot)
 	for e := range ctx.Session().Events().All() {
 		raw, ok := e.CustomMetadata[HistoryKey].(string)
 		if !ok {
@@ -56,19 +58,26 @@ func (h *history) prepare(ctx agent.InvocationContext, req *model.LLMRequest, en
 		}
 		var s snapshot
 		if json.Unmarshal([]byte(raw), &s) == nil {
-			stored[s.Prefix] = s.Items
+			stored[s.Prefix] = s
 		}
 	}
 	h.allowed = make(map[string]binding)
+	h.turnReasoning = make(map[int][]json.RawMessage)
 	seen := map[string]bool{}
-	for _, content := range req.Contents {
+	for idx, content := range req.Contents {
 		if err := encoder.Encode(content); err != nil {
 			return err
 		}
 		if len(stored) == 0 || content == nil {
 			continue
 		}
-		items := stored[hex.EncodeToString(h.prefix.Sum(nil))]
+		snap, found := stored[hex.EncodeToString(h.prefix.Sum(nil))]
+		if !found {
+			continue
+		}
+		if len(snap.TurnReasoning) > 0 {
+			h.turnReasoning[idx] = snap.TurnReasoning
+		}
 		for _, p := range content.Parts {
 			if p == nil || p.FunctionCall == nil {
 				continue
@@ -79,7 +88,7 @@ func (h *history) prepare(ctx agent.InvocationContext, req *model.LLMRequest, en
 				continue
 			}
 			seen[id] = true
-			for _, b := range items {
+			for _, b := range snap.Items {
 				if b.CallID == id {
 					h.allowed[id] = b
 					break
@@ -91,10 +100,17 @@ func (h *history) prepare(ctx agent.InvocationContext, req *model.LLMRequest, en
 }
 
 func (h *history) save(r *model.LLMResponse, items []binding) error {
+	return h.saveAll(r, items, nil)
+}
+
+func (h *history) saveAll(r *model.LLMResponse, items []binding, turnReasoning []json.RawMessage) error {
+	if h.prefix == nil || (len(items) == 0 && len(turnReasoning) == 0) {
+		return nil
+	}
 	if err := json.NewEncoder(h.prefix).Encode(r.Content); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(snapshot{Prefix: hex.EncodeToString(h.prefix.Sum(nil)), Items: items})
+	raw, err := json.Marshal(snapshot{Prefix: hex.EncodeToString(h.prefix.Sum(nil)), Items: items, TurnReasoning: turnReasoning})
 	if err != nil {
 		return err
 	}

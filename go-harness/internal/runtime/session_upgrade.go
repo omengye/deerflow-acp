@@ -154,7 +154,7 @@ func checkADKUpgradeTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 	}
 	// After the one-time handover, pending ADK work must be recoverable.
 	// Always verify every owner and reject any newly introduced legacy work.
-	if report.BindingVersion != 2 || report.InvalidBindings != 0 || report.EinoSessions != 0 ||
+	if report.BindingVersion != 2 || report.InvalidBindings != 0 || report.EinoSessions != report.TerminalLegacyBackgroundSessions ||
 		report.OpenLegacyRuns != 0 || report.OpenLegacyExecutions != 0 || report.OpenLegacyTasks != 0 {
 		return false, fmt.Errorf("%w: invalid bindings or outstanding legacy work", ErrADKUpgradeRequired)
 	}

@@ -47,6 +47,9 @@ func (g *Guard) acpTurn(req *model.LLMRequest) (*model.LLMResponse, error) {
 		if reply.ID != id || reply.Name != name {
 			return nil, g.fail(harness.ErrReceiptConflict)
 		}
+		if errText, hasErr := reply.Response["error"].(string); hasErr && errText != "" {
+			return nil, g.fail(errors.New(errText))
+		}
 		text, ok := reply.Response["result"].(string)
 		if !ok || text == "" {
 			return nil, g.fail(harness.ErrPermissionDenied)

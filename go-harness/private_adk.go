@@ -3,6 +3,7 @@ package deerflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
@@ -75,15 +76,27 @@ func (r *builtinRouter) continuePrivate(ctx context.Context, req harness.RunRequ
 			if err != nil {
 				return out, err
 			}
-			tc := r.workerTools
-			tc.Secrets = nil
-			tc.Request, tc.Tools, tc.Permission = q, ext.Tools, permission
-			tc.Policy = harness.ToolPolicy{Allowlist: []string{}}
-			for _, n := range []string{"read_file", "list_directory", "ls", "grep", "glob", "search_files", "read_tool_output", "task_status", "task_wait", "skill", "read_skill_file", "view_image", "write_file", "edit_file", "str_replace", "execute"} {
-				if role.Tools.Allows(n) && admission.Policy.Allows(n) {
-					tc.Policy.Allowlist = append(tc.Policy.Allowlist, n)
+			bound, err := pinned.BindADK(c, q, model, ext, report)
+			if bound.Cleanup != nil {
+				prior := out.Cleanup
+				out.Cleanup = func() error {
+					err := bound.Cleanup()
+					if prior != nil {
+						err = errors.Join(err, prior())
+					}
+					return err
 				}
 			}
+			if err != nil {
+				return out, err
+			}
+			if err = bound.CheckHistory(c, e.Sessions, b.AppName, b.UserID, b.NativeSessionID); err != nil {
+				return out, err
+			}
+			tc := r.workerTools
+			tc.Secrets = nil
+			tc.Request, tc.Tools, tc.Policy, tc.Permission = q, ext.Tools, admission.Policy, permission
+			tc.MCP, tc.MCPExposure, tc.MCPOrigin, tc.MCPHostRestore = ext.MCP, ext.MCPExposure, ext.MCPOrigin, ext.MCPHostRestore
 			if ext.RoleToolFactory != nil {
 				tc.RoleTools, err = ext.RoleToolFactory(c)
 				if err != nil {
@@ -96,7 +109,11 @@ func (r *builtinRouter) continuePrivate(ctx context.Context, req harness.RunRequ
 			out.State, out.RoleCatalog, out.RoleID = ext.State, source.RoleCatalog, inv.ID
 			out.Route, out.Media, out.OutputLimit = model.Route, model.Media, model.OutputLimit
 			out.Thinking, out.Efforts = model.Thinking, model.Efforts
-			out.Instruction, out.Metrics = model.Instruction, metrics
+			out.Instruction = model.Instruction + ext.InstructionAppend
+			out.Metrics, out.Compaction, out.BeforeModel = bound.Metrics, bound.Compaction, bound.BeforeModel
+			if out.Metrics == nil {
+				out.Metrics = metrics
+			}
 			out.MaxCalls = role.MaxTurns
 			if out.MaxCalls == 0 {
 				out.MaxCalls = r.workerTurns
@@ -110,6 +127,17 @@ func (r *builtinRouter) continuePrivate(ctx context.Context, req harness.RunRequ
 			}
 			out.Policy = []any{inv, source.SHA, model.Instruction, tc.PermissionMode, tc.PermissionRules, tc.Policy}
 			out.AcquireRoleIO = hostengine.BeginForegroundRoleIO
+			children, err := admission.ForegroundChildren(inv)
+			if err != nil {
+				return out, err
+			}
+			if len(children) > 0 {
+				out.Roles = children
+				cfg := Config{PermissionMode: tc.PermissionMode, PermissionRules: tc.PermissionRules}
+				if err = r.bindChildren(c, q, b, cfg, admission, ext, &out, report, inv, children, &e); err != nil {
+					return out, err
+				}
+			}
 			out.PostRun = func(c context.Context, text string) error {
 				answer = secrets.MaskOutput(text)
 				return broker.StageRoleContext(c, interaction.RoleContext{Invocation: inv, SessionID: q.Session.ID, RunID: q.RunID})

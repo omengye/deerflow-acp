@@ -8,8 +8,28 @@ if [ "$(go env GOOS)" != linux ] || [ "$(go env GOHOSTOS)" != linux ]; then
     exit 1
 fi
 unset ADK_P0_NATIVE_ONLY
+# go test accepts a filter even when a whole family has disappeared.
+run_families() {
+    families=$1
+    shift
+    pattern="^Test($families)"
+    inventory=$(go test -mod=readonly -list "$pattern" "$@")
+    for prefix in $(printf '%s' "$families" | tr '|' ' '); do
+        if ! printf '%s\n' "$inventory" | grep -q "^Test$prefix"; then
+            echo "Missing ADK test family Test$prefix in $*" >&2
+            exit 1
+        fi
+    done
+    go test -mod=readonly -count=1 -timeout=15m -run "$pattern" "$@"
+}
+
 go test -mod=readonly -count=1 ./cmd/deerflow-engine-inspect ./cmd/deerflow-engine-migrate ./internal/toolargs
-go test -mod=readonly -count=1 -run '^Test(EngineBindings|RollbackConversationImport|ADKParent|ADKConversation|MigrateConversationToADK|InspectEngineMigration|ConversationFork|RunFinishRefreshesInactiveRetentionClock)' ./internal/runtime
+run_families 'EngineBindings|CheckADKUpgrade|ActivateADKOnly|ADKParent|ADKConversation|InspectEngineMigration|ConversationFork|RunFinishRefreshesInactiveRetentionClock' ./internal/runtime
 go test -mod=readonly -count=1 ./internal/engine/googleadk/... ./tests/adkp0
-go test -mod=readonly -count=1 -timeout=15m -run '^Test(ADK|Goal|SkillBehavior|SkillTrigger)' ./internal/background ./internal/engine/host
-go test -mod=readonly -count=1 -timeout=15m -run '^Test(BuiltinEngine|SDKADK|SDKExecutionCheckpoint|BehaviorEval|SkillBehaviorSDK)' .
+run_families 'ADK|SkillBehavior|SkillTrigger' ./internal/background ./internal/engine/host
+# The default SDK route now exercises the same engine as explicit ADK.
+sdk='BuiltinEngine|SDKADK|SDKOpenADKUpgrade|SDKExecutionCheckpoint|BehaviorEval|SkillBehaviorSDK'
+sdk="$sdk|SDKBackground|SDKNestedBackground|SDKNativeBackground|SDKForegroundAndBackground|SDKRoleCannotUseRoot|SDKTaskSend|SDKGoal"
+sdk="$sdk|SDKMCP|MCPFreeCheckpoint|MCPBoundCheckpoint|PersonalHomeChildReuse|ACPRealBackground|ACPForegroundSteering"
+sdk="$sdk|BotChannelDurableApproval|ChannelModesNativeTools|ScheduleAutoHighRisk|MemoryExtractionWithoutProvider"
+run_families "$sdk" .

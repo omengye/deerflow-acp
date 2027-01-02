@@ -15,12 +15,6 @@ import (
 )
 
 func TestSDKForegroundAndBackgroundRolesShareConcurrency(t *testing.T) {
-	runSharedRoleLimits(t, "")
-}
-func TestBuiltinEngineSharedRoleLimits(t *testing.T) {
-	runSharedRoleLimits(t, EngineADK)
-}
-func runSharedRoleLimits(t *testing.T, engine string) {
 	for _, limit := range []int{1, 2} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			var childCalls, active, peak atomic.Int32
@@ -99,7 +93,6 @@ func runSharedRoleLimits(t *testing.T, engine string) {
 				ModelRoutes:       map[string]harness.ModelRoute{"child": {Provider: "openai", Model: "child", BaseURL: provider.URL + "/v1", APIKey: "fixture"}},
 				Subagents:         &harness.SubagentsConfig{MaxConcurrent: &limit, CustomAgents: map[string]harness.AgentConfig{"worker": {Description: "work", SystemPrompt: "Complete the delegated task", Model: "child", Tools: []string{}}}},
 			}
-			cfg.NewSessionEngine = engine
 			client, err := Open(ctx, cfg)
 			if err != nil {
 				unblock()

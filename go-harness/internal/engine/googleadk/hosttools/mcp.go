@@ -27,10 +27,11 @@ type originProvider interface{ MCPOrigin() (string, string) }
 // directory exposes the authorized host catalog without creating a second MCP
 // client. Discovery uses the host's transport, command and credential policies.
 type directory struct {
-	set     *Set
-	mu      sync.Mutex
-	entries map[string]*entry
-	changed bool
+	set             *Set
+	mu              sync.Mutex
+	entries         map[string]*entry
+	searchServerSig string
+	changed         bool
 }
 
 func (*directory) Name() string { return "deerflow_mcp" }
@@ -140,8 +141,13 @@ func (d *directory) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 			items = append(items, e.item)
 		}
 	}
+	serverSig := strings.Join(names, ", ")
 	for _, name := range []string{"tool_search", "mcp_discover"} {
 		if !d.set.allows(name, true, "", "") || !cold && (name == "mcp_discover" || !search) {
+			continue
+		}
+		if cached := d.entries[name]; cached != nil && d.searchServerSig == serverSig {
+			items = append(items, cached.item)
 			continue
 		}
 		e := &entry{trusted: true}
@@ -152,13 +158,14 @@ func (d *directory) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 			params.Required = []string{"server"}
 			desc = "Discover tools from one authorized MCP server."
 		}
-		info := &hosttool.Spec{Name: name, Description: desc + " Authorized servers: " + strings.Join(names, ", "), InputSchema: params}
+		info := &hosttool.Spec{Name: name, Description: desc + " Authorized servers: " + serverSig, InputSchema: params}
 		if err := d.set.adapt(e, info); err != nil {
 			return nil, err
 		}
 		d.entries[name] = e
 		items = append(items, e.item)
 	}
+	d.searchServerSig = serverSig
 	return items, nil
 }
 
@@ -382,7 +389,13 @@ func (d *directory) search(ctx context.Context, p harness.PermissionRequest, nat
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(in.Query, "select:")))
-	var matches, cold []string
+	words := strings.Fields(query)
+	type scoredCard struct {
+		card  mcp.CatalogTool
+		score int
+	}
+	var scored []scoredCard
+	var cold []string
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, server := range servers {
@@ -392,23 +405,52 @@ func (d *directory) search(ctx context.Context, p harness.PermissionRequest, nat
 		if !server.Ready {
 			cold = append(cold, server.Name)
 		}
+		label := strings.ToLower(server.Name)
+		if server.Description != "" {
+			label += " — " + strings.ToLower(server.Description)
+		}
 		for _, card := range server.Tools {
-			text := strings.ToLower(fmt.Sprint(card.Name, " ", card.Original, " ", card.Description))
-			if len(matches) < 5 && (query == "" || slices.ContainsFunc(strings.Fields(query), func(word string) bool { return strings.Contains(text, word) })) {
-				matches = append(matches, card.Name)
-				if !card.HasDefinition() {
-					continue
+			score := 0
+			name, original, desc := strings.ToLower(card.Name), strings.ToLower(card.Original), strings.ToLower(card.Description)
+			for _, word := range words {
+				switch {
+				case name == word || original == word:
+					score += 100
+				case strings.Contains(original, word) || strings.Contains(name, word):
+					score += 8
+				case strings.Contains(desc, word):
+					score += 4
+				case strings.Contains(label, word):
+					score++
 				}
-				if _, err := d.register(card); err != nil {
-					return nil, err
-				}
-				key, value := selection(native, card)
-				if err := native.State().Set(key, value); err != nil {
-					return nil, err
-				}
-				d.changed = true
+			}
+			if query == "" || score > 0 {
+				scored = append(scored, scoredCard{card: card, score: score})
 			}
 		}
+	}
+	slices.SortFunc(scored, func(a, b scoredCard) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return strings.Compare(a.card.Name, b.card.Name)
+	})
+	limit := min(len(scored), 5)
+	matches := make([]string, 0, limit)
+	for _, item := range scored[:limit] {
+		card := item.card
+		matches = append(matches, card.Name)
+		if !card.HasDefinition() {
+			continue
+		}
+		if _, err := d.register(card); err != nil {
+			return nil, err
+		}
+		key, value := selection(native, card)
+		if err := native.State().Set(key, value); err != nil {
+			return nil, err
+		}
+		d.changed = true
 	}
 	return map[string]any{"matches": matches, "discover": cold}, nil
 }

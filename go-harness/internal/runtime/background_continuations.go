@@ -9,6 +9,8 @@ import (
 	"fmt"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
+	"github.com/omengye/deerflow-acp/go-harness/internal/assets"
 	"github.com/omengye/deerflow-acp/go-harness/internal/background"
 )
 
@@ -24,11 +26,24 @@ type backgroundContinuationSource struct {
 // BackgroundContinuation is a host-created admission recipe. Its validation,
 // source insert, quota charge and native task creation share one transaction.
 type BackgroundContinuation struct {
-	Binding background.Binding
-	Spec    BackgroundExecutionSpec
-	Input   *background.AgentInput
-	source  backgroundContinuationSource
-	service *Service
+	Binding      background.Binding
+	Spec         BackgroundExecutionSpec
+	Input        *background.AgentInput
+	source       backgroundContinuationSource
+	service      *Service
+	prepared     *assets.Prepared
+	assetMapping map[string]harness.AssetRef
+}
+
+// Finish cleans up staged asset fork files when the admission transaction
+// did not commit, or releases the prepared handle once committed.
+func (c *BackgroundContinuation) Finish(committed bool) error {
+	if c == nil || c.prepared == nil {
+		return nil
+	}
+	p := c.prepared
+	c.prepared = nil
+	return p.Finish(committed)
 }
 
 type backgroundContinuationAdmissionKey struct{}
@@ -64,6 +79,8 @@ func (s *Service) PrepareBackgroundContinuation(ctx context.Context, owner, root
 	}
 	var candidate *BackgroundContinuation
 	var existing string
+	var prefixPayloads [][]byte
+	var assetSourceSession string
 	err := withExecutionTransaction(ctx, s.Store, func(tx *sql.Tx) error {
 		var sessionID string
 		if err := tx.QueryRowContext(ctx, `SELECT i.parent_session_id FROM harness_background_inbox i JOIN harness_background_tree t ON t.task_id=i.task_id WHERE i.notification_id=? AND t.root_session_id=?`, notificationID, rootSession).Scan(&sessionID); err != nil {
@@ -176,10 +193,39 @@ func (s *Service) PrepareBackgroundContinuation(ctx context.Context, owner, root
 		if owner.Engine != EngineADK {
 			return ErrADKUpgradeRequired
 		}
+		if s.Assets != nil {
+			srcOwner := owner
+			if target.Host.RoleID() != binding.RoleID() {
+				srcOwner.NativeSessionID = agents.PrivateSessionID(srcOwner.NativeSessionID, binding.RoleID())
+			}
+			prefix, _, err := adkRolePrefixTx(ctx, tx, target.Host, srcOwner)
+			if err != nil {
+				return err
+			}
+			assetSourceSession = target.Role.Context.SessionID
+			for _, p := range prefix {
+				prefixPayloads = append(prefixPayloads, p.data)
+			}
+		}
 		candidate = &BackgroundContinuation{Binding: binding, Spec: next, Input: agentInput, source: source, service: s}
 		return nil
 	})
-	return candidate, existing, err
+	if err != nil || candidate == nil || s.Assets == nil || assetSourceSession == "" || len(prefixPayloads) == 0 {
+		return candidate, existing, err
+	}
+	targetSession := candidate.Spec.Parent
+	targetSession.ID = candidate.Binding.ChildSessionID
+	prepared, mapping, err := s.Assets.PrepareFork(ctx, assetSourceSession, targetSession, prefixPayloads)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(mapping) == 0 {
+		_ = prepared.Finish(false)
+		return candidate, existing, nil
+	}
+	candidate.prepared = prepared
+	candidate.assetMapping = mapping
+	return candidate, existing, nil
 }
 
 func (c *BackgroundContinuation) CheckTx(ctx context.Context, tx *sql.Tx, b background.Binding) error {
@@ -223,7 +269,17 @@ func (c *BackgroundContinuation) CommitTx(ctx context.Context, tx *sql.Tx, b bac
 	if err := c.CheckTx(ctx, tx, b); err != nil {
 		return err
 	}
-	if err := copyADKBackgroundRoleTx(ctx, tx, b, c.source.Target); err != nil {
+	if c.prepared != nil {
+		if err := c.prepared.AttachFork(ctx, tx); err != nil {
+			return err
+		}
+		for oldID, ref := range c.assetMapping {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO harness_document_text(asset_id,sha256,version,text) SELECT ?,sha256,version,text FROM harness_document_text WHERE asset_id=?`, ref.ID, oldID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := copyADKBackgroundRoleTx(ctx, tx, b, c.source.Target, c.assetMapping); err != nil {
 		return err
 	}
 	if err := chargeAutomaticContinuationTx(ctx, tx, c.source.Origin.Binding, c.source.Origin.Spec, c.source.Origin.Notification); err != nil {

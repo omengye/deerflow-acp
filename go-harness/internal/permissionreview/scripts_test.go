@@ -555,6 +555,9 @@ assert.ok(Array.isArray(j) && Array.isArray(old));
 	// Unsafe Python scripts (destructive, dynamic import, private SSH key).
 	for name, body := range map[string]string{
 		"py_unlink.py":   "import os\nos.unlink('x')\n",
+		"py_remove.py":   "import os\nos.remove('x')\n",
+		"py_dirs.py":     "import os\nos.removedirs('x')\n",
+		"py_tree.py":     "import shutil\nshutil.rmtree('x')\n",
 		"py_rm.py":       "cmd = 'rm -rf /tmp/x'\n",
 		"py_dyn1.py":     "__import__('os')\n",
 		"py_dyn2.py":     "import importlib\nimportlib.import_module('os')\n",

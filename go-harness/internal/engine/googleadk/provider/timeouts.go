@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
@@ -111,6 +112,13 @@ func (w *watchdog) traffic() {
 		w.schedule()
 	}
 }
+
+// heartbeat arms or resets the keepalive silent timer ONLY when an SSE
+// keepalive/comment/ping frame is observed. Non-keepalive streams remain
+// governed by first-token and progress timeouts rather than a 45s cap.
+func (w *watchdog) heartbeat() {
+	w.traffic()
+}
 func (w *watchdog) progress() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -155,4 +163,100 @@ func (b *watchedBody) Read(p []byte) (int, error) {
 		b.watch.mu.Unlock()
 	}
 	return n, err
+}
+
+// sseWatchBody streams response bytes with zero full-body buffering. It inspects
+// only the first 64 bytes of each SSE line to arm/reset the keepalive heartbeat
+// watchdog on SSE comments (:...) or ping/keepalive frames, and records whether
+// any non-keepalive payload bytes arrived.
+type sseWatchBody struct {
+	io.ReadCloser
+	watch    *watchdog
+	sse      bool
+	seenData atomic.Bool
+	lineBuf  [64]byte
+	lineLen  int
+	inLine   bool
+}
+
+func (b *sseWatchBody) HasData() bool { return b.seenData.Load() }
+
+func (b *sseWatchBody) Close() error { return b.watch.close(b.ReadCloser.Close()) }
+
+func (b *sseWatchBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		if !b.sse {
+			b.seenData.Store(true)
+		} else {
+			b.scanSSE(p[:n])
+		}
+	}
+	if err != nil {
+		b.watch.mu.Lock()
+		if b.watch.cause != nil {
+			err = b.watch.cause
+		}
+		b.watch.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *sseWatchBody) scanSSE(chunk []byte) {
+	for _, ch := range chunk {
+		if ch == '\n' {
+			b.finishLine()
+			continue
+		}
+		if ch == '\r' {
+			continue
+		}
+		b.inLine = true
+		if b.lineLen < len(b.lineBuf) {
+			b.lineBuf[b.lineLen] = ch
+			b.lineLen++
+		}
+	}
+}
+
+func (b *sseWatchBody) finishLine() {
+	if !b.inLine || b.lineLen == 0 {
+		b.lineLen = 0
+		b.inLine = false
+		return
+	}
+	line := strings.TrimSpace(string(b.lineBuf[:b.lineLen]))
+	b.lineLen = 0
+	b.inLine = false
+	if line == "" {
+		return
+	}
+	if isSSEKeepaliveLine(line) {
+		b.watch.heartbeat()
+		return
+	}
+	b.seenData.Store(true)
+}
+
+func isSSEKeepaliveLine(line string) bool {
+	if strings.HasPrefix(line, ":") {
+		return true
+	}
+	lower := strings.ToLower(line)
+	if strings.HasPrefix(lower, "event:") {
+		ev := strings.TrimSpace(strings.TrimPrefix(lower, "event:"))
+		return ev == "ping" || ev == "keepalive" || ev == "keep-alive" || ev == "heartbeat"
+	}
+	if strings.HasPrefix(lower, "data:") {
+		payload := strings.TrimSpace(strings.TrimPrefix(lower, "data:"))
+		if payload == "" || payload == "ping" || payload == "keepalive" {
+			return true
+		}
+		if strings.HasPrefix(payload, "{") &&
+			(strings.Contains(payload, `"type":"ping"`) || strings.Contains(payload, `"type": "ping"`) ||
+				strings.Contains(payload, `"type":"keepalive"`) || strings.Contains(payload, `"type": "keepalive"`)) {
+			return true
+		}
+	}
+	return false
 }

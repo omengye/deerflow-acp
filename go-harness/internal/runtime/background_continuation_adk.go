@@ -134,7 +134,7 @@ func stageADKBackgroundRoleTx(ctx context.Context, tx *sql.Tx, scope background.
 // Admission has already rechecked the role, host, lease and policy. Verify
 // the actual native prefix against the committed role revision in this same
 // transaction. A later edit or child reuse cannot change the pinned input.
-func copyADKBackgroundRoleTx(ctx context.Context, tx *sql.Tx, b background.Binding, target backgroundContinuationTarget) error {
+func copyADKBackgroundRoleTx(ctx context.Context, tx *sql.Tx, b background.Binding, target backgroundContinuationTarget, assetMapping ...map[string]harness.AssetRef) error {
 	src, err := RunEngineTx(ctx, tx, target.Host.TaskID)
 	if err != nil {
 		return err
@@ -174,6 +174,10 @@ func copyADKBackgroundRoleTx(ctx context.Context, tx *sql.Tx, b background.Bindi
 	if !bytes.Equal(messages, role.Messages) {
 		return continuationConflict("ADK role history changed")
 	}
-	_, err = writeADKHistoryTx(ctx, tx, dst, prefix, role.SessionID, b.ChildSessionID, nil)
+	var mapping map[string]harness.AssetRef
+	if len(assetMapping) > 0 {
+		mapping = assetMapping[0]
+	}
+	_, err = writeADKHistoryTx(ctx, tx, dst, prefix, role.SessionID, b.ChildSessionID, mapping)
 	return err
 }

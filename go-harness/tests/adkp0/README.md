@@ -22,7 +22,7 @@ pwsh -NoProfile -File ./tests/adkp0/verify.ps1 -Race
 | 测试 | 纯原生失败数 | 使用的能力与检查 |
 | --- | ---: | --- |
 | [SQLite 会话](session_test.go) | 0 | 用官方 sessiontestsuite 验证 database 服务和既有 SQLite 连接池，覆盖事件、状态作用域、删除与压缩记录 |
-| [事件落库失败](append_test.go) | 0 | 分别注入请求、确认和结果追加失败，断言后续模型调用、工具分发和重交次数 |
+| [事件落库失败](append_test.go) | 偶发 | 分别注入请求、确认和结果追加失败，断言后续模型调用、工具分发和重交次数。默认启用正式 Guard，验证取消与事件处理完成同时唤醒节点时仍停止分发。原生对照保留相同断言 |
 | [跨进程 MCP](mcp_reopen_test.go) | 3 | [正式插件](../../internal/engine/googleadk/guard/approval.go) 复核端点、连接代次及定义。使用真实宿主回执和账本，验证来源变化时未执行 |
 | [强制退出与重复确认](crash_test.go) | 2 | 已完成的调用不会再次调模。外部效果已经产生但最终回执缺失时停止，等待核对 |
 | [混合等待](mixed_test.go) | 6 | [恢复回调](../../internal/engine/googleadk/continuation/runner.go) 核对整批确认与长期任务。覆盖合并、部分、重复回复，另测任务立即就绪、失败和批准后进入等待 |

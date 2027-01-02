@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
@@ -34,13 +35,13 @@ func (s *Set) validWait(w interaction.TaskWait) bool {
 	return w.SessionID == req.Session.ID && w.RunID == req.RunID && w.RootBudgetID != "" && w.RootBudgetID == req.RootBudgetID && w.TaskID != "" && w.AfterVersion > 0 && w.CallID != ""
 }
 
-func (s *Set) waitResult(ctx agent.Context, result string, err error) (map[string]any, error) {
+func (s *Set) waitResult(ctx agent.Context, p harness.PermissionRequest, result string, err error) (map[string]any, error) {
 	if err == nil {
-		return taskResult(secrets.MaskOutput(result)), nil
+		return s.textResult(ctx, p, result)
 	}
 	var pending *interaction.PendingTaskWait
 	if !errors.As(err, &pending) {
-		return nil, err
+		return nil, maskedError(err)
 	}
 	w := pending.Wait
 	if !s.validWait(w) || w.CallID != ctx.FunctionCallID() {
@@ -56,7 +57,7 @@ func (s *Set) waitResult(ctx agent.Context, result string, err error) (map[strin
 // ResumeWaits accepts only the runtime's trusted task manifest and readiness
 // map. Re-read terminal results through the original host tool. Do not issue
 // another tool admission, external task start, grant or budget reservation.
-func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBinding, hooks *interaction.ExecutionHooks) ([]*genai.Part, error) {
+func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBinding, hooks *interaction.ExecutionHooks, allowDefer ...bool) ([]*genai.Part, error) {
 	if len(saved) == 0 {
 		if hooks != nil && len(hooks.WaitTargets) > 0 {
 			return nil, harness.ErrExecutionConflict
@@ -89,9 +90,11 @@ func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBindi
 		}
 	}
 	// ADK's continuation contract closes all LROs together. During a mixed
-	// resume approvals may run first while dependencies remain unfinished.
+	// resume approvals or nested delegation wakeups/cancellations may run
+	// first while parent dependencies remain unfinished.
+	deferAllowed := len(hooks.Targets) > 0 || len(hooks.Cancellations) > 0 || (len(allowDefer) > 0 && allowDefer[0])
 	if len(hooks.WaitTargets) != len(saved) {
-		if len(hooks.Targets) == 0 {
+		if !deferAllowed {
 			return nil, harness.ErrExecutionWaitingInput
 		}
 		for _, b := range saved {
@@ -111,9 +114,14 @@ func (s *Set) ResumeWaits(ctx context.Context, saved []interaction.TaskWaitBindi
 		hostCtx := interaction.WithToolCallID(ctx, w.CallID)
 		output, err := waitTool.Run(hostCtx, string(raw))
 		if err != nil {
+			return nil, maskedError(err)
+		}
+		clean := secrets.MaskOutput(strings.ToValidUTF8(output, "\ufffd"))
+		preview, err := s.preview(ctx, harness.PermissionRequest{SessionID: w.SessionID, ToolCallID: w.CallID, ToolName: "task_wait", TrustedBuiltin: true}, clean)
+		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: w.CallID, Name: "task_wait", Response: taskResult(secrets.MaskOutput(output))}})
+		parts = append(parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: w.CallID, Name: "task_wait", Response: taskResult(preview)}})
 	}
 	return parts, nil
 }

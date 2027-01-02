@@ -49,12 +49,12 @@ type MCPPolicy struct {
 	AllowedCommands    []string
 	AllowedURLPrefixes []string
 	AllowHTTP          bool
-	AllowSSE        bool
-	ConnectTimeout  time.Duration
-	CallTimeout     time.Duration
-	CloseTimeout    time.Duration
-	MaxServers      int // Zero leaves the server count unrestricted.
-	MaxTools        int
-	MaxToolPages    int
-	MaxResultChars  int
+	AllowSSE           bool
+	ConnectTimeout     time.Duration
+	CallTimeout        time.Duration
+	CloseTimeout       time.Duration
+	MaxServers         int // Zero leaves the server count unrestricted.
+	MaxTools           int
+	MaxToolPages       int
+	MaxResultChars     int
 }

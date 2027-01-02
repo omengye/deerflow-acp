@@ -53,8 +53,46 @@ const (
 	legacyMessagesReplaced = "messages_replaced"
 )
 
+func hasSQLiteTable(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)`, name).Scan(&exists)
+	return exists, err
+}
+
 func executionNativeHead(ctx context.Context, tx *sql.Tx, sessionID string) (ExecutionNativeHead, error) {
 	var h ExecutionNativeHead
+	if b, err := SessionEngineTx(ctx, tx, sessionID); err == nil && b.Engine == EngineADK {
+		hasEvents, tblErr := hasSQLiteTable(ctx, tx, "events")
+		if tblErr != nil {
+			return h, tblErr
+		}
+		if hasEvents {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE app_name=? AND user_id=? AND session_id=?`, b.AppName, b.UserID, b.NativeSessionID).Scan(&h.Sequence); err != nil {
+				return h, err
+			}
+			if h.Sequence > 0 {
+				var ts string
+				var content, actions []byte
+				err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(CAST(timestamp AS TEXT),''), COALESCE(content,X''), COALESCE(actions,X'') FROM events WHERE app_name=? AND user_id=? AND session_id=? ORDER BY timestamp DESC, id DESC LIMIT 1`, b.AppName, b.UserID, b.NativeSessionID).Scan(&h.EventID, &ts, &content, &actions)
+				if errors.Is(err, sql.ErrNoRows) {
+					return ExecutionNativeHead{}, nil
+				}
+				if err != nil {
+					return h, err
+				}
+				buf := make([]byte, 0, len(h.EventID)+len(ts)+len(content)+len(actions)+3)
+				buf = append(buf, h.EventID...)
+				buf = append(buf, 0)
+				buf = append(buf, ts...)
+				buf = append(buf, 0)
+				buf = append(buf, content...)
+				buf = append(buf, 0)
+				buf = append(buf, actions...)
+				h.Digest = executionDigest(buf)
+				return h, nil
+			}
+		}
+	}
 	var data []byte
 	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? AND kind<>? ORDER BY seq DESC LIMIT 1`, sessionID, string(resumeRequestStarted)).Scan(&h.Sequence, &h.EventID, &data)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -68,6 +106,30 @@ func executionNativeHead(ctx context.Context, tx *sql.Tx, sessionID string) (Exe
 }
 func executionSummaryHead(ctx context.Context, tx *sql.Tx, sessionID string) (ExecutionNativeHead, error) {
 	var h ExecutionNativeHead
+	if b, err := SessionEngineTx(ctx, tx, sessionID); err == nil && b.Engine == EngineADK {
+		hasEvents, tblErr := hasSQLiteTable(ctx, tx, "events")
+		if tblErr != nil {
+			return h, tblErr
+		}
+		if hasEvents {
+			const compactCond = `app_name=? AND user_id=? AND session_id=? AND actions IS NOT NULL AND json_valid(CAST(actions AS TEXT)) AND json_extract(CAST(actions AS TEXT), '$.compaction') IS NOT NULL`
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE `+compactCond, b.AppName, b.UserID, b.NativeSessionID).Scan(&h.Sequence); err != nil {
+				return h, err
+			}
+			if h.Sequence > 0 {
+				var actions []byte
+				err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(actions,X'') FROM events WHERE `+compactCond+` ORDER BY timestamp DESC, id DESC LIMIT 1`, b.AppName, b.UserID, b.NativeSessionID).Scan(&h.EventID, &actions)
+				if errors.Is(err, sql.ErrNoRows) {
+					return ExecutionNativeHead{}, nil
+				}
+				if err != nil {
+					return h, err
+				}
+				h.Digest = executionDigest(actions)
+				return h, nil
+			}
+		}
+	}
 	var data []byte
 	err := tx.QueryRowContext(ctx, `SELECT seq,event_id,payload FROM eino_session_events WHERE session_id=? AND kind=? ORDER BY seq DESC LIMIT 1`, sessionID, legacyMessagesReplaced).Scan(&h.Sequence, &h.EventID, &data)
 	if errors.Is(err, sql.ErrNoRows) {

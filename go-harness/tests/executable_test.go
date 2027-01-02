@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 // Build only when a subprocess test actually runs. Each invocation still has
@@ -61,7 +63,7 @@ func TestMain(m *testing.M) {
 	}
 	code := m.Run()
 	if executableDir != "" {
-		if err := os.RemoveAll(executableDir); err != nil {
+		if err := testutil.RemoveAfterExit(executableDir, os.RemoveAll); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			code = 1
 		}

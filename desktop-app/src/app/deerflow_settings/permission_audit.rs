@@ -165,7 +165,12 @@ fn review_detail(key: &str) -> Option<&'static str> {
         "payload_too_large" => "deerflow.perm_rules.review_detail_payload_large",
         "payload_sensitive" => "deerflow.perm_rules.review_detail_payload_sensitive",
         "finish_reason_length" => "deerflow.perm_rules.review_detail_truncated",
-        "incomplete_response" | "provider_error" | "reviewer_unconfigured" => {
+        "http_402" => "deerflow.perm_rules.review_detail_payment",
+        "http_429" => "deerflow.perm_rules.review_detail_rate_limit",
+        "http_401" | "http_403" => "deerflow.perm_rules.review_detail_auth",
+        "network_error" => "deerflow.perm_rules.review_detail_network",
+        "reviewer_unconfigured" => "deerflow.perm_rules.review_detail_unconfigured",
+        "incomplete_response" | "provider_error" => {
             "deerflow.perm_rules.review_detail_provider"
         }
         "invalid_json" => "deerflow.perm_rules.review_detail_invalid_json",
@@ -177,6 +182,18 @@ fn reason_with_detail(review: &Value) -> String {
     let sub = field(review, "detail");
     if sub.is_empty() || matches!(sub, "review_timeout" | "missing_user_goal") {
         return base.to_owned();
+    }
+    if let Some(code) = sub.strip_prefix("http_").filter(|v| {
+        v.len() == 3 && v.bytes().all(|b| b.is_ascii_digit()) && v.starts_with(['4', '5'])
+    }) {
+        return match review_detail(sub) {
+            Some(text) => format!("{base} · HTTP {code} · {text}"),
+            None if code.starts_with('5') => {
+                let text = label("deerflow.perm_rules.review_detail_service");
+                format!("{base} · HTTP {code} · {text}")
+            }
+            None => format!("{base} · HTTP {code}"),
+        };
     }
     if let Some(text) = review_detail(sub) {
         return format!("{base} · {text}");
@@ -919,5 +936,23 @@ mod tests {
 
         let unsafe_detail = json!({"reason":"local_missing_evidence","detail":"bad/path with spaces"});
         assert_eq!(reason_with_detail(&unsafe_detail), reason("local_missing_evidence"));
+    }
+
+    #[test]
+    fn review_http_details_show_status_and_actionable_reason() {
+        for (status, key) in [
+            (402, "deerflow.perm_rules.review_detail_payment"),
+            (401, "deerflow.perm_rules.review_detail_auth"),
+            (403, "deerflow.perm_rules.review_detail_auth"),
+            (429, "deerflow.perm_rules.review_detail_rate_limit"),
+            (503, "deerflow.perm_rules.review_detail_service"),
+        ] {
+            let review = json!({"reason":"unavailable","detail":format!("http_{status}")});
+            let text = reason_with_detail(&review);
+            assert!(text.contains(&format!("HTTP {status}")));
+            assert!(text.contains(label(key)));
+        }
+        let other = json!({"reason":"unavailable","detail":"http_422"});
+        assert!(reason_with_detail(&other).ends_with("HTTP 422"));
     }
 }

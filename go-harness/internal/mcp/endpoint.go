@@ -424,7 +424,11 @@ func (e *endpoint) tools(ctx context.Context) ([]hosttool.Tool, error) {
 				}
 				meta["mcp.annotations"] = annotation
 			}
-			input, err := json.Marshal(item.InputSchema)
+			schemaValue := item.InputSchema
+			if schemaValue == nil {
+				schemaValue = map[string]any{"type": "object"}
+			}
+			input, err := json.Marshal(schemaValue)
 			if err != nil {
 				return nil, errors.New("MCP tool schema is invalid")
 			}

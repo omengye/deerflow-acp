@@ -426,14 +426,14 @@ func TestPersonalTodayScheduleNeedsAttentionAndBotRoute(t *testing.T) {
 	_ = sched
 	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	specRaw, _ := json.Marshal(automation.Spec{
-		ID:        "sched-bot",
-		Name:      "构建检查",
-		Workspace: t.TempDir(), // distinct workspace, explicitly routed to bot_current
-		Prompt:    "check",
-		Kind:      "interval",
+		ID:           "sched-bot",
+		Name:         "构建检查",
+		Workspace:    t.TempDir(), // distinct workspace, explicitly routed to bot_current
+		Prompt:       "check",
+		Kind:         "interval",
 		EverySeconds: 3600,
-		Timezone:  "UTC",
-		Approval:  harness.ApprovalAuto,
+		Timezone:     "UTC",
+		Approval:     harness.ApprovalAuto,
 		Notify: &automation.NotificationTarget{
 			Channel:      "desktop",
 			Account:      "local",

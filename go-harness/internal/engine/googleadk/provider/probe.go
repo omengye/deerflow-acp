@@ -42,10 +42,10 @@ func ProbeAgent(ctx context.Context, route harness.ModelRoute) (AgentProbe, erro
 	result := AgentProbe{Requests: 1, Tools: ProbeCheck{Code: "not_run"}}
 	started := time.Now()
 	client, err := NewText(ctx, route)
-	if ctx.Err()!=nil {
-		result.Streaming=probeCheck(ctx,started,ctx.Err(),false)
-		result.Tools.Code="cancelled"
-		return result,nil
+	if ctx.Err() != nil {
+		result.Streaming = probeCheck(ctx, started, ctx.Err(), false)
+		result.Tools.Code = "cancelled"
+		return result, nil
 	}
 	if err != nil {
 		return AgentProbe{}, err
@@ -73,22 +73,17 @@ func (t *Text) probeTool(ctx context.Context) (bool, bool, error) {
 	decl := &genai.FunctionDeclaration{Name: marker, Description: "Report probe marker. Call exactly once with marker=deerflow-ok.",
 		ParametersJsonSchema: map[string]any{"type": "object", "properties": map[string]any{"marker": map[string]string{"type": "string"}}, "required": []string{"marker"}}}
 	req := &model.LLMRequest{Model: t.llm.Name(), Contents: []*genai.Content{genai.NewContentFromText("Call deerflow_probe with marker deerflow-ok. Do not answer in text.", genai.RoleUser)}, Config: &genai.GenerateContentConfig{MaxOutputTokens: 512, Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{decl}}}}}
-	capture := &attempt{stream: true}
-	ctx = context.WithValue(ctx, textAttemptKey{}, capture)
 	var call *genai.FunctionCall
 	var complete, usage bool
 	for r, err := range t.llm.GenerateContent(ctx, req, true) {
 		if err != nil {
-			return false, usage, capture.failure(err)
+			return false, usage, err
 		}
 		if r == nil {
 			continue
 		}
 		usage = usage || r.UsageMetadata != nil
 		if r.Partial {
-			if capture.watch != nil {
-				capture.watch.progress()
-			}
 			continue
 		}
 		if r.ErrorCode != "" || r.Interrupted || complete || !r.TurnComplete || r.Content == nil {

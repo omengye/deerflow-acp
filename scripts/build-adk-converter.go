@@ -19,15 +19,24 @@ import (
 const transition = "84717323cccc1767f16c9c4f64b8fddc56788b5d"
 
 func main() {
+	defaultRef := strings.TrimSpace(os.Getenv("DEERFLOW_CONVERTER_REF"))
+	if defaultRef == "" {
+		defaultRef = transition
+	}
 	out := flag.String("out", "", "new converter executable path")
+	ref := flag.String("ref", defaultRef, "git ref or commit for the transition converter source")
 	flag.Parse()
-	if err := build(*out); err != nil {
+	if err := build(*out, *ref); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func build(out string) error {
+func build(out, ref string) error {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = transition
+	}
 	if flag.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}
@@ -54,11 +63,11 @@ func build(out string) error {
 	if err != nil {
 		return err
 	}
-	archive := exec.Command("git", "archive", "--format=zip", "--output="+source, transition+":go-harness")
+	archive := exec.Command("git", "archive", "--format=zip", "--output="+source, ref+":go-harness")
 	archive.Dir = strings.TrimSpace(string(repo))
 	archive.Stderr = os.Stderr
 	if err = archive.Run(); err != nil {
-		return fmt.Errorf("the local checkout must contain transition commit %s: %w", transition, err)
+		return fmt.Errorf("the local checkout must contain transition ref %s: %w", ref, err)
 	}
 	z, err := zip.OpenReader(source)
 	if err != nil {
@@ -102,6 +111,10 @@ func build(out string) error {
 	if err = cmd.Run(); err != nil {
 		return err
 	}
-	fmt.Printf("Built %s from %.12s\n", target, strings.TrimSpace(transition))
+	shortRef := ref
+	if len(shortRef) > 12 {
+		shortRef = shortRef[:12]
+	}
+	fmt.Printf("Built %s from %s\n", target, shortRef)
 	return nil
 }

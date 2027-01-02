@@ -100,3 +100,40 @@ func TestRefreshAuthorizationBoundaries(t *testing.T) {
 		t.Error("changed arguments authorized")
 	}
 }
+
+func TestRefreshAuthorizationWrappedContextAndFailClosed(t *testing.T) {
+	base := harness.PermissionRequest{
+		ID: "run/call", ToolCallID: "call", RunID: "run", SessionID: "s",
+		ToolName: "execute", TrustedBuiltin: true,
+		Arguments: []byte(`{"script":"fixture","secrets":{"AUTH":"TOKEN"},"secret_out":true}`),
+	}
+	s := Set{cfg: Config{Request: harness.RunRequest{Session: harness.Session{ApprovalMode: harness.ApprovalAuto}}}}
+
+	// Wrapped context carrying exact tool context must bind write-back filter.
+	callCtx := &refreshToolContext{id: "call"}
+	wrapped := context.WithValue(WithRefreshDispatchContext(t.Context(), callCtx), struct{}{}, "review-wrapper")
+	choice, err := s.authorizeRefresh(wrapped, base)
+	if err != nil || choice != harness.AllowOnce {
+		t.Fatalf("wrapped refresh rejected: choice=%q err=%v", choice, err)
+	}
+	authorized, err := s.refreshContext(callCtx, base)
+	if err != nil {
+		t.Fatalf("refreshContext failed: %v", err)
+	}
+	if filter := secrets.WriteBackFilter(authorized); filter == nil || !filter("TOKEN") || filter("OTHER") {
+		t.Fatalf("wrapped refresh failed to bind write-back filter")
+	}
+
+	// Nil tool context inside WithRefreshDispatchContext must fail closed.
+	nilWrapped := WithRefreshDispatchContext(t.Context(), nil)
+	if choice, err := s.authorizeRefresh(nilWrapped, base); !errors.Is(err, harness.ErrPermissionDenied) || choice != "" {
+		t.Fatalf("nil dispatch context did not fail closed: choice=%q err=%v", choice, err)
+	}
+
+	// Mismatched tool call ID must fail closed.
+	wrongCtx := &refreshToolContext{id: "other-call"}
+	wrongWrapped := WithRefreshDispatchContext(t.Context(), wrongCtx)
+	if choice, err := s.authorizeRefresh(wrongWrapped, base); !errors.Is(err, harness.ErrPermissionDenied) || choice != "" {
+		t.Fatalf("mismatched tool call ID did not fail closed: choice=%q err=%v", choice, err)
+	}
+}

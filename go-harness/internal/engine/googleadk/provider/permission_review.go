@@ -54,10 +54,11 @@ func NewPermissionReviewer(ctx context.Context, route harness.ModelRoute, thinki
 		}
 		answer, err := generate()
 		deadline, bounded := ctx.Deadline()
-		// Retry a transient HTTP rejection once. A cancelled request, an
-		// interrupted stream or a joined accounting error is never replayed.
+		// Retry a transient HTTP rejection or network drop once. A cancelled
+		// request, an interrupted stream or a joined accounting error is never replayed.
 		var rejected *httpFailure
-		if ctx.Err() == nil && errors.As(err, &rejected) && OnlyModelFailure(err) &&
+		var transient *transientModelError
+		if ctx.Err() == nil && (errors.As(err, &rejected) || errors.As(err, &transient)) && OnlyModelFailure(err) &&
 			(errors.Is(err, harness.ErrModelRateLimited) || errors.Is(err, harness.ErrModelUnavailable)) &&
 			(!bounded || time.Until(deadline) > 3*time.Second) {
 			select {
@@ -67,6 +68,16 @@ func NewPermissionReviewer(ctx context.Context, route harness.ModelRoute, thinki
 			}
 		}
 		if err != nil {
+			// Never forward a raw error or mistake a joined ledger failure
+			// for a provider rejection. Classify the final attempt only.
+			if OnlyModelFailure(err) {
+				switch {
+				case errors.As(err, &rejected):
+					return "", harness.Usage{}, errors.Join(permissionreview.ErrReviewUnavailable, &httpFailure{status: rejected.status})
+				case errors.As(err, &transient):
+					return "", harness.Usage{}, errors.Join(permissionreview.ErrReviewUnavailable, permissionreview.ErrReviewNetwork)
+				}
+			}
 			return "", harness.Usage{}, permissionreview.ErrReviewUnavailable
 		}
 		u := harness.Usage{Estimated: true, InputTokens: int64(len(req.System) + len(req.User)), OutputTokens: int64(len(answer.Text))}

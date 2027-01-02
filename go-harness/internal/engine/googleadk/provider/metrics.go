@@ -31,9 +31,15 @@ type Metrics struct {
 	// WireArguments receives only a successfully checked complete batch.
 	// It is an attempt-local transport hook, never an observation or log.
 	WireArguments func(invocation, author, id, name, raw string)
+	// SealSecrets seals secret_manage values inside GenerateContent before
+	// yielding the LLMResponse to ADK so raw secrets never enter OTel spans.
+	SealSecrets func(*model.LLMResponse) error
 	// ADK runs the admission plugin before the agent's AfterModel callback.
 	// Compare pre- and post-seal digests without retaining the secret.
 	SealedArguments func(id string, before, after [32]byte) bool
+	// ImageGeneration enables the Responses built-in image_generation tool
+	// when the active model route supports it.
+	ImageGeneration bool
 }
 
 func (m *Metrics) RecordWindow(ctx context.Context, r budget.Reservation, u harness.Usage, err error) {
@@ -119,10 +125,11 @@ func (o *Observation) Finish(m *Metrics, grant budget.Reservation, u harness.Usa
 		ms := o.first.Sub(o.started).Milliseconds()
 		t.FirstTokenMS = &ms
 	}
-	if !u.Estimated && u.CachedTokens > 0 && u.CachedTokens <= u.InputTokens {
-		uncached := u.InputTokens - u.CachedTokens
-		ratio := float64(u.CachedTokens) / float64(u.InputTokens)
-		t.CachedTokens = &u.CachedTokens
+	if !u.Estimated && u.InputTokens > 0 && u.CachedTokens >= 0 && u.CachedTokens <= u.InputTokens {
+		cached := u.CachedTokens
+		uncached := u.InputTokens - cached
+		ratio := float64(cached) / float64(u.InputTokens)
+		t.CachedTokens = &cached
 		t.UncachedTokens = &uncached
 		t.CacheHitRatio = &ratio
 	}

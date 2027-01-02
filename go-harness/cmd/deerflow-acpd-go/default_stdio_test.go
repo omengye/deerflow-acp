@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +11,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/omengye/deerflow-acp/go-harness/internal/testutil"
 )
 
 // Each client closes stdin and waits for its command to exit. In direct
@@ -27,22 +27,8 @@ func copyStdioFixture(t *testing.T, source, dir, name string) string {
 	path := copyPortableBinary(t, source, dir, name)
 	if runtime.GOOS == "windows" {
 		t.Cleanup(func() {
-			const (
-				accessDenied     = syscall.Errno(5)  // ERROR_ACCESS_DENIED
-				sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
-			)
-			deadline := time.Now().Add(10 * time.Second)
-			for delay := 10 * time.Millisecond; ; delay = min(2*delay, 200*time.Millisecond) {
-				err := os.Remove(path)
-				if err == nil {
-					return
-				}
-				locked := errors.Is(err, accessDenied) || errors.Is(err, sharingViolation)
-				if !locked || time.Now().After(deadline) {
-					t.Errorf("releasing stdio fixture after process exit: %v", err)
-					return
-				}
-				time.Sleep(delay)
+			if err := testutil.RemoveAfterExit(path, os.Remove); err != nil {
+				t.Errorf("releasing stdio fixture after process exit: %v", err)
 			}
 		})
 	}

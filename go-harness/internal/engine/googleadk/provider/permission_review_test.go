@@ -3,15 +3,109 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 )
+
+func TestReviewRejectionPreservesFinalHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		api      harness.ModelAPI
+		statuses []int
+		body     string
+	}{
+		{"billing", harness.ModelAPIResponses, []int{402}, `{"error":{"message":"private gateway message"}}`},
+		{"plain_text", harness.ModelAPIChatCompletions, []int{403}, "private gateway message"},
+		{"rate_limit", harness.ModelAPIResponses, []int{429, 429}, `{"error":{"message":"rate limited"}}`},
+		{"retry_rejected", harness.ModelAPIChatCompletions, []int{503, 402}, `{"error":{"message":"unavailable"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := int(attempts.Add(1))
+				w.WriteHeader(tc.statuses[min(n, len(tc.statuses))-1])
+				w.(http.Flusher).Flush()
+				// Gateways may deliver status and body in separate packets.
+				time.Sleep(10 * time.Millisecond)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			rev, err := NewPermissionReviewer(t.Context(), harness.ModelRoute{
+				Provider: "openai", API: tc.api, Model: "judge", APIKey: "fixture", BaseURL: srv.URL + "/v1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := WithReviewAttempt(t.Context(), func(ctx context.Context, text *Text, _ string, in TextRequest) (TextResult, error) {
+				out, err := text.Generate(ctx, in)
+				var failed *httpFailure
+				if ctx.Err() != nil || !errors.As(err, &failed) || stopReason(err) == "cancelled" {
+					t.Errorf("lost provider status: %T, stop=%q", err, stopReason(err))
+				}
+				return out, err
+			})
+			v, _, called := rev.Review(ctx, permissionreview.Evidence{Goal: "Inspect", Operations: []permissionreview.Operation{{Tool: "execute", Arguments: json.RawMessage(`{}`)}}})
+			want := fmt.Sprintf("http_%d", tc.statuses[len(tc.statuses)-1])
+			if !called || len(v) != 1 || v[0].Decision != permissionreview.Ask || v[0].Reason != "unavailable" || v[0].Detail != want || int(attempts.Load()) != len(tc.statuses) {
+				t.Fatalf("got %+v, attempts=%d, want %s after %d", v, attempts.Load(), want, len(tc.statuses))
+			}
+		})
+	}
+}
+
+func TestReviewFailureClassificationAndRetry(t *testing.T) {
+	netErr := &transientModelError{cause: harness.ErrModelUnavailable}
+	rejection := &httpFailure{status: 503, cause: harness.ErrModelUnavailable}
+	ledger := errors.New("private ledger detail")
+	for _, tc := range []struct {
+		name     string
+		failures []error
+		want     string
+	}{
+		{"network-after-rejection", []error{rejection, netErr}, "network_error"},
+		{"mixed-ledger", []error{errors.Join(rejection, ledger)}, "provider_error"},
+		{"ledger-after-network", []error{netErr, ledger}, "provider_error"},
+		{"cancelled", []error{context.Canceled}, "provider_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rev, err := NewPermissionReviewer(t.Context(), harness.ModelRoute{Provider: "openai", Model: "judge", BaseURL: "https://fixture.invalid/v1", APIKey: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			ctx := WithReviewAttempt(t.Context(), func(context.Context, *Text, string, TextRequest) (TextResult, error) {
+				calls++
+				return TextResult{}, tc.failures[min(calls, len(tc.failures))-1]
+			})
+			v, _, called := rev.Review(ctx, permissionreview.Evidence{Goal: "Inspect", Operations: []permissionreview.Operation{{Tool: "execute", Arguments: json.RawMessage(`{}`)}}})
+			if !called || len(v) != 1 || v[0].Decision != permissionreview.Ask || v[0].Detail != tc.want || calls != len(tc.failures) {
+				t.Fatalf("verdict=%+v calls=%d", v, calls)
+			}
+		})
+	}
+}
+
+func TestDiscardedRejectionDoesNotMaskRetryFailure(t *testing.T) {
+	att := &llmAttempt{}
+	req := httptest.NewRequestWithContext(context.WithValue(t.Context(), llmAttemptKey{}, att), http.MethodPost, "https://fixture.invalid/v1", nil)
+	req.Body = nil
+	ledger := errors.New("ledger failed")
+	l := &thinLLM{base: req.URL, metrics: &Metrics{Retry: func(context.Context, int, int, int, time.Duration) (int, error) { return 0, ledger }}}
+	_, err := l.middleware(req, func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
+	})
+	if !errors.Is(err, ledger) || att.rejectedStatus != 0 {
+		t.Fatalf("discarded status %d, err %v", att.rejectedStatus, err)
+	}
+}
 
 func writeSSEChatCompletion(w http.ResponseWriter, content, finishReason string) {
 	w.Header().Set("Content-Type", "text/event-stream")

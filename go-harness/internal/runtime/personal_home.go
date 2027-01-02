@@ -116,6 +116,9 @@ func resolveHomeTx(ctx context.Context, tx *sql.Tx, home *PersonalHome) error {
 	if tables["eino_session_events"] {
 		unused += " AND NOT EXISTS(SELECT 1 FROM eino_session_events WHERE session_id=s.id)"
 	}
+	if tables["events"] && tables["harness_session_engines"] {
+		unused += " AND NOT EXISTS(SELECT 1 FROM harness_session_engines b JOIN events e ON e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id WHERE b.session_id=s.id AND b.engine='adk')"
+	}
 	// Batch only the referenced IDs and require an actual config row.
 	query := `SELECT s.id,s.archived_at,c.approval_mode,c.role_config,s.cwd,s.title,s.model,s.mode,c.subagents,s.created_at,s.updated_at,
 		CASE WHEN s.id=? THEN ` + unused + ` ELSE 0 END

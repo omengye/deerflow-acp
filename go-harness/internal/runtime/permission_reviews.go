@@ -496,11 +496,11 @@ func (v *PermissionReviews) scriptVersions(ctx context.Context, req harness.RunR
 
 // Reading a script for review needs positive authority. An unscoped session
 // alone proves nothing: a paired channel can share a desktop Bot topic.
-func (v *PermissionReviews) allowWorkspaceScripts(ctx context.Context, req harness.RunRequest, p harness.PermissionRequest, source, role string) (bool, error) {
+func (v *PermissionReviews) allowDirectScriptRead(ctx context.Context, req harness.RunRequest, p harness.PermissionRequest, source, role string) (bool, error) {
 	x := req.Session
 	if role != "" || x.IsReadOnly() || x.Mode == "plan" || x.CWD == "" || x.BotChannel != nil ||
 		!p.TrustedBuiltin || p.MCPServer != "" || p.MCPTool != "" || p.ExternalACPParentID != "" ||
-		(p.ToolName != "execute" && p.ToolName != "bash") {
+		(p.ToolName != "execute" && p.ToolName != "bash" && p.ToolName != "skill_run") {
 		return false, nil
 	}
 	switch source {
@@ -531,6 +531,29 @@ func (v *PermissionReviews) allowWorkspaceScripts(ctx context.Context, req harne
 	default:
 		return false, nil
 	}
+}
+
+func (v *PermissionReviews) skillReadAllowed(ctx context.Context, req harness.RunRequest, role string, rules harness.PermissionRuleSet, direct bool, ref harness.SkillRef, file harness.SkillFileInfo) bool {
+	args, err := json.Marshal(map[string]string{"skill": ref.Name, "path": file.Path})
+	if err != nil || len(args) > 4096 {
+		return false
+	}
+	read := harness.PermissionRequest{ToolName: "read_skill_file", TrustedBuiltin: true, Arguments: args}
+	action := permissionAction(rules, req.Session, read)
+	if action == harness.PermissionActionAsk || action == harness.PermissionActionDeny {
+		return false
+	}
+	if direct {
+		return true
+	}
+	// Other origins may only reuse actual, host-observed support file reads
+	// for this exact run, role, package and file. Loading SKILL.md is insufficient.
+	var seen bool
+	err = v.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM harness_skill_reads
+		WHERE run_id=? AND session_id=? AND role_id=? AND source_id=? AND source_key=?
+		AND name=? AND version=? AND path=? AND file_hash=? AND bytes=? AND kind='support_read')`,
+		req.RunID, req.Session.ID, role, ref.SourceID, ref.SourceIdentity, ref.Name, ref.Version, file.Path, file.Hash, file.Bytes).Scan(&seen)
+	return err == nil && seen
 }
 
 func (v *PermissionReviews) previous(ctx context.Context, x harness.Session, p harness.PermissionRequest) (string, error) {
@@ -571,10 +594,11 @@ func (v *PermissionReviews) review(ctx context.Context, req harness.RunRequest, 
 	if x.TeamControlled() && !teamScripts {
 		writes = nil
 	}
-	allowDisk, err := v.allowWorkspaceScripts(ctx, req, p, source, role)
+	direct, err := v.allowDirectScriptRead(ctx, req, p, source, role)
 	if err != nil {
 		return "", err
 	}
+	allowDisk := direct && (p.ToolName == "execute" || p.ToolName == "bash")
 	if allowDisk {
 		writes = nil
 	} else if teamScripts && p.TrustedBuiltin && p.ExternalACPParentID == "" &&
@@ -592,7 +616,16 @@ func (v *PermissionReviews) review(ctx context.Context, req harness.RunRequest, 
 		action := permissionAction(rules, x, read)
 		return action != harness.PermissionActionAsk && action != harness.PermissionActionDeny
 	}}
+	if p.ToolName == "skill_run" {
+		opts.SkillScripts = func() (map[string]string, string) {
+			return pr.SkillScripts(ctx, p, func(ref harness.SkillRef, f harness.SkillFileInfo) bool {
+				return v.skillReadAllowed(ctx, req, role, rules, direct, ref, f)
+			})
+		}
+	}
 	op, localDetail := pr.OperationWithReason(x, p, writes, opts)
+	// Only workspace files need a second CWD lookup. Skill scripts are bound
+	// by pinned_version in p.Arguments and verified by the runner at dispatch.
 	scripts := map[string]string{}
 	for rel, content := range op.Scripts {
 		scripts[rel] = pr.Digest(content)
@@ -641,7 +674,7 @@ func (v *PermissionReviews) review(ctx context.Context, req harness.RunRequest, 
 				return err
 			}
 		}
-		return auditReviewTx(ctx, tx, p, x, item.summary, data, len(scripts), op.Program != nil)
+		return auditReviewTx(ctx, tx, p, x, item.summary, data, len(scripts)+len(op.SkillScripts), op.Program != nil)
 	})
 	if err != nil {
 		return "", err

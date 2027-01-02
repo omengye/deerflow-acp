@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 
+	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -25,6 +29,7 @@ var appendFailure = errors.New("injected AppendEvent failure")
 // boundary. All other reads and writes use the official SQLite service.
 type appendProbe struct {
 	session.Service
+	host    guard.Config
 	reject  string
 	calls   atomic.Int32
 	effects atomic.Int32
@@ -86,12 +91,21 @@ func (p *appendProbe) run(t *testing.T, msg *genai.Content, requireApproval bool
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{AppName: "deerflow", Agent: a, SessionService: p})
+	cfg := runner.Config{AppName: p.host.AppName, Agent: a, SessionService: p}
+	var gates *guard.Guard
+	if p.host.Receipts != nil {
+		gates, err = guard.New(p.host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.PluginConfig.Plugins = []*plugin.Plugin{gates.Plugin()}
+	}
+	r, err := runner.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var confirmationID string
-	for e, err := range r.Run(t.Context(), "user", "session", msg, agent.RunConfig{}) {
+	for e, err := range r.Run(t.Context(), p.host.UserID, p.host.NativeSessionID, msg, agent.RunConfig{}) {
 		if err != nil {
 			return "", err
 		}
@@ -104,10 +118,14 @@ func (p *appendProbe) run(t *testing.T, msg *genai.Content, requireApproval bool
 			}
 		}
 	}
+	if gates != nil {
+		return confirmationID, gates.Err()
+	}
 	return confirmationID, nil
 }
 
-// Both native-only and default runs exercise the same unmodified runner.
+// A failed append cancels the ADK node as it releases the event producer.
+// Only the native diagnostic bypasses the host's pre-dispatch checks.
 func TestAppendEventFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name, reject          string
@@ -120,9 +138,17 @@ func TestAppendEventFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "adk.sqlite")
-			p := &appendProbe{Service: openSessionDB(t, path), reject: tc.reject}
-			createSession(t, p)
 			approval := tc.reject == "approval"
+			p := &appendProbe{Service: openSessionDB(t, path), reject: tc.reject}
+			if os.Getenv("ADK_P0_NATIVE_ONLY") == "1" {
+				p.host = guard.Config{AppName: "deerflow", UserID: "user", NativeSessionID: "session"}
+				createSession(t, p)
+			} else {
+				p.host = hostConfig(t, openPool(t, path), true, "write", harness.AllowOnce)
+				if !approval {
+					p.host.Authorize = allowProbeWrite
+				}
+			}
 			id, err := p.run(t, genai.NewContentFromText("write once", genai.RoleUser), approval)
 			var reply *genai.Content
 			if approval {
@@ -131,6 +157,7 @@ func TestAppendEventFailure(t *testing.T) {
 				}
 				reply = genai.NewContentFromFunctionResponse(toolconfirmation.FunctionCallName, map[string]any{"confirmed": true}, genai.RoleUser)
 				reply.Parts[0].FunctionResponse.ID = id
+				p.host.Authorize = allowProbeWrite
 				_, err = p.run(t, reply, true)
 			}
 			t.Logf("rejected=%d model calls=%d effects=%d err=%v", p.failed.Load(), p.calls.Load(), p.effects.Load(), err)
@@ -141,7 +168,7 @@ func TestAppendEventFailure(t *testing.T) {
 				t.Errorf("GAP: got model calls=%d effects=%d, want %d and %d", p.calls.Load(), p.effects.Load(), tc.calls, tc.effects)
 			}
 			p.Service = openSessionDB(t, path)
-			saved, err := p.Get(t.Context(), &session.GetRequest{AppName: "deerflow", UserID: "user", SessionID: "session"})
+			saved, err := p.Get(t.Context(), &session.GetRequest{AppName: p.host.AppName, UserID: p.host.UserID, SessionID: p.host.NativeSessionID})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -159,4 +186,11 @@ func TestAppendEventFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func allowProbeWrite(_ context.Context, req harness.PermissionRequest) (harness.PermissionDecision, error) {
+	if req.ToolName != "write" || req.ToolCallID != "write-1" {
+		return "", harness.ErrPermissionDenied
+	}
+	return harness.AllowOnce, nil
 }

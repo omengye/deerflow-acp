@@ -2,13 +2,16 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
+	"maps"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/budget"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/model"
@@ -18,13 +21,19 @@ import (
 	"google.golang.org/genai"
 )
 
-func (b *ADKBindings) configureCompaction(c harness.CompactionConfig, m *textCall) error {
+const (
+	maxCompactionOverflowShrinks = 3
+	maxCompactionToolResultBytes = 8 * 1024
+	compactionRetryInstruction   = "The previous summary attempt was empty, truncated, or too long. Rewrite a shorter, complete plain-text handoff summary strictly under 1000 tokens and 5000 UTF-8 bytes."
+)
+
+func (b *ADKBindings) configureCompaction(c harness.CompactionConfig, m *textCall, summaryWindow int) error {
 	c, err := normalizeCompaction(c)
 	if err != nil {
 		return err
 	}
 	native, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{
-		Model: summaryModel{m}, PromptTemplate: compaction.ConversationHistoryPlaceholder,
+		Model: summaryModel{tracked: m, contextWindow: summaryWindow}, PromptTemplate: compaction.ConversationHistoryPlaceholder,
 		Timeout: time.Minute,
 	})
 	if err != nil {
@@ -66,12 +75,12 @@ func (b *ADKBindings) CheckHistory(ctx context.Context, svc session.Service, app
 				if p == nil {
 					continue
 				}
-				if f := p.FunctionCall; f != nil && f.Name == toolconfirmation.FunctionCallName {
+				if f := p.FunctionCall; f != nil && (f.Name == toolconfirmation.FunctionCallName || f.Name == "task") {
 					pending[call{event.InvocationID, f.ID}] = true
 				}
 				if f := p.FunctionResponse; f != nil {
 					key := call{event.InvocationID, f.ID}
-					if f.Name == "task_wait" && f.Response["status"] == "pending" {
+					if (f.Name == "task_wait" || f.Name == "task") && f.Response["status"] == "pending" {
 						pending[key] = true
 					} else {
 						delete(pending, key)
@@ -122,11 +131,82 @@ func excludedEvent(c *session.EventCompaction, e *session.Event) bool {
 }
 
 // ADK includes thoughts and full tool arguments in the default transcript.
-// Pass only user-visible prose and tool identities/results. Raw arguments,
-// approvals, image metadata and private reasoning stay in the original event.
+// Pass only user-visible prose, compact non-secret tool call hints, and
+// masked structured tool results. Raw secrets, approvals, image metadata and
+// private reasoning stay in the original event.
 type privateSummary struct {
 	native  *compaction.LLMSummarizer
 	tracked *textCall
+}
+
+func safeCallHints(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return nil
+	}
+	var hints map[string]any
+	for _, key := range []string{"path", "file_path", "directory", "pattern", "query", "url", "skill", "subagent_type", "role", "task_id", "description", "action"} {
+		v, ok := args[key]
+		if !ok {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			continue
+		}
+		if hints == nil {
+			hints = make(map[string]any)
+		}
+		hints[key] = truncateCompactionText(secrets.MaskOutput(s), 256)
+	}
+	return hints
+}
+
+func compactToolResponse(resp map[string]any) string {
+	if len(resp) == 0 {
+		return ""
+	}
+	if result, ok := resp["result"].(string); ok && result != "" {
+		return truncateCompactionText(secrets.MaskOutput(result), maxCompactionToolResultBytes)
+	}
+	if errMsg, ok := resp["error"].(string); ok && errMsg != "" {
+		return truncateCompactionText("error: "+secrets.MaskOutput(errMsg), maxCompactionToolResultBytes)
+	}
+	cleaned := maps.Clone(resp)
+	delete(cleaned, "deerflow_tool_images")
+	if len(cleaned) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(cleaned)
+	if err != nil {
+		return ""
+	}
+	return truncateCompactionText(secrets.MaskOutput(string(raw)), maxCompactionToolResultBytes)
+}
+
+func truncateCompactionText(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes < 64 {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
+	}
+	head := maxBytes * 2 / 3
+	tail := maxBytes - head
+	if head+tail >= len(s) {
+		return s
+	}
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	tailStart := len(s) - tail
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return s[:head] + "\n[... truncated for summary ...]\n" + s[tailStart:]
 }
 
 func (s privateSummary) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
@@ -156,13 +236,18 @@ func (s privateSummary) SummarizeEvents(ctx context.Context, events []*session.E
 				if p.FunctionCall.Name == toolconfirmation.FunctionCallName {
 					continue
 				}
-				copy.Content.Parts = append(copy.Content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{Name: p.FunctionCall.Name}})
+				copy.Content.Parts = append(copy.Content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{
+					Name: p.FunctionCall.Name,
+					Args: safeCallHints(p.FunctionCall.Args),
+				}})
 			case p.FunctionResponse != nil:
 				if p.FunctionResponse.Name == toolconfirmation.FunctionCallName {
 					continue
 				}
-				result, _ := p.FunctionResponse.Response["result"].(string)
-				copy.Content.Parts = append(copy.Content.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: p.FunctionResponse.Name, Response: map[string]any{"result": secrets.MaskOutput(result)}}})
+				copy.Content.Parts = append(copy.Content.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
+					Name:     p.FunctionResponse.Name,
+					Response: map[string]any{"result": compactToolResponse(p.FunctionResponse.Response)},
+				}})
 			case p.Text != "":
 				copy.Content.Parts = append(copy.Content.Parts, genai.NewPartFromText(secrets.MaskOutput(p.Text)))
 			case p.FileData != nil || p.InlineData != nil:
@@ -179,10 +264,39 @@ func (s privateSummary) SummarizeEvents(ctx context.Context, events []*session.E
 	return s.native.SummarizeEvents(ctx, safe)
 }
 
+func fitCompactionTranscript(text string, contextWindow int) string {
+	if contextWindow <= 0 || text == "" {
+		return text
+	}
+	reserve := max(int64(min(2048, contextWindow/3)), int64(contextWindow/5), int64(max(32, contextWindow/50)))
+	maxInput := max(int64(128), int64(contextWindow)-reserve)
+	sysTokens := budget.EstimatedTextTokens([]byte(compactionInstruction)) + 64
+	avail := max(int64(64), maxInput-sysTokens)
+	est := budget.EstimatedTextTokens([]byte(text))
+	if est <= avail {
+		return text
+	}
+	// Scale byte budget proportionally to estimated token ratio.
+	targetBytes := int(int64(len(text)) * avail / max(est, 1))
+	targetBytes = max(256, targetBytes)
+	return truncateCompactionText(text, targetBytes)
+}
+
+func shrinkCompactionTranscript(text string) (string, bool) {
+	if len(text) <= 512 {
+		return text, false
+	}
+	next := truncateCompactionText(text, max(256, len(text)/2))
+	return next, len(next) < len(text)
+}
+
 // The native summarizer owns transcript rendering and summary persistence.
 // The host's existing tracker admits, charges and settles the isolated ADK
 // model call independently of the next main-model request.
-type summaryModel struct{ tracked *textCall }
+type summaryModel struct {
+	tracked       *textCall
+	contextWindow int
+}
 
 func (m summaryModel) Name() string                     { return m.tracked.Model }
 func (m summaryModel) Capabilities() model.Capabilities { return model.Capabilities{} }
@@ -192,34 +306,55 @@ func (m summaryModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 			yield(nil, harness.ErrInvalidInput)
 			return
 		}
-		answer, err := m.tracked.Generate(ctx, provider.TextRequest{System: compactionInstruction, User: req.Contents[0].Parts[0].Text, MaxOutputTokens: 2048})
-		if err != nil {
-			yield(nil, err)
-			return
-		}
+		current := fitCompactionTranscript(req.Contents[0].Parts[0].Text, m.contextWindow)
+		overflowShrinks := 0
+		for attempt := 1; ; attempt++ {
+			if err := ctx.Err(); err != nil {
+				yield(nil, err)
+				return
+			}
+			answer, err := m.tracked.Generate(ctx, provider.TextRequest{System: compactionInstruction, User: current, MaxOutputTokens: 2048})
+			if err != nil {
+				if errors.Is(err, harness.ErrContextLimit) && overflowShrinks < maxCompactionOverflowShrinks {
+					if shrunk, ok := shrinkCompactionTranscript(current); ok {
+						overflowShrinks++
+						current = shrunk
+						attempt--
+						continue
+					}
+				}
+				yield(nil, err)
+				return
+			}
 
-		failure := &harness.CompactionError{Reason: harness.CompactionInvalid, Attempts: 1, SummaryBytes: len(answer.Text)}
-		switch {
-		case answer.Finish == genai.FinishReasonMaxTokens:
-			failure.Reason = harness.CompactionTruncated
-		case answer.Finish != genai.FinishReasonStop || !utf8.ValidString(answer.Text):
-		case strings.TrimSpace(answer.Text) == "":
-			failure.Reason = harness.CompactionEmpty
-		case len(answer.Text) > maxSummaryBytes:
-			failure.Reason = harness.CompactionOversized
-		default:
-			failure = nil
-		}
-		if failure != nil {
-			yield(nil, failure)
+			failure := &harness.CompactionError{Reason: harness.CompactionInvalid, Attempts: attempt, SummaryBytes: len(answer.Text)}
+			switch {
+			case answer.Finish == genai.FinishReasonMaxTokens:
+				failure.Reason = harness.CompactionTruncated
+			case answer.Finish != genai.FinishReasonStop || !utf8.ValidString(answer.Text):
+			case strings.TrimSpace(answer.Text) == "":
+				failure.Reason = harness.CompactionEmpty
+			case len(answer.Text) > maxSummaryBytes:
+				failure.Reason = harness.CompactionOversized
+			default:
+				failure = nil
+			}
+			if failure != nil {
+				if attempt == 2 || failure.Reason == harness.CompactionInvalid {
+					yield(nil, failure)
+					return
+				}
+				current = fitCompactionTranscript(current+"\n\n"+compactionRetryInstruction, m.contextWindow)
+				continue
+			}
+			text := strings.TrimSpace(secrets.MaskOutput(answer.Text))
+			text = "<conversation_summary>\n" + strings.NewReplacer("<conversation_summary>", "", "</conversation_summary>", "").Replace(text) + "\n</conversation_summary>"
+			result := &model.LLMResponse{FinishReason: genai.FinishReasonStop, Content: genai.NewContentFromText(text, genai.RoleModel)}
+			if u := answer.Usage; u != nil {
+				result.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: int32(u.InputTokens), CandidatesTokenCount: int32(u.OutputTokens - u.ReasoningTokens), ThoughtsTokenCount: int32(u.ReasoningTokens), TotalTokenCount: int32(u.TotalTokens), CachedContentTokenCount: int32(u.CachedTokens)}
+			}
+			yield(result, nil)
 			return
 		}
-		text := strings.TrimSpace(secrets.MaskOutput(answer.Text))
-		text = "<conversation_summary>\n" + strings.NewReplacer("<conversation_summary>", "", "</conversation_summary>", "").Replace(text) + "\n</conversation_summary>"
-		result := &model.LLMResponse{FinishReason: genai.FinishReasonStop, Content: genai.NewContentFromText(text, genai.RoleModel)}
-		if u := answer.Usage; u != nil {
-			result.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: int32(u.InputTokens), CandidatesTokenCount: int32(u.OutputTokens - u.ReasoningTokens), ThoughtsTokenCount: int32(u.ReasoningTokens), TotalTokenCount: int32(u.TotalTokens), CachedContentTokenCount: int32(u.CachedTokens)}
-		}
-		yield(result, nil)
 	}
 }

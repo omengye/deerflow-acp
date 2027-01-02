@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -172,6 +173,7 @@ func New(ctx context.Context, c Config) (*Set, error) {
 func (s *Set) Bind(g *guard.Guard) {
 	g.BindDocumentSession(s.cfg.Request.Session)
 	g.BindPermissionTrace(s.trace)
+	g.BindRefreshDispatch(WithRefreshDispatchContext)
 	if e := s.local["task"]; e != nil && e.trusted && e.base == nil && e.item.IsLongRunning() {
 		g.BindDelegation(e.item)
 	}
@@ -262,11 +264,17 @@ func (s *Set) adapt(e *entry, info *hosttool.Spec) error {
 					output, err = t.Run(hostCtx, args)
 				}
 				if wait {
-					return s.waitResult(ctx, output, err)
+					return s.waitResult(ctx, req, output, err)
 				}
 				if err != nil {
+					if output == "" {
+						if carrier, ok := err.(interface{ ToolResult() string }); ok {
+							output = carrier.ToolResult()
+						}
+					}
 					if output != "" {
-						if recordErr := s.guard.RecordResult(ctx, []harness.Content{{Type: "text", Text: secrets.MaskOutput(output)}}); recordErr != nil {
+						clean := secrets.MaskOutput(strings.ToValidUTF8(output, "\ufffd"))
+						if recordErr := s.guard.RecordResult(ctx, []harness.Content{{Type: "text", Text: clean}}); recordErr != nil {
 							return nil, recordErr
 						}
 					}
@@ -276,6 +284,19 @@ func (s *Set) adapt(e *entry, info *hosttool.Spec) error {
 			case hosttool.ContentTool:
 				result, err := t.RunContent(hostCtx, args)
 				if err != nil {
+					if !s.teamResult(req) {
+						errContent := result
+						if len(errContent) == 0 {
+							if carrier, ok := err.(hosttool.ContentError); ok {
+								errContent = carrier.ToolContent()
+							}
+						}
+						if len(errContent) > 0 {
+							if recordErr := s.recordErrorContent(ctx, req, errContent); recordErr != nil {
+								return nil, recordErr
+							}
+						}
+					}
 					return nil, s.enhancedError(req, err)
 				}
 				return s.enhancedResult(ctx, req, result)
@@ -295,9 +316,20 @@ func (s *Set) adapt(e *entry, info *hosttool.Spec) error {
 	return nil
 }
 
+type maskedErr struct {
+	cause error
+	msg   string
+}
+
+func (e maskedErr) Error() string { return e.msg }
+func (e maskedErr) Unwrap() error { return e.cause }
+
 func maskedError(err error) error {
+	if err == nil {
+		return nil
+	}
 	if clean := secrets.MaskOutput(err.Error()); clean != err.Error() {
-		return fmt.Errorf("%s", clean)
+		return maskedErr{cause: err, msg: clean}
 	}
 	return err
 }

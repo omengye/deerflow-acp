@@ -43,14 +43,6 @@ func bindTestBotChannel(t *testing.T, c *Client, workspace, mode string, revisio
 // The engineFunc fixture omits the durable admission and resume checks. Use
 // the production engine with only the model replaced by a loopback fixture.
 func TestBotChannelDurableApprovalMatrix(t *testing.T) {
-	runBotChannelMatrix(t, "")
-}
-
-func TestBuiltinEngineBotChannelMatrix(t *testing.T) {
-	runBotChannelMatrix(t, EngineADK)
-}
-
-func runBotChannelMatrix(t *testing.T, engine string) {
 	modes := []string{harness.ApprovalAsk, harness.ApprovalAuto, harness.ApprovalFullAccess}
 	for i, bot := range modes {
 		for j, channel := range modes {
@@ -71,7 +63,7 @@ func runBotChannelMatrix(t *testing.T, engine string) {
 					}
 				}))
 				defer model.Close()
-				c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: model.URL + "/v1", DisableSubagents: true})
+				c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: model.URL + "/v1", DisableSubagents: true})
 				if err != nil {
 					t.Fatal(err)
 				}

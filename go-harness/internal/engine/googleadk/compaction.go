@@ -5,6 +5,7 @@ import (
 	"errors"
 	"iter"
 
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/continuation"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/guard"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
@@ -23,7 +24,8 @@ func compactRejectedPrompt(ctx context.Context, first iter.Seq2[*session.Event, 
 		var rejected error
 		emitted := false
 		for ev, err := range first {
-			if ev == nil && !emitted && rejected == nil && provider.ContextRejected(err) {
+			if ev == nil && !emitted && rejected == nil &&
+				(provider.ContextRejected(err) || (errors.Is(err, harness.ErrContextLimit) && g.ConsumeLocalContextOverflow())) {
 				rejected = err
 				continue
 			}
@@ -51,14 +53,15 @@ func compactRejectedPrompt(ctx context.Context, first iter.Seq2[*session.Event, 
 		rc.PluginConfig.Plugins = append([]*plugin.Plugin{check}, rc.PluginConfig.Plugins...)
 		forced := *rc.Compaction
 		// ADK protects the current invocation's first question. The retry
-		// has a different invocation ID, so also keep the entire original
-		// user turn, including any steering appended before dispatch.
+		// has a different invocation ID, so keep the entire original user turn,
+		// shrinking EventRetentionSize down to that turn tail if needed when
+		// short sessions overflow KeepRecentMessages.
 		retain := g.PromptTailSize()
 		if retain == 0 {
 			yield(nil, rejected)
 			return
 		}
-		forced.EventRetentionSize = max(forced.EventRetentionSize, retain)
+		forced.EventRetentionSize = retain
 		forced.TokenThreshold = 1
 		rc.Compaction = &forced
 		retry, err := continuation.New(rc)

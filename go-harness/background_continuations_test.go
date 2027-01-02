@@ -38,15 +38,7 @@ func TestSDKBackgroundParentContinuationSiblings(t *testing.T) {
 	}
 }
 
-func TestBuiltinEngineBackgroundContinuation(t *testing.T) {
-	t.Run("explicit", func(t *testing.T) { runBackgroundParentContinuation(t, "BB", false, "", false, EngineADK) })
-	t.Run("automatic", func(t *testing.T) { runBackgroundParentContinuation(t, "BB", true, "", false, EngineADK) })
-	t.Run("siblings", func(t *testing.T) { runBackgroundParentContinuation(t, "BB", false, "", true, EngineADK) })
-	t.Run("subtree", func(t *testing.T) { runBackgroundParentContinuation(t, "BB", false, "subtree", false, EngineADK) })
-	t.Run("root", func(t *testing.T) { runBackgroundParentContinuation(t, "BB", true, "root", false, EngineADK) })
-}
-
-func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool, stopKind string, siblings bool, engine ...string) {
+func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool, stopKind string, siblings bool) {
 	mixed := len(modes) == 3
 	var parentContinuations, rootSummaries, secondContinuations atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,11 +179,7 @@ func runBackgroundParentContinuation(t *testing.T, modes string, automatic bool,
 	if siblings {
 		count++
 	}
-	selected := ""
-	if len(engine) > 0 {
-		selected = engine[0]
-	}
-	cfg := Config{NewSessionEngine: selected, DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}},
+	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "root", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeAuto, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}},
 		ModelRoutes: map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{AutoContinue: &automatic, MaxDepth: &depth, MaxTasksPerRoot: &count, MaxConcurrent: &concurrent, CustomAgents: map[string]harness.AgentConfig{
 			"parent": {Description: "parent", SystemPrompt: "PINNED_PARENT_POLICY", Model: "parent", DelegateTo: []string{"leaf"}},
 			"leaf":   {Description: "leaf", SystemPrompt: "Leaf", Model: "leaf", Tools: []string{}},

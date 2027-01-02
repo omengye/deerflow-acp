@@ -168,7 +168,7 @@ func Sensitive(raw []byte) bool {
 var destructive = regexp.MustCompile(`(?i)(?:\b(?:mkfs|diskpart|format-volume|clear-disk|remove-item|rmdir|unlink|shred|shutdown|reboot|reg\s+delete|git\s+(?:clean|reset\s+--hard|push\b.*(?:--force|-f\b))|(?:drop|truncate)\s+(?:database|table)|(?:kubectl|terraform)\s+(?:delete|destroy)|rm|del|chmod|chown|sudo|runas|invoke-expression|iex)\b|-(?:encodedcommand|enc)\s|(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|pwsh))`)
 
 // Python uses `del` to remove variables or container entries, not files.
-var destructivePython = regexp.MustCompile(`(?i)(?:\b(?:mkfs|diskpart|format-volume|clear-disk|remove-item|rmdir|unlink|shred|shutdown|reboot|reg\s+delete|git\s+(?:clean|reset\s+--hard|push\b.*(?:--force|-f\b))|(?:drop|truncate)\s+(?:database|table)|(?:kubectl|terraform)\s+(?:delete|destroy)|rm|chmod|chown|sudo|runas|invoke-expression|iex)\b|-(?:encodedcommand|enc)\s|(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|pwsh))`)
+var destructivePython = regexp.MustCompile(`(?i)(?:\bos\s*\.\s*remove\s*\(|\b(?:removedirs|rmtree|mkfs|diskpart|format-volume|clear-disk|remove-item|rmdir|unlink|shred|shutdown|reboot|reg\s+delete|git\s+(?:clean|reset\s+--hard|push\b.*(?:--force|-f\b))|(?:drop|truncate)\s+(?:database|table)|(?:kubectl|terraform)\s+(?:delete|destroy)|rm|chmod|chown|sudo|runas|invoke-expression|iex)\b|-(?:encodedcommand|enc)\s|(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|pwsh))`)
 
 func hasDestructiveScript(ext, script string) bool {
 	if strings.EqualFold(ext, ".py") {
@@ -399,6 +399,8 @@ type OperationOptions struct {
 	// AllowRead applies the host's read_file rules to each workspace file
 	// before loading evidence, including nested and indirect references.
 	AllowRead func(relative string) bool
+	// Only the native, host-prepared skill runner can supply package evidence.
+	SkillScripts func() (map[string]string, string)
 }
 
 func OperationFor(x harness.Session, p harness.PermissionRequest, writes map[string]string) (Operation, bool) {
@@ -512,6 +514,18 @@ func OperationWithReason(x harness.Session, p harness.PermissionRequest, writes 
 		if !ok {
 			return op, "indirect_program_unrecognized"
 		}
+	}
+	if p.ToolName == "skill_run" && op.Builtin && !op.External && op.Server == "" && op.RemoteTool == "" {
+		// argv is data. Never resolve its entries against CWD or write receipts.
+		if hasExecutableScriptExt(cmd) || dynamic.MatchString(cmd) || dynamicExec.MatchString(cmd) {
+			return op, "non_builtin_script"
+		}
+		if opts.SkillScripts == nil {
+			return op, "script_unseen"
+		}
+		var detail string
+		op.SkillScripts, detail = opts.SkillScripts()
+		return op, detail
 	}
 	if !hasExecutableScriptExt(cmd) && !dynamic.MatchString(cmd) && !(opts.AllowWorkspaceScripts && shell && hasRustcSourceRef(cmd)) {
 		return op, ""

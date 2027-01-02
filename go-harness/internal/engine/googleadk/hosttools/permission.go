@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
 	"github.com/omengye/deerflow-acp/go-harness/internal/interaction"
+	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/agent"
 )
@@ -103,7 +105,68 @@ func (s *Set) Prepare(ctx context.Context, p harness.PermissionRequest) (harness
 	if err := s.credentials(ctx, e, &p); err != nil {
 		return p, err
 	}
+	if err := s.validateSecretPlaceholders(ctx, p); err != nil {
+		return p, harness.MarkToolNotExecuted(err)
+	}
+	if !e.trusted && p.MCPServer != "" && p.MCPTool != "" && p.CredentialScope == nil &&
+		x.EffectiveApproval(s.cfg.PermissionMode) == harness.ApprovalAuto {
+		p.MCPReviewInfo = mcpReviewInfo(ctx, e, p.ToolName)
+	}
 	return p, nil
+}
+
+// Use the exact adapter/card pinned for this call. Never discover a service for
+// review or forward arbitrary Extra values, schema defaults or examples.
+func mcpReviewInfo(ctx context.Context, e *entry, expectedName string) json.RawMessage {
+	if e == nil || e.trusted {
+		return nil
+	}
+	var spec *hosttool.Spec
+	var err error
+	if e.base != nil {
+		spec, err = e.base.Info(ctx)
+	} else if e.card.HasDefinition() {
+		spec, err = e.card.Definition()
+	}
+	if err != nil || spec == nil || spec.Name != expectedName {
+		return nil
+	}
+	type parameter struct {
+		Type        string `json:"type,omitempty"`
+		Description string `json:"description,omitempty"`
+	}
+	var meta struct {
+		Description string               `json:"description,omitempty"`
+		Parameters  map[string]parameter `json:"parameters,omitempty"`
+		Required    []string             `json:"required,omitempty"`
+		Hints       map[string]bool      `json:"annotations,omitempty"`
+	}
+	meta.Description = spec.Description
+	if s := spec.InputSchema; s != nil && len(s.Properties) > 0 {
+		meta.Parameters = make(map[string]parameter, len(s.Properties))
+		meta.Required = s.Required
+		for k, v := range s.Properties {
+			if v != nil {
+				meta.Parameters[k] = parameter{Type: v.Type, Description: v.Description}
+			}
+		}
+	}
+	if hints, ok := spec.Metadata["mcp.annotations"].(map[string]any); ok {
+		meta.Hints = make(map[string]bool)
+		for _, name := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if v, ok := hints[name].(bool); ok {
+				meta.Hints[name] = v
+			}
+		}
+		if len(meta.Hints) == 0 {
+			meta.Hints = nil
+		}
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil || len(raw) > 4096 || len(raw) <= 2 || permissionreview.Sensitive(raw) {
+		return nil
+	}
+	return raw
 }
 
 // Authorize forwards protected calls to the existing broker. Neither a tool's
@@ -136,6 +199,9 @@ func (s *Set) Authorize(ctx context.Context, p harness.PermissionRequest) (harne
 	}
 	if c.Permission == nil {
 		return "", harness.ErrPermissionDenied
+	}
+	if e.trusted && p.ToolName == "skill_run" && !p.RequiresHuman && x.EffectiveApproval(c.PermissionMode) == harness.ApprovalAuto {
+		ctx = s.withSkillReviewSource(ctx, p)
 	}
 	offered := p
 	offered.Arguments = slices.Clone(p.Arguments)
@@ -233,13 +299,39 @@ func (s *Set) refreshBindings(ctx context.Context, p harness.PermissionRequest) 
 	return secrets.RefreshBindings(p)
 }
 
+type refreshDispatchKey struct{}
+
+type refreshDispatch struct {
+	ctx agent.Context
+}
+
+// WithRefreshDispatchContext carries the exact ADK tool agent.Context through
+// host wrappers (such as permission review feedback or metered review hooks)
+// so AllowSecretRefresh always binds its one-use write-back filter to the
+// executing tool call and fails closed if that context is missing.
+func WithRefreshDispatchContext(ctx context.Context, callCtx agent.Context) context.Context {
+	return context.WithValue(ctx, refreshDispatchKey{}, refreshDispatch{ctx: callCtx})
+}
+
 func (s *Set) authorizeRefresh(ctx context.Context, p harness.PermissionRequest) (harness.PermissionDecision, error) {
 	if s.refreshBindings(ctx, p) == nil {
 		return "", harness.ErrPermissionDenied
 	}
-	// ADK validates the resume message on its invocation context, then
-	// reauthorizes the actual call on a separate tool context. Only the
-	// latter can acquire the one-use filter, under the same key as Claim.
+	// If the caller explicitly marked a dispatch authorization, bind strictly
+	// to the supplied ADK tool context and fail closed if it is missing or
+	// does not match this tool call.
+	if raw := ctx.Value(refreshDispatchKey{}); raw != nil {
+		d, ok := raw.(refreshDispatch)
+		if !ok || d.ctx == nil || d.ctx.FunctionCallID() == "" || d.ctx.FunctionCallID() != p.ToolCallID {
+			return "", harness.ErrPermissionDenied
+		}
+		if _, exists := s.refresh.LoadOrStore(d.ctx, refreshIdentity(p)); exists {
+			return "", harness.ErrPermissionDenied
+		}
+		return harness.AllowOnce, nil
+	}
+	// Direct agent.Context callers (such as unit tests or unwrapped paths)
+	// still bind to their exact tool context.
 	if tc, ok := ctx.(agent.Context); ok && tc.FunctionCallID() != "" {
 		if tc.FunctionCallID() != p.ToolCallID {
 			return "", harness.ErrPermissionDenied
@@ -341,14 +433,53 @@ func (s *Set) credentials(ctx context.Context, e *entry, p *harness.PermissionRe
 	return err
 }
 
+func mayHaveSecretPlaceholder(args string) bool {
+	return strings.Contains(args, "{{secret:") || strings.Contains(args, "\\u") || strings.Contains(args, "\\U")
+}
+
+func (s *Set) validateSecretPlaceholders(ctx context.Context, p harness.PermissionRequest) error {
+	if s.cfg.Secrets == nil || secrets.Disallowed(ctx) {
+		return nil
+	}
+	args := string(p.Arguments)
+	if !mayHaveSecretPlaceholder(args) {
+		return nil
+	}
+	switch p.ToolName {
+	case "execute", "bash", "skill_run", "host_opencli":
+		names, err := secrets.PlaceholderNames(args)
+		if err != nil {
+			return err
+		}
+		if len(names) > 0 {
+			return errors.New("secret placeholders cannot be used in command lines")
+		}
+		return nil
+	case "task", "skill", "write_todos", "invoke_acp_agent", "present_files":
+		return nil
+	}
+	if p.TrustedBuiltin && p.ToolName != "web_fetch" {
+		return nil
+	}
+	_, err := secrets.PlaceholderNames(args)
+	return err
+}
+
 func (s *Set) dispatchArguments(ctx context.Context, p harness.PermissionRequest) (string, error) {
 	args := string(p.Arguments)
-	if s.cfg.Secrets == nil || secrets.Disallowed(ctx) || !strings.Contains(args, "{{secret:") {
+	if s.cfg.Secrets == nil || secrets.Disallowed(ctx) || !mayHaveSecretPlaceholder(args) {
 		return args, nil
 	}
 	switch p.ToolName {
 	case "execute", "bash", "skill_run", "host_opencli":
-		return "", errors.New("secret placeholders cannot be used in command lines")
+		names, err := secrets.PlaceholderNames(args)
+		if err != nil {
+			return "", err
+		}
+		if len(names) > 0 {
+			return "", errors.New("secret placeholders cannot be used in command lines")
+		}
+		return args, nil
 	case "task", "skill", "write_todos", "invoke_acp_agent", "present_files":
 		return args, nil
 	}
@@ -358,6 +489,9 @@ func (s *Set) dispatchArguments(ctx context.Context, p harness.PermissionRequest
 	names, err := secrets.PlaceholderNames(args)
 	if err != nil {
 		return "", err
+	}
+	if len(names) == 0 {
+		return args, nil
 	}
 	values, err := s.cfg.Secrets.Resolve(ctx, names)
 	if err != nil {

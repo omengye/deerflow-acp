@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -120,12 +121,12 @@ func Fingerprint(config harness.NetworkConfig) string {
 	return fmt.Sprintf("%x", sha256.Sum256(body))
 }
 
-// NewClient leaves request deadlines to its caller. Model streams must not
-// inherit the short total timeout used by web fetch/search clients.
-func NewClient(config harness.NetworkConfig, override string, inheritEnvironment bool) (*http.Client, error) {
-	if err := Validate(config); err != nil {
-		return nil, err
-	}
+var transportPool = struct {
+	mu    sync.Mutex
+	items map[string]*http.Transport
+}{items: make(map[string]*http.Transport)}
+
+func buildTransport(config harness.NetworkConfig, override string, inheritEnvironment bool) (*http.Transport, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	proxyURL := override
@@ -145,7 +146,47 @@ func NewClient(config harness.NetworkConfig, override string, inheritEnvironment
 	} else if inheritEnvironment {
 		transport.Proxy = http.ProxyFromEnvironment
 	}
-	return &http.Client{Transport: transport}, nil
+	return transport, nil
+}
+
+func transportCacheKey(config harness.NetworkConfig, override string, inheritEnvironment bool) string {
+	raw, _ := json.Marshal([]any{config.Proxy.Enabled, config.Proxy.URL, config.Proxy.NoProxy, override, inheritEnvironment})
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// NewClient leaves request deadlines to its caller. Model streams must not
+// inherit the short total timeout used by web fetch/search clients. Shared
+// transports are pooled per effective proxy policy to avoid leaking sockets.
+func NewClient(config harness.NetworkConfig, override string, inheritEnvironment bool) (*http.Client, error) {
+	if err := Validate(config); err != nil {
+		return nil, err
+	}
+	key := transportCacheKey(config, override, inheritEnvironment)
+	transportPool.mu.Lock()
+	transport, ok := transportPool.items[key]
+	transportPool.mu.Unlock()
+	if ok {
+		return &http.Client{Transport: transport}, nil
+	}
+	fresh, err := buildTransport(config, override, inheritEnvironment)
+	if err != nil {
+		return nil, err
+	}
+	transportPool.mu.Lock()
+	defer transportPool.mu.Unlock()
+	if existing, found := transportPool.items[key]; found {
+		return &http.Client{Transport: existing}, nil
+	}
+	if len(transportPool.items) >= 64 {
+		// Evict and close idle connections on one entry to keep the pool bounded.
+		for k, old := range transportPool.items {
+			old.CloseIdleConnections()
+			delete(transportPool.items, k)
+			break
+		}
+	}
+	transportPool.items[key] = fresh
+	return &http.Client{Transport: fresh}, nil
 }
 
 // Probe verifies HTTPS CONNECT and TLS through the configured proxy. It never
@@ -157,10 +198,14 @@ func Probe(ctx context.Context, config harness.NetworkConfig) error {
 	}
 	config = Clone(config)
 	config.Proxy.NoProxy = nil
-	client, err := NewClient(config, "", false)
+	if err := Validate(config); err != nil {
+		return err
+	}
+	transport, err := buildTransport(config, "", false)
 	if err != nil {
 		return err
 	}
+	client := &http.Client{Transport: transport}
 	defer client.CloseIdleConnections()
 	client.Timeout = 10 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

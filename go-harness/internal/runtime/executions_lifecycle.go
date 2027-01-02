@@ -50,6 +50,13 @@ func (s *Store) endExecutionAttemptTx(ctx context.Context, tx *sql.Tx, lease Exe
 			}
 			break
 		}
+		if kind == harness.ExecutionStopFailed && errors.Is(cause, harness.ErrExecutionUnresumable) {
+			// A resume attempt that fails because the checkpoint or role state is
+			// unresumable must terminate rather than re-entering waiting_input.
+			status = harness.ExecutionFailed
+			blocked = cause.Error()
+			break
+		}
 		if kind == harness.ExecutionStopFailed && interaction.IsRoleContinuationFailure(cause) {
 			source, err := loadContinuationSource(ctx, tx, row)
 			if err != nil {
@@ -297,11 +304,6 @@ func (s *Store) recoverExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, r
 	if err = revokeExecutionGrants(ctx, tx, lease.Scope.AttemptID); err != nil {
 		return ExecutionRecovery{}, err
 	}
-	// Uncommitted callbacks from the interrupted process are not part of
-	// the restored checkpoint. Keep already published revisions intact.
-	if err = settleRoleContextsTx(ctx, tx, lease.Scope, false); err != nil {
-		return ExecutionRecovery{}, err
-	}
 	if row.State.Status != status || attemptStatus == "running" {
 		now := timestamp()
 		if _, err = tx.ExecContext(ctx, `UPDATE harness_approvals SET decision='cancelled',updated_at=? WHERE session_id=? AND run_id=? AND decision='pending'`, now, sessionID, runID); err != nil {
@@ -319,6 +321,12 @@ func (s *Store) recoverExecutionTx(ctx context.Context, tx *sql.Tx, sessionID, r
 		if err = executionAudit(ctx, tx, lease, "execution_recovered", map[string]any{"status": status, "attemptWasRunning": attemptStatus == "running"}); err != nil {
 			return ExecutionRecovery{}, err
 		}
+	}
+	// Uncommitted callbacks from the interrupted process are not part of
+	// the restored checkpoint. Keep already published revisions intact and
+	// preserve role sessions when the execution remains waiting_input.
+	if err = settleRoleContextsTx(ctx, tx, lease.Scope, false); err != nil {
+		return ExecutionRecovery{}, err
 	}
 	return ExecutionRecovery{Scope: lease.Scope, Status: status, AttemptWasRunning: attemptStatus == "running"}, nil
 }

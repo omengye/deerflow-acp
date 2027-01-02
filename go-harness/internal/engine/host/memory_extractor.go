@@ -28,9 +28,10 @@ func NewMemoryExtractor(ctx context.Context, cfg Config) (*MemoryExtractor, erro
 	route := harness.ModelRoute{ProviderOwnsKey: cfg.ProviderOwnsKey, Provider: cfg.Provider, API: cfg.API, Model: cfg.Model, APIKey: cfg.APIKey, BaseURL: cfg.BaseURL, OutputTokenParameter: cfg.OutputTokenParameter, Network: cfg.Network}
 	if ref := auxiliaryReference(cfg.AuxiliaryModel, "memory"); ref != "" && ref != cfg.Model {
 		if r, ok := cfg.ModelRoutes[ref]; ok {
-			if !r.Network.Proxy.Enabled && r.Network.Proxy.URL == "" {
-				r.Network = cfg.Network
+			if r.Model == "" {
+				r.Model = ref
 			}
+			r.Network = cfg.Network
 			route = r
 		} else if cfg.ModelRoutes == nil {
 			for _, choice := range cfg.Models {

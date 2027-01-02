@@ -88,6 +88,30 @@ func testTool(t *testing.T) tool.Tool {
 	return fn
 }
 
+func TestCanceledNodeStopsBeforeModelAndToolDispatch(t *testing.T) {
+	// ADK can release an event producer at the same time it cancels the
+	// node after an append failure. Exercise the callback that wakes up.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	node := &agent.StrictContextMock{Ctx: ctx}
+	for _, stage := range []string{"model", "tool"} {
+		t.Run(stage, func(t *testing.T) {
+			g, err := New(testConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stage == "model" {
+				_, err = g.beforeModel(node, &model.LLMRequest{})
+			} else {
+				_, err = g.beforeTool(node, testTool(t), nil)
+			}
+			if !errors.Is(err, context.Canceled) || !errors.Is(g.Err(), context.Canceled) {
+				t.Fatalf("callback error = %v, guard error = %v", err, g.Err())
+			}
+		})
+	}
+}
+
 func TestSourceChangeBeforeFirstDispatch(t *testing.T) {
 	ctx := &toolContext{}
 	fn := testTool(t)

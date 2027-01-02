@@ -158,8 +158,6 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 			return a, err
 		}
 	}
-	req.RoleTools, req.RoleSkills = &role.Tools, role.Skills
-	req.Session.ReasoningEffort = role.ReasoningEffort
 	admission, err := pinned.Admit(&req)
 	if err != nil {
 		return a, err
@@ -168,6 +166,8 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	if err != nil {
 		return a, err
 	}
+	req.Session.Model, req.Session.ReasoningEffort = role.Model, role.ReasoningEffort
+	req.RoleTools, req.RoleSkills = &role.Tools, role.Skills
 	hooks := broker.Hooks()
 	hooks.TaskWaitsEnabled = true
 	key := req.RunID + "/checkpoint"
@@ -213,7 +213,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 	}
 	a.RunADK = func(run context.Context) (string, error) {
 		hooks.StageCheckpoint = func(_ context.Context, c interaction.StagedExecutionCheckpoint) error {
-			if background.DrainingADK(run) && !c.Remove && len(c.Interrupts)+len(c.TaskWaits) == 0 {
+			if background.DrainingADK(run) && !c.Remove {
 				cleanup, done := context.WithTimeout(context.WithoutCancel(run), 10*time.Second)
 				defer done()
 				return stage(cleanup, c)
@@ -250,7 +250,7 @@ func (h *backgroundHost) adkWorker(ctx context.Context, cancel context.CancelFun
 				if err != nil {
 					return out, err
 				}
-				bound, err := pinned.BindADK(ctx, req, admission, ext, emit)
+				bound, err := pinned.BindADK(ctx, req, model, ext, emit)
 				out.Cleanup = func() error {
 					var e error
 					if bound.Cleanup != nil {

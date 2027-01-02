@@ -112,15 +112,52 @@ func (r *Runner) Resume(ctx context.Context, userID, sessionID, invocationID str
 				yield(nil, err)
 				return false
 			}
+			supplied := make(map[string]bool, len(parts)+len(subsequent))
+			for _, p := range parts {
+				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+					supplied[p.FunctionResponse.ID] = true
+				}
+			}
+			for _, p := range subsequent {
+				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+					supplied[p.FunctionResponse.ID] = true
+				}
+			}
+			opened := make(map[string]bool)
 			d := &delivery{invocation: invocationID, tasks: subsequent}
 			c := context.WithValue(ctx, deliveryKey{}, d)
 			input := &genai.Content{Role: genai.RoleUser, Parts: parts}
 			for event, err := range r.Run(c, userID, sessionID, input, cfg) {
+				if len(subsequent) > 0 && err == nil && event != nil && !event.Partial && event.Author != "user" {
+					for call := range event.FunctionCalls() {
+						if call.Name == toolconfirmation.FunctionCallName && call.ID != "" {
+							opened[call.ID] = true
+						}
+					}
+					for _, id := range event.LongRunningToolIDs {
+						if id != "" && !supplied[id] {
+							opened[id] = true
+						}
+					}
+					for fr := range event.FunctionResponses() {
+						if fr.ID == "" {
+							continue
+						}
+						if (fr.Name == "task_wait" || fr.Name == "task") && fr.Response["status"] == "pending" {
+							opened[fr.ID] = true
+						} else {
+							delete(opened, fr.ID)
+						}
+					}
+				}
 				if !yield(event, err) || err != nil || (event != nil && event.ErrorCode != "") {
 					return false
 				}
 			}
-			return true
+			// If Phase 1 (decisions) suspended on new pending calls (new
+			// confirmations, task_wait, or delegations), stop cleanly before
+			// attempting Phase 2 so ADK does not reject Phase 2 with ErrInvalidReply.
+			return len(opened) == 0
 		}
 		if run(decisions, tasks) {
 			run(tasks, nil)

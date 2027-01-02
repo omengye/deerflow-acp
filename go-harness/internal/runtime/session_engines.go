@@ -107,8 +107,29 @@ BEGIN
 END;
 INSERT INTO harness_node_meta(key,value) VALUES ('session_engines_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`)
 	if err == nil && oldImports {
-		_, err = tx.ExecContext(ctx, `INSERT INTO harness_adk_imports(session_id,generation,source_head,native_count,native_head,snapshot_digest)
-			SELECT session_id,generation,source_head,-1,'','' FROM harness_adk_imports_v1`)
+		var hasEvents bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events')`).Scan(&hasEvents); err != nil {
+			return err
+		}
+		if hasEvents {
+			_, err = tx.ExecContext(ctx, `INSERT INTO harness_adk_imports(session_id,generation,source_head,native_count,native_head,snapshot_digest)
+				SELECT v.session_id, v.generation, v.source_head,
+					COALESCE((SELECT COUNT(*) FROM events e JOIN harness_session_engines b
+						ON b.session_id=v.session_id AND b.generation=v.generation AND b.engine='adk'
+						WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id), 0),
+					COALESCE((SELECT e.id FROM events e JOIN harness_session_engines b
+						ON b.session_id=v.session_id AND b.generation=v.generation AND b.engine='adk'
+						WHERE e.app_name=b.app_name AND e.user_id=b.user_id AND e.session_id=b.native_session_id
+						ORDER BY e.timestamp DESC, e.id DESC LIMIT 1), ''),
+					''
+				FROM harness_adk_imports_v1 v`)
+		} else {
+			_, err = tx.ExecContext(ctx, `INSERT INTO harness_adk_imports(session_id,generation,source_head,native_count,native_head,snapshot_digest)
+				SELECT session_id,generation,source_head,0,'','' FROM harness_adk_imports_v1`)
+		}
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `DROP TABLE harness_adk_imports_v1`)
+		}
 	}
 	return err
 }

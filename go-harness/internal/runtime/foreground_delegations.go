@@ -84,7 +84,18 @@ func backgroundDelegationFrontier(ctx context.Context, tx *sql.Tx, binding backg
 }
 
 func checkpointReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow, interrupts []ExecutionInterruptBinding, waits ...interaction.TaskWaitBinding) (string, error) {
-	return scopedReceiptFrontier(ctx, tx, row, "", 0, interrupts, waits)
+	parent, depth := "", 0
+	if row.SourceKind == backgroundNotificationSource {
+		source, err := loadContinuationSource(ctx, tx, row)
+		if err != nil {
+			return "", err
+		}
+		if source != nil && source.ParentRole != nil && source.ParentRole.Context.Invocation.ID != "" {
+			parent = source.ParentRole.Context.Invocation.ID
+			depth = source.ParentRole.Context.Invocation.Depth
+		}
+	}
+	return scopedReceiptFrontier(ctx, tx, row, parent, depth, interrupts, waits)
 }
 
 func scopedReceiptFrontier(ctx context.Context, tx *sql.Tx, row executionRow, parent string, depth int, interrupts []ExecutionInterruptBinding, waits []interaction.TaskWaitBinding) (string, error) {

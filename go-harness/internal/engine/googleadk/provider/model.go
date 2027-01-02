@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/network"
@@ -20,6 +21,7 @@ import (
 	"github.com/tidwall/sjson"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model/openaimodel"
+	"google.golang.org/genai"
 )
 
 // Model installs the official ADK connector and policy callbacks. Set any
@@ -40,18 +42,131 @@ func ModelWithTuning(ctx context.Context, route harness.ModelRoute, a *llmagent.
 			return err
 		}
 	}
-	cfg, legacy, err := routeClient(ctx, route)
+	spec, err := routeSpec(ctx, route)
 	if err != nil {
 		return err
 	}
-	if err := tune(cfg, a, route.Provider, sess, thinking, efforts); err != nil {
+	if err := tuneSpec(&spec, a, route.Provider, sess, thinking, efforts); err != nil {
 		return err
 	}
-	if err := configure(cfg, route.Model, a, legacy, metrics...); err != nil {
+	if len(metrics) > 0 {
+		spec.metrics = metrics[0]
+	}
+	llm, err := newThinLLM(spec)
+	if err != nil {
 		return err
 	}
-	a.Model, err = openaimodel.NewModel(ctx, route.Model, cfg)
-	return err
+	llm.bindAgent(a)
+	a.Model = llm
+	return nil
+}
+
+func routeSpec(ctx context.Context, route harness.ModelRoute) (llmSpec, error) {
+	if err := ctx.Err(); err != nil {
+		return llmSpec{}, err
+	}
+	if strings.TrimSpace(route.Model) == "" {
+		return llmSpec{}, invalid("missing model")
+	}
+	if err := harness.ValidateModelAPIOptions(route.Provider, route.API, route.OutputTokenParameter); err != nil {
+		return llmSpec{}, err
+	}
+	api, err := harness.ResolveModelAPI(route.Provider, route.API)
+	if err != nil {
+		return llmSpec{}, err
+	}
+	param, err := harness.ResolveOutputTokenParameter(route.Provider, route.BaseURL, route.OutputTokenParameter)
+	if err != nil {
+		return llmSpec{}, err
+	}
+	client, err := network.NewClient(route.Network, "", true)
+	if err != nil {
+		return llmSpec{}, err
+	}
+	if route.BaseURL == "" {
+		route.BaseURL = "https://api.openai.com/v1"
+	}
+	if strings.ContainsAny(route.APIKey, "\r\n\x00") {
+		return llmSpec{}, invalid("invalid model credentials")
+	}
+	return llmSpec{
+		modelName:  route.Model,
+		apiKey:     route.APIKey,
+		baseURL:    route.BaseURL,
+		httpClient: client,
+		responses:  api == harness.ModelAPIResponses,
+		legacy:     api == harness.ModelAPIChatCompletions && param == harness.OutputTokensLegacy,
+	}, nil
+}
+
+func tuneSpec(spec *llmSpec, a *llmagent.Config, provider string, sess harness.Session, thinking harness.ThinkingConfig, efforts []string) error {
+	if err := harness.ValidateReasoningEfforts(provider, efforts); err != nil {
+		return fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+	}
+	if err := thinking.Validate(provider, efforts); err != nil {
+		return fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+	}
+	mode, effort := sess.ThinkingMode, sess.ReasoningEffort
+	if err := thinking.ValidateSelection(mode, effort); err != nil {
+		return fmt.Errorf("%w: %v", harness.ErrInvalidInput, err)
+	}
+	if !harness.ReasoningEffortAllowed(efforts, effort) {
+		return invalid("reasoning effort is not configured for this model")
+	}
+	setExtra := func(k string, v any) {
+		if spec.extraJSON == nil {
+			spec.extraJSON = make(map[string]any)
+		}
+		spec.extraJSON[k] = v
+	}
+	if mode == "on" || mode == "off" {
+		enabled := mode == "on"
+		spec.thinkingActive = enabled
+		switch thinking.Parameter {
+		case "enable_thinking":
+			setExtra("enable_thinking", enabled)
+		case "thinking_type":
+			kind := "disabled"
+			if enabled {
+				kind = "enabled"
+			}
+			setExtra("thinking.type", kind)
+		case "reasoning_effort":
+			if !enabled {
+				effort = "none"
+			}
+		}
+	}
+	if effort == "" || effort == "default" {
+		return nil
+	}
+	if effort != "none" {
+		spec.thinkingActive = true
+	}
+	if effort == "xhigh" || effort == "max" {
+		field := "reasoning_effort"
+		if spec.responses {
+			field = "reasoning.effort"
+		}
+		setExtra(field, effort)
+		return nil
+	}
+	var config genai.GenerateContentConfig
+	if a.GenerateContentConfig != nil {
+		config = *a.GenerateContentConfig
+	}
+	tc := &genai.ThinkingConfig{}
+	if config.ThinkingConfig != nil {
+		tc.IncludeThoughts = config.ThinkingConfig.IncludeThoughts
+	}
+	if effort == "none" {
+		tc.ThinkingBudget = new(int32)
+	} else {
+		tc.ThinkingLevel = genai.ThinkingLevel(strings.ToUpper(effort))
+	}
+	config.ThinkingConfig = tc
+	a.GenerateContentConfig = &config
+	return nil
 }
 
 // routeClient is shared by agents and isolated text-only model calls.
@@ -178,8 +293,30 @@ func OnlyModelFailure(err error) bool {
 	return err == harness.ErrModelUnavailable || err == harness.ErrModelRateLimited || err == harness.ErrModelResponseInvalid
 }
 
-func modelError(err error) error {
+// transientModelError wraps transient network/HTTP2/EOF transport drops so
+// callers (including skill review and permission review) can detect Temporary()
+// and io.ErrUnexpectedEOF while keeping raw transport details out of errors.
+type transientModelError struct {
+	cause   error
+	timeout bool
+	eof     bool
+}
+
+func (e *transientModelError) Error() string   { return harness.ErrModelUnavailable.Error() }
+func (e *transientModelError) Unwrap() error   { return e.cause }
+func (e *transientModelError) Timeout() bool   { return e.timeout }
+func (e *transientModelError) Temporary() bool { return true }
+func (e *transientModelError) Is(target error) bool {
+	return target == harness.ErrModelUnavailable || (e.eof && target == io.ErrUnexpectedEOF)
+}
+
+func modelError(err error, rawBody ...[]byte) error {
+	if err == nil {
+		return nil
+	}
 	var stop harness.ModelStreamStop
+	var existing *httpFailure
+	var transient *transientModelError
 	var api *openai.Error
 	var transport net.Error
 	switch {
@@ -189,6 +326,10 @@ func modelError(err error) error {
 		return context.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
+	case errors.As(err, &existing):
+		return existing
+	case errors.As(err, &transient):
+		return transient
 	case errors.As(err, &api):
 		result := &httpFailure{status: api.StatusCode}
 		switch api.StatusCode {
@@ -198,9 +339,19 @@ func modelError(err error) error {
 			result.cause = harness.ErrModelUnavailable
 		case 400, 413:
 			message := strings.ToLower(strings.TrimSpace(api.Message))
-			if api.Code == "context_length_exceeded" || overflowMessage(message) {
+			rawText := ""
+			if len(rawBody) > 0 && len(rawBody[0]) > 0 {
+				rawText = strings.ToLower(string(rawBody[0]))
+			} else if api.RawJSON() != "" {
+				rawText = strings.ToLower(api.RawJSON())
+			}
+			combined := message
+			if rawText != "" && !strings.Contains(combined, rawText) {
+				combined = combined + "\n" + rawText
+			}
+			if api.Code == "context_length_exceeded" || overflowMessage(combined) {
 				result.cause = harness.ErrContextLimit
-				result.window = rejectedSize(message)
+				result.window = rejectedSize(combined)
 				return result
 			}
 			if strings.HasPrefix(message, "function tools with reasoning_effort are not supported") && strings.Contains(message, "/v1/chat/completions") && strings.Contains(message, "/v1/responses") {
@@ -208,10 +359,24 @@ func modelError(err error) error {
 			}
 		}
 		return result
-	case errors.As(err, &transport), errors.Is(err, io.ErrUnexpectedEOF):
-		return harness.ErrModelUnavailable
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return &transientModelError{cause: harness.ErrModelUnavailable, eof: true}
+	case isHTTP2Transient(err):
+		return &transientModelError{cause: harness.ErrModelUnavailable, eof: true}
+	case errors.As(err, &transport):
+		return &transientModelError{cause: harness.ErrModelUnavailable, timeout: transport.Timeout()}
 	}
 	return harness.ErrModelResponseInvalid
+}
+
+func isHTTP2Transient(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "rst_stream") || strings.Contains(msg, "goaway") ||
+		strings.Contains(msg, "stream error:") || strings.Contains(msg, "http2: server sent goaway") ||
+		strings.Contains(msg, "http2: client connection force closed") || strings.Contains(msg, "connection reset by peer")
 }
 
 func overflowMessage(message string) bool {

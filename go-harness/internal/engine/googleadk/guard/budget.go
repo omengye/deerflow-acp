@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -91,6 +92,11 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	if err := g.Err(); err != nil {
 		return nil, err
 	}
+	// Failed event persistence cancels the ADK node while waking its
+	// producer. Stop even if the producer observed the wakeup first.
+	if err := ctx.Err(); err != nil {
+		return nil, g.fail(err)
+	}
 	g.modelMu.Lock()
 	defer g.modelMu.Unlock()
 	if g.model != nil {
@@ -132,6 +138,11 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 		}
 		g.definitions.Store(name, offer{definition, sourceKey(src)})
 	}
+	if g.cfg.PreModel != nil {
+		if err := g.cfg.PreModel(req); err != nil {
+			return nil, g.fail(err)
+		}
+	}
 	ack, err := g.readSteering(ctx, req)
 	if err != nil {
 		return nil, g.fail(err)
@@ -148,6 +159,7 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	if g.cfg.Ledger == nil {
 		return nil, g.fail(ack())
 	}
+	g.injectBudgetAdvice(ctx, req)
 	input, output, err := g.cfg.Estimate(req)
 	if err != nil {
 		return nil, g.fail(err)
@@ -165,6 +177,9 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 	if m := g.cfg.Metrics; m != nil && m.Window > 0 {
 		left := int64(m.Window-max(16, m.Window/50)) - input
 		if left < 1 {
+			if g.previousSummaries == nil && g.hasCompactableHistoryLocked() {
+				g.localOverflow = true
+			}
 			return nil, g.fail(harness.ErrContextLimit)
 		}
 		if int64(output) > left {
@@ -214,6 +229,24 @@ func (g *Guard) beforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LL
 		return nil, g.fail(err)
 	}
 	return nil, g.fail(ack())
+}
+
+// injectBudgetAdvice appends a transient wrap-up reminder when an explicitly
+// configured root token budget has <= 25% remaining. Never persisted in history.
+func (g *Guard) injectBudgetAdvice(ctx context.Context, req *model.LLMRequest) {
+	if g.cfg.Ledger == nil || req == nil {
+		return
+	}
+	snap, err := g.cfg.Ledger.Snapshot(ctx, g.cfg.Scope.RootBudgetID)
+	if err != nil || snap.Limits.MaxTokens <= 0 {
+		return
+	}
+	remaining := snap.Limits.MaxTokens - snap.SpentTokens - snap.HeldTokens
+	if remaining <= 0 || remaining > snap.Limits.MaxTokens/4 {
+		return
+	}
+	note := fmt.Sprintf("The host's explicitly configured task token budget is nearly spent: %d of %d tokens remain, shared with all delegated agents. Replayed input context also counts toward this budget. Prefer completing the current task with the available findings and giving a concise answer. Explain any unfinished work; avoid starting additional broad exploration or delegation.", remaining, snap.Limits.MaxTokens)
+	req.Contents = append(req.Contents, genai.NewContentFromText(note, genai.RoleUser))
 }
 
 func (g *Guard) afterModel(ctx agent.Context, resp *model.LLMResponse, err error) (*model.LLMResponse, error) {
@@ -348,6 +381,14 @@ func (g *Guard) retryModel(ctx context.Context, status, attempt, limit int, dela
 	if err := notify(ctx, &harness.ModelRetry{StatusCode: status, Attempt: attempt, Limit: limit, RetryAtMs: time.Now().Add(delay).UnixMilli()}); err != nil {
 		return 0, g.fail(err)
 	}
+	var resumeSlot func(context.Context) error
+	if g.cfg.PauseModelSlot != nil {
+		var err error
+		resumeSlot, err = g.cfg.PauseModelSlot(ctx)
+		if err != nil {
+			return 0, g.fail(err)
+		}
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -359,6 +400,11 @@ func (g *Guard) retryModel(ctx context.Context, status, attempt, limit int, dela
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if resumeSlot != nil {
+		if err := resumeSlot(ctx); err != nil {
+			return 0, g.fail(err)
+		}
 	}
 	g.request.OperationID = rand.Text()
 	r, err := g.cfg.Ledger.ReserveModel(ctx, g.cfg.Scope, g.request)

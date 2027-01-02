@@ -83,14 +83,6 @@ func TestTaskSendControllerAndTargetAuthorization(t *testing.T) {
 // Both turns use the SDK and model tool factory. Keep the worker's first
 // request in flight until the parent's follow-up is durably accepted.
 func TestSDKTaskSendReachesRunningNativeChild(t *testing.T) {
-	runTaskSend(t, "")
-}
-
-func TestBuiltinEngineTaskSend(t *testing.T) {
-	runTaskSend(t, EngineADK)
-}
-
-func runTaskSend(t *testing.T, engine string) {
 	const correction = "New instruction: only inspect, never write"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -171,7 +163,7 @@ func runTaskSend(t *testing.T, engine string) {
 		}
 	}))
 	defer provider.Close()
-	c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess})
 	if err != nil {
 		t.Fatal(err)
 	}

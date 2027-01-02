@@ -244,14 +244,6 @@ func TestScheduleUpdateRunNowAndSessionReuseThroughClient(t *testing.T) {
 }
 
 func TestScheduleAutoHighRiskWaitsAndRemembersOnlyItsOwnApproval(t *testing.T) {
-	runScheduleApproval(t, "")
-}
-
-func TestBuiltinEngineScheduleApproval(t *testing.T) {
-	runScheduleApproval(t, EngineADK)
-}
-
-func runScheduleApproval(t *testing.T, engine string) {
 	ctx := t.Context()
 	var calls atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +261,7 @@ func runScheduleApproval(t *testing.T, engine string) {
 		}
 	}))
 	defer provider.Close()
-	c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", DisableSubagents: true})
 	if err != nil {
 		t.Fatal(err)
 	}

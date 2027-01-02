@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,5 +143,70 @@ func TestBuiltinEngineRoleResources(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBuiltinForegroundGeneralPurposeAutoBash(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	workspace, cfg := skillFixture(t)
+	cfg.NewSessionEngine = EngineADK
+	cfg.DisableSubagents = false
+	cfg.PermissionMode = harness.PermissionModeAuto
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Sandbox = harness.SandboxConfig{Enabled: true, Provider: harness.SandboxLocal, AllowedExecutables: []string{exe}}
+	cfg.BuiltinTools = []harness.BuiltinToolConfig{{Name: "web_search"}}
+	var parent, child atomic.Int32
+	var seenBash, seenExecute, seenWebSearch atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model  string
+			Stream bool
+			Tools  []struct{ Function struct{ Name string } }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "fixture", 400)
+			return
+		}
+		if parent.Add(1) == 1 {
+			skillToolResponse(w, req.Stream, "task", `{"subagent_type":"general-purpose","prompt":"Check tools","description":"Check"}`, "", "call-gp")
+			return
+		}
+		if child.Add(1) == 1 {
+			for _, item := range req.Tools {
+				switch item.Function.Name {
+				case "bash":
+					seenBash.Store(true)
+				case "execute":
+					seenExecute.Store(true)
+				case "web_search":
+					seenWebSearch.Store(true)
+				}
+			}
+			skillToolResponse(w, req.Stream, "", "", "General-purpose finished.")
+			return
+		}
+		skillToolResponse(w, req.Stream, "", "", "Parent finished.")
+	}))
+	defer server.Close()
+	cfg.Model, cfg.Provider, cfg.APIKey, cfg.BaseURL = "main", "openai", "fixture", server.URL+"/v1"
+	c := openEngineTest(t, cfg)
+	defer c.Close()
+	sess, err := c.NewSession(ctx, workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.Run(ctx, sess.ID, []harness.Content{{Type: "text", Text: "Run general-purpose"}}, nil, func(_ context.Context, _ harness.PermissionRequest) (harness.PermissionDecision, error) {
+		return harness.AllowOnce, nil
+	})
+	if err != nil || res.Execution == nil || res.Execution.Status != harness.ExecutionCompleted {
+		t.Fatalf("run=%+v err=%v", res.Execution, err)
+	}
+	if !seenExecute.Load() || !seenWebSearch.Load() {
+		t.Fatalf("general-purpose foreground subagent under Auto missing tools (execute=%v bash=%v web_search=%v)", seenExecute.Load(), seenBash.Load(), seenWebSearch.Load())
 	}
 }

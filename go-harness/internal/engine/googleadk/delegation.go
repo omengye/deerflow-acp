@@ -158,7 +158,8 @@ func (a Attempt) resumeCalls(ctx context.Context, req harness.RunRequest, c chec
 			local.WaitTargets[b.NativeInterruptID] = wait
 		}
 	}
-	parts, err := a.Tools.ResumeWaits(ctx, c.TaskWaits, &local)
+	hasNestedActivity := len(c.Delegations) > 0 && (len(h.Targets) > 0 || len(h.Cancellations) > 0 || len(h.WaitTargets) > len(local.WaitTargets))
+	parts, err := a.Tools.ResumeWaits(ctx, c.TaskWaits, &local, hasNestedActivity)
 	if err != nil {
 		return err
 	}

@@ -193,7 +193,7 @@ func TestADKCompactionSQLite(t *testing.T) {
 }
 
 func TestADKCompactionSkipsPending(t *testing.T) {
-	for _, name := range []string{toolconfirmation.FunctionCallName, "task_wait"} {
+	for _, name := range []string{toolconfirmation.FunctionCallName, "task_wait", "task"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			svc := session.InMemoryService()
@@ -208,7 +208,7 @@ func TestADKCompactionSkipsPending(t *testing.T) {
 			if err = svc.AppendEvent(ctx, state.Session, ev); err != nil {
 				t.Fatal(err)
 			}
-			if name == "task_wait" {
+			if name == "task_wait" || name == "task" {
 				task := session.NewEvent(ctx, "wait")
 				task.Author = "lead"
 				task.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "receipt", Name: name, Response: map[string]any{"status": "pending"}}}}}
@@ -218,7 +218,7 @@ func TestADKCompactionSkipsPending(t *testing.T) {
 			}
 			check := func(wantPaused bool) {
 				var b ADKBindings
-				if err := b.configureCompaction(harness.CompactionConfig{Enabled: true, ContextTokens: 1}, &textCall{}); err != nil {
+				if err := b.configureCompaction(harness.CompactionConfig{Enabled: true, ContextTokens: 1}, &textCall{}, 0); err != nil {
 					t.Fatal(err)
 				}
 				if err := b.CheckHistory(ctx, svc, "a", "u", "s"); err != nil {

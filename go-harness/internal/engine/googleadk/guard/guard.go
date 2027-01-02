@@ -72,7 +72,12 @@ type Config struct {
 	Scope    budget.Scope
 	Metrics  *provider.Metrics
 	Progress *progress.State
+	PreModel func(*model.LLMRequest) error
 	Estimate func(*model.LLMRequest) (input int64, output int, err error)
+	// PauseModelSlot temporarily releases the role I/O model slot while
+	// sleeping during retry backoff, returning a resume callback to re-acquire
+	// it before dispatching the retry.
+	PauseModelSlot func(context.Context) (func(context.Context) error, error)
 }
 
 type Guard struct {
@@ -81,6 +86,7 @@ type Guard struct {
 	cfg                 Config
 	documents           harness.Session
 	trace               func(context.Context, harness.PermissionRequest) *harness.PermissionTrace
+	bindRefresh         func(context.Context, agent.Context) context.Context
 	desktopGrantRemoved func(string) bool
 	delegation          tool.Tool
 	suspended           []Delegation
@@ -104,6 +110,7 @@ type Guard struct {
 	request             budget.ModelRequest
 	modelErr            error
 	probe               bool
+	localOverflow       bool
 }
 
 func New(c Config) (*Guard, error) {
@@ -119,6 +126,7 @@ func New(c Config) (*Guard, error) {
 	g := &Guard{cfg: c}
 	if c.Metrics != nil {
 		c.Metrics.WireArguments = g.captureArguments
+		c.Metrics.SealSecrets = g.sealSecrets
 		c.Metrics.SealedArguments = g.checkSealedArguments
 	}
 	if c.Progress != nil {
@@ -156,6 +164,13 @@ func (g *Guard) BindPermissionTrace(fn func(context.Context, harness.PermissionR
 
 // BindDesktopRevocation installs the host lease check before Runner.Run.
 func (g *Guard) BindDesktopRevocation(removed func(string) bool) { g.desktopGrantRemoved = removed }
+
+// BindRefreshDispatch propagates the executing ADK tool context through host
+// authorization wrappers so AllowSecretRefresh always binds strictly to the
+// exact executing tool call.
+func (g *Guard) BindRefreshDispatch(fn func(context.Context, agent.Context) context.Context) {
+	g.bindRefresh = fn
+}
 
 // Err must be checked after draining the runner. ADK can surface a callback
 // error as ordinary tool feedback, which must never become a successful run.
@@ -323,6 +338,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 	if err := g.Err(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, g.fail(err)
+	}
 	c, err := g.call(ctx, ctx.FunctionCallID(), item.Name(), args)
 	if err != nil {
 		if g.unavailable(ctx, item, c, err) {
@@ -373,6 +391,9 @@ func (g *Guard) beforeTool(ctx agent.Context, item tool.Tool, args map[string]an
 		paused = saved.Operation
 	}
 	permissionCtx := context.Context(ctx)
+	if g.bindRefresh != nil {
+		permissionCtx = g.bindRefresh(permissionCtx, ctx)
+	}
 	early := g.cfg.ForegroundRole && confirmation == nil
 	if early {
 		if g.cfg.RoleID == "" || g.cfg.Ledger == nil {
@@ -523,7 +544,15 @@ func (g *Guard) afterTool(ctx agent.Context, _ tool.Tool, _, _ map[string]any, c
 		if response := g.openCLIFailure(c); response != nil {
 			return response, nil
 		}
-		return g.localFailure(c), nil
+		if len(c.content) <= 1 {
+			if response := g.localFailure(c); response != nil {
+				return response, nil
+			}
+		}
+		if response := g.toolFailureResponse(c); response != nil {
+			return response, nil
+		}
+		return nil, nil
 	}
 	return nil, g.fail(err)
 }

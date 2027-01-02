@@ -2508,6 +2508,18 @@ deerflow.perm_rules.review_detail_truncated:
   en: "Review output truncated by token limit"
 deerflow.perm_rules.review_detail_provider:
   en: "Reviewer returned incomplete or failed response"
+deerflow.perm_rules.review_detail_payment:
+  en: "Check the review model's balance or billing settings"
+deerflow.perm_rules.review_detail_rate_limit:
+  en: "Review model rate limit or quota reached"
+deerflow.perm_rules.review_detail_auth:
+  en: "Check the review model's credentials and access"
+deerflow.perm_rules.review_detail_service:
+  en: "Review service or gateway error"
+deerflow.perm_rules.review_detail_network:
+  en: "Could not connect to the review service"
+deerflow.perm_rules.review_detail_unconfigured:
+  en: "Review model not configured"
 deerflow.perm_rules.review_detail_invalid_json:
   en: "Reviewer JSON format invalid"
 deerflow.review.title:

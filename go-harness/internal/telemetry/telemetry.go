@@ -204,11 +204,11 @@ type Span struct {
 	kind      SpanKind
 	startTime time.Time
 
-	mu      sync.Mutex
-	attrs   []Attr
-	errMsg  string
-	hasErr  bool
-	ended   bool
+	mu     sync.Mutex
+	attrs  []Attr
+	errMsg string
+	hasErr bool
+	ended  bool
 }
 
 // SetAttr attaches an attribute to the span. Nil-safe.

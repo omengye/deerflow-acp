@@ -7,6 +7,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -30,6 +32,7 @@ import (
 // the parent's plugins, which are bound to a different native session, model
 // budget and approval scope. Only the host ledger is shared across siblings.
 func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest, in agents.Invocation, prompt string, a Attempt, emit harness.EventHandler, acquire func(context.Context, string) (func(), error), delivery *RoleDelivery) (answer string, err error) {
+	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Now().UTC() })
 	scope, ok := budget.ScopeFromContext(ctx)
 	if !ok || scope.RootBudgetID != in.RootID || req.RootBudgetID != in.RootID || a.Tools == nil || in.ID == "" || in.Depth < 1 || in.Depth > 3 || (in.Depth == 1) != (in.ParentID == "") || acquire == nil {
 		return "", budget.ErrScope
@@ -90,7 +93,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		t := float32(*v)
 		cfg.GenerateContentConfig.Temperature = &t
 	}
-	provider.Media(&cfg, req.Session, e.Assets, a.Media)
+	provider.Media(&cfg, req.Session, e.Assets, a.Media, a.Route.Model)
 	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
 		return "", err
 	}
@@ -110,24 +113,25 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		}
 		return a.Tools.Authorize(c, p)
 	}
-	g, err := guard.New(guard.Config{ForegroundRole: delivery != nil, Progress: prior.Progress, AppName: b.AppName, UserID: b.UserID, NativeSessionID: id, SessionID: req.Session.ID, RunID: req.RunID, RoleID: in.ID, ConfigVersion: req.Session.ConfigVersion,
-		Sessions: svc, Receipts: e.Receipts, Emit: report, Authorize: authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source, Ledger: e.Ledger, Scope: scope, Metrics: a.Metrics,
-		Estimate: func(r *model.LLMRequest) (int64, int, error) { return estimate(r, a.OutputLimit) }})
-	if err != nil {
-		return "", err
-	}
-	a.Tools.Bind(g)
-	rc := runner.Config{AppName: b.AppName, Agent: worker, SessionService: svc}
 	calls := in.Spec.MaxTurns
 	if calls <= 0 {
 		calls = a.MaxCalls
 	}
 	state.RoleCalls = prior.RoleCalls
-	slots, release, err := roleSlots(acquire, stop, calls, &state.RoleCalls)
+	slots, release, pauseSlot, err := roleSlots(acquire, stop, calls, &state.RoleCalls)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+	g, err := guard.New(guard.Config{ForegroundRole: delivery != nil, Progress: prior.Progress, AppName: b.AppName, UserID: b.UserID, NativeSessionID: id, SessionID: req.Session.ID, RunID: req.RunID, RoleID: in.ID, ConfigVersion: req.Session.ConfigVersion,
+		Sessions: svc, Receipts: e.Receipts, Emit: report, Authorize: authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source, Ledger: e.Ledger, Scope: scope, Metrics: a.Metrics,
+		PauseModelSlot: pauseSlot,
+		Estimate:       func(r *model.LLMRequest) (int64, int, error) { return estimate(r, a.OutputLimit) }})
+	if err != nil {
+		return "", err
+	}
+	a.Tools.Bind(g)
+	rc := runner.Config{AppName: b.AppName, Agent: worker, SessionService: svc}
 	rc.PluginConfig.Plugins = []*plugin.Plugin{slots, g.Plugin()}
 	r, err := continuation.New(rc)
 	if err != nil {
@@ -152,6 +156,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 	} else {
 		events = r.Run(ctx, b.UserID, id, genai.NewContentFromText(prompt, genai.RoleUser), runCfg)
 	}
+	var out provider.Output
 	for event, err := range events {
 		if err != nil || g.Err() != nil {
 			return "", errors.Join(err, g.Err())
@@ -159,7 +164,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 		if event == nil || event.Partial {
 			continue
 		}
-		if event.ErrorCode != "" || delivery == nil && (len(event.LongRunningToolIDs) != 0 || event.Interrupted) {
+		if event.ErrorCode != "" || event.Interrupted || (delivery == nil && len(event.LongRunningToolIDs) != 0) {
 			return "", harness.ErrExecutionUnresumable
 		}
 		if delivery != nil {
@@ -173,8 +178,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 				return "", err
 			}
 		}
-		if event.UsageMetadata != nil {
-			var out provider.Output
+		if event.UsageMetadata != nil || event.FinishReason != "" {
 			updates, err := out.Events(event)
 			if err != nil {
 				return "", err
@@ -187,7 +191,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 				}
 			}
 		}
-		if event.Author == "worker" && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel {
+		if event.Author == "worker" && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel && len(event.LongRunningToolIDs) == 0 {
 			text.Reset()
 			for _, p := range event.Content.Parts {
 				if p != nil && !p.Thought {
@@ -239,7 +243,7 @@ func (e *Engine) RunRole(ctx context.Context, b Binding, req harness.RunRequest,
 // Native ADK dispatches tools while consuming the terminal model event.
 // Release the model slot on that callback, before a task starts. Other
 // parallel tools retain their own references until their callbacks finish.
-func roleSlots(acquire func(context.Context, string) (func(), error), stop context.CancelCauseFunc, limit int, consumed *int) (*plugin.Plugin, func(), error) {
+func roleSlots(acquire func(context.Context, string) (func(), error), stop context.CancelCauseFunc, limit int, consumed *int) (*plugin.Plugin, func(), func(context.Context) (func(context.Context) error, error), error) {
 	var active sync.Map
 	acquireSlot := func(ctx context.Context, key any, kind string) error {
 		done, err := acquire(ctx, kind)
@@ -259,6 +263,18 @@ func roleSlots(acquire func(context.Context, string) (func(), error), stop conte
 		}
 	}
 	const modelKey = "model"
+	pauseModel := func(_ context.Context) (func(context.Context) error, error) {
+		if consumed == nil {
+			return nil, nil
+		}
+		if _, had := active.Load(modelKey); !had {
+			return nil, nil
+		}
+		release(modelKey)
+		return func(c context.Context) error {
+			return acquireSlot(c, modelKey, "model")
+		}, nil
+	}
 	slots, err := plugin.New(plugin.Config{
 		Name: "deerflow_role_io",
 		BeforeModelCallback: func(c agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
@@ -281,6 +297,10 @@ func roleSlots(acquire func(context.Context, string) (func(), error), stop conte
 			}
 			return nil, nil
 		},
+		OnModelErrorCallback: func(_ agent.Context, _ *model.LLMRequest, _ error) (*model.LLMResponse, error) {
+			release(modelKey)
+			return nil, nil
+		},
 		BeforeToolCallback: func(c agent.Context, item tool.Tool, _ map[string]any) (map[string]any, error) {
 			if item.Name() == "task" || item.Name() == "task_wait" {
 				return nil, nil
@@ -292,5 +312,5 @@ func roleSlots(acquire func(context.Context, string) (func(), error), stop conte
 			return nil, nil
 		},
 	})
-	return slots, func() { active.Range(func(key, _ any) bool { release(key); return true }) }, err
+	return slots, func() { active.Range(func(key, _ any) bool { release(key); return true }) }, pauseModel, err
 }

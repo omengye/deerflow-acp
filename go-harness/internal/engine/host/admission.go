@@ -211,9 +211,13 @@ func (e *Engine) BindADK(ctx context.Context, req harness.RunRequest, admission 
 		if err != nil {
 			return out, err
 		}
+		summaryWindow := snap.ContextWindows[summary.Model]
+		if summaryWindow == 0 {
+			summaryWindow = window
+		}
 		config := windowCompaction(e.config.Compaction, window, admission.OutputLimit)
 		out.Metrics.Threshold = int64(config.ContextTokens)
-		if err := out.configureCompaction(config, summary); err != nil {
+		if err := out.configureCompaction(config, summary, summaryWindow); err != nil {
 			return out, err
 		}
 	}

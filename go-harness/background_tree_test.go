@@ -24,13 +24,7 @@ func TestSDKNestedBackgroundRolesKeepTreeAndSharedLimits(t *testing.T) {
 	t.Run("mixed_wait_and_permission", func(t *testing.T) { runNestedBackgroundTree(t, true, false, true) })
 }
 
-func TestBuiltinEngineBackgroundTree(t *testing.T) {
-	t.Run("shared_budget", func(t *testing.T) { runNestedBackgroundTree(t, true, false, false, EngineADK) })
-	t.Run("reopen", func(t *testing.T) { runNestedBackgroundTree(t, true, true, false, EngineADK) })
-	t.Run("mixed_wait", func(t *testing.T) { runNestedBackgroundTree(t, true, false, true, EngineADK) })
-}
-
-func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool, engine ...string) {
+func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool) {
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Model    string                           `json:"model"`
@@ -97,9 +91,6 @@ func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool, engine 
 	cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "parent", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess, Budget: &limits,
 		ModelOutputLimits: fixtureModelOutputLimits(128, "parent", "one", "two", "three"),
 		ModelRoutes:       map[string]harness.ModelRoute{}, Subagents: &harness.SubagentsConfig{MaxDepth: &depth, MaxConcurrent: &concurrency, MaxTasksPerRoot: &taskLimit, CustomAgents: map[string]harness.AgentConfig{}},
-	}
-	if len(engine) > 0 {
-		cfg.NewSessionEngine = engine[0]
 	}
 	if restart || mixed {
 		cfg.PermissionMode = harness.PermissionModeAuto
@@ -192,15 +183,13 @@ func runNestedBackgroundTree(t *testing.T, waiting, restart, mixed bool, engine 
 	for _, task := range tasks {
 		var data []byte
 		var spec hr.BackgroundExecutionSpec
-		if len(engine) > 0 {
-			binding, err := client.service.Store.RunEngine(ctx, task.ID)
-			if err != nil || binding.Engine != engine[0] {
-				t.Fatalf("wrong worker engine for depth %d: %+v %v", task.Depth, binding, err)
-			}
-			var events int
-			if err := client.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM events WHERE session_id=? AND author='lead'`, binding.NativeSessionID).Scan(&events); err != nil || events == 0 {
-				t.Fatalf("missing worker ADK history: depth=%d err=%v", task.Depth, err)
-			}
+		binding, err := client.service.Store.RunEngine(ctx, task.ID)
+		if err != nil || binding.Engine != EngineADK {
+			t.Fatalf("wrong worker engine for depth %d: %+v %v", task.Depth, binding, err)
+		}
+		var events int
+		if err := client.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM events WHERE session_id=? AND author='lead'`, binding.NativeSessionID).Scan(&events); err != nil || events == 0 {
+			t.Fatalf("missing worker ADK history: depth=%d err=%v", task.Depth, err)
 		}
 		if err = client.store.DB().QueryRowContext(ctx, `SELECT payload FROM harness_background_specs WHERE task_id=?`, task.ID).Scan(&data); err != nil {
 			t.Fatal(err)

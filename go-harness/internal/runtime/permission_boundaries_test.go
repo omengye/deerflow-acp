@@ -108,7 +108,7 @@ func TestTeamScriptReviewScope(t *testing.T) {
 	check := func(t *testing.T, x harness.Session, p harness.PermissionRequest, role string, want bool) {
 		t.Helper()
 		var v PermissionReviews
-		got, err := v.allowWorkspaceScripts(t.Context(), harness.RunRequest{Session: x}, p, reviewSource(x), role)
+		got, err := v.allowDirectScriptRead(t.Context(), harness.RunRequest{Session: x}, p, reviewSource(x), role)
 		if err != nil || got != want {
 			t.Errorf("read = %v, want %v, err %v", got, want, err)
 		}
@@ -119,6 +119,16 @@ func TestTeamScriptReviewScope(t *testing.T) {
 	check(t, x, harness.PermissionRequest{ToolName: "execute", MCPServer: "external", TrustedBuiltin: true}, "", false)
 	check(t, x, harness.PermissionRequest{ToolName: "execute", ExternalACPParentID: "external", TrustedBuiltin: true}, "", false)
 	check(t, x, harness.PermissionRequest{ToolName: "execute"}, "", false)
+	skill := harness.PermissionRequest{ToolName: "skill_run", TrustedBuiltin: true}
+	check(t, x, skill, "", false)
+	worker := b
+	worker.ExtraTools = []string{"execute", "skill_run", "read_skill_file"}
+	member := x
+	member.Team = &worker
+	check(t, member, skill, "", true)
+	check(t, member, skill, "delegated", false)
+	worker.ReadFile = false
+	check(t, member, skill, "", false)
 	for name, change := range map[string]func(*harness.TeamBinding){
 		"unbound":      func(b *harness.TeamBinding) { b.BindingID = "" },
 		"no resource":  func(b *harness.TeamBinding) { b.ResourceIdentity = "" },
@@ -137,6 +147,37 @@ func TestTeamScriptReviewScope(t *testing.T) {
 			other.Team = &member
 			check(t, other, p, "", false)
 		})
+	}
+}
+
+func TestSkillEvidenceRequiresMatchingRead(t *testing.T) {
+	s, req := newReviewRun(t, "check a packaged script")
+	ctx := t.Context()
+	v := NewPermissionReviews(s.Store, nil)
+	ref := harness.SkillRef{SourceID: "project", SourceIdentity: pr.Digest("project"), Name: "demo", Version: pr.Digest("snapshot")}
+	f := harness.SkillFileInfo{Path: "main.py", Bytes: 4, Hash: pr.Digest("pass")}
+	if v.skillReadAllowed(ctx, req, "", nil, false, ref, f) {
+		t.Error("missing receipt allowed")
+	}
+	_, err := s.Store.db.ExecContext(ctx, `INSERT INTO harness_skill_reads(run_id,session_id,root_id,attempt_id,role_id,source_id,source_key,scope,name,version,path,file_hash,bytes,kind,observed_at)
+	VALUES(?,?,?,'attempt','',?,?,'workspace',?,?,?,?,?,'support_read',?)`, req.RunID, req.Session.ID, req.RunID, ref.SourceID, ref.SourceIdentity, ref.Name, ref.Version, f.Path, f.Hash, f.Bytes, timestamp())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.skillReadAllowed(ctx, req, "", nil, false, ref, f) {
+		t.Error("valid read ignored")
+	}
+	other := ref
+	other.Version = pr.Digest("different")
+	changed := f
+	changed.Hash = pr.Digest("different")
+	another := req
+	another.RunID = NewID()
+	rules := harness.PermissionRuleSet{{Tool: "read_skill_file", Action: harness.PermissionActionDeny}}
+	if v.skillReadAllowed(ctx, req, "", nil, false, other, f) || v.skillReadAllowed(ctx, req, "", nil, false, ref, changed) ||
+		v.skillReadAllowed(ctx, req, "another", nil, false, ref, f) || v.skillReadAllowed(ctx, another, "", nil, false, ref, f) ||
+		v.skillReadAllowed(ctx, req, "", rules, false, ref, f) {
+		t.Error("read evidence was reused outside its scope")
 	}
 }
 

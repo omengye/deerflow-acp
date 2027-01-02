@@ -100,3 +100,42 @@ func TestMemoryStage3ExtractorRequiresTerminalUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryExtractorAuxiliaryRouteModelFallback(t *testing.T) {
+	var seenModel string
+	server := httptest.NewServer(modelstreamtest.RequireStreaming(t, func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		seenModel = in.Model
+		_ = modelstreamtest.WriteCompletion(w, map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": "{}"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+		})
+	}))
+	defer server.Close()
+	cfg := Config{
+		Provider:       "openai",
+		Model:          "main-model",
+		BaseURL:        server.URL,
+		APIKey:         "fixture",
+		AuxiliaryModel: "aux-mem",
+		ModelRoutes: map[string]harness.ModelRoute{
+			"aux-mem": {Provider: "openai", BaseURL: server.URL, APIKey: "fixture"}, // Model intentionally empty
+		},
+	}
+	e, err := NewMemoryExtractor(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := e.Prepare("extract", "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := e.Stream(t.Context(), req, 64)
+	if !got.Complete || seenModel != "aux-mem" {
+		t.Fatalf("expected fallback model aux-mem, got model=%q resp=%+v", seenModel, got)
+	}
+}

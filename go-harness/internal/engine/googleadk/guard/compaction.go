@@ -3,8 +3,46 @@ package guard
 import (
 	"time"
 
+	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"google.golang.org/genai"
 )
+
+// HasCompactableHistory reports whether prior events exist before the current
+// prompt invocation that ADK compaction can summarize.
+func (g *Guard) hasCompactableHistoryLocked() bool {
+	tail := g.promptTail()
+	if g.native == nil || tail.count == 0 {
+		return false
+	}
+	for ev := range g.native.Events().All() {
+		if ev == nil || ev.Partial || ev.Actions.Compaction != nil || ev.Content == nil || len(ev.Content.Parts) == 0 {
+			continue
+		}
+		if ev.InvocationID != g.promptInvocation && ev.Timestamp.Before(tail.start) {
+			return true
+		}
+	}
+	return false
+}
+
+// ConsumeLocalContextOverflow atomically consumes a single retryable local
+// context-window rejection when compactable history exists, clearing only that
+// exact ErrContextLimit failure so compactRejectedPrompt can run one retry.
+func (g *Guard) ConsumeLocalContextOverflow() bool {
+	g.modelMu.Lock()
+	defer g.modelMu.Unlock()
+	if !g.localOverflow || !g.hasCompactableHistoryLocked() {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != harness.ErrContextLimit {
+		return false
+	}
+	g.localOverflow = false
+	g.err = nil
+	return true
+}
 
 // PromptTailSize returns zero unless the saved turn contains only the
 // original user input and follow-ups. A nil-input retry must never resume

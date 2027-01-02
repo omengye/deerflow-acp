@@ -37,9 +37,10 @@ type EngineMigrationReport struct {
 	UnsettledReceipts     int `json:"unsettledReceipts"`
 	InvalidBindings       int `json:"invalidBindings"`
 	// A candidate still requires an exclusive preflight before any reversal.
-	RollbackCandidates int  `json:"rollbackCandidates"`
-	CanRetireEino      bool `json:"canRetireEino"`
-	CanUseEinoOnly     bool `json:"canUseEinoOnly"`
+	RollbackCandidates               int  `json:"rollbackCandidates"`
+	TerminalLegacyBackgroundSessions int  `json:"terminalLegacyBackgroundSessions,omitempty"`
+	CanRetireEino                    bool `json:"canRetireEino"`
+	CanUseEinoOnly                   bool `json:"canUseEinoOnly"`
 }
 
 func (s *Store) InspectEngineMigration(ctx context.Context) (EngineMigrationReport, error) {
@@ -178,7 +179,8 @@ func inspectEngineMigrationTx(ctx context.Context, tx *sql.Tx) (EngineMigrationR
 		}
 	}
 	report.CanUseEinoOnly = report.InvalidBindings == 0 && report.ADKGenerations == 0
-	report.CanRetireEino = report.BindingVersion == 2 && report.InvalidBindings == 0 && report.EinoSessions == 0 &&
+	report.CanRetireEino = report.BindingVersion == 2 && report.InvalidBindings == 0 &&
+		report.EinoSessions == report.TerminalLegacyBackgroundSessions &&
 		report.OpenLegacyRuns+report.OpenLegacyExecutions == 0 &&
 		report.OpenManagerTasks == 0 && report.BackgroundChildLeases == 0 && report.PendingContinuations == 0 &&
 		report.PendingNotifications+report.UnhandledInbox+report.PendingApprovals+report.UnsettledReceipts == 0
@@ -291,6 +293,9 @@ func inspectEngineOwners(ctx context.Context, tx *sql.Tx, tables map[string]bool
 	if err = inspectPrivateRoleOwners(ctx, tx, tables, r); err != nil {
 		return err
 	}
+	if err = inspectTerminalLegacyBackgroundSessions(ctx, tx, tables, r); err != nil {
+		return err
+	}
 	if r.BindingVersion != 2 || r.InvalidBindings != 0 || !tables["eino_session_events"] {
 		return nil
 	}
@@ -388,4 +393,54 @@ WHERE b.engine='adk' AND (`+ownership+`)`)
 		}
 	}
 	return rows.Err()
+}
+
+// Terminal legacy background child sessions are read-only historical subagent
+// records whose task has ended with no lease, open runs, approvals or receipts
+// and whose owning root session is already on ADK. They must not permanently
+// deadlock ADK-only upgrade after top-level sessions are migrated.
+func inspectTerminalLegacyBackgroundSessions(ctx context.Context, tx *sql.Tx, tables map[string]bool, r *EngineMigrationReport) error {
+	if r.EinoSessions == 0 || !tables["harness_background_bindings"] || !tables["eino_background_tasks"] {
+		return nil
+	}
+	var hasCols bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM pragma_table_info('harness_background_bindings') WHERE name='child_session_id')
+		AND EXISTS(SELECT 1 FROM pragma_table_info('harness_background_bindings') WHERE name='parent_session_id')`).Scan(&hasCols); err != nil || !hasCols {
+		return err
+	}
+	rootExpr := `bg.parent_session_id`
+	if tables["harness_background_tree"] {
+		rootExpr = `COALESCE((SELECT tr.root_session_id FROM harness_background_tree tr WHERE tr.task_id=bg.task_id), bg.parent_session_id)`
+	}
+	query := `SELECT COUNT(*) FROM harness_session_engines b
+		WHERE b.engine='eino' AND b.active=1
+		AND EXISTS (
+			SELECT 1 FROM harness_background_bindings bg
+			JOIN eino_background_tasks t ON t.id=bg.task_id
+			JOIN harness_session_engines root ON root.session_id=` + rootExpr + ` AND root.engine='adk' AND root.active=1
+			WHERE bg.child_session_id=b.session_id
+			AND t.status IN ('completed','failed','canceled')
+			AND t.lease_expires_at IS 0
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM harness_background_bindings bg
+			JOIN eino_background_tasks t ON t.id=bg.task_id
+			WHERE bg.child_session_id=b.session_id
+			AND (t.status IS NULL OR t.status NOT IN ('completed','failed','canceled') OR t.lease_expires_at IS NOT 0)
+		)
+		AND NOT EXISTS (SELECT 1 FROM harness_runs hr WHERE hr.session_id=b.session_id AND hr.status NOT IN ('completed','failed','cancelled'))`
+	if tables["harness_background_child_leases"] {
+		query += ` AND NOT EXISTS (SELECT 1 FROM harness_background_child_leases cl WHERE cl.child_session_id=b.session_id)`
+	}
+	if tables["harness_tool_receipts"] {
+		query += ` AND NOT EXISTS (SELECT 1 FROM harness_tool_receipts tr WHERE tr.session_id=b.session_id AND tr.state IN ('pending','started','uncertain'))`
+	}
+	if tables["harness_approvals"] {
+		query += ` AND NOT EXISTS (SELECT 1 FROM harness_approvals a WHERE a.session_id=b.session_id AND a.decision='pending')`
+	}
+	if tables["eino_task_notifications"] {
+		query += ` AND NOT EXISTS (SELECT 1 FROM eino_task_notifications n JOIN harness_background_bindings bg ON bg.task_id=n.task_id WHERE bg.child_session_id=b.session_id)`
+	}
+	return tx.QueryRowContext(ctx, query).Scan(&r.TerminalLegacyBackgroundSessions)
 }

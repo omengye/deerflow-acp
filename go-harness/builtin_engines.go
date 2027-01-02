@@ -287,7 +287,14 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 	hooks := interaction.FromContext(ctx)
 	engine := router.adk
 	if root.ID != "" {
-		if len(worker) != 1 || worker[0] == nil || worker[0].WorkerRole.ID != root.ID || worker[0].TaskID != req.RunID {
+		if len(worker) != 1 || worker[0] == nil {
+			return harness.ErrPermissionDenied
+		}
+		if worker[0].TaskID != "" {
+			if worker[0].WorkerRole.ID != root.ID || worker[0].TaskID != req.RunID {
+				return harness.ErrPermissionDenied
+			}
+		} else if source := privateSource(ctx); source == nil || source.RoleContext == nil || source.RoleContext.Invocation.ID != root.ID {
 			return harness.ErrPermissionDenied
 		}
 		engine = worker[0]
@@ -301,10 +308,24 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 			admission.Policy.Allows("background_agent") && spec.Tools.Allows("background_agent") &&
 			admission.Policy.Allows("task_wait") && spec.Tools.Allows("task_wait")
 	}
+	var hasMixed func(agents.Invocation, map[string]agents.Spec) bool
+	hasMixed = func(parent agents.Invocation, level map[string]agents.Spec) bool {
+		for _, spec := range level {
+			if mixed(spec) {
+				return true
+			}
+			in := agents.Invocation{RootID: req.RootBudgetID, ID: "check/" + spec.Name, ParentID: parent.ID, Depth: parent.Depth + 1, Spec: spec}
+			descendants, err := admission.ForegroundChildren(in)
+			if err == nil && len(descendants) > 0 && hasMixed(in, descendants) {
+				return true
+			}
+		}
+		return false
+	}
 	// An Auto session can still require the broker for an observation such
 	// as view_image. Keep its read-only ceiling while providing a real
 	// confirmation route. A child must never inherit the parent's decision.
-	durable := hooks != nil && hooks.InputSource == nil && hooks.Broker != nil && hooks.StageCheckpoint != nil && !req.Session.TeamControlled() && (ask || approval == harness.ApprovalAuto || root.ID != "" || slices.ContainsFunc(slices.Collect(maps.Values(roles)), mixed))
+	durable := hooks != nil && hooks.InputSource == nil && hooks.Broker != nil && hooks.StageCheckpoint != nil && !req.Session.TeamControlled() && (ask || approval == harness.ApprovalAuto || root.ID != "" || hasMixed(root, roles))
 	var bind func(*googleadk.Attempt, agents.Invocation, map[string]agents.Spec) error
 	bind = func(frame *googleadk.Attempt, parent agents.Invocation, roles map[string]agents.Spec) error {
 		tools := frame.Tools
@@ -337,7 +358,7 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 				// Protected tools require a durable approval route and a bounded
 				// role policy. Never pass parent task-management or secret closures.
 				read := harness.ToolPolicy{Allowlist: []string{}}
-				for _, n := range []string{"read_file", "list_directory", "ls", "grep", "glob", "search_files", "read_tool_output", "task_status", "task_wait", "task_cancel", "skill", "read_skill_file", "view_image"} {
+				for _, n := range []string{"read_file", "list_directory", "ls", "grep", "glob", "search_files", "read_tool_output", "task_status", "task_wait", "task_cancel", "skill", "read_skill_file", "view_image", "web_search", "web_fetch", "image_search", "search_memory"} {
 					if n == "task_cancel" && in.Depth > 1 {
 						continue
 					}
@@ -367,11 +388,11 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 					if mixed(spec) && len(descendants) > 0 {
 						read.Allowlist = append(read.Allowlist, "background_agent")
 					}
-					for _, n := range []string{"write_file", "edit_file", "str_replace", "execute", "present_files"} {
+					for _, n := range []string{"write_file", "edit_file", "str_replace", "execute", "bash", "present_files"} {
 						confirm := root.ID != "" && slices.ContainsFunc(cfg.PermissionRules, func(r harness.PermissionRule) bool {
 							return r.Tool == n && r.Action == harness.PermissionActionAsk && r.PathPattern == "" && r.CommandPrefix == "" && r.CommandPattern == ""
 						})
-						if admission.Policy.Allows(n) && spec.Tools.Allows(n) && (ask && admission.ExplicitRoleTool(role, n) || confirm) {
+						if admission.Policy.Allows(n) && spec.Tools.Allows(n) && (((ask || approval == harness.ApprovalAuto) && (admission.ExplicitRoleTool(role, n) || role == "general-purpose")) || confirm) {
 							read.Allowlist = append(read.Allowlist, n)
 						}
 					}
@@ -403,7 +424,7 @@ func (router *builtinRouter) bindChildren(ctx context.Context, req harness.RunRe
 				if err != nil {
 					return "", err
 				}
-				a := googleadk.Attempt{Route: model.Route, Instruction: model.Instruction, OutputLimit: model.OutputLimit, MaxCalls: out.MaxCalls, Tools: set, Media: model.Media, Thinking: model.Thinking, Efforts: model.Efforts, Metrics: m}
+				a := googleadk.Attempt{Route: model.Route, Instruction: model.Instruction + ext.InstructionAppend, OutputLimit: model.OutputLimit, MaxCalls: out.MaxCalls, Tools: set, Media: model.Media, Thinking: model.Thinking, Efforts: model.Efforts, Metrics: m}
 				if len(descendants) > 0 {
 					if err = bind(&a, in, descendants); err != nil {
 						return "", err

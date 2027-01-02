@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
+	"github.com/omengye/deerflow-acp/go-harness/internal/permissionreview"
 	"github.com/omengye/deerflow-acp/go-harness/internal/skills"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -127,6 +128,26 @@ func (s *Set) roleSkillAllowed(p harness.PermissionRequest) (bool, error) {
 		return false, harness.ErrPermissionDenied
 	}
 	return slices.Contains(allowed, in.Skill), nil
+}
+
+// The reviewer may only use the native reader exposed to this particular
+// role. Do not read files here: rules and remembered approvals go first.
+func (s *Set) withSkillReviewSource(ctx context.Context, p harness.PermissionRequest) context.Context {
+	reader := s.local["read_skill_file"]
+	if reader == nil || !reader.trusted || !s.allows("read_skill_file", true, "", "") {
+		return ctx
+	}
+	src, ok := reader.base.(interface{ SkillSnapshot() *skills.Snapshot })
+	var in struct{ Name string }
+	if !ok || json.Unmarshal(p.Arguments, &in) != nil || in.Name == "" ||
+		s.cfg.Request.RoleSkills != nil && !slices.Contains(s.cfg.Request.RoleSkills, in.Name) {
+		return ctx
+	}
+	snapshot := src.SkillSnapshot()
+	if snapshot == nil {
+		return ctx
+	}
+	return permissionreview.WithSkillSource(ctx, p, snapshot)
 }
 
 func (s *Set) addSkills(ctx context.Context, snapshot *skills.Snapshot) error {

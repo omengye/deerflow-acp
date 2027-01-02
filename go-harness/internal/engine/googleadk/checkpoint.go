@@ -130,7 +130,7 @@ func (e *Engine) suspend(ctx context.Context, saved checkpointData, hooks *inter
 	}
 	saved.Head = head
 	saved.TaskWaits = append(saved.TaskWaits, saved.nestedWaits()...)
-	if len(saved.TaskWaits) == 0 {
+	if len(saved.TaskWaits) == 0 && len(saved.Delegations) == 0 {
 		saved.RoleCatalog = nil
 	}
 	metadata, err := json.Marshal(saved)

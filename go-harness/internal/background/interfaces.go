@@ -175,11 +175,11 @@ type Config struct {
 	AgentNames []string
 	// AdditionalExecutors supports explicit deployment executors and fixtures.
 	// They share all binding, lease, budget and lifecycle transaction gates.
-	AdditionalExecutors                                                    []Handler
-	MaxWorkers                                                             int
-	PollInterval, HeartbeatInterval, NotificationLease, DrainCancelTimeout time.Duration
-	MaxCheckpointBytes                                                     int
-	OnError                                                                func(error)
+	AdditionalExecutors                                []Handler
+	MaxWorkers                                         int
+	PollInterval, HeartbeatInterval, NotificationLease time.Duration
+	MaxCheckpointBytes                                 int
+	OnError                                            func(error)
 	// OnTransitionTx extends non-heartbeat lifecycle transactions. On an active
 	// attempt's final transition it runs after joined cleanup, budget settlement
 	// and checkpoint promotion, but before the child lease is released. It also

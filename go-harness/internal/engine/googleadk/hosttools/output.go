@@ -12,6 +12,7 @@ import (
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/engine/googleadk/provider"
 	"github.com/omengye/deerflow-acp/go-harness/internal/hosttool"
+	"github.com/omengye/deerflow-acp/go-harness/internal/progress"
 	"github.com/omengye/deerflow-acp/go-harness/internal/secrets"
 	"google.golang.org/adk/v2/agent"
 )
@@ -122,7 +123,11 @@ func (s *Set) preview(ctx context.Context, p harness.PermissionRequest, text str
 	for tail > 0 && !utf8.RuneStart(text[len(text)-tail]) {
 		tail--
 	}
-	note := fmt.Sprintf("[Tool output: %d UTF-8 bytes. Showing the beginning and end.]", len(text))
+	digestSuffix := ""
+	if p.TrustedBuiltin && (p.ToolName == "execute" || p.ToolName == "bash") {
+		digestSuffix = "; commandDigest=" + progress.CommandFingerprint(text)
+	}
+	note := fmt.Sprintf("[Tool output: %d UTF-8 bytes. Showing the beginning and end.%s]", len(text), digestSuffix)
 	if s.cfg.ToolOutputStore != nil && s.local["read_tool_output"] != nil {
 		end := min(len(text), 4<<20)
 		for end < len(text) && end > 0 && !utf8.RuneStart(text[end]) {
@@ -135,7 +140,12 @@ func (s *Set) preview(ctx context.Context, p harness.PermissionRequest, text str
 		if ref.Kind != harness.AssetToolOutput || ref.SessionID != p.SessionID || ref.ID == "" {
 			return "", harness.ErrPermissionDenied
 		}
-		note = fmt.Sprintf("[Tool output: %d UTF-8 bytes. Session snapshot contains %d bytes. Read with read_tool_output using id=%q and offset=0.]", len(text), end, ref.ID)
+		note = fmt.Sprintf("[Tool output: %d UTF-8 bytes. Session snapshot contains %d bytes. Read with read_tool_output using id=%q and offset=0.%s]", len(text), end, ref.ID, digestSuffix)
+	}
+	if p.TrustedBuiltin && (p.ToolName == "execute" || p.ToolName == "bash") {
+		if excerpt := commandExcerpt(text, max(head+tail, 2<<10)); excerpt != "" {
+			return fmt.Sprintf("%s\n%s", note, excerpt), nil
+		}
 	}
 	return fmt.Sprintf("%s\n%s\n[... %d bytes omitted ...]\n%s", note, text[:head], len(text)-head-tail, text[len(text)-tail:]), nil
 }
@@ -261,4 +271,52 @@ func (s *Set) enhancedResult(ctx agent.Context, p harness.PermissionRequest, res
 		}
 	}
 	return reply, nil
+}
+
+// recordErrorContent safely sanitizes and records text/image evidence returned
+// alongside an application failure (e.g. MCP IsError) so both tool_end and
+// model feedback retain masked diagnostics without trusting raw binary parts.
+func (s *Set) recordErrorContent(ctx agent.Context, p harness.PermissionRequest, parts []harness.Content) error {
+	var safe []harness.Content
+	var raw []harness.Content
+	var slots []int
+	for _, part := range parts {
+		if part.OutputURI != "" {
+			continue
+		}
+		switch part.Type {
+		case "text":
+			if part.Asset != nil || part.URI != "" || part.Data != "" || part.Text == "" {
+				continue
+			}
+			safe = append(safe, harness.Content{Type: "text", Text: secrets.MaskOutput(strings.ToValidUTF8(part.Text, "\ufffd"))})
+		case "image":
+			if part.Data != "" && part.URI == "" && part.Asset == nil && part.MimeType != "" && s.cfg.ToolImageImporter != nil {
+				slots = append(slots, len(safe))
+				raw = append(raw, harness.Content{Type: "image", Data: part.Data, MimeType: part.MimeType})
+				safe = append(safe, harness.Content{})
+			}
+		}
+	}
+	if len(raw) > 0 {
+		imported, err := s.cfg.ToolImageImporter.StageToolImages(ctx, s.cfg.Request.Session, p.RunID, p.ToolCallID, raw)
+		if err == nil && len(imported) == len(slots) {
+			for i, item := range imported {
+				if item.Type == "image" && item.Data == "" && item.Asset != nil && item.URI == harness.AssetURI(*item.Asset) && item.MimeType == item.Asset.MimeType {
+					safe[slots[i]] = item
+				}
+			}
+		}
+		filtered := safe[:0]
+		for _, item := range safe {
+			if item.Type != "" {
+				filtered = append(filtered, item)
+			}
+		}
+		safe = filtered
+	}
+	if len(safe) == 0 {
+		return nil
+	}
+	return s.guard.RecordResult(ctx, safe)
 }

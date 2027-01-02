@@ -17,14 +17,6 @@ import (
 )
 
 func TestSDKBackgroundAgentStreamingAndLaterTurnInspection(t *testing.T) {
-	runTaskInspection(t, "")
-}
-
-func TestBuiltinEngineTaskInspection(t *testing.T) {
-	runTaskInspection(t, EngineADK)
-}
-
-func runTaskInspection(t *testing.T, engine string) {
 	for _, scenario := range []string{"task_status", "task_status_failed", "task_cancel", "task_wait", "task_status_missing", "handoff", "detached_topic"} {
 		t.Run(scenario, func(t *testing.T) {
 			detached := scenario == "detached_topic"
@@ -131,7 +123,7 @@ func runTaskInspection(t *testing.T, engine string) {
 			defer provider.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(30*time.Second))
 			defer cancel()
-			c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess})
+			c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionMode: harness.PermissionModeFullAccess})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -220,14 +212,6 @@ func runTaskInspection(t *testing.T, engine string) {
 }
 
 func TestPersonalHomeChildReuse(t *testing.T) {
-	runHomeChildReuse(t, "")
-}
-
-func TestBuiltinEngineHomeChildReuse(t *testing.T) {
-	runHomeChildReuse(t, EngineADK)
-}
-
-func runHomeChildReuse(t *testing.T, engine string) {
 	var child atomic.Value
 	child.Store("")
 	var calls atomic.Int32
@@ -298,7 +282,7 @@ func runHomeChildReuse(t *testing.T, engine string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	auto := false
-	c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeAsk,
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 2, PermissionMode: harness.PermissionModeAsk,
 		Subagents: &harness.SubagentsConfig{AutoContinue: &auto, CustomAgents: map[string]harness.AgentConfig{
 			"worker": {Description: "work", SystemPrompt: "Complete child work"},
 			"other":  {Description: "review", SystemPrompt: "Review child work"},

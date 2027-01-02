@@ -203,7 +203,17 @@ func settleRoleContextsTx(ctx context.Context, tx *sql.Tx, scope budget.Scope, p
 			return e
 		}
 		if n > 0 {
-			return discardRoleSessionsTx(ctx, tx, scope.MemberID)
+			var keep bool
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM harness_executions WHERE run_id=? AND status IN ('waiting_input','suspended')
+				UNION ALL
+				SELECT 1 FROM eino_background_tasks WHERE id=? AND status IN ('waiting_input','suspended')
+			)`, scope.MemberID, scope.MemberID).Scan(&keep); err != nil {
+				return err
+			}
+			if !keep {
+				return discardRoleSessionsTx(ctx, tx, scope.MemberID)
+			}
 		}
 	}
 	return err

@@ -20,14 +20,6 @@ import (
 )
 
 func TestSDKNativeBackgroundChildApprovalAcrossRestart(t *testing.T) {
-	runChildApprovalAcrossRestart(t, "")
-}
-
-func TestBuiltinEngineBackgroundApproval(t *testing.T) {
-	runChildApprovalAcrossRestart(t, EngineADK)
-}
-
-func runChildApprovalAcrossRestart(t *testing.T, engine string) {
 	for _, decision := range []harness.PermissionDecision{harness.AllowOnce, harness.RejectOnce, harness.PermissionCancelled, "inherited_allow_always"} {
 		t.Run(string(decision), func(t *testing.T) {
 			var parentCalls, childCalls atomic.Int32
@@ -111,7 +103,6 @@ func runChildApprovalAcrossRestart(t *testing.T, engine string) {
 			cfg := Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: provider.URL + "/v1", BackgroundWorkers: 1, PermissionRules: harness.PermissionRuleSet{{Action: harness.PermissionActionAsk, Tool: "background_agent"}, {Action: harness.PermissionActionAsk, Tool: "write_file"}}, Budget: &limits,
 				ModelOutputLimits: fixtureModelOutputLimits(256, "fixture")}
 			one := 1
-			cfg.NewSessionEngine = engine
 			cfg.Subagents = &harness.SubagentsConfig{MaxConcurrent: &one, MaxTasksPerRoot: &one, Agents: map[string]harness.AgentConfig{"general-purpose": {Model: "child-route", Tools: []string{"write_file"}}}}
 			cfg.ModelRoutes = map[string]harness.ModelRoute{"child-route": {Provider: "openai", Model: "child-wire", BaseURL: provider.URL + "/v1", APIKey: "child-fixture"}}
 			cfg.ModelOutputLimits["child-route"] = cfg.ModelOutputLimits["fixture"]

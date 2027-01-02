@@ -160,16 +160,7 @@ func resourceTaskSettled(t *testing.T, ctx context.Context, c *Client, session s
 }
 
 func TestSDKMCPResourceDisconnectDrainAndExplicitAuthorization(t *testing.T) {
-	runMCPResourceDisconnectDrain(t, "")
-}
-
-func TestBuiltinEngineMCPResourceDisconnectDrain(t *testing.T) {
-	runMCPResourceDisconnectDrain(t, EngineADK)
-}
-
-func runMCPResourceDisconnectDrain(t *testing.T, engine string) {
 	f := newResourceFixture(t)
-	f.config.NewSessionEngine = engine
 	ctx, cancel := context.WithTimeout(context.Background(), testutil.IntegrationTimeout(45*time.Second))
 	defer cancel()
 	c, err := Open(ctx, f.config)
@@ -452,16 +443,7 @@ func TestSDKMCPSchemaChangeBeforeDispatchDoesNotSpendAttempt(t *testing.T) {
 }
 
 func TestSDKMCPDisconnectPreservesUncertainExternalEffect(t *testing.T) {
-	runMCPUncertainDisconnect(t, "")
-}
-
-func TestBuiltinEngineMCPDrainPreservesUncertainEffect(t *testing.T) {
-	runMCPUncertainDisconnect(t, EngineADK)
-}
-
-func runMCPUncertainDisconnect(t *testing.T, engine string) {
 	f := newResourceFixture(t)
-	f.config.NewSessionEngine = engine
 	f.blockEffects.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

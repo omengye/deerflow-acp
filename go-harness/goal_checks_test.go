@@ -18,14 +18,6 @@ import (
 // Use real host tools, receipts, model serialization and the run commit. The
 // file appears between two model-directed reads. The host never replays one.
 func TestSDKGoalRecoveryAndChecklist(t *testing.T) {
-	runGoalRecoveryAndChecklist(t, "")
-}
-
-func TestBuiltinEngineGoalRecoveryAndChecklist(t *testing.T) {
-	runGoalRecoveryAndChecklist(t, EngineADK)
-}
-
-func runGoalRecoveryAndChecklist(t *testing.T, engine string) {
 	workspace := t.TempDir()
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +56,7 @@ func runGoalRecoveryAndChecklist(t *testing.T, engine string) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	c, err := Open(ctx, Config{NewSessionEngine: engine, DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", GoalAutoContinue: true, PermissionMode: harness.PermissionModeFullAccess})
+	c, err := Open(ctx, Config{DataDir: t.TempDir(), Provider: "openai", Model: "fixture", APIKey: "fixture", BaseURL: server.URL + "/v1", GoalAutoContinue: true, PermissionMode: harness.PermissionModeFullAccess})
 	if err != nil {
 		t.Fatal(err)
 	}

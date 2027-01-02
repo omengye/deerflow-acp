@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"time"
 
 	"github.com/omengye/deerflow-acp/go-harness/harness"
 	"github.com/omengye/deerflow-acp/go-harness/internal/agents"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -94,6 +96,7 @@ func (e *Engine) Resume(ctx context.Context, req harness.RunRequest, key string,
 }
 
 func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string, emit harness.EventHandler, live harness.PermissionHandler) (result harness.RunResult, retErr error) {
+	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Now().UTC() })
 	caller := ctx
 	var postRunAvailable, postRunInvoked bool
 	defer func() {
@@ -206,11 +209,16 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	}
 	cfg.GenerateContentConfig.Temperature = a.Temperature
 	cfg.BeforeModelCallbacks = a.BeforeModel
-	if !private && e.TaskID == "" && interaction.HasStoppedToolRecovery(ctx) {
+	stoppedRecovery := !private && e.TaskID == "" && interaction.HasStoppedToolRecovery(ctx)
+	if stoppedRecovery {
 		a.Instruction += "\n\n" + stoppedToolInstruction
 		cfg.BeforeModelCallbacks = append(cfg.BeforeModelCallbacks, closeStoppedCalls)
 	}
-	provider.Media(&cfg, req.Session, e.Assets, a.Media)
+	provider.Media(&cfg, req.Session, e.Assets, a.Media, a.Route.Model)
+	if a.Metrics != nil && !private && e.TaskID == "" && !req.Session.IsReadOnly() && req.Session.Mode != "plan" &&
+		(a.Media.SupportsImageGeneration(req.Session.Model) || a.Media.SupportsImageGeneration(a.Route.Model)) {
+		a.Metrics.ImageGeneration = true
+	}
 	if err = provider.ModelWithTuning(ctx, a.Route, &cfg, req.Session, a.Thinking, a.Efforts, a.Metrics); err != nil {
 		return result, err
 	}
@@ -228,6 +236,27 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 	if a.RoleID == "" {
 		a.RoleID = req.Session.Role
 	}
+	var preModel func(*model.LLMRequest) error
+	if drain != nil {
+		preModel = drain.before
+	}
+	var slots *plugin.Plugin
+	var pauseSlot func(context.Context) (func(context.Context) error, error)
+	if a.AcquireRoleIO != nil {
+		var stop context.CancelCauseFunc
+		ctx, stop = context.WithCancelCause(ctx)
+		defer stop(nil)
+		calls := new(int)
+		if a.ACP != nil {
+			calls = nil
+		}
+		var release func()
+		slots, release, pauseSlot, err = roleSlots(a.AcquireRoleIO, stop, 0, calls)
+		if err != nil {
+			return result, err
+		}
+		defer release()
+	}
 	g, err := guard.New(guard.Config{
 		ACP: a.ACP, Live: live,
 		Progress: prior.Progress,
@@ -235,12 +264,7 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		Sessions: e.Sessions,
 		AppName:  b.AppName, UserID: b.UserID, NativeSessionID: b.NativeSessionID, SessionID: req.Session.ID, RunID: req.RunID, RoleID: a.RoleID, ConfigVersion: req.Session.ConfigVersion,
 		Secrets: e.Secrets, Receipts: e.Receipts, Emit: emit, Authorize: a.Tools.Authorize, Prepare: a.Tools.Prepare, Source: a.Tools.Source,
-		Ledger: e.Ledger, Scope: scope, Estimate: func(r *model.LLMRequest) (int64, int, error) {
-			if drain != nil {
-				if err := drain.before(r); err != nil {
-					return 0, 0, err
-				}
-			}
+		Ledger: e.Ledger, Scope: scope, PreModel: preModel, PauseModelSlot: pauseSlot, Estimate: func(r *model.LLMRequest) (int64, int, error) {
 			return estimate(r, a.OutputLimit)
 		},
 	})
@@ -264,22 +288,15 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 			return harness.RunResult{StopReason: "waiting_input"}, nil
 		}
 	}
-	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: e.Sessions, Compaction: a.Compaction}
-	rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
-	if a.AcquireRoleIO != nil {
-		var stop context.CancelCauseFunc
-		ctx, stop = context.WithCancelCause(ctx)
-		defer stop(nil)
-		calls := new(int)
-		if a.ACP != nil {
-			calls = nil
-		}
-		slots, release, err := roleSlots(a.AcquireRoleIO, stop, 0, calls)
-		if err != nil {
-			return result, err
-		}
-		defer release()
+	runnerSessions := e.Sessions
+	if stoppedRecovery {
+		runnerSessions = stoppedRecoverySessions{Service: e.Sessions}
+	}
+	rc := runner.Config{AppName: b.AppName, Agent: root, SessionService: runnerSessions, Compaction: a.Compaction}
+	if slots != nil {
 		rc.PluginConfig.Plugins = []*plugin.Plugin{slots, g.Plugin()}
+	} else {
+		rc.PluginConfig.Plugins = []*plugin.Plugin{g.Plugin()}
 	}
 	if prior.ResumeModel != "" {
 		bind, err := plugin.New(plugin.Config{Name: "deerflow_resume_model", BeforeRunCallback: g.ResumeModel})
@@ -365,6 +382,16 @@ func (e *Engine) execute(ctx context.Context, req harness.RunRequest, key string
 		}
 		if projectionErr != nil {
 			return result, projectionErr
+		}
+		if !event.Partial && event.Author == "goal_judge" && len(event.Routes) > 0 {
+			// A goal continuation starts a new turn; clear the previous turn's
+			// final answer state so a failed or suspended continuation cannot
+			// report stale completion.
+			final, limited, refused = false, false, false
+			answer.Reset()
+		}
+		if !event.Partial && event.Author == cfg.Name && event.Content != nil && event.Content.Role == genai.RoleModel {
+			limited = event.FinishReason == genai.FinishReasonMaxTokens
 		}
 		if !event.Partial && event.Author == cfg.Name && event.IsFinalResponse() && event.Content != nil && event.Content.Role == genai.RoleModel && len(event.LongRunningToolIDs) == 0 {
 			final = true

@@ -181,8 +181,8 @@ func (s *Service) worker(ctx context.Context) {
 		}
 		// Joined execution can still have an uncommitted terminal transaction.
 		// Keep its diagnostic, checkpoint and ledger state until a successful
-		// transition; lease recovery must not silently skip these projections.
-		if err == nil {
+		// transition, or evict once the lease is definitively lost or terminal.
+		if err == nil || errors.Is(err, bt.ErrLeaseLost) || errors.Is(err, bt.ErrAlreadyTerminal) || errors.Is(err, bt.ErrVersionConflict) {
 			for key, state := range s.attempts {
 				if state.scope.Binding.TaskID == id && state.isJoined() {
 					delete(s.attempts, key)

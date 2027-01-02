@@ -62,9 +62,6 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 	if cfg.MaxCheckpointBytes <= 0 {
 		cfg.MaxCheckpointBytes = 8 << 20
 	}
-	if cfg.DrainCancelTimeout <= 0 {
-		cfg.DrainCancelTimeout = 5 * time.Second
-	}
 	s := &Service{config: cfg, store: cfg.Store, active: make(map[string]*claim), handlers: make(map[string]Handler), attempts: map[string]*attemptState{}, inflight: map[string]bool{}, backoff: map[string]time.Time{}, wakeup: make(chan struct{}, 1), scanDone: make(chan struct{}), workersDone: make(chan struct{}), jobs: make(chan string, cfg.MaxWorkers)}
 	if err := s.migrate(ctx); err != nil {
 		return nil, err

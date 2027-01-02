@@ -27,7 +27,11 @@ func TestTextIsolatedADK(t *testing.T) {
 					return
 				}
 				req := gjson.ParseBytes(body)
-				if !req.Get("stream").Bool() || req.Get("store").Raw != "false" || req.Get("tools").Exists() || r.Header.Get("Authorization") != "" || !strings.Contains(req.Raw, "instruction") || !strings.Contains(req.Raw, "payload") {
+				storeOK := !req.Get("store").Exists()
+				if api == harness.ModelAPIResponses {
+					storeOK = req.Get("store").Raw == "false"
+				}
+				if !req.Get("stream").Bool() || !storeOK || req.Get("tools").Exists() || r.Header.Get("Authorization") != "" || !strings.Contains(req.Raw, "instruction") || !strings.Contains(req.Raw, "payload") {
 					t.Error("expected isolated model request")
 				}
 				w.Header().Set("Content-Type", "text/event-stream")

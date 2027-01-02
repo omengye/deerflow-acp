@@ -267,13 +267,18 @@ func (h *backgroundHost) processContinuation(ctx context.Context, owner, root, n
 	if err != nil {
 		return harness.BackgroundTask{}, err
 	}
+	defer c.Finish(false)
 	actor := harness.TaskActor{OwnerID: owner, SessionID: root}
 	if existing != "" {
 		return h.service.Get(ctx, actor, existing)
 	}
 	ctx = c.Context(context.WithValue(ctx, backgroundContinuationKey{}, c))
 	ctx = context.WithValue(ctx, backgroundSpecKey{}, c.Spec)
-	return h.service.SubmitContinuation(ctx, actor, c.Binding, c.Input, c.Description(), c.CheckTx)
+	task, err := h.service.SubmitContinuation(ctx, actor, c.Binding, c.Input, c.Description(), c.CheckTx)
+	if err == nil {
+		_ = c.Finish(true)
+	}
+	return task, err
 }
 
 func (h *backgroundHost) AuthorizeTaskAccess(ctx context.Context, actor harness.TaskActor) error {
